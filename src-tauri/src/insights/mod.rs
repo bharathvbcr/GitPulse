@@ -3345,6 +3345,7 @@ fn resolve_plugin_root() -> (bool, String, String) {
 /// What Settings and an installer need: binary location, native Codex plugin
 /// manifests, and the tool catalog. Never claims a binary is present when the
 /// file could not be found.
+#[cfg(feature = "pty")]
 pub fn mcp_info() -> McpInfo {
     let mcp = resolve_bundled_binary("WAYLODE_MCP_PATH", "GITPULSE_MCP_PATH", "waylode-mcp");
     let hook = resolve_bundled_binary("WAYLODE_HOOK_PATH", "GITPULSE_HOOK_PATH", "waylode-hook");

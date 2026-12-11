@@ -228,7 +228,7 @@ fn serve(stream: UnixStream, writer: Writer, shared: &Shared) {
                 }
                 Ok(serde_json::to_value(Hello {
                     protocol: PROTOCOL,
-                    build: crate::updates::CURRENT_VERSION.to_owned(),
+                    build: env!("CARGO_PKG_VERSION").to_owned(),
                     pid: std::process::id(),
                     sessions: shared.sessions.lock().unwrap().len(),
                 })

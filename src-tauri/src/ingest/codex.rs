@@ -50,6 +50,7 @@ use serde::Deserialize;
 use super::source::{Parsed, RecordParser, SourceRoot, SourceRoots, TranscriptSource};
 use super::transcript::ToolCall;
 
+#[cfg(feature = "ingest-js")]
 mod js;
 
 /// The variable that moves the Codex rollout directory, as
@@ -449,6 +450,7 @@ fn scan_payload(payload: &serde_json::Value) -> Option<Scanned> {
     };
     match (kind, name) {
         ("custom_tool_call", "exec") => Some(match payload["input"].as_str() {
+            #[cfg(feature = "ingest-js")]
             Some(input) => {
                 let program = js::scan(input, &js::LIMITS);
                 for reason in &program.skips {
@@ -460,6 +462,8 @@ fn scan_payload(payload: &serde_json::Value) -> Option<Scanned> {
                     unread: program.skips.len(),
                 }
             }
+            #[cfg(not(feature = "ingest-js"))]
+            Some(_) => unread(),
             None => unread(),
         }),
         ("custom_tool_call", "apply_patch") => Some(match payload["input"].as_str() {

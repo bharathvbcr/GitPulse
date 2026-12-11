@@ -105,7 +105,11 @@ pub(crate) fn listing_kind(launcher: &str) -> Option<&'static str> {
 
 /// Every launcher with a catalog, for the settings view.
 pub(crate) fn listing_launchers() -> std::collections::BTreeMap<String, String> {
-    crate::terminal::AGENT_LAUNCHERS
+    #[cfg(feature = "pty")]
+    let launchers = crate::terminal::AGENT_LAUNCHERS;
+    #[cfg(not(feature = "pty"))]
+    let launchers = ["claude", "manvi", "codex", "grok", "agy"];
+    launchers
         .iter()
         .filter_map(|launcher| {
             listing_kind(launcher).map(|kind| ((*launcher).to_owned(), kind.to_owned()))
@@ -291,7 +295,10 @@ pub(crate) fn models_for(launcher: &str, refresh: bool) -> Result<AgentModelCata
     // A setting that cannot be honoured never costs Claude's aliases, which
     // need no CLI: its settings are read from the inherited home instead. A
     // listed launcher reports it as the listing's error, beside an empty list.
+    #[cfg(feature = "pty")]
     let agent_home = crate::terminal::configured_agent_home(launcher);
+    #[cfg(not(feature = "pty"))]
+    let agent_home: Result<Option<String>, String> = Ok(None);
     match listing_kind(launcher) {
         Some("known") => {
             let home = agent_home

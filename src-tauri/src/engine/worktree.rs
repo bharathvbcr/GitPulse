@@ -8450,12 +8450,22 @@ pub fn reap_processes_in_dir(dir: &Path, dry_run: bool) -> Result<ProcessReapRep
 pub(crate) fn live_process_refusal(path: &Path) -> Option<String> {
     match crate::sysload::procscan::processes_using(path) {
         Err(e) => Some(format!("could not check for live processes: {e}")),
-        Ok(pids) if !pids.is_empty() => Some(format!(
-            "{} live process(es) use it ({}; pids {pids:?}): their working directory, \
-             executable, arguments or environment is inside or names it; stop them first",
-            pids.len(),
-            crate::terminal::foreground::describe_pids(&pids),
-        )),
+        Ok(pids) if !pids.is_empty() => {
+            #[cfg(feature = "pty")]
+            let details = crate::terminal::foreground::describe_pids(&pids);
+            #[cfg(not(feature = "pty"))]
+            let details = pids
+                .iter()
+                .map(|pid| format!("pid {pid}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Some(format!(
+                "{} live process(es) use it ({}; pids {pids:?}): their working directory, \
+                 executable, arguments or environment is inside or names it; stop them first",
+                pids.len(),
+                details,
+            ))
+        }
         Ok(_) => None,
     }
 }
@@ -8487,12 +8497,21 @@ pub(crate) fn reap_then_hold(dir: &Path, dry_run: bool) -> Result<ReapHold, Comm
         hold: None,
     };
     if !out.spared.is_empty() {
+        #[cfg(feature = "pty")]
+        let details = crate::terminal::foreground::describe_pids(&out.spared);
+        #[cfg(not(feature = "pty"))]
+        let details = out
+            .spared
+            .iter()
+            .map(|pid| format!("pid {pid}"))
+            .collect::<Vec<_>>()
+            .join(", ");
         out.hold = Some(format!(
             "{} process(es) the reaper does not terminate still work in it ({}; pids {:?}): an \
              agent session, an interactive shell, a supervisor-owned launch or another user's \
              process",
             out.spared.len(),
-            crate::terminal::foreground::describe_pids(&out.spared),
+            details,
             out.spared,
         ));
         return Ok(out);

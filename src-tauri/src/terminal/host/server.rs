@@ -789,7 +789,7 @@ fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStre
                 id,
                 json(Hello {
                     protocol: PROTOCOL,
-                    build: crate::updates::CURRENT_VERSION.to_owned(),
+                    build: env!("CARGO_PKG_VERSION").to_owned(),
                     pid: std::process::id(),
                     sessions: host.session_count(),
                 }),
@@ -798,8 +798,8 @@ fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStre
                 log::warn!(target: "terminal_host", "an app speaking protocol {protocol} (build {build}) was turned away; this host speaks {PROTOCOL}");
                 return false;
             }
-            if build != crate::updates::CURRENT_VERSION {
-                log::info!(target: "terminal_host", "app build {build} connected to host build {}", crate::updates::CURRENT_VERSION);
+            if build != env!("CARGO_PKG_VERSION") {
+                log::info!(target: "terminal_host", "app build {build} connected to host build {}", env!("CARGO_PKG_VERSION"));
             }
             state.current = Some(conn.clone());
             host.link.visits.fetch_add(1, Ordering::Release);
@@ -870,7 +870,7 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
     let _lock = match crate::daemon_lock::acquire_named(
         &config.dir,
         &super::lock_name(PROTOCOL),
-        crate::updates::CURRENT_VERSION,
+        env!("CARGO_PKG_VERSION"),
     ) {
         crate::daemon_lock::Acquire::Held(lock) => lock,
         crate::daemon_lock::Acquire::Occupied(owner) => {
@@ -947,7 +947,7 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
             }
         });
     }
-    log::info!(target: "terminal_host", "terminal host (protocol {PROTOCOL}, build {}) listening", crate::updates::CURRENT_VERSION);
+    log::info!(target: "terminal_host", "terminal host (protocol {PROTOCOL}, build {}) listening", env!("CARGO_PKG_VERSION"));
     // SAFETY: `getuid` reads this process's real user id and cannot fail.
     let own = unsafe { libc::getuid() };
     let mut clock = IdleClock {
@@ -1183,7 +1183,7 @@ mod tests {
                 id: 1,
                 request: Request::Hello {
                     protocol: super::PROTOCOL,
-                    build: crate::updates::CURRENT_VERSION.to_owned(),
+                    build: env!("CARGO_PKG_VERSION").to_owned(),
                 },
             };
             write_frame(&mut stream, &hello, &[]).unwrap();
@@ -1398,7 +1398,7 @@ mod tests {
             id: 1,
             request: Request::Hello {
                 protocol: super::PROTOCOL,
-                build: crate::updates::CURRENT_VERSION.to_owned(),
+                build: env!("CARGO_PKG_VERSION").to_owned(),
             },
         };
         // A host that has already gone is the failure the callers assert on.

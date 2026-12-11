@@ -170,7 +170,7 @@ fn serve(
                 calls.fetch_add(1, Ordering::AcqRel);
                 serde_json::to_value(Hello {
                     protocol,
-                    build: crate::updates::CURRENT_VERSION.to_owned(),
+                    build: env!("CARGO_PKG_VERSION").to_owned(),
                     pid: std::process::id(),
                     sessions: 1,
                 })

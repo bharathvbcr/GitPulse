@@ -359,7 +359,7 @@ impl LegacyHost {
         let hello = host.call(
             v4::Request::Hello {
                 protocol,
-                build: crate::updates::CURRENT_VERSION.to_owned(),
+                build: env!("CARGO_PKG_VERSION").to_owned(),
             },
             deadline,
         );

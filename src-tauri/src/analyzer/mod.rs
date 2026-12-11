@@ -1,5 +1,6 @@
 pub mod cargo_supply;
 pub mod conventional;
+#[cfg(feature = "pty")]
 pub mod coverage;
 pub mod deps;
 pub mod filter;
@@ -7,6 +8,7 @@ pub mod language;
 pub mod loc_counter;
 
 pub use conventional::{ConventionalCommit, ConventionalCommitParser};
+#[cfg(feature = "pty")]
 pub use coverage::{CoverageReport, CoverageScanner, FileCoverage};
 pub use deps::{DepsHealthReport, DepsScanner};
 pub use filter::CommitFilter;

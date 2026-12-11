@@ -16,16 +16,20 @@ mod adv_w4b_tests;
 mod agent_connect;
 pub mod agent_env;
 mod agent_mailbox;
+#[cfg(feature = "gui")]
 pub mod ai;
 pub mod alerts;
 pub mod analyzer;
+#[cfg(feature = "gui")]
 pub mod browser;
 pub mod campaigns;
 pub mod ci_local;
 pub mod codeintel;
 #[cfg(feature = "gui")]
 pub mod commands;
+#[cfg(feature = "pty")]
 pub(crate) mod coverage_toolchain;
+#[cfg(all(feature = "pty", feature = "relay"))]
 pub mod daemon;
 pub mod daemon_lock;
 pub(crate) mod deadline;
@@ -36,11 +40,14 @@ pub mod desktop;
 pub mod desktop;
 pub mod devmap;
 pub mod diff;
+#[cfg(feature = "desktop-extras")]
 pub mod docs;
 pub mod engine;
 pub mod env_compat;
+#[cfg(feature = "gui")]
 pub mod firebase;
 mod fs_entry;
+#[cfg(feature = "relay")]
 pub mod github;
 pub mod grants;
 pub mod graph;
@@ -55,6 +62,7 @@ pub mod ingest;
 pub mod insights;
 pub mod ipc_error;
 pub mod isolation;
+#[cfg(feature = "gui")]
 pub mod lappi;
 pub mod leak_scan;
 pub mod ledger;
@@ -64,9 +72,11 @@ pub mod listeners;
 pub mod local_socket;
 pub mod logging;
 pub mod lru_map;
+#[cfg(feature = "desktop-extras")]
 pub mod markdown;
 #[cfg(feature = "gui")]
 pub mod mavi;
+#[cfg(feature = "pty")]
 pub mod mcp;
 // Declarative mods are a desktop customization surface: the watcher emits to the
 // Tauri webview, and every caller is the desktop shell. Headless builds have no
@@ -84,9 +94,11 @@ mod pools;
 #[cfg(all(test, unix))]
 mod private_group_live_tests;
 pub mod procguard;
+#[cfg(feature = "relay")]
 pub mod remote;
 pub mod repository_trust;
 pub(crate) mod rt;
+#[cfg(all(feature = "pty", feature = "relay"))]
 pub mod runner;
 pub(crate) mod secitem;
 pub mod secrets;
@@ -94,11 +106,15 @@ pub mod singleflight;
 pub mod stack;
 pub mod storage;
 pub mod supervisor;
+#[cfg(feature = "desktop-extras")]
 pub mod syntax;
 pub mod sysload;
+#[cfg(feature = "relay")]
 pub mod task_source;
 pub mod tasks;
+#[cfg(feature = "gui")]
 pub mod teardown;
+#[cfg(feature = "pty")]
 pub mod terminal;
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -110,6 +126,7 @@ pub mod tool_install;
 // alone, so the shipped app carries no second way to grant trust.
 #[cfg(any(test, not(feature = "gui")))]
 pub mod trust_cli;
+#[cfg(feature = "gui")]
 pub mod updates;
 pub mod watcher;
 pub(crate) mod win_private;

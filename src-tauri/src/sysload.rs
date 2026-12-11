@@ -37,6 +37,7 @@
 //! been verified on a real Linux host. Windows reports unavailable. See
 //! [`Platform`].
 
+#[cfg(feature = "pty")]
 pub mod activity;
 mod disk;
 mod diskrate;

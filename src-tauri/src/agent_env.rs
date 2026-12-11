@@ -19,8 +19,18 @@
 //! boundary.
 
 use crate::hooks::{AGENT_KIND_ENV, LEGACY_AGENT_KIND_ENV};
+#[cfg(feature = "pty")]
 use crate::terminal::orchestrate::{LEGACY_SESSION_TOKEN_ENV, SESSION_TOKEN_ENV};
+#[cfg(feature = "pty")]
 use crate::terminal::{LEGACY_TERMINAL_SESSION_ENV, TERMINAL_SESSION_ENV};
+#[cfg(not(feature = "pty"))]
+const TERMINAL_SESSION_ENV: &str = "WAYLODE_TERMINAL_SESSION";
+#[cfg(not(feature = "pty"))]
+const LEGACY_TERMINAL_SESSION_ENV: &str = "GITPULSE_TERMINAL_SESSION";
+#[cfg(not(feature = "pty"))]
+const SESSION_TOKEN_ENV: &str = "WAYLODE_SESSION_TOKEN";
+#[cfg(not(feature = "pty"))]
+const LEGACY_SESSION_TOKEN_ENV: &str = "GITPULSE_SESSION_TOKEN";
 
 /// Set by Claude Code in every process it starts.
 pub const CLAUDE_CODE: &str = "CLAUDECODE";

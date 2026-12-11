@@ -374,9 +374,12 @@ fn reconciler() -> String {
 }
 
 fn observe(state: &WorkbenchState, run: &Value, views: &HostedViews) -> Verdict {
+    #[cfg(feature = "pty")]
     let tracked = state
         .terminals()
         .map(|terminals| crate::terminal::tracks_run(terminals, run["id"].as_str().unwrap_or("")));
+    #[cfg(not(feature = "pty"))]
+    let tracked = None;
     let verdict = judge(
         run,
         tracked,
@@ -392,7 +395,16 @@ fn observe(state: &WorkbenchState, run: &Value, views: &HostedViews) -> Verdict 
         } else {
             verdict
         };
-    confirm_vacated(verdict, run, crate::terminal::foreground::working_in)
+    #[cfg(feature = "pty")]
+    {
+        confirm_vacated(verdict, run, crate::terminal::foreground::working_in)
+    }
+    #[cfg(not(feature = "pty"))]
+    {
+        confirm_vacated(verdict, run, |path| {
+            crate::sysload::procscan::processes_using(path).map_err(|error| error.to_string())
+        })
+    }
 }
 
 /// The hosted Manvi's account of its runs, asked at most once per pass.

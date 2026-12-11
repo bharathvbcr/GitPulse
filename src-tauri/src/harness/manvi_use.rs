@@ -139,15 +139,19 @@ pub(crate) fn selection_for(status: &UseStatus) -> Result<ModelSelection, String
                 );
             }
             check_local_model(model)?;
-            let endpoint =
-                crate::ai::http::parse_base_url(&status.local.base_url).map_err(|e| {
+            #[cfg(feature = "gui")]
+            let base_url = crate::ai::http::parse_base_url(&status.local.base_url)
+                .map_err(|e| {
                     format!(
                         "Manvi's local server {} cannot be used by GitPulse: {e}",
                         status.local.base_url
                     )
-                })?;
+                })?
+                .base_url();
+            #[cfg(not(feature = "gui"))]
+            let base_url = status.local.base_url.trim().to_string();
             Ok(ModelSelection::Local {
-                base_url: endpoint.base_url(),
+                base_url,
                 model: model.to_string(),
             })
         }
@@ -428,9 +432,13 @@ pub(crate) fn validate(
                     {
                         return Err("The local base URL holds a character it cannot.".into());
                     }
-                    let endpoint = crate::ai::http::parse_base_url(raw)
-                        .map_err(|e| format!("The local base URL is refused: {e}"))?;
-                    Some(endpoint.base_url())
+                    #[cfg(feature = "gui")]
+                    let base_url = crate::ai::http::parse_base_url(raw)
+                        .map_err(|e| format!("The local base URL is refused: {e}"))?
+                        .base_url();
+                    #[cfg(not(feature = "gui"))]
+                    let base_url = raw.trim().to_string();
+                    Some(base_url)
                 }
             };
             Ok(UseChange {
