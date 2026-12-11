@@ -478,6 +478,10 @@ impl RevocationCache {
         self.current_version
     }
 
+    pub fn current_list(&self) -> Option<&SignedRevocationList> {
+        self.current_list.as_ref()
+    }
+
     /// Ingests a freshly fetched [`SignedRevocationList`] via
     /// `waylode_protocol::crypto::verify_revocation_list`, enforcing strict
     /// Ed25519 verification, monotonic version progression, and expiry bounds.
@@ -551,4 +555,128 @@ impl RevocationCache {
         let policy = self.enforced_policy(now_secs)?;
         verify_device_certificate(cert, &self.identity_pub_ed25519, policy, now_secs)
     }
+}
+
+fn is_loopback_relay_host(parsed: &url::Url) -> bool {
+    match parsed.host() {
+        Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.octets() == [127, 0, 0, 1],
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback() && ip.segments() == [0, 0, 0, 0, 0, 0, 0, 1],
+        None => false,
+    }
+}
+
+/// Converts a relay WebSocket or HTTP(S) base URL into its corresponding HTTP(S)
+/// origin for signed REST calls such as `GET /v1/identity/revocations`.
+/// Non-loopback endpoints must use TLS (`wss` or `https`).
+pub fn relay_http_base_url(relay_ws_url: &str) -> Result<String, String> {
+    let mut parsed = url::Url::parse(relay_ws_url.trim())
+        .map_err(|e| format!("invalid relay url {relay_ws_url:?}: {e}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("relay url must not contain embedded credentials".to_string());
+    }
+    if parsed.host().is_none() {
+        return Err("relay url is missing a host".to_string());
+    }
+    match parsed.scheme() {
+        "wss" => {
+            parsed
+                .set_scheme("https")
+                .map_err(|_| "failed converting wss scheme to https".to_string())?;
+        }
+        "ws" => {
+            if !is_loopback_relay_host(&parsed) {
+                return Err(
+                    "cleartext ws scheme relay url is only permitted for loopback hosts (127.0.0.1, localhost, [::1])"
+                        .to_string(),
+                );
+            }
+            parsed
+                .set_scheme("http")
+                .map_err(|_| "failed converting ws scheme to http".to_string())?;
+        }
+        "https" => {}
+        "http" => {
+            if !is_loopback_relay_host(&parsed) {
+                return Err(
+                    "cleartext http scheme relay url is only permitted for loopback hosts (127.0.0.1, localhost, [::1])"
+                        .to_string(),
+                );
+            }
+        }
+        other => {
+            return Err(format!("unsupported relay scheme {other:?}"));
+        }
+    }
+    if parsed.path().ends_with("/v1/tunnel/ws") {
+        let trimmed = parsed.path().trim_end_matches("/v1/tunnel/ws").to_string();
+        parsed.set_path(&trimmed);
+    }
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    Ok(parsed.as_str().trim_end_matches('/').to_string())
+}
+
+fn revocation_http_client() -> Result<reqwest::Client, String> {
+    let tls = crate::remote::tunnel::relay_tls_client_config()
+        .map_err(|e| format!("relay tls config: {e}"))?;
+    reqwest::Client::builder()
+        .use_preconfigured_tls(rustls::ClientConfig::clone(&tls))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("build http client: {e}"))
+}
+
+/// Fetches the Account `IdentityKey`-signed [`SignedRevocationList`] from the
+/// relay's `GET /v1/identity/revocations` endpoint using Ed25519 device request
+/// signing (`sign_relay_request`).
+pub async fn fetch_revocation_list_from_relay(
+    relay_ws_url: &str,
+    host_device_id: &str,
+    host_ed25519_seed: &[u8; 32],
+) -> Result<SignedRevocationList, String> {
+    let http_base = relay_http_base_url(relay_ws_url)?;
+    let path = "/v1/identity/revocations";
+    let full_url = format!("{http_base}{path}");
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let headers = waylode_protocol::crypto::sign_relay_request(
+        host_device_id,
+        host_ed25519_seed,
+        "GET",
+        path,
+        now_ms,
+        &[],
+    )
+    .map_err(|e| format!("sign GET {path}: {e}"))?;
+
+    let client = revocation_http_client()?;
+    let mut req = client.get(&full_url);
+    for (name, value) in headers.pairs() {
+        req = req.header(name, value);
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("GET {full_url} failed: {e}"))?;
+    let status = resp.status();
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("read GET {full_url} body: {e}"))?;
+    if !status.is_success() {
+        let preview = String::from_utf8_lossy(&bytes);
+        return Err(format!(
+            "GET {path} returned HTTP {}: {}",
+            status.as_u16(),
+            preview.trim()
+        ));
+    }
+    serde_json::from_slice::<SignedRevocationList>(&bytes)
+        .map_err(|e| format!("decode SignedRevocationList from {path}: {e}"))
 }

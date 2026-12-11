@@ -657,6 +657,38 @@ pub enum ControlPlaneEvent {
         /// Signed revocation list.
         list: SignedRevocationList,
     },
+    /// Request a co-signed `DeviceCertificate` v2 renewal (`< 7 days` remaining) over the Noise tunnel.
+    CertRenewReq {
+        /// Client-generated correlation identifier.
+        request_id: String,
+        /// Target device identifier (must match the authenticated tunnel peer).
+        device_id: String,
+    },
+    /// Response to [`ControlPlaneEvent::CertRenewReq`] carrying the co-signed certificate and
+    /// `POST /v1/devices/me/cert-renew` proof, or a fail-closed refusal reason.
+    CertRenewResp {
+        /// Echoed correlation identifier.
+        request_id: String,
+        /// Target device identifier.
+        device_id: String,
+        /// True when the host verified SRL freshness and co-signed the renewed certificate.
+        ok: bool,
+        /// Standard base64-encoded JSON bytes of the renewed `DeviceCertificate` v2.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        certificate_b64: Option<String>,
+        /// Unix epoch seconds (`created_at`) matching the renewed certificate & proof.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        issued_at: Option<i64>,
+        /// Unix epoch seconds (`expires_at`) matching the renewed certificate & proof.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at: Option<i64>,
+        /// IdentityKey Ed25519 signature over `cert_renew_signing_bytes`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        identity_sig_b64: Option<String>,
+        /// Optional refusal reason when `ok == false`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
     /// Application-level keepalive ping.
     Ping {
         /// Monotonic ping nonce/timestamp in ms.

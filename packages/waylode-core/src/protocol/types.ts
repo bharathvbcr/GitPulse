@@ -384,6 +384,22 @@ export type ControlPlaneEvent =
       list: SignedRevocationList;
     }
   | {
+      type: "cert_renew_req";
+      request_id: string;
+      device_id: string;
+    }
+  | {
+      type: "cert_renew_resp";
+      request_id: string;
+      device_id: string;
+      ok: boolean;
+      certificate_b64?: string;
+      issued_at?: number;
+      expires_at?: number;
+      identity_sig_b64?: string;
+      error?: string;
+    }
+  | {
       type: "ping";
       ts_ms: number;
     }

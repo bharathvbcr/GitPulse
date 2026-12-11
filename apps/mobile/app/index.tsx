@@ -27,8 +27,22 @@ const FILTERS: ReadonlyArray<{ id: InboxFilter; label: string }> = [
 
 export default function UnifiedInboxScreen() {
   const router = useRouter();
-  const { state, dismissBanner, resyncNow } = useControlPlane();
+  const {
+    state,
+    certRenewalStatus,
+    certRenewalError,
+    certDaysRemaining,
+    certRenewalDismissed,
+    pairedHostLabel,
+    dismissCertRenewalBanner,
+    dismissBanner,
+    resyncNow,
+  } = useControlPlane();
   const [filter, setFilter] = useState<InboxFilter>("all");
+
+  const showRenewalBanner =
+    !certRenewalDismissed &&
+    (certRenewalStatus === "renewing" || certRenewalStatus === "failed");
 
   const filteredSessions = useMemo<readonly SessionSnapshot[]>(() => {
     if (filter === "all" || filter === "gaps") return state.sessions;
@@ -69,7 +83,33 @@ export default function UnifiedInboxScreen() {
         </View>
       </View>
 
-      {/* Banners (not_applied late decisions, steering_expired, cursor_gap, revoked) */}
+      {/* Pre-expiry automatic renewal status banner (matches Stitch Unified Inbox design) */}
+      {showRenewalBanner && (
+        <View style={[styles.banner, styles.bannerWarn]}>
+          <View style={styles.bannerHeader}>
+            <Text style={[styles.bannerTitle, styles.bannerTitleWarn]}>
+              {certRenewalStatus === "renewing"
+                ? "Certificate Renewing Automatically"
+                : "Certificate Renewal Failed"}
+            </Text>
+            <Pressable onPress={dismissCertRenewalBanner}>
+              <Text style={styles.dismiss}>Dismiss</Text>
+            </Pressable>
+          </View>
+          <Text style={styles.bannerMsg}>
+            {certRenewalStatus === "renewing"
+              ? `Device certificate expires in ${certDaysRemaining ?? "<7"}d. Co-signing a fresh 30-day certificate over the encrypted tunnel${pairedHostLabel ? ` with desktop host ${pairedHostLabel}` : ""}.`
+              : `Automatic renewal did not complete${certRenewalError ? ` (${certRenewalError})` : ""}. Open Pair / Devices to check status or re-pair.`}
+          </Text>
+          <View style={styles.bannerFooter}>
+            <Pressable onPress={() => router.push("/pair")}>
+              <Text style={styles.bannerActionWarn}>View Devices ›</Text>
+            </Pressable>
+          </View>
+        </View>
+      )}
+
+      {/* Banners (not_applied late decisions, steering_expired, cursor_gap, cert_expired, revoked) */}
       {state.banners.map((banner) => (
         <View
           key={banner.id}
@@ -89,6 +129,16 @@ export default function UnifiedInboxScreen() {
             </Pressable>
           </View>
           <Text style={styles.bannerMsg}>{banner.message}</Text>
+          {banner.kind === "cert_expired" && (
+            <View style={styles.bannerFooter}>
+              <Pressable
+                style={styles.bannerActionBtn}
+                onPress={() => router.push("/pair")}
+              >
+                <Text style={styles.bannerActionBtnText}>Open Pair / Devices ›</Text>
+              </Pressable>
+            </View>
+          )}
         </View>
       ))}
 
@@ -249,8 +299,18 @@ const styles = StyleSheet.create({
   bannerInfo: { backgroundColor: colors.infoBg, borderColor: colors.info },
   bannerHeader: { flexDirection: "row", justifyContent: "space-between", marginBottom: 4 },
   bannerTitle: { color: colors.text, fontWeight: "800", fontSize: 13 },
+  bannerTitleWarn: { color: colors.warning },
   dismiss: { color: colors.textMuted, fontSize: 12 },
   bannerMsg: { color: colors.text, fontSize: 12, lineHeight: 17 },
+  bannerFooter: { flexDirection: "row", justifyContent: "flex-end", marginTop: spacing.xs + 2 },
+  bannerActionWarn: { color: colors.warning, fontWeight: "700", fontSize: 12 },
+  bannerActionBtn: {
+    backgroundColor: colors.danger,
+    borderRadius: radii.sm,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.xs + 2,
+  },
+  bannerActionBtnText: { color: colors.text, fontWeight: "700", fontSize: 12 },
   section: { marginTop: spacing.md },
   sectionTitle: {
     fontSize: 12,

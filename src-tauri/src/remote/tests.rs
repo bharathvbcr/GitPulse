@@ -1891,3 +1891,313 @@ fn approval_state_write_does_not_follow_a_planted_temp_symlink_and_is_private() 
     assert_eq!(mode(dir.path()), 0o700);
     assert!(!tmp.exists(), "the temp name is gone after the rename");
 }
+
+async fn spawn_mock_srl_server(
+    status_line: &'static str,
+    body: String,
+) -> (String, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback mock srl server");
+    let addr = listener.local_addr().expect("local addr");
+    let handle = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut req_buf = [0u8; 4096];
+            let _ = stream.read(&mut req_buf).await;
+            let resp = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+    (format!("http://{addr}"), handle)
+}
+
+#[tokio::test]
+async fn execute_cert_renew_co_signs_30_day_cert_and_proof_on_fresh_srl() {
+    use super::{execute_cert_renew_request, CertRenewExecutorContext, DeviceCertRegistry};
+    use waylode_protocol::crypto::{verify_cert_renew_proof, verify_device_certificate};
+    use waylode_protocol::wire::MAX_CERT_TTL_SECS;
+    use zeroize::Zeroizing;
+
+    let now = now_secs();
+    let id_seed = [0x11u8; 32];
+    let id_pub = ed25519_public_from_secret(&id_seed);
+    let host_seed = [0x22u8; 32];
+    let mob_ed_pub = ed25519_public_from_secret(&[0x33u8; 32]);
+    let mob_x_pub = x25519_public_from_secret(&[0x44u8; 32]);
+
+    let expiring_cert = issue_device_certificate(
+        &id_seed,
+        "mob-iphone-1",
+        DeviceKind::Mobile,
+        "iPhone 16 Pro",
+        &mob_ed_pub,
+        &mob_x_pub,
+        None,
+        now - 25 * 86_400,
+        now + 4 * 86_400,
+    )
+    .expect("issue expiring cert");
+
+    let fresh_srl = issue_revocation_list(&id_seed, 2, now - 60, now + 3600, vec![]).unwrap();
+    let (relay_url, server_handle) =
+        spawn_mock_srl_server("200 OK", serde_json::to_string(&fresh_srl).unwrap()).await;
+
+    let rev_cache = Arc::new(Mutex::new(RevocationCache::new(
+        id_pub,
+        Duration::from_secs(900),
+    )));
+    let device_certs = Arc::new(DeviceCertRegistry::new());
+    device_certs.register(expiring_cert, "ios", now - 60);
+
+    let ctx = CertRenewExecutorContext {
+        relay_url,
+        host_device_id: "host-mac-1".into(),
+        host_ed25519_seed: Zeroizing::new(host_seed),
+        rev_cache: Arc::clone(&rev_cache),
+        device_certs: Arc::clone(&device_certs),
+        identity_seed_provider: Arc::new(move || Ok(Zeroizing::new(id_seed))),
+        trust_anchor: Some(Arc::new(InMemoryTrustAnchor::unlocked(
+            id_pub,
+            host_seed,
+            [0x55u8; 32],
+        ))),
+    };
+
+    let resp = execute_cert_renew_request(&ctx, None, "mob-iphone-1", "req-renew-1").await;
+    let _ = server_handle.await;
+
+    match resp {
+        ControlPlaneEvent::CertRenewResp {
+            request_id,
+            device_id,
+            ok,
+            certificate_b64,
+            issued_at,
+            expires_at,
+            identity_sig_b64,
+            error,
+        } => {
+            assert_eq!(request_id, "req-renew-1");
+            assert_eq!(device_id, "mob-iphone-1");
+            assert!(ok, "expected ok renewal, got error: {error:?}");
+            let cert_b64 = certificate_b64.expect("certificate_b64");
+            let issued = issued_at.expect("issued_at");
+            let expires = expires_at.expect("expires_at");
+            let sig_b64 = identity_sig_b64.expect("identity_sig_b64");
+            assert_eq!(expires - issued, MAX_CERT_TTL_SECS);
+
+            let cert_bytes = base64::engine::general_purpose::STANDARD
+                .decode(&cert_b64)
+                .expect("decode cert b64");
+            verify_cert_renew_proof(
+                &id_pub,
+                "mob-iphone-1",
+                &cert_bytes,
+                issued,
+                expires,
+                &sig_b64,
+            )
+            .expect("cert renew proof must verify");
+
+            let renewed: DeviceCertificate =
+                serde_json::from_slice(&cert_bytes).expect("parse renewed cert");
+            let rev = rev_cache.lock().unwrap();
+            let policy = rev.enforced_policy(issued).unwrap();
+            verify_device_certificate(&renewed, &id_pub, policy, issued)
+                .expect("renewed cert must verify");
+
+            let stored = device_certs
+                .get_record("mob-iphone-1")
+                .expect("stored cert");
+            assert_eq!(stored.cert.expires_at, expires);
+        }
+        other => panic!("expected CertRenewResp, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn execute_cert_renew_refuses_revoked_device_and_removes_stored_cert() {
+    use super::{execute_cert_renew_request, CertRenewExecutorContext, DeviceCertRegistry};
+    use zeroize::Zeroizing;
+
+    let now = now_secs();
+    let id_seed = [0x12u8; 32];
+    let id_pub = ed25519_public_from_secret(&id_seed);
+    let host_seed = [0x23u8; 32];
+    let mob_ed_pub = ed25519_public_from_secret(&[0x34u8; 32]);
+    let mob_x_pub = x25519_public_from_secret(&[0x45u8; 32]);
+
+    let cert = issue_device_certificate(
+        &id_seed,
+        "mob-revoked-1",
+        DeviceKind::Mobile,
+        "Revoked Phone",
+        &mob_ed_pub,
+        &mob_x_pub,
+        None,
+        now - 10 * 86_400,
+        now + 5 * 86_400,
+    )
+    .unwrap();
+
+    let revoked_srl = issue_revocation_list(
+        &id_seed,
+        3,
+        now - 30,
+        now + 3600,
+        vec!["mob-revoked-1".into()],
+    )
+    .unwrap();
+    let (relay_url, server_handle) =
+        spawn_mock_srl_server("200 OK", serde_json::to_string(&revoked_srl).unwrap()).await;
+
+    let rev_cache = Arc::new(Mutex::new(RevocationCache::new(
+        id_pub,
+        Duration::from_secs(900),
+    )));
+    let device_certs = Arc::new(DeviceCertRegistry::new());
+    device_certs.register(cert, "ios", now - 60);
+
+    let ctx = CertRenewExecutorContext {
+        relay_url,
+        host_device_id: "host-mac-1".into(),
+        host_ed25519_seed: Zeroizing::new(host_seed),
+        rev_cache,
+        device_certs: Arc::clone(&device_certs),
+        identity_seed_provider: Arc::new(move || Ok(Zeroizing::new(id_seed))),
+        trust_anchor: None,
+    };
+
+    let resp = execute_cert_renew_request(&ctx, None, "mob-revoked-1", "req-revoked").await;
+    let _ = server_handle.await;
+
+    match resp {
+        ControlPlaneEvent::CertRenewResp { ok, error, .. } => {
+            assert!(!ok);
+            assert_eq!(error.as_deref(), Some("device_revoked"));
+            assert!(
+                device_certs.get_record("mob-revoked-1").is_none(),
+                "revoked device cert must be purged from DeviceCertRegistry"
+            );
+        }
+        other => panic!("expected CertRenewResp, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn execute_cert_renew_fails_closed_on_locked_keychain_stale_srl_or_missing_identity_key() {
+    use super::{execute_cert_renew_request, CertRenewExecutorContext, DeviceCertRegistry};
+    use zeroize::Zeroizing;
+
+    let now = now_secs();
+    let id_seed = [0x13u8; 32];
+    let id_pub = ed25519_public_from_secret(&id_seed);
+    let host_seed = [0x24u8; 32];
+    let mob_ed_pub = ed25519_public_from_secret(&[0x35u8; 32]);
+    let mob_x_pub = x25519_public_from_secret(&[0x46u8; 32]);
+
+    let cert = issue_device_certificate(
+        &id_seed,
+        "mob-2",
+        DeviceKind::Mobile,
+        "Pixel",
+        &mob_ed_pub,
+        &mob_x_pub,
+        None,
+        now - 24 * 86_400,
+        now + 4 * 86_400,
+    )
+    .unwrap();
+
+    // 1. Locked PlatformTrustAnchor keychain must fail closed before any network call.
+    let device_certs = Arc::new(DeviceCertRegistry::new());
+    device_certs.register(cert.clone(), "android", now - 60);
+    let locked_ctx = CertRenewExecutorContext {
+        relay_url: "http://127.0.0.1:1".into(),
+        host_device_id: "host-mac-1".into(),
+        host_ed25519_seed: Zeroizing::new(host_seed),
+        rev_cache: Arc::new(Mutex::new(RevocationCache::new(
+            id_pub,
+            Duration::from_secs(900),
+        ))),
+        device_certs: Arc::clone(&device_certs),
+        identity_seed_provider: Arc::new(move || Ok(Zeroizing::new(id_seed))),
+        trust_anchor: Some(Arc::new(InMemoryTrustAnchor::locked("screen locked"))),
+    };
+    let locked_resp = execute_cert_renew_request(&locked_ctx, None, "mob-2", "req-locked").await;
+    match locked_resp {
+        ControlPlaneEvent::CertRenewResp { ok, error, .. } => {
+            assert!(!ok);
+            assert!(
+                error.as_deref().unwrap_or("").contains("keychain_locked"),
+                "expected keychain_locked refusal, got {error:?}"
+            );
+        }
+        other => panic!("expected CertRenewResp, got {other:?}"),
+    }
+
+    // 2. Expired / stale SRL from relay must fail closed.
+    let expired_srl = issue_revocation_list(&id_seed, 1, now - 7200, now - 60, vec![]).unwrap();
+    let (stale_url, stale_handle) =
+        spawn_mock_srl_server("200 OK", serde_json::to_string(&expired_srl).unwrap()).await;
+    let stale_ctx = CertRenewExecutorContext {
+        relay_url: stale_url,
+        host_device_id: "host-mac-1".into(),
+        host_ed25519_seed: Zeroizing::new(host_seed),
+        rev_cache: Arc::new(Mutex::new(RevocationCache::new(
+            id_pub,
+            Duration::from_secs(900),
+        ))),
+        device_certs: Arc::clone(&device_certs),
+        identity_seed_provider: Arc::new(move || Ok(Zeroizing::new(id_seed))),
+        trust_anchor: None,
+    };
+    let stale_resp = execute_cert_renew_request(&stale_ctx, None, "mob-2", "req-stale").await;
+    let _ = stale_handle.await;
+    match stale_resp {
+        ControlPlaneEvent::CertRenewResp { ok, error, .. } => {
+            assert!(!ok);
+            assert!(
+                error
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("revocation_list_rejected"),
+                "expected revocation_list_rejected refusal, got {error:?}"
+            );
+        }
+        other => panic!("expected CertRenewResp, got {other:?}"),
+    }
+
+    // 3. Unavailable IdentityKey seed must fail closed.
+    let fresh_srl = issue_revocation_list(&id_seed, 2, now - 60, now + 3600, vec![]).unwrap();
+    let (ok_url, ok_handle) =
+        spawn_mock_srl_server("200 OK", serde_json::to_string(&fresh_srl).unwrap()).await;
+    let missing_key_ctx = CertRenewExecutorContext {
+        relay_url: ok_url,
+        host_device_id: "host-mac-1".into(),
+        host_ed25519_seed: Zeroizing::new(host_seed),
+        rev_cache: Arc::new(Mutex::new(RevocationCache::new(
+            id_pub,
+            Duration::from_secs(900),
+        ))),
+        device_certs,
+        identity_seed_provider: Arc::new(|| Err("identity_key_unavailable".into())),
+        trust_anchor: None,
+    };
+    let missing_resp =
+        execute_cert_renew_request(&missing_key_ctx, None, "mob-2", "req-no-key").await;
+    let _ = ok_handle.await;
+    match missing_resp {
+        ControlPlaneEvent::CertRenewResp { ok, error, .. } => {
+            assert!(!ok);
+            assert_eq!(error.as_deref(), Some("identity_key_unavailable"));
+        }
+        other => panic!("expected CertRenewResp, got {other:?}"),
+    }
+}
