@@ -50,6 +50,8 @@
     stepReviewQueue,
   } from "../worktrees/reviewQueue";
   import type { WorktreeMergeBatchResult } from "../workbench/attemptWorktree";
+  import { requestOpenProposal } from "../forge/delivery";
+  import { openConflicts } from "../ui/workConflicts";
   import { openExternal } from "../desktop/openExternal";
   import { isSurfaceShortcutEligible } from "../ui/shortcutGuards";
   import { KEYMAP_ACTION_EVENT, keymapStore } from "../stores/keymapStore";
@@ -926,6 +928,12 @@
     }
   }
 
+  function inspectConflictProposal(proposalRef: string) {
+    requestOpenProposal(proposalRef);
+    openConflicts();
+    repoStore.setActiveTab("work");
+  }
+
   let wtBracketPrefix: "[" | "]" | null = null;
   let wtBracketTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -1191,13 +1199,39 @@
         {/if}
       {/if}
       {#if batchResult}
-        <div class="space-y-0.5 mt-1 pt-1" data-testid="worktrees-land-queue-result">
+        <div class="space-y-1 mt-1 pt-1" data-testid="worktrees-land-queue-result">
           {#each batchResult.outcomes as out (out.branch)}
-            <div class="flex items-center justify-between gap-1 font-mono">
-              <span class="truncate">{out.branch}</span>
-              <span class={out.ok ? "text-ok" : "text-danger"}>
-                {out.ok ? (out.already_landed ? "already landed" : "landed") : out.error_code ?? "held"}
-              </span>
+            <div class="flex flex-col gap-0.5 font-mono">
+              <div class="flex items-center justify-between gap-1">
+                <span class="truncate">{out.branch}</span>
+                <span class={out.ok ? "text-ok" : "text-danger"}>
+                  {out.ok ? (out.already_landed ? "already landed" : "landed") : out.error_code ?? "held"}
+                </span>
+              </div>
+              {#if out.green_ref_note}
+                <div class="text-micro text-textMuted truncate" title={out.green_ref_note}>
+                  {out.green_ref_note}
+                </div>
+              {/if}
+              {#if out.would_refuse}
+                <div class="text-micro text-warn truncate" title={out.would_refuse}>
+                  Unverified: {out.would_refuse}
+                </div>
+              {/if}
+              {#if out.proposal_ref}
+                <div class="flex items-center justify-between gap-1.5 text-micro">
+                  <span class="text-textMuted truncate" title={out.proposal_ref}>{out.proposal_ref}</span>
+                  <button
+                    type="button"
+                    class="gp-btn shrink-0"
+                    data-size="sm"
+                    data-testid="worktrees-inspect-proposal-btn"
+                    onclick={() => out.proposal_ref && inspectConflictProposal(out.proposal_ref)}
+                  >
+                    Inspect proposal
+                  </button>
+                </div>
+              {/if}
             </div>
           {/each}
         </div>

@@ -401,6 +401,8 @@ export interface WorktreeMergeBatchOutcome {
   green_ref_note: string | null;
   /** Set when the landing ran no verification and would be refused once landing fails closed. */
   would_refuse?: string | null;
+  /** ODB conflict proposal ref written under `refs/gitpulse/proposals/...` when a lane conflicted. */
+  proposal_ref?: string | null;
   worktree_removed: boolean;
   removal_error: string | null;
   branch_deleted: boolean;

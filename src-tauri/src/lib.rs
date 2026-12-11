@@ -40,6 +40,7 @@ pub mod docs;
 pub mod engine;
 pub mod env_compat;
 pub mod firebase;
+pub mod forge;
 mod fs_entry;
 pub mod github;
 pub mod grants;
@@ -749,6 +750,12 @@ pub fn run() {
             cmd_preview_conflict,
             cmd_load_conflict_proposal,
             cmd_build_resolved_proposal_tree,
+            cmd_verify_conflict_proposal,
+            cmd_land_conflict_proposal,
+            cmd_drop_conflict_proposal,
+            cmd_delivery_status,
+            cmd_delivery_plan,
+            cmd_delivery_apply,
             cmd_detect_language,
             cmd_get_file_blame,
             cmd_list_repo_files,

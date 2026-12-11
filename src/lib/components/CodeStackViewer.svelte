@@ -58,6 +58,13 @@
   import EmptyState from "./EmptyState.svelte";
   import Skeleton from "./Skeleton.svelte";
   import PageBody from "./PageBody.svelte";
+  import DeliveryTransactionBar from "./DeliveryTransactionBar.svelte";
+  import {
+    applyDeliveryTransaction,
+    fetchDeliveryStatus,
+    planDeliveryTransaction,
+    type DeliveryTransaction,
+  } from "../forge/delivery";
 
   /**
    * The stacked-branch page.
@@ -90,6 +97,11 @@
   let restackingKey = $state<string | null>(null);
   let inflight: AsyncGuard | null = null;
   let restackGuard: AsyncGuard | null = null;
+  let deliveryTx = $state<DeliveryTransaction | null>(null);
+  let deliveryLoading = $state(false);
+  let deliveryApplying = $state(false);
+  let deliveryError = $state<string | null>(null);
+  let deliveryNotice = $state<string | null>(null);
 
   const stackNodes = $derived<StackedBranchNode[]>(payload?.nodes ?? []);
   const stackBreadcrumb = $derived(payload?.breadcrumb ?? null);
@@ -176,7 +188,7 @@
     submitNotice = null;
     let createdCount = 0;
     let pushedCount = 0;
-    const manualBaseUpdates: string[] = [];
+    let retargetedCount = 0;
 
     try {
       for (const item of plan.items) {
@@ -215,9 +227,22 @@
           });
           createdCount += 1;
         } else if (item.action === "update_base" && item.existingPr) {
-          manualBaseUpdates.push(
-            `gh pr edit ${item.existingPr.number} --base ${item.baseBranch}`,
-          );
+          submitProgress = `Retargeting PR #${item.existingPr.number} → ${item.baseBranch}…`;
+          const action: PrAction = {
+            kind: "update_base",
+            number: item.existingPr.number,
+            base: item.baseBranch,
+          };
+          const res: Guarded<string> = await invoke("cmd_github_pr_action", { repoPath, action });
+          harnessStore.recordVerdict(res.policy, repoPath);
+          harnessStore.recordAction({
+            repoPath,
+            kind: "pr-retarget",
+            label: `pr retarget #${item.existingPr.number} -> ${item.baseBranch}`,
+            ok: true,
+            verdict: res.policy,
+          });
+          retargetedCount += 1;
         }
       }
       invalidateGitHubContext(repoPath);
@@ -226,9 +251,7 @@
       const summary = [
         pushedCount > 0 ? `Pushed ${pushedCount} branch(es)` : null,
         createdCount > 0 ? `Created ${createdCount} chained PR(s)` : null,
-        manualBaseUpdates.length > 0
-          ? `Retarget existing PR bases with: ${manualBaseUpdates.join(" && ")}`
-          : null,
+        retargetedCount > 0 ? `Retargeted ${retargetedCount} PR base(s)` : null,
       ]
         .filter(Boolean)
         .join(" · ");
@@ -263,6 +286,7 @@
       loadError = null;
       payload = next;
       stackCache.set(path, next);
+      void loadDeliveryTransaction(path);
     } catch (err) {
       // An IPC failure must not pose as "no stacked branches": keep any last
       // good nodes and surface why the fetch failed, with a retry.
@@ -285,6 +309,54 @@
    * exactly — and does, rather than reporting a partial cascade as a failure
    * that touched nothing.
    */
+  async function loadDeliveryTransaction(repoPath?: string) {
+    const path = repoPath ?? $repoStore.currentPath;
+    if (!path) return;
+    deliveryLoading = true;
+    deliveryError = null;
+    try {
+      deliveryTx = await fetchDeliveryStatus(path);
+    } catch (err) {
+      deliveryError = reportPanelError("stack", err);
+    } finally {
+      deliveryLoading = false;
+    }
+  }
+
+  async function resumeDeliveryTransaction() {
+    const path = $repoStore.currentPath;
+    if (!path || deliveryApplying) return;
+    deliveryApplying = true;
+    deliveryError = null;
+    deliveryNotice = null;
+    try {
+      if (!deliveryTx) {
+        deliveryTx = await planDeliveryTransaction(path, {
+          targetBranch: stackDefaultBranch,
+        });
+      }
+      const outcome = await applyDeliveryTransaction(path, {
+        forceWithLease: true,
+        policyAllowsAutoLand: false,
+      });
+      deliveryTx = outcome.transaction;
+      harnessStore.recordVerdict(outcome.policy, path);
+      if (outcome.steps_executed.length > 0) {
+        deliveryNotice = `Completed step(s) ${outcome.steps_executed.join(", ")}.`;
+      } else if (outcome.transaction.last_error) {
+        deliveryNotice = outcome.transaction.last_error;
+      } else {
+        deliveryNotice = "Delivery transaction is already reconciled.";
+      }
+      await repoStore.refresh();
+      await loadStack(path);
+    } catch (err) {
+      deliveryError = reportPanelError("stack", err);
+    } finally {
+      deliveryApplying = false;
+    }
+  }
+
   async function checkout(branch: string) {
     const outcome = await repoStore.checkoutBranch(branch);
     reportFailure(outcome, `Couldn't check out ${branch}`);
@@ -477,6 +549,18 @@
       <RefreshCw size={13} class="animate-spin shrink-0 text-accent" />
       <span>Updating stack — {restackProgress}</span>
     </div>
+  {/if}
+
+  {#if deliveryTx || deliveryError}
+    <DeliveryTransactionBar
+      transaction={deliveryTx}
+      loading={deliveryLoading}
+      applying={deliveryApplying}
+      error={deliveryError}
+      notice={deliveryNotice}
+      onRefresh={() => void loadDeliveryTransaction()}
+      onResume={() => void resumeDeliveryTransaction()}
+    />
   {/if}
 
   {#if restackError}
@@ -722,15 +806,17 @@
                   bind:value={stackPrTitles[item.branch]}
                 />
               {:else if item.action === "update_base" && item.existingPr}
-                <div class="flex items-center gap-2 text-micro text-textMuted font-mono">
-                  <span class="truncate">gh pr edit {item.existingPr.number} --base {item.baseBranch}</span>
+                <div class="flex items-center justify-between gap-2 text-micro text-textMuted font-mono">
+                  <span class="truncate">
+                    Policy-gated base retarget: #{item.existingPr.number} → {item.baseBranch}
+                  </span>
                   <button
                     type="button"
                     class="gp-btn shrink-0"
                     data-size="sm"
                     onclick={() => void copyText(`gh pr edit ${item.existingPr?.number} --base ${item.baseBranch}`)}
                   >
-                    Copy cmd
+                    Copy CLI
                   </button>
                 </div>
               {/if}

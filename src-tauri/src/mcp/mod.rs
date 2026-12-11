@@ -2281,18 +2281,87 @@ tool_args! {
     }
 }
 
-const LAND_PROPOSAL_ACTIONS: &[&str] = &["list", "read", "decide", "drop"];
-const LAND_PROPOSAL_ORIGINS: &[&str] = &["human", "model", "cache"];
+const LAND_PROPOSAL_ACTIONS: &[&str] = &[
+    "list", "read", "decide", "resolve", "verify", "land", "drop",
+];
+const LAND_PROPOSAL_ORIGINS: &[&str] = &["human", "model", "cache", "rule"];
+const FORGE_PR_ACTIONS: &[&str] = &["list", "view", "create", "retarget", "review", "merge"];
+const FORGE_REVIEW_VERDICTS: &[&str] = &["approve", "request_changes", "comment"];
+const FORGE_MERGE_METHODS: &[&str] = &["merge", "squash", "rebase"];
+
+tool_args! {
+    struct ForgePrsArgs {
+        repo_path: String = repo_spec(),
+        action: String = Spec::one_of(
+            "Action to perform: 'list', 'view', 'create', 'retarget', 'review', or 'merge'",
+            FORGE_PR_ACTIONS,
+        ),
+        number: Option<u64> = Spec::int(
+            "Pull request number (required for view, retarget, review, merge)",
+            1,
+            i64::MAX as u64,
+        ),
+        title: Option<String> = Spec::bytes("Pull request title for action 'create'", 1, 256),
+        body: Option<String> = Spec::bytes("Pull request or review body", 0, 16384),
+        base: Option<String> = Spec::bytes("Target base branch for action 'create' or 'retarget'", 1, 256),
+        head: Option<String> = Spec::bytes("Head branch for action 'create' (defaults to current branch)", 1, 256),
+        draft: Option<bool> = Spec::flag("Create pull request as draft (default false)"),
+        verdict: Option<String> = Spec::one_of("Review verdict for action 'review'", FORGE_REVIEW_VERDICTS),
+        method: Option<String> = Spec::one_of("Merge method for action 'merge' (default 'squash')", FORGE_MERGE_METHODS),
+        delete_branch: Option<bool> = Spec::flag("Delete remote branch on merge (default false)"),
+        head_oid: Option<String> = Spec::bytes("Full 40/64-char head commit OID required for action 'merge'", 40, 64),
+    }
+}
+
+tool_args! {
+    struct ForgeCiArgs {
+        repo_path: String = repo_spec(),
+        branch: Option<String> = Spec::bytes("Optional branch filter for CI runs", 1, 256),
+    }
+}
+
+tool_args! {
+    struct DeliveryPlanArgs {
+        repo_path: String = repo_spec(),
+        target_branch: Option<String> = Spec::bytes("Target landing branch (defaults to main/master)", 1, 256),
+        remote: Option<String> = Spec::bytes("Git remote name (defaults to 'origin')", 1, 128),
+        branches: Option<Vec<String>> = Spec::bytes_array(
+            "Optional ordered branch list to include in the local delivery transaction",
+            64,
+            256,
+        ),
+    }
+}
+
+tool_args! {
+    struct DeliveryStatusArgs {
+        repo_path: String = repo_spec(),
+    }
+}
+
+tool_args! {
+    struct DeliveryApplyArgs {
+        repo_path: String = repo_spec(),
+        max_step: Option<u64> = Spec::int("Optional highest step number (1..=5) to execute", 1, 5),
+        force_with_lease: Option<bool> = Spec::flag("Use --force-with-lease when pushing (default true)"),
+        policy_allows_auto_land: Option<bool> = Spec::flag("Allow rule-only resolutions to land without scratch verification (default false)"),
+    }
+}
 
 tool_args! {
     struct LandProposalsArgs {
         repo_path: String = repo_spec(),
         action: String = Spec::one_of(
-            "Action to perform: 'list' proposals, 'read' a proposal package, 'decide' auto-land eligibility, or 'drop' a proposal ref via CAS",
+            "Action to perform: 'list' proposals, 'read' a proposal package, 'decide' auto-land eligibility, 'resolve' into a candidate ODB tree, 'verify' in scratch, 'land' via CAS, or 'drop' via CAS",
             LAND_PROPOSAL_ACTIONS,
         ),
         branch: Option<String> = Spec::bytes(
-            "Optional branch filter (for list) or branch name (with source_oid for read/drop)",
+            "Optional branch filter (for list) or branch name (with source_oid for read/drop, or target branch for land)",
+            1,
+            256,
+        ),
+        target_branch: Option<String> = Spec::bytes(
+            "Target branch to CAS-land onto for action 'land' (defaults to branch or main)",
             1,
             256,
         ),
@@ -2302,7 +2371,7 @@ tool_args! {
             64,
         ),
         ref_name: Option<String> = Spec::bytes(
-            "Exact proposal ref (refs/gitpulse/proposals/<hash16>/<oid>) for read/drop",
+            "Exact proposal ref (refs/gitpulse/proposals/<hash16>/<oid>) for read/decide/resolve/verify/land/drop",
             1,
             256,
         ),
@@ -2310,7 +2379,7 @@ tool_args! {
             "Include UTF-8 file contents (bounded) when action is 'read' (default false)",
         ),
         candidate_tree_oid: Option<String> = Spec::bytes(
-            "Candidate merged tree OID (40-char lowercase hex) for action 'decide'",
+            "Candidate merged tree OID (40-char lowercase hex) for actions 'decide', 'verify', or 'land'",
             1,
             64,
         ),
@@ -2320,14 +2389,19 @@ tool_args! {
             64,
         ),
         origin: Option<String> = Spec::one_of(
-            "Resolution origin for action 'decide': 'human', 'model', or 'cache'",
+            "Resolution origin for actions 'decide' or 'resolve': 'human', 'rule', 'model', or 'cache'",
             LAND_PROPOSAL_ORIGINS,
         ),
         held: Option<bool> = Spec::flag(
-            "Whether any conflicted file has a hold/disagreement for action 'decide' (default false)",
+            "Whether any conflicted file has a hold/disagreement for actions 'decide' or 'resolve' (default false)",
+        ),
+        hold_reason: Option<String> = Spec::bytes(
+            "Optional hold reason recorded when resolving a conflicted proposal as held",
+            1,
+            512,
         ),
         policy_allows_auto_land: Option<bool> = Spec::flag(
-            "Whether repository policy permits auto-landing without explicit verification for action 'decide' (default false)",
+            "Whether repository policy permits auto-landing without explicit verification for actions 'decide' or 'land' (default false)",
         ),
     }
 }
@@ -4867,6 +4941,9 @@ fn build_tools() -> Vec<Value> {
                                 "worktree_removed": { "type": "boolean" },
                                 "branch_deleted": { "type": "boolean" },
                                 "backup_ref": { "type": ["string", "null"] },
+                                "proposal_ref": { "type": ["string", "null"] },
+                                "would_refuse": { "type": ["string", "null"] },
+                                "green_ref_note": { "type": ["string", "null"] },
                                 "conflict_paths": { "type": "array", "items": { "type": "string" } },
                                 "error": { "type": ["string", "null"] }
                             },
@@ -4885,24 +4962,116 @@ fn build_tools() -> Vec<Value> {
         ),
         mutating_tool(
             "waylode_land_proposals",
-            "Inspect, evaluate, or drop ODB conflict resolution proposals",
-            "Manage ODB conflict resolution proposals under refs/gitpulse/proposals/: action 'list' lists proposals, 'read' inspects a proposal package (optionally including bounded UTF-8 blobs), 'decide' evaluates the fail-safe decide_land verification gate, and 'drop' atomically deletes a proposal ref via CAS (policy-gated)",
+            "Inspect, resolve, verify, land, or drop ODB conflict resolution proposals",
+            "Manage ODB conflict resolution proposals under refs/gitpulse/proposals/ backed by the local delivery engine and ConflictVerdictCache: 'list', 'read', 'decide', 'resolve', 'verify', 'land', and 'drop' (policy-gated)",
             LandProposalsArgs::properties(),
             &LandProposalsArgs::required(),
             json!({
                 "type": "object",
                 "properties": {
                     "ok": { "type": "boolean" },
-                    "action": { "type": "string", "enum": ["list", "read", "decide", "drop"] },
+                    "action": { "type": "string", "enum": ["list", "read", "decide", "resolve", "verify", "land", "drop"] },
                     "repo_path": { "type": "string" },
                     "proposals": { "type": "array" },
                     "total": { "type": "integer", "minimum": 0 },
                     "malformed_refs": { "type": "integer", "minimum": 0 },
                     "proposal": { "type": ["object", "null"] },
                     "decision": { "type": ["object", "null"] },
+                    "resolved": { "type": ["object", "null"] },
+                    "verification": { "type": ["object", "null"] },
+                    "landed": { "type": ["object", "null"] },
                     "dropped": { "type": ["boolean", "null"] }
                 },
                 "required": ["ok", "action", "repo_path"]
+            }),
+            false,
+        ),
+        mutating_tool(
+            "waylode_forge_prs",
+            "List, inspect, create, retarget, review, or merge pull requests via the active ForgeAdapter",
+            "Provider-agnostic pull request orchestration backed by ForgeAdapter (GitHubCliAdapter or GitPushOnlyAdapter); all mutations are policy-gated through harness::guard_command",
+            ForgePrsArgs::properties(),
+            &ForgePrsArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "action": { "type": "string" },
+                    "adapter": { "type": "string" },
+                    "repo_path": { "type": "string" },
+                    "pull_requests": { "type": "array" },
+                    "pull_request": { "type": ["object", "null"] },
+                    "output": { "type": ["string", "null"] },
+                    "argv": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["ok", "action", "adapter", "repo_path"]
+            }),
+            false,
+        ),
+        tool(
+            "waylode_forge_ci",
+            "Inspect CI workflow status via the active ForgeAdapter",
+            "Read-only CI and workflow run summary through the repository's ForgeAdapter (degrades cleanly to local_only on push-only remotes without gh)",
+            ForgeCiArgs::properties(),
+            &ForgeCiArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "repo_path": { "type": "string" },
+                    "ci": { "type": "object" }
+                },
+                "required": ["ok", "repo_path", "ci"]
+            }),
+        ),
+        mutating_tool(
+            "waylode_delivery_plan",
+            "Plan and persist a local five-step resumable delivery transaction",
+            "Inspects stacked branches, open PRs, and pending ODB conflict proposals, persisting a resumable transaction in <git-common-dir>/gitpulse/delivery-state.json",
+            DeliveryPlanArgs::properties(),
+            &DeliveryPlanArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "repo_path": { "type": "string" },
+                    "transaction": { "type": "object" }
+                },
+                "required": ["ok", "repo_path", "transaction"]
+            }),
+            false,
+        ),
+        tool(
+            "waylode_delivery_status",
+            "Inspect and reconcile the local delivery transaction state",
+            "Read-only reconciled view of <git-common-dir>/gitpulse/delivery-state.json against live Git refs, ConflictVerdictCache, and decide_land verdicts",
+            DeliveryStatusArgs::properties(),
+            &DeliveryStatusArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "repo_path": { "type": "string" },
+                    "transaction": { "type": "object" }
+                },
+                "required": ["ok", "repo_path", "transaction"]
+            }),
+        ),
+        mutating_tool(
+            "waylode_delivery_apply",
+            "Execute or resume the local delivery transaction idempotently",
+            "Runs pending or paused steps of the persisted delivery transaction (restack, force-with-lease push, PR base retargeting, scratch verification, CAS landing) with policy gating and ref reconciliation",
+            DeliveryApplyArgs::properties(),
+            &DeliveryApplyArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "repo_path": { "type": "string" },
+                    "steps_executed": { "type": "array", "items": { "type": "integer" } },
+                    "transaction": { "type": "object" }
+                },
+                "required": ["ok", "repo_path", "steps_executed", "transaction"]
             }),
             false,
         ),
@@ -5200,7 +5369,7 @@ fn discover_result(modern: bool) -> Value {
             json!({
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": capabilities(),
-                "instructions": "Waylode control plane (86 canonical tools by default: 74 waylode_* + 12 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
+                "instructions": "Waylode control plane (91 canonical tools by default: 79 waylode_* + 12 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_forge_ci, waylode_delivery_status, waylode_codeintel_*, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints/delivery (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_forge_prs, waylode_delivery_plan, waylode_delivery_apply, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, waylode_forge_prs, waylode_delivery_plan, waylode_delivery_apply, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
             }),
         ),
         DISCOVER_TTL_MS,
@@ -7255,6 +7424,11 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         "waylode_session_teardown" => handle_session_teardown(parse(name, arguments)?),
         "waylode_worktree_merge_batch" => handle_worktree_merge_batch(parse(name, arguments)?),
         "waylode_land_proposals" => handle_land_proposals(parse(name, arguments)?),
+        "waylode_forge_prs" => handle_forge_prs(parse(name, arguments)?),
+        "waylode_forge_ci" => handle_forge_ci(parse(name, arguments)?),
+        "waylode_delivery_plan" => handle_delivery_plan(parse(name, arguments)?),
+        "waylode_delivery_status" => handle_delivery_status(parse(name, arguments)?),
+        "waylode_delivery_apply" => handle_delivery_apply(parse(name, arguments)?),
         "waylode_stack_info" => handle_stack_info(parse(name, arguments)?),
         "waylode_stack_restack" => handle_stack_restack(parse(name, arguments)?),
         "waylode_checkpoint_restore" => handle_checkpoint_restore(parse(name, arguments)?),
@@ -8146,11 +8320,19 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                         "worktree_removed": worktree_removed,
                         "branch_deleted": branch_deleted,
                         "backup_ref": backup_ref,
+                        "proposal_ref": Value::Null,
+                        "would_refuse": landed.would_refuse,
+                        "green_ref_note": landed.green_ref_note,
                         "conflict_paths": [],
                         "error": note,
                     })
                 }
-                Err(crate::engine::land_queue::LandError::Conflict { message, paths, .. }) => {
+                Err(crate::engine::land_queue::LandError::Conflict {
+                    message,
+                    paths,
+                    proposal_ref,
+                    ..
+                }) => {
                     json!({
                         "branch": branch,
                         "status": "conflict",
@@ -8161,6 +8343,9 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                         "worktree_removed": false,
                         "branch_deleted": false,
                         "backup_ref": Value::Null,
+                        "proposal_ref": proposal_ref,
+                        "would_refuse": Value::Null,
+                        "green_ref_note": Value::Null,
                         "conflict_paths": paths,
                         "error": message,
                     })
@@ -8194,6 +8379,9 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                         "worktree_removed": false,
                         "branch_deleted": false,
                         "backup_ref": Value::Null,
+                        "proposal_ref": Value::Null,
+                        "would_refuse": Value::Null,
+                        "green_ref_note": Value::Null,
                         "conflict_paths": [],
                         "error": err.to_string(),
                     })
@@ -8294,10 +8482,43 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
             }))
         }
         "decide" => {
+            let verify_required = !a.policy_allows_auto_land.unwrap_or(false);
+            if let Some(ref ref_name) = a.ref_name {
+                let tx = crate::forge::delivery::status_delivery(&a.repo_path)
+                    .map_err(CommandError::into_message)?;
+                if let Some(mut proposal) = tx
+                    .proposals
+                    .iter()
+                    .find(|p| p.proposal_ref == *ref_name)
+                    .cloned()
+                {
+                    if let Some(ref cand) = a.candidate_tree_oid {
+                        proposal.candidate_tree_oid = Some(cand.clone());
+                    }
+                    if let Some(ref ver) = a.verified_tree_oid {
+                        proposal.verified_tree_oid = Some(ver.clone());
+                    }
+                    let mut cache = tx.verdict_cache.clone();
+                    if let Some(ref ver) = a.verified_tree_oid {
+                        let _ = cache.mark_verified_tree(ver);
+                    }
+                    let decision = crate::forge::delivery::evaluate_proposal_land_decision(
+                        &cache,
+                        &proposal,
+                        verify_required,
+                    );
+                    return Ok(json!({
+                        "ok": true,
+                        "action": "decide",
+                        "repo_path": a.repo_path,
+                        "decision": decision,
+                    }));
+                }
+            }
             let candidate = a
                 .candidate_tree_oid
                 .as_deref()
-                .ok_or("action 'decide' requires candidate_tree_oid")?;
+                .ok_or("action 'decide' requires ref_name or candidate_tree_oid")?;
             let origin = a.origin.as_deref().unwrap_or("model");
             let dummy_key = lp::ConflictFileKey::new(
                 "proposal",
@@ -8310,9 +8531,13 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
             );
             let verdict = if a.held.unwrap_or(false) {
                 let mut v = lp::FileResolutionVerdict::proposed_by_model(dummy_key, None, None);
-                v.hold_reason = Some("held for manual review".to_string());
+                v.hold_reason = Some(
+                    a.hold_reason
+                        .clone()
+                        .unwrap_or_else(|| "held for manual review".to_string()),
+                );
                 v
-            } else if matches!(origin, "human" | "cache") {
+            } else if matches!(origin, "human" | "cache" | "rule") {
                 lp::FileResolutionVerdict::resolved_by_rule(dummy_key, None, None)
             } else {
                 lp::FileResolutionVerdict::proposed_by_model(dummy_key, None, None)
@@ -8324,7 +8549,7 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
                 answer: Some(&answer),
                 candidate_tree_oid: candidate,
                 verified_tree_oid: a.verified_tree_oid.as_deref(),
-                verify_required: !a.policy_allows_auto_land.unwrap_or(false),
+                verify_required,
             });
             Ok(json!({
                 "ok": true,
@@ -8335,6 +8560,108 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
                     "proposes": decision.proposes,
                     "reason": decision.reason_message(),
                 }
+            }))
+        }
+        "resolve" => {
+            let exact_ref =
+                if let Some(ref ref_name) = a.ref_name {
+                    lp::validate_proposal_ref(ref_name).map_err(CommandError::into_message)?;
+                    ref_name.clone()
+                } else {
+                    let branch = a.branch.as_deref().ok_or(
+                        "action 'resolve' requires ref_name or both branch and source_oid",
+                    )?;
+                    let oid = a.source_oid.as_deref().ok_or(
+                        "action 'resolve' requires ref_name or both branch and source_oid",
+                    )?;
+                    lp::proposal_ref_name(branch, oid).map_err(CommandError::into_message)?
+                };
+            let origin = a.origin.as_deref().unwrap_or("model");
+            let hold_reason = if a.held.unwrap_or(false) {
+                Some(a.hold_reason.as_deref().unwrap_or("held for manual review"))
+            } else {
+                a.hold_reason.as_deref()
+            };
+            let (resolved, decision) = crate::forge::delivery::resolve_proposal(
+                &a.repo_path,
+                &exact_ref,
+                origin,
+                hold_reason,
+                Vec::new(),
+            )
+            .map_err(CommandError::into_message)?;
+            Ok(json!({
+                "ok": true,
+                "action": "resolve",
+                "repo_path": a.repo_path,
+                "resolved": resolved,
+                "decision": decision,
+            }))
+        }
+        "verify" => {
+            let exact_ref = if let Some(ref ref_name) = a.ref_name {
+                lp::validate_proposal_ref(ref_name).map_err(CommandError::into_message)?;
+                ref_name.clone()
+            } else {
+                let branch = a
+                    .branch
+                    .as_deref()
+                    .ok_or("action 'verify' requires ref_name or both branch and source_oid")?;
+                let oid = a
+                    .source_oid
+                    .as_deref()
+                    .ok_or("action 'verify' requires ref_name or both branch and source_oid")?;
+                lp::proposal_ref_name(branch, oid).map_err(CommandError::into_message)?
+            };
+            let outcome = crate::forge::delivery::verify_proposal_in_scratch(
+                &a.repo_path,
+                &exact_ref,
+                a.candidate_tree_oid.as_deref(),
+            )
+            .map_err(CommandError::into_message)?;
+            Ok(json!({
+                "ok": true,
+                "action": "verify",
+                "repo_path": a.repo_path,
+                "verification": outcome,
+                "decision": outcome.land_decision,
+            }))
+        }
+        "land" => {
+            let exact_ref = if let Some(ref ref_name) = a.ref_name {
+                lp::validate_proposal_ref(ref_name).map_err(CommandError::into_message)?;
+                ref_name.clone()
+            } else {
+                let branch = a
+                    .branch
+                    .as_deref()
+                    .ok_or("action 'land' requires ref_name or both branch and source_oid")?;
+                let oid = a
+                    .source_oid
+                    .as_deref()
+                    .ok_or("action 'land' requires ref_name or both branch and source_oid")?;
+                lp::proposal_ref_name(branch, oid).map_err(CommandError::into_message)?
+            };
+            let target_branch = a
+                .target_branch
+                .as_deref()
+                .or(a.branch.as_deref())
+                .unwrap_or("main");
+            let verify_required = !a.policy_allows_auto_land.unwrap_or(false);
+            let outcome = crate::forge::delivery::land_proposal_cas(
+                &a.repo_path,
+                &exact_ref,
+                target_branch,
+                a.candidate_tree_oid.as_deref(),
+                verify_required,
+            )
+            .map_err(CommandError::into_message)?;
+            Ok(json!({
+                "ok": true,
+                "action": "land",
+                "repo_path": a.repo_path,
+                "landed": outcome,
+                "decision": outcome.land_decision,
             }))
         }
         "drop" => {
@@ -8352,9 +8679,9 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
                     .ok_or("action 'drop' requires ref_name or both branch and source_oid")?;
                 lp::proposal_ref_name(branch, oid).map_err(CommandError::into_message)?
             };
-            crate::harness::guard_command(&a.repo_path, &["git", "update-ref", "-d", &exact_ref])?;
-            let dropped =
-                lp::drop_proposal_by_ref(&repo, &exact_ref).map_err(CommandError::into_message)?;
+            let (dropped, _) =
+                crate::forge::delivery::drop_proposal_guarded(&a.repo_path, &exact_ref)
+                    .map_err(CommandError::into_message)?;
             Ok(json!({
                 "ok": true,
                 "action": "drop",
@@ -8364,6 +8691,204 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
         }
         other => Err(format!("unsupported land_proposals action {other:?}")),
     }
+}
+
+fn handle_forge_prs(a: ForgePrsArgs) -> Result<Value, String> {
+    crate::repository_trust::require(std::path::Path::new(&a.repo_path))
+        .map_err(CommandError::into_message)?;
+    let _repo =
+        crate::engine::git_cli::validate_repo(&a.repo_path).map_err(CommandError::into_message)?;
+    let adapter = crate::forge::detect_adapter(&a.repo_path);
+    let adapter_name = adapter.adapter_label();
+
+    match a.action.as_str() {
+        "list" => {
+            let prs = adapter
+                .list_pull_requests(&a.repo_path)
+                .map_err(CommandError::into_message)?;
+            Ok(json!({
+                "ok": true,
+                "action": "list",
+                "adapter": adapter_name,
+                "repo_path": a.repo_path,
+                "pull_requests": prs,
+            }))
+        }
+        "view" => {
+            let number = a.number.ok_or("action 'view' requires number")?;
+            let pr = adapter
+                .inspect_pull_request(&a.repo_path, number)
+                .map_err(CommandError::into_message)?;
+            Ok(json!({
+                "ok": true,
+                "action": "view",
+                "adapter": adapter_name,
+                "repo_path": a.repo_path,
+                "pull_request": pr,
+            }))
+        }
+        "create" => {
+            let title = a.title.ok_or("action 'create' requires title")?;
+            let base = a.base.ok_or("action 'create' requires base")?;
+            let head = match a.head {
+                Some(h) => h,
+                None => crate::engine::GitReader::current_branch(&a.repo_path)
+                    .map_err(CommandError::into_message)?
+                    .ok_or("Cannot create PR from detached HEAD; pass head branch explicitly")?,
+            };
+            let res = adapter
+                .create_pull_request(
+                    &a.repo_path,
+                    &crate::forge::CreatePrRequest {
+                        title,
+                        body: a.body.unwrap_or_default(),
+                        base,
+                        head,
+                        draft: a.draft.unwrap_or(false),
+                    },
+                )
+                .map_err(CommandError::into_message)?;
+            Ok(json!({
+                "ok": true,
+                "action": "create",
+                "adapter": adapter_name,
+                "repo_path": a.repo_path,
+                "output": res.output,
+                "argv": res.argv,
+            }))
+        }
+        "retarget" => {
+            let number = a.number.ok_or("action 'retarget' requires number")?;
+            let base = a.base.ok_or("action 'retarget' requires base")?;
+            let res = adapter
+                .retarget_pull_request_base(&a.repo_path, number, &base)
+                .map_err(CommandError::into_message)?;
+            Ok(json!({
+                "ok": true,
+                "action": "retarget",
+                "adapter": adapter_name,
+                "repo_path": a.repo_path,
+                "output": res.output,
+                "argv": res.argv,
+            }))
+        }
+        "review" => {
+            let number = a.number.ok_or("action 'review' requires number")?;
+            let verdict = match a.verdict.as_deref().unwrap_or("comment") {
+                "approve" => crate::github::PrReviewVerdict::Approve,
+                "request_changes" => crate::github::PrReviewVerdict::RequestChanges,
+                _ => crate::github::PrReviewVerdict::Comment,
+            };
+            let res = adapter
+                .review_pull_request(
+                    &a.repo_path,
+                    number,
+                    verdict,
+                    a.body.as_deref().unwrap_or(""),
+                )
+                .map_err(CommandError::into_message)?;
+            Ok(json!({
+                "ok": true,
+                "action": "review",
+                "adapter": adapter_name,
+                "repo_path": a.repo_path,
+                "output": res.output,
+                "argv": res.argv,
+            }))
+        }
+        "merge" => {
+            let number = a.number.ok_or("action 'merge' requires number")?;
+            let head_oid = a.head_oid.ok_or("action 'merge' requires head_oid")?;
+            let method = match a.method.as_deref().unwrap_or("squash") {
+                "merge" => crate::github::PrMergeMethod::Merge,
+                "rebase" => crate::github::PrMergeMethod::Rebase,
+                _ => crate::github::PrMergeMethod::Squash,
+            };
+            let res = adapter
+                .merge_pull_request(
+                    &a.repo_path,
+                    number,
+                    method,
+                    a.delete_branch.unwrap_or(false),
+                    &head_oid,
+                )
+                .map_err(CommandError::into_message)?;
+            Ok(json!({
+                "ok": true,
+                "action": "merge",
+                "adapter": adapter_name,
+                "repo_path": a.repo_path,
+                "output": res.output,
+                "argv": res.argv,
+            }))
+        }
+        other => Err(format!("unsupported forge_prs action {other:?}")),
+    }
+}
+
+fn handle_forge_ci(a: ForgeCiArgs) -> Result<Value, String> {
+    let _repo = crate::engine::git_cli::validate_repo_git_safe(&a.repo_path)
+        .map_err(CommandError::into_message)?;
+    let adapter = crate::forge::detect_adapter(&a.repo_path);
+    let ci = adapter
+        .ci_status(&a.repo_path, a.branch.as_deref())
+        .map_err(CommandError::into_message)?;
+    Ok(json!({
+        "ok": true,
+        "repo_path": a.repo_path,
+        "ci": ci,
+    }))
+}
+
+fn handle_delivery_plan(a: DeliveryPlanArgs) -> Result<Value, String> {
+    crate::repository_trust::require(std::path::Path::new(&a.repo_path))
+        .map_err(CommandError::into_message)?;
+    let tx = crate::forge::delivery::plan_delivery(
+        &a.repo_path,
+        &crate::forge::delivery::DeliveryPlanRequest {
+            target_branch: a.target_branch,
+            remote: a.remote,
+            branches: a.branches,
+        },
+    )
+    .map_err(CommandError::into_message)?;
+    Ok(json!({
+        "ok": true,
+        "repo_path": a.repo_path,
+        "transaction": tx,
+    }))
+}
+
+fn handle_delivery_status(a: DeliveryStatusArgs) -> Result<Value, String> {
+    let _repo = crate::engine::git_cli::validate_repo_git_safe(&a.repo_path)
+        .map_err(CommandError::into_message)?;
+    let tx = crate::forge::delivery::status_delivery(&a.repo_path)
+        .map_err(CommandError::into_message)?;
+    Ok(json!({
+        "ok": true,
+        "repo_path": a.repo_path,
+        "transaction": tx,
+    }))
+}
+
+fn handle_delivery_apply(a: DeliveryApplyArgs) -> Result<Value, String> {
+    crate::repository_trust::require(std::path::Path::new(&a.repo_path))
+        .map_err(CommandError::into_message)?;
+    let outcome = crate::forge::delivery::apply_delivery(
+        &a.repo_path,
+        &crate::forge::delivery::DeliveryApplyRequest {
+            max_step: a.max_step.map(|n| n as u8),
+            force_with_lease: a.force_with_lease,
+            policy_allows_auto_land: a.policy_allows_auto_land,
+        },
+    )
+    .map_err(CommandError::into_message)?;
+    Ok(json!({
+        "ok": true,
+        "repo_path": a.repo_path,
+        "steps_executed": outcome.steps_executed,
+        "transaction": outcome.transaction,
+    }))
 }
 
 fn handle_stack_info(a: StackInfoArgs) -> Result<Value, String> {
@@ -9650,6 +10175,9 @@ mod tests {
                             | "waylode_session_teardown"
                             | "waylode_worktree_overlay_sync"
                             | "waylode_land_proposals"
+                            | "waylode_forge_prs"
+                            | "waylode_delivery_plan"
+                            | "waylode_delivery_apply"
                             | "waylode_stack_restack"
                             | "waylode_checkpoint_restore"
                             | "waylode_inbox_post"
@@ -10640,6 +11168,26 @@ mod tests {
         (
             "waylode_land_proposals",
             "no fixture repository holds a conflict resolution proposal; bounds are held by land_proposals engine tests",
+        ),
+        (
+            "waylode_forge_prs",
+            "fixture repository has no GitHub remote; bounds are held by forge adapter tests",
+        ),
+        (
+            "waylode_forge_ci",
+            "fixture repository has no GitHub remote; bounds are held by forge adapter tests",
+        ),
+        (
+            "waylode_delivery_plan",
+            "fixture repository has no stacked branches; bounds are held by delivery engine tests",
+        ),
+        (
+            "waylode_delivery_status",
+            "fixture repository has no delivery transaction; bounds are held by delivery engine tests",
+        ),
+        (
+            "waylode_delivery_apply",
+            "fixture repository has no delivery transaction; bounds are held by delivery engine tests",
         ),
         (
             "waylode_checkpoint_restore",
@@ -14415,6 +14963,12 @@ mod tests {
                 json!({ "repo_path": repo, "action": "list" }),
             ),
             (
+                "waylode_forge_prs",
+                json!({ "repo_path": repo, "action": "list" }),
+            ),
+            ("waylode_delivery_plan", json!({ "repo_path": repo })),
+            ("waylode_delivery_apply", json!({ "repo_path": repo })),
+            (
                 "waylode_stack_restack",
                 json!({ "repo_path": repo, "branch": "feat/untrusted", "onto": "main" }),
             ),
@@ -15668,6 +16222,11 @@ mod tests {
             ("waylode_session_teardown", SessionTeardownArgs),
             ("waylode_worktree_merge_batch", WorktreeMergeBatchArgs),
             ("waylode_land_proposals", LandProposalsArgs),
+            ("waylode_forge_prs", ForgePrsArgs),
+            ("waylode_forge_ci", ForgeCiArgs),
+            ("waylode_delivery_plan", DeliveryPlanArgs),
+            ("waylode_delivery_status", DeliveryStatusArgs),
+            ("waylode_delivery_apply", DeliveryApplyArgs),
             ("waylode_stack_info", StackInfoArgs),
             ("waylode_stack_restack", StackRestackArgs),
             ("waylode_checkpoint_restore", CheckpointRestoreArgs),
@@ -15822,6 +16381,11 @@ mod tests {
                 ("waylode_session_teardown", SessionTeardownArgs),
                 ("waylode_worktree_merge_batch", WorktreeMergeBatchArgs),
                 ("waylode_land_proposals", LandProposalsArgs),
+                ("waylode_forge_prs", ForgePrsArgs),
+                ("waylode_forge_ci", ForgeCiArgs),
+                ("waylode_delivery_plan", DeliveryPlanArgs),
+                ("waylode_delivery_status", DeliveryStatusArgs),
+                ("waylode_delivery_apply", DeliveryApplyArgs),
                 ("waylode_stack_info", StackInfoArgs),
                 ("waylode_stack_restack", StackRestackArgs),
                 ("waylode_checkpoint_restore", CheckpointRestoreArgs),

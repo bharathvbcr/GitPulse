@@ -3028,6 +3028,8 @@ pub enum PrAction {
         base: String,
         draft: bool,
     },
+    /// Retargets an existing pull request's base branch (`gh pr edit <n> --base <base>`).
+    UpdateBase { number: u64, base: String },
     Review {
         number: u64,
         verdict: PrReviewVerdict,
@@ -3086,6 +3088,19 @@ pub fn pr_action_argv(
             if *draft {
                 args.push("--draft".into());
             }
+        }
+        PrAction::UpdateBase { number, base } => {
+            if *number == 0 {
+                return Err("Invalid pull request number".into());
+            }
+            crate::engine::git_writer::validate_ref_name(base)
+                .map_err(|e| e.wrap(|e| format!("Base branch: {e}")))?;
+            args.extend([
+                "edit".to_string(),
+                number.to_string(),
+                "--base".to_string(),
+                base.clone(),
+            ]);
         }
         PrAction::Review {
             number,

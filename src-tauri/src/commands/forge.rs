@@ -198,28 +198,61 @@ pub async fn cmd_github_pr_diff(
     off_thread(move || crate::github::fetch_pull_request_diff(&repo_path, number)).await
 }
 
-/// Creates, reviews or merges a pull request through gh. Each is published
-/// on GitHub, so the frontend confirms first. The argv is built once, judged,
-/// and that same argv is what runs.
+/// Creates, retargets, reviews or merges a pull request through the active
+/// [`crate::forge::ForgeAdapter`]. Each action is published remotely, so the
+/// frontend confirms first. The argv is built once, judged by
+/// `harness::guard_command`, and that exact argv is what runs.
 #[tauri::command(async)]
 pub async fn cmd_github_pr_action(
     repo_path: String,
     action: crate::github::PrAction,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
-        let remote = discover_github_remote(&repo_path)?
-            .ok_or_else(|| "No GitHub remote configured".to_string())?;
-        let head = match action {
-            crate::github::PrAction::Create { .. } => GitReader::current_branch(&repo_path)?,
+        let head = match &action {
+            crate::github::PrAction::Create { .. } => Some(
+                GitReader::current_branch(&repo_path)?
+                    .ok_or("A pull request is opened from a branch; HEAD is detached")?,
+            ),
             _ => None,
         };
+        let remote = discover_github_remote(&repo_path)?
+            .ok_or_else(|| "No GitHub remote configured".to_string())?;
         let argv = crate::github::pr_action_argv(&remote, &action, head.as_deref())?;
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
-        let output = crate::github::run_pr_action(&repo_path, &argv)?;
+        let adapter = crate::forge::GitHubCliAdapter::new();
+        let output = adapter.execute_preguarded_action(&repo_path, &argv)?;
         Ok(Guarded { policy, output })
     })
     .await
+}
+
+/// Loads and reconciles the local resumable delivery transaction persisted
+/// under `<git-common-dir>/gitpulse/delivery-state.json`.
+#[tauri::command(async)]
+pub async fn cmd_delivery_status(
+    repo_path: String,
+) -> Result<crate::forge::delivery::DeliveryTransaction, IpcError> {
+    off_thread(move || crate::forge::delivery::status_delivery(&repo_path)).await
+}
+
+/// Plans and persists a five-step local delivery transaction.
+#[tauri::command(async)]
+pub async fn cmd_delivery_plan(
+    repo_path: String,
+    request: crate::forge::delivery::DeliveryPlanRequest,
+) -> Result<crate::forge::delivery::DeliveryTransaction, IpcError> {
+    off_thread(move || crate::forge::delivery::plan_delivery(&repo_path, &request)).await
+}
+
+/// Executes or resumes the local delivery transaction idempotently, returning
+/// the folded policy verdict alongside updated transaction state.
+#[tauri::command(async)]
+pub async fn cmd_delivery_apply(
+    repo_path: String,
+    request: crate::forge::delivery::DeliveryApplyRequest,
+) -> Result<crate::forge::delivery::DeliveryApplyOutcome, IpcError> {
+    off_thread(move || crate::forge::delivery::apply_delivery(&repo_path, &request)).await
 }
 
 /// The repository's Actions workflows (`gh workflow list`). A separate,

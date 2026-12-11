@@ -180,6 +180,7 @@ pub enum LandError {
         message: String,
         paths: Vec<String>,
         total: usize,
+        proposal_ref: Option<String>,
     },
     PermissionDenied {
         message: String,
@@ -954,15 +955,15 @@ impl LandQueueRegistry {
         }
 
         for (idx, entry) in batch.into_iter().enumerate() {
-            let res = final_outcomes[idx].take().unwrap_or(Err(LandError::Failed {
+            let mut res = final_outcomes[idx].take().unwrap_or(Err(LandError::Failed {
                 message: "land batch terminated without an outcome".into(),
             }));
-            match &res {
+            match &mut res {
                 Ok(outcome) if outcome.reverted_by.is_none() => {
                     drop_proposal_best_effort(&repo, &key.target_branch, &entry.req.source_oid);
                 }
-                Err(LandError::Conflict { .. }) => {
-                    create_conflict_proposal_best_effort(
+                Err(LandError::Conflict { proposal_ref, .. }) => {
+                    *proposal_ref = create_conflict_proposal_best_effort(
                         &repo,
                         &key.target_branch,
                         &entry.req.source_oid,
@@ -1535,6 +1536,7 @@ impl StepResult {
                 message: message.clone(),
                 paths: paths.clone(),
                 total: *total,
+                proposal_ref: None,
             }),
             Self::Fail { err, .. } => Err(err.clone()),
         }
@@ -1831,20 +1833,20 @@ fn create_conflict_proposal_best_effort(
     target_branch: &str,
     source_oid: &str,
     requested_by: &str,
-) {
+) -> Option<String> {
     use crate::engine::land_proposals::{
         create_proposal, inspect_merge_conflicts_quarantined, is_full_lowercase_oid,
         CreateProposalRequest, ProposedFileInput, MAX_PROPOSAL_FILES, MAX_PROPOSAL_FILE_BYTES,
     };
 
     if !is_full_lowercase_oid(source_oid) {
-        return;
+        return None;
     }
     let Ok(tip_oid) = read_target_tip(repo, target_branch) else {
-        return;
+        return None;
     };
     if !is_full_lowercase_oid(&tip_oid) {
-        return;
+        return None;
     }
     let inspection = match inspect_merge_conflicts_quarantined(repo, &tip_oid, source_oid) {
         Ok(inspection) => inspection,
@@ -1854,11 +1856,11 @@ fn create_conflict_proposal_best_effort(
                 "failed to inspect conflict proposal for {target_branch}/{source_oid}: {}",
                 err.message()
             );
-            return;
+            return None;
         }
     };
     if inspection.clean || inspection.conflicts.is_empty() {
-        return;
+        return None;
     }
     let files: Vec<ProposedFileInput> = inspection
         .conflicts
@@ -1881,14 +1883,14 @@ fn create_conflict_proposal_best_effort(
         .take(MAX_PROPOSAL_FILES)
         .collect();
     if files.is_empty() {
-        return;
+        return None;
     }
     let requester = if requested_by.trim().is_empty() {
         "land-queue"
     } else {
         requested_by
     };
-    if let Err(err) = create_proposal(
+    match create_proposal(
         repo,
         &CreateProposalRequest {
             branch: target_branch.to_string(),
@@ -1900,11 +1902,15 @@ fn create_conflict_proposal_best_effort(
             expected_old_oid: None,
         },
     ) {
-        log::warn!(
-            target: "land_queue",
-            "failed to persist conflict proposal for {target_branch}/{source_oid}: {}",
-            err.message()
-        );
+        Ok(summary) => Some(summary.ref_name),
+        Err(err) => {
+            log::warn!(
+                target: "land_queue",
+                "failed to persist conflict proposal for {target_branch}/{source_oid}: {}",
+                err.message()
+            );
+            None
+        }
     }
 }
 
@@ -1919,6 +1925,7 @@ fn map_integrate_failure(failure: IntegrateFailure) -> LandError {
             message,
             paths,
             total,
+            proposal_ref: None,
         },
         IntegrateFailure::CandidateFailed { message, .. }
         | IntegrateFailure::Refused { message }

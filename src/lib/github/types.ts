@@ -241,6 +241,7 @@ export type PrMergeMethod = "merge" | "squash" | "rebase";
 /** Mirrors the `PrAction` enum `cmd_github_pr_action` takes. */
 export type PrAction =
   | { kind: "create"; title: string; body: string; base: string; draft: boolean }
+  | { kind: "update_base"; number: number; base: string }
   | { kind: "review"; number: number; verdict: PrReviewVerdict; body: string }
   | { kind: "merge"; number: number; method: PrMergeMethod; delete_branch: boolean; head_oid: string };
 

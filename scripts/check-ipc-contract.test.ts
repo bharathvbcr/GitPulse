@@ -412,10 +412,10 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // (cmd_best_of_n_list, _start, _promote), cmd_transcript_fts_search,
     // cmd_mcp_inspector_recent, cmd_custom_launchers_list/_save and
     // cmd_workspace_import_preview. 416 + 49 = 465.
-    // 473 with the crash dialog's eight commands: pending, resolve, preflight,
-    // post, comment, bundle, and the two safe-mode ones.
+    // 479 with the crash dialog's eight commands plus the six local delivery
+    // transaction and guarded conflict proposal commands.
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(473);
+    expect(found.size).toBe(479);
     for (const isoCmd of [
       "cmd_isolation_probe_backends",
       "cmd_isolation_audit_devcontainer",
