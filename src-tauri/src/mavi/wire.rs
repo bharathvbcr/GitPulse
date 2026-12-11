@@ -1189,14 +1189,10 @@ fn cut_text(text: &str, max: usize) -> Option<String> {
     if text.len() <= max {
         return None;
     }
-    let mut end = max;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
+    let head = crate::utf8_bounds::prefix_bytes(text, max);
     Some(format!(
-        "{}\n… [{} more bytes not shown]",
-        &text[..end],
-        text.len() - end
+        "{head}\n… [{} more bytes not shown]",
+        text.len() - head.len()
     ))
 }
 

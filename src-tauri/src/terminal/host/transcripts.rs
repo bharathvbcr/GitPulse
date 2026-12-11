@@ -758,11 +758,8 @@ impl Inner {
         if !meta.is_file() || meta.uid() != unsafe { libc::getuid() } {
             return Err(format!("{} is not a file this host owns", path.display()));
         }
-        let mut end = text.len().min(max);
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        file.write_all(&text.as_bytes()[..end])
+        let bounded = crate::utf8_bounds::prefix_bytes(text, max);
+        file.write_all(bounded.as_bytes())
             .and_then(|()| file.sync_data())
             .map_err(|e| format!("{}: {e}", path.display()))
     }
@@ -1486,11 +1483,7 @@ impl Held {
 
 /// `run_id` cut to [`RUN_ID_MAX`] bytes on a character boundary.
 fn clip_run_id(run_id: &str) -> &str {
-    let mut end = run_id.len().min(RUN_ID_MAX);
-    while !run_id.is_char_boundary(end) {
-        end -= 1;
-    }
-    &run_id[..end]
+    crate::utf8_bounds::prefix_bytes(run_id, RUN_ID_MAX)
 }
 
 /// A fixed-width name for a run id (FNV-1a), to file its kept transcript under.
@@ -1605,11 +1598,12 @@ fn redacted(bytes: &[u8], max: usize) -> (Vec<u8>, bool) {
     if text.len() <= max {
         return (text.into_bytes(), false);
     }
-    let mut cut = text.len() - max;
-    while !text.is_char_boundary(cut) {
-        cut += 1;
-    }
-    (text.as_bytes()[cut..].to_vec(), true)
+    (
+        crate::utf8_bounds::suffix_bytes(&text, max)
+            .as_bytes()
+            .to_vec(),
+        true,
+    )
 }
 
 #[cfg(test)]

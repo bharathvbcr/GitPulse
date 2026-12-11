@@ -139,14 +139,7 @@ impl Outcome {
 
 /// `s` cut to at most `max` bytes, on a code-point boundary.
 fn cap(s: &str, max: usize) -> &str {
-    if s.len() <= max {
-        return s;
-    }
-    let mut end = max;
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
+    crate::utf8_bounds::prefix_bytes(s, max)
 }
 
 /// Graft's key grammar: `[A-Za-z0-9._:-]{1,128}`. Rejected there, never

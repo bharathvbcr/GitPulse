@@ -470,12 +470,9 @@ fn get_u64(buf: &[u8], at: usize) -> u64 {
 
 /// Writes `text` NUL-padded into a fixed field, cut at a character boundary.
 fn put_text(buf: &mut [u8], at: usize, len: usize, text: &str) {
-    let mut end = text.len().min(len - 1);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
+    let bounded = crate::utf8_bounds::prefix_bytes(text, len - 1).as_bytes();
     buf[at..at + len].fill(0);
-    buf[at..at + end].copy_from_slice(&text.as_bytes()[..end]);
+    buf[at..at + bounded.len()].copy_from_slice(bounded);
 }
 fn get_text(buf: &[u8], at: usize, len: usize) -> String {
     let field = &buf[at..at + len];

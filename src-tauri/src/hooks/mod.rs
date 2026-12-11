@@ -6982,14 +6982,7 @@ fn clip_to_json(text: &str, raw: usize, json: usize) -> &str {
 }
 
 fn clip(text: &str, bytes: usize) -> &str {
-    if text.len() <= bytes {
-        return text;
-    }
-    let mut end = bytes;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
+    crate::utf8_bounds::prefix_bytes(text, bytes)
 }
 
 /// The JSON one report carries, matching `alerts::bridge::parse_report`.
@@ -7483,11 +7476,7 @@ fn truncate_marked(mut text: String, limit: usize) -> String {
     if text.len() <= limit {
         return text;
     }
-    let mut cut = limit.saturating_sub(MARKER.len());
-    while cut > 0 && !text.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    text.truncate(cut);
+    crate::utf8_bounds::truncate_in_place(&mut text, limit.saturating_sub(MARKER.len()));
     text.push_str(MARKER);
     text
 }

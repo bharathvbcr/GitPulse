@@ -532,11 +532,7 @@ fn clone_failure(run: &BoundedRun) -> String {
     if tail.is_empty() {
         format!("git clone failed with status {}", run.status_code)
     } else if tail.len() > 2000 {
-        let mut cut = tail.len() - 2000;
-        while !tail.is_char_boundary(cut) {
-            cut += 1;
-        }
-        format!("…{}", &tail[cut..])
+        format!("…{}", crate::utf8_bounds::suffix_bytes(&tail, 2000))
     } else {
         tail
     }

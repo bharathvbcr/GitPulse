@@ -4117,13 +4117,7 @@ fn full_subjects(dialect: Dialect, row: &TableRow, foreign: bool) -> Vec<String>
         let cut: Vec<String> = subjects
             .iter()
             .filter(|s| s.len() > PROCPS_CMDLINE_CUT)
-            .map(|s| {
-                let mut end = PROCPS_CMDLINE_CUT;
-                while !s.is_char_boundary(end) {
-                    end -= 1;
-                }
-                s[..end].to_string()
-            })
+            .map(|s| crate::utf8_bounds::prefix_bytes(s, PROCPS_CMDLINE_CUT).to_string())
             .collect();
         subjects.extend(cut);
     }

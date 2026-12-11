@@ -85,11 +85,10 @@ fn clip(text: &str) -> String {
     if text.len() <= MAX_COMMIT_TEXT_BYTES {
         return text.to_string();
     }
-    let mut end = MAX_COMMIT_TEXT_BYTES;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &text[..end])
+    format!(
+        "{}…",
+        crate::utf8_bounds::prefix_bytes(text, MAX_COMMIT_TEXT_BYTES)
+    )
 }
 
 /// Upper bound for a backend id reaching argv.

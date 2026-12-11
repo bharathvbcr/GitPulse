@@ -656,14 +656,7 @@ pub(super) struct KickoffParts<'a> {
 }
 
 fn truncate_bytes(text: &str, max: usize) -> String {
-    if text.len() <= max {
-        return text.to_string();
-    }
-    let mut end = max;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_string()
+    crate::utf8_bounds::prefix_bytes(text, max).to_string()
 }
 
 pub(super) fn kickoff_body(p: &KickoffParts<'_>) -> Result<KickoffBody, String> {

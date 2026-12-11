@@ -229,15 +229,14 @@ pub(crate) fn augment_brief_with_previous_attempts(
         let entry = format_attempt_entry(record, outcome);
         if section.len() + entry.len() > section_budget {
             if shown == 0 {
-                let mut end = section_budget.saturating_sub(2);
-                while end > section.len() && !entry.is_char_boundary(end - section.len()) {
-                    end -= 1;
-                }
-                let take = end.saturating_sub(section.len());
-                if take == 0 {
+                let budget = section_budget
+                    .saturating_sub(2)
+                    .saturating_sub(section.len());
+                let head = crate::utf8_bounds::prefix_bytes(&entry, budget);
+                if head.is_empty() {
                     return markdown.to_owned();
                 }
-                section.push_str(&entry[..take]);
+                section.push_str(head);
                 section.push_str("…\n");
                 shown += 1;
             }

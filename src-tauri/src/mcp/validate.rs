@@ -991,11 +991,10 @@ pub fn refusal(tool: &str, violations: &[Violation]) -> String {
         ));
     }
     if message.len() > MAX_REFUSAL_BYTES {
-        let mut end = MAX_REFUSAL_BYTES - '\u{2026}'.len_utf8();
-        while !message.is_char_boundary(end) {
-            end -= 1;
-        }
-        message.truncate(end);
+        crate::utf8_bounds::truncate_in_place(
+            &mut message,
+            MAX_REFUSAL_BYTES - '\u{2026}'.len_utf8(),
+        );
         message.push('\u{2026}');
     }
     message

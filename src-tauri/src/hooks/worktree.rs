@@ -531,11 +531,7 @@ fn record_setup_failure(worktree: &Path, failure: &str) -> Result<(), String> {
     let gitdir = crate::engine::git_cli::resolve_git_dir(worktree).map_err(|e| e.into_message())?;
     let mut text = failure.to_string();
     if text.len() > MAX_SETUP_FAILED_BYTES {
-        let mut cut = MAX_SETUP_FAILED_BYTES;
-        while !text.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        text.truncate(cut);
+        crate::utf8_bounds::truncate_in_place(&mut text, MAX_SETUP_FAILED_BYTES);
         text.push('…');
     }
     std::fs::write(gitdir.join(SETUP_FAILED), text)
@@ -548,11 +544,7 @@ pub fn setup_failure(root: &Path) -> Option<String> {
     let gitdir = crate::engine::git_cli::resolve_git_dir(root).ok()?;
     let mut text = std::fs::read_to_string(gitdir.join(SETUP_FAILED)).ok()?;
     if text.len() > MAX_SETUP_FAILED_BYTES + '…'.len_utf8() {
-        let mut cut = MAX_SETUP_FAILED_BYTES;
-        while !text.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        text.truncate(cut);
+        crate::utf8_bounds::truncate_in_place(&mut text, MAX_SETUP_FAILED_BYTES);
     }
     Some(format!(
         "WARNING: this worktree's setup did not finish. The repository's post_create hook failed \

@@ -161,15 +161,12 @@ fn reach_app(
 #[cfg(target_os = "macos")]
 fn label_of(text: &str) -> String {
     let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-    let clean: String = crate::ledger::redact::text(line)
+    let mut clean: String = crate::ledger::redact::text(line)
         .chars()
         .filter(|c| !c.is_control())
         .collect();
-    let mut end = clean.len().min(MAX_LABEL_BYTES);
-    while !clean.is_char_boundary(end) {
-        end -= 1;
-    }
-    clean[..end].to_string()
+    crate::utf8_bounds::truncate_in_place(&mut clean, MAX_LABEL_BYTES);
+    clean
 }
 
 #[cfg(target_os = "macos")]

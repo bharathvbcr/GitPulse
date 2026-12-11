@@ -2355,11 +2355,7 @@ fn answer_orchestrate(
             if let Some(serde_json::Value::String(text)) = map.get_mut("text") {
                 let excess = encoded.len().saturating_sub(MAX_FRAME) + 2048;
                 let keep = text.len().saturating_sub(excess);
-                let mut cut = text.len().saturating_sub(keep);
-                while cut < text.len() && !text.is_char_boundary(cut) {
-                    cut += 1;
-                }
-                *text = text[cut..].to_string();
+                *text = crate::utf8_bounds::suffix_bytes(text, keep).to_string();
                 map.insert("truncated".to_string(), serde_json::Value::Bool(true));
                 let reencoded = serde_json::to_vec(&ack).map_err(|error| error.to_string())?;
                 if reencoded.len() < MAX_FRAME {

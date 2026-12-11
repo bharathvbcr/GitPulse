@@ -164,11 +164,7 @@ fn bounded(mut text: String) -> String {
     if text.len() <= SPLIT_NOTICE_MAX_BYTES {
         return text;
     }
-    let mut cut = SPLIT_NOTICE_MAX_BYTES - '…'.len_utf8();
-    while !text.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    text.truncate(cut);
+    crate::utf8_bounds::truncate_in_place(&mut text, SPLIT_NOTICE_MAX_BYTES - '…'.len_utf8());
     text.push('…');
     text
 }

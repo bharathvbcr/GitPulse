@@ -1025,11 +1025,7 @@ fn extract_ask_summary(body: &str) -> String {
     if raw.len() <= 512 {
         return raw;
     }
-    let mut end = 512;
-    while !raw.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &raw[..end])
+    format!("{}…", crate::utf8_bounds::prefix_bytes(&raw, 512))
 }
 
 /// Forwards new Agent Inbox structured asks to Graft's local notification socket

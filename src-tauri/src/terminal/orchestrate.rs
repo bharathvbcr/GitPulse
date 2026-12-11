@@ -777,11 +777,7 @@ impl CommandBlockRecorder {
                     .map(str::to_owned);
                 let mut output = Self::render_fragment(&self.out_buf, 24, cols);
                 if output.len() > MAX_READ_BYTES {
-                    let mut cut = output.len().saturating_sub(MAX_READ_BYTES);
-                    while cut < output.len() && !output.is_char_boundary(cut) {
-                        cut += 1;
-                    }
-                    output = output[cut..].to_string();
+                    output = crate::utf8_bounds::suffix_bytes(&output, MAX_READ_BYTES).to_string();
                 }
                 self.blocks.push_back(RecordedCommandBlock {
                     command: self.pending_cmd.take(),
@@ -3582,11 +3578,7 @@ fn select_scrubbed_lines(
     let mut text = matched[start..end].join("\n");
     if text.len() > MAX_READ_BYTES {
         truncated = true;
-        let mut cut = text.len().saturating_sub(MAX_READ_BYTES);
-        while cut < text.len() && !text.is_char_boundary(cut) {
-            cut += 1;
-        }
-        text = text[cut..].to_string();
+        text = crate::utf8_bounds::suffix_bytes(&text, MAX_READ_BYTES).to_string();
     }
     let lines_returned = if text.is_empty() {
         0

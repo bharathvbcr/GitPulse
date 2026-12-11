@@ -1338,13 +1338,10 @@ fn bound_warning(warning: &str) -> String {
     if warning.len() <= MAX_WARNING_BYTES {
         return warning.to_string();
     }
-    let mut cut = MAX_WARNING_BYTES;
-    while cut > 0 && !warning.is_char_boundary(cut) {
-        cut -= 1;
-    }
+    let head = crate::utf8_bounds::prefix_bytes(warning, MAX_WARNING_BYTES);
     format!(
-        "{}… [Waylode shortened this warning: {cut} of {} bytes shown]",
-        &warning[..cut],
+        "{head}… [Waylode shortened this warning: {} of {} bytes shown]",
+        head.len(),
         warning.len()
     )
 }

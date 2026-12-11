@@ -160,11 +160,10 @@ fn cap(text: &str) -> &str {
     if text.len() <= MAX_RENDER_BYTES {
         return text;
     }
-    let mut end = MAX_RENDER_BYTES;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    let end = text[..end].rfind('\n').map_or(end, |newline| newline + 1);
+    let bounded = crate::utf8_bounds::prefix_bytes(text, MAX_RENDER_BYTES);
+    let end = bounded
+        .rfind('\n')
+        .map_or(bounded.len(), |newline| newline + 1);
     &text[..end]
 }
 

@@ -2060,20 +2060,9 @@ fn clamp_failure_message(diagnosis: &str, sub: &str) -> String {
     }
     let head_budget = MAX_FAILURE_MESSAGE_BYTES * FAILURE_HEAD_SHARE_PERCENT / 100;
     let tail_budget = MAX_FAILURE_MESSAGE_BYTES - head_budget;
-    let mut head_end = head_budget;
-    while !diagnosis.is_char_boundary(head_end) {
-        head_end -= 1;
-    }
-    let mut tail_start = diagnosis.len() - tail_budget;
-    while !diagnosis.is_char_boundary(tail_start) {
-        tail_start += 1;
-    }
-    format!(
-        "{}\n… {} bytes elided (git {sub} output truncated) …\n{}",
-        &diagnosis[..head_end],
-        tail_start - head_end,
-        &diagnosis[tail_start..],
-    )
+    let (head, tail, elided) =
+        crate::utf8_bounds::split_head_tail(diagnosis, head_budget, tail_budget);
+    format!("{head}\n… {elided} bytes elided (git {sub} output truncated) …\n{tail}")
 }
 
 pub fn upstream_is_gone(track: &str) -> bool {

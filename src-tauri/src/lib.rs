@@ -111,6 +111,7 @@ pub mod tool_install;
 #[cfg(any(test, not(feature = "gui")))]
 pub mod trust_cli;
 pub mod updates;
+pub(crate) mod utf8_bounds;
 pub mod watcher;
 pub(crate) mod win_private;
 pub mod workbench;
