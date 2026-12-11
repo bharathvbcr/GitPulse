@@ -200,8 +200,8 @@ describe("release workflow contracts", () => {
     // The tests run on the commit preflight identified (checked out by tag, then
     // compared), and a failure is named in the verdict, which is written whatever
     // happened.
-    // The macOS jobs run beside the tests too, and take the commit the same way.
-    for (const name of ["tests", "macos-frontend", "macos-arch", "macos-bundle"]) {
+    // The release matrix and macOS jobs run beside the tests too, and take the commit the same way.
+    for (const name of ["tests", "release", "macos-frontend", "macos-arch", "macos-bundle"]) {
       const block = job(name);
       expect(block, name).not.toContain("ref: ${{ needs.preflight.outputs.commit }}");
       // The comparison is the step right after the checkout: nothing from the checkout runs before it.
@@ -555,7 +555,7 @@ it("builds macOS as one frontend, two compiles that embed it, and a bundle that 
   // a fresh random build id (scripts/app-version.mjs), so two frontend builds would put a
   // different frontend in each half of the app. The frontend is built once and shared.
   expect(workflow).not.toContain("args: '--target universal-apple-darwin'");
-  const conf = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"));
+  const conf = JSON.parse(readFileSync(new URL("../src-tauri/waylode-desktop/tauri.conf.json", import.meta.url), "utf8"));
   // What the compile jobs turn off. If the hook is renamed or moved, this is the reminder.
   expect(conf.build.beforeBuildCommand).toBe("bun run build");
 
@@ -581,7 +581,9 @@ it("builds macOS as one frontend, two compiles that embed it, and a bundle that 
   expect([...order].sort((a, b) => a - b)).toEqual(order);
   expect(arch).toContain('cmp -s "$RUNNER_TEMP/dist.before" "$RUNNER_TEMP/dist.after"');
   // Every declared binary is staged, each checked to be the one architecture.
-  expect(arch).toContain('declaredBinaryNames(readFileSync("src-tauri/Cargo.toml", "utf8"))');
+  expect(arch).toContain('declaredBinaryNames(');
+  expect(arch).toContain('readFileSync("src-tauri/waylode-desktop/Cargo.toml", "utf8")');
+  expect(arch).toContain('readFileSync("src-tauri/waylode-core/Cargo.toml", "utf8")');
   expect(arch).toContain("if (archs !== expected) throw new Error");
 
   const bundle = job("macos-bundle");

@@ -105,7 +105,7 @@ fn check(
 
 #[test]
 fn no_production_str_is_sliced_by_len_minus_n_unlisted() {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let src = Path::new(env!("WAYLODE_TAURI_ROOT")).join("src");
     let problems = check(
         &src,
         ALLOWED,
@@ -117,7 +117,7 @@ fn no_production_str_is_sliced_by_len_minus_n_unlisted() {
 
 #[test]
 fn vendored_devcouncil_slices_are_all_reported_with_a_verdict() {
-    let vendored = Path::new(env!("CARGO_MANIFEST_DIR")).join("vendored");
+    let vendored = Path::new(env!("WAYLODE_TAURI_ROOT")).join("vendored");
     let problems = check(
         &vendored,
         VENDORED_ALLOWED,

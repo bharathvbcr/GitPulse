@@ -65,7 +65,7 @@ fn repository(parent: &Path) -> PathBuf {
 
 fn launch(home: &Path, event: &str, payload: serde_json::Value, cwd: &Path) -> Output {
     let launcher =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../plugins/waylode/hooks/waylode-worktree.sh");
+        Path::new(env!("WAYLODE_TAURI_ROOT")).join("../plugins/waylode/hooks/waylode-worktree.sh");
     let logs = tempfile::tempdir().unwrap();
     let mut child = Command::new("sh")
         .arg(launcher)

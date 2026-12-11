@@ -124,7 +124,7 @@ mod tests {
     use super::*;
 
     fn stamp() -> SourceStamp {
-        let manifest = std::fs::metadata(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
+        let manifest = std::fs::metadata(concat!(env!("WAYLODE_TAURI_ROOT"), "/Cargo.toml"))
             .expect("the crate manifest");
         SourceStamp::of(&manifest, None)
     }

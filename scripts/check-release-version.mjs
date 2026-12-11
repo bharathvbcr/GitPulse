@@ -55,7 +55,7 @@ import { formatUsage, wantsHelp } from "./usage.mjs";
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 /** The crate whose `[[package]]` entry in Cargo.lock carries the app version. */
-export const CRATE_NAME = "waylode";
+export const CRATE_NAME = "waylode-core";
 
 /**
  * Default manifest locations, relative to a repo root.
@@ -64,7 +64,7 @@ export const CRATE_NAME = "waylode";
 export function defaultSources(root) {
   return {
     packagePath: path.join(root, "package.json"),
-    tauriConfPath: path.join(root, "src-tauri", "tauri.conf.json"),
+    tauriConfPath: path.join(root, "src-tauri", "waylode-desktop", "tauri.conf.json"),
     cargoTomlPath: path.join(root, "src-tauri", "Cargo.toml"),
     cargoLockPath: path.join(root, "src-tauri", "Cargo.lock"),
     // Discovery needs the root itself; the plugin manifests are not a fixed
@@ -260,7 +260,7 @@ function parseCargoPackageField(source, key) {
   for (const rawLine of lines) {
     const line = rawLine.replace(/#.*$/, "").trim();
     if (/^\[[^\]]+\]$/.test(line)) {
-      inPackage = line === "[package]";
+      inPackage = line === "[package]" || line === "[workspace.package]";
       continue;
     }
     if (!inPackage) continue;

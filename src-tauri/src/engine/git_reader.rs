@@ -8780,7 +8780,7 @@ mod tests {
     /// The remembered repositories are bounded and the oldest goes first.
     #[test]
     fn language_stats_cache_remembers_a_bounded_number_of_repositories() {
-        let meta = std::fs::metadata(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let meta = std::fs::metadata(env!("WAYLODE_TAURI_ROOT")).unwrap();
         let entry = || {
             let mut map = HashMap::new();
             map.insert(
@@ -8881,7 +8881,7 @@ mod tests {
     fn language_stats_profile() {
         // A relative PROFILE_REPO is taken from the checkout root, not from
         // the `src-tauri` directory cargo runs the test in.
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        let root = Path::new(env!("WAYLODE_TAURI_ROOT"))
             .join("..")
             .join(std::env::var("PROFILE_REPO").expect("PROFILE_REPO"))
             .canonicalize()
@@ -8922,7 +8922,7 @@ mod tests {
     /// name, the second by `.gitattributes`.
     #[test]
     fn this_repository_counts_no_vendored_or_framework_file() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        let root = Path::new(env!("WAYLODE_TAURI_ROOT"))
             .parent()
             .expect("checkout root")
             .canonicalize()
@@ -17239,7 +17239,7 @@ __GP_PULSE__\0def456\0abc123\x001700000100\0second\0Ada\0ada@example.com\0\0\
                 }
             }
         }
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let root = Path::new(env!("WAYLODE_TAURI_ROOT")).join("src");
         let mut files = Vec::new();
         walk(&root, &mut files);
         let mut lines = Vec::new();

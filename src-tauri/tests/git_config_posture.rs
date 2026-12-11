@@ -272,7 +272,7 @@ fn enables_the_daemon_without_owning_it(text: &str) -> bool {
 
 #[test]
 fn every_test_that_enables_the_fsmonitor_daemon_owns_it() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = Path::new(env!("WAYLODE_TAURI_ROOT"));
     let mut files = Vec::new();
     rust_files(&root.join("src"), &mut files);
     rust_files(&root.join("tests"), &mut files);
@@ -321,7 +321,7 @@ fn the_daemon_ownership_scan_flags_a_test_that_only_stops_it_once() {
 
 #[test]
 fn no_production_code_writes_repo_config_outside_the_tuning_apply() {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let src = Path::new(env!("WAYLODE_TAURI_ROOT")).join("src");
     let mut files = Vec::new();
     rust_files(&src, &mut files);
     assert!(files.len() > 100, "found only {} source files", files.len());
@@ -464,7 +464,7 @@ fn the_tuning_check_allows_exactly_the_apply_and_its_undo() {
 /// list, and `core.splitIndex` is never an argv element anywhere in it.
 #[test]
 fn the_real_tuning_file_passes_its_own_narrowed_check() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let path = Path::new(env!("WAYLODE_TAURI_ROOT"))
         .join("src")
         .join(TUNING_ARGV_FILE);
     let text = std::fs::read_to_string(&path).expect("tuning advice source");

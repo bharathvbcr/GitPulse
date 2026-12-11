@@ -24,18 +24,12 @@ pub mod conversation;
 #[doc(hidden)]
 #[cfg(feature = "gui")]
 pub mod external_changes;
-#[cfg(not(feature = "gui"))]
-#[path = "workbench/external_changes_headless.rs"]
-pub mod external_changes;
 mod github_sync;
 mod in_flight;
 pub(crate) mod intake;
 mod lineage;
 pub(crate) mod managed_run;
 #[cfg(feature = "gui")]
-pub(crate) mod notifications;
-#[cfg(not(feature = "gui"))]
-#[path = "workbench/notifications_headless.rs"]
 pub(crate) mod notifications;
 mod organize;
 pub(crate) mod process_birth;
@@ -130,7 +124,7 @@ struct Inner {
     admitted: Condvar,
     // Only tests supply a path. IPC cannot select a repository lease database.
     path: Option<PathBuf>,
-    notifications: OnceLock<notifications::Coordinator>,
+    notifications: OnceLock<Arc<dyn crate::host::NotificationBridge>>,
     // Arc so callers release the slot lock before a long generate round-trip.
     worker: Mutex<
         Option<(
@@ -432,7 +426,7 @@ impl WorkbenchState {
     pub(crate) fn shutdown(&self) {
         let repeat = self.0.closed.swap(true, Ordering::AcqRel);
         // The external-changes loop may be waiting out a hidden window.
-        external_changes::wake();
+        crate::host::wake_external_changes();
         // Waiting requests are refused now rather than at their deadline.
         // Taking the lock orders this wake after any waiter's check of `closed`.
         drop(
@@ -671,7 +665,10 @@ impl WorkbenchState {
             ));
         }
         if method.starts_with("notifications.native.") {
-            return notifications::native_request(self, method, input);
+            return match self.0.notifications.get() {
+                Some(bridge) => bridge.native_request(self, method, input),
+                None => Err(crate::host::headless_notification_unavailable()),
+            };
         }
         if matches!(
             method,

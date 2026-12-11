@@ -32,8 +32,8 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..
 export const TIMEOUT_MS = 60 * 60 * 1000;
 
 /**
- * Tests that exist only without the `gui` feature: the `headless_build` module
- * of `trust_cli_process`, and the kickoff in `headless_wiring_process`. Each
+ * Tests that exist in `waylode-core`: the `headless_build` module of
+ * `trust_cli_process`, and the kickoff in `headless_wiring_process`. Each
  * must appear in the executed list, so neither can vanish into an empty pass.
  */
 export const HEADLESS_ONLY = [
@@ -47,7 +47,9 @@ export const CARGO_ARGS = [
   "--manifest-path",
   "src-tauri/Cargo.toml",
   "--locked",
-  "--no-default-features",
+  "-p",
+  "waylode-core",
+  "--lib",
   "--test",
   "trust_cli_process",
   "--test",

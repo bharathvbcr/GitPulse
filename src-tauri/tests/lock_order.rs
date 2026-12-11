@@ -42,7 +42,7 @@ fn takes_env_lock(line: &str) -> bool {
 fn retention_is_never_taken_after_the_environment_lock_in_one_function() {
     let mut files = Vec::new();
     rust_files(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &Path::new(env!("WAYLODE_TAURI_ROOT")).join("src"),
         &mut files,
     );
     assert!(

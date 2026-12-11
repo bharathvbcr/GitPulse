@@ -36,7 +36,7 @@ const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
 const shimPath = join(REPO_ROOT, "scripts/bin/codesign");
 const shim = readFileSync(shimPath, "utf8");
 const cargoToml = readFileSync(join(REPO_ROOT, "src-tauri/Cargo.toml"), "utf8");
-const tauriConf = readFileSync(join(REPO_ROOT, "src-tauri/tauri.conf.json"), "utf8");
+const tauriConf = readFileSync(join(REPO_ROOT, "src-tauri/waylode-desktop/tauri.conf.json"), "utf8");
 const tauriRunner = readFileSync(join(REPO_ROOT, "scripts/tauri.mjs"), "utf8");
 
 const declaredBinaries = [...cargoToml.matchAll(/^\[\[bin\]\]\s*\nname\s*=\s*"([^"]+)"/gm)].map(

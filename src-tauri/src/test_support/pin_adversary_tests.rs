@@ -241,7 +241,7 @@ fn no_library_test_helper_spawns_git_on_the_inherited_environment() {
             }
         }
     }
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let src = Path::new(env!("WAYLODE_TAURI_ROOT")).join("src");
     let mut files = Vec::new();
     visit(&src, &mut files);
     let mut unpinned = Vec::new();

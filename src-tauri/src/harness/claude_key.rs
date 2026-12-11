@@ -1298,7 +1298,7 @@ exit 2
     #[test]
     fn only_the_app_entry_declares_the_key_owner() {
         let call = ["declare_key_", "owner("].concat();
-        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let src = std::path::Path::new(env!("WAYLODE_TAURI_ROOT")).join("src");
         let mut files = Vec::new();
         rust_sources(&src, &mut files);
         let mut holders: Vec<String> = files

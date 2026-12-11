@@ -32,7 +32,7 @@ fn a_background_process_starts_every_thread_in_the_background_class() {
 }
 
 fn manifest_dir() -> &'static Path {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    Path::new(env!("WAYLODE_TAURI_ROOT"))
 }
 
 /// The process-wide switches at the top of `bin`'s `main`: the consecutive
@@ -160,7 +160,7 @@ fn no_shipped_source_lifts_the_spawn_rate_cap() {
             }
         }
     }
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let root = std::path::Path::new(env!("WAYLODE_TAURI_ROOT")).join("src");
     let mut files = Vec::new();
     sources(&root, &mut files);
     assert!(files.len() > 100, "walked only {} sources", files.len());

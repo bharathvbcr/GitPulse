@@ -56,6 +56,8 @@ export const DEFAULT_SRC_DIR = path.join(REPO_ROOT, "src");
  * @param {string} libPath
  */
 export function capabilitiesPathFor(libPath) {
+  const desktop = path.resolve(path.dirname(libPath), "..", "waylode-desktop", "capabilities", "default.json");
+  if (existsSync(desktop)) return desktop;
   return path.resolve(path.dirname(libPath), "..", "capabilities", "default.json");
 }
 

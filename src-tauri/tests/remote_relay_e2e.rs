@@ -114,7 +114,7 @@ fn locate_relay_dir() -> Option<PathBuf> {
         // finds the sibling checkout as well as a plain checkout does.
         None => waylode_lib::tool_install::find_ancestor_dir(
             &[DEFAULT_RELAY_DIR],
-            Path::new(env!("CARGO_MANIFEST_DIR")),
+            Path::new(env!("WAYLODE_TAURI_ROOT")),
             |dir| dir.join("cmd/gitpulse-relay/main.go").is_file(),
         )?,
     };

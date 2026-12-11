@@ -108,7 +108,7 @@ describe("Codex marketplace and app-bundle discovery", () => {
   });
 
   it("copies that same package into the macOS app resources", () => {
-    const tauri = readJson(path.join(ROOT, "src-tauri", "tauri.conf.json"));
+    const tauri = readJson(path.join(ROOT, "src-tauri", "waylode-desktop", "tauri.conf.json"));
     const bundle = tauri.bundle as Record<string, unknown>;
     expect(bundle.resources).toMatchObject({
       "../plugins/waylode/": "plugin/",

@@ -607,13 +607,13 @@ mod tests {
     #[test]
     fn the_shipped_identifier_is_the_one_the_bundle_is_built_with() {
         let config: serde_json::Value = serde_json::from_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
+            env!("WAYLODE_TAURI_ROOT"),
             "/tauri.conf.json"
         )))
         .expect("tauri.conf.json parses");
         assert_eq!(config["identifier"], SHIPPED_IDENTIFIER);
         let macos: serde_json::Value = serde_json::from_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
+            env!("WAYLODE_TAURI_ROOT"),
             "/tauri.macos.conf.json"
         )))
         .expect("tauri.macos.conf.json parses");

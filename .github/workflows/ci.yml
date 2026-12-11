@@ -217,6 +217,65 @@ jobs:
   # last twelve runs, so its cache was never written: macOS logged "No cache
   # found" and spent 14 minutes in clippy and 24 in the test build, every time.
   # Only the benches and deep-checks jobs, which finish green, had a cache.
+  # Headless core verification on a GTK/WebKit-free Ubuntu runner.
+  # Installs neither libgtk-3-dev nor libwebkit2gtk-4.1-dev so any accidental
+  # desktop crate edge into waylode-core fails immediately.
+  rust-headless-linux:
+    name: Rust Headless Core (Linux, GTK-free)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
+          components: clippy, rustfmt
+
+      - name: Key the Rust cache to this runner image
+        shell: bash
+        run: echo "RUST_CACHE_PREFIX=${ImageOS:-unknown}-${ImageVersion:-unknown}-gp3-headless" >> "$GITHUB_ENV"
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri
+          prefix-key: ${{ env.RUST_CACHE_PREFIX }}
+          cache-on-failure: true
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
+
+      - name: Verify Zero GUI Crates In waylode-core Dependency Graph
+        shell: bash
+        run: |
+          set -euo pipefail
+          tree="$(cargo tree --manifest-path src-tauri/Cargo.toml -p waylode-core --locked --prefix none --format '{p}')"
+          if echo "$tree" | grep -E '^(tauri|tao|wry|gtk|webkit2gtk|rfd)([ -]|$)'; then
+            echo "::error::waylode-core resolved a desktop/GUI crate in its dependency graph"
+            exit 1
+          fi
+
+      - name: Headless Build Check
+        run: bun run check:headless
+
+      - name: Headless Clippy
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --locked -p waylode-core --all-targets -- -D warnings
+
+      - name: Headless Unit And Process Tests
+        run: bun run check:headless-tests
+
   rust-lint:
     name: Rust Lint (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -288,23 +347,6 @@ jobs:
       - name: Rust Cargo Clippy
         if: ${{ !cancelled() }}
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
-
-      # The headless binaries (waylode-hook, waylode-mcp, wayloded, waylode-ptyd)
-      # build with no Tauri in the graph (spec 004 T-25). The stand-ins that make
-      # that possible (desktop_headless.rs, workbench/*_headless.rs) are compiled
-      # only here, so without this step they drift from the real modules unnoticed.
-      - name: Headless Build Check
-        if: ${{ !cancelled() && runner.os == 'Linux' }}
-        run: bun run check:headless
-
-      # check:headless only compiles. This runs the headless build's own tests
-      # (trust_cli_process, whose `headless_build` module is cfg(not(gui)) and so
-      # is compiled by no default-feature run: `waylode-mcp trust` and the refusal
-      # that names it) and fails if none of them executed, so a cfg flip cannot
-      # turn it into an empty pass.
-      - name: Headless Tests
-        if: ${{ !cancelled() && runner.os == 'Linux' }}
-        run: bun run check:headless-tests
 
       # crates/waylode-worktree is its own workspace with its own Cargo.lock and
       # its own target dir (crates/waylode-worktree/target), so it never contends
@@ -1404,11 +1446,16 @@ jobs:
           echo "Extra tauri build args for $PLATFORM: ${args:-(none)}"
           echo "args=$args" >> "$GITHUB_OUTPUT"
 
+      - name: Build Headless Core Binaries
+        shell: bash
+        run: cargo build --manifest-path src-tauri/Cargo.toml --locked -p waylode-core --release
+
       # No release inputs: tauri-action builds and bundles without uploading.
       - name: Build Tauri Bundles
         id: tauri
         uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1
         with:
+          projectPath: src-tauri/waylode-desktop
           # As the release build: cargo resolves the committed Cargo.lock.
           args: ${{ steps.bundle_args.outputs.args }} -- --locked
 

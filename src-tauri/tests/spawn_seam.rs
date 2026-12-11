@@ -163,7 +163,7 @@ const ALLOWED: &[(&str, &str)] = &[
 
 #[test]
 fn no_production_code_spawns_outside_the_gated_seam() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    let root = PathBuf::from(env!("WAYLODE_TAURI_ROOT")).join("src");
     let mut files = Vec::new();
     collect_rs(&root, &mut files);
     assert!(
@@ -186,7 +186,7 @@ fn no_production_code_spawns_outside_the_gated_seam() {
             continue;
         }
         let rel = file
-            .trim_prefix(env!("CARGO_MANIFEST_DIR"))
+            .trim_prefix(env!("WAYLODE_TAURI_ROOT"))
             .to_string_lossy()
             .replace('\\', "/");
         let text = std::fs::read_to_string(file).expect("read source");
@@ -237,7 +237,7 @@ fn no_production_code_spawns_outside_the_gated_seam() {
 /// count is asserted, and each builder is asserted to call the owner.
 #[test]
 fn every_git_child_is_built_by_the_two_pinned_builders() {
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let manifest = PathBuf::from(env!("WAYLODE_TAURI_ROOT"));
     let specs = [
         ("src/engine/git_cli.rs", 1000usize, "git_command_with_env"),
         (
@@ -309,7 +309,7 @@ fn every_git_child_is_built_by_the_two_pinned_builders() {
 /// one test that forked without the lock kept another test's pipe open.
 #[test]
 fn every_command_spawn_is_banned_outside_the_locked_seams() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = PathBuf::from(env!("WAYLODE_TAURI_ROOT"));
     let config = std::fs::read_to_string(root.join("clippy.toml")).expect("clippy.toml");
     for method in ["spawn", "output", "status"] {
         let path = format!("\"std::process::Command::{method}\"");
@@ -353,7 +353,7 @@ fn every_command_spawn_is_banned_outside_the_locked_seams() {
 #[test]
 fn pty_creation_runs_under_the_inheritance_lock() {
     const CREATORS: &[&str] = &[".openpty(", ".spawn_command(", "libc::pipe("];
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    let root = PathBuf::from(env!("WAYLODE_TAURI_ROOT")).join("src");
     let mut files = Vec::new();
     collect_rs(&root, &mut files);
     let test_only = test_only_files(&root, &files);
@@ -365,7 +365,7 @@ fn pty_creation_runs_under_the_inheritance_lock() {
             continue;
         }
         let rel = file
-            .trim_prefix(env!("CARGO_MANIFEST_DIR"))
+            .trim_prefix(env!("WAYLODE_TAURI_ROOT"))
             .to_string_lossy()
             .replace('\\', "/");
         let text = std::fs::read_to_string(file).expect("read source");
@@ -433,7 +433,7 @@ fn no_production_code_signals_a_process_outside_the_guarded_primitive() {
         "parses agents' pkill/killall/kill command lines to refuse them; spawns nothing",
     )];
     const TOOL_NAMES: &[&str] = &["pkill", "killall", "taskkill"];
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    let root = PathBuf::from(env!("WAYLODE_TAURI_ROOT")).join("src");
     let mut files = Vec::new();
     collect_rs(&root, &mut files);
     assert!(files.len() > 50, "only found {} files", files.len());
@@ -447,7 +447,7 @@ fn no_production_code_signals_a_process_outside_the_guarded_primitive() {
             continue;
         }
         let rel = file
-            .trim_prefix(env!("CARGO_MANIFEST_DIR"))
+            .trim_prefix(env!("WAYLODE_TAURI_ROOT"))
             .to_string_lossy()
             .replace('\\', "/");
         let text = std::fs::read_to_string(file).expect("read source");
@@ -682,7 +682,7 @@ const OUTSIDE_TOKENS: &[&str] = &[
 
 #[test]
 fn every_child_creator_outside_the_seam_is_classified() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    let root = PathBuf::from(env!("WAYLODE_TAURI_ROOT")).join("src");
     let mut files = Vec::new();
     collect_rs(&root, &mut files);
     assert!(files.len() > 50, "only found {} files", files.len());
@@ -696,7 +696,7 @@ fn every_child_creator_outside_the_seam_is_classified() {
             continue;
         }
         let rel = file
-            .trim_prefix(env!("CARGO_MANIFEST_DIR"))
+            .trim_prefix(env!("WAYLODE_TAURI_ROOT"))
             .to_string_lossy()
             .replace('\\', "/");
         let text = std::fs::read_to_string(file).expect("read source");
@@ -800,7 +800,7 @@ fn creation_flags_are_set_only_by_procguard() {
              this one adds nothing and is only kept so the SSH runner's builders are unchanged",
         ),
     ];
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    let root = PathBuf::from(env!("WAYLODE_TAURI_ROOT")).join("src");
     let mut files = Vec::new();
     collect_rs(&root, &mut files);
     assert!(files.len() > 50, "only found {} files", files.len());
@@ -811,7 +811,7 @@ fn creation_flags_are_set_only_by_procguard() {
             continue;
         }
         let rel = file
-            .trim_prefix(env!("CARGO_MANIFEST_DIR"))
+            .trim_prefix(env!("WAYLODE_TAURI_ROOT"))
             .to_string_lossy()
             .replace('\\', "/");
         let text = std::fs::read_to_string(file).expect("read source");
@@ -1250,7 +1250,7 @@ fn cfg_recognition_admits_only_test_only_predicates() {
 /// moved, the fixture is what to update — not the rule.
 #[test]
 fn test_only_module_files_resolve_by_the_compilers_rules() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    let root = PathBuf::from(env!("WAYLODE_TAURI_ROOT")).join("src");
     let mut files = Vec::new();
     collect_rs(&root, &mut files);
     let test_only = test_only_files(&root, &files);

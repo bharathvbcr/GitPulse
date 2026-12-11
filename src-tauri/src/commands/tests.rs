@@ -2039,7 +2039,7 @@ fn excluding_other_tips_would_cut_a_chain_a_mid_chain_tip_shares() {
 /// other `off_thread` call to sit inside the `cmd_*` function it serves.
 #[test]
 fn every_off_thread_body_is_written_inside_its_command() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/commands");
+    let dir = std::path::Path::new(env!("WAYLODE_TAURI_ROOT")).join("src/commands");
     let mut strays = Vec::new();
     let mut scanned = 0usize;
     for entry in std::fs::read_dir(&dir).expect("commands dir") {

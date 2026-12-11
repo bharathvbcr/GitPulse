@@ -19,7 +19,7 @@ use std::path::Path;
 
 #[test]
 fn every_suite_that_starts_a_shipped_binary_isolates_its_log_directory() {
-    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let tests = Path::new(env!("WAYLODE_TAURI_ROOT")).join("tests");
     let this_file = Path::new(file!())
         .file_name()
         .expect("this file's name")

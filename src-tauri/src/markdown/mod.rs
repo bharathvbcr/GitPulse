@@ -508,7 +508,7 @@ mod tests {
     /// `GITPULSE_BLESS_FIXTURES=1` rewrites it.
     #[test]
     fn the_harness_fixture_is_what_render_returns() {
-        let harness = Path::new(env!("CARGO_MANIFEST_DIR")).join("../harness");
+        let harness = Path::new(env!("WAYLODE_TAURI_ROOT")).join("../harness");
         let source = std::fs::read_to_string(harness.join("markdown-kitchen-sink.md")).unwrap();
         let rendered = render(&source, None).unwrap();
         let actual = format!("{}\n", serde_json::to_string_pretty(&rendered).unwrap());

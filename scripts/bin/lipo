@@ -21,6 +21,8 @@
 set -euo pipefail
 
 self_dir=$(cd "$(dirname "$0")" && pwd -P)
+manifest_desktop="$self_dir/../../src-tauri/waylode-desktop/Cargo.toml"
+manifest_core="$self_dir/../../src-tauri/waylode-core/Cargo.toml"
 manifest="$self_dir/../../src-tauri/Cargo.toml"
 
 REAL_LIPO="${WAYLODE_REAL_LIPO:-${GITPULSE_REAL_LIPO:-}}"
@@ -44,6 +46,11 @@ fi
 
 # Every binary the bundler will copy, in manifest order.
 declared_binaries() {
+  local files=()
+  [ -f "$manifest_desktop" ] && files+=("$manifest_desktop")
+  [ -f "$manifest_core" ] && files+=("$manifest_core")
+  [ ${#files[@]} -eq 0 ] && [ -f "$manifest" ] && files+=("$manifest")
+  [ ${#files[@]} -gt 0 ] || return 0
   awk '
     /^\[\[bin\]\]/ { in_bin = 1; next }
     /^\[/          { in_bin = 0 }
@@ -54,7 +61,7 @@ declared_binaries() {
       print line
       in_bin = 0
     }
-  ' "$manifest"
+  ' "${files[@]}"
 }
 
 # Execute the invocation Tauri actually asked for.

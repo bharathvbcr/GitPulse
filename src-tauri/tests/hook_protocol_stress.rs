@@ -586,7 +586,7 @@ fn the_identity_flag_cannot_be_reached_by_a_hook_payload() {
 
 /// This repository's root, resolved from the test binary's own manifest.
 fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    Path::new(env!("WAYLODE_TAURI_ROOT"))
         .parent()
         .expect("workspace root")
         .to_path_buf()

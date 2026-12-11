@@ -23,7 +23,7 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn manifest(sub: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(sub)
+    PathBuf::from(env!("WAYLODE_TAURI_ROOT")).join(sub)
 }
 
 /// Every integration crate links the library without `cfg(test)`, so none of

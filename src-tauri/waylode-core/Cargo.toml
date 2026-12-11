@@ -1,0 +1,124 @@
+[package]
+name = "waylode-core"
+version.workspace = true
+description = "Headless core engine, MCP server, hooks, and daemons for Waylode"
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["git", "git-client", "devtools", "local-first", "mcp"]
+categories = ["development-tools"]
+
+[lib]
+name = "waylode_core"
+path = "../src/core_lib.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("gui"))'] }
+
+[[bin]]
+name = "wayloded"
+path = "../src/bin/wayloded.rs"
+
+[[bin]]
+name = "waylode-mcp"
+path = "../src/bin/waylode-mcp.rs"
+
+# The hook executable a Claude Code / agent-plugin host spawns per hook event.
+# It is its own binary rather than a `waylode-mcp` subcommand because a hook is
+# spawned on every matching tool call and must not pay for an MCP server's
+# startup: a hook that is slow is a hook users turn off.
+[[bin]]
+name = "waylode-hook"
+path = "../src/bin/waylode-hook.rs"
+
+[[bin]]
+name = "waylode-ptyd"
+path = "../src/bin/waylode-ptyd.rs"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+waylode-protocol = { path = "../crates/waylode-protocol" }
+rayon = "1.12"
+tokio = { version = "=1.53.3", features = ["rt-multi-thread", "sync", "time", "net", "io-util", "process", "macros", "signal"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+futures-util = "0.3"
+http = "1"
+url = "2"
+reqwest = { version = "0.13.4", default-features = false, features = ["rustls-no-provider"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
+zeroize = "1"
+notify = "8.2"
+regex = "1.13"
+portable-pty = "0.9"
+vt100 = "0.18.1"
+getrandom = "0.4.3"
+base64 = "0.23"
+log = "0.4"
+rusqlite = { version = "0.41.1", features = ["bundled"] }
+dc-redact = { path = "../vendored/dc-redact" }
+dc-glob = { path = "../vendored/dc-glob" }
+dc-store = { path = "../vendored/dc-store" }
+devmap-query = { path = "../vendored/devmap-query", default-features = false }
+devmap-store = { path = "../vendored/devmap-store", default-features = false }
+devmap-resolve = { path = "../vendored/devmap-resolve", default-features = false }
+devmap-extract = { path = "../vendored/devmap-extract", default-features = false }
+dc-regress = { path = "../vendored/dc-regress" }
+dc-regress-store = { path = "../vendored/dc-regress-store" }
+markdev-html = { path = "../vendored/markdev-html", default-features = false }
+markdev-highlight = { path = "../vendored/markdev-highlight" }
+markdev-vault = { path = "../vendored/markdev-vault" }
+syntect = { version = "5.2", default-features = false, features = ["default-syntaxes", "regex-fancy"] }
+tree-sitter = "0.26"
+tree-sitter-javascript = "0.25"
+gix = { version = "0.91.0", default-features = false, features = ["status", "sha1", "sha256", "parallel", "pack-cache-lru-static", "pack-cache-lru-dynamic"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+libc = "0.2"
+windows-sys = { version = "0.61.2", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_Console",
+  "Win32_System_JobObjects",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Threading",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6.4", default-features = false, features = ["std", "exception"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "NSArray",
+    "NSBundle",
+    "NSDictionary",
+    "NSEnumerator",
+    "NSError",
+    "NSObject",
+    "NSSet",
+    "NSString",
+    "NSValue",
+] }
+
+[dev-dependencies]
+tempfile = "3.27"
+proptest = { version = "1.11", default-features = false, features = ["std"] }
+
+[[test]]
+name = "trust_cli_process"
+path = "../tests/trust_cli_process.rs"
+
+[[test]]
+name = "headless_wiring_process"
+path = "../tests/headless_wiring_process.rs"
+
+[[test]]
+name = "mcp_stdio"
+path = "../tests/mcp_stdio.rs"

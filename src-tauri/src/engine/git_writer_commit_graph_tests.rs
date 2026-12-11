@@ -502,7 +502,7 @@ fn no_path_but_the_storage_panel_command_reaches_the_writer() {
     }
     let mut found = Vec::new();
     visit(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &Path::new(env!("WAYLODE_TAURI_ROOT")).join("src"),
         &mut found,
     );
     let mut who: Vec<(String, String)> = found

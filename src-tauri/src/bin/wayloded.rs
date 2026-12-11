@@ -42,12 +42,12 @@
 //! process groups down with us, and only then exits.
 
 use std::time::{Duration, Instant};
-use waylode_lib::engine::git_cli::validate_repo;
-use waylode_lib::{ingest, ledger};
+use waylode_core::engine::git_cli::validate_repo;
+use waylode_core::{ingest, ledger};
 
 /// The library's environment-override guard, compiled into this crate too.
 ///
-/// `waylode_lib::test_support` is `#[cfg(test)]` and `pub(crate)`, so it does
+/// `waylode_core::test_support` is `#[cfg(test)]` and `pub(crate)`, so it does
 /// not exist from here — but this binary overrides `GITPULSE_TRANSCRIPT_ROOT`
 /// exactly as `ingest` does and leaked it exactly as `ingest` did. Including
 /// the one implementation by path (as `tests/common/process_trust.rs` is
@@ -389,7 +389,7 @@ fn run_cycle(repo: &str, cycle: u64) -> CycleReport {
     // for it. The daemon takes paths straight from an operator's command line,
     // so unlike the app it cannot assume they were already checked.
     let address = validate_repo(repo).and_then(|canonical| {
-        waylode_lib::ledger::bindings::repository_address(&canonical.to_string_lossy())
+        waylode_core::ledger::bindings::repository_address(&canonical.to_string_lossy())
             .map_err(|error| error.to_string().into())
     });
     let address = match address {
@@ -459,25 +459,25 @@ fn main() {
     // Agent and scheduled work: shed before the app the user is looking at is
     // deferred, on every thread this process starts. First, so no thread has
     // already been given the app's default.
-    waylode_lib::engine::process::run_process_as_background();
+    waylode_core::engine::process::run_process_as_background();
     // And from the per-user spawn budget every Waylode process shares, before
     // any spawn builds the gate.
-    waylode_lib::engine::process::run_process_with_shared_spawn_budget();
+    waylode_core::engine::process::run_process_with_shared_spawn_budget();
     // The daemon runs unattended for hours, which is precisely when nobody is
     // watching stderr. Without this it had no durable record and no panic
     // hook at all: a crash mid-catch-up left the ledger hole it exists to
     // fill, and nothing anywhere that said why.
-    waylode_lib::logging::init();
-    waylode_lib::logging::install_panic_hook();
+    waylode_core::logging::init();
+    waylode_core::logging::install_panic_hook();
     // The daemon is the other process that prunes the log directory.
-    waylode_lib::logging::start_log_pruner();
+    waylode_core::logging::start_log_pruner();
     // Unattended catch-up walks every repository it was given, so it is the
     // binary most likely to run out of descriptors and the least likely to
     // have anyone watching when it does.
-    log::info!(target: "setup", "{}", waylode_lib::limits::raise_open_file_limit().describe());
-    let signals = waylode_lib::procguard::install_signal_handlers();
+    log::info!(target: "setup", "{}", waylode_core::limits::raise_open_file_limit().describe());
+    let signals = waylode_core::procguard::install_signal_handlers();
     signals.log_setup();
-    waylode_lib::procguard::containment().log_setup();
+    waylode_core::procguard::containment().log_setup();
     let argv: Vec<String> = std::env::args().skip(1).collect();
     match parse(&argv) {
         Parsed::Help => {
@@ -488,12 +488,12 @@ fn main() {
         }
         Parsed::Error(reason) => {
             log::error!(target: "wayloded", "{reason}; run wayloded --help for usage");
-            waylode_lib::procguard::exit(2);
+            waylode_core::procguard::exit(2);
         }
         Parsed::Relay(relay_cfg) => {
             let config_dir = match relay_cfg
                 .config_dir
-                .or_else(waylode_lib::tool_config::default_config_dir)
+                .or_else(waylode_core::tool_config::default_config_dir)
             {
                 Some(dir) => dir,
                 None => {
@@ -501,11 +501,11 @@ fn main() {
                         target: "wayloded",
                         "application config directory unavailable; cannot start --relay"
                     );
-                    waylode_lib::procguard::exit(1);
+                    waylode_core::procguard::exit(1);
                 }
             };
-            let code = waylode_lib::remote::run_relay_mode(&config_dir, relay_cfg.once, None);
-            waylode_lib::procguard::exit(code);
+            let code = waylode_core::remote::run_relay_mode(&config_dir, relay_cfg.once, None);
+            waylode_core::procguard::exit(code);
         }
         Parsed::Run(config) => {
             // One daemon per profile. Held for the process's life; the kernel
@@ -513,26 +513,26 @@ fn main() {
             // writers on one ledger duplicate transcript rows, and an old
             // daemon left over from before an upgrade writes with the old
             // build's cursors.
-            let _daemon = match waylode_lib::daemon_lock::default_dir() {
+            let _daemon = match waylode_core::daemon_lock::default_dir() {
                 None => {
                     log::error!(target: "wayloded", "application config directory unavailable; cannot take the daemon lock");
-                    waylode_lib::procguard::exit(1);
+                    waylode_core::procguard::exit(1);
                 }
                 Some(dir) => {
-                    match waylode_lib::daemon_lock::acquire(&dir, env!("CARGO_PKG_VERSION")) {
-                        waylode_lib::daemon_lock::Acquire::Held(lock) => lock,
-                        waylode_lib::daemon_lock::Acquire::Occupied(owner) => {
+                    match waylode_core::daemon_lock::acquire(&dir, env!("CARGO_PKG_VERSION")) {
+                        waylode_core::daemon_lock::Acquire::Held(lock) => lock,
+                        waylode_core::daemon_lock::Acquire::Occupied(owner) => {
                             log::error!(
                                 target: "wayloded",
                                 "another wayloded already runs for this profile (pid {}, version {}); not starting a second",
                                 owner.pid.map_or("unknown".into(), |pid| pid.to_string()),
                                 owner.version.as_deref().unwrap_or("unknown"),
                             );
-                            waylode_lib::procguard::exit(3);
+                            waylode_core::procguard::exit(3);
                         }
-                        waylode_lib::daemon_lock::Acquire::Unavailable(reason) => {
+                        waylode_core::daemon_lock::Acquire::Unavailable(reason) => {
                             log::error!(target: "wayloded", "the daemon lock could not be taken, so nothing runs: {reason}");
-                            waylode_lib::procguard::exit(1);
+                            waylode_core::procguard::exit(1);
                         }
                     }
                 }
@@ -548,7 +548,7 @@ fn main() {
                         // here would take down a daemon over a log line.
                         Err(e) => {
                             log::error!(target: "wayloded", "could not report cycle: {e}");
-                            waylode_lib::procguard::exit(1);
+                            waylode_core::procguard::exit(1);
                         }
                     }
                 }
@@ -562,14 +562,15 @@ fn main() {
     // Not a bare `return`: a cycle that finished while a caught signal was
     // still being swept would otherwise exit 0 out from under the sweep, and
     // tell the supervisor a terminated run was clean.
-    waylode_lib::procguard::exit(0);
+    waylode_core::procguard::exit(0);
 }
 
 fn write_output(bytes: &[u8]) {
-    static OUTPUT: std::sync::OnceLock<Result<waylode_lib::output::BoundedOutput, std::io::Error>> =
-        std::sync::OnceLock::new();
+    static OUTPUT: std::sync::OnceLock<
+        Result<waylode_core::output::BoundedOutput, std::io::Error>,
+    > = std::sync::OnceLock::new();
     let result = OUTPUT.get_or_init(|| {
-        waylode_lib::output::BoundedOutput::new(
+        waylode_core::output::BoundedOutput::new(
             std::io::stdout(),
             "wayloded-stdout",
             4 * 1024 * 1024,
@@ -582,14 +583,14 @@ fn write_output(bytes: &[u8]) {
     };
     if let Some(error) = error {
         log::error!(target: "wayloded", "stdout failed: {error}; stopping without retry");
-        waylode_lib::procguard::exit(1);
+        waylode_core::procguard::exit(1);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use waylode_lib::procguard::LockedSpawn;
+    use waylode_core::procguard::LockedSpawn;
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| (*s).to_string()).collect()
@@ -847,8 +848,8 @@ mod tests {
             assert!(out.status.success(), "git {args:?}: {out:?}");
         };
         git(&["init", "-b", "main"]);
-        let view = waylode_lib::repository_trust::inspect(repo.path().to_str().unwrap()).unwrap();
-        waylode_lib::repository_trust::grant(repo.path().to_str().unwrap(), &view.identity, false)
+        let view = waylode_core::repository_trust::inspect(repo.path().to_str().unwrap()).unwrap();
+        waylode_core::repository_trust::grant(repo.path().to_str().unwrap(), &view.identity, false)
             .unwrap();
         git(&["config", "user.name", "T"]);
         git(&["config", "user.email", "t@e.com"]);
@@ -896,8 +897,8 @@ mod tests {
             assert!(out.status.success(), "git {args:?}: {out:?}");
         };
         git(&["init", "-b", "main"]);
-        let view = waylode_lib::repository_trust::inspect(repo.path().to_str().unwrap()).unwrap();
-        waylode_lib::repository_trust::grant(repo.path().to_str().unwrap(), &view.identity, false)
+        let view = waylode_core::repository_trust::inspect(repo.path().to_str().unwrap()).unwrap();
+        waylode_core::repository_trust::grant(repo.path().to_str().unwrap(), &view.identity, false)
             .unwrap();
         git(&["commit", "--allow-empty", "-m", "seed"]);
         let parent = tempfile::tempdir().expect("worktree parent");
@@ -909,19 +910,19 @@ mod tests {
             linked.to_str().expect("utf8 linked path"),
         ]);
         let linked = linked.canonicalize().expect("canonical linked worktree");
-        let view = waylode_lib::repository_trust::inspect(linked.to_str().unwrap()).unwrap();
-        waylode_lib::repository_trust::grant(linked.to_str().unwrap(), &view.identity, false)
+        let view = waylode_core::repository_trust::inspect(linked.to_str().unwrap()).unwrap();
+        waylode_core::repository_trust::grant(linked.to_str().unwrap(), &view.identity, false)
             .unwrap();
-        waylode_lib::ledger::append(waylode_lib::ledger::Draft {
+        waylode_core::ledger::append(waylode_core::ledger::Draft {
             repo_path: linked.to_string_lossy().into_owned(),
             worktree_path: Some(linked.to_string_lossy().into_owned()),
             action: "git.commit".to_string(),
-            actor_kind: Some(waylode_lib::ledger::ActorKind::Human),
-            outcome: Some(waylode_lib::ledger::Outcome::Ok),
+            actor_kind: Some(waylode_core::ledger::ActorKind::Human),
+            outcome: Some(waylode_core::ledger::Outcome::Ok),
             ..Default::default()
         })
         .expect("legacy sibling row");
-        let legacy_ulid = waylode_lib::ledger::tail(&linked.to_string_lossy(), 0, 10)
+        let legacy_ulid = waylode_core::ledger::tail(&linked.to_string_lossy(), 0, 10)
             .expect("legacy ledger")
             .remove(0)
             .ulid;
@@ -936,7 +937,7 @@ mod tests {
         });
         assert!(second.recording, "{second:?}");
         let rows =
-            waylode_lib::ledger::tail(&main.to_string_lossy(), 0, 1000).expect("family ledger");
+            waylode_core::ledger::tail(&main.to_string_lossy(), 0, 1000).expect("family ledger");
         let imported: Vec<_> = rows
             .iter()
             .filter(|event| event.ulid == legacy_ulid)
@@ -948,7 +949,7 @@ mod tests {
         );
         assert_eq!(
             imported[0].worktree_path.as_deref(),
-            Some(waylode_lib::ledger::redact::text(&linked.to_string_lossy()).as_str())
+            Some(waylode_core::ledger::redact::text(&linked.to_string_lossy()).as_str())
         );
     }
 
@@ -1014,7 +1015,7 @@ mod tests {
     fn relay_mode_refuses_free_tier_and_opt_out_with_exit_4_before_any_socket() {
         let free_dir = tempfile::tempdir().expect("free config dir");
         assert_eq!(
-            waylode_lib::remote::run_relay_mode(free_dir.path(), true, None),
+            waylode_core::remote::run_relay_mode(free_dir.path(), true, None),
             4,
             "default free config must exit 4"
         );
@@ -1027,20 +1028,20 @@ mod tests {
         );
 
         let opt_out_dir = tempfile::tempdir().expect("opt-out config dir");
-        let opt_out = waylode_lib::remote::config::RemoteControlConfig {
-            tier: waylode_lib::remote::config::Tier::Pro,
+        let opt_out = waylode_core::remote::config::RemoteControlConfig {
+            tier: waylode_core::remote::config::Tier::Pro,
             remote_control_enabled: false,
             ..Default::default()
         };
         std::fs::write(
             opt_out_dir
                 .path()
-                .join(waylode_lib::remote::config::REMOTE_CONFIG_FILE),
+                .join(waylode_core::remote::config::REMOTE_CONFIG_FILE),
             serde_json::to_vec(&opt_out).unwrap(),
         )
         .unwrap();
         assert_eq!(
-            waylode_lib::remote::run_relay_mode(opt_out_dir.path(), true, None),
+            waylode_core::remote::run_relay_mode(opt_out_dir.path(), true, None),
             4,
             "pro tier with remote_control_enabled=false must exit 4"
         );
@@ -1053,8 +1054,8 @@ mod tests {
         );
 
         let pro_dir = tempfile::tempdir().expect("pro config dir");
-        let pro = waylode_lib::remote::config::RemoteControlConfig {
-            tier: waylode_lib::remote::config::Tier::Pro,
+        let pro = waylode_core::remote::config::RemoteControlConfig {
+            tier: waylode_core::remote::config::Tier::Pro,
             remote_control_enabled: true,
             keychain_access_group: "com.gitpulse.test.unprovisioned-group".into(),
             ..Default::default()
@@ -1062,16 +1063,16 @@ mod tests {
         std::fs::write(
             pro_dir
                 .path()
-                .join(waylode_lib::remote::config::REMOTE_CONFIG_FILE),
+                .join(waylode_core::remote::config::REMOTE_CONFIG_FILE),
             serde_json::to_vec(&pro).unwrap(),
         )
         .unwrap();
         assert_eq!(
-            waylode_lib::remote::run_relay_mode(pro_dir.path(), true, None),
+            waylode_core::remote::run_relay_mode(pro_dir.path(), true, None),
             4,
             "pro tier without provisioned OS Keychain trust anchor must fail closed with exit 4 (never in-memory fallback)"
         );
-        let state = waylode_lib::remote::tunnel::read_remote_approval_state(pro_dir.path())
+        let state = waylode_core::remote::tunnel::read_remote_approval_state(pro_dir.path())
             .expect("state written");
         assert!(state.is_released(), "expected released state: {state:?}");
         let state_json = serde_json::to_string(&state).unwrap();

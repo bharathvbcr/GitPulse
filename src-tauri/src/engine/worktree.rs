@@ -11476,7 +11476,7 @@ some-future-field whatever
         // implementation on its own turns one of the two red, which is the
         // whole point of keeping the corpus outside both.
         let raw = std::fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
+            env!("WAYLODE_TAURI_ROOT"),
             "/../src/lib/work/agentWorktree.cases.json"
         ))
         .expect("reading src/lib/work/agentWorktree.cases.json");
@@ -11752,7 +11752,7 @@ some-future-field whatever
             !owner.contains(&needle),
             "the object-database owner builds a checkout merge"
         );
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        let root = std::path::Path::new(env!("WAYLODE_TAURI_ROOT"))
             .parent()
             .expect("the crate lives in src-tauri");
         for rel in [

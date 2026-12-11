@@ -87,14 +87,14 @@ fn parse(argv: &[String]) -> Parsed {
 fn main() {
     // From the per-user spawn budget every GitPulse process shares, before any
     // spawn builds the gate.
-    waylode_lib::engine::process::run_process_with_shared_spawn_budget();
-    waylode_lib::logging::init();
-    waylode_lib::logging::install_panic_hook();
+    waylode_core::engine::process::run_process_with_shared_spawn_budget();
+    waylode_core::logging::init();
+    waylode_core::logging::install_panic_hook();
     // Two descriptors per terminal, for every terminal the user has open.
-    log::info!(target: "setup", "{}", waylode_lib::limits::raise_open_file_limit().describe());
+    log::info!(target: "setup", "{}", waylode_core::limits::raise_open_file_limit().describe());
     // A signal stops every session with the hangup grace and records each
     // exit (the shutdown hook `serve` registers), then exits.
-    let signals = waylode_lib::procguard::install_signal_handlers();
+    let signals = waylode_core::procguard::install_signal_handlers();
     signals.log_setup();
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let code = match parse(&argv) {
@@ -104,7 +104,7 @@ fn main() {
         }
         Parsed::Version => {
             #[cfg(unix)]
-            let protocol = waylode_lib::terminal::host::PROTOCOL.to_string();
+            let protocol = waylode_core::terminal::host::PROTOCOL.to_string();
             #[cfg(not(unix))]
             let protocol = "none".to_string();
             println!(
@@ -119,12 +119,12 @@ fn main() {
         }
         Parsed::Run { dir, idle_exit } => run(dir, idle_exit),
     };
-    waylode_lib::procguard::exit(code);
+    waylode_core::procguard::exit(code);
 }
 
 #[cfg(unix)]
 fn run(dir: Option<std::path::PathBuf>, idle_exit: Option<Duration>) -> i32 {
-    use waylode_lib::terminal::host;
+    use waylode_core::terminal::host;
     let Some(dir) = dir.or_else(host::default_dir) else {
         eprintln!("waylode-ptyd: the application config directory is unavailable; pass --dir");
         return host::server::exit_code::FAILED;

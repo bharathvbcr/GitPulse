@@ -1,50 +1,40 @@
 /**
- * The headless split (spec 004 T-25): `waylode-hook`, `waylode-mcp`, `wayloded`
- * and `waylode-ptyd` build with `--no-default-features`, which only holds while every
- * GUI-only crate is optional and reachable solely through the `gui` feature.
- *
- * One non-optional `tauri` line, or one plugin that drifts out of the `gui`
- * list, silently puts GTK/WebKit back into the headless graph; nothing in the
- * Rust source would say so. This reads the manifest and build script as text.
+ * Headless Cargo workspace contract: `waylode-core` (library plus `wayloded`,
+ * `waylode-mcp`, `waylode-hook`, and `waylode-ptyd`) must have ZERO desktop or
+ * GUI crates in any dependency section (`[dependencies]`, `[build-dependencies]`,
+ * `[dev-dependencies]`, or target-specific tables), and must be verified on a
+ * GTK/WebKit-free Linux CI job and container stage.
  */
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { CARGO_ARGS } from "./check-headless-tests.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const cargo = readFileSync(path.join(REPO_ROOT, "src-tauri", "Cargo.toml"), "utf8");
-const buildRs = readFileSync(path.join(REPO_ROOT, "src-tauri", "build.rs"), "utf8");
+const workspaceCargo = readFileSync(path.join(REPO_ROOT, "src-tauri", "Cargo.toml"), "utf8");
+const coreCargo = readFileSync(path.join(REPO_ROOT, "src-tauri", "waylode-core", "Cargo.toml"), "utf8");
+const desktopCargo = readFileSync(path.join(REPO_ROOT, "src-tauri", "waylode-desktop", "Cargo.toml"), "utf8");
+const coreBuildRs = readFileSync(path.join(REPO_ROOT, "src-tauri", "waylode-core", "build.rs"), "utf8");
 
-/** Crates that exist only for the desktop shell. */
+/** Crates that exist exclusively for the desktop shell and must never appear in waylode-core. */
 const GUI_CRATES = [
   "tauri",
   "tauri-build",
+  "tao",
+  "wry",
+  "rfd",
+  "gtk",
+  "webkit2gtk",
   "tauri-plugin-opener",
   "tauri-plugin-autostart",
   "tauri-plugin-single-instance",
-  "rfd",
-  "wry",
 ];
 
-/** The text of one `[table]`, comments dropped, up to the next table header. */
-function table(name: string): string {
-  const header = `[${name}]`;
-  const start = cargo.split("\n").findIndex((line) => line.trim() === header);
-  if (start < 0) return "";
-  const body: string[] = [];
-  for (const line of cargo.split("\n").slice(start + 1)) {
-    if (/^\s*\[/.test(line)) break;
-    if (!line.trim().startsWith("#")) body.push(line);
-  }
-  return body.join("\n");
-}
-
-/** Every dependency entry for `crate`, across all `dependencies` tables except dev. */
-function dependencyEntries(crate: string): string[] {
+/** Every dependency entry for `crate`, across ALL dependency tables including dev and build. */
+function allDependencyEntries(manifest: string, crate: string): string[] {
   const out: string[] = [];
-  const lines = cargo.split("\n");
+  const lines = manifest.split("\n");
   let section = "";
   for (let i = 0; i < lines.length; i += 1) {
     const header = /^\s*\[(.+)\]\s*$/.exec(lines[i]);
@@ -52,186 +42,119 @@ function dependencyEntries(crate: string): string[] {
       section = header[1];
       continue;
     }
-    if (!/(^|\.)(build-)?dependencies$/.test(section)) continue;
+    if (!/(^|\.)(build-|dev-)?dependencies$/.test(section)) continue;
     const entry = new RegExp(`^\\s*${crate.replace(/-/g, "[-]")}\\s*=\\s*(.*)$`).exec(lines[i]);
     if (!entry) continue;
     let text = entry[1];
-    // A multi-line inline table runs until its closing brace/bracket balances.
     let depth = (text.match(/[{[]/g) ?? []).length - (text.match(/[}\]]/g) ?? []).length;
     while (depth > 0 && i + 1 < lines.length) {
       i += 1;
       text += lines[i];
       depth += (lines[i].match(/[{[]/g) ?? []).length - (lines[i].match(/[}\]]/g) ?? []).length;
     }
-    out.push(text);
+    out.push(`[${section}] ${crate} = ${text}`);
   }
   return out;
 }
 
-describe("the gui feature owns every GUI-only crate", () => {
-  const features = table("features");
-
-  it("is on by default, so the app builds unchanged", () => {
-    expect(features).toMatch(/^\s*default\s*=\s*\[[^\]]*"gui"/m);
+describe("src-tauri Cargo workspace splits waylode-core and waylode-desktop", () => {
+  it("declares a Cargo workspace with waylode-core, waylode-desktop, and root patches", () => {
+    expect(workspaceCargo).toMatch(/^\s*\[workspace\]/m);
+    expect(workspaceCargo).toContain('"waylode-core"');
+    expect(workspaceCargo).toContain('"waylode-desktop"');
+    expect(workspaceCargo).toMatch(/^\s*\[patch\.crates-io\]/m);
   });
 
   for (const crate of GUI_CRATES) {
-    it(`${crate} is optional and listed only under gui`, () => {
-      const entries = dependencyEntries(crate);
-      expect(entries.length, `${crate} must be declared`).toBeGreaterThan(0);
-      for (const entry of entries) {
-        expect(entry, `${crate} must be optional`).toMatch(/optional\s*=\s*true/);
-      }
-      const gui = /^\s*gui\s*=\s*\[([^\]]*)\]/ms.exec(features)?.[1] ?? "";
-      expect(gui, `${crate} must be enabled by the gui feature`).toContain(`"dep:${crate}"`);
-      // No other feature may switch it on: that would resurrect it headless.
-      const others = features.replace(/^\s*gui\s*=\s*\[[^\]]*\]/ms, "");
-      expect(others).not.toContain(`dep:${crate}`);
+    it(`waylode-core/Cargo.toml has zero ${crate} entries in any dependency section`, () => {
+      expect(allDependencyEntries(coreCargo, crate)).toEqual([]);
     });
   }
 
-  it("keeps the GUI binary, and every test that links tauri, behind gui", () => {
-    const bin = /\[\[bin\]\]\s*name = "waylode"\s*path = "src\/main\.rs"([\s\S]*?)(?=\n\[|$)/.exec(cargo)?.[1] ?? "";
-    expect(bin).toMatch(/required-features\s*=\s*\["gui"\]/);
-  });
-
-  it("gates every integration test and bench that names Tauri or a gui-only module", () => {
-    const guiOnly =
-      /(^|[^"\w])(tauri::|use tauri|tauri_plugin|waylode_lib::(commands|mavi|native_rendering|host_platform|desktop|context|run\b))|quiet_app/;
-    const missing: string[] = [];
-    for (const [dir, kind] of [
-      ["tests", "test"],
-      ["benches", "bench"],
-    ] as const) {
-      const base = path.join(REPO_ROOT, "src-tauri", dir);
-      for (const file of readdirSync(base).filter((name) => name.endsWith(".rs"))) {
-        if (!guiOnly.test(readFileSync(path.join(base, file), "utf8"))) continue;
-        const name = file.replace(/\.rs$/, "");
-        const block = new RegExp(`\\[\\[${kind}\\]\\]\\s*name = "${name}"([\\s\\S]*?)(?=\\n\\[|$)`).exec(cargo)?.[1] ?? "";
-        if (!/required-features\s*=\s*\["gui"\]/.test(block)) missing.push(`${dir}/${file}`);
-      }
+  it("waylode-desktop/Cargo.toml exclusively owns the desktop crates and waylode binary", () => {
+    for (const crate of ["tauri", "tauri-build", "tao", "wry", "rfd", "gtk"]) {
+      expect(
+        allDependencyEntries(desktopCargo, crate).length,
+        `${crate} must be declared in waylode-desktop/Cargo.toml`,
+      ).toBeGreaterThan(0);
     }
-    expect(missing).toEqual([]);
+    expect(desktopCargo).toMatch(/\[\[bin\]\]\s*name = "waylode"\s*path = "\.\.\/src\/main\.rs"/);
   });
 
-  it("leaves the four headless binaries free of required-features", () => {
+  it("waylode-core/Cargo.toml declares the four headless binaries", () => {
     for (const name of ["wayloded", "waylode-mcp", "waylode-hook", "waylode-ptyd"]) {
-      const block = new RegExp(`\\[\\[bin\\]\\]\\s*name = "${name}"\\s*path = "[^"]+"([\\s\\S]*?)(?=\\n\\[|$)`).exec(cargo)?.[1];
-      expect(block, `${name} bin entry`).toBeDefined();
-      expect(block).not.toContain("required-features");
+      expect(coreCargo).toMatch(new RegExp(`\\[\\[bin\\]\\]\\s*name = "${name}"`));
     }
+  });
+
+  it("waylode-core/build.rs never invokes tauri_build", () => {
+    expect(coreBuildRs).not.toContain("tauri_build");
   });
 });
 
-/**
- * A headless stand-in is compiled only with `--no-default-features`, so a rename
- * in the real module would pass every default-feature check and break only the
- * headless build. Each stand-in's public item names must exist in the real file.
- */
-describe("headless stand-ins keep the names their callers use", () => {
+describe("trait boundaries replace *_headless.rs stand-in modules", () => {
   const src = path.join(REPO_ROOT, "src-tauri", "src");
-  const itemNames = (text: string): string[] =>
-    [...text.matchAll(/^\s*(?:pub(?:\([a-z]+\))?\s+)?(?:async\s+)?(?:fn|struct|enum|const|static|type)\s+([A-Za-z_][A-Za-z0-9_]*)/gm)].map(
-      (match) => match[1],
-    );
-  const pairs: [string, string][] = [
-    ["workbench/notifications_headless.rs", "workbench/notifications.rs"],
-    ["workbench/external_changes_headless.rs", "workbench/external_changes.rs"],
-  ];
 
-  for (const [standIn, real] of pairs) {
-    it(`${standIn} declares only items that ${real} declares`, () => {
-      const names = itemNames(readFileSync(path.join(src, standIn), "utf8"));
-      expect(names.length, "the stand-in must declare something").toBeGreaterThan(0);
-      const realNames = new Set(itemNames(readFileSync(path.join(src, real), "utf8")));
-      expect(names.filter((name) => !realNames.has(name))).toEqual([]);
+  for (const removed of [
+    "desktop_headless.rs",
+    "workbench/notifications_headless.rs",
+    "workbench/external_changes_headless.rs",
+  ]) {
+    it(`${removed} has been removed in favor of host.rs traits`, () => {
+      expect(existsSync(path.join(src, removed))).toBe(false);
     });
   }
 
-  it("desktop_headless.rs includes only files that exist, at the real desktop paths", () => {
-    const text = readFileSync(path.join(src, "desktop_headless.rs"), "utf8");
-    const paths = [...text.matchAll(/#\[path = "([^"]+)"\]/g)].map((match) => match[1]);
-    expect(paths.length).toBeGreaterThan(0);
-    for (const file of paths) {
-      expect(file.startsWith("desktop/"), file).toBe(true);
-      expect(() => readFileSync(path.join(src, file), "utf8"), file).not.toThrow();
-    }
-  });
-
-  it("rt.rs offers block_on to both the gui and the headless build", () => {
-    const text = readFileSync(path.join(src, "rt.rs"), "utf8");
-    expect(text.match(/fn block_on/g)?.length).toBe(2);
+  it("host.rs defines DesktopHost, NotificationBridge, and ExternalChangesHost", () => {
+    const hostRs = readFileSync(path.join(src, "host.rs"), "utf8");
+    expect(hostRs).toContain("pub trait DesktopHost");
+    expect(hostRs).toContain("pub trait NotificationBridge");
+    expect(hostRs).toContain("pub trait ExternalChangesHost");
   });
 });
 
-describe("build.rs does not run Tauri codegen without the gui feature", () => {
-  it("reads CARGO_FEATURE_GUI before the ACL scan and tauri_build", () => {
-    const gate = buildRs.indexOf('var_os("CARGO_FEATURE_GUI")');
-    expect(gate, "build.rs must consult CARGO_FEATURE_GUI").toBeGreaterThan(-1);
-    expect(gate).toBeLessThan(buildRs.indexOf("tauri_build::try_build"));
-    expect(gate).toBeLessThan(buildRs.indexOf('read_to_string("src/lib.rs")'));
-  });
-
-  it("only names tauri_build where it is compiled in", () => {
-    expect(buildRs).toMatch(/#\[cfg\(feature = "gui"\)\]\s*fn build_tauri/);
-  });
-});
-
-/**
- * `check:headless` is only worth its name while it builds every binary the
- * manifest says builds headless, and while something runs the headless tests
- * rather than only compiling. Both were once false with every gate green: the
- * script listed three of four binaries, and no workflow step ran
- * `--no-default-features` with `--test`.
- */
-describe("the headless gates cover what the manifest and workflow claim", () => {
+describe("headless CI job, scripts, and container stage verify GTK-free Linux", () => {
   const pkg = JSON.parse(readFileSync(path.join(REPO_ROOT, "package.json"), "utf8")) as {
     scripts: Record<string, string>;
   };
   const ci = readFileSync(path.join(REPO_ROOT, ".github", "workflows", "ci.yml"), "utf8");
+  const containerfile = readFileSync(path.join(REPO_ROOT, "Containerfile.linux-test"), "utf8");
 
-  /** Every [[bin]] that does not require the gui feature. */
-  function headlessBins(): string[] {
-    const names: string[] = [];
-    for (const block of cargo.split(/^\[\[bin\]\]/m).slice(1)) {
-      const body = block.split(/^\[/m)[0];
-      if (/required-features\s*=\s*\["gui"\]/.test(body)) continue;
-      const name = /^\s*name\s*=\s*"([^"]+)"/m.exec(body)?.[1];
-      if (name) names.push(name);
-    }
-    return names.sort();
-  }
-
-  it("check:headless builds exactly the binaries that need no gui feature, locked", () => {
+  it("check:headless checks -p waylode-core --all-targets with --locked", () => {
     const script = pkg.scripts["check:headless"];
-    expect(script, "check:headless must exist").toBeDefined();
-    expect(script).toContain("--no-default-features");
+    expect(script).toBeDefined();
+    expect(script).toContain("-p waylode-core");
     expect(script).toContain("--locked");
-    const built = [...script.matchAll(/--bin\s+(\S+)/g)].map((match) => match[1]).sort();
-    expect(headlessBins().length, "the manifest must declare headless bins").toBeGreaterThanOrEqual(4);
-    expect(built).toEqual(headlessBins());
+    expect(script).toContain("--all-targets");
   });
 
-  it("a workflow step runs the headless tests, not only the headless build", () => {
-    const stepScripts = [...ci.matchAll(/run:\s*bun run (\S+)/g)].map((match) => match[1]);
-    const commands: string[] = [];
-    for (const name of stepScripts) {
-      const script = pkg.scripts[name] ?? "";
-      commands.push(script);
-      // A step may go through a wrapper that owns the cargo argv.
-      if (/node scripts\/check-headless-tests\.mjs/.test(script)) {
-        commands.push(`cargo ${CARGO_ARGS.join(" ")}`);
-      }
-    }
-    commands.push(...ci.split("\n").filter((line) => /cargo test/.test(line)));
-    const runs = commands.some((line) => line.includes("--no-default-features") && /--test\s+trust_cli_process/.test(line));
-    expect(runs, "no ci.yml step combines --no-default-features with --test trust_cli_process").toBe(true);
+  it("check-headless-tests.mjs tests -p waylode-core including --lib and integration tests", () => {
+    const joined = CARGO_ARGS.join(" ");
+    expect(joined).toContain("-p waylode-core");
+    expect(joined).toContain("--lib");
+    expect(joined).toContain("--test trust_cli_process");
+    expect(joined).toContain("--test headless_wiring_process");
+    expect(joined).toContain("--test mcp_stdio");
   });
 
-  it("the Linux-only Headless Tests step runs a script that requires a headless test to have executed", () => {
-    const script = readFileSync(path.join(REPO_ROOT, "scripts", "check-headless-tests.mjs"), "utf8");
-    expect(script).toContain("--no-default-features");
-    expect(script).toContain("headless_build::");
-    expect(ci).toMatch(/name: Headless Tests\s+if: \$\{\{ !cancelled\(\) && runner\.os == 'Linux' \}\}\s+run: bun run check:headless-tests/);
+  it("ci.yml has a dedicated GTK-free rust-headless-linux job without GTK3 or WebKit2GTK", () => {
+    const start = ci.indexOf("  rust-headless-linux:");
+    expect(start, "ci.yml must define rust-headless-linux").toBeGreaterThan(-1);
+    const nextJob = ci.indexOf("\n  rust-lint:", start);
+    const jobBlock = nextJob > start ? ci.slice(start, nextJob) : ci.slice(start);
+    expect(jobBlock).not.toContain("libgtk-3-dev");
+    expect(jobBlock).not.toContain("libwebkit2gtk-4.1-dev");
+    expect(jobBlock).toContain("bun run check:headless");
+    expect(jobBlock).toContain("bun run check:headless-tests");
+  });
+
+  it("Containerfile.linux-test defines a GTK-free headless stage before desktop", () => {
+    const headlessStart = containerfile.indexOf("AS headless");
+    const desktopStart = containerfile.indexOf("AS desktop");
+    expect(headlessStart).toBeGreaterThan(-1);
+    expect(desktopStart).toBeGreaterThan(headlessStart);
+    const headlessStage = containerfile.slice(headlessStart, desktopStart);
+    expect(headlessStage).not.toContain("libgtk-3-dev");
+    expect(headlessStage).not.toContain("libwebkit2gtk-4.1-dev");
   });
 });

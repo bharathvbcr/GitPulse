@@ -43,7 +43,7 @@ const TEST_ONLY: &[(&str, &str)] = &[
 ];
 
 fn src() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
+    Path::new(env!("WAYLODE_TAURI_ROOT")).join("src")
 }
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {

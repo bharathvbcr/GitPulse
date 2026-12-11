@@ -16,7 +16,7 @@ mod common;
 use std::path::{Path, PathBuf};
 
 fn crate_dir() -> &'static Path {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    Path::new(env!("WAYLODE_TAURI_ROOT"))
 }
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {

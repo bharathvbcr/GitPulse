@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const TAURI_CONF_PATH = path.join(REPO_ROOT, "src-tauri", "tauri.conf.json");
+const TAURI_CONF_PATH = path.join(REPO_ROOT, "src-tauri", "waylode-desktop", "tauri.conf.json");
 
 /**
  * Compute RFC 4122 UUIDv5 (DNS namespace) matching tauri-bundler's WiX

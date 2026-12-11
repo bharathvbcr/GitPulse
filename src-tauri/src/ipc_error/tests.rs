@@ -105,6 +105,7 @@ fn produced(kind: IpcErrorKind) -> IpcError {
             run_command(|| Err::<(), _>(refused)).expect_err("the body failed")
         }
         // The real producer, so the committed case is what the command sends.
+        #[cfg(feature = "gui")]
         IpcErrorKind::EditorNotFound => {
             let refused = crate::desktop::editor::not_found(
                 crate::desktop::editor::EditorChoice::Cursor,
@@ -432,7 +433,7 @@ fn replay_safe_reads_are_exactly_the_reviewed_list() {
 #[test]
 fn every_replay_safe_read_is_a_command_that_does_not_write() {
     let mut sources = String::new();
-    for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src/commands"))
+    for entry in std::fs::read_dir(concat!(env!("WAYLODE_TAURI_ROOT"), "/src/commands"))
         .expect("commands directory")
     {
         let path = entry.expect("entry").path();

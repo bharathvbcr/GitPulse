@@ -253,6 +253,25 @@ struct Notice {
     title: String,
 }
 
+impl crate::host::NotificationBridge for Coordinator {
+    fn wake(&self) {
+        Coordinator::wake(self);
+    }
+
+    fn native_request(
+        &self,
+        host: &WorkbenchState,
+        method: &str,
+        input: &str,
+    ) -> Result<Value, WorkbenchError> {
+        native_request(host, method, input)
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
 impl Coordinator {
     pub(super) fn wake(&self) {
         // Full means a wake is already queued. Enabled profiles also reconcile
@@ -520,7 +539,12 @@ pub(crate) fn install(app: &tauri::AppHandle) {
         sender: sender.clone(),
         status: status.clone(),
     };
-    if host.0.notifications.set(coordinator).is_err() {
+    if host
+        .0
+        .notifications
+        .set(Arc::new(coordinator) as Arc<dyn crate::host::NotificationBridge>)
+        .is_err()
+    {
         return;
     }
     let installed = platform::install(sender, status.clone());
@@ -565,6 +589,7 @@ fn enqueue_response(host: &WorkbenchState, native: String, snooze: bool) -> Resu
         .0
         .notifications
         .get()
+        .and_then(|bridge| bridge.as_any().downcast_ref::<Coordinator>())
         .ok_or("native notifications are not installed in this process")?;
     let event = if native == RELIEF_SETTINGS_ID {
         // A relief banner's Settings, answered by another launch: it opens
@@ -1092,12 +1117,17 @@ pub(super) fn native_request(
             "Unknown native notification method.",
         ));
     }
-    let coordinator = host.0.notifications.get().ok_or_else(|| {
-        WorkbenchError::new(
-            "unsupported",
-            "Native notifications require the desktop application.",
-        )
-    })?;
+    let coordinator = host
+        .0
+        .notifications
+        .get()
+        .and_then(|bridge| bridge.as_any().downcast_ref::<Coordinator>())
+        .ok_or_else(|| {
+            WorkbenchError::new(
+                "unsupported",
+                "Native notifications require the desktop application.",
+            )
+        })?;
     let available = coordinator
         .status
         .lock()
@@ -1230,7 +1260,11 @@ mod tests {
             sender,
             status: Arc::new(Mutex::new(Status::default())),
         };
-        assert!(host.0.notifications.set(coordinator).is_ok());
+        assert!(host
+            .0
+            .notifications
+            .set(Arc::new(coordinator) as Arc<dyn crate::host::NotificationBridge>)
+            .is_ok());
         enqueue_response(&host, "open-me".into(), false).unwrap();
         assert!(matches!(receiver.try_recv(), Ok(Event::Activate(n)) if n == "open-me"));
         enqueue_response(&host, "later".into(), true).unwrap();
@@ -1896,7 +1930,7 @@ mod tests {
             "1cf0341b1cc7b556701b5bfb17c3ed02b2eba2e87863928b4de8e1cc7225fd3b",
         ];
 
-        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let manifest_dir = std::path::Path::new(env!("WAYLODE_TAURI_ROOT"));
         let tauri_conf_raw = std::fs::read_to_string(manifest_dir.join("tauri.conf.json"))
             .expect("read tauri.conf.json");
         let tauri_conf: Value =

@@ -400,12 +400,28 @@ jobs:
     # took 28 to 58 minutes (Linux 28m00s and 34m30s, Windows 57m30s and 48m06s).
     timeout-minutes: ${{ matrix.limit }}
     steps:
+      # By tag, then compared with the commit preflight identified: see the
+      # tests job for why the commit output is not checked out directly.
       - name: Checkout Release Tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ needs.preflight.outputs.commit }}
+          ref: refs/tags/${{ env.RELEASE_TAG }}
           fetch-tags: true
           persist-credentials: false
+
+      - name: Confirm Checkout Is The Preflight Commit
+        shell: bash
+        env:
+          PREFLIGHT_COMMIT: ${{ needs.preflight.outputs.commit }}
+        run: |
+          set -euo pipefail
+          head=$(git rev-parse HEAD)
+          echo "Preflight commit : $PREFLIGHT_COMMIT"
+          echo "Checked out      : $head"
+          if [ "$head" != "$PREFLIGHT_COMMIT" ]; then
+            echo "::error::The tag moved after preflight — refusing to build a different commit."
+            exit 1
+          fi
 
       - name: Install System Dependencies (Linux)
         if: startsWith(matrix.platform, 'ubuntu-')
@@ -462,6 +478,10 @@ jobs:
           echo "Extra tauri build args for $PLATFORM: ${args:-(none)}"
           echo "args=$args" >> "$GITHUB_OUTPUT"
 
+      - name: Build Headless Core Binaries
+        shell: bash
+        run: cargo build --manifest-path src-tauri/Cargo.toml --locked -p waylode-core --release
+
       # Compile/bundle matrix runs read-only with no GitHub release token or
       # releaseId; installers are staged as workflow artifacts and uploaded
       # solely by the downstream publish job.
@@ -469,6 +489,7 @@ jobs:
         id: tauri
         uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1
         with:
+          projectPath: src-tauri/waylode-desktop
           # No updater plugin is configured in tauri.conf.json, so there is no
           # latest.json to publish. v1 renamed the v0 updater-json input; the
           # old key is ignored and the default (true) would upload an updater
@@ -728,6 +749,7 @@ jobs:
           TRIPLE: ${{ matrix.triple }}
         run: |
           set -euo pipefail
+          cargo build --manifest-path src-tauri/Cargo.toml --locked -p waylode-core --release --target "$TRIPLE"
           bun tauri build --target "$TRIPLE" --no-bundle --config '{"build":{"beforeBuildCommand":""}}' -- --locked
 
       - name: Confirm The Build Did Not Rebuild The Frontend
@@ -756,7 +778,9 @@ jobs:
           const expected = { "aarch64-apple-darwin": "arm64", "x86_64-apple-darwin": "x86_64" }[triple];
           if (!expected) throw new Error(`Unknown macOS target: ${triple}`);
           const dir = path.join("src-tauri", "target", triple, "release");
-          const names = declaredBinaryNames(readFileSync("src-tauri/Cargo.toml", "utf8"));
+          const names = declaredBinaryNames(
+            `${readFileSync("src-tauri/waylode-desktop/Cargo.toml", "utf8")}\n${readFileSync("src-tauri/waylode-core/Cargo.toml", "utf8")}`,
+          );
           if (names.length === 0) throw new Error("Cargo.toml declares no binaries");
           for (const name of names) {
             const file = path.join(dir, name);

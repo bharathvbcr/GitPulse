@@ -544,7 +544,7 @@ fn search_roots() -> Vec<PathBuf> {
             roots.push(parent.to_path_buf());
         }
     }
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let manifest = PathBuf::from(env!("WAYLODE_TAURI_ROOT"));
     roots.push(manifest.clone());
     if let Some(parent) = manifest.parent() {
         roots.push(parent.to_path_buf());

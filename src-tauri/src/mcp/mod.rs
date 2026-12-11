@@ -13021,7 +13021,7 @@ mod tests {
     fn the_tasks_skill_states_the_limits_and_tools_the_code_enforces() {
         use crate::tasks::file_tasks as ft;
         let skill = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            std::path::Path::new(env!("WAYLODE_TAURI_ROOT"))
                 .join("../plugins/waylode/skills/tasks/SKILL.md"),
         )
         .unwrap();

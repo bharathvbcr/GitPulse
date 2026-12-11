@@ -506,7 +506,7 @@ fn only_the_gated_writer_builds_a_commit_graph_write_argv() {
             }
         }
     }
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let src = Path::new(env!("WAYLODE_TAURI_ROOT")).join("src");
     let mut files = Vec::new();
     walk(&src, &mut files);
     let mut offenders = Vec::new();

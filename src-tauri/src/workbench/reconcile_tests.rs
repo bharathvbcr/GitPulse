@@ -387,7 +387,7 @@ fn a_live_agent_keeps_its_checkout_and_says_so() {
 /// removed under it; both used to go ahead without looking. Once the agent
 /// is provably gone, removal is allowed again.
 #[cfg(test)]
-#[cfg(unix)]
+#[cfg(all(unix, feature = "gui"))]
 #[test]
 fn a_worktree_with_a_live_run_in_it_is_not_torn_down() {
     let dir = tempfile::tempdir().unwrap();
@@ -575,6 +575,7 @@ fn assert_refused_unchecked(err: crate::engine::worktree::MergeTeardownError) {
 
 /// A combined tree with no task to verify is not merged. The checkout, the
 /// lane, and the scratch list stay as they were.
+#[cfg(feature = "gui")]
 #[test]
 fn a_wave_merge_of_an_unverified_candidate_is_refused() {
     let (dir, repo, lane, tip) = lane_fixture(true);
@@ -618,6 +619,7 @@ fn a_wave_merge_of_an_unverified_candidate_is_refused() {
 
 /// A fast-forward of the already-verified tip does not wait on Manvi, so a
 /// missing task still lands.
+#[cfg(feature = "gui")]
 #[test]
 fn a_fast_forward_of_the_verified_tip_lands_without_a_task_record() {
     let (dir, repo, lane, tip) = lane_fixture(false);
@@ -664,7 +666,7 @@ fn a_fast_forward_of_the_verified_tip_lands_without_a_task_record() {
 /// dock tab (no row, and with no workbench profile no rows to read at all) had
 /// its worktree deleted out from under it.
 #[cfg(test)]
-#[cfg(unix)]
+#[cfg(all(unix, feature = "gui"))]
 #[test]
 fn a_worktree_with_any_process_in_it_is_not_removed_even_without_a_profile() {
     use std::os::unix::process::CommandExt;
