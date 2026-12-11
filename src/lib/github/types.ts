@@ -235,6 +235,159 @@ export interface PullRequestDiff {
   total_bytes: number;
 }
 
+/** Mirrors `PrCheckContext` in src-tauri/src/github/pr_review.rs. */
+export interface PrCheckContext {
+  name: string;
+  status: string;
+  conclusion: string;
+  state: string;
+  details_url: string;
+  workflow_name: string;
+  kind: string;
+}
+
+/** Mirrors `PrIssueComment` in src-tauri/src/github/pr_review.rs. */
+export interface PrIssueComment {
+  id: string;
+  author: string;
+  body: string;
+  created_at: string;
+  updated_at: string;
+  url: string;
+}
+
+/** Mirrors `PrReviewSummary` in src-tauri/src/github/pr_review.rs. */
+export interface PrReviewSummary {
+  id: string;
+  author: string;
+  state: string;
+  body: string;
+  submitted_at: string;
+  url: string;
+}
+
+/** Mirrors `PrThreadComment` in src-tauri/src/github/pr_review.rs. */
+export interface PrThreadComment {
+  id: string;
+  author: string;
+  body: string;
+  created_at: string;
+  updated_at: string;
+  url: string;
+  diff_hunk: string;
+  outdated: boolean;
+}
+
+/** Mirrors `PrReviewThread` in src-tauri/src/github/pr_review.rs. */
+export interface PrReviewThread {
+  id: string;
+  path: string;
+  line: number | null;
+  original_line: number | null;
+  start_line: number | null;
+  diff_side: string;
+  is_resolved: boolean;
+  is_outdated: boolean;
+  is_collapsed: boolean;
+  comments: PrThreadComment[];
+}
+
+/** Mirrors `PrFileEntry` in src-tauri/src/github/pr_review.rs. */
+export interface PrFileEntry {
+  path: string;
+  previous_path: string | null;
+  status: string;
+  additions: number;
+  deletions: number;
+  changes: number;
+  sha: string;
+}
+
+/** Mirrors `PullRequestWorkspaceData` in src-tauri/src/github/pr_review.rs. */
+export interface PullRequestWorkspaceData {
+  number: number;
+  id: string;
+  title: string;
+  state: string;
+  url: string;
+  is_draft: boolean;
+  author: string;
+  head_ref: string;
+  base_ref: string;
+  head_oid: string;
+  body: string;
+  body_truncated: boolean;
+  additions: number;
+  deletions: number;
+  changed_files: number;
+  mergeable: string;
+  merge_state: string;
+  review_decision: string;
+  ci_status: string;
+  created_at: string;
+  updated_at: string;
+  checks: PrCheckContext[];
+  checks_truncated: boolean;
+  comments: PrIssueComment[];
+  comments_truncated: boolean;
+  reviews: PrReviewSummary[];
+  reviews_truncated: boolean;
+  threads: PrReviewThread[];
+  threads_truncated: boolean;
+  files: PrFileEntry[];
+  files_truncated: boolean;
+}
+
+/** Mirrors `PullRequestFileDiff` in src-tauri/src/github/pr_review.rs. */
+export interface PullRequestFileDiff {
+  number: number;
+  path: string;
+  previous_path: string | null;
+  status: string;
+  additions: number;
+  deletions: number;
+  changes: number;
+  patch: string;
+  binary: boolean;
+  patch_unavailable: boolean;
+  truncated: boolean;
+  total_bytes: number;
+  page: number;
+}
+
+/** Mirrors `PrInlineReviewComment` in src-tauri/src/github/pr_review.rs. */
+export interface PrInlineReviewComment {
+  path: string;
+  line: number;
+  start_line: number | null;
+  side: string;
+  body: string;
+}
+
+/** Mirrors `SubmitPrReviewInput` in src-tauri/src/github/pr_review.rs. */
+export interface SubmitPrReviewInput {
+  number: number;
+  pull_request_id: string;
+  head_oid: string;
+  verdict: PrReviewVerdict;
+  body: string;
+  comments: PrInlineReviewComment[];
+}
+
+/** Mirrors `PrReviewSubmitted` in src-tauri/src/github/pr_review.rs. */
+export interface PrReviewSubmitted {
+  id: string;
+  state: string;
+  url: string;
+  submitted_at: string;
+}
+
+/** Mirrors `PrThreadResolution` in src-tauri/src/github/pr_review.rs. */
+export interface PrThreadResolution {
+  thread_id: string;
+  is_resolved: boolean;
+}
+
 export type PrReviewVerdict = "approve" | "request_changes" | "comment";
 export type PrMergeMethod = "merge" | "squash" | "rebase";
 

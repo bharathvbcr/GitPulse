@@ -49,6 +49,7 @@
   } from "@lucide/svelte";
   import { openExternal as openExternalUrl } from "../desktop/openExternal";
   import PullRequestDetail from "./github/PullRequestDetail.svelte";
+  import PullRequestWorkspace from "./github/PullRequestWorkspace.svelte";
   import PullRequestCreate from "./github/PullRequestCreate.svelte";
   import FreshnessBadge from "./FreshnessBadge.svelte";
   import FirebasePanel from "./FirebasePanel.svelte";
@@ -124,6 +125,7 @@
   });
   $effect(() => {
     const repo = $currentRepoPath;
+    activeWorkspacePr = null;
     if (!repo) {
       discoveredForge = null;
       return;
@@ -206,6 +208,7 @@
   let actionNotice = $state<string | null>(null);
   /** The pull request whose detail (view, review, merge) is open, if any. */
   let expandedPr = $state<number | null>(null);
+  let activeWorkspacePr = $state<number | null>(null);
   let creatingPr = $state(false);
   const currentBranch = $derived($repoStore.branches.find((b) => b.is_current)?.name ?? null);
   let actionError = $state<string | null>(null);
@@ -926,6 +929,17 @@
 </script>
 
 <div class="flex-1 flex flex-col bg-background h-full text-xs font-sans">
+  {#if activeWorkspacePr !== null && $repoStore.currentPath && ctx}
+    <PullRequestWorkspace
+      repoPath={$repoStore.currentPath}
+      number={activeWorkspacePr}
+      slug="{ctx.owner}/{ctx.repo}"
+      onClose={() => (activeWorkspacePr = null)}
+      onChanged={(message) => void reloadThenNotice(message)}
+      onCheckedOut={(message) => void checkedOutInPlace(message)}
+      onWorktreeOpened={(message) => openedInWorktree(message)}
+    />
+  {:else}
   <PageHeader title="Remote">
     {#snippet meta()}
       {#if ctx?.owner}
@@ -1282,7 +1296,15 @@
                     <div class="min-w-0">
                       <div class="flex items-center gap-2 text-textPrimary font-medium flex-wrap">
                         <GitPullRequest size={14} class="text-accent shrink-0" />
-                        <span class="truncate">#{pr.number} {pr.title}</span>
+                        <button
+                          type="button"
+                          class="truncate text-left hover:text-accent transition-colors"
+                          data-testid="pr-open-workspace-btn"
+                          title="Open full-pane PR review workspace"
+                          onclick={() => (activeWorkspacePr = pr.number)}
+                        >
+                          #{pr.number} {pr.title}
+                        </button>
                         <FreshnessBadge freshness={prHeadFreshness($freshnessStore.byRevision, pr)} />
                         {#if pr.is_draft}
                           <span class="gp-chip" data-tone="neutral">draft</span>
@@ -1304,6 +1326,16 @@
                       </div>
                     </div>
                     <div class="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onclick={() => (activeWorkspacePr = pr.number)}
+                        class="gp-btn"
+                        data-size="sm"
+                        title={`Open review workspace for #${pr.number}`}
+                        aria-label={`Open review workspace for pull request #${pr.number}`}
+                      >
+                        Review
+                      </button>
                       <button
                         type="button"
                         onclick={() => (expandedPr = expandedPr === pr.number ? null : pr.number)}
@@ -1778,6 +1810,7 @@
     </div>
   {/if}
   </PageBody>
+  {/if}
   {#if forgeModalMounted}
     <LazyMount
       load={loadForgeImportModal}
