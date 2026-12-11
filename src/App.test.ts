@@ -584,17 +584,30 @@ describe("Popout window gating", () => {
     ),
   ) as { permissions: string[] };
 
+  function extractBraceBlock(text: string, marker: string): string {
+    const start = text.indexOf(marker);
+    expect(start, `marker not found: ${marker}`).toBeGreaterThan(-1);
+    const open = text.indexOf("{", start);
+    expect(open, `opening brace not found for: ${marker}`).toBeGreaterThan(-1);
+    let depth = 0;
+    for (let i = open; i < text.length; i += 1) {
+      if (text[i] === "{") depth += 1;
+      else if (text[i] === "}") {
+        depth -= 1;
+        if (depth === 0) return text.slice(open, i + 1);
+      }
+    }
+    throw new Error(`unterminated block for: ${marker}`);
+  }
+
   it("gates main-only boot listeners and navigation diagnostics in main.ts", () => {
     expect(mainSource).toContain('import { parsePopoutQuery } from "./lib/windowing/popout"');
     expect(mainSource).toContain("parsePopoutQuery(window.location.search)");
 
-    const navBlock = mainSource.slice(
-      mainSource.indexOf("if (!isPopoutMode)"),
-      mainSource.indexOf("const app = mount(App"),
-    );
+    const navBlock = extractBraceBlock(mainSource, "if (!isPopoutMode)");
     expect(navBlock).toContain("installNavigationDiagnostics(diagnostics)");
 
-    const bootListenersBlock = mainSource.slice(mainSource.indexOf("if (isTauri() && !isPopoutMode)"));
+    const bootListenersBlock = extractBraceBlock(mainSource, "if (isTauri() && !isPopoutMode)");
     expect(bootListenersBlock).toContain("installBrowseRequests()");
     expect(bootListenersBlock).toContain("installAgentKickoffRequests()");
     expect(bootListenersBlock).toContain("installChildSpawnListener()");
@@ -613,7 +626,7 @@ describe("Popout window gating", () => {
     const earlyBranch = mountBody.slice(0, popoutBranchEnd + "return;\n    }".length);
     expect(earlyBranch).toContain("applyPlatformClass();");
     expect(earlyBranch).toContain("if (isPopoutMode) {");
-    expect(earlyBranch).toContain("clearWakeSkeletonHint();");
+    expect(earlyBranch).not.toContain("clearWakeSkeletonHint()");
     expect(earlyBranch).toContain("handOffSplash(document.getElementById(SPLASH_ID), 0);");
 
     const mainOnlyBoot = mountBody.slice(popoutBranchEnd);
@@ -632,6 +645,15 @@ describe("Popout window gating", () => {
       expect(earlyBranch, `${sideEffect} must not run in popout onMount`).not.toContain(sideEffect);
       expect(mainOnlyBoot, `${sideEffect} must remain in main onMount`).toContain(sideEffect);
     }
+  });
+
+  it("disables repoStore workspace persistence in popout windows", () => {
+    const repoStoreSource = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), "lib", "stores", "repoStore.ts"),
+      "utf8",
+    );
+    expect(repoStoreSource).toContain('import { parsePopoutQuery } from "../windowing/popout"');
+    expect(repoStoreSource).toContain("createRepoStore({ persistWorkspace: !isPopoutWindow })");
   });
 
   it("guards main-only reactive effects on !isPopoutMode while keeping display preferences active", () => {

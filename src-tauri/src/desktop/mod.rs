@@ -2364,12 +2364,10 @@ mod tests {
     #[test]
     fn pending_open_is_taken_once() {
         let state = DesktopState::default();
+        assert_eq!(take_pending_open(&state), None);
         *state.pending_open.lock().unwrap() = Some("/tmp/repo".into());
-        assert_eq!(
-            state.pending_open.lock().unwrap().take(),
-            Some("/tmp/repo".into())
-        );
-        assert_eq!(state.pending_open.lock().unwrap().take(), None);
+        assert_eq!(take_pending_open(&state), Some("/tmp/repo".into()));
+        assert_eq!(take_pending_open(&state), None);
     }
 
     #[test]

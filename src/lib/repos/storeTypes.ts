@@ -462,6 +462,13 @@ export interface InternalState {
 export interface RepoStoreDeps {
   invoke?: InvokeFn;
   storage?: StorageLike | null;
+  /**
+   * Whether workspace tab/recent mutations persist to shared localStorage and
+   * push recents to the native menu. Disabled in detached popout windows so
+   * opening a single repo in a popout cannot overwrite the main window's
+   * multi-tab workspace or call the main-only `cmd_set_recent_menu` command.
+   */
+  persistWorkspace?: boolean;
   caseInsensitive?: boolean;
   graph?: {
     showRepo(path: string | null): void;

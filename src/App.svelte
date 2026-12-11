@@ -710,7 +710,6 @@
     // and prompts. Skip main-window boot, idle shedding, exit-guard ownership,
     // native menu sync, auto-fetch, and update checks.
     if (isPopoutMode) {
-      clearWakeSkeletonHint();
       handOffSplash(document.getElementById(SPLASH_ID), 0);
       return;
     }
