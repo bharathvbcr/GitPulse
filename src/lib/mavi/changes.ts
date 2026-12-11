@@ -15,6 +15,8 @@
  */
 import type { MaviHunk, ThreadState, ToolItem } from "./types";
 import { isEditTool, shortPath, toolPath } from "./rows";
+import type { DiffLineType, FilePatch, UnifiedDiffLine } from "../diff/patchBuilder";
+import type { ReviewComment } from "../diff/reviewComments";
 
 /**
  * `not_applied`: the call never ran (stopped, or its request was voided when
@@ -316,4 +318,110 @@ export function parsePatch(patch: string): { hunks: MaviHunk[]; binary: boolean 
     else if (line.startsWith("\\")) continue;
   }
   return { hunks, binary };
+}
+
+/**
+ * Converts a single `MaviHunk` into a backend-valid `FilePatch` selecting every
+ * addition and deletion in that hunk, ready for `cmd_discard_selective_patch`.
+ *
+ * Returns `null` when the hunk contains no actual additions or deletions or
+ * has no valid line numbers (e.g. a proposed edit built from tool input).
+ */
+export function buildFilePatchFromMaviHunk(
+  filePath: string,
+  hunk: MaviHunk,
+  options: { isNewFile?: boolean; isDeletedFile?: boolean } = {},
+): FilePatch | null {
+  if (!filePath || hunk.lines.length === 0) return null;
+  let oldNo = hunk.oldStart;
+  let newNo = hunk.newStart;
+  let hasChange = false;
+  let hasAddition = false;
+  let hasDeletion = false;
+  const lines: UnifiedDiffLine[] = [];
+
+  for (const raw of hunk.lines) {
+    const sign = raw[0] === "+" || raw[0] === "-" ? raw[0] : " ";
+    const content = raw.length > 0 ? raw.slice(1) : "";
+    let lineType: DiffLineType = "Context";
+    let isSelected = false;
+    let lineOld: number | undefined;
+    let lineNew: number | undefined;
+
+    if (sign === "+") {
+      lineType = "Addition";
+      isSelected = true;
+      hasChange = true;
+      hasAddition = true;
+      lineNew = newNo;
+      newNo += 1;
+    } else if (sign === "-") {
+      lineType = "Deletion";
+      isSelected = true;
+      hasChange = true;
+      hasDeletion = true;
+      lineOld = oldNo;
+      oldNo += 1;
+    } else {
+      lineOld = oldNo;
+      lineNew = newNo;
+      oldNo += 1;
+      newNo += 1;
+    }
+
+    lines.push({
+      line_type: lineType,
+      old_line_no: lineOld,
+      new_line_no: lineNew,
+      content,
+      is_selected: isSelected,
+    });
+  }
+
+  if (!hasChange) return null;
+
+  const createsFile =
+    options.isNewFile === true ||
+    (hunk.oldStart === 0 && hunk.oldLines === 0 && hasAddition && !hasDeletion);
+  const deletesFile =
+    options.isDeletedFile === true ||
+    (hunk.newStart === 0 && hunk.newLines === 0 && hasDeletion && !hasAddition);
+
+  return {
+    old_path: createsFile ? "/dev/null" : filePath,
+    new_path: deletesFile ? "/dev/null" : filePath,
+    hunks: [
+      {
+        old_start: hunk.oldStart,
+        old_lines: hunk.oldLines,
+        new_start: hunk.newStart,
+        new_lines: hunk.newLines,
+        header: `@@ -${hunk.oldStart},${hunk.oldLines} +${hunk.newStart},${hunk.newLines} @@`,
+        lines,
+      },
+    ],
+  };
+}
+
+/**
+ * Returns review comments anchored to lines inside `hunk` for `filePath`, so
+ * stale comments can be cleared when that hunk is reverted.
+ */
+export function commentsOverlappingHunk(
+  comments: readonly ReviewComment[],
+  filePath: string,
+  hunk: MaviHunk,
+): ReviewComment[] {
+  const oldStart = hunk.oldStart;
+  const oldEnd = hunk.oldStart + Math.max(hunk.oldLines, 1) - 1;
+  const newStart = hunk.newStart;
+  const newEnd = hunk.newStart + Math.max(hunk.newLines, 1) - 1;
+
+  return comments.filter((comment) => {
+    if (comment.filePath !== filePath) return false;
+    if (comment.side === "old") {
+      return oldStart > 0 && comment.endLine >= oldStart && comment.startLine <= oldEnd;
+    }
+    return newStart > 0 && comment.endLine >= newStart && comment.startLine <= newEnd;
+  });
 }

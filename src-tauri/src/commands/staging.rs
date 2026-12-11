@@ -98,6 +98,48 @@ pub async fn cmd_unstage_selective_patch(
     .await
 }
 
+/// Reverts a selective hunk or patch against the working tree, after validating
+/// the patch and running the write policy gate (`guard_file`) on the target
+/// path(s). Reversing a file creation (`old_path == "/dev/null"`) deletes the
+/// file and is therefore judged as `"delete"`; all other reverts are `"modify"`.
+#[tauri::command(async)]
+pub async fn cmd_discard_selective_patch(
+    repo_path: String,
+    file_patch: FilePatch,
+) -> Result<Guarded<()>, IpcError> {
+    off_thread(move || {
+        PatchBuilder::validate_file_patch(&file_patch)?;
+        let op = if file_patch.old_path == "/dev/null" {
+            "delete"
+        } else {
+            "modify"
+        };
+        let mut target_paths: Vec<&str> = Vec::with_capacity(2);
+        if file_patch.new_path != "/dev/null" {
+            target_paths.push(file_patch.new_path.as_str());
+        }
+        if file_patch.old_path != "/dev/null" && file_patch.old_path != file_patch.new_path {
+            target_paths.push(file_patch.old_path.as_str());
+        }
+        if target_paths.is_empty() {
+            return Err("Patch has no target file path".into());
+        }
+        let mut policy = None;
+        for target_path in target_paths {
+            let verdict = guard_file(&repo_path, target_path, op)?;
+            policy = Some(match policy {
+                Some(prev) => strictest_verdict(prev, verdict),
+                None => verdict,
+            });
+        }
+        let policy = policy.ok_or("No file paths were evaluated")?;
+        let patch = PatchBuilder::build_selective_patch(&file_patch, true);
+        GitWriter::discard_selective_patch(&repo_path, &patch)?;
+        Ok(Guarded { policy, output: () })
+    })
+    .await
+}
+
 /// The secret gate's policy for a commit or push the webview asked for.
 /// `allow_secrets` is sent only by the commit view's "Commit anyway" button
 /// and the "Push anyway" / "Publish anyway" actions on a push refusal, which

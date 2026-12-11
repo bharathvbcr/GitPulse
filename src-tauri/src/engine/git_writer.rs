@@ -2204,6 +2204,20 @@ Unset the local override with `git config --local --unset-all user.name` and \
         ]
     }
 
+    /// Git's argv for reverse-applying a selective patch to the working tree.
+    /// Used by [`Self::discard_selective_patch`] to revert an individual hunk
+    /// without touching other changes in the file.
+    pub fn apply_patch_to_worktree_reverse_argv() -> Vec<&'static str> {
+        vec![
+            "git",
+            "apply",
+            "--reverse",
+            "--unidiff-zero",
+            "--recount",
+            "-",
+        ]
+    }
+
     /// Git's argv for creating a tag (annotated when `message` is given),
     /// validated like [`Self::create_branch_argv`].
     pub fn create_tag_argv(
@@ -2706,6 +2720,37 @@ Unset the local override with `git config --local --unset-all user.name` and \
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let argv = Self::apply_patch_to_index_argv();
         git_with_stdin(&repo, &argv[1..], patch_content.as_bytes())?;
+        Ok(())
+    }
+
+    /// Reverse-applies a unified diff patch against the working tree so a single
+    /// hunk can be reverted without disturbing other edits in the same file.
+    ///
+    /// `git apply --reverse` validates the entire patch before writing any bytes
+    /// to disk, so a stale hunk that no longer matches fails cleanly without
+    /// corrupting the working-tree file.
+    pub fn discard_selective_patch(
+        repo_path: &str,
+        patch_content: &str,
+    ) -> Result<(), CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let _repo_lock = repo_mutation_lock(&repo);
+        let _guard = _repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let argv = Self::apply_patch_to_worktree_reverse_argv();
+        git_with_stdin(&repo, &argv[1..], patch_content.as_bytes()).map_err(|err| {
+            err.wrap(|msg| {
+                if msg.contains("patch does not apply") || msg.contains("patch failed") {
+                    format!(
+                        "This hunk no longer applies cleanly to the working tree ({msg}). \
+                         Open the file in Diff or discard the whole file instead."
+                    )
+                } else {
+                    msg.to_string()
+                }
+            })
+        })?;
         Ok(())
     }
 
@@ -8222,6 +8267,62 @@ mod tests {
         assert!(
             !dir.path().join("fresh.txt").exists(),
             "untracked file should be gone"
+        );
+    }
+
+    #[test]
+    fn discard_selective_patch_reverts_single_hunk_preserving_others() {
+        let dir = init_repo_with_commit();
+        let initial = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n";
+        write_commit(&dir, "multi.txt", initial, "add multi.txt");
+        let edited = "l1-edited\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10-edited\n";
+        std::fs::write(dir.path().join("multi.txt"), edited).unwrap();
+
+        let hunk1_patch = "\
+--- a/multi.txt
++++ b/multi.txt
+@@ -1,3 +1,3 @@
+-l1
++l1-edited
+ l2
+ l3
+";
+        GitWriter::discard_selective_patch(dir.path().to_str().unwrap(), hunk1_patch)
+            .expect("reverting first hunk should succeed");
+
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("multi.txt")).unwrap(),
+            "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10-edited\n",
+            "only the reverted hunk should change; the second hunk must stay intact"
+        );
+    }
+
+    #[test]
+    fn discard_selective_patch_fails_cleanly_on_stale_hunk() {
+        let dir = init_repo_with_commit();
+        write_commit(&dir, "stale.txt", "alpha\nbeta\ngamma\n", "add stale.txt");
+        let current = "alpha\nrewritten-later\ngamma\n";
+        std::fs::write(dir.path().join("stale.txt"), current).unwrap();
+
+        let stale_patch = "\
+--- a/stale.txt
++++ b/stale.txt
+@@ -1,3 +1,3 @@
+ alpha
+-beta
++old-edit
+ gamma
+";
+        let err = GitWriter::discard_selective_patch(dir.path().to_str().unwrap(), stale_patch)
+            .expect_err("stale hunk must fail to reverse-apply");
+        assert!(
+            err.to_string().contains("no longer applies cleanly"),
+            "error should explain why the stale hunk failed: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("stale.txt")).unwrap(),
+            current,
+            "failed reverse-apply must leave the working-tree file untouched"
         );
     }
 
