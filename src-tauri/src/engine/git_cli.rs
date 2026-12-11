@@ -81,6 +81,65 @@ pub fn validate_repo_git_safe(repo_path: &str) -> Result<PathBuf, CommandError> 
     Ok(canonical)
 }
 
+/// Upper bound on ancestor directory hops when walking up from a subdirectory
+/// to its enclosing git worktree root.
+pub(crate) const MAX_WORKTREE_WALK_DEPTH: usize = 64;
+
+/// Bounded ancestor worktree resolution for callers that accept a subdirectory
+/// inside a Git worktree (such as `waylode-mcp` DevMap tools).
+///
+/// Validates `repo_path` identically to [`validate_repo_path`], then walks
+/// upward at most [`MAX_WORKTREE_WALK_DEPTH`] ancestors and stops at the
+/// nearest directory where [`is_git_repository`] is true (`.git` directory,
+/// `.git` gitfile, or bare layout). Never climbs past an inner repository into
+/// an outer parent repository.
+pub fn validate_repo_worktree_path(repo_path: &str) -> Result<PathBuf, String> {
+    if repo_path.is_empty() || repo_path.contains('\0') || repo_path.chars().any(|c| c.is_control())
+    {
+        return Err("Invalid repository path".into());
+    }
+    let path = Path::new(repo_path);
+    if !path.is_absolute() {
+        return Err("Repository path must be absolute".into());
+    }
+    let canonical = path
+        .canonicalize()
+        .map_err(|e| format!("Cannot access path '{}': {}", repo_path, e))?;
+    if !canonical.is_dir() {
+        return Err(format!("Not a directory: {}", canonical.display()));
+    }
+    let mut cursor: &Path = canonical.as_path();
+    for _ in 0..=MAX_WORKTREE_WALK_DEPTH {
+        if is_git_repository(cursor) {
+            return Ok(cursor.to_path_buf());
+        }
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        if parent == cursor {
+            break;
+        }
+        cursor = parent;
+    }
+    Err(format!("Not a Git repository: {}", canonical.display()))
+}
+
+/// [`validate_repo`] with bounded ancestor worktree walk-up. Trust is always
+/// enforced against the resolved canonical worktree root.
+pub fn validate_repo_worktree(repo_path: &str) -> Result<PathBuf, CommandError> {
+    let canonical = validate_repo_worktree_path(repo_path)?;
+    crate::repository_trust::require(&canonical)?;
+    Ok(canonical)
+}
+
+/// [`validate_repo_git_safe`] with bounded ancestor worktree walk-up. Trust is
+/// always enforced against the resolved canonical worktree root.
+pub fn validate_repo_worktree_git_safe(repo_path: &str) -> Result<PathBuf, CommandError> {
+    let canonical = validate_repo_worktree_path(repo_path)?;
+    crate::repository_trust::require_git_safe(&canonical)?;
+    Ok(canonical)
+}
+
 /// Filesystem-only discovery for trust preview and cleanup. This grants no
 /// execution authority; ordinary readers and writers use [`validate_repo`].
 ///
@@ -2763,6 +2822,58 @@ mod tests {
     fn test_validate_repo_accepts_gitfile() {
         let (_main, _parent, linked) = init_linked_worktree();
         validate_repo(linked.to_str().unwrap()).expect("gitfile worktree");
+    }
+
+    #[test]
+    fn test_validate_repo_worktree_walks_up_and_stops_at_nested_git_and_enforces_trust() {
+        let repo = init_test_repo(false);
+        let subdir = repo.path().join("packages/api/src");
+        std::fs::create_dir_all(&subdir).unwrap();
+        let canonical_root = repo.path().canonicalize().unwrap();
+
+        // Subdirectory inside a trusted repo resolves to the worktree root.
+        assert_eq!(
+            validate_repo_worktree(subdir.to_str().unwrap()).expect("trusted subdir"),
+            canonical_root
+        );
+        assert_eq!(
+            validate_repo_worktree_git_safe(subdir.to_str().unwrap()).expect("git-safe subdir"),
+            canonical_root
+        );
+
+        // Linked worktree (.git gitfile) subdirectory also resolves to its worktree root.
+        let (_main, _parent, linked) = init_linked_worktree();
+        let linked_sub = linked.join("crates/core");
+        std::fs::create_dir_all(&linked_sub).unwrap();
+        assert_eq!(
+            validate_repo_worktree(linked_sub.to_str().unwrap()).expect("linked worktree subdir"),
+            linked.canonicalize().unwrap()
+        );
+
+        // Nested inner repo inside a trusted outer repo: must stop at the inner
+        // `.git` boundary and enforce trust on the inner repo (not climb to outer).
+        let inner = repo.path().join("vendor/inner");
+        let inner_sub = inner.join("src");
+        std::fs::create_dir_all(inner.join(".git")).unwrap();
+        std::fs::create_dir_all(&inner_sub).unwrap();
+        // Make inner repo untrusted (not inert) by adding a git config with a hook/program.
+        std::fs::write(
+            inner.join(".git/config"),
+            "[core]\n\tfsmonitor = /bin/true\n",
+        )
+        .unwrap();
+        assert_eq!(
+            validate_repo_worktree_path(inner_sub.to_str().unwrap()).expect("stops at inner .git"),
+            inner.canonicalize().unwrap()
+        );
+        assert!(
+            validate_repo_worktree(inner_sub.to_str().unwrap()).is_err(),
+            "must enforce trust on inner worktree root, not climb to trusted outer repo"
+        );
+        assert!(
+            validate_repo_worktree_git_safe(inner_sub.to_str().unwrap()).is_err(),
+            "must enforce git-safe trust on inner worktree root"
+        );
     }
 
     #[test]

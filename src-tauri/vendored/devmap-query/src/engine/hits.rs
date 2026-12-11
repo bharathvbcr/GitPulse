@@ -1,7 +1,6 @@
 use super::{BYTES_PER_TOKEN, SEARCH_HIT_OVERHEAD_TOKENS};
 use crate::model::{LiteralSite, SkeletonSymbol, SymbolHit};
 use devmap_extract::model::Span;
-use std::path::Path;
 
 /// Token cost of one search hit: its source span plus a fixed per-row overhead.
 ///
@@ -43,18 +42,7 @@ pub(super) fn skeleton_symbol_tokens(item: &SkeletonSymbol) -> u32 {
 /// would answer "not in index" for a file the generation holds under a
 /// relative key.
 pub(super) fn resolve_skeleton_path(repo_root: Option<&str>, path: &str) -> String {
-    let unified = path.trim().replace('\\', "/");
-    let stripped = unified.trim_prefix("./");
-    let raw = Path::new(stripped);
-    if raw.is_absolute() {
-        if let Some(root) = repo_root {
-            let root = Path::new(root);
-            if let Ok(relative) = raw.strip_prefix(root) {
-                return relative.to_string_lossy().replace('\\', "/");
-            }
-        }
-    }
-    stripped.to_string()
+    crate::path_norm::normalize_repo_relative(path, repo_root)
 }
 
 #[cfg(test)]

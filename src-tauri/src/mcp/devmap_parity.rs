@@ -776,7 +776,7 @@ fn proxy_devmap_preview(repo_path: &str, file: &str, content: &str, budget: Opti
     // does not depend on whether `devmap` happens to be on this host's PATH.
     // A repository that names a program is refused, as every other devmap_*
     // read refuses it.
-    let repo = match crate::engine::git_cli::validate_repo_git_safe(repo_path) {
+    let repo = match crate::engine::git_cli::validate_repo_worktree_git_safe(repo_path) {
         Ok(repo) => repo,
         Err(e) => return preview_unavailable(file, e.into_message()),
     };
@@ -846,16 +846,17 @@ where
     if file.trim().is_empty() {
         return preview_unavailable(file, "file must not be blank");
     }
-    let repo = match crate::engine::git_cli::validate_repo(repo_path) {
+    let repo = match crate::engine::git_cli::validate_repo_worktree(repo_path) {
         Ok(repo) => repo,
         Err(e) => return preview_unavailable(file, e.into_message()),
     };
     let repo_str = repo.to_string_lossy().into_owned();
+    let canonical_file = devmap_query::path_norm::normalize_repo_relative(file, Some(&repo_str));
     let budget_str = budget.map(|b| b.to_string());
     let mut args: Vec<&str> = vec![
         "preview",
         "--file",
-        file,
+        &canonical_file,
         "--content",
         "-",
         "--root",
@@ -1647,5 +1648,140 @@ mod tests {
             "expected delta_caller.rs in ask_evidence files: {out}"
         );
         assert!(out["related_tests"]["available"].is_boolean(), "{out}");
+    }
+
+    #[test]
+    fn proxy_devmap_preview_accepts_subdir_repo_path_enforces_trust_and_passes_canonical_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut init = std::process::Command::new("git");
+        crate::test_support::pin_git(&mut init);
+        let status = init
+            .args(["init", "-b", "main"])
+            .current_dir(dir.path())
+            .status()
+            .expect("git init");
+        assert!(status.success(), "git init failed");
+        let subdir = dir.path().join("packages/api");
+        std::fs::create_dir_all(&subdir).unwrap();
+        let canonical_root = dir.path().canonicalize().unwrap();
+        let canonical_root_str = canonical_root.to_string_lossy().into_owned();
+
+        // Untrusted repo (even inert) is refused by proxy_devmap_preview_with (requires trust).
+        let refused = proxy_devmap_preview_with(
+            "/fake/bin/devmap",
+            subdir.to_str().unwrap(),
+            "./src/lib.rs",
+            "pub fn f() {}",
+            None,
+            |_, _, _, _| panic!("must not spawn devmap before trust check on resolved root"),
+        );
+        assert_eq!(refused["available"], false);
+
+        // Once the resolved root is trusted, subdirectory repo_path resolves to
+        // canonical_root and both `./` and absolute `<root>/` files are passed
+        // canonically to `devmap preview --file`.
+        crate::test_support::trust_repo(dir.path());
+        let abs_file = canonical_root
+            .join("src/lib.rs")
+            .to_string_lossy()
+            .into_owned();
+        for input_file in ["./src/lib.rs", abs_file.as_str()] {
+            let ok = proxy_devmap_preview_with(
+                "/fake/bin/devmap",
+                subdir.to_str().unwrap(),
+                input_file,
+                "pub fn f() {}",
+                None,
+                |_bin, cwd, args, _stdin| {
+                    assert_eq!(cwd, canonical_root.as_path());
+                    assert!(
+                        args.windows(2).any(|w| w == ["--file", "src/lib.rs"]),
+                        "expected canonical --file src/lib.rs, got {args:?}"
+                    );
+                    assert!(
+                        args.windows(2)
+                            .any(|w| w == ["--root", canonical_root_str.as_str()]),
+                        "expected resolved --root {canonical_root_str}, got {args:?}"
+                    );
+                    Ok((
+                        true,
+                        0,
+                        br#"{"delta_available":true,"file_path":"src/lib.rs","broken_callers":{"items":[]}}"#.to_vec(),
+                        Vec::new(),
+                    ))
+                },
+            );
+            assert_eq!(ok["available"], true, "{ok}");
+            assert_eq!(ok["file_path"], "src/lib.rs");
+        }
+    }
+
+    #[test]
+    fn waylode_mcp_devmap_handlers_accept_subdir_repo_path_and_non_canonical_targets() {
+        let (_sandbox, _anchor, lane, _c1, _c2, _devmap) =
+            crate::codeintel::tests::stacked_regress_fixture();
+        let canonical_root = lane.canonicalize().unwrap();
+        let subdir = canonical_root.join("packages/api");
+        std::fs::create_dir_all(&subdir).unwrap();
+        let subdir_str = subdir.to_string_lossy().into_owned();
+        let abs_caller = canonical_root
+            .join("src/delta_caller.rs")
+            .to_string_lossy()
+            .into_owned();
+
+        // devmap_dependencies with subdirectory repo_path and `./` / absolute target
+        let deps_canon = ask(
+            "devmap_dependencies",
+            json!({ "repo_path": canonical_root.to_string_lossy(), "target": "src/delta_caller.rs", "min_confidence": 0.0 }),
+        );
+        let deps_dot = ask(
+            "devmap_dependencies",
+            json!({ "repo_path": subdir_str, "target": "./src/delta_caller.rs", "min_confidence": 0.0 }),
+        );
+        let deps_abs = ask(
+            "devmap_dependencies",
+            json!({ "repo_path": subdir_str, "target": abs_caller, "min_confidence": 0.0 }),
+        );
+        assert_eq!(deps_canon["available"], true, "{deps_canon}");
+        assert!(
+            deps_canon["items"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty()),
+            "fixture must have dependencies: {deps_canon}"
+        );
+        assert_eq!(deps_dot["items"], deps_canon["items"]);
+        assert_eq!(deps_abs["items"], deps_canon["items"]);
+
+        // devmap_neighbors with subdirectory repo_path and `./` / absolute target
+        let n_canon = ask(
+            "devmap_neighbors",
+            json!({ "repo_path": canonical_root.to_string_lossy(), "targets": ["src/delta_caller.rs"], "min_confidence": 0.0 }),
+        );
+        let n_abs = ask(
+            "devmap_neighbors",
+            json!({ "repo_path": subdir_str, "targets": [abs_caller], "min_confidence": 0.0 }),
+        );
+        assert_eq!(n_canon["available"], true, "{n_canon}");
+        assert_eq!(n_abs["available"], true, "{n_abs}");
+        assert_eq!(
+            n_abs["targets"][0]["callees"]["items"],
+            n_canon["targets"][0]["callees"]["items"]
+        );
+
+        // Untrusted (non-inert) worktree accessed via subdirectory must be refused.
+        let untrusted = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(untrusted.path().join(".git")).unwrap();
+        std::fs::write(
+            untrusted.path().join(".git/config"),
+            "[core]\n\tfsmonitor = /bin/true\n",
+        )
+        .unwrap();
+        let untrusted_sub = untrusted.path().join("packages/api");
+        std::fs::create_dir_all(&untrusted_sub).unwrap();
+        let refused = ask(
+            "devmap_dependencies",
+            json!({ "repo_path": untrusted_sub.to_string_lossy(), "target": "src/lib.rs" }),
+        );
+        assert_eq!(refused["available"], false, "{refused}");
     }
 }
