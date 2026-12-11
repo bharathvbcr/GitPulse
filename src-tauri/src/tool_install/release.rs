@@ -2,7 +2,7 @@
 //!
 //! A checksum mismatch is a **refusal** — never a fallback to running the
 //! binary anyway. What may be installed is decided in this repository, not by
-//! the server: [`PINNED_RELEASES`] names the exact version, asset and SHA-256
+//! the server: [`pinned_releases`] names the exact version, asset and SHA-256
 //! of each prebuilt. A `releases/latest` redirect or a `.sha256` file served
 //! beside the archive proves nothing (whoever can replace the archive can
 //! replace its checksum), so neither is consulted. A platform with no pin is
@@ -12,11 +12,13 @@ use super::{ExternalTool, PUBLIC_DEVMAP_REPO, PUBLIC_MANVI_REPO};
 use crate::engine::process;
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 #[cfg(test)]
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 /// curl follows redirects (`-L`), and by default would follow one to `http`,
@@ -38,7 +40,7 @@ pub enum ReleaseAvailability {
         asset_url: String,
         /// Release tag the pin names, e.g. `v0.2.3`.
         version: String,
-        /// Expected SHA-256 of the archive, from [`PINNED_RELEASES`].
+        /// Expected SHA-256 of the archive, from [`pinned_releases`].
         sha256: String,
         asset_name: String,
     },
@@ -120,7 +122,8 @@ fn platform_supported(tool: ExternalTool) -> Result<(), String> {
 /// How a pinned release asset is packaged. Declared by the pin, never guessed
 /// from the file name or the bytes: the digest vouches for the asset, and the
 /// pin vouches for what it is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub enum AssetFormat {
     /// `.tar.gz`, unpacked with `tar -xzf`; the binary is found inside.
     TarGz,
@@ -130,39 +133,166 @@ pub enum AssetFormat {
     Raw,
 }
 
-/// One prebuilt this build of GitPulse will install: a release tag, the asset
-/// in it for one target, and that asset's SHA-256 as recorded here.
-#[derive(Debug, Clone, Copy)]
-pub struct PinnedRelease {
-    pub tool: &'static str,
-    /// Release tag, `vMAJOR.MINOR.PATCH`.
-    pub version: &'static str,
-    pub target: &'static str,
-    pub asset_name: &'static str,
-    pub format: AssetFormat,
-    /// 64 lowercase hex characters.
-    pub sha256: &'static str,
+/// Store schema compatibility metadata recorded for a pinned prebuilt release.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct PinSchemaMetadata {
+    /// `devmap-store` schema version written by a pinned `devmap` release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devmap_store_schema: Option<i32>,
+    /// `dc-store` schema version linked by a pinned `manvi` release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dc_store_schema: Option<u32>,
 }
 
-/// The prebuilts GitPulse will install.
+/// One prebuilt this build of GitPulse will install: a release tag, the asset
+/// in it for one target, that asset's SHA-256, and its store schema metadata.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PinnedRelease {
+    pub tool: String,
+    /// Release tag, `vMAJOR.MINOR.PATCH`.
+    pub version: String,
+    pub target: String,
+    pub asset_name: String,
+    pub format: AssetFormat,
+    /// 64 lowercase hex characters.
+    pub sha256: String,
+    #[serde(default)]
+    pub schema: PinSchemaMetadata,
+}
+
+/// Vendored store schema floors recorded in `release_pins.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RequiredSchemas {
+    pub devmap_min_reader_schema: i32,
+    pub dc_store_schema: u32,
+}
+
+/// Checked-in schema-gated release pin manifest (`release_pins.json`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReleasePinManifest {
+    pub schema_version: u32,
+    pub required_schemas: RequiredSchemas,
+    pub pins: Vec<PinnedRelease>,
+}
+
+const RELEASE_PINS_MANIFEST_JSON: &str = include_str!("release_pins.json");
+
+static PINNED_RELEASES_CACHE: OnceLock<Vec<PinnedRelease>> = OnceLock::new();
+
+/// Parse a release pin manifest JSON document.
+pub fn parse_pin_manifest(json: &str) -> Result<ReleasePinManifest, String> {
+    let manifest: ReleasePinManifest =
+        serde_json::from_str(json).map_err(|e| format!("invalid release pin manifest: {e}"))?;
+    if manifest.schema_version != 1 {
+        return Err(format!(
+            "unsupported release pin manifest schema_version {}",
+            manifest.schema_version
+        ));
+    }
+    Ok(manifest)
+}
+
+/// The checked-in prebuilt pins loaded from `release_pins.json`.
 ///
-/// A SHA-256 is only worth pinning for an artifact that was downloaded,
-/// checked against its release's published sums, run, and found compatible
-/// with what this build reads. The unpacker handles every format the sibling
-/// projects publish (`devmap-cli-<target>.tar.xz`, Manvi's raw binaries), but
-/// no published release is compatible yet, so the table is empty:
-///
-/// - devmap: the latest release, v0.2.3, writes store schema 22 and this
-///   reader requires at least 29 (`MIN_READER_SCHEMA_VERSION`).
-/// - Manvi: the latest release, v0.0.5, was built against DevCouncil
-///   `97741aec`, whose dc-store is schema 9 with no workbench schema; this
-///   build's profile is dc-store 11 / workbench 17, and the profile migrates
-///   one way, so that Manvi would be a stale reader of the shared task store.
-///
-/// Pin a tool once a release that reads the current schemas is published,
-/// downloaded and checked; until then the rung reports itself unavailable and
-/// the pinned source installs are used.
-pub const PINNED_RELEASES: &[PinnedRelease] = &[];
+/// Entries are populated by `scripts/verify-release-pins.mjs --write` once a
+/// published `devmap` or `manvi` release satisfies the vendored store schemas.
+/// Every entry is still gated at runtime by [`validate_pin_schema`] and
+/// [`validate_pin_digest`] before [`release_urls`] advertises it.
+pub fn pinned_releases() -> &'static [PinnedRelease] {
+    PINNED_RELEASES_CACHE
+        .get_or_init(|| match parse_pin_manifest(RELEASE_PINS_MANIFEST_JSON) {
+            Ok(manifest) => manifest.pins,
+            Err(_) => Vec::new(),
+        })
+        .as_slice()
+}
+
+/// Validate that a pin's SHA-256 digest is 64 ASCII hex characters and return
+/// its normalized lowercase form.
+pub fn validate_pin_digest(sha256: &str) -> Result<String, String> {
+    let normalized = sha256.trim().to_ascii_lowercase();
+    if normalized.len() != 64 || !normalized.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!(
+            "pinned release sha256 is not a 64-char hex digest: {sha256:?}"
+        ));
+    }
+    Ok(normalized)
+}
+
+/// Validate that a pinned release meets this build's vendored store schema
+/// requirements (`devmap_store::schema::MIN_READER_SCHEMA_VERSION` for
+/// `devmap` and `dc_store::SCHEMA_VERSION` for `manvi`).
+pub fn validate_pin_schema(pin: &PinnedRelease) -> Result<(), String> {
+    match pin.tool.as_str() {
+        "devmap" => {
+            let min_required = devmap_store::schema::MIN_READER_SCHEMA_VERSION;
+            match pin.schema.devmap_store_schema {
+                Some(schema) if schema >= min_required => Ok(()),
+                Some(schema) => Err(format!(
+                    "pinned devmap {} writes store schema {schema}, below this build's reader minimum {min_required}",
+                    pin.version
+                )),
+                None => Err(format!(
+                    "pinned devmap {} is missing devmap_store_schema metadata (requires >= {min_required})",
+                    pin.version
+                )),
+            }
+        }
+        "manvi" => {
+            let required = dc_store::SCHEMA_VERSION;
+            match pin.schema.dc_store_schema {
+                Some(schema) if schema >= required => Ok(()),
+                Some(schema) => Err(format!(
+                    "pinned manvi {} links dc-store schema {schema}, behind this build's dc-store schema {required}",
+                    pin.version
+                )),
+                None => Err(format!(
+                    "pinned manvi {} is missing dc_store_schema metadata (requires >= {required})",
+                    pin.version
+                )),
+            }
+        }
+        other => Err(format!("unknown pinned tool {other:?}")),
+    }
+}
+
+/// Validate every entry in a pin table for schema compatibility, well-formed
+/// versions and digests, unique `(tool, target)` pairs, and platform rules.
+pub fn validate_pin_table(table: &[PinnedRelease]) -> Result<(), String> {
+    let mut seen = HashSet::new();
+    for pin in table {
+        if pin.tool != "devmap" && pin.tool != "manvi" {
+            return Err(format!("unknown pinned tool {:?}", pin.tool));
+        }
+        if !seen.insert((pin.tool.as_str(), pin.target.as_str())) {
+            return Err(format!(
+                "duplicate pin for tool={} target={}",
+                pin.tool, pin.target
+            ));
+        }
+        if !pin.version.starts_with('v') || version_triple(&pin.version).is_none() {
+            return Err(format!(
+                "pinned version {:?} for {} is not vMAJOR.MINOR.PATCH",
+                pin.version, pin.tool
+            ));
+        }
+        if pin.asset_name.trim().is_empty() {
+            return Err(format!(
+                "pinned {} {} for {} has an empty asset_name",
+                pin.tool, pin.version, pin.target
+            ));
+        }
+        if pin.tool == "manvi" && pin.target.contains("windows") {
+            return Err(format!(
+                "manvi has no Windows prebuilt; refusing pin for target {}",
+                pin.target
+            ));
+        }
+        validate_pin_digest(&pin.sha256)?;
+        validate_pin_schema(pin)?;
+    }
+    Ok(())
+}
 
 /// The pin for `tool` on `target`, if the table has one.
 fn pinned_for<'a>(
@@ -191,16 +321,25 @@ fn release_urls_in(table: &[PinnedRelease], tool: ExternalTool) -> ReleaseAvaila
     }
     let target = platform_target();
     match pinned_for(table, tool, target) {
-        Some(pin) => ReleaseAvailability::Available {
-            asset_url: pinned_asset_url(tool, pin),
-            version: pin.version.to_string(),
-            sha256: pin.sha256.to_ascii_lowercase(),
-            asset_name: pin.asset_name.to_string(),
-        },
+        Some(pin) => {
+            if let Err(reason) = validate_pin_schema(pin) {
+                return ReleaseAvailability::Unavailable { reason };
+            }
+            let sha256 = match validate_pin_digest(&pin.sha256) {
+                Ok(digest) => digest,
+                Err(reason) => return ReleaseAvailability::Unavailable { reason },
+            };
+            ReleaseAvailability::Available {
+                asset_url: pinned_asset_url(tool, pin),
+                version: pin.version.clone(),
+                sha256,
+                asset_name: pin.asset_name.clone(),
+            }
+        }
         None => ReleaseAvailability::Unavailable {
             reason: format!(
-                "no pinned prebuilt {} release for {target}; Waylode installs only releases whose \
-                 checksum it carries",
+                "no compatible prebuilt {} release pinned for {target}; Waylode installs only \
+                 checksum-verified releases matching its store schema",
                 tool.as_str()
             ),
         },
@@ -208,7 +347,7 @@ fn release_urls_in(table: &[PinnedRelease], tool: ExternalTool) -> ReleaseAvaila
 }
 
 pub fn release_urls(tool: ExternalTool) -> ReleaseAvailability {
-    release_urls_in(PINNED_RELEASES, tool)
+    release_urls_in(pinned_releases(), tool)
 }
 
 /// `1.2.3` from the first `MAJOR.MINOR.PATCH` run in `text` (`v0.2.3`,
@@ -694,7 +833,7 @@ pub fn install_prebuilt(tool: ExternalTool) -> Result<PathBuf, CommandError> {
     // Verify before trusting — mismatch refuses; never fall back.
     verify_checksum(&archive, &sha256)?;
 
-    let format = pinned_for(PINNED_RELEASES, tool, platform_target())
+    let format = pinned_for(pinned_releases(), tool, platform_target())
         .map(|pin| pin.format)
         .ok_or_else(|| {
             format!(
@@ -885,17 +1024,44 @@ mod tests {
         );
     }
 
+    fn sample_devmap_pin(target: &str, schema: i32, sha256: &str) -> PinnedRelease {
+        PinnedRelease {
+            tool: "devmap".to_string(),
+            version: "v0.2.5".to_string(),
+            target: target.to_string(),
+            asset_name: format!("devmap-cli-{target}.tar.xz"),
+            format: AssetFormat::TarXz,
+            sha256: sha256.to_string(),
+            schema: PinSchemaMetadata {
+                devmap_store_schema: Some(schema),
+                dc_store_schema: None,
+            },
+        }
+    }
+
+    fn sample_manvi_pin(target: &str, dc_schema: u32, sha256: &str) -> PinnedRelease {
+        PinnedRelease {
+            tool: "manvi".to_string(),
+            version: "v0.0.6".to_string(),
+            target: target.to_string(),
+            asset_name: format!("manvi-v0.0.6-{target}"),
+            format: AssetFormat::Raw,
+            sha256: sha256.to_string(),
+            schema: PinSchemaMetadata {
+                devmap_store_schema: None,
+                dc_store_schema: Some(dc_schema),
+            },
+        }
+    }
+
     #[test]
     fn a_pinned_release_downloads_a_tag_and_carries_its_own_digest() {
         let digest = "AB".repeat(32);
-        let table = [PinnedRelease {
-            tool: "devmap",
-            version: "v0.2.3",
-            target: platform_target(),
-            asset_name: "devmap-x.tar.gz",
-            format: AssetFormat::TarGz,
-            sha256: Box::leak(digest.into_boxed_str()),
-        }];
+        let table = [sample_devmap_pin(
+            platform_target(),
+            devmap_store::schema::MIN_READER_SCHEMA_VERSION,
+            &digest,
+        )];
         if platform_supported(ExternalTool::Devmap).is_err() {
             return;
         }
@@ -909,11 +1075,11 @@ mod tests {
             panic!("a pinned target is available");
         };
         assert!(
-            asset_url.contains("/releases/download/v0.2.3/"),
+            asset_url.contains("/releases/download/v0.2.5/"),
             "{asset_url}"
         );
         assert!(!asset_url.contains("latest"), "{asset_url}");
-        assert_eq!(version, "v0.2.3");
+        assert_eq!(version, "v0.2.5");
         assert_eq!(sha256, "ab".repeat(32));
         // Another tool on the same target has no pin.
         assert!(matches!(
@@ -924,11 +1090,7 @@ mod tests {
 
     #[test]
     fn every_shipped_pin_is_well_formed() {
-        for pin in PINNED_RELEASES {
-            assert!(pin.sha256.len() == 64 && pin.sha256.chars().all(|c| c.is_ascii_hexdigit()));
-            assert!(version_triple(pin.version).is_some(), "{}", pin.version);
-            assert!(pin.version.starts_with('v'));
-        }
+        validate_pin_table(pinned_releases()).expect("shipped release pins must be valid");
     }
 
     #[test]
@@ -1198,50 +1360,133 @@ mod tests {
         assert!(!dest.exists());
     }
 
-    /// Manvi v0.0.5 links dc-store schema 9 (DevCouncil `97741aec`); this
-    /// build's task store is newer and migrates one way. Until a Manvi release
-    /// that links the current dc-store is pinned, the table must not install a
-    /// stale reader of the shared profile.
     #[test]
-    fn no_manvi_pin_ships_while_the_published_release_links_an_older_dc_store() {
-        const PUBLISHED_MANVI_DC_STORE_SCHEMA: u32 = 9;
-        const {
-            assert!(
-                PUBLISHED_MANVI_DC_STORE_SCHEMA < dc_store::SCHEMA_VERSION,
-                "the published Manvi now links the current dc-store: pin it and delete this test"
-            );
-        }
-        assert!(
-            PINNED_RELEASES.iter().all(|pin| pin.tool != "manvi"),
-            "a manvi pin ships a stale reader of the shared task store"
+    fn checked_in_pin_manifest_parses_and_matches_vendored_schemas() {
+        let manifest =
+            parse_pin_manifest(RELEASE_PINS_MANIFEST_JSON).expect("manifest JSON must parse");
+        assert_eq!(manifest.schema_version, 1);
+        assert_eq!(
+            manifest.required_schemas.devmap_min_reader_schema,
+            devmap_store::schema::MIN_READER_SCHEMA_VERSION,
+            "release_pins.json required devmap_min_reader_schema drifted from vendored devmap-store"
         );
+        assert_eq!(
+            manifest.required_schemas.dc_store_schema,
+            dc_store::SCHEMA_VERSION,
+            "release_pins.json required dc_store_schema drifted from vendored dc-store"
+        );
+        validate_pin_table(&manifest.pins).expect("checked-in pins must satisfy contract");
     }
 
     #[test]
-    fn shipped_pins_name_a_unique_tool_and_target_and_their_own_version_in_the_asset() {
-        let mut seen = std::collections::HashSet::new();
-        for pin in PINNED_RELEASES {
-            assert!(seen.insert((pin.tool, pin.target)), "duplicate {pin:?}");
-            assert!(pin.asset_name.contains(pin.version), "{pin:?}");
-            assert!(pin.tool == "manvi" || pin.tool == "devmap", "{pin:?}");
-        }
+    fn validate_pin_table_accepts_schema_compatible_non_empty_pins() {
+        let digest = "0123456789abcdef".repeat(4);
+        let table = vec![
+            sample_devmap_pin(
+                "aarch64-apple-darwin",
+                devmap_store::schema::MIN_READER_SCHEMA_VERSION,
+                &digest,
+            ),
+            sample_devmap_pin(
+                "x86_64-unknown-linux-gnu",
+                devmap_store::schema::CURRENT_SCHEMA_VERSION,
+                &digest,
+            ),
+            sample_manvi_pin("aarch64-apple-darwin", dc_store::SCHEMA_VERSION, &digest),
+            sample_manvi_pin(
+                "x86_64-unknown-linux-gnu",
+                dc_store::SCHEMA_VERSION,
+                &digest,
+            ),
+        ];
+        validate_pin_table(&table).expect("compatible pins with unique (tool, target) must pass");
     }
 
-    /// Devmap v0.2.3 writes store schema 22; this reader needs 29. Until a
-    /// release that writes the current schema is pinned, the table must not
-    /// hand out an install that GitPulse then refuses.
     #[test]
-    fn no_devmap_pin_ships_while_the_published_release_is_below_the_reader_minimum() {
-        const PUBLISHED_DEVMAP_SCHEMA: i32 = 22;
-        const {
-            assert!(
-                PUBLISHED_DEVMAP_SCHEMA < devmap_store::schema::MIN_READER_SCHEMA_VERSION,
-                "the published devmap now meets the reader minimum: pin it and delete this test"
-            );
+    fn validate_pin_table_rejects_schema_drift_bad_digests_duplicates_and_windows_manvi() {
+        let good_digest = "a".repeat(64);
+        let devmap_min = devmap_store::schema::MIN_READER_SCHEMA_VERSION;
+        let dc_min = dc_store::SCHEMA_VERSION;
+
+        // Lagging devmap store schema (e.g. v0.2.3 schema 22 < MIN_READER_SCHEMA_VERSION).
+        let stale_devmap = vec![sample_devmap_pin(
+            "x86_64-unknown-linux-gnu",
+            devmap_min - 1,
+            &good_digest,
+        )];
+        let err = validate_pin_table(&stale_devmap).unwrap_err();
+        assert!(err.contains("reader minimum"), "{err}");
+
+        // Lagging manvi dc-store schema (e.g. v0.0.5 schema 9 < dc_store::SCHEMA_VERSION).
+        let stale_manvi = vec![sample_manvi_pin(
+            "x86_64-unknown-linux-gnu",
+            dc_min - 1,
+            &good_digest,
+        )];
+        let err = validate_pin_table(&stale_manvi).unwrap_err();
+        assert!(err.contains("dc-store schema"), "{err}");
+
+        // Bad SHA-256 digest (not 64 hex chars).
+        let bad_digest = vec![sample_devmap_pin(
+            "x86_64-unknown-linux-gnu",
+            devmap_min,
+            "not-a-digest",
+        )];
+        let err = validate_pin_table(&bad_digest).unwrap_err();
+        assert!(err.contains("64-char hex"), "{err}");
+
+        // Duplicate (tool, target) pair.
+        let dup = vec![
+            sample_devmap_pin("x86_64-unknown-linux-gnu", devmap_min, &good_digest),
+            sample_devmap_pin("x86_64-unknown-linux-gnu", devmap_min, &good_digest),
+        ];
+        let err = validate_pin_table(&dup).unwrap_err();
+        assert!(err.contains("duplicate"), "{err}");
+
+        // Manvi Windows target is never allowed.
+        let win_manvi = vec![sample_manvi_pin(
+            "x86_64-pc-windows-msvc",
+            dc_min,
+            &good_digest,
+        )];
+        let err = validate_pin_table(&win_manvi).unwrap_err();
+        assert!(err.contains("Windows"), "{err}");
+    }
+
+    #[test]
+    fn release_urls_in_refuses_schema_incompatible_pins() {
+        if platform_supported(ExternalTool::Devmap).is_err() {
+            return;
         }
-        assert!(
-            PINNED_RELEASES.iter().all(|pin| pin.tool != "devmap"),
-            "a devmap pin ships a binary this build rejects"
-        );
+        let digest = "f".repeat(64);
+        let stale = [sample_devmap_pin(
+            platform_target(),
+            devmap_store::schema::MIN_READER_SCHEMA_VERSION - 1,
+            &digest,
+        )];
+        match release_urls_in(&stale, ExternalTool::Devmap) {
+            ReleaseAvailability::Unavailable { reason } => {
+                assert!(reason.contains("reader minimum"), "{reason}");
+            }
+            ReleaseAvailability::Available { .. } => {
+                panic!("schema-incompatible devmap pin must not be advertised as available");
+            }
+        }
+
+        if platform_supported(ExternalTool::Manvi).is_ok() {
+            let stale_manvi = [sample_manvi_pin(
+                platform_target(),
+                dc_store::SCHEMA_VERSION - 1,
+                &digest,
+            )];
+            match release_urls_in(&stale_manvi, ExternalTool::Manvi) {
+                ReleaseAvailability::Unavailable { reason } => {
+                    assert!(reason.contains("dc-store schema"), "{reason}");
+                }
+                ReleaseAvailability::Available { .. } => {
+                    panic!("schema-incompatible manvi pin must not be advertised as available");
+                }
+            }
+        }
     }
 }

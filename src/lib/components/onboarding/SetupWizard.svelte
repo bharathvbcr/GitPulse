@@ -43,9 +43,11 @@
     DEVCOUNCIL_PRESETS,
     MANVI_NEXT_STEPS,
     PREREQ_REMEDIATION,
-    RUNG_LABELS,
     buildDevcouncilInstallCommand,
     buildManviInstallCommand,
+    formatActiveInstallOrder,
+    prebuiltUnavailableReason,
+    rungLabel,
   } from "../../tools/devcouncilInstall";
   import AgentConnectPanel from "../AgentConnectPanel.svelte";
   import { enqueueConsoleLaunch } from "../../terminal/consoleLaunches";
@@ -108,6 +110,13 @@
     Boolean($status?.devmap?.installed && $status?.manvi?.installed && analysisComplete),
   );
   const bestRung = $derived(bestInstallRung($ladder));
+  const activeLadderRungs = $derived($ladder?.rungs ?? toolStatus?.ladder ?? null);
+  const activeInstallOrder = $derived(formatActiveInstallOrder(activeLadderRungs));
+  const prebuiltUnavailable = $derived(prebuiltUnavailableReason(activeLadderRungs));
+  const anyMissingPrebuiltUnavailable = $derived(
+    (!analysisComplete && prebuiltUnavailableReason($status?.devmap?.ladder) !== null) ||
+      (!$status?.manvi?.installed && prebuiltUnavailableReason($status?.manvi?.ladder) !== null),
+  );
   const anyMissingInstallReady = $derived(
     (!analysisComplete && ($status?.devmap?.install_ready ?? true)) ||
       (!$status?.manvi?.installed && ($status?.manvi?.install_ready ?? true)),
@@ -392,9 +401,23 @@
                 </button>
               </div>
               {#if $status && !anyMissingInstallReady}
-                <p class="text-warn text-micro">
-                  Install Rust/Cargo or Go first in Check prerequisites, or copy a shell command in the Install step.
-                </p>
+                <div class="space-y-1.5" data-testid="setup-blocked-install-guidance">
+                  <p class="text-warn text-micro">
+                    {#if anyMissingPrebuiltUnavailable}
+                      No compatible prebuilt binary is available for this platform or store schema, and the required toolchain (Rust/Cargo or Go) is missing.
+                    {:else}
+                      Install Rust/Cargo or Go first in Check prerequisites, or copy a shell command in the Install step.
+                    {/if}
+                  </p>
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <button type="button" class="gp-btn" data-size="sm" onclick={() => setWizardStep("preflight")}>
+                      Review prerequisites
+                    </button>
+                    <button type="button" class="gp-btn" data-size="sm" onclick={() => setWizardStep("install")}>
+                      Terminal commands
+                    </button>
+                  </div>
+                </div>
               {/if}
             {/if}
 
@@ -475,7 +498,12 @@
             </div>
           </div>
           <div class="rounded-xl border border-edge/65 bg-surfaceHover/30 px-3.5 py-2.5 space-y-1 text-meta text-textMuted">
-            <p>All binaries are native Go/Rust — there is no Python/uv path. Install order: PATH → prebuilt release → Cargo / Go toolchain → local checkout.</p>
+            <p data-testid="setup-install-order">All binaries are native Go/Rust — there is no Python/uv path. Install order: {activeInstallOrder}.</p>
+            {#if prebuiltUnavailable}
+              <p class="text-micro text-textMuted" data-testid="setup-prebuilt-unavailable-note">
+                Prebuilt release unavailable for this platform/schema: {prebuiltUnavailable}
+              </p>
+            {/if}
             <p>Ensure <span class="font-mono">~/.local/bin</span>, <span class="font-mono">~/.cargo/bin</span>, and <span class="font-mono">~/go/bin</span> are on your shell <span class="font-mono">PATH</span>.</p>
             {#if bundleInstallTip($hostPlatform.os)}
               <p>{bundleInstallTip($hostPlatform.os)}</p>
@@ -572,7 +600,7 @@
             {#if $ladder}
               <ul class="space-y-1.5">
                 {#each $ladder.rungs as rung, i (`${rung.rung}#${i}`)}
-                  {@const info = RUNG_LABELS[rung.rung]}
+                  {@const info = rungLabel(rung.rung, rung)}
                   {@const isActiveRung = rung.rung === bestRung || (!bestRung && $ladder.selected === rung.rung)}
                   <li
                     class="rounded-xl border px-3 py-2 text-meta {rung.available
@@ -580,7 +608,7 @@
                       : 'border-edgeSoft opacity-70'}"
                   >
                     <div class="flex items-center justify-between gap-2">
-                      <span class="font-medium text-textPrimary">{info?.title ?? rung.rung.replaceAll("_", " ")}</span>
+                      <span class="font-medium text-textPrimary">{info.title}</span>
                       {#if isActiveRung}
                         <span class="gp-chip text-micro" data-tone="ok" data-kind="label">
                           {rung.rung === bestRung ? "Next action" : "Detected"}
@@ -590,6 +618,8 @@
                     <div class="text-textMuted text-micro mt-0.5">{rung.cost}{#if rung.command} · <span class="font-mono">{rung.command}</span>{/if}</div>
                     {#if rung.block}
                       <div class="text-warn text-micro mt-0.5">{rung.block}</div>
+                    {:else}
+                      <div class="text-textMuted text-micro mt-0.5">{info.detail}</div>
                     {/if}
                   </li>
                 {/each}

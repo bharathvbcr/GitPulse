@@ -22,11 +22,16 @@
   import {
     cancelInstall,
     onboardingStore,
+    openSetupWizard,
     refreshSuiteStatus,
     refreshToolsStatus,
     runInstall,
     runInstallStack,
   } from "../../tools/onboardingStore";
+  import {
+    formatBlockedInstallGuidance,
+    prebuiltUnavailableReason,
+  } from "../../tools/devcouncilInstall";
   import {
     AGENT_TOOL_HIGHLIGHTS,
     powerTips,
@@ -148,6 +153,10 @@
   const anyInstallable = $derived(
     (!devcouncilReady && ($toolStatus?.devmap?.install_ready ?? true)) ||
       (!manviReady && ($toolStatus?.manvi?.install_ready ?? true)),
+  );
+  const anyMissingPrebuiltUnavailable = $derived(
+    (!devcouncilReady && prebuiltUnavailableReason($toolStatus?.devmap?.ladder) !== null) ||
+      (!manviReady && prebuiltUnavailableReason($toolStatus?.manvi?.ladder) !== null),
   );
 
   const step = $derived(TOUR_STEPS[$tour.step] ?? "welcome");
@@ -674,6 +683,25 @@
                 </button>
                 <button type="button" class="gp-btn" onclick={onTools}>Set up optional tools</button>
               </div>
+              {#if $toolStatus && !anyInstallable}
+                <div class="space-y-1.5" data-testid="tour-blocked-install-guidance">
+                  <p class="text-xs text-warn leading-snug">
+                    {#if anyMissingPrebuiltUnavailable}
+                      No compatible prebuilt binary exists for this platform or store schema, and the required toolchain (Rust/Cargo or Go) is not installed.
+                    {:else}
+                      Required build toolchains (Rust/Cargo or Go) are missing.
+                    {/if}
+                  </p>
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <button type="button" class="gp-btn" data-size="sm" onclick={() => openSetupWizard("devmap", "preflight")}>
+                      Check prerequisites
+                    </button>
+                    <button type="button" class="gp-btn" data-size="sm" onclick={() => openSetupWizard("devmap", "install")}>
+                      Terminal commands
+                    </button>
+                  </div>
+                </div>
+              {/if}
             {/if}
             {#if $stackState.failed}
               <p class="text-xs text-warn leading-snug">{$stackState.failed.reason}</p>
@@ -719,10 +747,22 @@
                   </div>
                 </div>
                 <p class="text-xs text-textMuted mt-0.5 leading-snug">{tool.summary}</p>
-                {#if blockedSingle}
-                  <p class="text-meta text-warn mt-1">
-                    {isDevcouncil ? "Needs Rust/Cargo — open Set up optional tools to review prerequisites." : "Needs Go — open Set up optional tools to review prerequisites."}
-                  </p>
+                {#if blockedSingle && $toolStatus}
+                  {@const blockedTool = isDevcouncil ? "devmap" : "manvi"}
+                  {@const blockedStatus = isDevcouncil ? $toolStatus.devmap : $toolStatus.manvi}
+                  <div class="mt-1 space-y-1">
+                    <p class="text-meta text-warn">
+                      {formatBlockedInstallGuidance(blockedTool, blockedStatus)}
+                    </p>
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <button type="button" class="gp-btn" data-size="sm" onclick={() => openSetupWizard(blockedTool, "preflight")}>
+                        Prerequisites
+                      </button>
+                      <button type="button" class="gp-btn" data-size="sm" onclick={() => openSetupWizard(blockedTool, "install")}>
+                        Terminal commands
+                      </button>
+                    </div>
+                  </div>
                 {/if}
               </div>
             {/each}
