@@ -289,9 +289,50 @@ pub(crate) fn last_fetch_at_ms(repo: &std::path::Path) -> Result<Option<i64>, Co
 /// The user switched to this repository's tab: credit the hydrate that follows
 /// like the user action it is, so it is not deferred behind background
 /// refreshes. Trust-checked like any read; runs no Git.
+///
+/// If the activated path is a kept linked worktree whose build caches were
+/// previously evicted under the LRU private-byte budget, schedules a
+/// non-blocking background CoW re-hydration from its idle anchor checkout.
 #[tauri::command(async)]
 pub async fn cmd_note_tab_activated(repo_path: String) -> Result<(), IpcError> {
-    off_thread(move || crate::engine::git_cli::note_tab_activated(&repo_path)).await
+    off_thread(move || {
+        crate::engine::git_cli::note_tab_activated(&repo_path)?;
+        let wt_path = std::path::PathBuf::from(&repo_path);
+        if crate::storage::hygiene::worktree_manifest::has_evicted_caches_default(&wt_path) {
+            let _ = crate::supervisor::spawn_once(
+                "gitpulse-worktree-rehydrate",
+                "rehydrate evicted worktree caches",
+                move || {
+                    match crate::storage::hygiene::worktree_manifest::rehydrate_evicted_worktree_caches(&wt_path) {
+                        Ok(crate::storage::hygiene::worktree_manifest::RehydrationOutcome::Rehydrated { cloned, skipped }) => {
+                            log::info!(
+                                "Re-hydrated evicted worktree caches for {}: cloned={:?}, skipped={:?}",
+                                wt_path.display(),
+                                cloned,
+                                skipped
+                            );
+                        }
+                        Ok(crate::storage::hygiene::worktree_manifest::RehydrationOutcome::Skipped { reason }) => {
+                            log::info!(
+                                "Skipped CoW re-hydration for {}: {reason}",
+                                wt_path.display()
+                            );
+                        }
+                        Ok(crate::storage::hygiene::worktree_manifest::RehydrationOutcome::NotEvicted) => {}
+                        Err(err) => {
+                            log::warn!(
+                                "CoW re-hydration failed for {}: {}",
+                                wt_path.display(),
+                                err.message()
+                            );
+                        }
+                    }
+                },
+            );
+        }
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command(async)]

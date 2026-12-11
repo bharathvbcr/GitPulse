@@ -7,6 +7,7 @@ pub(crate) mod long_lived;
 mod profile_backup;
 pub mod providers;
 pub(crate) mod tree;
+pub(crate) mod worktree_manifest;
 
 use crate::engine::git_cli::{git_with_stdin, validate_repo};
 use crate::engine::process::{
@@ -748,6 +749,78 @@ fn execute_with_profile<T>(
             elapsed_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
         },
     ))
+}
+
+/// Evicts a single `local_provider`-verified, git-ignored cache directory inside
+/// a linked worktree under the LRU cache budget governor.
+///
+/// Unlike [`prepare_with_activity`] + [`execute_with_activity`], this does not
+/// impose the 7-day scheduled retention floor, because the LRU budget governor
+/// reclaims idle caches when clone-private bytes exceed `max_private_bytes`.
+/// Every other safety invariant is enforced both before and after `gate`:
+/// - `validate_repo` + `local_checks` (`local_provider` producer markers,
+///   `protected_artifact` refusal of `node_modules`/`.venv`/etc., no symlinks,
+///   no nested `.git`, zero tracked files via `git ls-files`, verified ignored
+///   via `git check-ignore`),
+/// - full bounded `tree::snapshot` with protected-entry verification,
+/// - `activity` (`open_files_under` via `lsof`),
+/// - TOCTOU re-verification of snapshot, `local_checks`, and `activity` after
+///   `gate`, and
+/// - Unix descriptor-relative removal of only the exact reviewed entries via
+///   `tree::remove_reviewed`.
+pub(crate) fn evict_worktree_cache_with_activity(
+    worktree_path: &str,
+    relative: &str,
+    cancel: &AtomicBool,
+    mut gate: impl FnMut(&str) -> Result<(), CommandError>,
+    activity: impl Fn(&Path) -> Result<(), CommandError>,
+) -> Result<HygieneOutcome, CommandError> {
+    let _lock = exclusive(
+        &EXECUTION,
+        "Another hygiene operation is running; wait for it to finish",
+    )?;
+    let repo = validate_repo(worktree_path)?;
+    if providers::protected_artifact(relative) {
+        return Err(
+            "Preserved: dependencies, environments, shared caches or persistent local state."
+                .into(),
+        );
+    }
+    let path = local_checks(&repo, relative)?;
+    let snapshot = tree::snapshot(&path, true, cancel)?;
+    activity(&path)?;
+    let path_str = path.to_string_lossy().into_owned();
+    gate(&path_str)?;
+    // TOCTOU re-checks after the policy/authorization gate returns.
+    let current = tree::snapshot(&path, true, cancel)?;
+    if current != snapshot {
+        return Err("Cache contents changed while checking policy; eviction skipped".into());
+    }
+    if local_checks(&repo, relative)? != path {
+        return Err("Cache path or Git ignore rules changed while checking policy".into());
+    }
+    activity(&path)?;
+    let started = Instant::now();
+    let result = tree::remove_reviewed(&path, &current, cancel).map_err(CommandError::from);
+    let after = if !path.exists() {
+        Some(0)
+    } else {
+        tree::snapshot(&path, false, &AtomicBool::new(false))
+            .ok()
+            .map(|s| s.bytes)
+    };
+    let success = result.is_ok();
+    let message = match result {
+        Ok(()) => "Evicted idle linked-worktree cache under the private-byte LRU budget. Source files were not touched; caches re-hydrate via CoW when this worktree is reopened.".into(),
+        Err(error) => format!("Cache eviction did not complete: {}", error.message()),
+    };
+    Ok(HygieneOutcome {
+        success,
+        message,
+        bytes_before: current.bytes,
+        bytes_after: after,
+        elapsed_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
+    })
 }
 
 #[cfg(test)]

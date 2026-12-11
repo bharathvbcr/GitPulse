@@ -3199,15 +3199,6 @@ fn collect_checkout_artifact_candidates(
         {
             continue;
         }
-        if is_linked_worktree {
-            let leaf = Path::new(&artifact.path)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or_default();
-            if !crate::engine::cow_clone::STANDARD_CACHE_DIRS.contains(&leaf) {
-                continue;
-            }
-        }
         let full_artifact = Path::new(checkout_root).join(&artifact.path);
         if is_excluded(&full_artifact) {
             continue;

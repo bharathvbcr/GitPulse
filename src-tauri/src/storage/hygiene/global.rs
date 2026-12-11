@@ -241,7 +241,7 @@ impl ReclaimScopes {
     }
 }
 
-/// The build-cache clone budget worktree creation enforces.
+/// The build-cache clone budget worktree creation and the LRU cache governor use.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CloneBudget {
@@ -250,19 +250,30 @@ pub struct CloneBudget {
     /// without one and its report says why.
     #[serde(default = "default_max_target_clones")]
     pub max_target_clones: u32,
-    /// Advisory total of clone-private bytes the Storage panel compares the
-    /// linked worktrees' sizes against; 0 is no limit. Never enforced at
-    /// creation: measuring it there would walk every worktree.
+    /// Total ceiling for linked worktrees' clone-private bytes; 0 is no limit.
+    /// Advisory by default; when `enforce_private_bytes` is enabled, the LRU
+    /// cache governor evicts idle linked-worktree caches whenever total private
+    /// bytes exceed this ceiling until usage drops at or below 80% of budget.
     #[serde(default = "default_max_private_bytes")]
     pub max_private_bytes: u64,
+    /// Opt-in enforcement of `max_private_bytes` via the LRU worktree cache
+    /// governor (80% hysteresis). Off by default so upgrading users are never
+    /// surprised by sudden cache eviction; turning it on or changing the
+    /// ceiling while on requires a fresh preview of the saved roots.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub enforce_private_bytes: bool,
+}
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 /// No limit by default. Measured 2026-11-14: a worktree's cloned `target` held
 /// 1.8 MB of private bytes against 66 GB logical, while a worktree that built
 /// cold held 26.7 GB. Refusing the clone makes the next build cold, so a count
 /// limit costs disk rather than saving it; it stays available as a setting.
 pub(crate) const DEFAULT_MAX_TARGET_CLONES: u32 = 0;
-/// The advisory total for linked worktrees' private bytes: 50 GiB, about two
-/// cold Cargo builds of this size. A warning in Storage, never enforced.
+/// Default ceiling for linked worktrees' private bytes: 50 GiB, about two
+/// cold Cargo builds of this size. Advisory until `enforce_private_bytes` is
+/// opted in.
 pub(crate) const DEFAULT_MAX_WORKTREE_PRIVATE_BYTES: u64 = 50 * 1024 * 1024 * 1024;
 fn default_max_target_clones() -> u32 {
     DEFAULT_MAX_TARGET_CLONES
@@ -275,6 +286,7 @@ impl Default for CloneBudget {
         Self {
             max_target_clones: DEFAULT_MAX_TARGET_CLONES,
             max_private_bytes: DEFAULT_MAX_WORKTREE_PRIVATE_BYTES,
+            enforce_private_bytes: false,
         }
     }
 }
@@ -1116,9 +1128,15 @@ impl Cleaner {
             if config.scopes != saved.config.scopes
                 || config.roots != saved.config.roots
                 || config.exclusions != saved.config.exclusions
+                || config.clone_budget.enforce_private_bytes
+                    != saved.config.clone_budget.enforce_private_bytes
+                || (config.clone_budget.enforce_private_bytes
+                    && config.clone_budget.max_private_bytes
+                        != saved.config.clone_budget.max_private_bytes)
             {
-                // A changed scope set, or a changed set of places it applies
-                // to, has not been seen by anyone yet.
+                // A changed scope set, a changed set of places it applies to,
+                // or enabling/adjusting LRU cache budget enforcement has not
+                // been previewed yet.
                 saved.previewed_scopes = None;
                 saved.previewed_at = 0;
             }
@@ -1627,15 +1645,16 @@ impl Cleaner {
                     }
                 }
                 let worktree = path.to_string_lossy().into_owned();
+                let anchor_canonical = crate::engine::process::canonicalize_plain(repo)
+                    .unwrap_or_else(|_| repo.to_path_buf())
+                    .to_string_lossy()
+                    .into_owned();
+                let scan_now = current_time();
                 match crate::storage::scan_storage(&worktree) {
                     Ok(report) => {
+                        let mut observed = Vec::new();
                         for artifact in report.artifacts {
-                            let name = Path::new(&artifact.path)
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or_default();
-                            if !crate::engine::cow_clone::STANDARD_CACHE_DIRS.contains(&name)
-                                || !artifact.scan_complete
+                            if !artifact.scan_complete
                                 || artifact.tracked_files > 0
                                 || artifact.unignored
                                 || artifact.checks_unexamined
@@ -1651,6 +1670,17 @@ impl Cleaner {
                             if let Ok(provider) =
                                 super::providers::local_provider(&path, &artifact.path)
                             {
+                                let activity = super::worktree_manifest::dir_activity_timestamp(
+                                    &path.join(&artifact.path),
+                                    scan_now,
+                                );
+                                observed.push(super::worktree_manifest::ObservedCache {
+                                    relative_path: artifact.path.clone(),
+                                    provider: provider.into(),
+                                    logical_bytes: artifact.bytes,
+                                    private_bytes: artifact.private_bytes.unwrap_or(artifact.bytes),
+                                    last_activity_at: activity,
+                                });
                                 result.candidates.push(CleanerCandidate {
                                     repo_path: worktree.clone(),
                                     path: artifact.path,
@@ -1662,6 +1692,21 @@ impl Cleaner {
                                     evidence: Vec::new(),
                                 });
                             }
+                        }
+                        if let Err(err) = self.manifest_store().update(|manifest| {
+                            manifest.record_scan(
+                                &worktree,
+                                &anchor_canonical,
+                                info.branch.clone(),
+                                observed,
+                                scan_now,
+                            );
+                            Ok(())
+                        }) {
+                            log::warn!(
+                                "Worktree cache manifest could not be updated for {worktree}: {}",
+                                err.message()
+                            );
                         }
                     }
                     Err(e) => {
@@ -1995,7 +2040,28 @@ impl Cleaner {
         let mut refused_repos: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
         let mut waited_on_host = Duration::ZERO;
+        let mut evicted_by_budget: BTreeSet<(String, String)> = BTreeSet::new();
+        if scopes.worktree_caches
+            && config.clone_budget.enforce_private_bytes
+            && config.clone_budget.max_private_bytes > 0
+        {
+            self.enforce_worktree_cache_budget(
+                config,
+                run,
+                &mut gate,
+                started,
+                max_targets,
+                &mut attempted_targets,
+                &mut evicted_by_budget,
+            )?;
+        }
         for candidate in candidates {
+            if candidate.scope == SCOPE_WORKTREE_CACHE
+                && evicted_by_budget
+                    .contains(&(candidate.repo_path.clone(), candidate.path.clone()))
+            {
+                continue;
+            }
             if attempted_targets >= max_targets || started.elapsed() > Duration::from_secs(300) {
                 run.partial = true;
                 push_issue(
@@ -2287,6 +2353,202 @@ impl Cleaner {
             "completed"
         }
         .into();
+        Ok(())
+    }
+
+    /// Returns the local worktree-cache manifest store co-located with this
+    /// cleaner's state directory.
+    pub(crate) fn manifest_store(&self) -> super::worktree_manifest::ManifestStore {
+        super::worktree_manifest::ManifestStore::new(self.dir.clone())
+    }
+
+    /// Enforces `CloneBudget::max_private_bytes` using LRU eviction with 80%
+    /// hysteresis across idle linked-worktree caches tracked in the manifest.
+    ///
+    /// Unlike the 7-day `SCOPE_WORKTREE_CACHE` pass, this governor does not
+    /// require a 7-day age floor or a clean Git working tree: uncommitted
+    /// source edits stay untouched while idle, git-ignored, `local_provider`-
+    /// verified build caches are evicted until total clone-private bytes drop
+    /// at or below 80% of `max_private_bytes`. Active processes, open cache
+    /// files, active task leases, `node_modules`, `.venv`, and all
+    /// `protected_artifact` paths are strictly preserved, and worktrees
+    /// themselves are never pruned here.
+    #[allow(clippy::too_many_arguments)]
+    fn enforce_worktree_cache_budget(
+        &self,
+        config: &CleanerConfig,
+        run: &mut CleanerRun,
+        gate: &mut impl FnMut(&str, Option<&[String]>, &str) -> Result<(), CommandError>,
+        started: Instant,
+        max_targets: usize,
+        attempted_targets: &mut usize,
+        evicted_by_budget: &mut BTreeSet<(String, String)>,
+    ) -> Result<(), CommandError> {
+        let store = self.manifest_store();
+        let manifest = store.update(|m| {
+            m.prune_missing_worktrees();
+            Ok(m.clone())
+        })?;
+        let budget = config.clone_budget.max_private_bytes;
+        let mut total_private = manifest.total_private_bytes();
+        if total_private <= budget {
+            return Ok(());
+        }
+        let target_bytes = super::worktree_manifest::low_water_target(budget);
+        let roots = discovery::roots(&config.roots, false)?;
+        let exclusions = discovery::roots(&config.exclusions, true)?;
+        let inside = |p: &Path| {
+            roots.iter().any(|r| p.starts_with(r)) && !exclusions.iter().any(|e| p.starts_with(e))
+        };
+
+        for candidate in manifest.lru_eviction_order() {
+            if total_private <= target_bytes {
+                break;
+            }
+            if *attempted_targets >= max_targets || started.elapsed() > Duration::from_secs(300) {
+                run.partial = true;
+                push_issue(
+                    &mut run.issues,
+                    "Run limit reached before private-byte cache budget fell below its 80% target"
+                        .into(),
+                );
+                break;
+            }
+            self.still_authorized(config, &run.id)?;
+            let wt_path = Path::new(&candidate.worktree_path);
+            let cache_full = wt_path.join(&candidate.relative_path);
+            if !inside(wt_path) || !inside(&cache_full) {
+                continue;
+            }
+            let mut row = CleanerItem {
+                repo_path: candidate.worktree_path.clone(),
+                path: candidate.relative_path.clone(),
+                status: "skipped".into(),
+                message: String::new(),
+                bytes_before: candidate.logical_bytes,
+                bytes_after: None,
+            };
+            let mut journal_failed = false;
+            let action = (|| {
+                #[cfg(test)]
+                if let Some(check) = self.quiet_override {
+                    check(&candidate.worktree_path)?;
+                } else {
+                    quiet_worktree_for_cache_eviction(
+                        &candidate.worktree_path,
+                        candidate.branch.as_deref(),
+                    )?;
+                }
+                #[cfg(not(test))]
+                quiet_worktree_for_cache_eviction(
+                    &candidate.worktree_path,
+                    candidate.branch.as_deref(),
+                )?;
+
+                *attempted_targets += 1;
+                row.status = "running".into();
+                run.items.push(row.clone());
+                if let Err(error) = self.record(run) {
+                    journal_failed = true;
+                    return Err(error);
+                }
+                let _mutation_lock = self.lock("mutation.lock")?;
+                let outcome = super::evict_worktree_cache_with_activity(
+                    &candidate.worktree_path,
+                    &candidate.relative_path,
+                    &self.cancel,
+                    |path| {
+                        self.still_authorized(config, &run.id)?;
+                        #[cfg(test)]
+                        if let Some(check) = self.quiet_override {
+                            check(&candidate.worktree_path)?;
+                        } else {
+                            quiet_worktree_for_cache_eviction(
+                                &candidate.worktree_path,
+                                candidate.branch.as_deref(),
+                            )?;
+                        }
+                        #[cfg(not(test))]
+                        quiet_worktree_for_cache_eviction(
+                            &candidate.worktree_path,
+                            candidate.branch.as_deref(),
+                        )?;
+                        let fresh_exclusions = discovery::roots(&config.exclusions, true)?;
+                        if fresh_exclusions
+                            .iter()
+                            .any(|p| Path::new(path).starts_with(p))
+                        {
+                            return Err("Target is excluded".into());
+                        }
+                        gate(&candidate.worktree_path, None, path)?;
+                        self.still_authorized(config, &run.id)?;
+                        Ok(())
+                    },
+                    |path| self.activity(path),
+                )?;
+                row.status = if outcome.success {
+                    "completed"
+                } else {
+                    "failed"
+                }
+                .into();
+                row.message = outcome.message;
+                row.bytes_before = outcome.bytes_before;
+                row.bytes_after = outcome.bytes_after;
+                if outcome.success {
+                    total_private = total_private.saturating_sub(candidate.private_bytes);
+                    evicted_by_budget.insert((
+                        candidate.worktree_path.clone(),
+                        candidate.relative_path.clone(),
+                    ));
+                    let evicted_at = current_time();
+                    if let Err(err) = store.update(|m| {
+                        m.record_eviction(
+                            &candidate.worktree_path,
+                            &candidate.relative_path,
+                            evicted_at,
+                        );
+                        Ok(())
+                    }) {
+                        log::warn!(
+                            "Could not record cache eviction in manifest for {}/{}: {}",
+                            candidate.worktree_path,
+                            candidate.relative_path,
+                            err.message()
+                        );
+                    }
+                }
+                Ok::<(), CommandError>(())
+            })();
+            if let Err(e) = action {
+                if shed_under_load(&e) {
+                    row.status = "unexamined".into();
+                    row.message = format!(
+                        "Could not examine: {} Nothing was judged; Waylode tries again sooner than the schedule.",
+                        e.message()
+                    );
+                    run.unexamined = run.unexamined.saturating_add(1);
+                } else {
+                    row.status = "skipped".into();
+                    row.message = e.into_message();
+                }
+            }
+            if let Some(last) = run
+                .items
+                .last_mut()
+                .filter(|r| r.repo_path == row.repo_path && r.path == row.path)
+            {
+                *last = row;
+            } else if run.items.len() + (max_targets - *attempted_targets) < MAX_RUN_ITEMS {
+                run.items.push(row);
+            } else {
+                run.unlisted = run.unlisted.saturating_add(1);
+            }
+            self.record(run)?;
+            if journal_failed {
+                return Err("Cleanup stopped because its journal could not be saved".into());
+            }
+        }
         Ok(())
     }
 }
@@ -2640,6 +2902,37 @@ pub(crate) fn quiet_worktree(worktree: &str, branch: Option<&str>) -> Result<(),
     }
     // The task store is per checkout: the worktree's own store refuses on any
     // lease, the main checkout's on one that names this branch or none.
+    leases_clear(worktree, None)?;
+    let main = listed_worktrees(worktree)?
+        .into_iter()
+        .find(|info| info.is_main)
+        .ok_or("The main checkout of this worktree could not be found")?;
+    leases_clear(&main.path, Some(branch))
+}
+
+/// Activity and lease veto for LRU worktree cache eviction under
+/// `CloneBudget::max_private_bytes`.
+///
+/// Unlike [`quiet_worktree`] (which also protects destructive worktree pruning
+/// behind a clean Git working tree), cache eviction permits dirty kept
+/// worktrees because it only removes `local_provider`-verified, git-ignored,
+/// untracked build caches and never touches source files. Running processes,
+/// unreadable process tables, or active task leases still veto eviction.
+pub(crate) fn quiet_worktree_for_cache_eviction(
+    worktree: &str,
+    branch: Option<&str>,
+) -> Result<(), CommandError> {
+    let root = crate::engine::git_cli::validate_repo(worktree)?;
+    match crate::sysload::procscan::processes_using(&root) {
+        Ok(pids) if pids.is_empty() => {}
+        Ok(pids) => return Err(format!("{} process(es) use this worktree", pids.len()).into()),
+        Err(e) => {
+            return Err(format!(
+                "Whether a process works in this worktree could not be read, so its caches were left alone: {e}"
+            )
+            .into())
+        }
+    }
     leases_clear(worktree, None)?;
     let main = listed_worktrees(worktree)?
         .into_iter()

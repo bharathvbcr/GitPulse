@@ -935,11 +935,35 @@ pub async fn cmd_worktree_cow_sync(
         // list`, no scan of any worktree. Any other existing directory used to
         // be filled with the anchor's caches and links.
         let family = crate::engine::worktree::resolve_worktree_family(&repo_path, &target_path)?;
-        crate::engine::cow_clone::reflink_ignored_caches(
+        let copied = crate::engine::cow_clone::reflink_ignored_caches(
             &repo,
             &family.worktree,
             &crate::engine::cow_clone::CacheSelection::default(),
-        )
+        )?;
+        if !copied.is_empty() {
+            if let Ok(store) =
+                crate::storage::hygiene::worktree_manifest::ManifestStore::default_store()
+            {
+                let canon_wt = crate::engine::process::canonicalize_plain(&family.worktree)
+                    .unwrap_or_else(|_| family.worktree.clone());
+                let wt_key = canon_wt.to_string_lossy().into_owned();
+                let cloned: Vec<String> = copied
+                    .iter()
+                    .map(|r| {
+                        crate::storage::hygiene::worktree_manifest::relative_cloned_path(
+                            &canon_wt,
+                            &r.destination,
+                        )
+                    })
+                    .collect();
+                let now = crate::storage::hygiene::global::current_time();
+                let _ = store.update(|m| {
+                    m.record_rehydration(&wt_key, &cloned, now);
+                    Ok(())
+                });
+            }
+        }
+        Ok(copied)
     })
     .await
 }

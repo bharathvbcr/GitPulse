@@ -75,15 +75,57 @@ impl CowCaps {
 }
 
 /// Cache directories cloned by default, each only where the worktree's git
-/// ignore rules cover it. `node_modules` and `.turbo` hold no absolute path
-/// of the checkout they were made in. Cargo's `target/` reuses compiled
+/// ignore rules cover it. `node_modules` and relocatable JS/TS (`.turbo`,
+/// `.next`, `.nuxt`, `.svelte-kit`, `.vite`, `.parcel-cache`) and Python
+/// (`.mypy_cache`, `.ruff_cache`, `.pytest_cache`) caches hold no absolute
+/// path of the checkout they were made in. Cargo's `target/` reuses compiled
 /// registry and git dependencies (their fingerprints name no workspace
 /// path); the paths it does record — build-script output — are rewritten
 /// for the clone, and it is cloned only by a real clone (see
 /// [`CARGO_TARGET_DIR`]). `build/` and `dist/` are not caches: a stale
 /// `dist/` would be embedded by the next bundling build. `vendor/` is often
 /// tracked.
-pub const STANDARD_CACHE_DIRS: &[&str] = &["node_modules", ".turbo", CARGO_TARGET_DIR];
+pub const STANDARD_CACHE_DIRS: &[&str] = &[
+    "node_modules",
+    ".turbo",
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    ".vite",
+    ".parcel-cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".pytest_cache",
+    CARGO_TARGET_DIR,
+];
+
+/// Relocatable JS/TS cache directories discovered adjacent to nested
+/// `package.json` manifests.
+const NESTED_JS_CACHE_DIRS: &[&str] = &[
+    "node_modules",
+    ".turbo",
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    ".vite",
+    ".parcel-cache",
+];
+
+/// Relocatable Python tool cache directories discovered adjacent to nested
+/// Python project manifests. Virtual environments (`.venv`, `venv`) embed
+/// absolute interpreter paths and stay opt-in via [`VIRTUALENV_DIRS`].
+const NESTED_PYTHON_CACHE_DIRS: &[&str] = &[".mypy_cache", ".ruff_cache", ".pytest_cache"];
+
+/// Manifest filenames that mark a nested Python package/project directory.
+const PYTHON_PROJECT_MARKERS: &[&str] = &[
+    "pyproject.toml",
+    "pytest.ini",
+    "setup.py",
+    "setup.cfg",
+    "mypy.ini",
+    "ruff.toml",
+    ".ruff.toml",
+];
 
 /// Cargo's build directory. Cloned only when every file can be cloned (APFS
 /// `clonefile`, or FICLONE on each file), never byte-copied; skipped, with
@@ -1923,9 +1965,10 @@ fn mark_macos_backup_excluded(path: &Path) {
 #[cfg(not(target_os = "macos"))]
 fn mark_macos_backup_excluded(_path: &Path) {}
 
-/// Discovers nested Cargo `target/` (adjacent to a `Cargo.toml`) and nested
-/// `node_modules/` (adjacent to a `package.json`) up to depth 3 under `anchor`
-/// whose parent directory already exists in `worktree`.
+/// Discovers nested Cargo `target/` (adjacent to `Cargo.toml`), nested JS/TS
+/// caches (adjacent to `package.json`), and nested relocatable Python caches
+/// (adjacent to Python project markers) up to depth 3 under `anchor` whose
+/// parent directory already exists in `worktree`.
 fn discover_nested_cache_dirs(anchor: &Path, worktree: &Path) -> Vec<(String, bool)> {
     const MAX_NESTED_SCAN_DEPTH: usize = 3;
     const SKIP_DIRS: &[&str] = &[
@@ -1942,6 +1985,14 @@ fn discover_nested_cache_dirs(anchor: &Path, worktree: &Path) -> Vec<(String, bo
         "dist",
         "build",
         ".next",
+        ".nuxt",
+        ".svelte-kit",
+        ".vite",
+        ".parcel-cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".pytest_cache",
+        "__pycache__",
         ".venv",
         "venv",
     ];
@@ -1960,13 +2011,28 @@ fn discover_nested_cache_dirs(anchor: &Path, worktree: &Path) -> Vec<(String, bo
                     found.push((rel_target, true));
                 }
             }
-            if dir.join("package.json").is_file() {
-                let rel_nm = format!("{rel_prefix}/node_modules");
-                if anchor.join(&rel_nm).is_dir()
-                    && worktree.join(&rel_prefix).is_dir()
-                    && worktree.join(&rel_nm).symlink_metadata().is_err()
-                {
-                    found.push((rel_nm, false));
+            if dir.join("package.json").is_file() && worktree.join(&rel_prefix).is_dir() {
+                for cache in NESTED_JS_CACHE_DIRS {
+                    let rel_cache = format!("{rel_prefix}/{cache}");
+                    if anchor.join(&rel_cache).is_dir()
+                        && worktree.join(&rel_cache).symlink_metadata().is_err()
+                    {
+                        found.push((rel_cache, false));
+                    }
+                }
+            }
+            if PYTHON_PROJECT_MARKERS
+                .iter()
+                .any(|marker| dir.join(marker).is_file())
+                && worktree.join(&rel_prefix).is_dir()
+            {
+                for cache in NESTED_PYTHON_CACHE_DIRS {
+                    let rel_cache = format!("{rel_prefix}/{cache}");
+                    if anchor.join(&rel_cache).is_dir()
+                        && worktree.join(&rel_cache).symlink_metadata().is_err()
+                    {
+                        found.push((rel_cache, false));
+                    }
                 }
             }
         }
@@ -4055,6 +4121,93 @@ mod tests {
         assert_eq!(
             fs::read(wt_build_pkg.join("out/native.o")).unwrap(),
             macho_bytes
+        );
+    }
+
+    #[test]
+    fn test_polyglot_js_ts_and_python_caches_cloned_top_level_and_nested() {
+        let dir = tempfile::tempdir().unwrap();
+        let anchor = dir.path().join("anchor");
+        let wt = dir.path().join("wt");
+        fs::create_dir_all(&anchor).unwrap();
+
+        let git = |cwd: &Path, args: &[&str]| {
+            crate::engine::git_cli::git_global(
+                &std::iter::once("-C")
+                    .chain(std::iter::once(cwd.to_str().unwrap()))
+                    .chain(args.iter().copied())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap()
+        };
+
+        crate::engine::git_cli::git_global(&["init", "-q", anchor.to_str().unwrap()]).unwrap();
+        git(&anchor, &["config", "user.email", "test@example.com"]);
+        git(&anchor, &["config", "user.name", "Test User"]);
+        fs::write(
+            anchor.join(".gitignore"),
+            ".next/\n.vite/\n.pytest_cache/\n.mypy_cache/\n.ruff_cache/\n.venv/\n",
+        )
+        .unwrap();
+        fs::create_dir_all(anchor.join("apps/web")).unwrap();
+        fs::write(anchor.join("apps/web/package.json"), r#"{"name":"web"}"#).unwrap();
+        fs::create_dir_all(anchor.join("services/ml")).unwrap();
+        fs::write(
+            anchor.join("services/ml/pyproject.toml"),
+            "[project]\nname = \"ml\"\n",
+        )
+        .unwrap();
+        git(&anchor, &["add", "."]);
+        git(&anchor, &["commit", "-q", "-m", "init"]);
+        git(
+            &anchor,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "poly-lane",
+                wt.to_str().unwrap(),
+            ],
+        );
+        crate::test_support::trust_repo(&anchor);
+        crate::test_support::trust_repo(&wt);
+
+        // Top-level & nested JS/TS + Python caches in anchor.
+        fs::create_dir_all(anchor.join(".vite")).unwrap();
+        fs::write(anchor.join(".vite/deps.json"), b"{}").unwrap();
+        fs::create_dir_all(anchor.join("apps/web/.next/cache")).unwrap();
+        fs::write(anchor.join("apps/web/.next/cache/chunk.js"), b"ok").unwrap();
+        fs::create_dir_all(anchor.join("services/ml/.pytest_cache")).unwrap();
+        fs::write(
+            anchor.join("services/ml/.pytest_cache/CACHEDIR.TAG"),
+            b"Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        fs::create_dir_all(anchor.join("services/ml/.ruff_cache")).unwrap();
+        fs::write(
+            anchor.join("services/ml/.ruff_cache/CACHEDIR.TAG"),
+            b"Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        // Virtualenv must NOT be cloned by default.
+        fs::create_dir_all(anchor.join(".venv/bin")).unwrap();
+        fs::write(anchor.join(".venv/bin/python"), b"py").unwrap();
+
+        let roomy = |_: &Path| Reading::Value(LOW_DISK_FLOOR + 10 * 1024 * 1024 * 1024);
+        let sel = CacheSelection {
+            free_space: roomy,
+            ..CacheSelection::default()
+        };
+        let report = clone_ignored_caches(&anchor, &wt, &sel).unwrap();
+        assert!(report.failures.is_empty(), "{report:?}");
+        assert!(wt.join(".vite/deps.json").is_file());
+        assert!(wt.join("apps/web/.next/cache/chunk.js").is_file());
+        assert!(wt.join("services/ml/.pytest_cache/CACHEDIR.TAG").is_file());
+        assert!(wt.join("services/ml/.ruff_cache/CACHEDIR.TAG").is_file());
+        assert!(
+            !wt.join(".venv").exists(),
+            ".venv must stay opt-in and never be cloned by default"
         );
     }
 }

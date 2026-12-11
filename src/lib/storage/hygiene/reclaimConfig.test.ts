@@ -4,14 +4,15 @@ import { anyScopeOn, cloneBudgetOf, privateBytesTotal, scopeLabel, scopesOf } fr
 describe("reclaim config helpers", () => {
   it("reads a missing scopes and clone_budget as the backend defaults", () => {
     expect(scopesOf({})).toEqual({ worktree_caches: true, per_tree_vetoes: false, prune_worktrees: false, worktree_idle_days: 7, agent_scratch_builds: true, agent_scratch_days: 7 });
-    expect(cloneBudgetOf({})).toEqual({ max_target_clones: 0, max_private_bytes: 50 * 1024 ** 3 });
+    expect(cloneBudgetOf({})).toEqual({ max_target_clones: 0, max_private_bytes: 50 * 1024 ** 3, enforce_private_bytes: false });
   });
   it("keeps what is present and fills only what is missing", () => {
     const s = scopesOf({ scopes: { worktree_caches: false, per_tree_vetoes: false, prune_worktrees: false, worktree_idle_days: 30, agent_scratch_builds: false, agent_scratch_days: 7 } });
     expect(s.worktree_caches).toBe(false);
     expect(s.agent_scratch_builds).toBe(false);
     expect(s.worktree_idle_days).toBe(30);
-    expect(cloneBudgetOf({ clone_budget: { max_target_clones: 0, max_private_bytes: 5 } })).toEqual({ max_target_clones: 0, max_private_bytes: 5 });
+    expect(cloneBudgetOf({ clone_budget: { max_target_clones: 0, max_private_bytes: 5 } })).toEqual({ max_target_clones: 0, max_private_bytes: 5, enforce_private_bytes: false });
+    expect(cloneBudgetOf({ clone_budget: { max_target_clones: 0, max_private_bytes: 5, enforce_private_bytes: true } })).toEqual({ max_target_clones: 0, max_private_bytes: 5, enforce_private_bytes: true });
   });
   it("does not hand out the shared default object", () => {
     const a = scopesOf({}); a.prune_worktrees = true; a.worktree_caches = false;

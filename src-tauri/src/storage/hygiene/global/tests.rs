@@ -4609,3 +4609,317 @@ fn oversized_unstacked_devcouncil_in_worktree_is_reported() {
     assert!(issues[0].contains("lane-a"), "{issues:?}");
     assert!(issues[0].contains("devmap build --stacked"), "{issues:?}");
 }
+
+#[test]
+fn clone_budget_enforcement_is_opt_in_and_invalidates_preview_when_toggled() {
+    let (_temp, cleaner, root) = fixture();
+    let default_cfg = cleaner.state().unwrap().config;
+    assert!(!default_cfg.clone_budget.enforce_private_bytes);
+    let raw_json = serde_json::to_string(&default_cfg.clone_budget).unwrap();
+    assert!(
+        !raw_json.contains("enforce_private_bytes"),
+        "default false should be omitted from serialized CloneBudget: {raw_json}"
+    );
+
+    let mut cfg = config(&cleaner, &root);
+    let saved = cleaner.save(cfg.clone()).unwrap();
+    let _ = cleaner.inventory().unwrap();
+    assert!(cleaner.state().unwrap().scopes_previewed);
+
+    cfg = saved.config;
+    cfg.clone_budget.enforce_private_bytes = true;
+    cfg.clone_budget.max_private_bytes = 25 * 1024 * 1024 * 1024;
+    let after = cleaner.save(cfg).unwrap();
+    assert!(after.config.clone_budget.enforce_private_bytes);
+    assert!(
+        !after.scopes_previewed,
+        "enabling private-byte LRU enforcement must require a fresh preview"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn lru_cache_budget_evicts_oldest_dirty_worktree_caches_with_hysteresis_and_preserves_source_and_protected_dirs(
+) {
+    let (_temp, mut cleaner, root) = fixture();
+    Arc::get_mut(&mut cleaner).unwrap().activity_override = Some(|_| Ok(()));
+
+    let anchor = repo(&root, "polyrepo");
+    crate::engine::git_cli::git_global(&[
+        "-C",
+        anchor.to_str().unwrap(),
+        "config",
+        "user.email",
+        "test@example.com",
+    ])
+    .unwrap();
+    crate::engine::git_cli::git_global(&[
+        "-C",
+        anchor.to_str().unwrap(),
+        "config",
+        "user.name",
+        "Test User",
+    ])
+    .unwrap();
+    fs::write(
+        anchor.join(".gitignore"),
+        ".next/\n.pytest_cache/\nnode_modules/\n.venv/\n.claude/\n",
+    )
+    .unwrap();
+    fs::write(anchor.join("package.json"), r#"{"name":"poly"}"#).unwrap();
+    fs::write(anchor.join("src.txt"), "committed\n").unwrap();
+    crate::engine::git_cli::git_global(&["-C", anchor.to_str().unwrap(), "add", "."]).unwrap();
+    crate::engine::git_cli::git_global(&[
+        "-C",
+        anchor.to_str().unwrap(),
+        "commit",
+        "-q",
+        "-m",
+        "init",
+    ])
+    .unwrap();
+
+    // Create 3 linked worktrees under root; all are DIRTY (uncommitted source edits)
+    // and have RECENT caches (age < 7 days, so the 7-day floor would never touch them).
+    let wt_root = anchor.join(".claude/worktrees");
+    fs::create_dir_all(&wt_root).unwrap();
+    let mut wts = Vec::new();
+    for (idx, name) in ["wt-oldest", "wt-middle", "wt-newest"].iter().enumerate() {
+        let wt = wt_root.join(name);
+        crate::engine::git_cli::git_global(&[
+            "-C",
+            anchor.to_str().unwrap(),
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            name,
+            wt.to_str().unwrap(),
+        ])
+        .unwrap();
+        crate::test_support::trust_repo(&wt);
+
+        // Uncommitted edit + untracked source file: MUST be preserved.
+        fs::write(wt.join("src.txt"), format!("dirty edit {idx}\n")).unwrap();
+        fs::write(wt.join("untracked.ts"), "export const keep = true;\n").unwrap();
+
+        // Protected directories: MUST NEVER be deleted.
+        fs::create_dir_all(wt.join("node_modules/pkg")).unwrap();
+        fs::write(wt.join("node_modules/pkg/index.js"), vec![b'n'; 2048]).unwrap();
+        fs::create_dir_all(wt.join(".venv/bin")).unwrap();
+        fs::write(wt.join(".venv/bin/python"), vec![b'v'; 2048]).unwrap();
+
+        // Verified JS/TS cache (`.next` adjacent to `package.json`), recent mtime.
+        let cache = wt.join(".next");
+        fs::create_dir_all(&cache).unwrap();
+        let artifact = cache.join("bundle.js");
+        fs::write(&artifact, vec![b'a'; 10_000]).unwrap();
+        // Distinct recent timestamps (1h, 2h, 3h ago) — all well under 7 days!
+        let age_secs = match idx {
+            0 => 3 * 3600,
+            1 => 2 * 3600,
+            _ => 3600,
+        };
+        let ts = std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs);
+        for p in [&artifact, &cache] {
+            crate::test_support::set_modified(p, ts).unwrap();
+        }
+        wts.push(wt);
+    }
+
+    // Configure enforceable budget of 20_000 bytes (80% target = 16_000 bytes).
+    // 3 worktrees x ~10_000 bytes = ~30_000 bytes > 20_000 -> must evict oldest,
+    // dropping to ~20_000 (still > 16_000), then middle, dropping to ~10_000 <= 16_000,
+    // leaving newest untouched!
+    let mut cfg = config(&cleaner, &root);
+    cfg.clone_budget.max_private_bytes = 20_000;
+    cfg.clone_budget.enforce_private_bytes = true;
+    let saved = cleaner.save(cfg).unwrap();
+
+    // Preview saved roots so scopes are approved.
+    let inv = cleaner.inventory().unwrap();
+    assert!(
+        inv.candidates.iter().any(|c| c.path == ".next"),
+        "polyglot .next cache should be discovered in worktree candidates: {:?}",
+        inv.candidates
+    );
+    assert!(
+        !inv.candidates
+            .iter()
+            .any(|c| c.path.contains("node_modules") || c.path.contains(".venv")),
+        "protected dirs must never be offered as candidates"
+    );
+
+    let mut run = CleanerRun {
+        id: "lru-budget-test".into(),
+        trigger: "manual".into(),
+        started_at: super::current_time(),
+        finished_at: 0,
+        status: "running".into(),
+        repositories: 0,
+        partial: false,
+        issues: vec![],
+        items: vec![],
+        unlisted: 0,
+        unexamined: 0,
+    };
+    cleaner
+        .update(|s| {
+            s.history.insert(0, run.clone());
+            Ok(())
+        })
+        .unwrap();
+    cleaner
+        .perform_with_gate(&saved.config, &mut run, |_, _, _| Ok(()))
+        .unwrap();
+
+    // Oldest and middle caches evicted; newest kept (hysteresis stopped <= 80%).
+    assert!(
+        !wts[0].join(".next").exists(),
+        "oldest idle cache should be evicted: {run:?}"
+    );
+    assert!(
+        !wts[1].join(".next").exists(),
+        "second-oldest idle cache should be evicted to reach 80% watermark: {run:?}"
+    );
+    assert!(
+        wts[2].join(".next/bundle.js").is_file(),
+        "most-recently-used cache should be kept: {run:?}"
+    );
+
+    // Every worktree, its uncommitted edits, untracked files, node_modules, and .venv stay intact.
+    for (idx, wt) in wts.iter().enumerate() {
+        assert!(wt.is_dir(), "worktree itself must never be pruned");
+        assert_eq!(
+            fs::read_to_string(wt.join("src.txt")).unwrap(),
+            format!("dirty edit {idx}\n")
+        );
+        assert!(wt.join("untracked.ts").is_file());
+        assert!(wt.join("node_modules/pkg/index.js").is_file());
+        assert!(wt.join(".venv/bin/python").is_file());
+    }
+
+    // Manifest records eviction markers for oldest & middle, not newest.
+    let manifest = cleaner.manifest_store().read().unwrap();
+    let canon = |p: &Path| {
+        crate::engine::process::canonicalize_plain(p)
+            .unwrap_or_else(|_| p.to_path_buf())
+            .to_string_lossy()
+            .into_owned()
+    };
+    assert!(manifest.evicted_entry(&canon(&wts[0])).is_some());
+    assert!(manifest.evicted_entry(&canon(&wts[1])).is_some());
+    assert!(manifest.evicted_entry(&canon(&wts[2])).is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn lru_cache_budget_respects_open_file_and_task_lease_vetoes() {
+    let (_temp, mut cleaner, root) = fixture();
+    // Simulate an open file inside `wt-oldest/.next` while allowing `wt-second/.next`.
+    Arc::get_mut(&mut cleaner).unwrap().activity_override = Some(|p: &Path| {
+        if p.to_string_lossy().contains("wt-oldest") {
+            Err("Files are open in this directory.".into())
+        } else {
+            Ok(())
+        }
+    });
+
+    let anchor = repo(&root, "vetorepo");
+    crate::engine::git_cli::git_global(&[
+        "-C",
+        anchor.to_str().unwrap(),
+        "config",
+        "user.email",
+        "test@example.com",
+    ])
+    .unwrap();
+    crate::engine::git_cli::git_global(&[
+        "-C",
+        anchor.to_str().unwrap(),
+        "config",
+        "user.name",
+        "Test User",
+    ])
+    .unwrap();
+    fs::write(anchor.join(".gitignore"), ".next/\n.claude/\n").unwrap();
+    fs::write(anchor.join("package.json"), r#"{"name":"veto"}"#).unwrap();
+    crate::engine::git_cli::git_global(&["-C", anchor.to_str().unwrap(), "add", "."]).unwrap();
+    crate::engine::git_cli::git_global(&[
+        "-C",
+        anchor.to_str().unwrap(),
+        "commit",
+        "-q",
+        "-m",
+        "init",
+    ])
+    .unwrap();
+
+    let wt_root = anchor.join(".claude/worktrees");
+    fs::create_dir_all(&wt_root).unwrap();
+    let mut wts = Vec::new();
+    for (idx, name) in ["wt-oldest", "wt-second"].iter().enumerate() {
+        let wt = wt_root.join(name);
+        crate::engine::git_cli::git_global(&[
+            "-C",
+            anchor.to_str().unwrap(),
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            name,
+            wt.to_str().unwrap(),
+        ])
+        .unwrap();
+        crate::test_support::trust_repo(&wt);
+        let cache = wt.join(".next");
+        fs::create_dir_all(&cache).unwrap();
+        let artifact = cache.join("bundle.js");
+        fs::write(&artifact, vec![b'x'; 10_000]).unwrap();
+        let age_secs = if idx == 0 { 4 * 3600 } else { 2 * 3600 };
+        let ts = std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs);
+        for p in [&artifact, &cache] {
+            crate::test_support::set_modified(p, ts).unwrap();
+        }
+        wts.push(wt);
+    }
+
+    let mut cfg = config(&cleaner, &root);
+    cfg.clone_budget.max_private_bytes = 12_000;
+    cfg.clone_budget.enforce_private_bytes = true;
+    let saved = cleaner.save(cfg).unwrap();
+    let _ = cleaner.inventory().unwrap();
+
+    let mut run = CleanerRun {
+        id: "lru-veto-test".into(),
+        trigger: "manual".into(),
+        started_at: super::current_time(),
+        finished_at: 0,
+        status: "running".into(),
+        repositories: 0,
+        partial: false,
+        issues: vec![],
+        items: vec![],
+        unlisted: 0,
+        unexamined: 0,
+    };
+    cleaner
+        .update(|s| {
+            s.history.insert(0, run.clone());
+            Ok(())
+        })
+        .unwrap();
+    cleaner
+        .perform_with_gate(&saved.config, &mut run, |_, _, _| Ok(()))
+        .unwrap();
+
+    // `wt-oldest/.next` had open files -> preserved; `wt-second/.next` was idle -> evicted!
+    assert!(
+        wts[0].join(".next/bundle.js").is_file(),
+        "open-file veto must preserve wt-oldest/.next: {run:?}"
+    );
+    assert!(
+        !wts[1].join(".next").exists(),
+        "next idle LRU cache wt-second/.next should be evicted: {run:?}"
+    );
+}

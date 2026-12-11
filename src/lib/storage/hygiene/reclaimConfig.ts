@@ -10,13 +10,14 @@ export const DEFAULT_SCOPES: ResolvedScopes = Object.freeze({
   agent_scratch_builds: true,
   agent_scratch_days: 7,
 });
-export const DEFAULT_CLONE_BUDGET: CloneBudget = Object.freeze({ max_target_clones: 0, max_private_bytes: 50 * 1024 ** 3 });
+export type ResolvedCloneBudget = Required<CloneBudget>;
+export const DEFAULT_CLONE_BUDGET: ResolvedCloneBudget = Object.freeze({ max_target_clones: 0, max_private_bytes: 50 * 1024 ** 3, enforce_private_bytes: false });
 
 /** A config's scopes, with a missing field read as the default rather than as undefined. */
 export function scopesOf(config: Pick<CleanerConfig, "scopes">): ResolvedScopes {
   return { ...DEFAULT_SCOPES, ...(config.scopes ?? {}) };
 }
-export function cloneBudgetOf(config: Pick<CleanerConfig, "clone_budget">): CloneBudget {
+export function cloneBudgetOf(config: Pick<CleanerConfig, "clone_budget">): ResolvedCloneBudget {
   return { ...DEFAULT_CLONE_BUDGET, ...(config.clone_budget ?? {}) };
 }
 /** Whether any scope that widens what the cleaner may delete is on. */

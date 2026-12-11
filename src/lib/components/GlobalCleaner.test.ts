@@ -105,11 +105,14 @@ describe("GlobalCleaner reclaim scopes and clone budget", () => {
     expect(source).toContain('invoke<CleanerState>("cmd_cleaner_save", { config })');
   });
 
-  it("offers the clone budget choices, with no limit as 0", () => {
+  it("offers the clone budget choices, with no limit as 0 and opt-in LRU enforcement", () => {
     expect(source).toContain("Worktrees that may hold a cloned Cargo target");
     expect(source).toContain("[2, 4, 8, 16]");
-    expect(source).toContain("Advisory total for linked worktrees' private bytes");
+    expect(source).toContain("Private-byte budget for linked worktrees");
     expect(source).toContain("[0, 50 * GIB, 100 * GIB, 200 * GIB]");
+    expect(source).toContain('ariaLabel="Enforce private-byte budget with LRU cache eviction"');
+    expect(source).toContain('"enforce_private_bytes"');
+    expect(source).toContain("80% of budget");
   });
 
   it("tags each inventory row with its scope and shows what removal frees when known", () => {
