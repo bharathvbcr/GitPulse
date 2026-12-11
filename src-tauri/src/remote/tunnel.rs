@@ -6,7 +6,10 @@
 //! `waylode-protocol` crate (Opus R1/R2/R6, #20, #23, #31).
 
 use crate::remote::config::{KeychainStatus, REMOTE_APPROVAL_STATE_FILE};
-use crate::remote::pty_gate::{BoundedNonceSet, MAX_USED_NONCES};
+use crate::remote::pty_gate::{
+    BoundedNonceSet, PtyInputGate, SignedPtyInputRequest, MAX_USED_NONCES,
+};
+use crate::remote::ptyd_handoff::PtydHandoffCoordinator;
 use crate::remote::revocations::{RevocationCache, TrustAnchorError, TrustAnchorProvider};
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
@@ -326,6 +329,7 @@ pub struct HostNoiseManager {
     host_device_id: String,
     host_epoch: u64,
     sessions: HashMap<String, TunnelSession>,
+    certs: HashMap<String, DeviceCertificate>,
     msg1_guard: EpochHandshakeReplayGuard,
 }
 
@@ -335,6 +339,7 @@ impl HostNoiseManager {
             host_device_id: host_device_id.into(),
             host_epoch,
             sessions: HashMap::new(),
+            certs: HashMap::new(),
             msg1_guard: EpochHandshakeReplayGuard::new(host_epoch, MSG1_REPLAY_GUARD_CAPACITY),
         }
     }
@@ -351,12 +356,18 @@ impl HostNoiseManager {
         format!("{}:{}", self.host_device_id, self.host_epoch)
     }
 
+    /// Returns the verified [`DeviceCertificate`] pinned for `device_id`, if connected.
+    pub fn device_cert(&self, device_id: &str) -> Option<DeviceCertificate> {
+        self.certs.get(device_id).cloned()
+    }
+
     /// Bumps `host_epoch`, drops all prior Noise sessions, and resets the
     /// per-epoch msg1 replay guard so every device performs a fresh Noise `IK`
     /// handshake (Opus R1).
     pub fn advance_epoch(&mut self) -> u64 {
         self.host_epoch += 1;
         self.sessions.clear();
+        self.certs.clear();
         self.msg1_guard =
             EpochHandshakeReplayGuard::new(self.host_epoch, MSG1_REPLAY_GUARD_CAPACITY);
         self.host_epoch
@@ -388,6 +399,7 @@ impl HostNoiseManager {
         let msg2 = hs.write_message(&[])?;
         let session = hs.into_transport()?;
         self.sessions.insert(cert.device_id.clone(), session);
+        self.certs.insert(cert.device_id.clone(), cert.clone());
         Ok(msg2)
     }
 
@@ -401,8 +413,50 @@ impl HostNoiseManager {
             .collect();
         for id in &revoked {
             self.sessions.remove(id);
+            self.certs.remove(id);
         }
         revoked
+    }
+
+    /// Encrypts a [`ControlPlaneEvent`] into a `GPTF` v1 [`OuterFrame`] for one
+    /// specific connected mobile peer using `TunnelSession::encrypt`.
+    pub fn send_event_to_peer(
+        &mut self,
+        peer_id: &str,
+        class: FrameClass,
+        ttl_sec: u32,
+        event: &ControlPlaneEvent,
+    ) -> Result<OuterFrame, ProtocolError> {
+        let plaintext =
+            serde_json::to_vec(event).map_err(|e| ProtocolError::Json(e.to_string()))?;
+        let stream_id = self.stream_id();
+        let session = self
+            .sessions
+            .get_mut(peer_id)
+            .ok_or_else(|| ProtocolError::Noise(format!("no Noise session for '{peer_id}'")))?;
+        let wire_ct = session.encrypt(&plaintext)?;
+        let max_wire = match class {
+            FrameClass::Pty => MAX_PTY_FRAME_BYTES,
+            FrameClass::Control | FrameClass::Approval => MAX_CONTROL_FRAME_BYTES,
+        };
+        if wire_ct.len() > max_wire {
+            return Err(ProtocolError::TooLarge(format!(
+                "encrypted frame {} bytes exceeds {max_wire}",
+                wire_ct.len()
+            )));
+        }
+        let seq = session.send_seq();
+        Ok(OuterFrame {
+            v: GPTF_VERSION,
+            frame_id: format!("{stream_id}:{seq}"),
+            stream_id,
+            seq,
+            from_device: self.host_device_id.clone(),
+            to_devices: vec![peer_id.to_string()],
+            ttl_sec,
+            class,
+            ciphertext_b64: base64::engine::general_purpose::STANDARD.encode(&wire_ct),
+        })
     }
 
     /// Encrypts a [`ControlPlaneEvent`] into `GPTF` v1 [`OuterFrame`]s for
@@ -642,6 +696,121 @@ pub struct HostTunnelParams {
     pub after_seq: u64,
 }
 
+/// Routes decrypted mobile PTY control-plane events (`PtyAttach`, `PtyDetach`,
+/// `PtyResize`, `PtyInput`) between the host Noise tunnel, the bounded VT100
+/// emulator in [`PtydHandoffCoordinator`], and the strict per-payload P-256
+/// [`PtyInputGate`].
+pub struct RemotePtyTunnelHandler {
+    coordinator: Arc<PtydHandoffCoordinator>,
+    pty_gate: Arc<PtyInputGate>,
+    revocations: Arc<Mutex<RevocationCache>>,
+}
+
+impl RemotePtyTunnelHandler {
+    pub fn new(
+        coordinator: Arc<PtydHandoffCoordinator>,
+        pty_gate: Arc<PtyInputGate>,
+        revocations: Arc<Mutex<RevocationCache>>,
+    ) -> Self {
+        Self {
+            coordinator,
+            pty_gate,
+            revocations,
+        }
+    }
+
+    pub fn coordinator(&self) -> &Arc<PtydHandoffCoordinator> {
+        &self.coordinator
+    }
+
+    pub fn pty_gate(&self) -> &Arc<PtyInputGate> {
+        &self.pty_gate
+    }
+
+    /// Processes one decrypted PTY [`ControlPlaneEvent`] from `from_device`.
+    ///
+    /// - `PtyAttach` / `PtyResize`: returns `Ok(Some(PtyScreenSnapshot))` bounded to `<= MAX_PTY_FRAME_BYTES`.
+    /// - `PtyDetach`: tears down host VT100 state immediately and returns `Ok(None)`.
+    /// - `PtyInput`: enforces unmodified `PtyInputGate::authorize_input` (per-payload
+    ///   hardware P-256 signature, single-use nonce, consent expiry, revocation list,
+    ///   and `PtyAuditEntry` recording) before writing verified bytes to `waylode-ptyd`.
+    pub fn handle_event(
+        &self,
+        from_device: &str,
+        event: &ControlPlaneEvent,
+        device_cert: Option<&DeviceCertificate>,
+        now_secs: i64,
+    ) -> Result<Option<ControlPlaneEvent>, String> {
+        match event {
+            ControlPlaneEvent::PtyAttach {
+                session_key,
+                rows,
+                cols,
+                history_offset,
+                history_limit,
+            } => self
+                .coordinator
+                .attach_session(session_key, *rows, *cols, *history_offset, *history_limit)
+                .map(Some),
+            ControlPlaneEvent::PtyDetach { session_key } => {
+                self.coordinator.detach_session(session_key);
+                Ok(None)
+            }
+            ControlPlaneEvent::PtyResize {
+                session_key,
+                rows,
+                cols,
+            } => self
+                .coordinator
+                .resize_session(session_key, *rows, *cols)
+                .map(Some),
+            ControlPlaneEvent::PtyInput {
+                session_key,
+                consent_grant_id,
+                data_b64,
+                step_up,
+            } => {
+                let cert = device_cert.ok_or_else(|| {
+                    format!("missing verified DeviceCertificate for mobile device '{from_device}'")
+                })?;
+                if cert.device_id != from_device {
+                    return Err(format!(
+                        "DeviceCertificate mismatch: frame sender '{from_device}' != cert '{}'",
+                        cert.device_id
+                    ));
+                }
+                let req = SignedPtyInputRequest {
+                    session_id: session_key.clone(),
+                    consent_token_id: consent_grant_id.clone(),
+                    payload_b64: data_b64.clone(),
+                    step_up: step_up.clone(),
+                };
+                let verified_bytes = {
+                    let rev = self
+                        .revocations
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    self.pty_gate
+                        .authorize_input(&req, cert, &rev, now_secs)
+                        .map_err(|denial| denial.to_string())?
+                };
+                #[cfg(unix)]
+                {
+                    self.coordinator
+                        .write_session_input(session_key, &verified_bytes)?;
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = verified_bytes;
+                    return Err("waylode-ptyd Unix socket writes are only supported on Unix".into());
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
 /// Runs one outbound WSS connection to `gitpulse-relay`:
 /// 1. Verifies Keychain is unlocked (non-blocking) and revocation cache is fresh.
 /// 2. Signs WS upgrade headers via `waylode_protocol::crypto::sign_relay_request`.
@@ -658,6 +827,35 @@ pub async fn run_host_tunnel_once(
     revocations: &Arc<Mutex<RevocationCache>>,
     noise_mgr: &Arc<Mutex<HostNoiseManager>>,
     snapshot_provider: &dyn InboxSnapshotProvider,
+    inbound_tx: Option<&mpsc::Sender<(String, ControlPlaneEvent)>>,
+    outbound_rx: Option<&mut mpsc::Receiver<RelayWireMessage>>,
+    shutdown: watch::Receiver<bool>,
+) -> TunnelSessionEnd {
+    run_host_tunnel_with_pty(
+        params,
+        trust,
+        revocations,
+        noise_mgr,
+        snapshot_provider,
+        None,
+        inbound_tx,
+        outbound_rx,
+        shutdown,
+    )
+    .await
+}
+
+/// Runs one outbound WSS connection to `gitpulse-relay` with optional
+/// [`RemotePtyTunnelHandler`] wiring for host-rendered VT100 snapshots and
+/// P-256-gated `PtyInput`.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_host_tunnel_with_pty(
+    params: &HostTunnelParams,
+    trust: &dyn TrustAnchorProvider,
+    revocations: &Arc<Mutex<RevocationCache>>,
+    noise_mgr: &Arc<Mutex<HostNoiseManager>>,
+    snapshot_provider: &dyn InboxSnapshotProvider,
+    pty_handler: Option<&Arc<RemotePtyTunnelHandler>>,
     inbound_tx: Option<&mpsc::Sender<(String, ControlPlaneEvent)>>,
     mut outbound_rx: Option<&mut mpsc::Receiver<RelayWireMessage>>,
     mut shutdown: watch::Receiver<bool>,
@@ -905,6 +1103,38 @@ pub async fn run_host_tunnel_once(
                                                 snapshot_provider,
                                             )
                                             .await;
+                                        }
+                                        if let Some(handler) = pty_handler {
+                                            let peer_cert = noise_mgr
+                                                .lock()
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                                .device_cert(&outer.from_device);
+                                            if let Ok(Some(pty_reply)) = handler.handle_event(
+                                                &outer.from_device,
+                                                &event,
+                                                peer_cert.as_ref(),
+                                                now_unix_secs(),
+                                            ) {
+                                                let maybe_frame = noise_mgr
+                                                    .lock()
+                                                    .unwrap_or_else(
+                                                        std::sync::PoisonError::into_inner,
+                                                    )
+                                                    .send_event_to_peer(
+                                                        &outer.from_device,
+                                                        FrameClass::Pty,
+                                                        0,
+                                                        &pty_reply,
+                                                    );
+                                                if let Ok(frame) = maybe_frame {
+                                                    if let Ok(json) = serde_json::to_string(&frame)
+                                                    {
+                                                        let _ = ws_sink
+                                                            .send(Message::Text(json.into()))
+                                                            .await;
+                                                    }
+                                                }
+                                            }
                                         }
                                         if let Some(tx) = inbound_tx {
                                             let _ = tx.send((outer.from_device, event)).await;

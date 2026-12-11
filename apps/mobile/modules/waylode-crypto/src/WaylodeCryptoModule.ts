@@ -9,6 +9,7 @@ import {
   type DevicePublicKeys,
   type NativeApprovalSheetOutcome,
   type NativeApprovalSheetRequest,
+  type NativePtySignRequest,
   type NativeWaylodeCryptoBinding,
   type NativeSteeringSheetOutcome,
   type NativeSteeringSheetRequest,
@@ -256,5 +257,78 @@ export const WaylodeCrypto = {
     const result = await resolveNativeBinding().authenticateBiometricStepUp(reason);
     assertNoRawKeyMaterial(result, "authenticateBiometricStepUp");
     return result;
+  },
+
+  /**
+   * Signs a single PTY command or control-signal payload with hardware P-256 biometrics,
+   * producing a `SignedApprovalDecision` (`decision: "allow_once"`,
+   * `ticket_id: consent_grant_id`, `input_sha256: sha256(payload)`) verified by
+   * `PtyInputGate::authorize_input` on the host.
+   */
+  async signPtyInputPayload(
+    request: NativePtySignRequest,
+  ): Promise<NativeApprovalSheetOutcome> {
+    if (!request.payload_b64 || request.payload_b64.trim().length === 0) {
+      throw new Error("PTY input payload_b64 must be non-empty.");
+    }
+    if (!/^[0-9a-f]{64}$/.test(request.expected_payload_sha256)) {
+      throw new Error(
+        "SECURITY VIOLATION (Opus P0-7): expected_payload_sha256 must be a 64-char lowercase hex SHA-256.",
+      );
+    }
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (request.expires_at <= nowSec) {
+      return {
+        status: "expired",
+        error_message: "Desktop PTY consent token has expired.",
+      };
+    }
+
+    const binding = resolveNativeBinding();
+    const outcome =
+      typeof binding.signPtyInputPayload === "function"
+        ? await binding.signPtyInputPayload(request)
+        : await binding.presentApprovalSheet({
+            host_id: request.host_id,
+            ticket_id: request.consent_grant_id,
+            tool_name: "pty.input",
+            tool_input_json: JSON.stringify({
+              session_key: request.session_key,
+              payload_b64: request.payload_b64,
+              preview: request.preview_text,
+            }),
+            cwd: request.session_key,
+            expected_input_sha256: request.expected_payload_sha256,
+            repo_label: request.repo_label ?? request.session_key,
+            harness_label: "pty",
+            expires_at: request.expires_at,
+          });
+
+    assertNoRawKeyMaterial(outcome, "signPtyInputPayload");
+    if (outcome.status === "signed") {
+      if (!outcome.signed_decision) {
+        throw new Error(
+          "Native PTY signer returned status='signed' without signed_decision.",
+        );
+      }
+      assertValidSignedApprovalDecision(outcome.signed_decision);
+      const sd = outcome.signed_decision;
+      if (sd.decision !== "allow_once") {
+        throw new Error(
+          `SECURITY VIOLATION (Opus P0-7): PTY input step-up decision must be "allow_once", got "${sd.decision}".`,
+        );
+      }
+      if (sd.host_id !== request.host_id || sd.ticket_id !== request.consent_grant_id) {
+        throw new Error(
+          "SECURITY VIOLATION (Opus P0-7): SignedApprovalDecision host_id/ticket_id does not match PTY consent grant.",
+        );
+      }
+      if (sd.input_sha256 !== request.expected_payload_sha256) {
+        throw new Error(
+          "SECURITY VIOLATION (Opus P0-7): SignedApprovalDecision input_sha256 does not match PTY payload SHA-256.",
+        );
+      }
+    }
+    return outcome;
   },
 };

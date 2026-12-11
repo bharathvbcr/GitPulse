@@ -200,7 +200,11 @@ function classifyOutboundFrame(rawJson: string): OuterFrame["class"] {
     if (
       parsed.type === "pty_input" ||
       parsed.type === "pty_output" ||
-      parsed.type === "pty_resize"
+      parsed.type === "pty_attach" ||
+      parsed.type === "pty_detach" ||
+      parsed.type === "pty_resize" ||
+      parsed.type === "pty_screen_snapshot" ||
+      parsed.type === "pty_screen_diff"
     ) {
       return "pty";
     }

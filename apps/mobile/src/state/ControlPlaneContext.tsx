@@ -17,6 +17,7 @@ import {
 import {
   type ApprovalTicket,
   type SessionSnapshot,
+  type SignedApprovalDecision,
   type SteeringConfirmReq,
   type SteeringConfirmResp,
   type SteeringPreviewReq,
@@ -47,10 +48,15 @@ export interface ControlPlaneContextValue {
   }>;
   readonly previewSteering: (req: SteeringPreviewReq) => Promise<SteeringPreviewResp>;
   readonly confirmSteering: (req: SteeringConfirmReq) => Promise<SteeringConfirmResp>;
+  readonly attachPty: (sessionKey: string, rows?: number, cols?: number) => void;
+  readonly detachPty: (sessionKey: string) => void;
+  readonly resizePty: (sessionKey: string, rows: number, cols: number) => void;
+  readonly requestPtyHistory: (sessionKey: string, historyLimit?: number) => void;
   readonly sendPtyInput: (
     sessionKey: string,
     dataB64: string,
     biometricAttestedAtMs: number | null,
+    stepUp: SignedApprovalDecision,
   ) => void;
   readonly revokeDevice: (deviceId: string) => Promise<void>;
   readonly dismissBanner: (bannerId: string) => void;
@@ -242,8 +248,13 @@ export function ControlPlaneProvider({
       },
       previewSteering: (req) => client.previewSteering(req),
       confirmSteering: (req) => client.confirmSteering(req),
-      sendPtyInput: (sessionKey, dataB64, biometricAttestedAtMs) =>
-        client.sendPtyInput(sessionKey, dataB64, biometricAttestedAtMs),
+      attachPty: (sessionKey, rows, cols) => client.attachPty(sessionKey, rows, cols),
+      detachPty: (sessionKey) => client.detachPty(sessionKey),
+      resizePty: (sessionKey, rows, cols) => client.resizePty(sessionKey, rows, cols),
+      requestPtyHistory: (sessionKey, historyLimit) =>
+        client.requestPtyHistory(sessionKey, historyLimit),
+      sendPtyInput: (sessionKey, dataB64, biometricAttestedAtMs, stepUp) =>
+        client.sendPtyInput(sessionKey, dataB64, biometricAttestedAtMs, stepUp),
       revokeDevice: (deviceId) => client.revokeDevice(deviceId),
       dismissBanner: (bannerId) => client.dismissBanner(bannerId),
       resyncNow: () => client.requestInboxSnapshot(),

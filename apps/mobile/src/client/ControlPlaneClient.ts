@@ -13,6 +13,7 @@ import {
   type PairedDeviceInfo,
   type ProbeGap,
   type PtyConsentGrant,
+  type PtyScreenLine,
   type SessionSnapshot,
   type SignedApprovalDecision,
   type SteeringConfirmReq,
@@ -32,6 +33,24 @@ export type ConnectionState =
   | "connected"
   | "revoked";
 
+export interface PtyScreenState {
+  readonly sessionKey: string;
+  readonly snapshotSeq: number;
+  readonly lastDiffSeq: number;
+  readonly rows: number;
+  readonly cols: number;
+  readonly cursorRow: number;
+  readonly cursorCol: number;
+  readonly cursorVisible: boolean;
+  readonly lines: readonly PtyScreenLine[];
+  readonly historyLines: readonly PtyScreenLine[];
+  readonly totalHistoryLines: number;
+  readonly hasMoreHistory: boolean;
+  readonly loadingHistory: boolean;
+  readonly resyncing: boolean;
+  readonly droppedDiffs: number;
+}
+
 export interface ControlPlaneState {
   readonly connectionState: ConnectionState;
   readonly hostEpoch: number;
@@ -41,6 +60,7 @@ export interface ControlPlaneState {
   readonly openTickets: readonly ApprovalTicket[];
   readonly probeGaps: readonly ProbeGap[];
   readonly ptyGrants: Readonly<Record<string, PtyConsentGrant>>;
+  readonly ptyScreens: Readonly<Record<string, PtyScreenState>>;
   readonly pairedDevices: readonly PairedDeviceInfo[];
   readonly banners: readonly BannerAlert[];
 }
@@ -136,6 +156,7 @@ export class ControlPlaneClient {
     openTickets: [],
     probeGaps: [],
     ptyGrants: {},
+    ptyScreens: {},
     pairedDevices: [],
     banners: [],
   };
@@ -143,6 +164,7 @@ export class ControlPlaneClient {
   private tunnel: EncryptedTunnelSocket | null = null;
   private listeners = new Set<(state: ControlPlaneState) => void>();
   private ptyOutputListeners = new Set<(sessionKey: string, chunkB64: string) => void>();
+  private attachedPtySessions = new Map<string, { rows: number; cols: number }>();
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private closedByUser = false;
@@ -211,6 +233,8 @@ export class ControlPlaneClient {
       this.setState({ connectionState: "connected" });
       // Opus R6: Host is source of truth; request full inbox_snapshot on connect/reconnect.
       this.requestInboxSnapshot();
+      // Re-attach any open PTY drawers so stale screen state is replaced with a fresh host snapshot.
+      this.reattachActivePtySessions();
     };
 
     socket.onmessage = (event) => {
@@ -355,13 +379,97 @@ export class ControlPlaneClient {
   }
 
   /**
-   * Sends PTY input ONLY when Opus P0-7 Desktop time-boxed consent + local biometric step-up
-   * are both valid. Fails closed otherwise.
+   * Attaches the mobile viewport to a host VT100 terminal session and requests
+   * an authoritative `pty_screen_snapshot`.
+   */
+  attachPty(sessionKey: string, rows = 24, cols = 80): void {
+    const safeRows = Math.max(1, Math.min(200, Math.floor(rows)));
+    const safeCols = Math.max(1, Math.min(300, Math.floor(cols)));
+    this.attachedPtySessions.set(sessionKey, { rows: safeRows, cols: safeCols });
+    const existing = this.state.ptyScreens[sessionKey];
+    if (existing) {
+      this.setState({
+        ptyScreens: {
+          ...this.state.ptyScreens,
+          [sessionKey]: { ...existing, resyncing: true },
+        },
+      });
+    }
+    this.sendControlFrame({
+      type: "pty_attach",
+      session_key: sessionKey,
+      rows: safeRows,
+      cols: safeCols,
+    });
+  }
+
+  /**
+   * Detaches the mobile viewport so the host daemon immediately tears down
+   * bounded VT100 state for this session.
+   */
+  detachPty(sessionKey: string): void {
+    this.attachedPtySessions.delete(sessionKey);
+    if (this.state.ptyScreens[sessionKey]) {
+      const nextScreens = { ...this.state.ptyScreens };
+      delete nextScreens[sessionKey];
+      this.setState({ ptyScreens: nextScreens });
+    }
+    this.sendControlFrame({
+      type: "pty_detach",
+      session_key: sessionKey,
+    });
+  }
+
+  /**
+   * Resizes an attached host VT100 viewport and requests a fresh snapshot.
+   */
+  resizePty(sessionKey: string, rows: number, cols: number): void {
+    const safeRows = Math.max(1, Math.min(200, Math.floor(rows)));
+    const safeCols = Math.max(1, Math.min(300, Math.floor(cols)));
+    this.attachedPtySessions.set(sessionKey, { rows: safeRows, cols: safeCols });
+    this.sendControlFrame({
+      type: "pty_resize",
+      session_key: sessionKey,
+      rows: safeRows,
+      cols: safeCols,
+    });
+  }
+
+  /**
+   * Requests an earlier scrollback page from the host VT100 emulator.
+   */
+  requestPtyHistory(sessionKey: string, historyLimit = 40): void {
+    const dims = this.attachedPtySessions.get(sessionKey) ?? { rows: 24, cols: 80 };
+    const existing = this.state.ptyScreens[sessionKey];
+    const currentHistoryCount = existing?.historyLines.length ?? 0;
+    if (existing) {
+      this.setState({
+        ptyScreens: {
+          ...this.state.ptyScreens,
+          [sessionKey]: { ...existing, loadingHistory: true },
+        },
+      });
+    }
+    this.sendControlFrame({
+      type: "pty_attach",
+      session_key: sessionKey,
+      rows: dims.rows,
+      cols: dims.cols,
+      history_offset: currentHistoryCount + 1,
+      history_limit: historyLimit,
+    });
+  }
+
+  /**
+   * Sends PTY input ONLY when Opus P0-7 Desktop time-boxed consent, local biometric
+   * step-up, AND a per-payload hardware P-256 `SignedApprovalDecision` are all valid.
+   * Fails closed otherwise.
    */
   sendPtyInput(
     sessionKey: string,
     dataB64: string,
     biometricAttestedAtMs: number | null,
+    stepUp: SignedApprovalDecision,
   ): void {
     const grant = this.state.ptyGrants[sessionKey];
     const unlocked = isPtyInputUnlocked({
@@ -384,11 +492,23 @@ export class ControlPlaneClient {
         "SECURITY VIOLATION (Opus P0-7): pty_input refused because Desktop consent or biometric step-up is missing/expired.",
       );
     }
+    assertValidSignedApprovalDecision(stepUp);
+    if (stepUp.decision !== "allow_once") {
+      throw new Error(
+        `SECURITY VIOLATION (Opus P0-7): pty_input step_up decision must be "allow_once", got "${stepUp.decision}".`,
+      );
+    }
+    if (stepUp.ticket_id !== grant.audit_id) {
+      throw new Error(
+        "SECURITY VIOLATION (Opus P0-7): pty_input step_up ticket_id does not match active Desktop consent grant.",
+      );
+    }
     this.sendControlFrame({
       type: "pty_input",
       session_key: sessionKey,
-      audit_id: grant.audit_id,
+      consent_grant_id: grant.audit_id,
       data_b64: dataB64,
+      step_up: stepUp,
     });
   }
 
@@ -531,6 +651,86 @@ export class ControlPlaneClient {
         break;
       }
 
+      case "pty_screen_snapshot": {
+        const existing = this.state.ptyScreens[event.session_key];
+        if (event.history_only && existing) {
+          const incomingHistory = event.history_lines ? [...event.history_lines] : [];
+          this.setState({
+            ptyScreens: {
+              ...this.state.ptyScreens,
+              [event.session_key]: {
+                ...existing,
+                historyLines: [...incomingHistory, ...existing.historyLines],
+                totalHistoryLines: event.total_history_lines ?? existing.totalHistoryLines,
+                hasMoreHistory: event.has_more_history ?? false,
+                loadingHistory: false,
+              },
+            },
+          });
+        } else {
+          this.setState({
+            ptyScreens: {
+              ...this.state.ptyScreens,
+              [event.session_key]: {
+                sessionKey: event.session_key,
+                snapshotSeq: event.snapshot_seq,
+                lastDiffSeq: 0,
+                rows: event.rows,
+                cols: event.cols,
+                cursorRow: event.cursor_row,
+                cursorCol: event.cursor_col,
+                cursorVisible: event.cursor_visible,
+                lines: [...event.lines],
+                historyLines: event.history_lines
+                  ? [...event.history_lines]
+                  : existing?.historyLines ?? [],
+                totalHistoryLines: event.total_history_lines ?? 0,
+                hasMoreHistory: event.has_more_history ?? false,
+                loadingHistory: false,
+                resyncing: false,
+                droppedDiffs: 0,
+              },
+            },
+          });
+        }
+        break;
+      }
+
+      case "pty_screen_diff": {
+        const existing = this.state.ptyScreens[event.session_key];
+        if (!existing || existing.snapshotSeq !== event.base_snapshot_seq) {
+          const dims = this.attachedPtySessions.get(event.session_key);
+          if (dims) {
+            this.attachPty(event.session_key, dims.rows, dims.cols);
+          }
+          break;
+        }
+        if (event.diff_seq <= existing.lastDiffSeq) {
+          break;
+        }
+        const nextLines = [...existing.lines];
+        for (const change of event.changed_rows) {
+          if (change.row >= 0 && change.row < nextLines.length) {
+            nextLines[change.row] = change.line;
+          }
+        }
+        this.setState({
+          ptyScreens: {
+            ...this.state.ptyScreens,
+            [event.session_key]: {
+              ...existing,
+              lastDiffSeq: event.diff_seq,
+              cursorRow: event.cursor_row,
+              cursorCol: event.cursor_col,
+              cursorVisible: event.cursor_visible,
+              lines: nextLines,
+              droppedDiffs: event.dropped_diffs ?? existing.droppedDiffs,
+            },
+          },
+        });
+        break;
+      }
+
       case "pty_output": {
         for (const listener of this.ptyOutputListeners) {
           listener(event.session_key, event.chunk_b64);
@@ -539,7 +739,8 @@ export class ControlPlaneClient {
       }
 
       case "cursor_gap": {
-        // Opus R6: Relay ring dropped frames; immediately request authoritative inbox_snapshot from host.
+        // Opus R6: Relay ring dropped frames; immediately request authoritative inbox_snapshot
+        // and re-attach active PTY sessions so stale terminal screens are replaced cleanly.
         this.setState({
           hostEpoch: event.current_epoch,
           resyncing: true,
@@ -551,6 +752,7 @@ export class ControlPlaneClient {
           message: `Cursor gap detected (oldest available seq ${event.oldest_available_seq}, latest ${event.latest_seq}); requesting full inbox_snapshot from host.`,
         });
         this.requestInboxSnapshot();
+        this.reattachActivePtySessions();
         break;
       }
 
@@ -574,6 +776,10 @@ export class ControlPlaneClient {
       case "steering_preview_resp":
       case "steering_confirm_resp":
       case "snapshot_resync_req":
+      case "pty_attach":
+      case "pty_detach":
+      case "pty_resize":
+      case "pty_input":
       case "ping":
       case "pong":
         break;
@@ -609,6 +815,30 @@ export class ControlPlaneClient {
       title: "Remote Control Disconnected",
       message: reason,
     });
+  }
+
+  private reattachActivePtySessions(): void {
+    if (this.attachedPtySessions.size === 0) {
+      return;
+    }
+    const nextScreens = { ...this.state.ptyScreens };
+    let screensUpdated = false;
+    for (const [sessionKey, dims] of this.attachedPtySessions.entries()) {
+      const existing = nextScreens[sessionKey];
+      if (existing) {
+        nextScreens[sessionKey] = { ...existing, resyncing: true };
+        screensUpdated = true;
+      }
+      this.sendControlFrame({
+        type: "pty_attach",
+        session_key: sessionKey,
+        rows: dims.rows,
+        cols: dims.cols,
+      });
+    }
+    if (screensUpdated) {
+      this.setState({ ptyScreens: nextScreens });
+    }
   }
 
   private sendControlFrame(payload: Record<string, unknown>): void {

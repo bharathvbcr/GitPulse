@@ -204,6 +204,25 @@ export interface SteeringConfirmResp {
   readonly reason?: string;
 }
 
+export interface PtyStyledSpan {
+  readonly text: string;
+  readonly fg?: string;
+  readonly bg?: string;
+  readonly bold?: boolean;
+  readonly italic?: boolean;
+  readonly underline?: boolean;
+  readonly inverse?: boolean;
+}
+
+export interface PtyScreenLine {
+  readonly spans: readonly PtyStyledSpan[];
+}
+
+export interface PtyRowDiff {
+  readonly row: number;
+  readonly line: PtyScreenLine;
+}
+
 export interface PtyConsentGrant {
   readonly session_key: string;
   readonly host_id: string;
@@ -357,11 +376,62 @@ export type ControlPlaneEvent =
       readonly reason: string;
     }
   | {
+      readonly type: "pty_attach";
+      readonly session_key: string;
+      readonly rows: number;
+      readonly cols: number;
+      readonly history_offset?: number;
+      readonly history_limit?: number;
+    }
+  | {
+      readonly type: "pty_detach";
+      readonly session_key: string;
+    }
+  | {
+      readonly type: "pty_resize";
+      readonly session_key: string;
+      readonly rows: number;
+      readonly cols: number;
+    }
+  | {
+      readonly type: "pty_screen_snapshot";
+      readonly session_key: string;
+      readonly snapshot_seq: number;
+      readonly rows: number;
+      readonly cols: number;
+      readonly cursor_row: number;
+      readonly cursor_col: number;
+      readonly cursor_visible: boolean;
+      readonly lines: readonly PtyScreenLine[];
+      readonly history_lines?: readonly PtyScreenLine[];
+      readonly total_history_lines?: number;
+      readonly has_more_history?: boolean;
+      readonly history_only?: boolean;
+    }
+  | {
+      readonly type: "pty_screen_diff";
+      readonly session_key: string;
+      readonly base_snapshot_seq: number;
+      readonly diff_seq: number;
+      readonly cursor_row: number;
+      readonly cursor_col: number;
+      readonly cursor_visible: boolean;
+      readonly changed_rows: readonly PtyRowDiff[];
+      readonly dropped_diffs?: number;
+    }
+  | {
       readonly type: "pty_output";
       readonly host_epoch: number;
       readonly seq: number;
       readonly session_key: string;
       readonly chunk_b64: string;
+    }
+  | {
+      readonly type: "pty_input";
+      readonly session_key: string;
+      readonly consent_grant_id: string;
+      readonly data_b64: string;
+      readonly step_up: SignedApprovalDecision;
     }
   | {
       readonly type: "revocation_list_update";

@@ -152,6 +152,74 @@ impl LossyPtyStreamBuffer {
     }
 }
 
+/// Lossy drop-oldest buffer for structured host-rendered PTY screen frames
+/// (`PtyScreenSnapshot` / `PtyScreenDiff`), ensuring a slow mobile link drops
+/// stale intermediate diffs under backpressure rather than stalling `waylode-ptyd`.
+#[derive(Debug)]
+pub struct LossyPtyDiffBuffer {
+    max_frames: usize,
+    queue: VecDeque<waylode_protocol::wire::ControlPlaneEvent>,
+    dropped_diffs: u64,
+}
+
+impl LossyPtyDiffBuffer {
+    pub fn new(max_frames: usize) -> Self {
+        Self {
+            max_frames: max_frames.max(1),
+            queue: VecDeque::new(),
+            dropped_diffs: 0,
+        }
+    }
+
+    /// Pushes a structured PTY frame (`PtyScreenSnapshot` or `PtyScreenDiff`).
+    /// - A full `PtyScreenSnapshot` (with `history_only == false`) supersedes all
+    ///   queued stale diffs for this session.
+    /// - When at capacity, the oldest queued frame is evicted and `dropped_diffs`
+    ///   is incremented.
+    pub fn push(&mut self, event: waylode_protocol::wire::ControlPlaneEvent) {
+        if matches!(
+            &event,
+            waylode_protocol::wire::ControlPlaneEvent::PtyScreenSnapshot {
+                history_only: false,
+                ..
+            }
+        ) {
+            let evicted = self.queue.len() as u64;
+            self.queue.clear();
+            self.dropped_diffs += evicted;
+            self.queue.push_back(event);
+            return;
+        }
+
+        while self.queue.len() >= self.max_frames {
+            if self.queue.pop_front().is_some() {
+                self.dropped_diffs += 1;
+            }
+        }
+        self.queue.push_back(event);
+    }
+
+    pub fn pop(&mut self) -> Option<waylode_protocol::wire::ControlPlaneEvent> {
+        self.queue.pop_front()
+    }
+
+    pub fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    pub fn dropped_diffs(&self) -> u64 {
+        self.dropped_diffs
+    }
+
+    pub fn clear(&mut self) {
+        self.queue.clear();
+    }
+}
+
 /// In-memory Desktop-granted, time-boxed consent token authorizing one mobile
 /// device to send step-up-authorized `pty.input` to one specific terminal session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
