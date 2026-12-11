@@ -3262,8 +3262,8 @@
     >{#each rowSpans(line, index) as span}<!-- Justified: Cmd/Ctrl+click navigates to symbol definition without adding thousands of tab stops. --><!-- svelte-ignore a11y_no_static_element_interactions --><!-- svelte-ignore a11y_click_events_have_key_events --><span
         class="{syntaxActive ? tokenClass(span.token) : ''} {span.changed
           ? line.type === 'del'
-            ? 'border-b-2 border-danger font-semibold'
-            : 'border-b-2 border-ok font-semibold'
+            ? 'gp-diff-word-del font-semibold'
+            : 'gp-diff-word-add font-semibold'
           : ''} {span.match
           ? activeMatch?.lineIndex === index
             ? 'rounded-sm bg-warn text-onWarn'

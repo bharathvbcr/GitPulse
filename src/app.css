@@ -2611,6 +2611,18 @@ html[data-fullscreen] .gp-traffic-inset {
   cursor: text;
 }
 
+/* Changed word-diff spans underline with a 2px bottom border in the semantic
+   status hue instead of a translucent background fill, keeping all 11 syntax
+   token hues >= 4.5:1 over the 15% row tint and remaining visible in
+   forced-colors: active. */
+.gp-diff-word-del {
+  border-bottom: 2px solid rgb(var(--c-danger));
+}
+
+.gp-diff-word-add {
+  border-bottom: 2px solid rgb(var(--c-ok));
+}
+
 /* Title-block drag affordance: children ignore the pointer so the block
    itself receives the drag gesture. */
 .gp-drag-children :is(svg, span) {

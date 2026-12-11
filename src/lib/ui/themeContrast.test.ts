@@ -304,8 +304,10 @@ describe("foundation color roles meet the contrast guard in both themes", () => 
     it("highlights changed word diffs with bottom borders rather than 35% background fills", () => {
       const diffViewer = readFileSync(new URL("../components/DiffViewer.svelte", import.meta.url), "utf8");
       expect(diffViewer).not.toMatch(/\bbg-(?:ok|danger)\/35\b/);
-      expect(diffViewer).toMatch(/border-b-2 border-danger/);
-      expect(diffViewer).toMatch(/border-b-2 border-ok/);
+      expect(diffViewer).toMatch(/\bgp-diff-word-del\b/);
+      expect(diffViewer).toMatch(/\bgp-diff-word-add\b/);
+      expect(css).toMatch(/\.gp-diff-word-del\s*\{[^}]*border-bottom:\s*2px\s+solid\s+rgb\(var\(--c-danger\)\)/);
+      expect(css).toMatch(/\.gp-diff-word-add\s*\{[^}]*border-bottom:\s*2px\s+solid\s+rgb\(var\(--c-ok\)\)/);
     });
   });
 });
