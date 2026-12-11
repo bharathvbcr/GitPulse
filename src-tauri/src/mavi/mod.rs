@@ -1917,12 +1917,7 @@ pub async fn cmd_mavi_conversation_check(
 /// The concrete hosts in `~/.ssh/config` (following OpenSSH `Include` directives).
 #[tauri::command(async)]
 pub async fn cmd_mavi_ssh_hosts() -> Result<Vec<String>, IpcError> {
-    off_thread(move || {
-        Ok(crate::runner::transport::config_parse::list_user_ssh_hosts(
-            None,
-        ))
-    })
-    .await
+    off_thread(move || Ok(ssh::list_hosts())).await
 }
 
 /// Host-owned capability summary for a structured Mavi backend.
