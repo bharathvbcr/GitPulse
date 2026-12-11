@@ -58,7 +58,7 @@
 use super::{ids, with_access, Access, LedgerError};
 use rusqlite::types::ValueRef;
 use rusqlite::{params_from_iter, types::Value, Connection};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{hash_map, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// How long before a reflog entry a command may have started and still be
@@ -326,12 +326,10 @@ pub fn link_commits(repo_path: &str, commits: &[String]) -> HashMap<String, Comm
             .map(|row| place(row, &anchor, &mut seen))
             .collect();
         let commands = classify(commands, &anchor, &mut seen);
+        let index = BatchIndex::build(&examined, reflogs, commands);
         let mut linked = Vec::with_capacity(examined.len());
         for sha in &examined {
-            linked.push((
-                (*sha).to_string(),
-                link_one(sha, &reflogs, &commands, hidden.as_ref()),
-            ));
+            linked.push(((*sha).to_string(), link_one(sha, &index, hidden.as_ref())));
         }
         Ok(linked)
     });
@@ -695,12 +693,22 @@ struct Command {
     masked: bool,
 }
 
+/// Whether a command row is eligible to participate in attribution matching.
+fn is_eligible_command(row: &Row) -> bool {
+    row.outcome == "ok"
+        && row.result.as_deref() != Some("error")
+        && row.session_id.as_deref().is_some_and(|s| !s.is_empty())
+}
+
 /// The command rows that are, or may be, a commit-making run in their own
 /// worktree, with that worktree resolved. Rows that certainly are not are
 /// dropped.
 fn classify(rows: Vec<Row>, anchor: &str, seen: &mut HashMap<String, String>) -> Vec<Command> {
     rows.into_iter()
         .filter_map(|row| {
+            if !is_eligible_command(&row) {
+                return None;
+            }
             let placed = place(row, anchor, seen);
             let object = placed.row.object.as_deref()?;
             let row = &placed.row;
@@ -835,9 +843,223 @@ pub(super) fn creates_commit(entry: &Entry<'_>) -> bool {
     }
 }
 
-/// Whether a reflog row is an origin entry (it made its commit).
-fn is_origin(row: &Row) -> bool {
-    entry_of(row).is_some_and(|entry| creates_commit(&entry))
+/// Compact pre-parsed summary of a reflog row's action and object fields,
+/// computed once per row during batch setup.
+#[derive(Clone, Copy)]
+struct ParsedReflog {
+    verb_bit: u8,
+    is_origin: bool,
+    closes: bool,
+}
+
+impl ParsedReflog {
+    fn from_row(row: &Row) -> Self {
+        match entry_of(row) {
+            Some(entry) => Self {
+                verb_bit: verb_bit_of(entry.verb),
+                is_origin: creates_commit(&entry),
+                closes: entry.closes,
+            },
+            None => Self {
+                verb_bit: 0,
+                is_origin: false,
+                closes: false,
+            },
+        }
+    }
+}
+
+/// Earliest timed origin reflog entry recorded for an examined commit SHA.
+struct OriginEntry {
+    id: i64,
+    at_ms: u64,
+    worktree: String,
+    verb_bit: u8,
+}
+
+/// Reflog state of one examined commit SHA in the scanned window.
+enum ShaReflogState {
+    /// Only non-origin reflog entries (moves, checkouts, fast-forwards) exist.
+    NonOriginOnly,
+    /// At least one origin entry exists, but none has a trusted git timestamp.
+    UntimedOrigin,
+    /// Earliest timed origin entry by `(at_ms, id)`.
+    TimedOrigin(OriginEntry),
+}
+
+/// A timed reflog row that can affect [`between`] (`is_origin || closes`).
+struct TimedReflog {
+    id: i64,
+    at_ms: u64,
+    after_ref: Option<String>,
+    parsed: ParsedReflog,
+}
+
+/// An untimed origin reflog row that may render a command's interval unordered.
+struct UntimedOriginReflog {
+    id: i64,
+    after_ref: Option<String>,
+    verb_bit: u8,
+    append_ms: u64,
+}
+
+/// Per-worktree indexed reflog rows for `O(log R + R_window)` interval queries.
+#[derive(Default)]
+struct WorktreeReflogs {
+    /// Timed reflog rows where `is_origin || closes`, sorted by `(at_ms, id)`.
+    timed: Vec<TimedReflog>,
+    /// Untimed origin reflog rows whose `ts_utc` failed to parse (always in-window).
+    untimed_origins_unparseable_ts: Vec<UntimedOriginReflog>,
+    /// Untimed origin reflog rows with parsed `append_ms`, sorted by `append_ms`.
+    untimed_origins_by_append: Vec<UntimedOriginReflog>,
+}
+
+/// An eligible timed command row paired with its trusted event timestamp.
+struct TimedCommand {
+    at_ms: u64,
+    command: Command,
+}
+
+/// Per-worktree indexed eligible commands for `O(log M)` window slicing and
+/// `O(1)` boundary/untimed checks.
+#[derive(Default)]
+struct WorktreeCommands {
+    /// Eligible timed commands sorted by `(at_ms, id)`.
+    timed: Vec<TimedCommand>,
+    /// Whether any eligible untimed command in this worktree had an unparseable `ts_utc`.
+    has_untimed_unparseable_ts: bool,
+    /// Maximum parsed `ts_utc` (ms) among eligible untimed commands in this worktree.
+    max_untimed_append_ms: Option<u64>,
+}
+
+/// Per-batch in-memory indexes built once in [`link_commits`] and shared across
+/// all examined commits in the batch.
+struct BatchIndex<'a> {
+    sha_states: HashMap<&'a str, ShaReflogState>,
+    reflogs: HashMap<String, WorktreeReflogs>,
+    commands: HashMap<String, WorktreeCommands>,
+}
+
+impl<'a> BatchIndex<'a> {
+    fn build(examined: &[&'a str], reflogs: Vec<Placed>, commands: Vec<Command>) -> Self {
+        let examined_set: HashSet<&'a str> = examined.iter().copied().collect();
+        let mut sha_states: HashMap<&'a str, ShaReflogState> =
+            HashMap::with_capacity(examined.len());
+        let mut wt_reflogs: HashMap<String, WorktreeReflogs> = HashMap::new();
+
+        for placed in reflogs {
+            let parsed = ParsedReflog::from_row(&placed.row);
+            if let Some(sha) = placed.row.after_ref.as_deref() {
+                if let Some(&key) = examined_set.get(sha) {
+                    let slot = sha_states.entry(key);
+                    if !parsed.is_origin {
+                        slot.or_insert(ShaReflogState::NonOriginOnly);
+                    } else if let Some(at_ms) = placed.row.at_ms {
+                        let candidate = OriginEntry {
+                            id: placed.row.id,
+                            at_ms,
+                            worktree: placed.worktree.clone(),
+                            verb_bit: parsed.verb_bit,
+                        };
+                        match slot {
+                            hash_map::Entry::Vacant(v) => {
+                                v.insert(ShaReflogState::TimedOrigin(candidate));
+                            }
+                            hash_map::Entry::Occupied(mut o) => match o.get() {
+                                ShaReflogState::TimedOrigin(cur)
+                                    if (cur.at_ms, cur.id) <= (candidate.at_ms, candidate.id) => {}
+                                _ => {
+                                    o.insert(ShaReflogState::TimedOrigin(candidate));
+                                }
+                            },
+                        }
+                    } else {
+                        match slot {
+                            hash_map::Entry::Vacant(v) => {
+                                v.insert(ShaReflogState::UntimedOrigin);
+                            }
+                            hash_map::Entry::Occupied(mut o) => {
+                                if matches!(o.get(), ShaReflogState::NonOriginOnly) {
+                                    o.insert(ShaReflogState::UntimedOrigin);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(at_ms) = placed.row.at_ms {
+                if parsed.is_origin || parsed.closes {
+                    wt_reflogs
+                        .entry(placed.worktree)
+                        .or_default()
+                        .timed
+                        .push(TimedReflog {
+                            id: placed.row.id,
+                            at_ms,
+                            after_ref: placed.row.after_ref,
+                            parsed,
+                        });
+                }
+            } else if parsed.is_origin {
+                let bucket = wt_reflogs.entry(placed.worktree).or_default();
+                match ids::parse_event_time(&placed.row.ts_utc) {
+                    None => bucket
+                        .untimed_origins_unparseable_ts
+                        .push(UntimedOriginReflog {
+                            id: placed.row.id,
+                            after_ref: placed.row.after_ref,
+                            verb_bit: parsed.verb_bit,
+                            append_ms: 0,
+                        }),
+                    Some(append_ms) => bucket.untimed_origins_by_append.push(UntimedOriginReflog {
+                        id: placed.row.id,
+                        after_ref: placed.row.after_ref,
+                        verb_bit: parsed.verb_bit,
+                        append_ms,
+                    }),
+                }
+            }
+        }
+
+        for wt in wt_reflogs.values_mut() {
+            wt.timed.sort_unstable_by_key(|r| (r.at_ms, r.id));
+            wt.untimed_origins_by_append
+                .sort_unstable_by_key(|r| r.append_ms);
+        }
+
+        let mut wt_commands: HashMap<String, WorktreeCommands> = HashMap::new();
+        for command in commands {
+            if !is_eligible_command(&command.placed.row) {
+                continue;
+            }
+            let bucket = wt_commands
+                .entry(command.placed.worktree.clone())
+                .or_default();
+            if let Some(at_ms) = command.placed.row.at_ms {
+                bucket.timed.push(TimedCommand { at_ms, command });
+            } else {
+                match ids::parse_event_time(&command.placed.row.ts_utc) {
+                    None => bucket.has_untimed_unparseable_ts = true,
+                    Some(ts) => {
+                        bucket.max_untimed_append_ms =
+                            Some(bucket.max_untimed_append_ms.map_or(ts, |cur| cur.max(ts)));
+                    }
+                }
+            }
+        }
+
+        for wt in wt_commands.values_mut() {
+            wt.timed
+                .sort_unstable_by_key(|c| (c.at_ms, c.command.placed.row.id));
+        }
+
+        Self {
+            sha_states,
+            reflogs: wt_reflogs,
+            commands: wt_commands,
+        }
+    }
 }
 
 /// What came between a command and a commit's origin entry.
@@ -861,8 +1083,8 @@ enum Between {
     NoCompletion,
 }
 
-/// Whether `command` can be the maker of the origin entry `entry` (at `at`),
-/// given every reflog row of the worktree.
+/// Whether `command` can be the maker of the origin entry `entry`, given the
+/// worktree's indexed reflog rows.
 ///
 /// A command is credited with the *next* entry, not with every entry in its
 /// window. A single-commit run (`commit`, `merge`, `revert`, one `cherry-pick`)
@@ -877,18 +1099,17 @@ enum Between {
 fn between(
     command: &Command,
     command_at: u64,
-    entry: &Placed,
-    at: u64,
+    entry: &OriginEntry,
     sha: &str,
-    reflogs: &[Placed],
+    wt_reflogs: Option<&WorktreeReflogs>,
 ) -> Between {
+    let at = entry.at_ms;
     let started = command_at.saturating_sub(REFLOG_GRANULARITY_MS - 1);
     let shape = command.shape;
     // A command can only have made an entry of a verb it writes: a `git pull`
     // that found nothing to pull made no entry, and a hand commit after it is
     // not its commit.
-    let this = entry_of(&entry.row);
-    if !this.as_ref().is_some_and(|this| shape.writes(this.verb)) {
+    if !shape.writes_bit(entry.verb_bit) {
         return Between::Spent;
     }
     // When the command finished, as the transcript timed its result. A command
@@ -908,98 +1129,85 @@ fn between(
     if at > done {
         return Between::Spent;
     }
+    let Some(wt) = wt_reflogs else {
+        return Between::Clear;
+    };
     // Entries that count against the command: those of a verb it writes inside
     // its execution; for a run, those up to this one, any origin entry of
     // another verb ending it.
     let upper = if shape.run { at } else { done };
-    let (mut unordered, mut crowded) = (false, false);
-    for other in reflogs {
-        let row = &other.row;
-        if other.worktree != entry.worktree
-            || row.after_ref.as_deref() == Some(sha)
-            || row.id == entry.row.id
-        {
-            continue;
-        }
-        let parsed = entry_of(row);
-        let origin = parsed.as_ref().is_some_and(creates_commit);
-        let ours = parsed
-            .as_ref()
-            .is_some_and(|parsed| shape.writes(parsed.verb));
-        let Some(t) = row.at_ms else {
-            // Appended before the window opened, it cannot be inside it.
-            let possible = ids::parse_event_time(&row.ts_utc)
-                .is_none_or(|ts| ts >= at.saturating_sub(LINK_WINDOW_MS));
-            unordered |= origin && possible && (ours || shape.run);
-            continue;
-        };
-        if t < started || t > upper {
-            continue;
-        }
-        let Some(parsed) = &parsed else { continue };
-        if shape.run {
-            let ended_before = parsed.closes && ours && (t < at || row.id < entry.row.id);
-            if ended_before || (origin && !ours) {
-                return Between::Spent;
+    let lo = wt.timed.partition_point(|r| r.at_ms < started);
+    let hi = wt.timed.partition_point(|r| r.at_ms <= upper);
+    if lo < hi {
+        for other in &wt.timed[lo..hi] {
+            if other.id == entry.id || other.after_ref.as_deref() == Some(sha) {
+                continue;
             }
-        } else if origin && ours {
-            // Another entry of its verb while it ran: every such entry inside
-            // its execution is a candidate and none can be told from the others.
-            crowded = true;
+            let ours = shape.writes_bit(other.parsed.verb_bit);
+            if shape.run {
+                let ended_before =
+                    other.parsed.closes && ours && (other.at_ms < at || other.id < entry.id);
+                if ended_before || (other.parsed.is_origin && !ours) {
+                    return Between::Spent;
+                }
+            } else if other.parsed.is_origin && ours {
+                // Another entry of its verb while it ran: every such entry inside
+                // its execution is a candidate and none can be told from the others.
+                // `Contested` overrides `Unordered`, so return immediately.
+                return Between::Contested;
+            }
         }
     }
-    if crowded {
-        Between::Contested
-    } else if unordered {
-        Between::Unordered
-    } else {
-        Between::Clear
+    // Neither `Spent` nor `Contested` triggered; check untimed origin rows
+    // that could fall inside the window.
+    for other in &wt.untimed_origins_unparseable_ts {
+        if other.id == entry.id || other.after_ref.as_deref() == Some(sha) {
+            continue;
+        }
+        if shape.run || shape.writes_bit(other.verb_bit) {
+            return Between::Unordered;
+        }
     }
+    let earliest = at.saturating_sub(LINK_WINDOW_MS);
+    let u_lo = wt
+        .untimed_origins_by_append
+        .partition_point(|r| r.append_ms < earliest);
+    for other in &wt.untimed_origins_by_append[u_lo..] {
+        if other.id == entry.id || other.after_ref.as_deref() == Some(sha) {
+            continue;
+        }
+        if shape.run || shape.writes_bit(other.verb_bit) {
+            return Between::Unordered;
+        }
+    }
+    Between::Clear
 }
 
-/// The matching rule, over rows already read. `reflogs` are every reflog row
-/// read; `hidden` is `Some` when the read stopped at the row bound.
-fn link_one(
-    sha: &str,
-    reflogs: &[Placed],
-    commands: &[Command],
-    hidden: Option<&Hidden>,
-) -> CommitLink {
-    let mine: Vec<&Placed> = reflogs
-        .iter()
-        .filter(|placed| placed.row.after_ref.as_deref() == Some(sha))
-        .collect();
-    if mine.is_empty() {
-        return CommitLink::none(if hidden.is_some() {
-            basis::SCAN_CAPPED
-        } else {
-            basis::NO_REFLOG_ENTRY
-        });
-    }
-    let origins: Vec<&&Placed> = mine
-        .iter()
-        .filter(|placed| is_origin(&placed.row))
-        .collect();
-    if origins.is_empty() {
-        // The entry that made it may be one the read did not reach.
-        return CommitLink::none(if hidden.is_some() {
-            basis::SCAN_CAPPED
-        } else {
-            basis::NO_ORIGIN_ENTRY
-        });
-    }
-    // The earliest entry that made it; a later one (the same commit made
-    // again, an amend that changed nothing) is the same link.
-    let Some(entry) = origins
-        .iter()
-        .filter(|placed| placed.row.at_ms.is_some())
-        .min_by_key(|placed| (placed.row.at_ms, placed.row.id))
-    else {
-        return CommitLink::none(basis::REFLOG_UNTIMED);
+/// The matching rule, over pre-indexed batch rows. `hidden` is `Some` when the
+/// read stopped at the row bound.
+fn link_one(sha: &str, index: &BatchIndex<'_>, hidden: Option<&Hidden>) -> CommitLink {
+    let entry = match index.sha_states.get(sha) {
+        None => {
+            return CommitLink::none(if hidden.is_some() {
+                basis::SCAN_CAPPED
+            } else {
+                basis::NO_REFLOG_ENTRY
+            });
+        }
+        Some(ShaReflogState::NonOriginOnly) => {
+            // The entry that made it may be one the read did not reach.
+            return CommitLink::none(if hidden.is_some() {
+                basis::SCAN_CAPPED
+            } else {
+                basis::NO_ORIGIN_ENTRY
+            });
+        }
+        Some(ShaReflogState::UntimedOrigin) => {
+            return CommitLink::none(basis::REFLOG_UNTIMED);
+        }
+        Some(ShaReflogState::TimedOrigin(entry)) => entry,
     };
-    let Some(at) = entry.row.at_ms else {
-        return CommitLink::none(basis::REFLOG_UNTIMED);
-    };
+    let at = entry.at_ms;
     let earliest = at.saturating_sub(LINK_WINDOW_MS);
     let latest = at.saturating_add(REFLOG_GRANULARITY_MS - 1);
     // An earlier origin entry for this very commit, or a command or entry in
@@ -1012,52 +1220,51 @@ fn link_one(
     let mut ok: Vec<(&Row, u64)> = Vec::new();
     let mut unobserved: Vec<&Row> = Vec::new();
     let mut target_unknown: Vec<&Row> = Vec::new();
-    let (mut untimed, mut before, mut after) = (false, false, false);
     let mut unordered: Vec<&Row> = Vec::new();
     let mut contested: Vec<&Row> = Vec::new();
     let mut spent = false;
-    for command in commands.iter().filter(|c| {
-        c.placed.worktree == entry.worktree
-            && c.placed.row.outcome == "ok"
-            && c.placed.row.result.as_deref() != Some("error")
-            && c.placed
-                .row
-                .session_id
-                .as_deref()
-                .is_some_and(|s| !s.is_empty())
-    }) {
-        let row = &command.placed.row;
-        match row.at_ms {
-            Some(t) if (earliest..=latest).contains(&t) => {
-                if command.target == Target::Unknown {
-                    target_unknown.push(row);
-                    continue;
-                }
-                // The call's recorded `ok` is the exit status of the whole
-                // line, which is not git's: a hook-rejected commit behind a
-                // pipe or `;` reads `ok`, and the commit in the window may be a
-                // person's. Never evidence for a link; it stays a candidate.
-                if command.masked {
-                    unobserved.push(row);
-                    continue;
-                }
-                match between(command, t, entry, at, sha, reflogs) {
-                    Between::Spent => spent = true,
-                    Between::Unordered => unordered.push(row),
-                    Between::Contested => contested.push(row),
-                    Between::NoCompletion => unobserved.push(row),
-                    Between::Clear if row.result.as_deref() == Some("ok") => ok.push((row, t)),
-                    Between::Clear => unobserved.push(row),
-                }
+
+    let (untimed, before, after) = if let Some(wt_cmds) = index.commands.get(&entry.worktree) {
+        let start = wt_cmds.timed.partition_point(|c| c.at_ms < earliest);
+        let end = wt_cmds.timed.partition_point(|c| c.at_ms <= latest);
+        let wt_reflogs = index.reflogs.get(&entry.worktree);
+        for timed_cmd in &wt_cmds.timed[start..end] {
+            let command = &timed_cmd.command;
+            let row = &command.placed.row;
+            let t = timed_cmd.at_ms;
+            if command.target == Target::Unknown {
+                target_unknown.push(row);
+                continue;
             }
-            Some(t) if t > latest => after |= t <= latest.saturating_add(LINK_WINDOW_MS),
-            Some(t) => before |= t >= earliest.saturating_sub(LINK_WINDOW_MS),
-            // It cannot have been recorded before it happened, so a row
-            // appended before the window opened is ruled out by its append
-            // time; one appended since cannot be.
-            None => untimed |= ids::parse_event_time(&row.ts_utc).is_none_or(|ts| ts >= earliest),
+            // The call's recorded `ok` is the exit status of the whole
+            // line, which is not git's: a hook-rejected commit behind a
+            // pipe or `;` reads `ok`, and the commit in the window may be a
+            // person's. Never evidence for a link; it stays a candidate.
+            if command.masked {
+                unobserved.push(row);
+                continue;
+            }
+            match between(command, t, entry, sha, wt_reflogs) {
+                Between::Spent => spent = true,
+                Between::Unordered => unordered.push(row),
+                Between::Contested => contested.push(row),
+                Between::NoCompletion => unobserved.push(row),
+                Between::Clear if row.result.as_deref() == Some("ok") => ok.push((row, t)),
+                Between::Clear => unobserved.push(row),
+            }
         }
-    }
+        let before =
+            start > 0 && wt_cmds.timed[start - 1].at_ms >= earliest.saturating_sub(LINK_WINDOW_MS);
+        let after = end < wt_cmds.timed.len()
+            && wt_cmds.timed[end].at_ms <= latest.saturating_add(LINK_WINDOW_MS);
+        let untimed = wt_cmds.has_untimed_unparseable_ts
+            || wt_cmds
+                .max_untimed_append_ms
+                .is_some_and(|ts| ts >= earliest);
+        (untimed, before, after)
+    } else {
+        (false, false, false)
+    };
 
     // A command that may have made it but is not known to have (its result was
     // never read, its target is not known, or what lies between it and the
@@ -1475,11 +1682,15 @@ const VERBS: [&str; 7] = [
     "rebase",
 ];
 
-fn verb_bits(verbs: &[&str]) -> u8 {
-    verbs
+fn verb_bit_of(verb: &str) -> u8 {
+    VERBS
         .iter()
-        .filter_map(|verb| VERBS.iter().position(|known| known == verb))
-        .fold(0, |bits, at| bits | (1 << at))
+        .position(|known| *known == verb)
+        .map_or(0, |at| 1 << at)
+}
+
+fn verb_bits(verbs: &[&str]) -> u8 {
+    verbs.iter().fold(0, |bits, verb| bits | verb_bit_of(verb))
 }
 
 /// What a commit-making command can have written to the reflog, which decides
@@ -1513,9 +1724,15 @@ impl Shape {
         self.run
     }
 
+    /// Whether the command can have written an entry with precomputed `verb_bit`.
+    fn writes_bit(self, verb_bit: u8) -> bool {
+        self.verbs & verb_bit != 0
+    }
+
     /// Whether the command can have written an entry of `verb`.
+    #[cfg(test)]
     fn writes(self, verb: &str) -> bool {
-        self.verbs & verb_bits(&[verb]) != 0
+        self.writes_bit(verb_bit_of(verb))
     }
 
     /// What two commit-making runs in one command line, taken together, are:
@@ -2064,4 +2281,290 @@ fn aimed_at(
 #[cfg(test)]
 pub(crate) fn runs_git_mutation(command: &str, worktree: &Path) -> bool {
     command_target(command, worktree) == Target::Here
+}
+
+#[cfg(test)]
+fn is_origin_linear(row: &Row) -> bool {
+    entry_of(row).is_some_and(|entry| creates_commit(&entry))
+}
+
+#[cfg(test)]
+fn between_linear(
+    command: &Command,
+    command_at: u64,
+    entry: &Placed,
+    at: u64,
+    sha: &str,
+    reflogs: &[Placed],
+) -> Between {
+    let started = command_at.saturating_sub(REFLOG_GRANULARITY_MS - 1);
+    let shape = command.shape;
+    let this = entry_of(&entry.row);
+    if !this.as_ref().is_some_and(|this| shape.writes(this.verb)) {
+        return Between::Spent;
+    }
+    let Some(done) = command
+        .placed
+        .row
+        .duration_ms
+        .and_then(|ms| u64::try_from(ms).ok())
+        .map(|ms| command_at.saturating_add(ms))
+    else {
+        return Between::NoCompletion;
+    };
+    if at > done {
+        return Between::Spent;
+    }
+    let upper = if shape.run { at } else { done };
+    let (mut unordered, mut crowded) = (false, false);
+    for other in reflogs {
+        let row = &other.row;
+        if other.worktree != entry.worktree
+            || row.after_ref.as_deref() == Some(sha)
+            || row.id == entry.row.id
+        {
+            continue;
+        }
+        let parsed = entry_of(row);
+        let origin = parsed.as_ref().is_some_and(creates_commit);
+        let ours = parsed
+            .as_ref()
+            .is_some_and(|parsed| shape.writes(parsed.verb));
+        let Some(t) = row.at_ms else {
+            let possible = ids::parse_event_time(&row.ts_utc)
+                .is_none_or(|ts| ts >= at.saturating_sub(LINK_WINDOW_MS));
+            unordered |= origin && possible && (ours || shape.run);
+            continue;
+        };
+        if t < started || t > upper {
+            continue;
+        }
+        let Some(parsed) = &parsed else { continue };
+        if shape.run {
+            let ended_before = parsed.closes && ours && (t < at || row.id < entry.row.id);
+            if ended_before || (origin && !ours) {
+                return Between::Spent;
+            }
+        } else if origin && ours {
+            crowded = true;
+        }
+    }
+    if crowded {
+        Between::Contested
+    } else if unordered {
+        Between::Unordered
+    } else {
+        Between::Clear
+    }
+}
+
+#[cfg(test)]
+fn link_one_linear(
+    sha: &str,
+    reflogs: &[Placed],
+    commands: &[Command],
+    hidden: Option<&Hidden>,
+) -> CommitLink {
+    let mine: Vec<&Placed> = reflogs
+        .iter()
+        .filter(|placed| placed.row.after_ref.as_deref() == Some(sha))
+        .collect();
+    if mine.is_empty() {
+        return CommitLink::none(if hidden.is_some() {
+            basis::SCAN_CAPPED
+        } else {
+            basis::NO_REFLOG_ENTRY
+        });
+    }
+    let origins: Vec<&&Placed> = mine
+        .iter()
+        .filter(|placed| is_origin_linear(&placed.row))
+        .collect();
+    if origins.is_empty() {
+        return CommitLink::none(if hidden.is_some() {
+            basis::SCAN_CAPPED
+        } else {
+            basis::NO_ORIGIN_ENTRY
+        });
+    }
+    let Some(entry) = origins
+        .iter()
+        .filter(|placed| placed.row.at_ms.is_some())
+        .min_by_key(|placed| (placed.row.at_ms, placed.row.id))
+    else {
+        return CommitLink::none(basis::REFLOG_UNTIMED);
+    };
+    let Some(at) = entry.row.at_ms else {
+        return CommitLink::none(basis::REFLOG_UNTIMED);
+    };
+    let earliest = at.saturating_sub(LINK_WINDOW_MS);
+    let latest = at.saturating_add(REFLOG_GRANULARITY_MS - 1);
+    if hidden.is_some_and(|h| h.named.contains(sha) || h.may_hold_event_since(earliest)) {
+        return CommitLink::none(basis::SCAN_CAPPED);
+    }
+
+    let mut ok: Vec<(&Row, u64)> = Vec::new();
+    let mut unobserved: Vec<&Row> = Vec::new();
+    let mut target_unknown: Vec<&Row> = Vec::new();
+    let (mut untimed, mut before, mut after) = (false, false, false);
+    let mut unordered: Vec<&Row> = Vec::new();
+    let mut contested: Vec<&Row> = Vec::new();
+    let mut spent = false;
+    for command in commands.iter().filter(|c| {
+        c.placed.worktree == entry.worktree
+            && c.placed.row.outcome == "ok"
+            && c.placed.row.result.as_deref() != Some("error")
+            && c.placed
+                .row
+                .session_id
+                .as_deref()
+                .is_some_and(|s| !s.is_empty())
+    }) {
+        let row = &command.placed.row;
+        match row.at_ms {
+            Some(t) if (earliest..=latest).contains(&t) => {
+                if command.target == Target::Unknown {
+                    target_unknown.push(row);
+                    continue;
+                }
+                if command.masked {
+                    unobserved.push(row);
+                    continue;
+                }
+                match between_linear(command, t, entry, at, sha, reflogs) {
+                    Between::Spent => spent = true,
+                    Between::Unordered => unordered.push(row),
+                    Between::Contested => contested.push(row),
+                    Between::NoCompletion => unobserved.push(row),
+                    Between::Clear if row.result.as_deref() == Some("ok") => ok.push((row, t)),
+                    Between::Clear => unobserved.push(row),
+                }
+            }
+            Some(t) if t > latest => after |= t <= latest.saturating_add(LINK_WINDOW_MS),
+            Some(t) => before |= t >= earliest.saturating_sub(LINK_WINDOW_MS),
+            None => untimed |= ids::parse_event_time(&row.ts_utc).is_none_or(|ts| ts >= earliest),
+        }
+    }
+
+    let sessions: BTreeSet<&str> = ok
+        .iter()
+        .map(|(row, _)| row)
+        .chain(unobserved.iter())
+        .chain(target_unknown.iter())
+        .chain(unordered.iter())
+        .chain(contested.iter())
+        .filter_map(|row| row.session_id.as_deref())
+        .collect();
+    if !contested.is_empty() && ok.is_empty() {
+        return CommitLink {
+            ambiguous: true,
+            ..CommitLink::none(basis::AMBIGUOUS)
+        };
+    }
+    match (sessions.len(), ok.is_empty()) {
+        (0, _) => CommitLink::none(if untimed {
+            basis::COMMAND_UNTIMED
+        } else if spent {
+            basis::COMMAND_SPENT
+        } else if after {
+            basis::COMMAND_AFTER_REFLOG
+        } else if before {
+            basis::COMMAND_OUTSIDE_WINDOW
+        } else {
+            basis::NO_INGESTED_SESSION_COMMAND
+        }),
+        (1, true) => CommitLink::none(if !unordered.is_empty() {
+            basis::COMMAND_ORDER_UNKNOWN
+        } else if !target_unknown.is_empty() {
+            basis::COMMAND_TARGET_UNKNOWN
+        } else {
+            basis::COMMAND_OUTCOME_UNKNOWN
+        }),
+        (1, false) => {
+            let (nearest, t) = ok
+                .iter()
+                .max_by_key(|(row, t)| (*t, row.id))
+                .expect("one session has a command");
+            CommitLink {
+                session_id: nearest.session_id.clone(),
+                basis: basis::INFERRED,
+                ambiguous: false,
+                command_at_ms: Some(*t),
+                command: nearest.object.clone(),
+                window_ms: LINK_WINDOW_MS,
+            }
+        }
+        _ => CommitLink {
+            ambiguous: true,
+            ..CommitLink::none(basis::AMBIGUOUS)
+        },
+    }
+}
+
+/// Reference unindexed linear-scan implementation of [`link_commits`], kept
+/// for parity testing and before/after performance comparisons.
+#[cfg(test)]
+pub(super) fn link_commits_linear_reference(
+    repo_path: &str,
+    commits: &[String],
+) -> HashMap<String, CommitLink> {
+    let wanted: BTreeSet<&str> = commits
+        .iter()
+        .map(String::as_str)
+        .filter(|sha| !sha.is_empty())
+        .collect();
+    let mut answers = HashMap::with_capacity(wanted.len());
+    if wanted.is_empty() {
+        return answers;
+    }
+    let (examined, skipped): (Vec<&str>, Vec<&str>) = {
+        let all: Vec<&str> = wanted.into_iter().collect();
+        let (head, tail) = all.split_at(all.len().min(LINK_MAX_COMMITS));
+        (head.to_vec(), tail.to_vec())
+    };
+    for sha in skipped {
+        answers.insert(sha.to_string(), CommitLink::none(basis::NOT_EXAMINED));
+    }
+    let repo_path = &if Path::new(repo_path).join(".git").is_dir() {
+        repo_path.to_string()
+    } else {
+        super::bindings::repository_address_readonly(repo_path)
+            .map_or_else(|_| repo_path.to_string(), |address| address.anchor)
+    };
+    if !super::is_initialised(repo_path) {
+        for sha in examined {
+            answers.insert(sha.to_string(), CommitLink::none(basis::LEDGER_ABSENT));
+        }
+        return answers;
+    }
+    let read = with_access(repo_path, Access::ReadOnly, |conn| {
+        let (rows, floor) = read_rows(conn)?;
+        let hidden = floor.map(|floor| read_hidden(conn, floor, &examined));
+        let (reflogs, commands): (Vec<Row>, Vec<Row>) =
+            rows.into_iter().partition(|row| !row.is_command);
+        let anchor = canonical(repo_path);
+        let mut seen = HashMap::new();
+        let reflogs: Vec<Placed> = reflogs
+            .into_iter()
+            .map(|row| place(row, &anchor, &mut seen))
+            .collect();
+        let commands = classify(commands, &anchor, &mut seen);
+        let mut linked = Vec::with_capacity(examined.len());
+        for sha in &examined {
+            linked.push((
+                (*sha).to_string(),
+                link_one_linear(sha, &reflogs, &commands, hidden.as_ref()),
+            ));
+        }
+        Ok(linked)
+    });
+    match read {
+        Ok(linked) => answers.extend(linked),
+        Err(_) => {
+            for sha in examined {
+                answers.insert(sha.to_string(), CommitLink::none(basis::LEDGER_UNREADABLE));
+            }
+        }
+    }
+    answers
 }
