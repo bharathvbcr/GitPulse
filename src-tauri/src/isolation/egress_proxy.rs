@@ -631,7 +631,7 @@ fn check_proxy_authorization(head_lines: &[String], expected_token: Option<&str>
     };
     for line in head_lines.iter().skip(1) {
         if let Some((name, val)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("proxy-authorization") {
+            if name.eq_ignore_ascii_case("proxy-authorization") {
                 let v = val.trim();
                 if let Some(bearer) = v
                     .strip_prefix("Bearer ")
@@ -909,15 +909,17 @@ async fn handle_client(
         .collect();
     let mut saw_connection = false;
     for header in head_lines.iter().skip(1) {
-        let lower = header.to_ascii_lowercase();
-        if lower.starts_with("proxy-connection:") || lower.starts_with("proxy-authorization:") {
-            continue;
-        }
         if let Some((name, _)) = header.split_once(':') {
-            if injected_names.contains(&name.trim().to_ascii_lowercase()) {
+            let trimmed_name = name.trim();
+            if trimmed_name.eq_ignore_ascii_case("proxy-connection")
+                || trimmed_name.eq_ignore_ascii_case("proxy-authorization")
+            {
                 continue;
             }
-            if name.trim().eq_ignore_ascii_case("connection") {
+            if injected_names.contains(&trimmed_name.to_ascii_lowercase()) {
+                continue;
+            }
+            if trimmed_name.eq_ignore_ascii_case("connection") {
                 saw_connection = true;
             }
         }
@@ -1234,6 +1236,129 @@ mod tests {
             .any(|e| e.decision == EgressDecision::BlockedUnauthorized));
 
         let _ = tokio::join!(t1, t2);
+        proxy.shutdown();
+    }
+
+    #[test]
+    fn check_proxy_authorization_rejects_whitespace_padded_header_names() {
+        let make_head = |auth_header: &str| {
+            vec![
+                "GET http://example.com/ HTTP/1.1".to_owned(),
+                "Host: example.com".to_owned(),
+                auth_header.to_owned(),
+            ]
+        };
+
+        assert!(check_proxy_authorization(
+            &make_head("Proxy-Authorization: Bearer test-marker-token"),
+            Some("test-marker-token")
+        ));
+        assert!(check_proxy_authorization(
+            &make_head("proxy-authorization: Bearer test-marker-token"),
+            Some("test-marker-token")
+        ));
+        assert!(!check_proxy_authorization(
+            &make_head("Proxy-Authorization : Bearer test-marker-token"),
+            Some("test-marker-token")
+        ));
+        assert!(!check_proxy_authorization(
+            &make_head(" Proxy-Authorization: Bearer test-marker-token"),
+            Some("test-marker-token")
+        ));
+        assert!(!check_proxy_authorization(
+            &make_head("Proxy-Authorization\t: Bearer test-marker-token"),
+            Some("test-marker-token")
+        ));
+    }
+
+    #[tokio::test]
+    async fn proxy_rejects_malformed_auth_names_and_strips_whitespace_padded_proxy_headers() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream_listener.local_addr().unwrap().port();
+
+        let echo_task = tokio::spawn(async move {
+            let (mut sock, _) = upstream_listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req_str = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                req_str.len(),
+                req_str
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let policy = EgressPolicy {
+            mode: EgressMode::Allowlist,
+            allowed_domains: vec!["127.0.0.1".into()],
+            deny_raw_ips: true,
+            ..Default::default()
+        };
+        let proxy = start_egress_proxy_for_test(
+            policy,
+            ProxySecretStore::default(),
+            Some("test-marker-token".into()),
+        )
+        .await
+        .unwrap();
+
+        // 1. Space before colon in Proxy-Authorization must be rejected with 407.
+        let mut c1 = TcpStream::connect(proxy.addr).await.unwrap();
+        let req1 = format!(
+            "GET http://127.0.0.1:{upstream_port}/probe HTTP/1.1\r\nHost: 127.0.0.1:{upstream_port}\r\nProxy-Authorization : Bearer test-marker-token\r\nConnection: close\r\n\r\n"
+        );
+        c1.write_all(req1.as_bytes()).await.unwrap();
+        let mut resp1 = String::new();
+        c1.read_to_string(&mut resp1).await.unwrap();
+        assert!(
+            resp1.starts_with("HTTP/1.1 407"),
+            "space before colon must fail with 407, got: {resp1}"
+        );
+
+        // 2. Leading whitespace before Proxy-Authorization must be rejected with 407.
+        let mut c2 = TcpStream::connect(proxy.addr).await.unwrap();
+        let req2 = format!(
+            "GET http://127.0.0.1:{upstream_port}/probe HTTP/1.1\r\nHost: 127.0.0.1:{upstream_port}\r\n Proxy-Authorization: Bearer test-marker-token\r\nConnection: close\r\n\r\n"
+        );
+        c2.write_all(req2.as_bytes()).await.unwrap();
+        let mut resp2 = String::new();
+        c2.read_to_string(&mut resp2).await.unwrap();
+        assert!(
+            resp2.starts_with("HTTP/1.1 407"),
+            "leading space must fail with 407, got: {resp2}"
+        );
+
+        // 3. Valid Proxy-Authorization alongside whitespace-padded Proxy-Authorization and
+        //    Proxy-Connection headers must succeed without leaking any proxy header upstream.
+        let mut c3 = TcpStream::connect(proxy.addr).await.unwrap();
+        let req3 = format!(
+            "GET http://127.0.0.1:{upstream_port}/probe HTTP/1.1\r\nHost: 127.0.0.1:{upstream_port}\r\nProxy-Authorization: Bearer test-marker-token\r\nProxy-Authorization : Bearer leaked-trailing-token\r\n Proxy-Authorization: Bearer leaked-leading-token\r\nProxy-Connection : keep-alive\r\n Proxy-Connection: keep-alive\r\nConnection: close\r\n\r\n"
+        );
+        c3.write_all(req3.as_bytes()).await.unwrap();
+        let mut resp3 = String::new();
+        c3.read_to_string(&mut resp3).await.unwrap();
+        assert!(
+            resp3.starts_with("HTTP/1.1 200 OK"),
+            "valid auth request must succeed, got: {resp3}"
+        );
+        let resp3_lower = resp3.to_ascii_lowercase();
+        assert!(
+            !resp3_lower.contains("proxy-authorization"),
+            "Proxy-Authorization leaked upstream: {resp3}"
+        );
+        assert!(
+            !resp3_lower.contains("proxy-connection"),
+            "Proxy-Connection leaked upstream: {resp3}"
+        );
+        assert!(
+            !resp3.contains("test-marker-token")
+                && !resp3.contains("leaked-trailing-token")
+                && !resp3.contains("leaked-leading-token"),
+            "proxy auth token leaked upstream: {resp3}"
+        );
+
+        let _ = echo_task.await;
         proxy.shutdown();
     }
 }
