@@ -432,7 +432,7 @@
                         {@const stepDuration = formatDuration(step.started_at, step.completed_at)}
                         <li class="flex items-center gap-2 rounded-md px-1.5 py-1 text-micro {step.outcome === 'failed' ? 'bg-danger/10 text-danger' : 'text-textMuted'}">
                           {@render outcomeIcon(step.outcome)}
-                          <span class="font-mono text-textMuted/80 shrink-0">{step.number}.</span>
+                          <span class="font-mono text-faint shrink-0">{step.number}.</span>
                           <span class="min-w-0 flex-1 truncate {step.outcome === 'failed' ? 'font-medium text-danger' : 'text-textPrimary/90'}">{step.name}</span>
                           {#if stepDuration}
                             <span class="font-mono text-textMuted shrink-0">{stepDuration}</span>
@@ -581,7 +581,7 @@
                 {:else}
                   {#each visibleLogLines as line (line.lineNumber)}
                     <div class="flex gap-3 rounded px-1.5 py-0.5 {line.matched ? 'bg-accent/20 text-textPrimary' : 'text-textPrimary/90'}">
-                      <span class="w-10 shrink-0 select-none text-right text-textMuted/70">{line.lineNumber}</span>
+                      <span class="w-10 shrink-0 select-none text-right text-faint">{line.lineNumber}</span>
                       <span class="min-w-0 flex-1 whitespace-pre-wrap break-all">{line.text}</span>
                     </div>
                   {/each}
