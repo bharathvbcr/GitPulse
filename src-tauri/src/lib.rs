@@ -889,6 +889,7 @@ pub fn run() {
             cmd_create_capability_grant,
             cmd_revoke_capability_grant,
             cmd_list_capability_grants,
+            cmd_active_org_policy_summary,
             cmd_spend_summary,
             cmd_spend_breakers_save,
             cmd_ai_status,

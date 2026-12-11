@@ -41,6 +41,10 @@ pub const REMOTE_CONFIG_FILE: &str = "remote-control.json";
 pub const REMOTE_APPROVAL_STATE_FILE: &str = "remote-approval.state";
 
 const ORG_BUNDLE_DOMAIN: &[u8] = b"gitpulse-enterprise-policy/v1\0";
+const POLICY_BUNDLE_V2_DOMAIN: &str = "gitpulse-policy-bundle/v1\0";
+const POLICY_BUNDLES_FILE: &str = "policy-bundles.json";
+const POLICY_BUNDLE_STATE_FILE: &str = "policy-bundle-state.json";
+const MAX_POLICY_BUNDLE_BYTES: u64 = 128 * 1024;
 const CLOCK_SKEW_SECS: i64 = 300;
 const MAX_ORG_BUNDLE_TTL_SECS: i64 = 365 * 24 * 3600;
 
@@ -202,6 +206,277 @@ impl OrgPolicyBundle {
     }
 }
 
+/// Optional remote-control policy section unifying Waylode Primary's
+/// `OrgPolicyBundle` controls with Labs' `PolicyBundleSpec` (v2 schema).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PolicyBundleRemoteControls {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
+    #[serde(default)]
+    pub remote_approval: RemoteApprovalPolicy,
+    #[serde(default)]
+    pub allow_pty_input: bool,
+}
+
+/// Unified v2 policy bundle specification shared across Waylode Labs,
+/// Waylode Primary, and Manvi.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyBundleSpec {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    #[serde(default)]
+    pub allowed_commands: Vec<String>,
+    #[serde(default)]
+    pub forbidden_changes: Vec<String>,
+    #[serde(default)]
+    pub sample_commands: Vec<String>,
+    #[serde(default)]
+    pub sample_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_controls: Option<PolicyBundleRemoteControls>,
+}
+
+/// Signed unified v2 org policy bundle envelope using canonical
+/// `gitpulse-policy-bundle/v1\0` Ed25519 signing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedPolicyBundleV2 {
+    pub space_id: String,
+    pub version: i64,
+    pub bundle_json: String,
+    pub signature_b64: String,
+    pub signer_device_id: String,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+}
+
+impl SignedPolicyBundleV2 {
+    /// Canonical domain-separated signing message matching Labs and Manvi:
+    /// `"gitpulse-policy-bundle/v1\0" || space_id || "\0" || version || "\0" || sha256`.
+    pub fn signing_message(space_id: &str, version: i64, sha256_hex: &str) -> Vec<u8> {
+        format!("{POLICY_BUNDLE_V2_DOMAIN}{space_id}\0{version}\0{sha256_hex}").into_bytes()
+    }
+
+    /// Creates and signs a unified v2 policy bundle (used in tests and provisioning).
+    pub fn sign(
+        signing_key: &SigningKey,
+        space_id: impl Into<String>,
+        version: i64,
+        signer_device_id: impl Into<String>,
+        spec: &PolicyBundleSpec,
+    ) -> Result<Self, String> {
+        let space_id = space_id.into();
+        let signer_device_id = signer_device_id.into();
+        let bundle_json = serde_json::to_string(spec)
+            .map_err(|e| format!("failed to serialize unified v2 policy bundle: {e}"))?;
+        let sha256 = hex_encode_lower(&Sha256::digest(bundle_json.as_bytes()));
+        let msg = Self::signing_message(&space_id, version, &sha256);
+        let sig = signing_key.sign(&msg);
+        let signature_b64 = base64::engine::general_purpose::STANDARD.encode(sig.to_bytes());
+        Ok(Self {
+            space_id,
+            version,
+            bundle_json,
+            signature_b64,
+            signer_device_id,
+            sha256,
+            created_at: None,
+        })
+    }
+
+    /// Verifies digest, strict Ed25519 signature, and parses the inner `PolicyBundleSpec`.
+    pub fn verify(&self, pinned_org_key: &VerifyingKey) -> Result<PolicyBundleSpec, String> {
+        if self.space_id.trim().is_empty() || self.space_id.len() > 128 {
+            return Err("unified policy bundle has invalid space_id".into());
+        }
+        if self.signer_device_id.trim().is_empty() || self.signer_device_id.len() > 128 {
+            return Err("unified policy bundle has invalid signer_device_id".into());
+        }
+        if self.version <= 0 {
+            return Err("unified policy bundle version must be positive".into());
+        }
+        if self.bundle_json.is_empty() || self.bundle_json.len() as u64 > MAX_POLICY_BUNDLE_BYTES {
+            return Err("unified policy bundle payload is empty or exceeds size limit".into());
+        }
+        let computed_sha = hex_encode_lower(&Sha256::digest(self.bundle_json.as_bytes()));
+        if !computed_sha.eq_ignore_ascii_case(self.sha256.trim()) {
+            return Err("unified policy bundle sha256 digest mismatch".into());
+        }
+        let sig_bytes = base64::engine::general_purpose::STANDARD
+            .decode(self.signature_b64.trim())
+            .map_err(|e| format!("unified policy bundle signature is not valid base64: {e}"))?;
+        let sig_arr: [u8; 64] = sig_bytes
+            .try_into()
+            .map_err(|_| "unified policy bundle signature must be exactly 64 bytes".to_string())?;
+        let signature = Signature::from_bytes(&sig_arr);
+        let msg = Self::signing_message(&self.space_id, self.version, &computed_sha);
+        pinned_org_key
+            .verify_strict(&msg, &signature)
+            .map_err(|_| {
+                "unified policy bundle Ed25519 signature verification failed".to_string()
+            })?;
+        let spec: PolicyBundleSpec = serde_json::from_str(&self.bundle_json)
+            .map_err(|e| format!("unified policy bundle JSON is malformed: {e}"))?;
+        if spec.id.trim().is_empty()
+            || spec.name.trim().is_empty()
+            || spec.version.trim().is_empty()
+        {
+            return Err(
+                "unified policy bundle spec requires non-empty id, name, and version".into(),
+            );
+        }
+        Ok(spec)
+    }
+}
+
+/// Compatibility adapter supporting both unified v2 policy bundles and legacy
+/// `gitpulse-enterprise-policy/v1\0` offline files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParsedOrgPolicyBundle {
+    V2(SignedPolicyBundleV2),
+    Legacy(OrgPolicyBundle),
+}
+
+/// Parses either a unified v2 [`SignedPolicyBundleV2`] or a legacy offline
+/// [`OrgPolicyBundle`] (`gitpulse-enterprise-policy/v1\0`) from JSON bytes.
+pub fn parse_org_policy_bundle_json(raw: &[u8]) -> Result<ParsedOrgPolicyBundle, String> {
+    if raw.len() as u64 > MAX_POLICY_BUNDLE_BYTES {
+        return Err("org policy bundle exceeds size cap".into());
+    }
+    let val: serde_json::Value = serde_json::from_slice(raw)
+        .map_err(|e| format!("malformed org policy bundle JSON: {e}"))?;
+    if val.get("bundle_json").is_some() && val.get("signature_b64").is_some() {
+        let v2: SignedPolicyBundleV2 = serde_json::from_value(val)
+            .map_err(|e| format!("invalid unified v2 policy bundle: {e}"))?;
+        return Ok(ParsedOrgPolicyBundle::V2(v2));
+    }
+    if val.get("sig_ed25519_b64").is_some() && val.get("org_id").is_some() {
+        let legacy: OrgPolicyBundle = serde_json::from_value(val)
+            .map_err(|e| format!("invalid legacy offline org policy bundle: {e}"))?;
+        return Ok(ParsedOrgPolicyBundle::Legacy(legacy));
+    }
+    Err(
+        "unrecognized org policy bundle format (expected unified v2 or legacy offline bundle)"
+            .into(),
+    )
+}
+
+/// Read-only summary of the active org policy bundle surfaced in Primary UI
+/// (`PolicyActivity.svelte`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveOrgPolicySummary {
+    pub bundle_id: String,
+    pub name: String,
+    pub version: String,
+    pub signer_fingerprint: String,
+    pub source: String,
+    pub allowed_commands: Vec<String>,
+    pub forbidden_changes: Vec<String>,
+    pub allowed_commands_count: usize,
+    pub forbidden_changes_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_controls: Option<PolicyBundleRemoteControls>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StoredPolicyBundleFile {
+    #[serde(default)]
+    active: Option<PolicyBundleSpec>,
+}
+
+/// Reads the active org policy bundle summary from `config_dir` (checking
+/// `policy-bundles.json` first, then `remote-control.json` v2/legacy bundles).
+pub fn load_active_org_policy_summary(config_dir: &Path) -> Option<ActiveOrgPolicySummary> {
+    let bundles_path = config_dir.join(POLICY_BUNDLES_FILE);
+    if let Ok(bytes) = std::fs::read(&bundles_path) {
+        if (bytes.len() as u64) <= MAX_POLICY_BUNDLE_BYTES {
+            if let Ok(parsed) = serde_json::from_slice::<StoredPolicyBundleFile>(&bytes) {
+                if let Some(spec) = parsed.active {
+                    let digest = serde_json::to_vec(&spec)
+                        .ok()
+                        .map(|enc| hex_encode_lower(&Sha256::digest(&enc)))
+                        .unwrap_or_default();
+                    let state_fp = std::fs::read(config_dir.join(POLICY_BUNDLE_STATE_FILE))
+                        .ok()
+                        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                        .and_then(|v| {
+                            v.get("spaces")
+                                .and_then(|s| s.as_object())
+                                .and_then(|map| map.values().next())
+                                .and_then(|rec| rec.get("sha256"))
+                                .and_then(|s| s.as_str())
+                                .map(ToString::to_string)
+                        });
+                    return Some(ActiveOrgPolicySummary {
+                        bundle_id: spec.id,
+                        name: spec.name,
+                        version: spec.version,
+                        signer_fingerprint: state_fp.unwrap_or(digest),
+                        source: "unified_v2".into(),
+                        allowed_commands_count: spec.allowed_commands.len(),
+                        forbidden_changes_count: spec.forbidden_changes.len(),
+                        allowed_commands: spec.allowed_commands,
+                        forbidden_changes: spec.forbidden_changes,
+                        remote_controls: spec.remote_controls,
+                    });
+                }
+            }
+        }
+    }
+
+    let cfg = RemoteControlConfig::load_from_dir(config_dir).ok()?;
+    if let Some(v2) = cfg.org_policy_bundle_v2 {
+        if let Ok(spec) = serde_json::from_str::<PolicyBundleSpec>(&v2.bundle_json) {
+            return Some(ActiveOrgPolicySummary {
+                bundle_id: spec.id,
+                name: spec.name,
+                version: format!("v{} ({})", v2.version, spec.version),
+                signer_fingerprint: if !v2.sha256.is_empty() {
+                    v2.sha256
+                } else {
+                    v2.signer_device_id
+                },
+                source: "unified_v2".into(),
+                allowed_commands_count: spec.allowed_commands.len(),
+                forbidden_changes_count: spec.forbidden_changes.len(),
+                allowed_commands: spec.allowed_commands,
+                forbidden_changes: spec.forbidden_changes,
+                remote_controls: spec.remote_controls,
+            });
+        }
+    }
+    if let Some(legacy) = cfg.org_policy_bundle {
+        return Some(ActiveOrgPolicySummary {
+            bundle_id: legacy.org_id.clone(),
+            name: format!("{} (legacy offline)", legacy.org_id),
+            version: "v1-offline".into(),
+            signer_fingerprint: legacy.key_id,
+            source: "legacy_offline".into(),
+            allowed_commands: Vec::new(),
+            forbidden_changes: Vec::new(),
+            allowed_commands_count: 0,
+            forbidden_changes_count: 0,
+            remote_controls: Some(PolicyBundleRemoteControls {
+                relay_url: legacy.relay_url,
+                remote_approval: legacy.remote_approval,
+                allow_pty_input: legacy.allow_pty_input,
+            }),
+        });
+    }
+    None
+}
+
+fn hex_encode_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
 pub const REMOTE_CONFIG_SCHEMA_VERSION: u32 = 1;
 const MAX_REMOTE_CONFIG_BYTES: u64 = 1024 * 1024;
 
@@ -227,6 +502,10 @@ pub struct RemoteControlConfig {
     pub keychain_access_group: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub org_policy_bundle: Option<OrgPolicyBundle>,
+    /// Unified v2 org-signed policy bundle (optional; preferred over legacy
+    /// `org_policy_bundle` when present).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_policy_bundle_v2: Option<SignedPolicyBundleV2>,
     /// Optional workspace roots whose `.devmap/workspace.json` files are read
     /// dynamically by `wayloded --relay`.
     #[serde(default)]
@@ -251,6 +530,7 @@ impl Default for RemoteControlConfig {
             pty_input_entitled: false,
             keychain_access_group: default_keychain_access_group(),
             org_policy_bundle: None,
+            org_policy_bundle_v2: None,
             workspace_roots: Vec::new(),
             allow_insecure_loopback: false,
         }
@@ -402,7 +682,27 @@ pub fn evaluate_relay_gate(
         .unwrap_or_else(|| DEFAULT_CLOUD_RELAY_URL.to_string());
 
     if cfg.tier == Tier::Enterprise {
-        if let Some(bundle) = &cfg.org_policy_bundle {
+        if let Some(bundle_v2) = &cfg.org_policy_bundle_v2 {
+            let org_key = pinned_org_key.ok_or_else(|| {
+                RelayGateError::InvalidEnterpriseBundle(
+                    "unified v2 policy bundle present but no pinned org verifying key was supplied"
+                        .into(),
+                )
+            })?;
+            let spec = bundle_v2
+                .verify(org_key)
+                .map_err(RelayGateError::InvalidEnterpriseBundle)?;
+            org_id = Some(bundle_v2.space_id.clone());
+            if let Some(rc) = spec.remote_controls {
+                remote_approval_policy = rc.remote_approval;
+                pty_input_entitled = cfg.pty_input_entitled && rc.allow_pty_input;
+                if let Some(bundle_url) = rc.relay_url {
+                    if !bundle_url.trim().is_empty() {
+                        relay_url = bundle_url;
+                    }
+                }
+            }
+        } else if let Some(bundle) = &cfg.org_policy_bundle {
             let org_key = pinned_org_key.ok_or_else(|| {
                 RelayGateError::InvalidEnterpriseBundle(
                     "enterprise policy bundle present but no pinned org verifying key was supplied"

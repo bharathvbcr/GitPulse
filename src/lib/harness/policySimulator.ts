@@ -49,6 +49,31 @@ export interface CreateCapabilityGrantInput {
   grantedBy?: string | null;
 }
 
+export type RemoteApprovalPolicy = "allow" | "step_up" | "deny";
+
+export interface PolicyBundleRemoteControls {
+  relay_url?: string;
+  remote_approval: RemoteApprovalPolicy;
+  allow_pty_input: boolean;
+}
+
+export interface ActiveOrgPolicySummary {
+  bundle_id: string;
+  name: string;
+  version: string;
+  signer_fingerprint: string;
+  source: string;
+  allowed_commands: string[];
+  forbidden_changes: string[];
+  allowed_commands_count: number;
+  forbidden_changes_count: number;
+  remote_controls?: PolicyBundleRemoteControls;
+}
+
+export async function getActiveOrgPolicySummary(): Promise<ActiveOrgPolicySummary | null> {
+  return invoke<ActiveOrgPolicySummary | null>("cmd_active_org_policy_summary");
+}
+
 /**
  * Evaluates `command` in dry-run mode against Manvi policy + active scoped
  * capability grants + sandbox profile eligibility.

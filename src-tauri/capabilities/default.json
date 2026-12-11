@@ -457,6 +457,7 @@
     "allow-cmd-create-capability-grant",
     "allow-cmd-revoke-capability-grant",
     "allow-cmd-list-capability-grants",
+    "allow-cmd-active-org-policy-summary",
     "allow-cmd-forge-discover",
     "allow-cmd-forge-load-context",
     "allow-cmd-forge-post-note",

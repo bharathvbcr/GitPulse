@@ -35,6 +35,17 @@ describe("PolicyActivity rendering", () => {
     expect(body).toContain("Agent activity (0)");
     expect(body).toContain("Activity history status");
     expect(body).toContain("No activity rows are currently available.");
+    expect(body).toContain('data-testid="policy-active-org-bundle"');
+    expect(body).toContain("Active org policy bundle");
+  });
+
+  it("wires active org bundle name, version, signer fingerprint, and rule counts", () => {
+    expect(source).toContain('data-testid="policy-org-bundle-name"');
+    expect(source).toContain('data-testid="policy-org-bundle-version"');
+    expect(source).toContain('data-testid="policy-org-bundle-fingerprint"');
+    expect(source).toContain('data-testid="policy-org-bundle-counts"');
+    expect(source).toContain('data-testid="policy-org-bundle-rules-viewer"');
+    expect(source).toContain("getActiveOrgPolicySummary");
   });
 
   it("anchors the card for deep links and takes focus with the scroll", () => {

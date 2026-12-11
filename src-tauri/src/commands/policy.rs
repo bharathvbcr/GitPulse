@@ -347,6 +347,21 @@ pub async fn cmd_list_capability_grants(
     .await
 }
 
+/// Returns a read-only summary of the active org policy bundle (unified v2 or
+/// legacy offline) for display in `PolicyActivity.svelte`.
+#[tauri::command(async)]
+pub async fn cmd_active_org_policy_summary(
+) -> Result<Option<crate::remote::config::ActiveOrgPolicySummary>, IpcError> {
+    off_thread(|| {
+        let dir = crate::insights::spend::effective_config_dir();
+        Ok::<_, CommandError>(
+            dir.as_deref()
+                .and_then(crate::remote::config::load_active_org_policy_summary),
+        )
+    })
+    .await
+}
+
 #[cfg(test)]
 mod policy_command_tests {
     use crate::procguard::LockedSpawn;

@@ -10,9 +10,11 @@ use super::codex_app_server::{
     CodexApprovalPolicy, CodexError, CodexLaunchConfig, CodexSandboxMode,
 };
 use super::config::{
-    acquire_relay_lock, discover_trusted_repositories, evaluate_relay_gate, relay_running,
-    KeychainStatus, OrgPolicyBundle, RelayGateError, RemoteApprovalPolicy, RemoteControlConfig,
-    Tier, DEFAULT_CLOUD_RELAY_URL, EXIT_CODE_FREE_OR_DISABLED,
+    acquire_relay_lock, discover_trusted_repositories, evaluate_relay_gate,
+    load_active_org_policy_summary, parse_org_policy_bundle_json, relay_running, KeychainStatus,
+    OrgPolicyBundle, ParsedOrgPolicyBundle, PolicyBundleRemoteControls, PolicyBundleSpec,
+    RelayGateError, RemoteApprovalPolicy, RemoteControlConfig, SignedPolicyBundleV2, Tier,
+    DEFAULT_CLOUD_RELAY_URL, EXIT_CODE_FREE_OR_DISABLED,
 };
 use super::manvi_tickets::{
     compute_manvi_action_sha256, ManviDecisionOutcome, ManviMobileDecision, ManviTicketBridge,
@@ -535,6 +537,86 @@ fn an_org_policy_bundle_signed_by_a_weak_key_is_refused() {
         bundle.verify(&weak, now).is_err(),
         "a small-order key must not verify a bundle"
     );
+}
+
+#[test]
+fn unified_v2_and_legacy_org_policy_bundles_parse_verify_and_gate_relay() {
+    let now = now_secs();
+    let org_sk = SigningKey::from_bytes(&[0x55; 32]);
+    let org_vk = org_sk.verifying_key();
+
+    let v2_spec = PolicyBundleSpec {
+        id: "ent-unified-1".into(),
+        name: "Enterprise Unified".into(),
+        version: "2.0.0".into(),
+        allowed_commands: vec!["git status".into(), "cargo test*".into()],
+        forbidden_changes: vec![".env*".into(), "infra/prod/**".into()],
+        sample_commands: vec!["git status".into()],
+        sample_paths: vec!["src/main.rs".into()],
+        remote_controls: Some(PolicyBundleRemoteControls {
+            relay_url: Some("wss://relay.acme.internal".into()),
+            remote_approval: RemoteApprovalPolicy::StepUp,
+            allow_pty_input: false,
+        }),
+    };
+    let signed_v2 =
+        SignedPolicyBundleV2::sign(&org_sk, "sp_acme", 3, "dev_admin_1", &v2_spec).unwrap();
+
+    // Compatibility adapter parses both unified v2 and legacy offline bundles.
+    let v2_bytes = serde_json::to_vec(&signed_v2).unwrap();
+    assert!(matches!(
+        parse_org_policy_bundle_json(&v2_bytes).unwrap(),
+        ParsedOrgPolicyBundle::V2(_)
+    ));
+
+    let legacy = OrgPolicyBundle::sign(
+        &org_sk,
+        "acme-corp",
+        Some("wss://relay.acme.internal".into()),
+        RemoteApprovalPolicy::Deny,
+        false,
+        now - 60,
+        now + 86_400,
+        "org-key-2026",
+    );
+    let legacy_bytes = serde_json::to_vec(&legacy).unwrap();
+    assert!(matches!(
+        parse_org_policy_bundle_json(&legacy_bytes).unwrap(),
+        ParsedOrgPolicyBundle::Legacy(_)
+    ));
+
+    // Tampered v2 bundle fails closed.
+    let mut tampered_v2 = signed_v2.clone();
+    tampered_v2.version = 4;
+    assert!(tampered_v2.verify(&org_vk).is_err());
+
+    // evaluate_relay_gate accepts verified unified v2 bundle and applies remote_controls.
+    let cfg = RemoteControlConfig {
+        tier: Tier::Enterprise,
+        remote_control_enabled: true,
+        pty_input_entitled: true,
+        org_policy_bundle_v2: Some(signed_v2.clone()),
+        ..RemoteControlConfig::default()
+    };
+    let eff = evaluate_relay_gate(&cfg, Some(&org_vk), now).expect("v2 relay gate passes");
+    assert_eq!(eff.relay_url, "wss://relay.acme.internal");
+    assert_eq!(eff.remote_approval_policy, RemoteApprovalPolicy::StepUp);
+    assert!(
+        !eff.pty_input_entitled,
+        "allow_pty_input=false must narrow local entitlement"
+    );
+    assert_eq!(eff.org_id.as_deref(), Some("sp_acme"));
+
+    // ActiveOrgPolicySummary loads cleanly from policy-bundles.json.
+    let dir = tempfile::tempdir().unwrap();
+    let stored = json!({ "active": v2_spec });
+    std::fs::write(dir.path().join("policy-bundles.json"), stored.to_string()).unwrap();
+    let summary = load_active_org_policy_summary(dir.path()).expect("summary present");
+    assert_eq!(summary.name, "Enterprise Unified");
+    assert_eq!(summary.version, "2.0.0");
+    assert_eq!(summary.allowed_commands_count, 2);
+    assert_eq!(summary.forbidden_changes_count, 2);
+    assert_eq!(summary.source, "unified_v2");
 }
 
 #[test]
