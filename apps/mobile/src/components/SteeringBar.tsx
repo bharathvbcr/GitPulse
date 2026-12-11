@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { Pressable, StyleSheet, Text, TextInput, View } from "react-native";
+import { NotConnectedError } from "../client/ControlPlaneClient";
 import type {
   SessionSnapshot,
   SteeringConfirmResp,
@@ -18,16 +19,18 @@ function makeRequestId(): string {
  * `Queued (next turn)` + 2h TTL alerts for idle Antigravity sessions.
  */
 export function SteeringBar({ session }: { session: SessionSnapshot }) {
-  const { previewSteering, launchNativeSteeringConfirmSheet } = useControlPlane();
+  const { state, previewSteering, launchNativeSteeringConfirmSheet } = useControlPlane();
   const [draft, setDraft] = useState("");
   const [preview, setPreview] = useState<SteeringPreviewResp | null>(null);
   const [receipt, setReceipt] = useState<SteeringConfirmResp | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
+  const isConnected = state.connectionState === "connected";
+
   const handlePreview = async () => {
     const trimmed = draft.trim();
-    if (!trimmed) return;
+    if (!trimmed || !isConnected) return;
     setBusy(true);
     setError(null);
     setReceipt(null);
@@ -39,7 +42,13 @@ export function SteeringBar({ session }: { session: SessionSnapshot }) {
       });
       setPreview(resp);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(
+        e instanceof NotConnectedError
+          ? "Not sent: relay is disconnected."
+          : e instanceof Error
+            ? e.message
+            : String(e),
+      );
     } finally {
       setBusy(false);
     }
@@ -47,6 +56,10 @@ export function SteeringBar({ session }: { session: SessionSnapshot }) {
 
   const handleConfirm = async () => {
     if (!preview) return;
+    if (!isConnected) {
+      setError("Not sent: relay is disconnected.");
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
@@ -69,7 +82,13 @@ export function SteeringBar({ session }: { session: SessionSnapshot }) {
         }
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(
+        e instanceof NotConnectedError
+          ? "Not sent: relay is disconnected."
+          : e instanceof Error
+            ? e.message
+            : String(e),
+      );
     } finally {
       setBusy(false);
     }
@@ -92,9 +111,9 @@ export function SteeringBar({ session }: { session: SessionSnapshot }) {
 
       {!preview ? (
         <Pressable
-          style={[styles.primaryBtn, (!draft.trim() || busy) && styles.disabled]}
+          style={[styles.primaryBtn, (!draft.trim() || busy || !isConnected) && styles.disabled]}
           onPress={handlePreview}
-          disabled={!draft.trim() || busy}
+          disabled={!draft.trim() || busy || !isConnected}
         >
           <Text style={styles.btnText}>
             {busy ? "Checking route..." : "Step 1: Preview Delivery Route"}
@@ -119,7 +138,11 @@ export function SteeringBar({ session }: { session: SessionSnapshot }) {
             <Pressable style={styles.cancelBtn} onPress={() => setPreview(null)} disabled={busy}>
               <Text style={styles.btnText}>Edit</Text>
             </Pressable>
-            <Pressable style={styles.confirmBtn} onPress={handleConfirm} disabled={busy}>
+            <Pressable
+              style={[styles.confirmBtn, (busy || !isConnected) && styles.disabled]}
+              onPress={handleConfirm}
+              disabled={busy || !isConnected}
+            >
               <Text style={styles.btnText}>
                 {busy ? "Signing..." : "Step 2: Biometric Sign & Send"}
               </Text>
@@ -128,6 +151,9 @@ export function SteeringBar({ session }: { session: SessionSnapshot }) {
         </View>
       )}
 
+      {!isConnected && !error && (
+        <Text style={styles.error}>Not sent: relay is disconnected.</Text>
+      )}
       {receipt && (
         <View style={styles.receipt}>
           <Text style={styles.receiptText}>

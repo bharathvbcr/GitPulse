@@ -3,6 +3,7 @@ import { useLocalSearchParams, useRouter } from "expo-router";
 import { BlastRadiusCard } from "@/components/BlastRadiusCard";
 import { CapabilityBadge } from "@/components/CapabilityBadge";
 import { DiffHunkList } from "@/components/DiffHunkList";
+import { OfflineStatusStrip } from "@/components/OfflineStatusStrip";
 import { SteeringBar } from "@/components/SteeringBar";
 import { SubagentTree } from "@/components/SubagentTree";
 import { deriveCapabilityBadges } from "@/protocol/types";
@@ -19,9 +20,15 @@ export default function SessionDetailScreen() {
 
   if (!session) {
     return (
-      <View style={styles.emptyWrap}>
-        <Text style={styles.emptyTitle}>Session Not Found</Text>
-        <Text style={styles.emptyBody}>Session `{decodedKey}` is no longer active.</Text>
+      <View style={styles.screen}>
+        <OfflineStatusStrip
+          connectionState={state.connectionState}
+          lastSyncedAtMs={state.lastSyncedAtMs}
+        />
+        <View style={styles.emptyWrap}>
+          <Text style={styles.emptyTitle}>Session Not Found</Text>
+          <Text style={styles.emptyBody}>Session `{decodedKey}` is no longer active.</Text>
+        </View>
       </View>
     );
   }
@@ -32,7 +39,12 @@ export default function SessionDetailScreen() {
   );
 
   return (
-    <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
+    <View style={styles.screen}>
+      <OfflineStatusStrip
+        connectionState={state.connectionState}
+        lastSyncedAtMs={state.lastSyncedAtMs}
+      />
+      <ScrollView style={styles.scroll} contentContainerStyle={styles.content}>
       <View style={styles.headerCard}>
         <View style={styles.rowBetween}>
           <Text style={styles.repoLabel}>{session.repo_label}</Text>
@@ -97,12 +109,14 @@ export default function SessionDetailScreen() {
       </View>
 
       <SteeringBar session={session} />
-    </ScrollView>
+      </ScrollView>
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: colors.bg },
+  scroll: { flex: 1 },
   content: { padding: spacing.lg, paddingBottom: 48 },
   emptyWrap: { flex: 1, backgroundColor: colors.bg, justifyContent: "center", padding: spacing.xl },
   emptyTitle: { color: colors.text, fontSize: 18, fontWeight: "800" },
