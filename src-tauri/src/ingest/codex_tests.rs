@@ -58,6 +58,8 @@ fn session_meta(thread: &str, cwd: &str) -> String {
 }
 
 /// A `custom_tool_call` named `exec`, whose input is the given script.
+/// Omits `call_id` so synthetic fixtures without output lines emit immediately;
+/// tests exercising output correlation build calls with an explicit `call_id`.
 fn exec(second: u32, script: &str) -> String {
     envelope(
         second,
@@ -66,7 +68,6 @@ fn exec(second: u32, script: &str) -> String {
             "type": "custom_tool_call",
             "id": format!("ctc_{second}"),
             "status": "completed",
-            "call_id": format!("call_{second}"),
             "name": "exec",
             "input": script,
         }),
@@ -74,7 +75,8 @@ fn exec(second: u32, script: &str) -> String {
 }
 
 /// A command, as the ordinary Codex CLI writes it: a `function_call` whose
-/// `arguments` are a JSON string.
+/// `arguments` are a JSON string. Omits `call_id` for fixtures that do not
+/// include paired `function_call_output` lines.
 fn run(second: u32, cmd: &str, workdir: &str) -> String {
     envelope(
         second,
@@ -82,7 +84,6 @@ fn run(second: u32, cmd: &str, workdir: &str) -> String {
         serde_json::json!({
             "type": "function_call",
             "name": "exec_command",
-            "call_id": format!("call_{second}"),
             "arguments": serde_json::json!({
                 "cmd": cmd, "workdir": workdir, "yield_time_ms": 1000
             }).to_string(),
@@ -90,7 +91,8 @@ fn run(second: u32, cmd: &str, workdir: &str) -> String {
     )
 }
 
-/// A freeform patch, as the ordinary Codex CLI writes it.
+/// A freeform patch, as the ordinary Codex CLI writes it. Omits `call_id` for
+/// fixtures that do not include paired `custom_tool_call_output` lines.
 fn patch(second: u32, header: &str) -> String {
     envelope(
         second,
@@ -98,7 +100,6 @@ fn patch(second: u32, header: &str) -> String {
         serde_json::json!({
             "type": "custom_tool_call",
             "name": "apply_patch",
-            "call_id": format!("call_{second}"),
             "input": format!("*** Begin Patch\n{header}\n+x\n*** End Patch"),
         }),
     )
@@ -715,7 +716,7 @@ fn the_ordinary_codex_tool_call_shapes_are_read() {
             serde_json::json!({ "type": "custom_tool_call", "name": "apply_patch", "call_id": "d",
                 "input": format!("*** Begin Patch\n*** Update File: src/p.rs\n@@\n-a\n+b\n*** Add File: {repo}/n.rs\n+x\n*** End Patch") }),
         ),
-        // Tools that change nothing, and a function call's output.
+        // Tools that change nothing, and the paired outputs for calls a..d.
         call(
             5,
             serde_json::json!({ "type": "function_call", "name": "wait", "arguments": "{}", "call_id": "e" }),
@@ -723,6 +724,21 @@ fn the_ordinary_codex_tool_call_shapes_are_read() {
         call(
             6,
             serde_json::json!({ "type": "function_call_output", "call_id": "a", "output": "ok" }),
+        ),
+        call(
+            7,
+            serde_json::json!({ "type": "function_call_output", "call_id": "b",
+                "output": "Exit code: 0\nWall time: 0.1 seconds\nOutput:\n" }),
+        ),
+        call(
+            8,
+            serde_json::json!({ "type": "function_call_output", "call_id": "c",
+                "output": r#"{"output":"","metadata":{"exit_code":0}}"# }),
+        ),
+        call(
+            9,
+            serde_json::json!({ "type": "custom_tool_call_output", "call_id": "d",
+                "output": "Success. Updated the following files:\nM src/p.rs\n" }),
         ),
     ];
     write_lines(&rollout_path(codex.path(), "THREAD-5"), &lines);
@@ -766,8 +782,18 @@ fn a_relative_workdir_attributes_to_the_turns_directory() {
             ),
             call(
                 2,
+                serde_json::json!({ "type": "function_call_output", "call_id": "a",
+                    "output": "Process exited with code 0\nOutput:\n" }),
+            ),
+            call(
+                3,
                 serde_json::json!({ "type": "function_call", "name": "exec_command", "call_id": "b",
                     "arguments": serde_json::json!({ "cmd": "pwd", "workdir": w1 }).to_string() }),
+            ),
+            call(
+                4,
+                serde_json::json!({ "type": "function_call_output", "call_id": "b",
+                    "output": "Process exited with code 0\nOutput:\n" }),
             ),
         ],
     );
@@ -870,6 +896,222 @@ fn the_codex_root_is_the_override_then_codex_home_then_the_home_directory() {
         default.starts_with(crate::test_support::env::hermetic::root()),
         "{default:?} is outside the hermetic root"
     );
+}
+
+#[test]
+fn paired_codex_outputs_record_result_duration_background_and_trusted_cwd() {
+    let repo_dir = tempfile::tempdir().unwrap();
+    let repo = repo_dir.path().to_str().unwrap();
+    let codex = tempfile::tempdir().unwrap();
+    let empty_claude = tempfile::tempdir().unwrap();
+    let lines = vec![
+        session_meta("THREAD-OUT", repo),
+        // 1. Successful exec_command (exit code 0).
+        call(
+            1,
+            serde_json::json!({
+                "type": "function_call", "name": "exec_command", "call_id": "c_ok",
+                "arguments": serde_json::json!({ "cmd": "git commit -m ok", "workdir": repo }).to_string(),
+            }),
+        ),
+        call(
+            4,
+            serde_json::json!({
+                "type": "function_call_output", "call_id": "c_ok",
+                "output": "Chunk ID: 1\nWall time: 3.0 seconds\nProcess exited with code 0\nOutput:\n[main 123] ok\n",
+            }),
+        ),
+        // 2. Failing shell call (non-zero exit code in JSON metadata).
+        call(
+            5,
+            serde_json::json!({
+                "type": "function_call", "name": "shell", "call_id": "c_err",
+                "arguments": serde_json::json!({ "command": ["bash", "-lc", "git commit -m fail"], "workdir": repo }).to_string(),
+            }),
+        ),
+        call(
+            7,
+            serde_json::json!({
+                "type": "function_call_output", "call_id": "c_err",
+                "output": r#"{"output":"hook failed","metadata":{"exit_code":1}}"#,
+            }),
+        ),
+        // 3. Yielded / backgrounded exec_command without an exit code.
+        call(
+            8,
+            serde_json::json!({
+                "type": "function_call", "name": "exec_command", "call_id": "c_bg",
+                "arguments": serde_json::json!({ "cmd": "sleep 60", "workdir": repo }).to_string(),
+            }),
+        ),
+        call(
+            9,
+            serde_json::json!({
+                "type": "function_call_output", "call_id": "c_bg",
+                "output": "Chunk ID: 2\nWall time: 1.0 seconds\nProcess running with session ID 77\nOutput:\n",
+            }),
+        ),
+        // 4. Unrecognized output shape fails closed (Unobserved).
+        call(
+            10,
+            serde_json::json!({
+                "type": "local_shell_call", "call_id": "c_unk", "status": "completed",
+                "action": { "type": "exec", "command": ["git", "status"], "working_directory": repo },
+            }),
+        ),
+        call(
+            12,
+            serde_json::json!({
+                "type": "function_call_output", "call_id": "c_unk",
+                "output": "ok",
+            }),
+        ),
+    ];
+    write_lines(&rollout_path(codex.path(), "THREAD-OUT"), &lines);
+
+    let out = with_roots(Some(empty_claude.path()), Some(codex.path()), || {
+        ingest_transcripts(repo)
+    });
+    assert_eq!((out.recorded, out.skipped_lines), (4, 0), "{out:?}");
+
+    let by_cmd: std::collections::HashMap<String, ledger::LedgerEvent> = rows(repo)
+        .into_iter()
+        .map(|e| (e.object.clone().unwrap_or_default(), e))
+        .collect();
+
+    let ok = &by_cmd["git commit -m ok"];
+    let ok_detail: serde_json::Value =
+        serde_json::from_str(ok.detail_json.as_deref().unwrap()).unwrap();
+    assert_eq!(ok.outcome, "ok");
+    assert_eq!(ok.duration_ms, Some(3_000));
+    assert_eq!(ok_detail["result"], "ok");
+    assert_eq!(ok_detail["tool_use_id"], "c_ok");
+    assert_eq!(ok_detail["cwd_trusted"], true);
+    assert_eq!(ok_detail["background"], false);
+
+    let err = &by_cmd["git commit -m fail"];
+    let err_detail: serde_json::Value =
+        serde_json::from_str(err.detail_json.as_deref().unwrap()).unwrap();
+    assert_eq!(err.outcome, "failed");
+    assert_eq!(err.duration_ms, Some(2_000));
+    assert_eq!(err_detail["result"], "error");
+    assert_eq!(err_detail["cwd_trusted"], true);
+    assert_eq!(err_detail["background"], false);
+
+    let bg = &by_cmd["sleep 60"];
+    let bg_detail: serde_json::Value =
+        serde_json::from_str(bg.detail_json.as_deref().unwrap()).unwrap();
+    assert_eq!(bg.outcome, "ok");
+    assert_eq!(bg.duration_ms, Some(1_000));
+    assert!(bg_detail.get("result").is_none(), "{bg_detail}");
+    assert_eq!(bg_detail["background"], true);
+    assert_eq!(bg_detail["cwd_trusted"], true);
+
+    let unk = &by_cmd["git status"];
+    let unk_detail: serde_json::Value =
+        serde_json::from_str(unk.detail_json.as_deref().unwrap()).unwrap();
+    assert_eq!(unk.outcome, "ok");
+    assert_eq!(unk.duration_ms, Some(2_000));
+    assert!(unk_detail.get("result").is_none(), "{unk_detail}");
+    assert_eq!(unk_detail["background"], false);
+    assert_eq!(unk_detail["cwd_trusted"], true);
+}
+
+#[test]
+fn codex_cursor_holds_pending_call_across_passes_until_output_arrives() {
+    let repo_dir = tempfile::tempdir().unwrap();
+    let repo = repo_dir.path().to_str().unwrap();
+    let codex = tempfile::tempdir().unwrap();
+    let empty_claude = tempfile::tempdir().unwrap();
+    let path = rollout_path(codex.path(), "THREAD-HOLD");
+    write_lines(
+        &path,
+        &[
+            session_meta("THREAD-HOLD", repo),
+            call(
+                1,
+                serde_json::json!({
+                    "type": "function_call", "name": "exec_command", "call_id": "hold_1",
+                    "arguments": serde_json::json!({ "cmd": "git commit -m held", "workdir": repo }).to_string(),
+                }),
+            ),
+        ],
+    );
+
+    let (first, second, third) = with_roots(Some(empty_claude.path()), Some(codex.path()), || {
+        let first = ingest_transcripts(repo);
+        // Output arrives before the next pass.
+        append_text(
+            &path,
+            &(call(
+                5,
+                serde_json::json!({
+                    "type": "function_call_output", "call_id": "hold_1",
+                    "output": "Process exited with code 0\nOutput:\n",
+                }),
+            ) + "\n"),
+        );
+        let second = ingest_transcripts(repo);
+        let third = ingest_transcripts(repo);
+        (first, second, third)
+    });
+
+    assert_eq!(
+        first.recorded, 0,
+        "call must stay held without output: {first:?}"
+    );
+    assert_eq!(
+        second.recorded, 1,
+        "call must emit once output arrives: {second:?}"
+    );
+    assert_eq!(third.recorded, 0, "no duplicate on third pass: {third:?}");
+    let all = rows(repo);
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].duration_ms, Some(4_000));
+    let detail: serde_json::Value =
+        serde_json::from_str(all[0].detail_json.as_deref().unwrap()).unwrap();
+    assert_eq!(detail["result"], "ok");
+    assert_eq!(detail["cwd_trusted"], true);
+}
+
+#[test]
+fn multi_command_code_mode_exec_shares_call_id_and_fails_closed() {
+    let repo_dir = tempfile::tempdir().unwrap();
+    let repo = repo_dir.path().to_str().unwrap();
+    let codex = tempfile::tempdir().unwrap();
+    let empty_claude = tempfile::tempdir().unwrap();
+    let lines = vec![
+        session_meta("THREAD-CM-OUT", repo),
+        call(
+            1,
+            serde_json::json!({
+                "type": "custom_tool_call", "name": "exec", "call_id": "cm_1",
+                "input": "await tools.exec_command({cmd:'git add .'}); await tools.exec_command({cmd:'git commit -m cm'})",
+            }),
+        ),
+        call(
+            4,
+            serde_json::json!({
+                "type": "custom_tool_call_output", "call_id": "cm_1",
+                "output": "Process exited with code 0\nOutput:\n",
+            }),
+        ),
+    ];
+    write_lines(&rollout_path(codex.path(), "THREAD-CM-OUT"), &lines);
+
+    let out = with_roots(Some(empty_claude.path()), Some(codex.path()), || {
+        ingest_transcripts(repo)
+    });
+    assert_eq!((out.recorded, out.skipped_lines), (2, 0), "{out:?}");
+    for row in rows(repo) {
+        let detail: serde_json::Value =
+            serde_json::from_str(row.detail_json.as_deref().unwrap()).unwrap();
+        assert_eq!(detail["cwd_trusted"], false, "{detail}");
+        assert!(
+            detail.get("result").is_none(),
+            "shared code-mode output must fail closed: {detail}"
+        );
+    }
 }
 
 mod adv2_w4l1;

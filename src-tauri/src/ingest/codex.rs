@@ -43,12 +43,13 @@
 //! extracted; prompts, reasoning and prose are never kept.
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
 use super::source::{Parsed, RecordParser, SourceRoot, SourceRoots, TranscriptSource};
-use super::transcript::ToolCall;
+use super::transcript::{CallResult, LineOrigin, ToolCall, PENDING_MAX_AGE_MS};
 
 mod js;
 
@@ -154,6 +155,19 @@ fn first_line_is_session_meta(path: &Path) -> bool {
         .is_ok_and(|head| head.kind.as_deref() == Some("session_meta") && head.payload.is_some())
 }
 
+/// The most calls waiting for their output at once. A call pushed out by a
+/// newer one is written unpaired, leaving its result unobserved.
+const MAX_PENDING: usize = 256;
+
+/// A call waiting for its `function_call_output` or `custom_tool_call_output`.
+struct Held {
+    call: ToolCall,
+    /// True when this call came from a multi-call or partially-unread code-mode
+    /// `exec` script sharing one `call_id`: one outer output cannot prove each
+    /// individual inner command succeeded, so the outcome fails closed.
+    shared_output: bool,
+}
+
 /// What a rollout's earlier lines said about the ones after them.
 #[derive(Default)]
 struct CodexParser {
@@ -163,6 +177,13 @@ struct CodexParser {
     /// A resume could not recover the context it needs (the rollout's start was
     /// not read in full), so no call after it can be placed.
     lost: bool,
+    /// Byte offset and content digest of the line currently being parsed.
+    line: Option<(u64, u64)>,
+    /// Calls with a `call_id` waiting for their output record, in arrival order.
+    pending: VecDeque<Held>,
+    /// Newest parsed event timestamp seen in this rollout (epoch ms), used to
+    /// expire pending calls past [`PENDING_MAX_AGE_MS`].
+    newest_ms: Option<u64>,
 }
 
 /// The envelope, read without building the payload.
@@ -191,7 +212,31 @@ const CALL_NEEDLES: [&str; 3] = [
     "\"local_shell_call\"",
 ];
 
+/// Payload `type`s of a `response_item` that carry a tool call's output.
+const OUTPUT_NEEDLES: [&str; 2] = ["\"function_call_output\"", "\"custom_tool_call_output\""];
+
 impl RecordParser for CodexParser {
+    fn locate(&mut self, offset: u64, digest: u64) {
+        self.line = Some((offset, digest));
+    }
+
+    fn held_from(&self) -> Option<u64> {
+        self.pending
+            .iter()
+            .filter_map(|held| held.call.origin.map(|o| o.offset))
+            .min()
+    }
+
+    fn finish(&mut self, give_up: bool) -> Parsed {
+        if !give_up {
+            return Parsed::nothing();
+        }
+        Parsed {
+            calls: self.pending.drain(..).map(|held| held.call).collect(),
+            skipped: 0,
+        }
+    }
+
     fn parse(&mut self, line: &str) -> Parsed {
         let Ok(head) = serde_json::from_str::<Head<'_>>(line) else {
             return Parsed::skipped();
@@ -199,37 +244,457 @@ impl RecordParser for CodexParser {
         let (Some(kind), Some(_)) = (head.kind.as_deref(), head.payload.as_ref()) else {
             return Parsed::skipped();
         };
-        match kind {
+        if !self.pending.is_empty() {
+            self.note_time(head.timestamp.as_deref());
+        }
+        let mut parsed = match kind {
             "session_meta" | "turn_context" => {
                 if let Some(record) = parse_value(line) {
                     self.note_context(kind, &record["payload"]);
-                    return Parsed::nothing();
+                    Parsed::nothing()
+                } else {
+                    Parsed::skipped()
                 }
-                Parsed::skipped()
             }
-            "response_item" => {
-                if !CALL_NEEDLES.iter().any(|needle| line.contains(needle)) {
-                    return Parsed::nothing();
-                }
-                let Some(record) = parse_value(line) else {
-                    return Parsed::skipped();
-                };
-                self.calls_in(&record["payload"], head.timestamp.as_deref())
-            }
+            "response_item" => self.response_item(line, head.timestamp.as_deref()),
             "token_usage_record" => {
-                let Some(record) = parse_value(line) else {
-                    return Parsed::skipped();
-                };
-                self.usage_in(&record["payload"], head.timestamp.as_deref())
+                if let Some(record) = parse_value(line) {
+                    self.usage_in(&record["payload"], head.timestamp.as_deref())
+                } else {
+                    Parsed::skipped()
+                }
             }
             other if INERT.contains(&other) => Parsed::nothing(),
             _ => Parsed::skipped(),
+        };
+        if !self.pending.is_empty() {
+            parsed.calls.extend(self.expire());
         }
+        parsed
     }
 }
 
 fn parse_value(line: &str) -> Option<serde_json::Value> {
     serde_json::from_str(line).ok()
+}
+
+/// Minimal view of a `response_item` envelope used to check `payload.type`
+/// without allocating or retaining a potentially multi-megabyte `output`.
+#[derive(Deserialize)]
+struct PayloadKindEnvelope<'a> {
+    #[serde(borrow)]
+    payload: Option<PayloadKindOnly<'a>>,
+}
+
+#[derive(Deserialize)]
+struct PayloadKindOnly<'a> {
+    #[serde(borrow, rename = "type")]
+    kind: Option<Cow<'a, str>>,
+}
+
+/// Streaming view of a `function_call_output` or `custom_tool_call_output`
+/// envelope. Borrows `call_id` and classifies `output` on the fly without
+/// retaining raw output text in memory.
+#[derive(Deserialize)]
+struct OutputEnvelope<'a> {
+    #[serde(borrow)]
+    payload: Option<OutputPayload<'a>>,
+}
+
+#[derive(Deserialize)]
+struct OutputPayload<'a> {
+    #[serde(borrow, rename = "type")]
+    kind: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    call_id: Option<Cow<'a, str>>,
+    is_error: Option<bool>,
+    #[serde(default)]
+    output: OutputOutcome,
+}
+
+/// Outcome classified from a Codex tool output payload without retaining the
+/// raw output text.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct OutputOutcome {
+    /// Exit status observed in structured metadata or Codex output headers.
+    result: CallResult,
+    /// True when the shell call yielded/backgrounded (e.g. `Process running
+    /// with session ID ...` or timed out) rather than exiting cleanly.
+    background: bool,
+    /// True when `custom_tool_call_output` for `apply_patch` reported
+    /// `"Success."` (never used to mark a `Bash` call succeeded).
+    patch_success: bool,
+}
+
+impl OutputOutcome {
+    fn from_exit_code(code: i64) -> Self {
+        Self {
+            result: if code == 0 {
+                CallResult::Succeeded
+            } else {
+                CallResult::Errored
+            },
+            background: false,
+            patch_success: false,
+        }
+    }
+
+    fn merge(self, other: Self) -> Self {
+        let background = self.background || other.background;
+        let patch_success = self.patch_success || other.patch_success;
+        let result = if background {
+            CallResult::Unobserved
+        } else {
+            match (self.result, other.result) {
+                (CallResult::Errored, _) | (_, CallResult::Errored) => CallResult::Errored,
+                (CallResult::Succeeded, CallResult::Unobserved)
+                | (CallResult::Unobserved, CallResult::Succeeded)
+                | (CallResult::Succeeded, CallResult::Succeeded) => CallResult::Succeeded,
+                (CallResult::Unobserved, CallResult::Unobserved) => CallResult::Unobserved,
+            }
+        };
+        Self {
+            result,
+            background,
+            patch_success,
+        }
+    }
+}
+
+/// Maximum number of header lines inspected before `Output:` when classifying
+/// plain-text Codex shell outputs, so command stdout cannot spoof exit codes.
+const MAX_OUTPUT_HEADER_LINES: usize = 16;
+
+/// Classifies a Codex tool output string without allocating or retaining it.
+fn classify_output_str(text: &str) -> OutputOutcome {
+    let trimmed = text.trim_start();
+    if trimmed.is_empty() {
+        return OutputOutcome::default();
+    }
+    // Structured JSON stringified into `output` (older `shell` / `local_shell_call`
+    // and some `apply_patch` outputs).
+    if trimmed.starts_with('{') {
+        if let Ok(parsed) = serde_json::from_str::<OutputObject>(trimmed) {
+            return parsed.into_outcome();
+        }
+    }
+    if trimmed.starts_with("Success.") || trimmed.starts_with("Success\n") {
+        return OutputOutcome {
+            result: CallResult::Unobserved,
+            background: false,
+            patch_success: true,
+        };
+    }
+    if trimmed.starts_with("exec_command failed:")
+        || trimmed.starts_with("apply_patch verification failed:")
+    {
+        return OutputOutcome {
+            result: CallResult::Errored,
+            background: false,
+            patch_success: false,
+        };
+    }
+
+    let mut outcome = OutputOutcome::default();
+    for line in trimmed.lines().take(MAX_OUTPUT_HEADER_LINES) {
+        let line = line.trim();
+        if line == "Output:" || line.starts_with("Output:") {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix("Process exited with code ") {
+            if let Ok(code) = rest.trim().parse::<i64>() {
+                return OutputOutcome::from_exit_code(code);
+            }
+        }
+        if let Some(rest) = line.strip_prefix("Exit code:") {
+            if let Ok(code) = rest.trim().parse::<i64>() {
+                return OutputOutcome::from_exit_code(code);
+            }
+        }
+        if line.starts_with("Process running with session ID ") {
+            outcome.background = true;
+            outcome.result = CallResult::Unobserved;
+            return outcome;
+        }
+        let lower_timeout = line.len() <= 160
+            && (contains_ascii_ci(line, "command timed out")
+                || contains_ascii_ci(line, "timed out after"));
+        if lower_timeout {
+            outcome.background = true;
+            outcome.result = CallResult::Unobserved;
+            return outcome;
+        }
+    }
+    outcome
+}
+
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let haystack = haystack.as_bytes();
+    let needle = needle.as_bytes();
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+/// Streaming deserializer for JSON-object Codex tool outputs:
+/// `{"output": "...", "metadata": {"exit_code": 0, ...}}` or
+/// `{"exit_code": 0, "is_error": false, ...}`.
+#[derive(Default)]
+struct OutputObject {
+    exit_code: Option<i64>,
+    is_error: bool,
+    has_session_id: bool,
+    nested: OutputOutcome,
+}
+
+impl OutputObject {
+    fn into_outcome(self) -> OutputOutcome {
+        if self.is_error {
+            return OutputOutcome {
+                result: CallResult::Errored,
+                background: false,
+                patch_success: false,
+            };
+        }
+        if let Some(code) = self.exit_code {
+            return OutputOutcome::from_exit_code(code);
+        }
+        if self.has_session_id {
+            return OutputOutcome {
+                result: CallResult::Unobserved,
+                background: true,
+                patch_success: false,
+            };
+        }
+        self.nested
+    }
+}
+
+#[derive(Default)]
+struct OutputMetadata {
+    exit_code: Option<i64>,
+    has_session_id: bool,
+}
+
+impl<'de> Deserialize<'de> for OutputMetadata {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct MetaVisitor;
+        impl<'de> serde::de::Visitor<'de> for MetaVisitor {
+            type Value = OutputMetadata;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("tool output metadata")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut meta = OutputMetadata::default();
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "exit_code" => {
+                            meta.exit_code = map.next_value::<Option<i64>>().unwrap_or(None);
+                        }
+                        "session_id" => {
+                            let present =
+                                map.next_value::<Option<serde::de::IgnoredAny>>()?.is_some();
+                            meta.has_session_id |= present;
+                        }
+                        _ => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(meta)
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OutputMetadata::default())
+            }
+        }
+        deserializer.deserialize_any(MetaVisitor)
+    }
+}
+
+impl<'de> Deserialize<'de> for OutputObject {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjVisitor;
+        impl<'de> serde::de::Visitor<'de> for ObjVisitor {
+            type Value = OutputObject;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a tool output object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut obj = OutputObject::default();
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "exit_code" => {
+                            obj.exit_code = map.next_value::<Option<i64>>().unwrap_or(None);
+                        }
+                        "metadata" => {
+                            let meta = map.next_value::<OutputMetadata>()?;
+                            if obj.exit_code.is_none() {
+                                obj.exit_code = meta.exit_code;
+                            }
+                            obj.has_session_id |= meta.has_session_id;
+                        }
+                        "is_error" => {
+                            obj.is_error |= map.next_value::<Option<bool>>()?.unwrap_or(false);
+                        }
+                        "error" => {
+                            let err = map.next_value::<Option<NonEmptyError>>()?;
+                            obj.is_error |= err.is_some_and(|e| e.0);
+                        }
+                        "session_id" => {
+                            let present =
+                                map.next_value::<Option<serde::de::IgnoredAny>>()?.is_some();
+                            obj.has_session_id |= present;
+                        }
+                        "output" | "text" => {
+                            let nested = map.next_value::<OutputOutcome>()?;
+                            obj.nested = obj.nested.merge(nested);
+                        }
+                        _ => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(obj)
+            }
+        }
+        deserializer.deserialize_map(ObjVisitor)
+    }
+}
+
+/// True if an `"error"` JSON field holds a non-empty string, `true`, or an object.
+struct NonEmptyError(bool);
+
+impl<'de> Deserialize<'de> for NonEmptyError {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ErrVisitor;
+        impl<'de> serde::de::Visitor<'de> for ErrVisitor {
+            type Value = NonEmptyError;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an error field")
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(NonEmptyError(v))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(NonEmptyError(!v.trim().is_empty()))
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(NonEmptyError(false))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut any = false;
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {
+                    any = true;
+                }
+                Ok(NonEmptyError(any))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut any = false;
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                    any = true;
+                }
+                Ok(NonEmptyError(any))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(NonEmptyError(v != 0))
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(NonEmptyError(v != 0))
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(NonEmptyError(v != 0.0))
+            }
+        }
+        deserializer.deserialize_any(ErrVisitor)
+    }
+}
+
+impl<'de> Deserialize<'de> for OutputOutcome {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct OutcomeVisitor;
+        impl<'de> serde::de::Visitor<'de> for OutcomeVisitor {
+            type Value = OutputOutcome;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a Codex tool output")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Self::Value, E> {
+                Ok(classify_output_str(text))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut out = OutputOutcome::default();
+                while let Some(item) = seq.next_element::<OutputOutcome>()? {
+                    out = out.merge(item);
+                }
+                Ok(out)
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let obj =
+                    OutputObject::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Ok(obj.into_outcome())
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OutputOutcome::default())
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OutputOutcome::default())
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(OutputOutcome::default())
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(OutputOutcome::default())
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OutputOutcome::default())
+            }
+        }
+        deserializer.deserialize_any(OutcomeVisitor)
+    }
 }
 
 impl CodexParser {
@@ -357,7 +822,158 @@ impl CodexParser {
         }
     }
 
-    fn calls_in(&self, payload: &serde_json::Value, timestamp: Option<&str>) -> Parsed {
+    fn response_item(&mut self, line: &str, timestamp: Option<&str>) -> Parsed {
+        let has_call = CALL_NEEDLES.iter().any(|needle| line.contains(needle));
+        let has_output = OUTPUT_NEEDLES.iter().any(|needle| line.contains(needle));
+        if !has_call && !has_output {
+            return Parsed::nothing();
+        }
+        if has_output {
+            if self.pending.is_empty() {
+                if !has_call {
+                    return Parsed::nothing();
+                }
+                // Check payload.type without materializing a potentially huge `output`.
+                if let Ok(kind_env) = serde_json::from_str::<PayloadKindEnvelope<'_>>(line) {
+                    if matches!(
+                        kind_env.payload.as_ref().and_then(|p| p.kind.as_deref()),
+                        Some("function_call_output" | "custom_tool_call_output")
+                    ) {
+                        return Parsed::nothing();
+                    }
+                }
+            } else if let Ok(env) = serde_json::from_str::<OutputEnvelope<'_>>(line) {
+                if let Some(payload) = env.payload {
+                    if matches!(
+                        payload.kind.as_deref(),
+                        Some("function_call_output" | "custom_tool_call_output")
+                    ) {
+                        return self.output_in(payload, timestamp);
+                    }
+                }
+            }
+        }
+        if !has_call {
+            return Parsed::nothing();
+        }
+        let Some(record) = parse_value(line) else {
+            return Parsed::skipped();
+        };
+        self.calls_in(&record["payload"], timestamp)
+    }
+
+    fn output_in(&mut self, payload: OutputPayload<'_>, timestamp: Option<&str>) -> Parsed {
+        let Some(call_id) = payload.call_id.as_deref().filter(|id| !id.is_empty()) else {
+            return Parsed::nothing();
+        };
+        let is_custom = payload.kind.as_deref() == Some("custom_tool_call_output");
+        let at_ms = timestamp.and_then(crate::ledger::ids::parse_event_time);
+        if let Some(at) = at_ms {
+            self.newest_ms = Some(self.newest_ms.map_or(at, |newest| newest.max(at)));
+        }
+
+        // Drain every pending call that shares `call_id` (a multi-command
+        // code-mode `exec` or multi-file `apply_patch` produces several rows
+        // under one `call_id`), keeping arrival order.
+        let mut matched = Vec::new();
+        let mut i = 0;
+        while i < self.pending.len() {
+            if self.pending[i].call.tool_use_id.as_deref() == Some(call_id) {
+                if let Some(held) = self.pending.remove(i) {
+                    matched.push(held);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        if matched.is_empty() {
+            return Parsed::nothing();
+        }
+
+        let mut outcome = payload.output;
+        if payload.is_error == Some(true) {
+            outcome.result = CallResult::Errored;
+            outcome.background = false;
+        }
+        let multiple_bash = matched.iter().filter(|h| h.call.tool == "Bash").count() > 1;
+
+        let mut out = Vec::with_capacity(matched.len());
+        for Held {
+            mut call,
+            shared_output,
+        } in matched
+        {
+            call.duration_ms = at_ms
+                .zip(crate::ledger::ids::parse_event_time(&call.ts_utc))
+                .and_then(|(done, began)| {
+                    done.checked_sub(began)
+                        .and_then(|span| i64::try_from(span).ok())
+                });
+            if call.tool == "Bash" {
+                call.background |= outcome.background;
+                if shared_output || multiple_bash || call.background {
+                    // One outer output cannot prove each individual inner
+                    // command succeeded, and a yielded/backgrounded call has
+                    // not exited: fail closed.
+                    call.result = CallResult::Unobserved;
+                } else {
+                    call.result = outcome.result;
+                }
+            } else {
+                // `Edit` (`apply_patch`): an atomic patch succeeds or fails as
+                // a whole; code-mode `shared_output` still fails closed.
+                call.result = if shared_output {
+                    CallResult::Unobserved
+                } else if outcome.result != CallResult::Unobserved {
+                    outcome.result
+                } else if is_custom && outcome.patch_success {
+                    CallResult::Succeeded
+                } else {
+                    CallResult::Unobserved
+                };
+            }
+            out.push(call);
+        }
+        Parsed {
+            calls: out,
+            skipped: 0,
+        }
+    }
+
+    fn origin(&self, ordinal: usize) -> Option<LineOrigin> {
+        self.line.map(|(offset, digest)| LineOrigin {
+            offset,
+            ordinal,
+            digest,
+        })
+    }
+
+    fn note_time(&mut self, ts: Option<&str>) {
+        if let Some(at) = ts.and_then(crate::ledger::ids::parse_event_time) {
+            self.newest_ms = Some(self.newest_ms.map_or(at, |newest| newest.max(at)));
+        }
+    }
+
+    /// Pending calls whose timestamp is too far behind the newest record to be
+    /// waiting for an output any longer, plus any past [`MAX_PENDING`].
+    fn expire(&mut self) -> Vec<ToolCall> {
+        let mut out = Vec::new();
+        while self.pending.len() > MAX_PENDING {
+            out.extend(self.pending.pop_front().map(|held| held.call));
+        }
+        if let Some(newest) = self.newest_ms {
+            let aged = |held: &Held| {
+                crate::ledger::ids::parse_event_time(&held.call.ts_utc)
+                    .is_some_and(|at| newest.saturating_sub(at) > PENDING_MAX_AGE_MS)
+            };
+            while self.pending.front().is_some_and(aged) {
+                out.extend(self.pending.pop_front().map(|held| held.call));
+            }
+        }
+        out
+    }
+
+    fn calls_in(&mut self, payload: &serde_json::Value, timestamp: Option<&str>) -> Parsed {
         let Some(found) = scan_payload(payload) else {
             return Parsed::nothing();
         };
@@ -379,18 +995,33 @@ impl CodexParser {
                 i64::try_from(found.commands.len() + found.patched.len()).unwrap_or(i64::MAX);
             return parsed;
         };
-        let call =
-            |tool: &str, cwd: &str, file_path: Option<String>, command: Option<String>| ToolCall {
-                session_id: self.thread.clone(),
-                ts_utc: ts_utc.to_string(),
-                version: self.version.clone(),
-                cwd: cwd.to_string(),
-                git_branch: None,
-                tool: tool.to_string(),
-                file_path,
-                command,
-                ..ToolCall::default()
-            };
+        self.note_time(Some(ts_utc));
+        let call_id = payload["call_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(str::to_string);
+        let total = found.commands.len() + found.patched.len();
+        let shared_output = found.code_mode && (total > 1 || found.unread > 0);
+        let thread = self.thread.clone();
+        let version = self.version.clone();
+        let make_call = |tool: &str,
+                         cwd: &str,
+                         file_path: Option<String>,
+                         command: Option<String>,
+                         cwd_trusted: bool| ToolCall {
+            session_id: thread.clone(),
+            ts_utc: ts_utc.to_string(),
+            version: version.clone(),
+            cwd: cwd.to_string(),
+            git_branch: None,
+            tool: tool.to_string(),
+            file_path,
+            command,
+            tool_use_id: call_id.clone(),
+            cwd_trusted,
+            ..ToolCall::default()
+        };
+        let mut built = Vec::with_capacity(total);
         for command in found.commands {
             // A relative workdir is relative to the turn's directory.
             let cwd = match command.workdir {
@@ -398,9 +1029,19 @@ impl CodexParser {
                 Some(dir) => format!("{}/{dir}", self.cwd.trim_end_matches('/')),
                 None => self.cwd.clone(),
             };
-            parsed
-                .calls
-                .push(call("Bash", &cwd, None, Some(command.cmd)));
+            // Codex runs each single-command shell call in its explicit or
+            // turn-level `cwd` rather than a persistent `cd` shell.
+            let cwd_trusted = found.single_shell
+                && !self.lost
+                && !cwd.is_empty()
+                && super::transcript::is_absolute_text(&cwd);
+            built.push(make_call(
+                "Bash",
+                &cwd,
+                None,
+                Some(command.cmd),
+                cwd_trusted,
+            ));
         }
         for path in found.patched {
             let absolute = if super::transcript::is_absolute_text(&path) {
@@ -408,9 +1049,18 @@ impl CodexParser {
             } else {
                 format!("{}/{path}", self.cwd.trim_end_matches('/'))
             };
-            parsed
-                .calls
-                .push(call("Edit", &self.cwd, Some(absolute), None));
+            built.push(make_call("Edit", &self.cwd, Some(absolute), None, false));
+        }
+        for (ordinal, mut call) in built.into_iter().enumerate() {
+            call.origin = self.origin(ordinal);
+            if call.tool_use_id.is_some() && call.origin.is_some() {
+                self.pending.push_back(Held {
+                    call,
+                    shared_output,
+                });
+            } else {
+                parsed.calls.push(call);
+            }
         }
         parsed
     }
@@ -443,6 +1093,7 @@ fn scan_payload(payload: &serde_json::Value) -> Option<Scanned> {
     let one = |command: Option<Command>| match command {
         Some(command) => Scanned {
             commands: vec![command],
+            single_shell: true,
             ..Scanned::default()
         },
         None => unread(),
@@ -458,6 +1109,8 @@ fn scan_payload(payload: &serde_json::Value) -> Option<Scanned> {
                     commands: program.commands,
                     patched: program.patched,
                     unread: program.skips.len(),
+                    single_shell: false,
+                    code_mode: true,
                 }
             }
             None => unread(),
@@ -543,6 +1196,11 @@ struct Scanned {
     patched: Vec<String>,
     /// Calls this build did not read, each counted once in `skipped_lines`.
     unread: usize,
+    /// True for single-command shell tools (`exec_command`, `shell`,
+    /// `local_shell_call`) whose directory is directly validated.
+    single_shell: bool,
+    /// True for code-mode `exec` JavaScript programs.
+    code_mode: bool,
 }
 
 #[derive(Debug)]
@@ -672,5 +1330,100 @@ mod tests {
             assert!(parsed.calls.is_empty(), "{bad}");
             assert_eq!(parsed.skipped, 1, "{bad}");
         }
+    }
+
+    #[test]
+    fn output_classifier_handles_codex_shapes_and_resists_stdout_spoofing() {
+        // Unified exec exit code 0 and non-zero.
+        let ok = classify_output_str(
+            "Chunk ID: 123\nWall time: 0.12 seconds\nProcess exited with code 0\nOutput:\nhi\n",
+        );
+        assert_eq!(ok.result, CallResult::Succeeded);
+        assert!(!ok.background);
+
+        let err = classify_output_str(
+            "Chunk ID: 123\nWall time: 0.12 seconds\nProcess exited with code 1\nOutput:\nProcess exited with code 0\n",
+        );
+        assert_eq!(err.result, CallResult::Errored);
+        assert!(!err.background);
+
+        // `Exit code: N` header shape.
+        assert_eq!(
+            classify_output_str("Exit code: 0\nWall time: 0.1 seconds\nOutput:\n").result,
+            CallResult::Succeeded
+        );
+        assert_eq!(
+            classify_output_str("Exit code: 128\nWall time: 0.1 seconds\nOutput:\n").result,
+            CallResult::Errored
+        );
+
+        // Stdout after `Output:` must not spoof exit code 0.
+        let spoof = classify_output_str("Output:\nProcess exited with code 0\n");
+        assert_eq!(spoof.result, CallResult::Unobserved);
+        assert!(!spoof.background);
+
+        // Yielded / backgrounded shell process without exit code.
+        let yielded = classify_output_str(
+            "Chunk ID: 123\nWall time: 1.0 seconds\nProcess running with session ID 42\nOutput:\nProcess exited with code 0\n",
+        );
+        assert_eq!(yielded.result, CallResult::Unobserved);
+        assert!(yielded.background);
+
+        // JSON-stringified output with metadata.exit_code.
+        let json_ok =
+            classify_output_str(r#"{"output":"done","metadata":{"exit_code":0,"duration":0.2}}"#);
+        assert_eq!(json_ok.result, CallResult::Succeeded);
+        let json_err = classify_output_str(r#"{"output":"fail","metadata":{"exit_code":2}}"#);
+        assert_eq!(json_err.result, CallResult::Errored);
+
+        // Unrecognized bare text fails closed.
+        let bare = classify_output_str("ok");
+        assert_eq!(bare.result, CallResult::Unobserved);
+        assert!(!bare.background);
+    }
+
+    #[test]
+    fn parser_correlates_pending_calls_and_expires_past_max_age() {
+        let mut parser = started();
+        parser.locate(100, 0x1111);
+        let call_line = r#"{"timestamp":"2026-09-01T12:00:01.000Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"call_1","arguments":"{\"cmd\":\"git status\",\"workdir\":\"/repo\"}"}}"#;
+        let first = parser.parse(call_line);
+        assert!(first.calls.is_empty(), "held waiting for output");
+        assert_eq!(parser.held_from(), Some(100));
+
+        // Output arrives 2.5s later with exit code 0.
+        parser.locate(250, 0x2222);
+        let out_line = r#"{"timestamp":"2026-09-01T12:00:03.500Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_1","output":"Chunk ID: 1\nWall time: 2.5 seconds\nProcess exited with code 0\nOutput:\n"}}"#;
+        let second = parser.parse(out_line);
+        assert_eq!(second.calls.len(), 1);
+        let c = &second.calls[0];
+        assert_eq!(c.result, CallResult::Succeeded);
+        assert_eq!(c.duration_ms, Some(2_500));
+        assert!(c.cwd_trusted);
+        assert!(!c.background);
+        assert_eq!(c.tool_use_id.as_deref(), Some("call_1"));
+        assert_eq!(
+            c.origin,
+            Some(LineOrigin {
+                offset: 100,
+                ordinal: 0,
+                digest: 0x1111,
+            })
+        );
+        assert_eq!(parser.held_from(), None);
+
+        // Unpaired call expires once a record arrives past PENDING_MAX_AGE_MS.
+        parser.locate(400, 0x3333);
+        let held = parser.parse(call_line);
+        assert!(held.calls.is_empty());
+        assert_eq!(parser.held_from(), Some(400));
+
+        parser.locate(500, 0x4444);
+        let later = r#"{"timestamp":"2026-09-01T12:20:00.000Z","type":"event_msg","payload":{"type":"task_started"}}"#;
+        let expired = parser.parse(later);
+        assert_eq!(expired.calls.len(), 1);
+        assert_eq!(expired.calls[0].result, CallResult::Unobserved);
+        assert_eq!(expired.calls[0].duration_ms, None);
+        assert_eq!(parser.held_from(), None);
     }
 }

@@ -3242,3 +3242,210 @@ fn w9w_a_plain_commit_in_a_windows_worktree_is_proved_to_run_there() {
         Target::Unknown
     );
 }
+
+/// Helper that ingests a synthetic Codex rollout into `repo` with hermetic
+/// transcript roots, then links `commit`.
+fn ingest_codex_rollout(repo: &str, thread: &str, lines: &[String]) {
+    let claude = tempfile::tempdir().unwrap();
+    let codex = tempfile::tempdir().unwrap();
+    let path = codex
+        .path()
+        .join("2026")
+        .join("09")
+        .join("01")
+        .join(format!("rollout-2026-09-01T12-00-00-{thread}.jsonl"));
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+    let serial = crate::test_support::env::env_serial();
+    let _env = crate::test_support::env::bind_env(&serial)
+        .set("GITPULSE_TRANSCRIPT_ROOT", claude.path())
+        .set("GITPULSE_CODEX_TRANSCRIPT_ROOT", codex.path());
+    let out = crate::ingest::ingest_transcripts(repo);
+    assert_eq!(out.error, "", "{out:?}");
+}
+
+fn codex_env(at_ms: u64, kind: &str, payload: serde_json::Value) -> String {
+    serde_json::json!({
+        "timestamp": ids::iso8601_utc(at_ms),
+        "type": kind,
+        "payload": payload,
+    })
+    .to_string()
+}
+
+#[test]
+fn a_codex_git_commit_with_paired_exit_zero_output_is_attributed_as_inferred() {
+    let (_dir, repo) = repo_dir();
+    let at = t0();
+    let call_at = at - 3 * SEC;
+    let done_at = at + 2 * SEC;
+    let lines = vec![
+        codex_env(
+            call_at - SEC,
+            "session_meta",
+            serde_json::json!({ "id": "CODEX-1", "cwd": repo, "cli_version": "0.149.1" }),
+        ),
+        codex_env(
+            call_at,
+            "response_item",
+            serde_json::json!({
+                "type": "function_call",
+                "name": "exec_command",
+                "call_id": "call_commit_1",
+                "arguments": serde_json::json!({ "cmd": "git commit -m 'codex fix'", "workdir": repo }).to_string(),
+            }),
+        ),
+        codex_env(
+            done_at,
+            "response_item",
+            serde_json::json!({
+                "type": "function_call_output",
+                "call_id": "call_commit_1",
+                "output": "Chunk ID: 1\nWall time: 5.0 seconds\nProcess exited with code 0\nOutput:\n[main abc123] codex fix\n",
+            }),
+        ),
+    ];
+    ingest_codex_rollout(&repo, "CODEX-1", &lines);
+    reflog_row(&repo, None, &sha(1), "commit", at);
+
+    let got = link(&repo, &sha(1));
+    assert_eq!(got.session_id.as_deref(), Some("CODEX-1"), "{got:?}");
+    assert_eq!(got.basis, basis::INFERRED, "{got:?}");
+    assert!(!got.ambiguous);
+    assert_eq!(got.command.as_deref(), Some("git commit -m 'codex fix'"));
+}
+
+#[test]
+fn codex_commit_attribution_fails_closed_when_outcome_duration_or_cwd_trust_is_missing() {
+    let at = t0();
+    let call_at = at - 3 * SEC;
+    let done_at = at + 2 * SEC;
+
+    // 1. Unrecognized output (missing exit status) -> COMMAND_OUTCOME_UNKNOWN.
+    {
+        let (_dir, repo) = repo_dir();
+        let lines = vec![
+            codex_env(
+                call_at - SEC,
+                "session_meta",
+                serde_json::json!({ "id": "CODEX-NO-EXIT", "cwd": repo, "cli_version": "0.149.1" }),
+            ),
+            codex_env(
+                call_at,
+                "response_item",
+                serde_json::json!({
+                    "type": "function_call", "name": "exec_command", "call_id": "c1",
+                    "arguments": serde_json::json!({ "cmd": "git commit -m x", "workdir": repo }).to_string(),
+                }),
+            ),
+            codex_env(
+                done_at,
+                "response_item",
+                serde_json::json!({ "type": "function_call_output", "call_id": "c1", "output": "ok" }),
+            ),
+        ];
+        ingest_codex_rollout(&repo, "CODEX-NO-EXIT", &lines);
+        reflog_row(&repo, None, &sha(2), "commit", at);
+        let got = link(&repo, &sha(2));
+        assert_eq!(got.session_id, None, "{got:?}");
+        assert_eq!(got.basis, basis::COMMAND_OUTCOME_UNKNOWN, "{got:?}");
+    }
+
+    // 2. Non-zero exit status -> not attributed.
+    {
+        let (_dir, repo) = repo_dir();
+        let lines = vec![
+            codex_env(
+                call_at - SEC,
+                "session_meta",
+                serde_json::json!({ "id": "CODEX-ERR", "cwd": repo, "cli_version": "0.149.1" }),
+            ),
+            codex_env(
+                call_at,
+                "response_item",
+                serde_json::json!({
+                    "type": "function_call", "name": "exec_command", "call_id": "c2",
+                    "arguments": serde_json::json!({ "cmd": "git commit -m x", "workdir": repo }).to_string(),
+                }),
+            ),
+            codex_env(
+                done_at,
+                "response_item",
+                serde_json::json!({
+                    "type": "function_call_output", "call_id": "c2",
+                    "output": "Process exited with code 1\nOutput:\n",
+                }),
+            ),
+        ];
+        ingest_codex_rollout(&repo, "CODEX-ERR", &lines);
+        reflog_row(&repo, None, &sha(3), "commit", at);
+        let got = link(&repo, &sha(3));
+        assert_eq!(got.session_id, None, "{got:?}");
+    }
+
+    // 3. Missing duration_ms (output timestamp before call timestamp) -> COMMAND_OUTCOME_UNKNOWN.
+    {
+        let (_dir, repo) = repo_dir();
+        let lines = vec![
+            codex_env(
+                call_at - SEC,
+                "session_meta",
+                serde_json::json!({ "id": "CODEX-NO-DUR", "cwd": repo, "cli_version": "0.149.1" }),
+            ),
+            codex_env(
+                call_at,
+                "response_item",
+                serde_json::json!({
+                    "type": "function_call", "name": "exec_command", "call_id": "c3",
+                    "arguments": serde_json::json!({ "cmd": "git commit -m x", "workdir": repo }).to_string(),
+                }),
+            ),
+            codex_env(
+                call_at - SEC,
+                "response_item",
+                serde_json::json!({
+                    "type": "function_call_output", "call_id": "c3",
+                    "output": "Process exited with code 0\nOutput:\n",
+                }),
+            ),
+        ];
+        ingest_codex_rollout(&repo, "CODEX-NO-DUR", &lines);
+        reflog_row(&repo, None, &sha(4), "commit", at);
+        let got = link(&repo, &sha(4));
+        assert_eq!(got.session_id, None, "{got:?}");
+        assert_eq!(got.basis, basis::COMMAND_OUTCOME_UNKNOWN, "{got:?}");
+    }
+
+    // 4. Untrusted cwd (code-mode exec script) -> fails closed.
+    {
+        let (_dir, repo) = repo_dir();
+        let lines = vec![
+            codex_env(
+                call_at - SEC,
+                "session_meta",
+                serde_json::json!({ "id": "CODEX-CM", "cwd": repo, "cli_version": "0.149.1" }),
+            ),
+            codex_env(
+                call_at,
+                "response_item",
+                serde_json::json!({
+                    "type": "custom_tool_call", "name": "exec", "call_id": "c4",
+                    "input": "await tools.exec_command({cmd:'git commit -m x'})",
+                }),
+            ),
+            codex_env(
+                done_at,
+                "response_item",
+                serde_json::json!({
+                    "type": "custom_tool_call_output", "call_id": "c4",
+                    "output": "Process exited with code 0\nOutput:\n",
+                }),
+            ),
+        ];
+        ingest_codex_rollout(&repo, "CODEX-CM", &lines);
+        reflog_row(&repo, None, &sha(5), "commit", at);
+        let got = link(&repo, &sha(5));
+        assert_eq!(got.session_id, None, "{got:?}");
+        assert_eq!(got.basis, basis::COMMAND_TARGET_UNKNOWN, "{got:?}");
+    }
+}
