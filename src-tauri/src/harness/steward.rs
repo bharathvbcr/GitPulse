@@ -2765,7 +2765,7 @@ fn run_critical_hygiene_pass_impl(
                     if seen_scratch_checkouts.insert(wt_path.clone()) {
                         scratch_checkouts.push(wt_path.clone());
                     }
-                    // Also inspect standard Cargo `target` / `.turbo` caches inside
+                    // Also inspect verified polyglot build caches inside
                     // unlocked, idle linked worktrees (`worktree:*`). `quiet_worktree`
                     // inside `collect_checkout_artifact_candidates` verifies zero
                     // using processes, clean status, and clear task leases.
@@ -3198,15 +3198,6 @@ fn collect_checkout_artifact_candidates(
             || artifact.bytes == 0
         {
             continue;
-        }
-        if is_linked_worktree {
-            let leaf = Path::new(&artifact.path)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or_default();
-            if !crate::engine::cow_clone::STANDARD_CACHE_DIRS.contains(&leaf) {
-                continue;
-            }
         }
         let full_artifact = Path::new(checkout_root).join(&artifact.path);
         if is_excluded(&full_artifact) {
@@ -8155,5 +8146,166 @@ Trailing note {done}."#;
         );
         assert_eq!(out.reclaimed_bytes, 0);
         assert!(backup.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_worktree_candidate_collection_offers_polyglot_caches_and_rejects_node_modules() {
+        let _serial = crate::storage::hygiene::tests::serial();
+        use crate::procguard::LockedSpawn;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base = crate::engine::process::canonicalize_plain(tmp.path()).unwrap();
+        let repo = base.join("poly-repo");
+        let wt = base.join("wt-poly");
+        fs::create_dir_all(&repo).unwrap();
+        for args in [
+            vec!["init", "-q", "-b", "main"],
+            vec!["config", "user.name", "Steward Test"],
+            vec!["config", "user.email", "steward@example.com"],
+        ] {
+            assert!(std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&repo)
+                .status_locked()
+                .unwrap()
+                .success());
+        }
+        fs::write(
+            repo.join(".gitignore"),
+            "/.next/\n/.vite/\n/.pytest_cache/\n/.mypy_cache/\n/.ruff_cache/\n/.gocache/\n/build/\n/cmake-build-debug/\n/node_modules/\n",
+        )
+        .unwrap();
+        fs::write(repo.join("package.json"), r#"{"name":"poly"}"#).unwrap();
+        fs::write(repo.join("build.gradle"), "plugins {}\n").unwrap();
+        fs::write(
+            repo.join("CMakeLists.txt"),
+            "cmake_minimum_required(VERSION 3.20)\n",
+        )
+        .unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["add", "."])
+            .current_dir(&repo)
+            .status_locked()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new("git")
+            .args(["commit", "-q", "-m", "init"])
+            .current_dir(&repo)
+            .status_locked()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new("git")
+            .args([
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "wt-poly-branch",
+                wt.to_str().unwrap(),
+                "HEAD",
+            ])
+            .current_dir(&repo)
+            .status_locked()
+            .unwrap()
+            .success());
+        crate::test_support::trust_repo(&repo);
+        crate::test_support::trust_repo(&wt);
+
+        let stamped = SystemTime::now() - Duration::from_secs(10 * 86_400);
+        let age_tree = |dir: &Path, files: &[&str]| {
+            for rel in files {
+                let p = dir.join(rel);
+                let _ = crate::test_support::set_modified(&p, stamped);
+            }
+            let _ = crate::test_support::set_modified(dir, stamped);
+        };
+
+        fs::create_dir_all(wt.join(".next")).unwrap();
+        fs::write(wt.join(".next/build.bin"), vec![b'a'; 1024]).unwrap();
+        age_tree(&wt.join(".next"), &["build.bin"]);
+
+        fs::create_dir_all(wt.join(".vite")).unwrap();
+        fs::write(wt.join(".vite/deps.bin"), vec![b'a'; 1024]).unwrap();
+        age_tree(&wt.join(".vite"), &["deps.bin"]);
+
+        for py in [".pytest_cache", ".mypy_cache", ".ruff_cache"] {
+            fs::create_dir_all(wt.join(py)).unwrap();
+            fs::write(
+                wt.join(py).join("CACHEDIR.TAG"),
+                "Signature: 8a477f597d28d172789f06886806bc55\n",
+            )
+            .unwrap();
+            age_tree(&wt.join(py), &["CACHEDIR.TAG"]);
+        }
+
+        fs::create_dir_all(wt.join(".gocache")).unwrap();
+        fs::write(
+            wt.join(".gocache/README"),
+            "This directory holds cached build artifacts from the Go build system.\n",
+        )
+        .unwrap();
+        age_tree(&wt.join(".gocache"), &["README"]);
+
+        fs::create_dir_all(wt.join("build")).unwrap();
+        fs::write(wt.join("build/out.jar"), vec![b'a'; 1024]).unwrap();
+        age_tree(&wt.join("build"), &["out.jar"]);
+
+        fs::create_dir_all(wt.join("cmake-build-debug")).unwrap();
+        fs::write(wt.join("cmake-build-debug/CMakeCache.txt"), "generated\n").unwrap();
+        age_tree(&wt.join("cmake-build-debug"), &["CMakeCache.txt"]);
+
+        fs::create_dir_all(wt.join("node_modules/pkg")).unwrap();
+        fs::write(
+            wt.join("node_modules/pkg/index.js"),
+            "module.exports = 1;\n",
+        )
+        .unwrap();
+        age_tree(&wt.join("node_modules/pkg"), &["index.js"]);
+        let _ = crate::test_support::set_modified(&wt.join("node_modules"), stamped);
+
+        let mut candidates = Vec::new();
+        let mut skipped = Vec::new();
+        let mut out = CleanPassOutcome::default();
+        let wt_str = wt.to_string_lossy().into_owned();
+        let now_sys = SystemTime::now();
+        let now_secs = now_sys
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        collect_checkout_artifact_candidates(
+            &wt_str,
+            true,
+            Some("wt-poly-branch"),
+            3,
+            now_sys,
+            now_secs,
+            &[],
+            &|_| false,
+            &mut candidates,
+            &mut skipped,
+            &mut out,
+        );
+        let targets: std::collections::BTreeSet<&str> =
+            candidates.iter().map(|c| c.target_label.as_str()).collect();
+        for expected in [
+            "worktree:.next",
+            "worktree:.vite",
+            "worktree:.pytest_cache",
+            "worktree:.mypy_cache",
+            "worktree:.ruff_cache",
+            "worktree:.gocache",
+            "worktree:build",
+            "worktree:cmake-build-debug",
+        ] {
+            assert!(
+                targets.contains(expected),
+                "expected {expected} in steward linked-worktree candidates, got: {targets:?} (skipped: {skipped:?})"
+            );
+        }
+        assert!(
+            !targets.contains("worktree:node_modules"),
+            "node_modules must never be offered by steward: {targets:?}"
+        );
     }
 }

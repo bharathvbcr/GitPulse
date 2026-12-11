@@ -16,10 +16,14 @@ use std::time::{Duration, Instant};
 /// scope field at its old default of off, so it reads those fields at the new
 /// default (on) in `config.scopes`, while its recorded preview keeps them
 /// pinned off (`pin_version_1_scope_defaults`): the preview never covered the
-/// new set, so nothing runs until a person inspects again. It is rewritten at
-/// version 2. A build that only knows version 1 refuses a version 2 file
-/// ("newer than this build supports") rather than misread it.
-const VERSION: u32 = 2;
+/// new set, so nothing runs until a person inspects again. Version 3 widened
+/// `worktree_caches` to reclaim verified polyglot caches on dirty linked
+/// worktrees and added `worktree_cache_idle_days` (1-day floor), so any pre-v3
+/// preview that approved `worktree_caches` is invalidated until a fresh
+/// inspect. Migrated files are rewritten at version 3. A build that only knows
+/// an older version refuses a newer file ("newer than this build supports")
+/// rather than misread it.
+const VERSION: u32 = 3;
 /// The oldest policy version this build still reads (and migrates).
 const OLDEST_READABLE_VERSION: u64 = 1;
 const MAX_STATE_BYTES: u64 = 1024 * 1024;
@@ -97,12 +101,14 @@ pub struct CleanerConfig {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ReclaimScopes {
-    /// Inventory linked worktrees under the roots, and offer the regenerable
-    /// build caches worktree creation clones into them (`target`, `.turbo`)
-    /// when no process works in the worktree, its tree is clean, no task lease
-    /// names its branch, nothing in the cache is open, and nothing in it was
-    /// modified for `worktree_idle_days`. Budgeted by clone-private bytes. On
-    /// by default; always written, so an explicit off reads back off.
+    /// Inventory linked worktrees under the roots, and offer verified,
+    /// git-ignored build caches (`devmap_query::hygiene::local_provider`) when
+    /// no process works in the worktree, no task lease names its branch,
+    /// nothing in the cache is open, and nothing in it was modified for
+    /// `worktree_cache_idle_days`, even when the worktree holds uncommitted
+    /// source edits. Protected directories (`node_modules`, `.venv`, etc.) are
+    /// never offered. Budgeted by clone-private bytes. On by default; always
+    /// written, so an explicit off reads back off.
     #[serde(default = "default_true")]
     pub worktree_caches: bool,
     /// Judge the uncommitted-work veto per tree: a repository's output is
@@ -115,10 +121,19 @@ pub struct ReclaimScopes {
     /// `worktree_idle_days`) with `git worktree remove`, never forced.
     #[serde(default)]
     pub prune_worktrees: bool,
-    /// Idle days for the two worktree scopes. 7 to 3650: the scheduled
-    /// minimum DevCouncil's retention policy sets.
+    /// Idle days for `prune_worktrees` (and the stale-worktree report). 7 to
+    /// 3650: the scheduled minimum DevCouncil's retention policy sets.
     #[serde(default = "default_worktree_idle_days")]
     pub worktree_idle_days: u32,
+    /// Idle days for `worktree_caches`. 1 to 3650: git-ignored, untracked,
+    /// producer-verified build caches in linked worktrees can be reclaimed
+    /// sooner than whole worktrees. Left out of the saved state at its default
+    /// (7 days).
+    #[serde(
+        default = "default_worktree_cache_idle_days",
+        skip_serializing_if = "is_default_worktree_cache_days"
+    )]
+    pub worktree_cache_idle_days: u32,
     /// Remove Cargo build folders agents leave outside any repository scan:
     /// in the scratchpad of a session that is provably finished (no running
     /// Claude session has its id, no live process uses the folder), in
@@ -159,6 +174,12 @@ pub(crate) fn listed_worktrees(
 fn default_worktree_idle_days() -> u32 {
     7
 }
+fn default_worktree_cache_idle_days() -> u32 {
+    7
+}
+fn is_default_worktree_cache_days(days: &u32) -> bool {
+    *days == default_worktree_cache_idle_days()
+}
 fn default_agent_scratch_days() -> u32 {
     7
 }
@@ -181,6 +202,7 @@ impl Default for ReclaimScopes {
             per_tree_vetoes: false,
             prune_worktrees: false,
             worktree_idle_days: default_worktree_idle_days(),
+            worktree_cache_idle_days: default_worktree_cache_idle_days(),
             agent_scratch_builds: true,
             agent_scratch_days: default_agent_scratch_days(),
         }
@@ -234,6 +256,7 @@ impl ReclaimScopes {
         } else {
             ReclaimScopes {
                 worktree_idle_days: self.worktree_idle_days,
+                worktree_cache_idle_days: self.worktree_cache_idle_days,
                 agent_scratch_days: self.agent_scratch_days,
                 ..ReclaimScopes::none()
             }
@@ -337,6 +360,8 @@ impl CleanerConfig {
         }
         devmap_query::hygiene::validate_retention(self.scopes.worktree_idle_days, true)
             .map_err(|e| format!("Worktree idle days: {e}"))?;
+        devmap_query::hygiene::validate_retention(self.scopes.worktree_cache_idle_days, false)
+            .map_err(|e| format!("Worktree cache idle days: {e}"))?;
         devmap_query::hygiene::validate_retention(self.scopes.agent_scratch_days, true)
             .map_err(|e| format!("Agent scratch retention days: {e}"))?;
         if self.clone_budget.max_target_clones > 1000
@@ -725,7 +750,7 @@ impl Cleaner {
         }
         match candidate.scope.as_str() {
             SCOPE_WORKTREE_CACHE => {
-                quiet_worktree(&candidate.repo_path, candidate.branch.as_deref())
+                quiet_worktree_cache(&candidate.repo_path, candidate.branch.as_deref())
             }
             SCOPE_PRUNE_WORKTREE => {
                 if Path::new(&candidate.path).is_dir() {
@@ -1630,12 +1655,7 @@ impl Cleaner {
                 match crate::storage::scan_storage(&worktree) {
                     Ok(report) => {
                         for artifact in report.artifacts {
-                            let name = Path::new(&artifact.path)
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or_default();
-                            if !crate::engine::cow_clone::STANDARD_CACHE_DIRS.contains(&name)
-                                || !artifact.scan_complete
+                            if !artifact.scan_complete
                                 || artifact.tracked_files > 0
                                 || artifact.unignored
                                 || artifact.checks_unexamined
@@ -2175,7 +2195,7 @@ impl Cleaner {
                     return Ok(());
                 }
                 let retention = if candidate.scope == SCOPE_WORKTREE_CACHE {
-                    scopes.worktree_idle_days
+                    scopes.worktree_cache_idle_days
                 } else {
                     config.retention_days
                 };
@@ -2396,7 +2416,7 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>, CommandError> {
 fn parse_saved(bytes: &[u8]) -> Result<Saved, CommandError> {
     let mut value: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|e| format!("Cleaner state is invalid: {e}"))?;
-    let mut older_version = false;
+    let mut parsed_version: Option<u64> = None;
     if let Some(raw_version) = value.get("config").and_then(|c| c.get("version")) {
         let Some(version) = raw_version.as_u64() else {
             return Err("Unsupported cleaner policy version (non-integer version)".into());
@@ -2413,10 +2433,14 @@ fn parse_saved(bytes: &[u8]) -> Result<Saved, CommandError> {
             )
             .into());
         }
-        older_version = version < u64::from(VERSION);
+        parsed_version = Some(version);
     }
-    if older_version {
+    let older_version = parsed_version.is_some_and(|v| v < u64::from(VERSION));
+    if parsed_version.is_some_and(|v| v < 2) {
         pin_version_1_scope_defaults(&mut value);
+    }
+    if parsed_version.is_some_and(|v| v < 3) {
+        invalidate_pre_version_3_worktree_cache_preview(&mut value);
     }
     let mut saved: Saved =
         serde_json::from_value(value).map_err(|e| format!("Cleaner state is invalid: {e}"))?;
@@ -2529,6 +2553,26 @@ fn pin_version_1_scope_defaults(value: &mut serde_json::Value) {
     }
 }
 
+/// Invalidates a pre-version-3 preview of `worktree_caches`: version 3 widened
+/// that scope from clean-only `target`/`.turbo` to verified polyglot caches on
+/// dirty linked worktrees, so an earlier preview never covered what version 3
+/// can delete. A preview with `worktree_caches` off stays valid.
+fn invalidate_pre_version_3_worktree_cache_preview(value: &mut serde_json::Value) {
+    let Some(previewed) = value
+        .get_mut("previewed_scopes")
+        .and_then(|p| p.as_object_mut())
+    else {
+        return;
+    };
+    let was_on = previewed
+        .get("worktree_caches")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    if was_on {
+        previewed.insert("worktree_caches".into(), serde_json::Value::Bool(false));
+    }
+}
+
 /// The scope set an inspection previews: the enabled set, when at least one
 /// scope is on and every enabled scope's pass ran to the end; otherwise none.
 fn previewed_by(inventory: &CleanerInventory, scopes: ReclaimScopes) -> Option<ReclaimScopes> {
@@ -2620,6 +2664,36 @@ pub(crate) fn quiet_project(repo: &str, artifact: &str) -> Result<(), CommandErr
     leases_clear(repo, None)
 }
 
+/// The worktree-cache veto: no process works anywhere in the worktree and no
+/// task lease names its branch. Unlike [`quiet_worktree`], uncommitted edits
+/// in the worktree do not block reclaiming a git-ignored, untracked,
+/// producer-verified build cache; open-file activity and age are still checked
+/// during preparation and execution.
+pub(crate) fn quiet_worktree_cache(
+    worktree: &str,
+    branch: Option<&str>,
+) -> Result<(), CommandError> {
+    let root = crate::engine::git_cli::validate_repo(worktree)?;
+    match crate::sysload::procscan::processes_using(&root) {
+        Ok(pids) if pids.is_empty() => {}
+        Ok(pids) => return Err(format!("{} process(es) use this worktree", pids.len()).into()),
+        Err(e) => {
+            return Err(format!(
+            "Whether a process works in this worktree could not be read, so it was left alone: {e}"
+        )
+            .into())
+        }
+    }
+    // The task store is per checkout: the worktree's own store refuses on any
+    // lease, the main checkout's on one that names this branch or none.
+    leases_clear(worktree, None)?;
+    let main = listed_worktrees(worktree)?
+        .into_iter()
+        .find(|info| info.is_main)
+        .ok_or("The main checkout of this worktree could not be found")?;
+    leases_clear(&main.path, Some(branch))
+}
+
 /// The worktree-scope veto: no process works anywhere in the worktree, its
 /// tree is clean, and no task lease names its branch. A process table that
 /// could not be read refuses.
@@ -2652,7 +2726,8 @@ pub(crate) fn quiet_worktree(worktree: &str, branch: Option<&str>) -> Result<(),
 /// tree it judges: the repository, the producing project, or the worktree.
 fn veto_key(candidate: &CleanerCandidate, scopes: ReclaimScopes) -> String {
     match candidate.scope.as_str() {
-        SCOPE_PRUNE_WORKTREE => candidate.path.clone(),
+        SCOPE_PRUNE_WORKTREE => format!("{SCOPE_PRUNE_WORKTREE}\0{}", candidate.path),
+        SCOPE_WORKTREE_CACHE => format!("{SCOPE_WORKTREE_CACHE}\0{}", candidate.repo_path),
         super::agent::SCOPE_SESSION => candidate.path.clone(),
         super::agent::SCOPE_REPOSITORY | super::agent::SCOPE_CLAUDE => candidate.repo_path.clone(),
         SCOPE_REPOSITORY if scopes.per_tree_vetoes => format!(
@@ -2948,9 +3023,12 @@ mod schema_version_tests {
     fn read_reports_future_schema_version_before_deny_unknown_fields() {
         let dir = tempfile::tempdir().unwrap();
         let state_path = dir.path().join("state.json");
+        let future = VERSION + 1;
         std::fs::write(
             &state_path,
-            r#"{"config":{"version":3,"future_setting":true},"history":[],"future_top_level":1}"#,
+            format!(
+                r#"{{"config":{{"version":{future},"future_setting":true}},"history":[],"future_top_level":1}}"#
+            ),
         )
         .unwrap();
         let cleaner = Cleaner::new(dir.path().to_path_buf());
@@ -2959,7 +3037,8 @@ mod schema_version_tests {
             .expect_err("future hygiene state version must fail closed");
         let msg = err.into_message();
         assert!(
-            msg.contains("schema version 3") && msg.contains("newer than this build supports"),
+            msg.contains(&format!("schema version {future}"))
+                && msg.contains("newer than this build supports"),
             "expected version mismatch error before deny_unknown_fields, got: {msg}"
         );
     }
