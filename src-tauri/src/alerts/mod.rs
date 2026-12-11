@@ -148,7 +148,10 @@ const QUEUE: usize = 64;
 /// from that ceiling rather than chosen, because the two move together: a
 /// terminal that can exist and cannot be tracked would have its notices
 /// displaced by other sessions.
+#[cfg(feature = "pty")]
 const MAX_TRACKED: usize = crate::terminal::MAX_PTY_SESSIONS * 2;
+#[cfg(not(feature = "pty"))]
+const MAX_TRACKED: usize = 128 * 2;
 
 /// How long a session's coalescing state outlives its last signal.
 const TRACK_TTL: Duration = Duration::from_secs(600);

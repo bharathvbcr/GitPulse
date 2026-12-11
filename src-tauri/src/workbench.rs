@@ -18,6 +18,7 @@ pub(crate) mod agent_models;
 pub mod agent_worktree;
 pub(crate) mod agy_plugin;
 #[doc(hidden)]
+#[cfg(feature = "relay")]
 pub(crate) mod ci_watch;
 pub(crate) mod claude_hook;
 pub mod conversation;
@@ -27,6 +28,7 @@ pub mod external_changes;
 #[cfg(not(feature = "gui"))]
 #[path = "workbench/external_changes_headless.rs"]
 pub mod external_changes;
+#[cfg(feature = "relay")]
 mod github_sync;
 mod in_flight;
 pub(crate) mod intake;
@@ -54,6 +56,7 @@ mod terminal_launch;
 pub(crate) mod terminal_run;
 pub(crate) mod verification_driver;
 pub(crate) mod verification_gate;
+#[cfg(feature = "relay")]
 pub(crate) mod verify_status;
 
 const MAX_IN_FLIGHT: usize = 8;
@@ -156,6 +159,7 @@ struct Inner {
     live_runs: Option<u32>,
     /// The PTY registry, attached at startup. Run reconciliation reads it to
     /// leave alone any run whose terminal this process still holds.
+    #[cfg(feature = "pty")]
     terminals: OnceLock<crate::terminal::TerminalSessions>,
 }
 
@@ -185,10 +189,12 @@ impl Drop for Reservation {
 
 impl WorkbenchState {
     /// Gives run reconciliation the PTY registry. Set once at startup.
+    #[cfg(feature = "pty")]
     pub(crate) fn attach_terminals(&self, terminals: crate::terminal::TerminalSessions) {
         let _ = self.0.terminals.set(terminals);
     }
 
+    #[cfg(feature = "pty")]
     fn terminals(&self) -> Option<&crate::terminal::TerminalSessions> {
         self.0.terminals.get()
     }
@@ -230,12 +236,22 @@ impl WorkbenchState {
         // refuses, as an unreadable table does.
         match crate::sysload::procscan::processes_using(&target) {
             Ok(pids) if pids.is_empty() => Ok(()),
-            Ok(pids) => Err(format!(
-                "{} still using this worktree ({}). Close {} before removing the worktree.",
-                if pids.len() == 1 { "A process is" } else { "Processes are" },
-                crate::terminal::foreground::describe_pids(&pids),
-                if pids.len() == 1 { "it" } else { "them" },
-            )),
+            Ok(pids) => {
+                #[cfg(feature = "pty")]
+                let details = crate::terminal::foreground::describe_pids(&pids);
+                #[cfg(not(feature = "pty"))]
+                let details = pids
+                    .iter()
+                    .map(|pid| format!("pid {pid}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Err(format!(
+                    "{} still using this worktree ({}). Close {} before removing the worktree.",
+                    if pids.len() == 1 { "A process is" } else { "Processes are" },
+                    details,
+                    if pids.len() == 1 { "it" } else { "them" },
+                ))
+            }
             Err(error) => Err(format!(
                 "Could not check whether a process is still working in this worktree, so it was left alone: {error}"
             )),
@@ -307,6 +323,7 @@ impl WorkbenchState {
         // Startup only, not every capacity sweep: each candidate costs an
         // open-file scan, and a launch must not wait on that.
         reconcile::reclaim_expired(self);
+        #[cfg(feature = "relay")]
         github_sync::sweep_delivering_on_startup(self);
         queue_driver::sweep_expired_queues(self);
         released
@@ -727,9 +744,11 @@ impl WorkbenchState {
         if method == "queue.verify_combined" {
             return queue_driver::verify_combined(self, input);
         }
+        #[cfg(feature = "relay")]
         if method == "github_sync.poll" {
             return github_sync::poll(self, input);
         }
+        #[cfg(feature = "relay")]
         if method == "outbox.deliver" {
             return github_sync::deliver(self, input);
         }
@@ -985,6 +1004,7 @@ impl WorkbenchState {
     /// this selection, so explaining a commit never retires a live enhancement
     /// worker. Manvi serves the op on a lane of its own. The selection is
     /// Manvi's own choice (`manvi use`), cloud or local.
+    #[cfg(feature = "gui")]
     pub(crate) fn assist_route(
         &self,
         selection: crate::harness::sidecar::ModelSelection,
@@ -1041,6 +1061,7 @@ impl WorkbenchState {
     /// runs with it and a run never had this key (Manvi withholds it from what
     /// it starts); the first refusal after the runs end stops it. A worker too
     /// busy to say what it hosts is kept for the same reason.
+    #[cfg(feature = "gui")]
     fn on_assist_failure(
         &self,
         refused_by: &Arc<crate::harness::sidecar::ProfileConnection>,
@@ -1075,6 +1096,7 @@ impl WorkbenchState {
     /// (its handshake lists the op). Builds that worker, which is the one the
     /// call would use anyway. An error is the worker not starting (Manvi not
     /// installed, a credential problem), never "the op is missing".
+    #[cfg(feature = "gui")]
     pub(crate) fn assist_served(
         &self,
         selection: &crate::harness::sidecar::ModelSelection,
@@ -1319,10 +1341,14 @@ fn parse_model_selection(
                     "A local model selection requires a base_url within the size limit.",
                 ));
             }
-            let endpoint = crate::ai::http::parse_base_url(&base_url)
-                .map_err(|e| WorkbenchError::new("invalid_input", e))?;
+            #[cfg(feature = "gui")]
+            let base_url = crate::ai::http::parse_base_url(&base_url)
+                .map_err(|e| WorkbenchError::new("invalid_input", e))?
+                .base_url();
+            #[cfg(not(feature = "gui"))]
+            let base_url = base_url.trim().to_string();
             Ok(Some(crate::harness::sidecar::ModelSelection::Local {
-                base_url: endpoint.base_url(),
+                base_url,
                 model: input.model,
             }))
         }

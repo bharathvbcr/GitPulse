@@ -52,7 +52,22 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::agent_mailbox::{EnvelopeProvenance, Mailbox};
+#[cfg(feature = "gui")]
 use crate::ai::ManviError;
+#[cfg(not(feature = "gui"))]
+#[derive(Debug, Clone)]
+pub(crate) struct ManviError {
+    pub code: String,
+    pub message: String,
+}
+#[cfg(feature = "gui")]
+use crate::ai::{MANVI_PROVIDER_AUTH, OLD_MANVI_MESSAGE, REJECTED_KEY_MESSAGE};
+#[cfg(not(feature = "gui"))]
+const MANVI_PROVIDER_AUTH: &str = "E_PROVIDER_AUTH";
+#[cfg(not(feature = "gui"))]
+const REJECTED_KEY_MESSAGE: &str = "Anthropic rejected the API key Manvi used: it is wrong, revoked or disabled. Replace the Claude key in Waylode settings, or fix the account in ~/.anthropic-accounts when you use one.";
+#[cfg(not(feature = "gui"))]
+const OLD_MANVI_MESSAGE: &str = "This Manvi does not offer work.assist.complete. Update Manvi to run Waylode's AI features through it.";
 use crate::engine::agent_bus::{self, MessageOrigin};
 use crate::engine::git_cli::{find_git_root, resolve_git_common_dir};
 use crate::harness::manvi_use::{self, ManviStatus};
@@ -849,7 +864,7 @@ pub(crate) fn key_answer_of(
         return None;
     }
     match answer {
-        Err(failure) if failure.code == crate::ai::MANVI_PROVIDER_AUTH => Some(true),
+        Err(failure) if failure.code == MANVI_PROVIDER_AUTH => Some(true),
         Ok(_) if !dry_run => Some(false),
         _ => None,
     }
@@ -1379,10 +1394,7 @@ fn present_rejected_credential(
         && manvi.mode == "cloud"
         && rejected_model == Some(manvi.model.as_str())
     {
-        (
-            "rejected".to_string(),
-            crate::ai::REJECTED_KEY_MESSAGE.to_string(),
-        )
+        ("rejected".to_string(), REJECTED_KEY_MESSAGE.to_string())
     } else {
         (manvi_state, manvi_detail)
     }
@@ -1862,8 +1874,7 @@ impl std::fmt::Display for ModelCallError {
 /// about the Claude key.
 fn model_call_error(provider: &str, failure: ManviError) -> ModelCallError {
     ModelCallError {
-        credential_rejected: provider == "anthropic"
-            && failure.code == crate::ai::MANVI_PROVIDER_AUTH,
+        credential_rejected: provider == "anthropic" && failure.code == MANVI_PROVIDER_AUTH,
         message: format!("{}: {}", failure.code, failure.message),
     }
 }
@@ -1936,39 +1947,48 @@ impl LiveDeps<'_> {
         max_tokens: i64,
         reject_truncated: bool,
     ) -> Result<String, ModelCallError> {
-        match self.workbench.assist_served(selection) {
-            Ok(true) => {}
-            Ok(false) => return Err(crate::ai::OLD_MANVI_MESSAGE.into()),
-            Err(err) => {
-                return Err(
-                    format!("Manvi worker unavailable ({}): {}", err.code, err.message).into(),
-                )
+        #[cfg(not(feature = "gui"))]
+        {
+            let _ = (selection, system, user, max_tokens, reject_truncated);
+            Err("AI steward model calls require the desktop (gui) build.".into())
+        }
+        #[cfg(feature = "gui")]
+        {
+            match self.workbench.assist_served(selection) {
+                Ok(true) => {}
+                Ok(false) => return Err(OLD_MANVI_MESSAGE.into()),
+                Err(err) => {
+                    return Err(
+                        format!("Manvi worker unavailable ({}): {}", err.code, err.message).into(),
+                    )
+                }
             }
+            let route = self.workbench.assist_route(selection.clone());
+            let reply = (route.complete)(json!({
+                "system": system,
+                "user": user,
+                "max_output_tokens": max_tokens,
+            }))
+            .map_err(|failure| model_call_error(route.provider, failure))?;
+            if reply["ok"] != true {
+                return Err("Manvi returned a non-ok completion response".into());
+            }
+            let provider = reply["provider"].as_str().unwrap_or_default();
+            if provider != route.provider {
+                return Err(format!(
+                    "Manvi answered from `{provider}` instead of expected `{}`",
+                    route.provider
+                )
+                .into());
+            }
+            if reject_truncated && reply["truncated"] == true {
+                return Err(
+                    "Manvi completion hit max_output_tokens before finishing structured output"
+                        .into(),
+                );
+            }
+            Ok(reply["text"].as_str().unwrap_or_default().to_string())
         }
-        let route = self.workbench.assist_route(selection.clone());
-        let reply = (route.complete)(json!({
-            "system": system,
-            "user": user,
-            "max_output_tokens": max_tokens,
-        }))
-        .map_err(|failure| model_call_error(route.provider, failure))?;
-        if reply["ok"] != true {
-            return Err("Manvi returned a non-ok completion response".into());
-        }
-        let provider = reply["provider"].as_str().unwrap_or_default();
-        if provider != route.provider {
-            return Err(format!(
-                "Manvi answered from `{provider}` instead of expected `{}`",
-                route.provider
-            )
-            .into());
-        }
-        if reject_truncated && reply["truncated"] == true {
-            return Err(
-                "Manvi completion hit max_output_tokens before finishing structured output".into(),
-            );
-        }
-        Ok(reply["text"].as_str().unwrap_or_default().to_string())
     }
 }
 
@@ -2254,6 +2274,7 @@ pub(crate) fn deliver_directive_to_repo(
             recipients = recipients.saturating_add(1);
         }
     }
+    #[cfg(feature = "pty")]
     crate::mcp::a2a::notify_in_process_waiters();
     Ok(recipients)
 }

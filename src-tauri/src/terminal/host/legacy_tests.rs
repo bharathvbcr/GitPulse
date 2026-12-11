@@ -223,7 +223,7 @@ fn a_host_is_listed_killed_and_read_through_the_frozen_dialect() {
     let seen = fake.seen.lock().unwrap();
     assert_eq!(
         seen[0],
-        json!({"id": 1, "op": "hello", "protocol": 4, "build": crate::updates::CURRENT_VERSION})
+        json!({"id": 1, "op": "hello", "protocol": 4, "build": env!("CARGO_PKG_VERSION")})
     );
     assert_eq!(
         seen[2],

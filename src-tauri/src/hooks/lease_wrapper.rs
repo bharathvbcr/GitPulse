@@ -902,10 +902,14 @@ fn template(label: String) -> LeaseRecord {
         .map(|f| f.ppid)
         .and_then(|ppid| crate::sysload::procscan::probe_one(ppid).map(|p| (p.pid, p.start_us)))
         .unwrap_or((0, 0));
+    #[cfg(feature = "pty")]
     let terminal = crate::env_compat::var_compat(
         crate::terminal::TERMINAL_SESSION_ENV,
         crate::terminal::LEGACY_TERMINAL_SESSION_ENV,
     );
+    #[cfg(not(feature = "pty"))]
+    let terminal =
+        crate::env_compat::var_compat("WAYLODE_TERMINAL_SESSION", "GITPULSE_TERMINAL_SESSION");
     let run = crate::env_compat::var_compat(
         crate::sysload::RUN_ID_ENV,
         crate::sysload::LEGACY_RUN_ID_ENV,

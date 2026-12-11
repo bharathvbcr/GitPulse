@@ -1545,7 +1545,7 @@ impl Inner {
         // retired and replaced immediately so patched daemon binaries take
         // effect without waiting for a reboot; one holding live sessions stays
         // up so no terminal is killed, and surfaces a non-fatal notice.
-        if hello.build != crate::updates::CURRENT_VERSION {
+        if hello.build != env!("CARGO_PKG_VERSION") {
             if hello.sessions == 0 {
                 let stale_build = hello.build.clone();
                 let stale_pid = hello.pid;
@@ -1555,7 +1555,7 @@ impl Inner {
                     log::info!(
                         target: "terminal",
                         "retired idle terminal host build {stale_build} (pid {stale_pid}) to start {}",
-                        crate::updates::CURRENT_VERSION
+                        env!("CARGO_PKG_VERSION")
                     );
                     self.start_host()
                         .inspect_err(|trouble| self.note_trouble(trouble.clone()))?;
@@ -1596,7 +1596,7 @@ impl Inner {
                     hello.build,
                     hello.pid,
                     hello.sessions,
-                    crate::updates::CURRENT_VERSION
+                    env!("CARGO_PKG_VERSION")
                 ));
             }
         }
@@ -1711,7 +1711,7 @@ impl Inner {
             .call(
                 Request::Hello {
                     protocol: PROTOCOL,
-                    build: crate::updates::CURRENT_VERSION.to_owned(),
+                    build: env!("CARGO_PKG_VERSION").to_owned(),
                 },
                 &[],
                 CALL_DEADLINE,
@@ -1737,8 +1737,8 @@ impl Inner {
             return Err(HelloFailure::Trouble(trouble));
         }
         conn.host_pid.store(hello.pid, Ordering::Release);
-        if hello.build != crate::updates::CURRENT_VERSION {
-            log::info!(target: "terminal", "terminal host build {} (pid {}) serves app build {}", hello.build, hello.pid, crate::updates::CURRENT_VERSION);
+        if hello.build != env!("CARGO_PKG_VERSION") {
+            log::info!(target: "terminal", "terminal host build {} (pid {}) serves app build {}", hello.build, hello.pid, env!("CARGO_PKG_VERSION"));
         }
         Ok((conn, hello))
     }
@@ -2492,7 +2492,7 @@ impl Inner {
                     &path,
                     Request::Hello {
                         protocol: current,
-                        build: crate::updates::CURRENT_VERSION.to_owned(),
+                        build: env!("CARGO_PKG_VERSION").to_owned(),
                     },
                 )
                 .and_then(|value| serde_json::from_value::<Hello>(value).map_err(|e| e.to_string()))
@@ -2554,7 +2554,7 @@ impl Inner {
                 &path,
                 Request::Hello {
                     protocol,
-                    build: crate::updates::CURRENT_VERSION.to_owned(),
+                    build: env!("CARGO_PKG_VERSION").to_owned(),
                 },
             )
             .and_then(|value| serde_json::from_value::<Hello>(value).map_err(|e| e.to_string()))

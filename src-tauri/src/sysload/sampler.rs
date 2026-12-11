@@ -122,6 +122,12 @@ fn active_workbench_runs_present(db_path: &Path) -> bool {
     .unwrap_or(false)
 }
 
+#[cfg(not(feature = "pty"))]
+fn active_agent_terminals_present(_dir: &Path) -> bool {
+    false
+}
+
+#[cfg(feature = "pty")]
 fn active_agent_terminals_present(dir: &Path) -> bool {
     use std::io::Read;
     #[cfg(unix)]

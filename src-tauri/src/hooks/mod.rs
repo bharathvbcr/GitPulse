@@ -6390,6 +6390,7 @@ fn peer_inbox_prepare(
     let reader_id = upsert_hook_peers_fanout(&root, input, "working");
     // A sender that talks only through hooks learns that its message expired unread here: the
     // notice is posted and left in its mailbox, ahead of the "anything waiting?" check below.
+    #[cfg(feature = "pty")]
     crate::mcp::a2a::settle_expired_delivery_notices_in(mailbox, &root.to_string_lossy());
     let fresh_user_turn = advance_turn_boundary(mailbox, input);
     let Ok(sid_key) = crate::agent_mailbox::session_key(&input.session_id) else {

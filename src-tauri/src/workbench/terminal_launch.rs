@@ -165,7 +165,15 @@ pub(super) struct Checkout {
 /// asked of the root, and the root is what must be trusted; `cwd` is the
 /// directory itself, canonical, where the agent will start.
 pub(super) fn checkout(repo_path: &str) -> Result<Checkout, WorkbenchError> {
+    #[cfg(feature = "pty")]
     let (dir, root, _) = crate::terminal::checkout_root(repo_path).map_err(unavailable)?;
+    #[cfg(not(feature = "pty"))]
+    let (dir, root): (std::path::PathBuf, std::path::PathBuf) = {
+        let _ = repo_path;
+        Err(unavailable(
+            "Terminal checkout resolution requires the `pty` feature.",
+        ))?
+    };
     let resolved = resolve_repo(&native_path(&root)?).map_err(|e| unavailable(e.into_message()))?;
     if resolved.is_bare {
         return Err(unavailable(
@@ -412,8 +420,13 @@ fn prepare_kind(state: &WorkbenchState, input: &str, kind: &str) -> Result<Value
     if !input.worktree && kind != "managed" {
         return finish_declared(state, &input, in_place());
     }
+    #[cfg(feature = "pty")]
     let (_, root, inside) =
         crate::terminal::checkout_root(&input.repo_path).map_err(unavailable)?;
+    #[cfg(not(feature = "pty"))]
+    let (root, inside): (std::path::PathBuf, Option<String>) = Err(unavailable(
+        "Terminal checkout resolution requires the `pty` feature.",
+    ))?;
     if kind == "managed" {
         if let Some(inside) = inside {
             // Manvi is handed one directory as the provider's workspace and

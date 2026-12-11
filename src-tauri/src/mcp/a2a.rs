@@ -389,7 +389,7 @@ pub(crate) fn reach_desktop_agent_deliver(
 ) -> Option<Result<Value, String>> {
     #[cfg(target_os = "macos")]
     {
-        let profile = crate::browser::profile_dir()?;
+        let profile = super::profile_dir()?;
         let owner = crate::desktop::instance::reach_owner(&profile, Duration::from_millis(800))?;
         let req = crate::desktop::instance::Request::AgentDeliver {
             id: next_rpc_id("agtdlv"),

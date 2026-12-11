@@ -15,6 +15,7 @@ import { CARGO_ARGS } from "./check-headless-tests.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const cargo = readFileSync(path.join(REPO_ROOT, "src-tauri", "Cargo.toml"), "utf8");
+const worktreeCargo = readFileSync(path.join(REPO_ROOT, "crates", "waylode-worktree", "Cargo.toml"), "utf8");
 const buildRs = readFileSync(path.join(REPO_ROOT, "src-tauri", "build.rs"), "utf8");
 
 /** Crates that exist only for the desktop shell. */
@@ -28,17 +29,39 @@ const GUI_CRATES = [
   "wry",
 ];
 
+/** Optional non-core subsystems gated behind dedicated features enabled by `gui`. */
+const SUBSYSTEM_FEATURES: Record<string, string[]> = {
+  "desktop-extras": ["markdev-html", "markdev-highlight", "markdev-vault", "syntect"],
+  pty: ["portable-pty", "vt100"],
+  relay: ["tokio-tungstenite", "rustls", "rustls-native-certs", "reqwest"],
+  "ingest-js": ["tree-sitter", "tree-sitter-javascript"],
+};
+
+/** Headless binaries and the minimal feature slice each one requires. */
+const HEADLESS_BIN_FEATURES: Record<string, string[]> = {
+  wayloded: ["relay", "ingest-js"],
+  "waylode-mcp": ["pty"],
+  "waylode-hook": ["pty"],
+  "waylode-ptyd": ["pty"],
+};
+
 /** The text of one `[table]`, comments dropped, up to the next table header. */
-function table(name: string): string {
+function table(name: string, manifest = cargo): string {
   const header = `[${name}]`;
-  const start = cargo.split("\n").findIndex((line) => line.trim() === header);
+  const start = manifest.split("\n").findIndex((line) => line.trim() === header);
   if (start < 0) return "";
   const body: string[] = [];
-  for (const line of cargo.split("\n").slice(start + 1)) {
+  for (const line of manifest.split("\n").slice(start + 1)) {
     if (/^\s*\[/.test(line)) break;
     if (!line.trim().startsWith("#")) body.push(line);
   }
   return body.join("\n");
+}
+
+/** Parse a feature's array literal from a `[features]` table body. */
+function featureList(featuresTable: string, feature: string): string {
+  const escaped = feature.replace(/-/g, "[-]");
+  return new RegExp(`^\\s*${escaped}\\s*=\\s*\\[([^\\]]*)\\]`, "ms").exec(featuresTable)?.[1] ?? "";
 }
 
 /** Every dependency entry for `crate`, across all `dependencies` tables except dev. */
@@ -114,11 +137,60 @@ describe("the gui feature owns every GUI-only crate", () => {
     expect(missing).toEqual([]);
   });
 
-  it("leaves the four headless binaries free of required-features", () => {
-    for (const name of ["wayloded", "waylode-mcp", "waylode-hook", "waylode-ptyd"]) {
+  it("declares only minimal non-gui required-features on each headless binary", () => {
+    for (const [name, expected] of Object.entries(HEADLESS_BIN_FEATURES)) {
       const block = new RegExp(`\\[\\[bin\\]\\]\\s*name = "${name}"\\s*path = "[^"]+"([\\s\\S]*?)(?=\\n\\[|$)`).exec(cargo)?.[1];
       expect(block, `${name} bin entry`).toBeDefined();
-      expect(block).not.toContain("required-features");
+      const req = /required-features\s*=\s*\[([^\]]*)\]/.exec(block ?? "")?.[1] ?? "";
+      const parsed = [...req.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+      expect(parsed, `${name} required-features`).toEqual(expected);
+      expect(parsed).not.toContain("gui");
+      expect(parsed).not.toContain("desktop-extras");
+    }
+  });
+});
+
+describe("optional subsystems stay behind their assigned Cargo features", () => {
+  const features = table("features");
+  const gui = featureList(features, "gui");
+
+  for (const [feature, crates] of Object.entries(SUBSYSTEM_FEATURES)) {
+    it(`gui enables ${feature}`, () => {
+      expect(gui).toContain(`"${feature}"`);
+    });
+
+    for (const crate of crates) {
+      it(`${crate} is optional and owned exclusively by ${feature}`, () => {
+        const entries = dependencyEntries(crate);
+        expect(entries.length, `${crate} must be declared`).toBeGreaterThan(0);
+        for (const entry of entries) {
+          expect(entry, `${crate} must be optional`).toMatch(/optional\s*=\s*true/);
+        }
+        const owner = featureList(features, feature);
+        expect(owner, `${crate} must be enabled by ${feature}`).toContain(`"dep:${crate}"`);
+        const escaped = feature.replace(/-/g, "[-]");
+        const others = features.replace(new RegExp(`^\\s*${escaped}\\s*=\\s*\\[[^\\]]*\\]`, "ms"), "");
+        expect(others, `${crate} must not be pulled in by any other feature`).not.toContain(`dep:${crate}`);
+      });
+    }
+  }
+});
+
+describe("crates/waylode-worktree depends only on the minimal headless core", () => {
+  it("disables default features on waylode and enables no optional features", () => {
+    const deps = table("dependencies", worktreeCargo);
+    const entry = /^\s*waylode\s*=\s*(\{[^\n]*\})/m.exec(deps)?.[1] ?? "";
+    expect(entry, "waylode dependency entry").toMatch(/default-features\s*=\s*false/);
+    expect(entry, "waylode dependency must not enable optional features").not.toMatch(/(^|[,{\s])features\s*=/);
+  });
+
+  it("carries no Tauri, GTK3, WRY, or tray patches", () => {
+    const patches = table("patch.crates-io", worktreeCargo);
+    const patchKeys = [...patches.matchAll(/^\s*([A-Za-z0-9_-]+)\s*=/gm)].map((m) => m[1]);
+    for (const banned of ["tauri", "wry", "tao", "muda", "gtk", "webkit", "libappindicator", "tray-icon"]) {
+      for (const key of patchKeys) {
+        expect(key, `patch.crates-io key ${key} must not match ${banned}`).not.toContain(banned);
+      }
     }
   });
 });
@@ -202,11 +274,15 @@ describe("the headless gates cover what the manifest and workflow claim", () => 
     return names.sort();
   }
 
-  it("check:headless builds exactly the binaries that need no gui feature, locked", () => {
+  it("check:headless builds minimal core, every headless binary with its feature slice, and waylode-worktree, locked", () => {
     const script = pkg.scripts["check:headless"];
     expect(script, "check:headless must exist").toBeDefined();
     expect(script).toContain("--no-default-features");
     expect(script).toContain("--locked");
+    expect(script).toContain("--no-default-features --lib");
+    expect(script).toContain("--features pty --bin waylode-hook --bin waylode-mcp --bin waylode-ptyd");
+    expect(script).toContain("--features relay,ingest-js --bin wayloded");
+    expect(script).toContain("--manifest-path crates/waylode-worktree/Cargo.toml --locked");
     const built = [...script.matchAll(/--bin\s+(\S+)/g)].map((match) => match[1]).sort();
     expect(headlessBins().length, "the manifest must declare headless bins").toBeGreaterThanOrEqual(4);
     expect(built).toEqual(headlessBins());

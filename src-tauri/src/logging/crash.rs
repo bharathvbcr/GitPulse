@@ -24,6 +24,7 @@
 //! to never panic itself (a panic raised while one unwinds aborts the process)
 //! and to take no lock another thread can hold across a panic.
 
+#[cfg(feature = "relay")]
 use crate::github::upstream::{
     comment_with, create_issue_with, identity_with, search_with, GhRun, IssueHit,
 };
@@ -126,7 +127,7 @@ pub struct CrashMarker {
 
 impl CrashMarker {
     fn for_this_build(kind: CrashKind, session_id: &str, at_secs: u64) -> Self {
-        let version = crate::updates::CURRENT_VERSION;
+        let version = env!("CARGO_PKG_VERSION");
         Self {
             schema: SCHEMA,
             kind,
@@ -1224,6 +1225,7 @@ impl Drop for InFlight {
 
 /// Where a send runs: the crash directory, who is running, where the body
 /// file may be staged, and how `gh` is called.
+#[cfg(feature = "relay")]
 struct SendCtx<'a> {
     dir: &'a Path,
     session: &'a str,
@@ -1231,6 +1233,7 @@ struct SendCtx<'a> {
     run: GhRun<'a>,
 }
 
+#[cfg(feature = "relay")]
 impl SendCtx<'_> {
     fn flight_key(&self, marker: &CrashMarker) -> String {
         format!("{}|{}", self.dir.display(), report_id(marker))
@@ -1248,6 +1251,7 @@ pub struct PostOutcome {
 /// Posts the report once. A search for its id comes first, so a retry after a
 /// timeout finds the issue it already made; if that search cannot run, nothing
 /// is posted. The marker goes only after the post is confirmed.
+#[cfg(feature = "relay")]
 fn post_in(
     ctx: &SendCtx<'_>,
     signature_shown: &str,
@@ -1308,6 +1312,7 @@ fn was_offered(key: &str, number: u64) -> bool {
 /// returned. It goes through the same gate and in-flight guard as a post, and
 /// carries the report's id line; the marker is consumed once the comment is
 /// confirmed, so the same report cannot be added twice.
+#[cfg(feature = "relay")]
 fn comment_in(
     ctx: &SendCtx<'_>,
     signature_shown: &str,
@@ -1330,6 +1335,7 @@ fn comment_in(
 }
 
 /// What the confirmation step shows before anything is posted.
+#[cfg(feature = "relay")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Preflight {
     /// The GitHub login `gh` will post as.
@@ -1340,6 +1346,7 @@ pub struct Preflight {
     pub blocked: Option<String>,
 }
 
+#[cfg(feature = "relay")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DuplicateStatus {
@@ -1349,6 +1356,7 @@ pub enum DuplicateStatus {
     Unavailable,
 }
 
+#[cfg(feature = "relay")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DuplicateCheck {
     pub status: DuplicateStatus,
@@ -1356,6 +1364,7 @@ pub struct DuplicateCheck {
     pub reason: Option<String>,
 }
 
+#[cfg(feature = "relay")]
 fn preflight_in(ctx: &SendCtx<'_>, signature_shown: &str) -> Result<Preflight, String> {
     let marker = match load(ctx.dir, MARKER_FILE) {
         Loaded::Present(marker) if signature(&marker) == signature_shown => *marker,

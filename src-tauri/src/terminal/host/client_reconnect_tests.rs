@@ -64,7 +64,7 @@ fn temporary_outage_past_old_2s_window_reconnects_and_revouches() {
                             let ok = match env.request {
                                 Request::Hello { .. } => serde_json::json!({
                                     "protocol": PROTOCOL,
-                                    "build": crate::updates::CURRENT_VERSION,
+                                    "build": env!("CARGO_PKG_VERSION"),
                                     "pid": std::process::id(),
                                     "sessions": 1
                                 }),

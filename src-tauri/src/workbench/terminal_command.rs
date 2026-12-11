@@ -340,7 +340,11 @@ pub(crate) fn model_fields(provider: &str) -> Vec<&'static str> {
 
 /// Every launcher that takes at least one model control, with its fields.
 pub(crate) fn model_launchers() -> std::collections::BTreeMap<String, Vec<String>> {
-    crate::terminal::AGENT_LAUNCHERS
+    #[cfg(feature = "pty")]
+    let launchers = crate::terminal::AGENT_LAUNCHERS;
+    #[cfg(not(feature = "pty"))]
+    let launchers = ["claude", "manvi", "codex", "grok", "agy"];
+    launchers
         .iter()
         .filter(|launcher| is_terminal_provider(launcher))
         .map(|launcher| {
@@ -1540,7 +1544,11 @@ pub(crate) const BYPASS_MODE: &str = "bypass";
 /// loses a policy, and a stale list here is a chooser offering a mode that
 /// refuses at spawn.
 pub(crate) fn permission_launchers() -> Vec<String> {
-    crate::terminal::AGENT_LAUNCHERS
+    #[cfg(feature = "pty")]
+    let launchers = crate::terminal::AGENT_LAUNCHERS;
+    #[cfg(not(feature = "pty"))]
+    let launchers = ["claude", "manvi", "codex", "grok", "agy"];
+    launchers
         .iter()
         .filter(|launcher| {
             PERMISSION_MODES

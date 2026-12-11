@@ -23,6 +23,7 @@
 //! …) retires the receipt; anything that may be transient keeps it.
 
 use super::{query, WorkbenchError, WorkbenchState};
+#[cfg(feature = "pty")]
 use crate::terminal::TerminalExitPayload;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -56,6 +57,7 @@ pub(super) struct ObservedExit {
     pub reaped: bool,
 }
 
+#[cfg(feature = "pty")]
 impl From<&TerminalExitPayload> for ObservedExit {
     fn from(payload: &TerminalExitPayload) -> Self {
         Self {
@@ -303,6 +305,7 @@ pub(super) fn replay(state: &WorkbenchState, only: Option<&str>) -> usize {
             log::warn!(target: "workbench", "more than {MAX_RECEIPTS_PER_REPLAY} stored run receipts; the rest wait for the next pass");
             break;
         }
+        #[cfg(feature = "pty")]
         if state
             .terminals()
             .is_some_and(|terminals| crate::terminal::tracks_run(terminals, run_id))

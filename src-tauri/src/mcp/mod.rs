@@ -1064,13 +1064,30 @@ tool_args! {
     }
 }
 
+#[cfg(feature = "gui")]
+const BROWSER_MAX_URL_CHARS: usize = crate::browser::MAX_URL_CHARS;
+#[cfg(not(feature = "gui"))]
+const BROWSER_MAX_URL_CHARS: usize = 2048;
+
+#[cfg(target_os = "macos")]
+pub(crate) fn profile_dir() -> Option<std::path::PathBuf> {
+    #[cfg(feature = "gui")]
+    {
+        crate::browser::profile_dir()
+    }
+    #[cfg(not(feature = "gui"))]
+    {
+        crate::tool_config::default_config_dir()
+    }
+}
+
 tool_args! {
     struct BrowserOpenArgs {
         repo_path: String = repo_spec(),
         url: String = Spec::bytes(
             "A local dev server URL: http or https to localhost, 127.0.0.0/8 or [::1]",
             1,
-            crate::browser::MAX_URL_CHARS,
+            BROWSER_MAX_URL_CHARS,
         ),
     }
 }
@@ -5608,8 +5625,7 @@ fn ask_app_to_orchestrate(
     #[cfg(target_os = "macos")]
     {
         static NEXT_REQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let profile = crate::browser::profile_dir()
-            .ok_or("Waylode's profile directory is unknown (no HOME)")?;
+        let profile = profile_dir().ok_or("Waylode's profile directory is unknown (no HOME)")?;
         if let Some(owner) =
             crate::desktop::instance::reach_owner(&profile, std::time::Duration::from_secs(2))
         {
@@ -6546,22 +6562,31 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             // answered with what this platform lacks.
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
-            if !crate::browser::SUPPORTED {
-                return Err(crate::browser::UNSUPPORTED.to_string());
+            #[cfg(not(feature = "gui"))]
+            {
+                let _ = a.url;
+                Err("Browser sessions are only available in the Waylode desktop app.".to_string())
             }
-            let root = crate::engine::git_cli::find_git_root(std::path::Path::new(&a.repo_path))
-                .ok_or_else(|| format!("{} is not inside a git repository", a.repo_path))?;
-            let repo = root.to_string_lossy().into_owned();
-            let url = crate::browser::policy::check_loopback(a.url.trim())?.to_string();
-            let profile = crate::browser::profile_dir()
-                .ok_or("GitPulse's profile directory is unknown (no HOME)")?;
-            crate::browser::ask_app_to_browse(&profile, &repo, &url)?;
-            Ok(json!({
-                "ok": true,
-                "requested": true,
-                "repo_path": repo,
-                "url": url
-            }))
+            #[cfg(feature = "gui")]
+            {
+                if !crate::browser::SUPPORTED {
+                    return Err(crate::browser::UNSUPPORTED.to_string());
+                }
+                let root =
+                    crate::engine::git_cli::find_git_root(std::path::Path::new(&a.repo_path))
+                        .ok_or_else(|| format!("{} is not inside a git repository", a.repo_path))?;
+                let repo = root.to_string_lossy().into_owned();
+                let url = crate::browser::policy::check_loopback(a.url.trim())?.to_string();
+                let profile = crate::browser::profile_dir()
+                    .ok_or("GitPulse's profile directory is unknown (no HOME)")?;
+                crate::browser::ask_app_to_browse(&profile, &repo, &url)?;
+                Ok(json!({
+                    "ok": true,
+                    "requested": true,
+                    "repo_path": repo,
+                    "url": url
+                }))
+            }
         }
         "waylode_terminal_spawn" => {
             let a: TerminalSpawnArgs = parse(name, arguments)?;
@@ -7351,7 +7376,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             let _ = a.repo_path;
             #[cfg(target_os = "macos")]
             {
-                if let Some(dir) = crate::browser::profile_dir() {
+                if let Some(dir) = profile_dir() {
                     if let Some(owner) = crate::desktop::instance::reach_owner(
                         &dir,
                         std::time::Duration::from_secs(1),
@@ -7380,8 +7405,8 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             }
             #[cfg(target_os = "macos")]
             {
-                let dir = crate::browser::profile_dir()
-                    .ok_or("Waylode's profile directory is unknown (no HOME)")?;
+                let dir =
+                    profile_dir().ok_or("Waylode's profile directory is unknown (no HOME)")?;
                 let owner =
                     crate::desktop::instance::reach_owner(&dir, std::time::Duration::from_secs(2))
                         .ok_or("Waylode is not running, so there is no Keep Awake session host")?;

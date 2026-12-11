@@ -48,6 +48,8 @@ export const CARGO_ARGS = [
   "src-tauri/Cargo.toml",
   "--locked",
   "--no-default-features",
+  "--features",
+  "pty",
   "--test",
   "trust_cli_process",
   "--test",

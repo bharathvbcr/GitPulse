@@ -815,7 +815,7 @@ fn session_marker(stem: &str, kind: &str) -> String {
         "--- {stem} {kind} pid {} at {} (v{}, {} {}) ---",
         std::process::id(),
         format_utc(now_epoch_secs()),
-        crate::updates::CURRENT_VERSION,
+        env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
         std::env::consts::ARCH,
     )
