@@ -77,7 +77,8 @@ pub use blast::{
 pub use blob::BlobReader;
 pub use budget::{Budget, Exhausted};
 pub use change::{
-    ChangeRefusal, ChangeSet, ChangeStatus, ChangedRange, FileChange, WHOLE_FILE_END_LINE,
+    changes_between_paged, changes_for_commit, ChangeCoverage, ChangePage, ChangeRefusal,
+    ChangeSet, ChangeStatus, ChangedRange, FileChange, MergeParent, WHOLE_FILE_END_LINE,
 };
 pub use join::{attribute, Attribution, SymbolBlame};
 pub use rank::{rank, EvidenceClass, RankInputs, Suspect, TouchedSymbol};

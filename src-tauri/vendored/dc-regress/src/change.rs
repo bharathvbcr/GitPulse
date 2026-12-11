@@ -41,23 +41,77 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::history::{commit_oid, run_git, HistoryRefusal, LOG_OUTPUT_CAP};
+use crate::history::{
+    commit_oid, run_git, run_git_stream_lines_with_deadline,
+    run_git_stream_nul_records_with_deadline, HistoryRefusal, StreamGitError, HISTORY_DEADLINE,
+    LOG_OUTPUT_CAP,
+};
 
-/// Bytes of `git diff --unified=0` output kept.
+/// Legacy byte cap constant retained for API compatibility.
 ///
-/// With no context lines this is roughly the size of the change itself, so a
-/// cap this size corresponds to a diff far larger than any change a human
-/// reviews. Past it the read is refused rather than truncated, because a
-/// prefix of a diff is a change set missing exactly the files it does not
-/// reach.
+/// Streaming diff reads no longer buffer the full unified diff in memory, so
+/// [`changes_between`] no longer refuses diffs solely for exceeding this byte
+/// count.
 pub const DIFF_OUTPUT_CAP: usize = LOG_OUTPUT_CAP;
 
-/// Most files one change will be read as touching.
+/// Most files one unpaginated change page will return by default.
 ///
-/// A change spanning more files than this is a merge, a vendor drop or a
-/// formatting sweep, and its blast radius is "the repository". The cap is
-/// reported rather than applied silently.
-pub const MAX_CHANGED_FILES: usize = 1_000;
+/// Callers needing more files can paginate explicitly via
+/// [`changes_between_paged`] and inspect [`ChangeSet::coverage`].
+pub const MAX_CHANGED_FILES: usize = 10_000;
+
+/// Explicit parent selection when diffing a merge commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MergeParent {
+    /// Diff against the merge commit's first parent (`<commit>^1`).
+    FirstParent,
+    /// Diff against an explicit 1-based parent index (`<commit>^<index>`).
+    Parent { index: usize },
+}
+
+impl MergeParent {
+    /// Returns the 1-based parent index.
+    pub fn index(self) -> usize {
+        match self {
+            MergeParent::FirstParent => 1,
+            MergeParent::Parent { index } => index,
+        }
+    }
+}
+
+/// Pagination window for [`changes_between_paged`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangePage {
+    pub offset: usize,
+    pub limit: usize,
+}
+
+impl Default for ChangePage {
+    fn default() -> Self {
+        Self {
+            offset: 0,
+            limit: MAX_CHANGED_FILES,
+        }
+    }
+}
+
+/// Exact file-level coverage metadata for a [`ChangeSet`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ChangeCoverage {
+    /// Total changed files discovered in the diff before pagination/capping.
+    pub total_files: usize,
+    /// Number of files included in [`ChangeSet::files`].
+    pub included_files: usize,
+    /// Number of files excluded because they fell outside the page/cap.
+    pub truncated_files: usize,
+    /// Zero-based starting offset of this page.
+    pub page_offset: usize,
+    /// Maximum files requested for this page.
+    pub page_limit: usize,
+    /// True when more files exist after `page_offset + included_files`.
+    pub has_more: bool,
+}
 
 /// Why a change could not be read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -215,9 +269,12 @@ pub struct FileChange {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChangeSet {
     pub files: Vec<FileChange>,
-    /// True when [`MAX_CHANGED_FILES`] trimmed the list, so `files` is a
-    /// prefix rather than the whole change.
+    /// True when the page limit / [`MAX_CHANGED_FILES`] trimmed the list, so
+    /// `files` is a window rather than the whole change.
     pub capped: bool,
+    /// Exact file coverage counts for this change set.
+    #[serde(default)]
+    pub coverage: ChangeCoverage,
 }
 
 impl ChangeSet {
@@ -259,6 +316,14 @@ impl ChangeSet {
                 }],
             }],
             capped: false,
+            coverage: ChangeCoverage {
+                total_files: 1,
+                included_files: 1,
+                truncated_files: 0,
+                page_offset: 0,
+                page_limit: MAX_CHANGED_FILES,
+                has_more: false,
+            },
         }
     }
 }
@@ -341,6 +406,79 @@ pub fn changes_between(repo: &Path, since: &str, until: &str) -> Result<ChangeSe
     changes_between_with_program(std::ffi::OsStr::new("git"), repo, since, until)
 }
 
+/// Paginated variant of [`changes_between`].
+pub fn changes_between_paged(
+    repo: &Path,
+    since: &str,
+    until: &str,
+    page: ChangePage,
+) -> Result<ChangeSet, ChangeRefusal> {
+    changes_between_paged_with_program(std::ffi::OsStr::new("git"), repo, since, until, page)
+}
+
+/// The lines `commit` changed against its parent.
+///
+/// For merge commits (more than one parent), `merge_parent` must be supplied
+/// explicitly; passing `None` refuses with [`ChangeRefusal::MergeCommit`].
+pub fn changes_for_commit(
+    repo: &Path,
+    commit: &str,
+    merge_parent: Option<MergeParent>,
+) -> Result<ChangeSet, ChangeRefusal> {
+    changes_for_commit_with_program(
+        std::ffi::OsStr::new("git"),
+        repo,
+        commit,
+        merge_parent,
+        ChangePage::default(),
+    )
+}
+
+/// [`changes_for_commit`] with an explicit git binary and page window.
+#[doc(hidden)]
+pub fn changes_for_commit_with_program(
+    program: &std::ffi::OsStr,
+    repo: &Path,
+    commit: &str,
+    merge_parent: Option<MergeParent>,
+    page: ChangePage,
+) -> Result<ChangeSet, ChangeRefusal> {
+    let git_refusal = |refusal: HistoryRefusal| ChangeRefusal::Git {
+        reason: refusal.describe(),
+    };
+    let commit_id = commit_oid(program, repo, commit).map_err(git_refusal)?;
+    let parents = parent_count(program, repo, &commit_id).map_err(git_refusal)?;
+    let base_rev = match parents {
+        0 => {
+            // Root commit: diff against git's well-known empty tree.
+            "4b825dc642cb6eb9a060e54bf8d69288fbee4904".to_string()
+        }
+        1 => format!("{commit_id}^1"),
+        n => {
+            let Some(selection) = merge_parent else {
+                return Err(ChangeRefusal::MergeCommit {
+                    commit: commit_id,
+                    parents: n,
+                });
+            };
+            let idx = selection.index();
+            if idx == 0 || idx > n {
+                return Err(ChangeRefusal::Git {
+                    reason: format!(
+                        "merge commit {commit_id} has {n} parents; requested parent {idx} is out of range"
+                    ),
+                });
+            }
+            format!("{commit_id}^{idx}")
+        }
+    };
+    if parents == 0 {
+        changes_between_raw_revs_with_program(program, repo, &base_rev, &commit_id, page)
+    } else {
+        changes_between_paged_with_program(program, repo, &base_rev, &commit_id, page)
+    }
+}
+
 /// The options both reads of the diff carry, so they describe one set of file
 /// pairs in one order.
 ///
@@ -365,38 +503,79 @@ pub fn changes_between_with_program(
     since: &str,
     until: &str,
 ) -> Result<ChangeSet, ChangeRefusal> {
+    changes_between_paged_with_program(program, repo, since, until, ChangePage::default())
+}
+
+#[doc(hidden)]
+pub fn changes_between_paged_with_program(
+    program: &std::ffi::OsStr,
+    repo: &Path,
+    since: &str,
+    until: &str,
+    page: ChangePage,
+) -> Result<ChangeSet, ChangeRefusal> {
     let git_refusal = |refusal: HistoryRefusal| ChangeRefusal::Git {
         reason: refusal.describe(),
     };
     let since = commit_oid(program, repo, since).map_err(git_refusal)?;
     let until = commit_oid(program, repo, until).map_err(git_refusal)?;
-    // The command is refused in one place, and the wording that helps least —
-    // a byte count for a release-sized range — is replaced by the remedy. The
-    // cap is deliberate: a prefix of a diff is a change set missing exactly
-    // the files it did not reach. Widening it is not the remedy either: past
-    // [`crate::blast::MAX_SEED_SYMBOLS`] the walk is already running from a
-    // trimmed seed set, so a larger range buys a *less* precise answer.
-    let read = |args: &[&str], what: &str| {
-        run_git(program, repo, args, what, DIFF_OUTPUT_CAP).map_err(|refusal| match refusal {
-            HistoryRefusal::OutputCapped { cap, .. } => ChangeRefusal::DiffTooLarge { cap },
-            other => ChangeRefusal::Git {
-                reason: other.describe(),
-            },
-        })
-    };
-    // Two reads of the same diff. The names come from `--raw -z`, which
-    // states each path as the bytes it is and never quotes one; the ranges
-    // come from the patch, whose headers quote any name with a control
-    // character and are not read for names at all.
+    changes_between_raw_revs_with_program(program, repo, &since, &until, page)
+}
+
+fn changes_between_raw_revs_with_program(
+    program: &std::ffi::OsStr,
+    repo: &Path,
+    since: &str,
+    until: &str,
+    page: ChangePage,
+) -> Result<ChangeSet, ChangeRefusal> {
+    // Stream both reads under HISTORY_DEADLINE with no 4 MiB aggregate byte
+    // cap: `--raw -z` carries exact unquoted paths, and `--unified=0` streams
+    // line by line, keeping only headers and `@@` hunk coordinates while
+    // discarding added/removed payload lines immediately.
     let mut raw_args = vec!["diff", "--raw", "-z"];
     raw_args.extend(DIFF_SHAPE);
-    raw_args.extend([since.as_str(), until.as_str()]);
-    let raw = read(&raw_args, "git diff --raw")?;
+    raw_args.extend([since, until]);
+    let mut raw_parser = RawStreamParser::default();
+    run_git_stream_nul_records_with_deadline(
+        program,
+        repo,
+        &raw_args,
+        "git diff --raw",
+        HISTORY_DEADLINE,
+        |rec| raw_parser.push_field(rec),
+    )
+    .map_err(|err| match err {
+        StreamGitError::Git(refusal) => ChangeRefusal::Git {
+            reason: refusal.describe(),
+        },
+        StreamGitError::Callback(refusal) => refusal,
+    })?;
+    let entries = raw_parser.finish()?;
+
     let mut patch_args = vec!["-c", "core.quotePath=false", "diff", "--unified=0"];
     patch_args.extend(DIFF_SHAPE);
-    patch_args.extend([since.as_str(), until.as_str()]);
-    let patch = read(&patch_args, "git diff")?;
-    parse_changes(&raw.stdout, &patch.stdout_lossy())
+    patch_args.extend([since, until]);
+    let mut scanner = BlockScanner::default();
+    run_git_stream_lines_with_deadline(
+        program,
+        repo,
+        &patch_args,
+        "git diff",
+        HISTORY_DEADLINE,
+        |line| {
+            let text = String::from_utf8_lossy(line);
+            scanner.push_line(&text)
+        },
+    )
+    .map_err(|err| match err {
+        StreamGitError::Git(refusal) => ChangeRefusal::Git {
+            reason: refusal.describe(),
+        },
+        StreamGitError::Callback(refusal) => refusal,
+    })?;
+    let blocks = scanner.into_blocks();
+    pair_entries_and_blocks(entries, blocks, page)
 }
 
 /// One name from a patch header: the path it states, `None` for `/dev/null`,
@@ -412,22 +591,20 @@ struct Block {
     ranges: Vec<ChangedRange>,
 }
 
-/// Splits `git diff --unified=0` output into its blocks.
-fn scan_blocks(diff: &str) -> Result<Vec<Block>, ChangeRefusal> {
-    let mut blocks: Vec<Block> = Vec::new();
-    // False until a block's first `@@`. Everything after that point is hunk
-    // *content*, and content is not a header however much it looks like one.
-    //
-    // This is not defensive padding. `--unified=0` drops context lines but
-    // still prints every changed line with a `+` or `-` prefix, so a removed
-    // line reading `-- sql comment` is emitted as `--- sql comment` and an
-    // added line reading `++ b/evil.rs` is emitted as `+++ b/evil.rs` —
-    // byte-for-byte a file header. Read positionally, that added line opened a
-    // new file and **discarded the ranges already collected for the real
-    // one**: a whole file's changes vanishing from the report with nothing to
-    // say they had. Verified against git rather than reasoned about.
-    let mut in_hunks = false;
-    for raw in diff.lines() {
+/// Streaming scanner for `git diff --unified=0` lines.
+///
+/// Retains only file headers and `@@` hunk ranges; added and removed line
+/// payloads are discarded immediately.
+#[derive(Default)]
+struct BlockScanner {
+    blocks: Vec<Block>,
+    /// False until a block's first `@@`. Everything after that point is hunk
+    /// *content*, and content is not a header however much it looks like one.
+    in_hunks: bool,
+}
+
+impl BlockScanner {
+    fn push_line(&mut self, raw: &str) -> Result<(), ChangeRefusal> {
         // A combined diff's header is `@@@`, and its ranges belong one to each
         // parent. Checked before the two-way header so it can never be read as
         // one with a strange first field. Content cannot reach here: a changed
@@ -436,37 +613,54 @@ fn scan_blocks(diff: &str) -> Result<Vec<Block>, ChangeRefusal> {
             return Err(ChangeRefusal::CombinedDiff);
         }
         if raw.starts_with("diff --git ") {
-            blocks.push(Block::default());
-            in_hunks = false;
-            continue;
+            self.blocks.push(Block::default());
+            self.in_hunks = false;
+            return Ok(());
         }
-        let Some(block) = blocks.last_mut() else {
-            continue;
+        let Some(block) = self.blocks.last_mut() else {
+            return Ok(());
         };
-        if !in_hunks && (raw.starts_with("Binary files ") || raw.starts_with("GIT binary patch")) {
+        if !self.in_hunks
+            && (raw.starts_with("Binary files ") || raw.starts_with("GIT binary patch"))
+        {
             block.binary = true;
             block.ranges.clear();
             // Binary payload lines follow and are not diff syntax. Treated as
             // hunk content so nothing in them is read as a header.
-            in_hunks = true;
-            continue;
+            self.in_hunks = true;
+            return Ok(());
         }
-        if !in_hunks {
+        if !self.in_hunks {
             if let Some(rest) = raw.strip_prefix("--- ") {
                 block.pre = Some(side(rest));
-                continue;
+                return Ok(());
             }
             if let Some(rest) = raw.strip_prefix("+++ ") {
                 block.post = Some(side(rest));
-                continue;
+                return Ok(());
             }
         }
         if raw.starts_with("@@ ") {
-            in_hunks = true;
+            self.in_hunks = true;
             block.ranges.push(parse_hunk(raw)?);
         }
+        // All other lines (`+`, `-`, context, `\ No newline...`) are discarded
+        // immediately without retention.
+        Ok(())
     }
-    Ok(blocks)
+
+    fn into_blocks(self) -> Vec<Block> {
+        self.blocks
+    }
+}
+
+/// Splits `git diff --unified=0` output into its blocks.
+fn scan_blocks(diff: &str) -> Result<Vec<Block>, ChangeRefusal> {
+    let mut scanner = BlockScanner::default();
+    for raw in diff.lines() {
+        scanner.push_line(raw)?;
+    }
+    Ok(scanner.into_blocks())
 }
 
 /// Parse `git diff --unified=0` output into per-file post-image ranges, naming
@@ -545,13 +739,35 @@ fn file_change(
 /// A file may appear once per `diff --git` block; ranges inside one arrive in
 /// ascending order from git. Merging touching or overlapping ranges keeps the
 /// later line-count arithmetic a plain sum.
-fn finish(mut files: Vec<FileChange>) -> ChangeSet {
-    for file in &mut files {
+fn finish(files: Vec<FileChange>) -> ChangeSet {
+    finish_paged(files, ChangePage::default())
+}
+
+fn finish_paged(mut files: Vec<FileChange>, page: ChangePage) -> ChangeSet {
+    let total_files = files.len();
+    let offset = page.offset.min(total_files);
+    let limit = page.limit;
+    let end = offset.saturating_add(limit).min(total_files);
+    let mut window: Vec<FileChange> = files.drain(offset..end).collect();
+    for file in &mut window {
         file.ranges = merge_ranges(std::mem::take(&mut file.ranges));
     }
-    let capped = files.len() > MAX_CHANGED_FILES;
-    files.truncate(MAX_CHANGED_FILES);
-    ChangeSet { files, capped }
+    let included_files = window.len();
+    let truncated_files = total_files.saturating_sub(included_files);
+    let has_more = end < total_files;
+    let capped = truncated_files > 0;
+    ChangeSet {
+        files: window,
+        capped,
+        coverage: ChangeCoverage {
+            total_files,
+            included_files,
+            truncated_files,
+            page_offset: offset,
+            page_limit: limit,
+            has_more,
+        },
+    }
 }
 
 /// One entry of `git diff --raw -z`.
@@ -562,64 +778,106 @@ struct RawEntry {
     new: Option<Vec<u8>>,
 }
 
+/// Incremental state machine for NUL-delimited `git diff --raw -z` records.
+#[derive(Default)]
+struct RawStreamParser {
+    entries: Vec<RawEntry>,
+    pending_status: Option<u8>,
+    pending_old: Option<Vec<u8>>,
+}
+
+impl RawStreamParser {
+    fn unreadable(what: &str) -> ChangeRefusal {
+        ChangeRefusal::Git {
+            reason: format!("git diff --raw -z output could not be read: {what}"),
+        }
+    }
+
+    fn push_field(&mut self, field: &[u8]) -> Result<(), ChangeRefusal> {
+        match (self.pending_status, self.pending_old.is_some()) {
+            (None, _) => {
+                if field.is_empty() {
+                    // Terminator after the last entry.
+                    return Ok(());
+                }
+                if field.first() != Some(&b':') {
+                    return Err(Self::unreadable("an entry without a metadata field"));
+                }
+                let status = *field
+                    .split(|b| *b == b' ')
+                    .next_back()
+                    .and_then(|part| part.first())
+                    .ok_or_else(|| Self::unreadable("an entry without a status"))?;
+                self.pending_status = Some(status);
+                Ok(())
+            }
+            (Some(status), false) => {
+                if matches!(status, b'R' | b'C') {
+                    self.pending_old = Some(field.to_vec());
+                } else {
+                    self.entries.push(RawEntry {
+                        status,
+                        old: field.to_vec(),
+                        new: None,
+                    });
+                    self.pending_status = None;
+                }
+                Ok(())
+            }
+            (Some(status), true) => {
+                let old = self.pending_old.take().unwrap_or_default();
+                self.entries.push(RawEntry {
+                    status,
+                    old,
+                    new: Some(field.to_vec()),
+                });
+                self.pending_status = None;
+                Ok(())
+            }
+        }
+    }
+
+    fn finish(self) -> Result<Vec<RawEntry>, ChangeRefusal> {
+        match (self.pending_status, self.pending_old) {
+            (None, None) => Ok(self.entries),
+            (Some(_), None) => Err(Self::unreadable("an entry without a path")),
+            (Some(_), Some(_)) => Err(Self::unreadable("a rename without its second path")),
+            (None, Some(_)) => Err(Self::unreadable("corrupt raw parser state")),
+        }
+    }
+}
+
 /// Reads `git diff --raw -z`: `:<modes> <ids> <status>[score] NUL <path> NUL`,
 /// with a second path for a rename or copy.
 fn parse_raw(raw: &[u8]) -> Result<Vec<RawEntry>, ChangeRefusal> {
-    let unreadable = |what: &str| ChangeRefusal::Git {
-        reason: format!("git diff --raw -z output could not be read: {what}"),
-    };
-    let mut fields = raw.split(|b| *b == 0);
-    let mut entries = Vec::new();
-    while let Some(meta) = fields.next() {
-        if meta.is_empty() {
-            // The terminator after the last entry.
-            continue;
-        }
-        if meta.first() != Some(&b':') {
-            return Err(unreadable("an entry without a metadata field"));
-        }
-        let status = *meta
-            .split(|b| *b == b' ')
-            .next_back()
-            .and_then(|field| field.first())
-            .ok_or_else(|| unreadable("an entry without a status"))?;
-        let old = fields
-            .next()
-            .ok_or_else(|| unreadable("an entry without a path"))?
-            .to_vec();
-        let new = if matches!(status, b'R' | b'C') {
-            Some(
-                fields
-                    .next()
-                    .ok_or_else(|| unreadable("a rename without its second path"))?
-                    .to_vec(),
-            )
-        } else {
-            None
-        };
-        entries.push(RawEntry { status, old, new });
+    let mut parser = RawStreamParser::default();
+    for field in raw.split(|b| *b == 0) {
+        parser.push_field(field)?;
     }
-    Ok(entries)
+    parser.finish()
 }
 
 /// The change `--raw -z` and the patch describe together.
-///
-/// `--raw -z` is the authority for names and status: paths are bytes with no
-/// quoting, so a name with a quote, backslash, tab or newline is the name it
-/// is. The patch is the authority for ranges. Both come from one diff with one
-/// set of options, so they list the same file pairs in the same order, and
-/// block *n* of the patch is entry *n* of the raw listing — except a type
-/// change, which the raw listing shows once and the patch shows as a deletion
-/// and an addition.
-///
-/// A path that is not UTF-8 is refused alone, as a [`ChangeStatus::Unreadable`]
-/// file: it cannot be a `String` key into a graph, and the files beside it
-/// still seed. The pairing is checked, not assumed: counts that disagree, or a
-/// plain header name that is neither of an entry's paths, refuse the change,
-/// because ranges attached to the wrong name are worse than none.
 pub fn parse_changes(raw: &[u8], patch: &str) -> Result<ChangeSet, ChangeRefusal> {
+    parse_changes_paged(raw, patch, ChangePage::default())
+}
+
+/// Paginated variant of [`parse_changes`].
+pub fn parse_changes_paged(
+    raw: &[u8],
+    patch: &str,
+    page: ChangePage,
+) -> Result<ChangeSet, ChangeRefusal> {
     let entries = parse_raw(raw)?;
     let blocks = scan_blocks(patch)?;
+    pair_entries_and_blocks(entries, blocks, page)
+}
+
+fn pair_entries_and_blocks(
+    entries: Vec<RawEntry>,
+    blocks: Vec<Block>,
+    page: ChangePage,
+) -> Result<ChangeSet, ChangeRefusal> {
     let lost = |why: String| ChangeRefusal::Git {
         reason: format!("the raw and patch forms of the diff do not line up: {why}"),
     };
@@ -684,7 +942,7 @@ pub fn parse_changes(raw: &[u8], patch: &str) -> Result<ChangeSet, ChangeRefusal
         };
         files.push(file_change(path, renamed_from, status, block));
     }
-    Ok(finish(files))
+    Ok(finish_paged(files, page))
 }
 
 /// A name from a `---`/`+++` line: the path, `None` for `/dev/null`, or the
@@ -1341,6 +1599,7 @@ mod tests {
                 ],
             }],
             capped: false,
+            coverage: ChangeCoverage::default(),
         };
         assert_eq!(set.touched_lines(), 4);
     }

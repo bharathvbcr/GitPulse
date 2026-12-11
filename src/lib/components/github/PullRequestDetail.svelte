@@ -22,7 +22,15 @@
     openPullRequestWorktree,
     withVerdict,
   } from "../../github/prActions";
-  import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
+  import type {
+    PrMergeMethod,
+    PrReviewVerdict,
+    PullRequestDetail,
+    PullRequestDiff,
+    PullRequestDiffFile,
+    PullRequestDiffFileList,
+    PullRequestFileDiff,
+  } from "../../github/types";
   import { shortHash } from "../../format";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
   import {
@@ -173,9 +181,18 @@
   }
   let activeTab = $state<"overview" | "files">("overview");
   let diff = $state<PullRequestDiff | null>(null);
+  let diffFiles = $state<PullRequestDiffFile[]>([]);
+  let diffTotalFiles = $state(0);
+  let diffHasMore = $state(false);
+  let diffSource = $state<"local_git" | "gh_fallback" | null>(null);
+  let selectedFilePath = $state<string | null>(null);
+  let selectedFileDiff = $state<PullRequestFileDiff | null>(null);
+  let selectedFileLoading = $state(false);
+  let loadingMoreFiles = $state(false);
   let diffLoading = $state(false);
   let diffError = $state<string | null>(null);
   let diffGuard: AsyncGuard | null = null;
+  let fileDiffGuard: AsyncGuard | null = null;
   let loadedDiffKey = "";
   let sendingComments = $state(false);
 
@@ -214,17 +231,98 @@
     }
   }
 
+  async function loadSingleFileDiff(path: string) {
+    fileDiffGuard?.cancel();
+    const guard = createAsyncGuard();
+    fileDiffGuard = guard;
+    selectedFilePath = path;
+    selectedFileLoading = true;
+    try {
+      const next = await invoke<PullRequestFileDiff>("cmd_github_pr_file_diff", {
+        repoPath,
+        number,
+        path,
+        baseRef: detail?.base_ref ?? null,
+      });
+      if (guard.isLive()) {
+        selectedFileDiff = next;
+      }
+    } catch (error) {
+      if (guard.isLive()) diffError = failure("load", `${path} in #${number}`, error);
+    } finally {
+      if (guard.isLive()) selectedFileLoading = false;
+    }
+  }
+
+  async function loadMoreDiffFiles() {
+    if (loadingMoreFiles || !diffHasMore) return;
+    loadingMoreFiles = true;
+    try {
+      const page = await invoke<PullRequestDiffFileList>("cmd_github_pr_diff_files", {
+        repoPath,
+        number,
+        baseRef: detail?.base_ref ?? null,
+        offset: diffFiles.length,
+        limit: 100,
+      });
+      diffFiles = [...diffFiles, ...page.files];
+      diffTotalFiles = page.total_files;
+      diffHasMore = page.has_more;
+    } catch (error) {
+      diffError = failure("load", `more files for #${number}`, error);
+    } finally {
+      loadingMoreFiles = false;
+    }
+  }
+
   async function loadDiff(force = false) {
     const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
-    if (!force && loadedDiffKey === key && diff !== null) return;
+    if (!force && loadedDiffKey === key && (diff !== null || diffSource === "local_git")) return;
     diffGuard?.cancel();
+    fileDiffGuard?.cancel();
     const guard = createAsyncGuard();
     diffGuard = guard;
     diffLoading = true;
     diffError = null;
     try {
+      let localList: PullRequestDiffFileList | null = null;
+      try {
+        localList = await invoke<PullRequestDiffFileList>("cmd_github_pr_diff_files", {
+          repoPath,
+          number,
+          baseRef: detail?.base_ref ?? null,
+          offset: 0,
+          limit: 100,
+        });
+      } catch {
+        localList = null;
+      }
+      if (!guard.isLive()) return;
+
+      if (localList && localList.source === "local_git") {
+        diffSource = "local_git";
+        diffFiles = localList.files;
+        diffTotalFiles = localList.total_files;
+        diffHasMore = localList.has_more;
+        diff = null;
+        selectedFileDiff = null;
+        selectedFilePath = localList.files[0]?.path ?? null;
+        loadedDiffKey = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+        if (selectedFilePath) {
+          void loadSingleFileDiff(selectedFilePath);
+        }
+        return;
+      }
+
+      // Explicit fallback when local PR refs are absent.
       const next = await invoke<PullRequestDiff>("cmd_github_pr_diff", { repoPath, number });
       if (guard.isLive()) {
+        diffSource = "gh_fallback";
+        diffFiles = [];
+        diffTotalFiles = 0;
+        diffHasMore = false;
+        selectedFilePath = null;
+        selectedFileDiff = null;
         diff = next;
         loadedDiffKey = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
       }
@@ -243,13 +341,22 @@
   $effect(() => {
     void `${repoPath}:${number}`;
     diffGuard?.cancel();
+    fileDiffGuard?.cancel();
     activeTab = "overview";
     diff = null;
+    diffFiles = [];
+    diffTotalFiles = 0;
+    diffHasMore = false;
+    diffSource = null;
+    selectedFilePath = null;
+    selectedFileDiff = null;
+    selectedFileLoading = false;
     diffLoading = false;
     diffError = null;
     loadedDiffKey = "";
     return () => {
       diffGuard?.cancel();
+      fileDiffGuard?.cancel();
     };
   });
 
@@ -318,12 +425,66 @@
       </button>
     </div>
     {#if activeTab === "files"}
-      {#if diffLoading && !diff}
+      {#if diffLoading && !diff && diffSource !== "local_git"}
         <Skeleton variant="text" count={4} />
       {:else if diffError}
         <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert">
           <span>{diffError}</span>
           <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadDiff(true)}>Try again</button>
+        </div>
+      {:else if diffSource === "local_git"}
+        <div class="space-y-2" data-testid="pr-local-diff-view">
+          <div class="flex flex-wrap items-center justify-between gap-2 text-meta text-textMuted">
+            <span>Showing {diffFiles.length} of {diffTotalFiles} files (local Git refs)</span>
+            {#if diffHasMore}
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                disabled={loadingMoreFiles}
+                onclick={() => void loadMoreDiffFiles()}
+              >
+                {loadingMoreFiles ? "Loading…" : "Load more files"}
+              </button>
+            {/if}
+          </div>
+          {#if diffFiles.length === 0}
+            <div class="text-textMuted italic">No textual file changes in this pull request.</div>
+          {:else}
+            <div class="flex flex-wrap gap-1 max-h-28 overflow-auto">
+              {#each diffFiles as file (file.path)}
+                <button
+                  type="button"
+                  class="gp-btn font-mono text-micro"
+                  data-size="sm"
+                  data-variant={selectedFilePath === file.path ? "primary" : undefined}
+                  onclick={() => void loadSingleFileDiff(file.path)}
+                >
+                  <span>{file.status}</span>
+                  <span class="truncate max-w-64">{file.path}</span>
+                  {#if file.additions !== null && file.deletions !== null}
+                    <span class="text-ok">+{file.additions}</span>
+                    <span class="text-danger">−{file.deletions}</span>
+                  {:else if file.binary}
+                    <span class="text-textMuted">bin</span>
+                  {/if}
+                </button>
+              {/each}
+            </div>
+            {#if selectedFileLoading}
+              <Skeleton variant="text" count={3} />
+            {:else if selectedFileDiff}
+              <UnifiedPatchView
+                patch={selectedFileDiff.patch}
+                truncated={selectedFileDiff.truncated}
+                totalBytes={selectedFileDiff.total_bytes}
+                emptyMessage="No textual changes in this file."
+                comments={prComments}
+                onAddComment={addPrComment}
+                onRemoveComment={removePrComment}
+              />
+            {/if}
+          {/if}
         </div>
       {:else if diff}
         {#if prComments.length > 0}

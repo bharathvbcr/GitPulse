@@ -9,7 +9,12 @@ pub mod avatars;
 pub mod ci_watch_playbook;
 pub mod forge;
 pub mod outcome;
+pub mod pr_diff;
 pub mod pr_worktree;
+pub use pr_diff::{
+    fetch_pull_request_file_diff, list_pull_request_diff_files, PullRequestDiffFile,
+    PullRequestDiffFileList, PullRequestDiffSource, PullRequestFileDiff,
+};
 /// Used by the crash report's commands, which only the app registers.
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 pub(crate) mod upstream;
@@ -2972,29 +2977,14 @@ pub fn parse_pr_diff(number: u64, raw: &str) -> PullRequestDiff {
     }
 }
 
-/// Fetches the unified diff for one pull request via `gh pr diff`. Read-only.
+/// Fetches the unified diff for one pull request, preferring local Git PR refs
+/// (`refs/pull/<n>/head` against base) and falling back to `gh pr diff` only
+/// when local refs are absent. Read-only.
 pub fn fetch_pull_request_diff(
     repo_path: &str,
     number: u64,
 ) -> Result<PullRequestDiff, CommandError> {
-    if number == 0 {
-        return Err("Invalid pull request number".into());
-    }
-    let repo = validate_repo(repo_path)?;
-    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
-        return Err(reason.into());
-    }
-    let remote = discover_github_remote(repo_path)?
-        .ok_or_else(|| "No GitHub remote configured".to_string())?;
-    let num_str = number.to_string();
-    let stdout = run_gh(
-        &remote,
-        &pr_diff_leading_args(&num_str),
-        Duration::from_secs(45),
-        Some(&repo),
-    )?;
-    let patch = String::from_utf8_lossy(&stdout);
-    Ok(parse_pr_diff(number, &patch))
+    pr_diff::fetch_pull_request_diff_local_or_gh(repo_path, number)
 }
 
 /// What a review says.

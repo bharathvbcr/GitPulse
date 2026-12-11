@@ -104,7 +104,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/dc-regress",
-        "commit": "50c59247868fa3ffa0a9958ffefe97ce8e29e918"
+        "commit": "42fcdca7ef6e504a69f4d241f157921fa1673f09"
       },
       "omitted": [
         "tests/",
@@ -126,10 +126,10 @@
         "src/blast.rs": "e247834bfb4a0d826c96450c6a9f2a7f83d7da3208d0db3687b9b477d5ea0641",
         "src/blob.rs": "e8d2ae69a1148d3c53a4318928d51637cdfb264976b89e3c572ef08d8b1ca147",
         "src/budget.rs": "62c98d69b2c40510912f31e4082b74ca60fe85cfc44a849c26c204fd50ecbb3a",
-        "src/change.rs": "f122eaa196510f06129fae65761a73f3625132180f3a322b8b89d034961661c9",
-        "src/history.rs": "b62c9432180efebeb2d3a8112a40e58d9a520c1c10f37b34e1198b522d54ee26",
+        "src/change.rs": "8e5cb585f45e172662eeb29d0f31897355f93347fb487d0326abd3a2ea4da877",
+        "src/history.rs": "3168034238391eafd6d2ed4e4e124105d75ddedccff1c0a32b9f5a54cfb96d70",
         "src/join.rs": "8a57dd32862a44e48145de925f29a0a505a3e0d8dee24b7cf17a432513099474",
-        "src/lib.rs": "2ae65415075418d1eeadfe532641aab77e4aac5ac417a6e391479d17fd22f6d3",
+        "src/lib.rs": "516e371feefbb98a4f776402d6fd779258ebdb5959bc66e8069b0815ce1ccd1b",
         "src/rank.rs": "631608b67f47f95c5c1f474385f9ae6b2a797806b7a114200c12c414651d126f",
         "src/suspects.rs": "fcf60e64226a05ce35c15e4a02b4e32bee82a055785400a9ef6c506a5cb432f7"
       }
