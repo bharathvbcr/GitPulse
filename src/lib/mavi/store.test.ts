@@ -643,6 +643,34 @@ describe("maviStore", () => {
       "User: [attached: clip.png]\nUser: Check this [attached: a.ts, docs]",
     );
   });
+
+  it("forwards backend and launcherId on ACP thread create and preserves them on resume", async () => {
+    const store = await freshStore();
+    const key = await store.create({
+      target: { kind: "local", repoPath: "/repo" },
+      mode: "ask",
+      backend: "acp",
+      launcherId: "opencode",
+      firstMessage: "Inspect the diff",
+    });
+    expect(host.started.at(-1)).toMatchObject({
+      repoPath: "/repo",
+      backend: "acp",
+      launcherId: "opencode",
+    });
+    expect(store.record(key)).toMatchObject({
+      backend: "acp",
+      launcherId: "opencode",
+    });
+
+    host.status!(summary("s1", { phase: "ended", backend: "acp" }));
+    await store.resume(key);
+    expect(host.started.at(-1)).toMatchObject({
+      repoPath: "/repo",
+      backend: "acp",
+      launcherId: "opencode",
+    });
+  });
 });
 
 describe("maviStore panes and shared context", () => {

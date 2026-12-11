@@ -8,8 +8,11 @@ vi.mock("../ipc/invoke", () => ({
 import {
   exportDiagnosticsBundle,
   listCustomLaunchers,
+  notifyCustomLaunchersUpdated,
+  onCustomLaunchersUpdated,
   previewWorkspaceImport,
   saveCustomLaunchers,
+  validateCustomLauncherEnvKey,
   validateCustomLauncherProfile,
 } from "./platformOps";
 import { buildPopoutUrl, openPopoutWindow, parsePopoutQuery, popoutWindowTitle } from "../windowing/popout";
@@ -55,6 +58,72 @@ describe("settings/platformOps & windowing/popout", () => {
         ready_pattern: null,
       }),
     ).toMatch(/metacharacters/);
+
+    expect(
+      validateCustomLauncherProfile({
+        id: "claude",
+        label: "Built-in",
+        binary: "claude",
+        args: [],
+        env: {},
+        mode: "terminal",
+        ready_pattern: null,
+      }),
+    ).toMatch(/built-in/i);
+
+    expect(
+      validateCustomLauncherProfile({
+        id: "dash-bin",
+        label: "Dash",
+        binary: "-rf",
+        args: [],
+        env: {},
+        mode: "terminal",
+        ready_pattern: null,
+      }),
+    ).toMatch(/begin with '-'/);
+
+    expect(
+      validateCustomLauncherProfile({
+        id: "bad-env",
+        label: "Bad Env",
+        binary: "opencode",
+        args: [],
+        env: { LD_PRELOAD: "/tmp/evil.so" },
+        mode: "terminal",
+        ready_pattern: null,
+      }),
+    ).toMatch(/protected environment variable/i);
+
+    expect(validateCustomLauncherEnvKey("OPENAI_API_KEY")).toBeNull();
+    expect(validateCustomLauncherEnvKey("LD_LIBRARY_PATH")).toMatch(/protected/i);
+    expect(validateCustomLauncherEnvKey("DYLD_INSERT_LIBRARIES")).toMatch(/protected/i);
+    expect(validateCustomLauncherEnvKey("GIT_SSH_COMMAND")).toMatch(/protected/i);
+    expect(validateCustomLauncherEnvKey("BASH_ENV")).toMatch(/protected/i);
+    expect(validateCustomLauncherEnvKey("1INVALID")).toMatch(/Invalid environment variable/);
+  });
+
+  it("dispatches and unsubscribes custom launcher update events safely", () => {
+    // In Node without window, both helpers are safe no-ops.
+    const unsubNode = onCustomLaunchersUpdated(() => {});
+    notifyCustomLaunchersUpdated([]);
+    unsubNode();
+
+    const target = new EventTarget();
+    vi.stubGlobal("window", target);
+    try {
+      let calls = 0;
+      const unsub = onCustomLaunchersUpdated(() => {
+        calls += 1;
+      });
+      notifyCustomLaunchersUpdated();
+      expect(calls).toBe(1);
+      unsub();
+      notifyCustomLaunchersUpdated();
+      expect(calls).toBe(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("invokes custom launchers, workspace importer, and diagnostics bundle commands", async () => {

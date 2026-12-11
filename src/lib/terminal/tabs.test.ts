@@ -1026,3 +1026,22 @@ describe("createTitleCoalescer's default clock", () => {
     coalescer.dispose();
   });
 });
+
+describe("custom launcher tab metadata", () => {
+  it("stores customLauncherId and customLauncherLabel on a shell tab and uses the label as fallback", async () => {
+    const { setTabCustomLauncher, tabDisplayTitle } = await import("./tabs");
+    let state = initialState();
+    const id = state.activeId!;
+    state = setTabCustomLauncher(state, id, "opencode", "OpenCode");
+    const tab = state.tabs[0]!;
+    expect(tab.launcher).toBe("shell");
+    expect(tab.customLauncherId).toBe("opencode");
+    expect(tab.customLauncherLabel).toBe("OpenCode");
+    expect(tabLabel(tab)).toBe("OpenCode");
+    expect(tabDisplayTitle(tab, state.tabs).primary).toBe("OpenCode");
+
+    // Explicit rename still takes precedence over customLauncherLabel.
+    const renamed = setTabTitle(state, id, "API Refactor");
+    expect(tabLabel(renamed.tabs[0]!)).toBe("API Refactor");
+  });
+});

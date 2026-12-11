@@ -491,6 +491,7 @@
     checkout,
     tabId,
     launcher,
+    customLauncherId,
     initialPrompt,
     initialAutoWake = false,
     purpose,
@@ -538,6 +539,8 @@
     checkout?: string;
     tabId: string;
     launcher: LauncherKind;
+    /** Saved custom CLI launcher ID from `tools.json` (`terminal` mode). */
+    customLauncherId?: string;
     initialPrompt?: string;
     initialAutoWake?: boolean;
     /** What this session was launched for; selects the model it starts on (`cmd_terminal_spawn`'s `purpose`). */
@@ -2112,6 +2115,7 @@
             sessionId: !spawnResume || spawnResume.fork ? hostedId : null,
             reopenRowId,
             purpose: purpose ?? null,
+            customLauncherId: customLauncherId ?? null,
             onOutput,
           }));
         },
@@ -2123,7 +2127,7 @@
       // Only a plain shell positively at its prompt may end with its view.
       // An agent, a running job, or a context that cannot be read is kept.
       idle: async (sessionId) => {
-        if (launcher !== "shell") return false;
+        if (launcher !== "shell" || customLauncherId) return false;
         const context = parseTerminalContext(await invoke<unknown>("cmd_terminal_context", { sessionId }));
         // `busy` is only the foreground; a `cmd &` or a `^Z`'d editor is a job too.
         return context !== null && isProvablyIdle(context);
