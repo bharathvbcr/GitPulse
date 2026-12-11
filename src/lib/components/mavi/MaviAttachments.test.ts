@@ -223,6 +223,15 @@ describe("MaviNewThread attachments", () => {
     expect(newThreadSource).toContain("Local file paths cannot be read directly on the remote SSH host; inline images still work.");
     expect(newThreadSource).toContain("Clipboard images without a file path can't be sent directly to Antigravity; save the image to a file first.");
   });
+
+  it("enables approved post_create hooks when creating agent worktrees and surfaces notices", () => {
+    const fn = newThreadSource.slice(
+      newThreadSource.indexOf("async function createWorktree("),
+      newThreadSource.indexOf("function onKeydown("),
+    );
+    expect(fn).toContain("runHooks: true");
+    expect(fn).toContain('worktreeSetupNotices(outcome.output ?? {}, "create")');
+  });
 });
 
 describe("MaviTimeline attachments", () => {

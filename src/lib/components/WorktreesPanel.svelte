@@ -105,27 +105,35 @@
   let zeroCopyDevmap = $state(false);
   let sparsePathsInput = $state("");
   // Repository hooks run shell commands from a file the working tree
-  // controls, so they are off until asked for and, even then, run only when the
-  // exact file text was approved here.
+  // controls, so they default on only when the exact file text was already
+  // approved here; otherwise they stay off until asked for and approved.
   let runHooks = $state(false);
   let hooksPreview = $state<WorktreeHooksPreview | null>(null);
   let hooksError = $state<string | null>(null);
   let hooksBusy = $state(false);
+  let hooksTouched = false;
 
-  async function readHooksPreview() {
+  async function readHooksPreview(initializeRunHooks = false) {
     const repo = $repoStore.currentPath;
     // A tab switch ends this read's claim on the consent state: its finally
     // must not clear the busy flag of whatever the next repository started.
     const epoch = tabScope.epoch;
     hooksPreview = null;
     hooksError = null;
-    if (!repo || !runHooks) return;
+    if (!repo || (!initializeRunHooks && !runHooks)) return;
     hooksBusy = true;
     try {
       const preview = await invoke<WorktreeHooksPreview | null>("cmd_preview_worktree_hooks", { repoPath: repo });
-      if ($repoStore.currentPath === repo) hooksPreview = preview;
+      if (tabScope.isCurrent(epoch) && $repoStore.currentPath === repo) {
+        hooksPreview = preview;
+        if (initializeRunHooks && !hooksTouched) {
+          runHooks = Boolean(preview?.approved);
+        }
+      }
     } catch (err: unknown) {
-      if ($repoStore.currentPath === repo) hooksError = reportPanelError("worktrees", err);
+      if (tabScope.isCurrent(epoch) && $repoStore.currentPath === repo) {
+        hooksError = reportPanelError("worktrees", err);
+      }
     } finally {
       if (tabScope.isCurrent(epoch)) hooksBusy = false;
     }
@@ -148,6 +156,13 @@
     }
     if (tabScope.isCurrent(epoch)) await readHooksPreview();
   }
+
+  $effect(() => {
+    if (showAddForm) {
+      hooksTouched = false;
+      untrack(() => void readHooksPreview(true));
+    }
+  });
   let mergeConfirmPath = $state<string | null>(null);
   let mergingPath = $state<string | null>(null);
   /** Whether the armed merge lands as one commit; set when the confirm is armed, changeable until it is pressed. */
@@ -267,6 +282,7 @@
       hooksPreview = null;
       hooksError = null;
       hooksBusy = false;
+      hooksTouched = false;
       forkTarget = null;
       if (forkTimer !== null) clearTimeout(forkTimer);
       forkTimer = null;
@@ -1064,6 +1080,7 @@
         label="Run repository hooks (.gitpulse/hooks)"
         checked={runHooks}
         onchange={(next) => {
+          hooksTouched = true;
           runHooks = next;
           readHooksPreview();
         }}
@@ -1075,10 +1092,10 @@
           {:else if hooksBusy && !hooksPreview}
             <p>Reading the hooks file…</p>
           {:else if !hooksPreview}
-            <p>This repository has no hooks file.</p>
+            <p>This repository has no hooks file. Add <code class="font-mono">.gitpulse/hooks.json</code> to configure setup or teardown hooks.</p>
           {:else}
             <p>
-              {hooksPreview.file} runs these as shell commands in the new worktree and when merging:
+              {hooksPreview.file} runs these as shell commands in the worktree (on create, merge, and remove):
             </p>
             <pre class="mt-1 max-h-32 overflow-auto whitespace-pre-wrap font-mono text-textPrimary">{hooksPreview.content}</pre>
             {#if hooksPreview.approved}

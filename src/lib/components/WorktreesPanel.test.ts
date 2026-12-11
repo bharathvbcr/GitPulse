@@ -361,6 +361,12 @@ describe("the hooks consent belongs to the repository it was read for", () => {
     }
     expect(source).toContain("if (tabScope.isCurrent(epoch)) await readHooksPreview();");
   });
+
+  it("reads the hooks preview when opening the add form, defaults runHooks to approved, and names .gitpulse/hooks.json when absent", () => {
+    expect(source).toContain("untrack(() => void readHooksPreview(true));");
+    expect(source).toContain("runHooks = Boolean(preview?.approved);");
+    expect(source).toContain("This repository has no hooks file. Add <code class=\"font-mono\">.gitpulse/hooks.json</code>");
+  });
 });
 
 describe("a task state that could not be read is not an unbound worktree", () => {
