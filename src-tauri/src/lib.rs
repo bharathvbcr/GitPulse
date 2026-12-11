@@ -1017,6 +1017,8 @@ pub fn run() {
             cmd_workspace_link_candidates,
             cmd_insights_snapshot,
             cmd_collision_risk,
+            cmd_worktree_radar,
+            cmd_merge_conflicts,
             cmd_fleet_snapshot,
             cmd_fleet_record_metrics,
             cmd_markdown_render,

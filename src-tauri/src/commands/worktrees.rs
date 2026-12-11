@@ -483,6 +483,8 @@ pub struct WorktreeMergeBatchLane {
     pub commit_message: Option<String>,
     pub hot_files: Option<Vec<String>>,
     pub verify_in_scratch: Option<bool>,
+    #[serde(default)]
+    pub override_semantic_conflicts: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -748,6 +750,7 @@ pub(crate) fn worktree_merge_batch_guarded(
         req.commit_message = lane.commit_message.clone();
         req.hot_files = lane.hot_files.clone().unwrap_or_default();
         req.verify_in_scratch = lane.verify_in_scratch.unwrap_or(false);
+        req.override_semantic_conflicts = lane.override_semantic_conflicts.unwrap_or(false);
         queued_indices.push(idx);
         requests.push(req);
     }
@@ -1984,6 +1987,7 @@ mod tests {
                     commit_message: None,
                     hot_files: None,
                     verify_in_scratch: None,
+                    override_semantic_conflicts: None,
                 },
                 WorktreeMergeBatchLane {
                     worktree_path: None,
@@ -1993,6 +1997,7 @@ mod tests {
                     commit_message: None,
                     hot_files: None,
                     verify_in_scratch: None,
+                    override_semantic_conflicts: None,
                 },
                 WorktreeMergeBatchLane {
                     worktree_path: None,
@@ -2002,6 +2007,7 @@ mod tests {
                     commit_message: None,
                     hot_files: None,
                     verify_in_scratch: None,
+                    override_semantic_conflicts: None,
                 },
             ],
             false,
@@ -2076,6 +2082,7 @@ mod tests {
             commit_message: None,
             hot_files: None,
             verify_in_scratch: None,
+            override_semantic_conflicts: None,
         };
 
         // First land succeeds without removing the branch.

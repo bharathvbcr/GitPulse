@@ -19,7 +19,8 @@
 //!    merge conflicts across worktree `HEAD`s in an isolated scratch object store.
 
 use crate::codeintel::worktree_overlay::{
-    compute_worktree_dirty_nodes_readonly, open_worktree_or_anchor_csr, DirtyNodeScan,
+    compute_worktree_dirty_nodes_readonly, open_worktree_or_anchor_csr, DirtyNodeLabel,
+    DirtyNodeScan,
 };
 use crate::engine::git_cli::{resolve_git_common_dir, validate_repo, validate_repo_git_safe};
 use crate::engine::object_quarantine::MergeCandidate;
@@ -776,6 +777,26 @@ pub struct ClaimConflict {
     pub overlapping_symbols: Vec<String>,
 }
 
+/// Maximum number of per-conflict symbol/file diagnostic entries attached to one
+/// [`SemanticLaneConflict`].
+pub const MAX_SEMANTIC_CONFLICT_DIAGNOSTICS: usize = 16;
+
+/// Symbol/file diagnostic for one direct or 1-hop semantic conflict entry.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SemanticConflictSymbol {
+    pub file_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    /// For 1-hop caller/callee conflicts, the linked file on the other side.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub related_file_path: Option<String>,
+    /// For 1-hop caller/callee conflicts, the linked symbol on the other side.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub related_symbol: Option<String>,
+    /// `"same_csr_node"` or `"caller_callee_1hop"`
+    pub relation: String,
+}
+
 /// Cross-worktree semantic graph collision detected via `WorktreeOverlay` `RoaringBitmap`
 /// and 1-hop `CsrGraphReader` caller/callee adjacency.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -788,6 +809,12 @@ pub struct SemanticLaneConflict {
     pub relation: String,
     pub direct_dirty_node_overlap: usize,
     pub caller_callee_linked_nodes: usize,
+    /// Bounded sample of conflicting symbol/file entries.
+    #[serde(default)]
+    pub symbols: Vec<SemanticConflictSymbol>,
+    /// Bounded unique list of repo-relative file paths involved in this conflict.
+    #[serde(default)]
+    pub files: Vec<String>,
 }
 
 /// Quarantined 3-way committed merge conflict between two sibling worktrees.
@@ -832,6 +859,14 @@ pub struct ParallelAgentRadarReport {
     pub scan_errors: Vec<RadarScanError>,
 }
 
+/// One lane or worktree's dirty CSR nodes plus file/symbol labels for semantic conflict analysis.
+pub(crate) struct SemanticOverlayEntry {
+    pub worktree: String,
+    pub branch: Option<String>,
+    pub dirty_nodes: RoaringBitmap,
+    pub node_labels: HashMap<u32, DirtyNodeLabel>,
+}
+
 /// Per-worktree dirty-node scan results, tallied so a failed scan is never counted as done.
 #[derive(Default)]
 struct OverlayScan {
@@ -839,7 +874,7 @@ struct OverlayScan {
     unscanned: usize,
     truncated: bool,
     errors: Vec<RadarScanError>,
-    overlays: Vec<(String, Option<String>, RoaringBitmap)>,
+    overlays: Vec<SemanticOverlayEntry>,
 }
 
 #[cfg(test)]
@@ -879,8 +914,12 @@ fn scan_worktree_overlays_within(
                 out.scanned += 1;
                 out.truncated |= found.truncated;
                 if !found.dirty_nodes.is_empty() {
-                    out.overlays
-                        .push((wt.path.clone(), wt.branch.clone(), found.dirty_nodes));
+                    out.overlays.push(SemanticOverlayEntry {
+                        worktree: wt.path.clone(),
+                        branch: wt.branch.clone(),
+                        dirty_nodes: found.dirty_nodes,
+                        node_labels: found.node_labels,
+                    });
                 }
             }
             Err(err) => {
@@ -6950,15 +6989,17 @@ fn compute_claim_conflicts(lanes: &[AgentLaneClaim]) -> Vec<ClaimConflict> {
     out
 }
 
-fn compute_semantic_conflicts(
-    overlays: &[(String, Option<String>, RoaringBitmap)],
+pub(crate) fn compute_semantic_conflicts(
+    overlays: &[SemanticOverlayEntry],
     csr: &devmap_store::CsrGraphReader,
 ) -> Vec<SemanticLaneConflict> {
     let mut conflicts = Vec::new();
     for i in 0..overlays.len() {
         for j in (i + 1)..overlays.len() {
-            let (wt_a, br_a, bits_a) = &overlays[i];
-            let (wt_b, br_b, bits_b) = &overlays[j];
+            let entry_a = &overlays[i];
+            let entry_b = &overlays[j];
+            let bits_a = &entry_a.dirty_nodes;
+            let bits_b = &entry_b.dirty_nodes;
             if bits_a.is_empty() || bits_b.is_empty() {
                 continue;
             }
@@ -6967,14 +7008,63 @@ fn compute_semantic_conflicts(
 
             let mut direct_overlap = 0usize;
             let mut linked_1hop = 0usize;
+            let mut symbol_entries: BTreeSet<SemanticConflictSymbol> = BTreeSet::new();
+            let mut file_entries: BTreeSet<String> = BTreeSet::new();
+
+            let record_label = |label: Option<&DirtyNodeLabel>, files: &mut BTreeSet<String>| {
+                if let Some(l) = label {
+                    if !l.file_path.is_empty() && files.len() < MAX_SEMANTIC_CONFLICT_DIAGNOSTICS {
+                        files.insert(l.file_path.clone());
+                    }
+                }
+            };
 
             for &u in &vec_a {
                 if bits_b.contains(u) {
                     direct_overlap += 1;
+                    let label = entry_a
+                        .node_labels
+                        .get(&u)
+                        .or_else(|| entry_b.node_labels.get(&u));
+                    record_label(label, &mut file_entries);
+                    if let Some(l) = label {
+                        if symbol_entries.len() < MAX_SEMANTIC_CONFLICT_DIAGNOSTICS {
+                            symbol_entries.insert(SemanticConflictSymbol {
+                                file_path: l.file_path.clone(),
+                                symbol: l.symbol.clone(),
+                                related_file_path: None,
+                                related_symbol: None,
+                                relation: "same_csr_node".to_string(),
+                            });
+                        }
+                    }
                 }
                 for &target in csr.outgoing_edges(u) {
                     if target != u && bits_b.contains(target) {
                         linked_1hop += 1;
+                        let la = entry_a.node_labels.get(&u);
+                        let lb = entry_b.node_labels.get(&target);
+                        record_label(la, &mut file_entries);
+                        record_label(lb, &mut file_entries);
+                        if symbol_entries.len() < MAX_SEMANTIC_CONFLICT_DIAGNOSTICS {
+                            if let Some(a_lbl) = la {
+                                symbol_entries.insert(SemanticConflictSymbol {
+                                    file_path: a_lbl.file_path.clone(),
+                                    symbol: a_lbl.symbol.clone(),
+                                    related_file_path: lb.map(|b| b.file_path.clone()),
+                                    related_symbol: lb.and_then(|b| b.symbol.clone()),
+                                    relation: "caller_callee_1hop".to_string(),
+                                });
+                            } else if let Some(b_lbl) = lb {
+                                symbol_entries.insert(SemanticConflictSymbol {
+                                    file_path: b_lbl.file_path.clone(),
+                                    symbol: b_lbl.symbol.clone(),
+                                    related_file_path: None,
+                                    related_symbol: None,
+                                    relation: "caller_callee_1hop".to_string(),
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -6982,6 +7072,29 @@ fn compute_semantic_conflicts(
                 for &target in csr.outgoing_edges(v) {
                     if target != v && bits_a.contains(target) {
                         linked_1hop += 1;
+                        let lb = entry_b.node_labels.get(&v);
+                        let la = entry_a.node_labels.get(&target);
+                        record_label(lb, &mut file_entries);
+                        record_label(la, &mut file_entries);
+                        if symbol_entries.len() < MAX_SEMANTIC_CONFLICT_DIAGNOSTICS {
+                            if let Some(b_lbl) = lb {
+                                symbol_entries.insert(SemanticConflictSymbol {
+                                    file_path: b_lbl.file_path.clone(),
+                                    symbol: b_lbl.symbol.clone(),
+                                    related_file_path: la.map(|a| a.file_path.clone()),
+                                    related_symbol: la.and_then(|a| a.symbol.clone()),
+                                    relation: "caller_callee_1hop".to_string(),
+                                });
+                            } else if let Some(a_lbl) = la {
+                                symbol_entries.insert(SemanticConflictSymbol {
+                                    file_path: a_lbl.file_path.clone(),
+                                    symbol: a_lbl.symbol.clone(),
+                                    related_file_path: None,
+                                    related_symbol: None,
+                                    relation: "caller_callee_1hop".to_string(),
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -6993,13 +7106,15 @@ fn compute_semantic_conflicts(
                     "caller_callee_1hop"
                 };
                 conflicts.push(SemanticLaneConflict {
-                    worktree_a: wt_a.clone(),
-                    branch_a: br_a.clone(),
-                    worktree_b: wt_b.clone(),
-                    branch_b: br_b.clone(),
+                    worktree_a: entry_a.worktree.clone(),
+                    branch_a: entry_a.branch.clone(),
+                    worktree_b: entry_b.worktree.clone(),
+                    branch_b: entry_b.branch.clone(),
                     relation: relation.to_string(),
                     direct_dirty_node_overlap: direct_overlap,
                     caller_callee_linked_nodes: linked_1hop,
+                    symbols: symbol_entries.into_iter().collect(),
+                    files: file_entries.into_iter().collect(),
                 });
             }
         }
@@ -7251,7 +7366,7 @@ pub fn scan_parallel_agent_radar(
         truncated = true;
     }
 
-    let mut active_paths: HashSet<String> = overlays.iter().map(|(wt, _, _)| wt.clone()).collect();
+    let mut active_paths: HashSet<String> = overlays.iter().map(|o| o.worktree.clone()).collect();
     for lane in &lanes {
         if let Some(ref wt) = lane.worktree_path {
             active_paths.insert(wt.clone());
@@ -7938,6 +8053,7 @@ mod tests {
         let tally = scan_worktree_overlays(&scan_seam, |_| {
             Ok(DirtyNodeScan {
                 dirty_nodes: RoaringBitmap::new(),
+                node_labels: HashMap::new(),
                 truncated: true,
             })
         });
@@ -12517,6 +12633,243 @@ mod tests {
         assert!(
             !written.contains("closed_by") && !written.contains("verified"),
             "absent fields stay absent: {written}"
+        );
+    }
+
+    #[test]
+    fn radar_hunk_scoped_ignores_unrelated_symbol_and_reports_symbol_diagnostics() {
+        let dir = tempfile::tempdir().unwrap();
+        let anchor = dir.path();
+        git(anchor, &["init", "-q", "-b", "main"]);
+        fs::create_dir_all(anchor.join("src")).unwrap();
+
+        let caller_src = concat!(
+            "pub fn probe_caller() {\n",
+            "    probe_callee();\n",
+            "}\n",
+            "\n",
+            "pub fn unrelated_helper() -> i32 {\n",
+            "    1\n",
+            "}\n",
+        );
+        let callee_src = "pub fn probe_callee() {\n    let _ = 0;\n}\n";
+        fs::write(anchor.join("src/caller.rs"), caller_src).unwrap();
+        fs::write(anchor.join("src/callee.rs"), callee_src).unwrap();
+        git(anchor, &["add", "."]);
+        git(
+            anchor,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "-m",
+                "init",
+            ],
+        );
+        let head_sha = crate::engine::git_cli::git_text(anchor, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        crate::test_support::trust_repo(anchor);
+        crate::devmap::ensure_state_dir_excluded(anchor);
+
+        let scanned = devmap_extract::scan_tree(anchor).unwrap();
+        let hashes: std::collections::BTreeMap<String, u64> = scanned
+            .file_hashes()
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
+        let (grammar_ver, analyzer_ver) = devmap_extract::cache::current_payload_identity("rust");
+        let db = devmap_query::paths::store_path(anchor);
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let store = devmap_store::Store::open(&db).unwrap();
+        store.bind_repo_root(anchor).unwrap();
+        drop(store);
+
+        let caller_start = caller_src.find("pub fn probe_caller").unwrap() as i64;
+        let caller_end = (caller_src.find("pub fn unrelated_helper").unwrap() - 1) as i64;
+        let helper_start = caller_src.find("pub fn unrelated_helper").unwrap() as i64;
+        let helper_end = caller_src.len() as i64;
+        let callee_end = callee_src.len() as i64;
+
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO generations (id, created_at, head_sha, analysis_json, repo_root)
+             VALUES (1, 0.0, ?1, ?2, ?3)",
+            (
+                &head_sha,
+                r#"{"total_files":2,"total_symbols":3,"total_edges":1,"dead_symbols":[],"communities":[],"status":"Ok","unresolved_calls":0}"#,
+                anchor.to_string_lossy().as_ref(),
+            ),
+        )
+        .unwrap();
+        crate::test_support::stamp_current_resolver_epoch(&conn);
+        let engine_json = serde_json::to_string(&devmap_extract::ExtractionEngine::TreeSitter {
+            grammar: "rust".to_string(),
+            grammar_version: grammar_ver.parse::<u32>().unwrap_or(1),
+        })
+        .unwrap();
+        let caller_hash = *hashes.get("src/caller.rs").unwrap();
+        let callee_hash = *hashes.get("src/callee.rs").unwrap();
+
+        conn.execute(
+            "INSERT INTO paths (id, path) VALUES (1, 'src/caller.rs'), (2, 'src/callee.rs')",
+            [],
+        )
+        .unwrap();
+        let caller_extraction = serde_json::json!({
+            "file_path": "src/caller.rs",
+            "language": "rust",
+            "content_hash": caller_hash,
+            "parse_outcome": "Clean",
+            "symbols": [
+                {
+                    "name": "probe_caller",
+                    "qualified_name": "src/caller.rs::probe_caller",
+                    "kind": "Function",
+                    "span": { "start_byte": caller_start as usize, "end_byte": caller_end as usize },
+                    "is_exported": true
+                },
+                {
+                    "name": "unrelated_helper",
+                    "qualified_name": "src/caller.rs::unrelated_helper",
+                    "kind": "Function",
+                    "span": { "start_byte": helper_start as usize, "end_byte": helper_end as usize },
+                    "is_exported": true
+                }
+            ],
+            "imports": [],
+            "calls": []
+        })
+        .to_string();
+        let callee_extraction = serde_json::json!({
+            "file_path": "src/callee.rs",
+            "language": "rust",
+            "content_hash": callee_hash,
+            "parse_outcome": "Clean",
+            "symbols": [
+                {
+                    "name": "probe_callee",
+                    "qualified_name": "src/callee.rs::probe_callee",
+                    "kind": "Function",
+                    "span": { "start_byte": 0, "end_byte": callee_end as usize },
+                    "is_exported": true
+                }
+            ],
+            "imports": [],
+            "calls": []
+        })
+        .to_string();
+
+        conn.execute(
+            "INSERT INTO file_payloads
+               (payload_id, file_id, content_hash, language, parse_outcome_json, engine_json,
+                extraction_json, entry_wiring_json, grammar_version, analyzer_version)
+             VALUES (1, 1, ?1, 'rust', '\"Clean\"', ?2, ?3, '[]', ?4, ?5),
+                    (2, 2, ?6, 'rust', '\"Clean\"', ?2, ?7, '[]', ?4, ?5)",
+            (
+                caller_hash as i64,
+                engine_json,
+                &caller_extraction,
+                &grammar_ver,
+                &analyzer_ver,
+                callee_hash as i64,
+                &callee_extraction,
+            ),
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO file_rows (file_id, payload_id, valid_from, valid_to)
+             VALUES (1, 1, 1, NULL), (2, 2, 1, NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO payload_nodes
+               (payload_id, ord_in_file, name, qualified_name, kind, span_start, span_end, is_exported)
+             VALUES (1, 0, 'probe_caller', 'src/caller.rs::probe_caller', 'Function', ?1, ?2, 1),
+                    (1, 1, 'unrelated_helper', 'src/caller.rs::unrelated_helper', 'Function', ?3, ?4, 1),
+                    (2, 0, 'probe_callee', 'src/callee.rs::probe_callee', 'Function', 0, ?5, 1)",
+            (caller_start, caller_end, helper_start, helper_end, callee_end),
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO edge_rows
+               (edge_id, source_file_id, target_file_id, source_symbol, target_symbol,
+                edge_kind, confidence, valid_from, valid_to)
+             VALUES (0, 1, 2, 'probe_caller', 'probe_callee', 'Calls', 0.95, 1, NULL)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = devmap_store::Store::open(&db).unwrap();
+        let (_, edge_index) = store.generation_edges_with_id().unwrap().unwrap();
+        let csr_path = devmap_store::Store::csr_sidecar_path(&db);
+        edge_index.to_csr_writer().write_to_file(&csr_path).unwrap();
+        drop(store);
+
+        let wt_parent = tempfile::tempdir().unwrap();
+        let wt_a = wt_parent.path().join("lane-a");
+        let wt_b = wt_parent.path().join("lane-b");
+        git(
+            anchor,
+            &["worktree", "add", "-b", "lane/a", wt_a.to_str().unwrap()],
+        );
+        git(
+            anchor,
+            &["worktree", "add", "-b", "lane/b", wt_b.to_str().unwrap()],
+        );
+        crate::test_support::trust_repo(&wt_a);
+        crate::test_support::trust_repo(&wt_b);
+
+        // Case A: Lane A edits ONLY `unrelated_helper` in `src/caller.rs`; Lane B edits `probe_callee`.
+        // Hunk-scoped dirtying must produce ZERO semantic conflicts.
+        fs::write(
+            wt_a.join("src/caller.rs"),
+            caller_src.replace("    1\n", "    42\n"),
+        )
+        .unwrap();
+        fs::write(
+            wt_b.join("src/callee.rs"),
+            callee_src.replace("let _ = 0;", "let _ = 9;"),
+        )
+        .unwrap();
+
+        let clean_radar = scan_parallel_agent_radar(anchor.to_str().unwrap()).unwrap();
+        assert!(clean_radar.csr_graph_available, "{clean_radar:?}");
+        assert!(
+            clean_radar.semantic_conflicts.is_empty(),
+            "editing unrelated_helper must NOT trigger a 1-hop semantic conflict with probe_callee: {:?}",
+            clean_radar.semantic_conflicts
+        );
+
+        // Case B: Lane A edits `probe_caller` directly -> must report 1-hop semantic conflict
+        // with populated bounded `files` and `symbols` diagnostics.
+        fs::write(
+            wt_a.join("src/caller.rs"),
+            caller_src.replace("probe_callee();", "probe_callee(); // touched"),
+        )
+        .unwrap();
+        let conflict_radar = scan_parallel_agent_radar(anchor.to_str().unwrap()).unwrap();
+        let conflict = conflict_radar
+            .semantic_conflicts
+            .iter()
+            .find(|c| c.relation == "caller_callee_1hop")
+            .expect("expected 1-hop caller/callee semantic conflict");
+        assert!(conflict.caller_callee_linked_nodes >= 1);
+        assert!(
+            conflict.files.contains(&"src/caller.rs".to_string())
+                && conflict.files.contains(&"src/callee.rs".to_string()),
+            "expected both files in diagnostics: {conflict:?}"
+        );
+        assert!(
+            !conflict.symbols.is_empty()
+                && conflict.symbols.len() <= MAX_SEMANTIC_CONFLICT_DIAGNOSTICS,
+            "expected bounded symbol diagnostics: {conflict:?}"
         );
     }
 }

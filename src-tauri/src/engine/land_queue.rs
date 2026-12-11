@@ -115,6 +115,9 @@ pub struct LandRequest {
     /// `refs/gitpulse/green/<target_branch>`; the result's `green_ref_note`
     /// names any cold-scratch fallback.
     pub verify_in_scratch: bool,
+    /// When `true`, bypass the semantic conflict preflight hold inside
+    /// `execute_batch` and allow quarantined `git merge-tree` to proceed.
+    pub override_semantic_conflicts: bool,
     /// Optional cooperative cancellation token checked while queued/waiting.
     pub cancel: Option<Arc<AtomicBool>>,
 }
@@ -137,6 +140,7 @@ impl LandRequest {
             hot_files: Vec::new(),
             branch_wide_ticket: false,
             verify_in_scratch: false,
+            override_semantic_conflicts: false,
             cancel: None,
         }
     }
@@ -633,6 +637,7 @@ impl LandQueueRegistry {
         let mut quarantine_runs = 0usize;
         let mut cas_attempts = 0usize;
         let mut rebuilds = 0usize;
+        let mut semantic_preflight_done = false;
 
         loop {
             remaining.retain(|&idx| {
@@ -645,6 +650,28 @@ impl LandQueueRegistry {
             });
             if remaining.is_empty() {
                 break;
+            }
+
+            if !semantic_preflight_done {
+                semantic_preflight_done = true;
+                let held_semantic = preflight_batch_semantic_conflicts(&repo, &batch, &remaining);
+                if !held_semantic.is_empty() {
+                    remaining.retain(|&idx| {
+                        if let Some((message, path)) = held_semantic.get(&idx) {
+                            final_outcomes[idx] = Some(Err(LandError::Held {
+                                reason: HeldReason::SemanticConflict,
+                                message: message.clone(),
+                                path: path.clone(),
+                            }));
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    if remaining.is_empty() {
+                        break;
+                    }
+                }
             }
 
             // Acquire per-batch hot-file FIFO ticket if any remaining item requests one.
@@ -3272,6 +3299,145 @@ fn submit_batch_inner(
     })
 }
 
+fn format_semantic_conflict_details(
+    conflict: &crate::engine::agent_bus::SemanticLaneConflict,
+) -> String {
+    if !conflict.symbols.is_empty() {
+        let parts: Vec<String> = conflict
+            .symbols
+            .iter()
+            .take(4)
+            .map(|s| {
+                let lhs = match &s.symbol {
+                    Some(sym) => format!("{}::{sym}", s.file_path),
+                    None => s.file_path.clone(),
+                };
+                match (&s.related_file_path, &s.related_symbol) {
+                    (Some(rf), Some(rs)) => format!("{lhs} -> {rf}::{rs}"),
+                    (Some(rf), None) => format!("{lhs} -> {rf}"),
+                    _ => lhs,
+                }
+            })
+            .collect();
+        return parts.join(", ");
+    }
+    if !conflict.files.is_empty() {
+        return conflict.files.join(", ");
+    }
+    format!(
+        "{} direct / {} 1-hop linked CSR node(s)",
+        conflict.direct_dirty_node_overlap, conflict.caller_callee_linked_nodes
+    )
+}
+
+/// Checks active batch lanes against the repository's CSR graph before
+/// quarantined `git merge-tree` execution. Returns a map of `batch_idx -> (reason, path)`
+/// for lanes that should be held with [`HeldReason::SemanticConflict`].
+///
+/// Degrades cleanly (holds nothing) when the CSR sidecar is missing or stale.
+fn preflight_batch_semantic_conflicts(
+    repo: &Path,
+    batch: &[Arc<QueueEntry>],
+    remaining: &[usize],
+) -> HashMap<usize, (String, Option<String>)> {
+    let mut held = HashMap::new();
+    if remaining.len() < 2
+        || remaining
+            .iter()
+            .all(|&idx| batch[idx].req.override_semantic_conflicts)
+    {
+        return held;
+    }
+
+    let Some((csr_reader, _gen)) =
+        crate::codeintel::worktree_overlay::open_worktree_or_anchor_csr(repo)
+    else {
+        return held;
+    };
+
+    let repo_str = repo.to_string_lossy();
+    let wt_by_branch: HashMap<String, String> =
+        crate::engine::worktree::list_worktrees_lite(&repo_str)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|w| !w.is_bare)
+            .filter_map(|w| w.branch.map(|b| (b, w.path)))
+            .collect();
+
+    let mut overlays = Vec::with_capacity(remaining.len());
+    for &idx in remaining {
+        let req = &batch[idx].req;
+        let scan = wt_by_branch
+            .get(&req.branch)
+            .and_then(|wt_path| {
+                crate::codeintel::worktree_overlay::compute_worktree_dirty_nodes_readonly(
+                    wt_path,
+                    Some(repo),
+                )
+                .ok()
+            })
+            .filter(|s| !s.dirty_nodes.is_empty())
+            .or_else(|| {
+                crate::codeintel::worktree_overlay::compute_commit_dirty_nodes_readonly(
+                    repo,
+                    &req.source_oid,
+                )
+                .ok()
+            })
+            .unwrap_or_default();
+
+        if !scan.dirty_nodes.is_empty() {
+            overlays.push(crate::engine::agent_bus::SemanticOverlayEntry {
+                worktree: idx.to_string(),
+                branch: Some(req.branch.clone()),
+                dirty_nodes: scan.dirty_nodes,
+                node_labels: scan.node_labels,
+            });
+        }
+    }
+
+    if overlays.len() < 2 {
+        return held;
+    }
+
+    let conflicts = crate::engine::agent_bus::compute_semantic_conflicts(&overlays, &csr_reader);
+    for conflict in conflicts {
+        let Ok(idx_a) = conflict.worktree_a.parse::<usize>() else {
+            continue;
+        };
+        let Ok(idx_b) = conflict.worktree_b.parse::<usize>() else {
+            continue;
+        };
+        let detail = format_semantic_conflict_details(&conflict);
+        let first_path = conflict.files.first().cloned();
+        let relation_label = if conflict.relation == "same_csr_node" {
+            "overlapping symbol"
+        } else {
+            "1-hop caller/callee"
+        };
+
+        for (this_idx, peer_branch) in [
+            (idx_a, conflict.branch_b.as_deref().unwrap_or("peer lane")),
+            (idx_b, conflict.branch_a.as_deref().unwrap_or("peer lane")),
+        ] {
+            if batch[this_idx].req.override_semantic_conflicts {
+                continue;
+            }
+            let msg = format!(
+                "held by semantic conflict preflight ({relation_label}) with {peer_branch}: {detail}"
+            );
+            held.entry(this_idx)
+                .and_modify(|(existing_msg, _): &mut (String, Option<String>)| {
+                    existing_msg.push_str("; ");
+                    existing_msg.push_str(&msg);
+                })
+                .or_insert((msg, first_path.clone()));
+        }
+    }
+
+    held
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4517,5 +4683,188 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let err = open_tickets_db(&link).expect_err("symlinked db must be refused");
         assert!(err.to_string().contains("symlink"), "{err:?}");
+    }
+
+    #[test]
+    fn execute_batch_holds_semantically_conflicting_lanes_unless_overridden() {
+        let dir = init_repo();
+        let repo = dir.path();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+
+        let caller_src = "pub fn probe_caller() {\n    probe_callee();\n}\n";
+        let callee_src = "pub fn probe_callee() {\n    let _ = 0;\n}\n";
+        std::fs::write(repo.join("src/caller.rs"), caller_src).unwrap();
+        std::fs::write(repo.join("src/callee.rs"), callee_src).unwrap();
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-q", "-m", "add caller and callee"]);
+        let base_oid = git(repo, &["rev-parse", "refs/heads/main"]);
+        crate::devmap::ensure_state_dir_excluded(repo);
+
+        // Seed DevMap store + CSR sidecar with `probe_caller -> probe_callee` edge.
+        let scanned = devmap_extract::scan_tree(repo).unwrap();
+        let hashes: std::collections::BTreeMap<String, u64> = scanned
+            .file_hashes()
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
+        let (grammar_ver, analyzer_ver) = devmap_extract::cache::current_payload_identity("rust");
+        let engine_json = serde_json::to_string(&devmap_extract::ExtractionEngine::TreeSitter {
+            grammar: "rust".to_string(),
+            grammar_version: grammar_ver.parse::<u32>().unwrap_or(1),
+        })
+        .unwrap();
+        let db = devmap_query::paths::store_path(repo);
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let store = devmap_store::Store::open(&db).unwrap();
+        store.bind_repo_root(repo).unwrap();
+        drop(store);
+
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO generations (id, created_at, head_sha, analysis_json, repo_root)
+             VALUES (1, 0.0, ?1, ?2, ?3)",
+            (
+                &base_oid,
+                r#"{"total_files":2,"total_symbols":2,"total_edges":1,"dead_symbols":[],"communities":[],"status":"Ok","unresolved_calls":0}"#,
+                repo.to_string_lossy().as_ref(),
+            ),
+        )
+        .unwrap();
+        crate::test_support::stamp_current_resolver_epoch(&conn);
+        for (idx, (path, sym, span_end)) in [
+            ("src/caller.rs", "probe_caller", caller_src.len() as i64),
+            ("src/callee.rs", "probe_callee", callee_src.len() as i64),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let id = (idx + 1) as i64;
+            let raw_hash = *hashes.get(*path).unwrap();
+            conn.execute("INSERT INTO paths (id, path) VALUES (?1, ?2)", (id, *path))
+                .unwrap();
+            let extraction_json = serde_json::json!({
+                "file_path": *path,
+                "language": "rust",
+                "content_hash": raw_hash,
+                "parse_outcome": "Clean",
+                "symbols": [{
+                    "name": *sym,
+                    "qualified_name": format!("{path}::{sym}"),
+                    "kind": "Function",
+                    "span": { "start_byte": 0, "end_byte": *span_end as usize },
+                    "is_exported": true
+                }],
+                "imports": [],
+                "calls": []
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO file_payloads
+                   (payload_id, file_id, content_hash, language, parse_outcome_json, engine_json,
+                    extraction_json, entry_wiring_json, grammar_version, analyzer_version)
+                 VALUES (?1, ?1, ?2, 'rust', '\"Clean\"', ?3, ?4, '[]', ?5, ?6)",
+                (
+                    id,
+                    raw_hash as i64,
+                    &engine_json,
+                    &extraction_json,
+                    &grammar_ver,
+                    &analyzer_ver,
+                ),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO file_rows (file_id, payload_id, valid_from, valid_to)
+                 VALUES (?1, ?1, 1, NULL)",
+                [id],
+            )
+            .unwrap();
+            let qname = format!("{path}::{sym}");
+            conn.execute(
+                "INSERT INTO payload_nodes
+                   (payload_id, ord_in_file, name, qualified_name, kind, span_start, span_end, is_exported)
+                 VALUES (?1, 0, ?2, ?3, 'Function', 0, ?4, 1)",
+                (id, *sym, &qname, *span_end),
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO edge_rows
+               (edge_id, source_file_id, target_file_id, source_symbol, target_symbol,
+                edge_kind, confidence, valid_from, valid_to)
+             VALUES (0, 1, 2, 'probe_caller', 'probe_callee', 'Calls', 0.95, 1, NULL)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = devmap_store::Store::open(&db).unwrap();
+        let (_, edge_index) = store.generation_edges_with_id().unwrap().unwrap();
+        let csr_path = devmap_store::Store::csr_sidecar_path(&db);
+        edge_index.to_csr_writer().write_to_file(&csr_path).unwrap();
+        drop(store);
+
+        // Two branches touching disjoint files (`src/caller.rs` vs `src/callee.rs`) that
+        // merge cleanly textually but collide semantically over the 1-hop CSR call edge.
+        let oid_caller = make_branch_commit(
+            repo,
+            "lane/caller",
+            "src/caller.rs",
+            "pub fn probe_caller() {\n    probe_callee(); // changed\n}\n",
+            &base_oid,
+        );
+        let oid_callee = make_branch_commit(
+            repo,
+            "lane/callee",
+            "src/callee.rs",
+            "pub fn probe_callee() {\n    let _ = 99;\n}\n",
+            &base_oid,
+        );
+
+        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+
+        // 1. Default (`override_semantic_conflicts = false`): both lanes are held.
+        let req_a = LandRequest::new(repo, "lane/caller", "main", &oid_caller);
+        let req_b = LandRequest::new(repo, "lane/callee", "main", &oid_callee);
+        let held = registry.submit_batch(vec![req_a, req_b]);
+        assert_eq!(held.len(), 2);
+        for outcome in &held {
+            match outcome {
+                Err(LandError::Held {
+                    reason, message, ..
+                }) => {
+                    assert_eq!(*reason, HeldReason::SemanticConflict);
+                    assert!(
+                        message.contains("probe_caller") || message.contains("src/caller.rs"),
+                        "expected semantic diagnostics in hold message: {message}"
+                    );
+                }
+                other => panic!("expected Held(SemanticConflict), got {other:?}"),
+            }
+        }
+        assert_eq!(
+            git(repo, &["rev-parse", "refs/heads/main"]),
+            base_oid,
+            "main must not advance when batch lanes are held for semantic conflict"
+        );
+
+        // 2. With `override_semantic_conflicts = true`: both lanes land cleanly.
+        let mut req_a_override = LandRequest::new(repo, "lane/caller", "main", &oid_caller);
+        req_a_override.override_semantic_conflicts = true;
+        let mut req_b_override = LandRequest::new(repo, "lane/callee", "main", &oid_callee);
+        req_b_override.override_semantic_conflicts = true;
+        let landed = registry.submit_batch(vec![req_a_override, req_b_override]);
+        assert_eq!(landed.len(), 2);
+        assert!(
+            landed[0].is_ok(),
+            "caller lane must land when overridden: {:?}",
+            landed[0]
+        );
+        assert!(
+            landed[1].is_ok(),
+            "callee lane must land when overridden: {:?}",
+            landed[1]
+        );
+        assert_ne!(git(repo, &["rev-parse", "refs/heads/main"]), base_oid);
     }
 }

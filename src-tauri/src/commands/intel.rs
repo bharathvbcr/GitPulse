@@ -396,6 +396,28 @@ pub async fn cmd_collision_risk(
     off_thread(move || Ok(crate::insights::collision_risk(&repo_path))).await
 }
 
+/// 3-layer parallel agent collision radar (claims, hunk-scoped CSR semantic
+/// conflicts, and quarantined ODB `git merge-tree` conflicts).
+#[tauri::command(async)]
+pub async fn cmd_worktree_radar(
+    repo_path: String,
+) -> Result<crate::engine::agent_bus::ParallelAgentRadarReport, IpcError> {
+    off_thread(move || crate::engine::agent_bus::scan_parallel_agent_radar(&repo_path)).await
+}
+
+/// Quarantined pairwise `git merge-tree` conflict detection across worktrees.
+#[tauri::command(async)]
+pub async fn cmd_merge_conflicts(
+    repo_path: String,
+) -> Result<crate::insights::merge_conflicts::MergeConflicts, IpcError> {
+    off_thread(move || {
+        Ok(crate::insights::merge_conflicts::merge_conflicts(
+            &repo_path,
+        ))
+    })
+    .await
+}
+
 /// The cheap facet for a whole workspace of repositories, in one round trip.
 ///
 /// Two `git` spawns per repository plus a read-only look at each repository's

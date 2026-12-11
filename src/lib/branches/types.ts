@@ -350,7 +350,12 @@ export type MergeTeardownError =
   | { code: "write_tree_unavailable"; message: string };
 
 /** `engine::merge_tree::HeldReason`. */
-export type HeldReason = "checkout_dirty" | "checkout_unreadable" | "checkout_locked" | "commit_hooks";
+export type HeldReason =
+  | "checkout_dirty"
+  | "checkout_unreadable"
+  | "checkout_locked"
+  | "commit_hooks"
+  | "semantic_conflict";
 
 /** `engine::worktree_hooks::WorktreeHooksConfig`. */
 export interface WorktreeHooksConfig {

@@ -12,6 +12,8 @@
   import { describeFailure } from "../ui/copy/describeFailure";
   import { fade, scale } from "svelte/transition";
   import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../ui/transitions";
+  import type { MergeConflicts, ParallelAgentRadarReport } from "../insights/types";
+  type MergePreflightModule = typeof import("../insights/mergePreflight");
 
   let { request, onClose }: { request: MergeRequest; onClose: () => void } = $props();
   let selectedRef = $state(untrack(() => request.sourceRef));
@@ -20,6 +22,11 @@
   let scope = $state<"all" | "local" | "remote">("all");
   let busy = $state(false);
   let error = $state<string | null>(null);
+  let preflightLoading = $state(false);
+  let preflightRadar = $state<ParallelAgentRadarReport | null>(null);
+  let preflightMergeConflicts = $state<MergeConflicts | null>(null);
+  let preflightMod = $state<MergePreflightModule | null>(null);
+  let preflightSeq = 0;
   let searchInput: HTMLInputElement | undefined = $state();
   let choicesEl: HTMLDivElement | undefined = $state();
   const MAX_VISIBLE = 100;
@@ -35,6 +42,44 @@
   let blocked = $derived(mergeBlockedReason($repoStore, request));
   let selectionMissing = $derived(selectedRef !== "" && !source);
   let conflicted = $derived($repoStore.operation.operation?.conflicted_total || $repoStore.conflictedCount);
+  let preflight = $derived(
+    source && preflightMod
+      ? preflightMod.summarizeBranchMergePreflight(
+          preflightRadar,
+          preflightMergeConflicts,
+          source.name,
+          request.targetBranch,
+          source.commit_oid,
+        )
+      : null,
+  );
+
+  $effect(() => {
+    const repoPath = request.repoPath;
+    const chosen = source;
+    if (!repoPath || !chosen) {
+      preflightLoading = false;
+      preflightRadar = null;
+      preflightMergeConflicts = null;
+      return;
+    }
+    const seq = ++preflightSeq;
+    preflightLoading = true;
+    void Promise.all([
+      import("../insights/client"),
+      import("../insights/mergePreflight"),
+    ]).then(async ([{ getWorktreeRadar, getMergeConflicts }, mod]) => {
+      const [radar, mc] = await Promise.all([
+        getWorktreeRadar(repoPath).catch(() => null),
+        getMergeConflicts(repoPath).catch(() => null),
+      ]);
+      if (seq !== preflightSeq) return;
+      preflightMod = mod;
+      preflightRadar = radar;
+      preflightMergeConflicts = mc;
+      preflightLoading = false;
+    });
+  });
 
   // Child bindings settle after actions; focus only once the input is mounted.
   onMount(() => { searchInput?.focus(); });
@@ -198,6 +243,39 @@
       <p id="merge-choice-help" class="text-micro text-textMuted">Use arrow keys to choose a branch. Tab moves to merge options.</p>
       {#if selectionMissing}<p role="alert" class="gp-notice" data-tone="warn">The selected branch is no longer available. Choose another branch.</p>{/if}
       {#if blocked}<p role="status" class="gp-notice" data-tone="warn"><AlertTriangle size={14} class="shrink-0 mt-0.5" style="color: var(--gp-notice-ink)" />{blocked}</p>{/if}
+      {#if preflightLoading && source}
+        <p class="text-micro text-textMuted" role="status" data-testid="merge-preflight-loading">Checking merge-tree and semantic conflicts…</p>
+      {:else if preflight?.hasWarnings}
+        <div class="space-y-1.5" data-testid="merge-preflight-warnings">
+          {#if preflight.mergeTreeConflicts.length > 0}
+            <div role="alert" class="gp-notice flex-col items-start gap-1" data-tone="danger" data-testid="merge-preflight-odb-conflicts">
+              <div class="flex items-center gap-1.5 font-semibold">
+                <AlertTriangle size={13} class="shrink-0" />
+                <span>Pairwise merge-tree conflict{preflight.mergeTreeConflicts.length === 1 ? "" : "s"} detected</span>
+              </div>
+              {#each preflight.mergeTreeConflicts as item (`${item.labelA}-${item.labelB}-${item.state}`)}
+                <p class="text-micro font-mono break-all">
+                  {item.labelA} ↔ {item.labelB}: {item.state === "conflict" ? (item.paths.slice(0, 4).join(", ") || `${item.pathsTotal} path(s)`) : (item.reason ?? "merge state unknown")}
+                </p>
+              {/each}
+            </div>
+          {/if}
+          {#if preflight.semanticConflicts.length > 0}
+            <div role="alert" class="gp-notice flex-col items-start gap-1" data-tone="warn" data-testid="merge-preflight-semantic-conflicts">
+              <div class="flex items-center gap-1.5 font-semibold">
+                <AlertTriangle size={13} class="shrink-0" />
+                <span>Semantic symbol conflict{preflight.semanticConflicts.length === 1 ? "" : "s"} detected</span>
+              </div>
+              {#each preflight.semanticConflicts as conflict (`${conflict.worktree_a}-${conflict.worktree_b}-${conflict.relation}`)}
+                <p class="text-micro font-mono break-all">{preflightMod?.formatSemanticConflictLine(conflict)}</p>
+              {/each}
+            </div>
+          {/if}
+          {#if preflight.csrDegradedNotice}
+            <p role="status" class="gp-notice text-micro" data-tone="warn" data-testid="merge-preflight-csr-degraded">{preflight.csrDegradedNotice}</p>
+          {/if}
+        </div>
+      {/if}
       {#if error}<p role="alert" class="gp-notice break-words whitespace-pre-wrap" data-tone="danger">{error}</p>{/if}
       {#if $repoStore.statuses.length > 0 && !blocked && !error}<p class="text-textMuted">You have uncommitted changes. Git may require you to commit or stash them first.</p>{/if}
       <fieldset class="space-y-1.5" disabled={busy}>

@@ -113,6 +113,9 @@ pub enum HeldReason {
     CheckoutLocked,
     /// A repository hook the object-database commit would skip is active.
     CommitHooks,
+    /// Two or more active batch lanes touch overlapping or 1-hop caller/callee
+    /// symbols in the CSR graph and were not explicitly overridden.
+    SemanticConflict,
 }
 
 /// What stops one checkout from being moved.

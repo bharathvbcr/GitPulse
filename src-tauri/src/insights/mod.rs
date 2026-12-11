@@ -31,8 +31,8 @@ pub use collision_memo::{
     collision_for_path_memoized, MemoizedCollision, TTL as COLLISION_MEMO_TTL,
 };
 pub use entity_collision::{
-    classify_incoming, classify_overlapping_path, parse_old_side_ranges, EntityCollisionKind,
-    EntityCollisionVerdict, IncomingEdit, LineRange, OldSideHunk,
+    classify_incoming, classify_overlapping_path, parse_old_side_ranges, party_edits,
+    EntityCollisionKind, EntityCollisionVerdict, IncomingEdit, LineRange, OldSideHunk,
 };
 pub use live_sessions::{
     sessions, AppStateFacet, SessionRow, SessionsReport, DEFAULT_SESSIONS_CAP,

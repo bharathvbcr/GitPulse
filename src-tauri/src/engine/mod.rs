@@ -44,7 +44,7 @@ pub use agent_bus::{
     list_lanes, post_message, read_messages, register_or_update_lane,
     register_or_update_lane_with_conflicts, release_lane, scan_parallel_agent_radar,
     AgentBusMessage, AgentInboxPage, AgentLaneClaim, ClaimConflict, OdbPairConflict,
-    ParallelAgentRadarReport, SemanticLaneConflict,
+    ParallelAgentRadarReport, SemanticConflictSymbol, SemanticLaneConflict,
 };
 pub use cow_clone::{reflink_copy_dir, reflink_ignored_caches, ReflinkResult};
 pub use portless::{detect_worktree_routes, hash_port, read_portless_routes, WorktreeRouteInfo};

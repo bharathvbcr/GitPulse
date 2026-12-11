@@ -385,6 +385,7 @@ export interface WorktreeMergeBatchLane {
   commit_message: string | null;
   hot_files: string[] | null;
   verify_in_scratch: boolean | null;
+  override_semantic_conflicts?: boolean | null;
 }
 
 export interface WorktreeMergeBatchOutcome {

@@ -48,12 +48,16 @@ export function eligibleLandWorktrees(worktrees: readonly WorktreeInfo[]): Workt
 export function buildBatchMergeLanes(
   worktrees: readonly WorktreeInfo[],
   selectedPaths: ReadonlySet<string>,
-  options: { squashOverride?: boolean | null; verifyInScratch?: boolean } = {},
+  options: {
+    squashOverride?: boolean | null;
+    verifyInScratch?: boolean;
+    overrideSemanticConflicts?: boolean;
+  } = {},
 ): WorktreeMergeBatchLane[] {
   const out: WorktreeMergeBatchLane[] = [];
   for (const wt of worktrees) {
     if (!selectedPaths.has(wt.path) || !wt.branch || wt.is_main) continue;
-    out.push({
+    const lane: WorktreeMergeBatchLane = {
       worktree_path: wt.path,
       branch: wt.branch,
       source_oid: wt.head || null,
@@ -64,7 +68,11 @@ export function buildBatchMergeLanes(
       commit_message: null,
       hot_files: null,
       verify_in_scratch: options.verifyInScratch ?? false,
-    });
+    };
+    if (options.overrideSemanticConflicts) {
+      lane.override_semantic_conflicts = true;
+    }
+    out.push(lane);
   }
   return out;
 }

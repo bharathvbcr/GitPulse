@@ -424,3 +424,67 @@ export interface MergeConflicts {
   truncated: boolean;
   items: PairVerdict[];
 }
+
+/** Pre-edit file/symbol claim overlap between two parallel agent lanes. */
+export interface ClaimConflict {
+  agent_a: string;
+  branch_a: string;
+  agent_b: string;
+  branch_b: string;
+  overlapping_files: string[];
+  overlapping_symbols: string[];
+}
+
+/** Symbol/file diagnostic for one direct or 1-hop semantic conflict entry. */
+export interface SemanticConflictSymbol {
+  file_path: string;
+  symbol?: string | null;
+  related_file_path?: string | null;
+  related_symbol?: string | null;
+  relation: "same_csr_node" | "caller_callee_1hop" | string;
+}
+
+/** Cross-worktree semantic conflict from `engine::agent_bus::SemanticLaneConflict`. */
+export interface SemanticLaneConflict {
+  worktree_a: string;
+  branch_a: string | null;
+  worktree_b: string;
+  branch_b: string | null;
+  relation: "same_csr_node" | "caller_callee_1hop" | string;
+  direct_dirty_node_overlap: number;
+  caller_callee_linked_nodes: number;
+  symbols: SemanticConflictSymbol[];
+  files: string[];
+}
+
+/** Quarantined 3-way committed merge conflict between two sibling worktrees. */
+export interface OdbPairConflict {
+  worktree_a: string;
+  branch_a: string | null;
+  worktree_b: string;
+  branch_b: string | null;
+  state: "conflict" | "unknown" | string;
+  paths: string[];
+  paths_total: number;
+  reason: string | null;
+}
+
+/** One unscanned worktree or skipped radar layer. */
+export interface RadarScanError {
+  worktree: string;
+  error: string;
+}
+
+/** `cmd_worktree_radar`: wire shape of `engine::agent_bus::ParallelAgentRadarReport`. */
+export interface ParallelAgentRadarReport {
+  worktrees_scanned: number;
+  worktrees_unscanned: number;
+  lanes_registered: number;
+  csr_graph_available: boolean;
+  csr_generation: number | null;
+  claim_conflicts: ClaimConflict[];
+  semantic_conflicts: SemanticLaneConflict[];
+  odb_merge_conflicts: OdbPairConflict[];
+  truncated: boolean;
+  scan_errors: RadarScanError[];
+}

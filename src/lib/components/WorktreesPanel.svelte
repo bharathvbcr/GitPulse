@@ -66,6 +66,8 @@
   import { hostedClaude, resolveClaudeForkSource, resolveTranscriptAnswer } from "../terminal/hostedClaude";
   import { checkTranscripts } from "../terminal/transcripts";
   import { terminalLaunchRequests } from "../terminal/launchRequests";
+  import type { MergeConflicts, ParallelAgentRadarReport } from "../insights/types";
+  type MergePreflightModule = typeof import("../insights/mergePreflight");
 
 
   let worktrees = $state<WorktreeInfo[]>([]);
@@ -171,8 +173,14 @@
   let batchSelected = $state<Set<string>>(new Set());
   let batchRemoveWorktrees = $state(true);
   let batchVerifyInScratch = $state(true);
+  let batchOverrideSemanticConflicts = $state(false);
   let batchBusy = $state(false);
   let batchConfirm = $state(false);
+  let preflightRadar = $state<ParallelAgentRadarReport | null>(null);
+  let preflightMergeConflicts = $state<MergeConflicts | null>(null);
+  let preflightMod = $state<MergePreflightModule | null>(null);
+  let preflightLoading = $state(false);
+  let preflightSeq = 0;
   let batchResult = $state<WorktreeMergeBatchResult | null>(null);
   let inflight: AsyncGuard | null = null;
 
@@ -716,13 +724,66 @@
     !isLoading && !error && worktrees.length > 0 && worktrees.every((wt) => wt.is_main),
   );
 
+  const batchPreflight = $derived.by(() => {
+    if (batchSelected.size === 0) return null;
+    const branches = new Set<string>();
+    for (const wt of worktrees) {
+      if (batchSelected.has(wt.path) && wt.branch) branches.add(wt.branch);
+    }
+    if (!preflightMod) return null;
+    return preflightMod.summarizeWorktreeSelectionPreflight(
+      preflightRadar,
+      preflightMergeConflicts,
+      batchSelected,
+      branches,
+    );
+  });
+
+  const armedMergePreflight = $derived.by(() => {
+    if (!mergeConfirmPath || !preflightMod) return null;
+    const wt = worktrees.find((w) => w.path === mergeConfirmPath);
+    if (!wt) return null;
+    const paths = new Set([wt.path]);
+    const branches = new Set(wt.branch ? [wt.branch] : []);
+    return preflightMod.summarizeWorktreeSelectionPreflight(
+      preflightRadar,
+      preflightMergeConflicts,
+      paths,
+      branches,
+    );
+  });
+
+  async function refreshMergePreflight(repoPath: string | null) {
+    if (!repoPath) {
+      preflightRadar = null;
+      preflightMergeConflicts = null;
+      preflightLoading = false;
+      return;
+    }
+    const seq = ++preflightSeq;
+    preflightLoading = true;
+    const [{ getWorktreeRadar, getMergeConflicts }, mod] = await Promise.all([
+      import("../insights/client"),
+      import("../insights/mergePreflight"),
+    ]);
+    const [radar, mc] = await Promise.all([
+      getWorktreeRadar(repoPath).catch(() => null),
+      getMergeConflicts(repoPath).catch(() => null),
+    ]);
+    if (seq !== preflightSeq) return;
+    preflightMod = mod;
+    preflightRadar = radar;
+    preflightMergeConflicts = mc;
+    preflightLoading = false;
+  }
+
   /** Keeps the armed merge confirm open for another few seconds; the squash choice counts as attention. */
   function holdMergeConfirm(path: string) {
     if (mergeTimer !== null) clearTimeout(mergeTimer);
     mergeTimer = setTimeout(() => {
       mergeTimer = null;
       if (mergeConfirmPath === path) mergeConfirmPath = null;
-    }, 4000);
+    }, 6000);
   }
 
   async function mergeTeardown(wt: WorktreeInfo) {
@@ -734,6 +795,7 @@
       mergeConfirmPath = wt.path;
       mergeSquash = squashesByDefault(wt.branch);
       holdMergeConfirm(wt.path);
+      void refreshMergePreflight(armed.path);
       return;
     }
     mergeConfirmPath = null;
@@ -866,12 +928,18 @@
     else next.delete(path);
     batchSelected = next;
     batchConfirm = false;
+    if (next.size > 0) {
+      void refreshMergePreflight($repoStore.currentPath);
+    } else {
+      batchOverrideSemanticConflicts = false;
+    }
   }
 
   async function runBatchLand() {
     if (batchBusy || batchSelected.size === 0) return;
     if (!batchConfirm) {
       batchConfirm = true;
+      void refreshMergePreflight($repoStore.currentPath);
       return;
     }
     batchConfirm = false;
@@ -882,7 +950,12 @@
     error = null;
     batchResult = null;
     try {
-      const lanes = buildBatchMergeLanes(worktrees, batchSelected, { verifyInScratch: batchVerifyInScratch });
+      const lanes = buildBatchMergeLanes(worktrees, batchSelected, { verifyInScratch: batchVerifyInScratch }).map(
+        (lane) => ({
+          ...lane,
+          override_semantic_conflicts: batchOverrideSemanticConflicts,
+        }),
+      );
       if (lanes.length === 0) return;
       for (const lane of lanes) {
         if (!lane.worktree_path) continue;
@@ -1183,7 +1256,47 @@
             checked={batchRemoveWorktrees}
             onchange={(next) => (batchRemoveWorktrees = next)}
           />
+          {#if batchPreflight && batchPreflight.semanticConflicts.length > 0}
+            <Checkbox
+              label="Override semantic conflict hold"
+              checked={batchOverrideSemanticConflicts}
+              onchange={(next) => (batchOverrideSemanticConflicts = next)}
+            />
+          {/if}
         </div>
+        {#if preflightLoading && batchSelected.size > 0}
+          <p class="text-micro text-textMuted" role="status">Scanning radar & merge-tree conflicts…</p>
+        {:else if batchPreflight?.hasWarnings}
+          <div class="space-y-1 pt-0.5 text-micro" data-testid="worktrees-batch-preflight">
+            {#if batchPreflight.mergeTreeConflicts.length > 0}
+              <div class="rounded-lg bg-danger/10 text-danger px-2 py-1 space-y-0.5" role="alert">
+                <div class="font-semibold flex items-center gap-1">
+                  <AlertTriangle size={11} />
+                  <span>Pairwise merge-tree conflict{batchPreflight.mergeTreeConflicts.length === 1 ? "" : "s"}</span>
+                </div>
+                {#each batchPreflight.mergeTreeConflicts as item (`${item.labelA}-${item.labelB}-${item.state}`)}
+                  <div class="font-mono break-all">
+                    {item.labelA} ↔ {item.labelB}: {item.state === "conflict" ? (item.paths.slice(0, 3).join(", ") || `${item.pathsTotal} path(s)`) : (item.reason ?? "unknown")}
+                  </div>
+                {/each}
+              </div>
+            {/if}
+            {#if batchPreflight.semanticConflicts.length > 0}
+              <div class="rounded-lg bg-warn/10 text-warn px-2 py-1 space-y-0.5" role="alert">
+                <div class="font-semibold flex items-center gap-1">
+                  <AlertTriangle size={11} />
+                  <span>Semantic conflict{batchPreflight.semanticConflicts.length === 1 ? "" : "s"} (held unless overridden)</span>
+                </div>
+                {#each batchPreflight.semanticConflicts as conflict (`${conflict.worktree_a}-${conflict.worktree_b}-${conflict.relation}`)}
+                  <div class="font-mono break-all">{preflightMod?.formatSemanticConflictLine(conflict)}</div>
+                {/each}
+              </div>
+            {/if}
+            {#if batchPreflight.csrDegradedNotice}
+              <p class="text-warn" role="status">{batchPreflight.csrDegradedNotice}</p>
+            {/if}
+          </div>
+        {/if}
         {#if batchConfirm}
           <p class="text-warn" role="status">
             Click Confirm Land once more to batch-merge {batchSelected.size} selected branch{batchSelected.size === 1 ? "" : "es"}.
@@ -1193,11 +1306,16 @@
       {#if batchResult}
         <div class="space-y-0.5 mt-1 pt-1" data-testid="worktrees-land-queue-result">
           {#each batchResult.outcomes as out (out.branch)}
-            <div class="flex items-center justify-between gap-1 font-mono">
-              <span class="truncate">{out.branch}</span>
-              <span class={out.ok ? "text-ok" : "text-danger"}>
-                {out.ok ? (out.already_landed ? "already landed" : "landed") : out.error_code ?? "held"}
-              </span>
+            <div class="flex flex-col gap-0.5">
+              <div class="flex items-center justify-between gap-1 font-mono">
+                <span class="truncate">{out.branch}</span>
+                <span class={out.ok ? "text-ok" : "text-danger"}>
+                  {out.ok ? (out.already_landed ? "already landed" : "landed") : out.error_code ?? "held"}
+                </span>
+              </div>
+              {#if !out.ok && out.error}
+                <p class="text-micro text-textMuted break-words">{out.error}</p>
+              {/if}
             </div>
           {/each}
         </div>
@@ -1462,6 +1580,23 @@
             <div class="text-micro font-semibold text-warn pt-0.5" role="status">
               Merge {wt.branch ?? wt.name} into the default branch and remove this worktree? Press merge again to confirm.
             </div>
+            {#if armedMergePreflight?.hasWarnings}
+              <div class="space-y-0.5 py-0.5 text-micro" data-testid="worktree-merge-preflight">
+                {#each armedMergePreflight.mergeTreeConflicts as item (`${item.labelA}-${item.labelB}-${item.state}`)}
+                  <div class="text-danger font-mono break-all" role="alert">
+                    Merge-tree conflict ({item.labelA} ↔ {item.labelB}): {item.state === "conflict" ? (item.paths.slice(0, 3).join(", ") || `${item.pathsTotal} path(s)`) : (item.reason ?? "unknown")}
+                  </div>
+                {/each}
+                {#each armedMergePreflight.semanticConflicts as conflict (`${conflict.worktree_a}-${conflict.worktree_b}-${conflict.relation}`)}
+                  <div class="text-warn font-mono break-all" role="alert">
+                    Semantic conflict: {preflightMod?.formatSemanticConflictLine(conflict)}
+                  </div>
+                {/each}
+                {#if armedMergePreflight.csrDegradedNotice}
+                  <div class="text-textMuted" role="status">{armedMergePreflight.csrDegradedNotice}</div>
+                {/if}
+              </div>
+            {/if}
             <Checkbox
               label="Squash into one commit"
               description={MERGE_MODES.find((mode) => mode.mode === "squash")?.detail ?? ""}
