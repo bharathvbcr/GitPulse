@@ -1934,15 +1934,43 @@ fn sidecar_command(
     // hand all of that the minimal `/usr/bin:/bin:/usr/sbin:/sbin`. Same
     // reason the capture seam extends it — a tool found only because we
     // searched the fallback dirs must not then fail to find its own.
+    let mut effective_path = std::env::var_os("PATH");
     if !cfg!(windows) {
-        let path_var = std::env::var_os("PATH");
         let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
         if let Some(child_path) =
-            crate::engine::process::extended_child_path(path_var.as_deref(), home.as_deref())
+            crate::engine::process::extended_child_path(effective_path.as_deref(), home.as_deref())
         {
-            command.env("PATH", child_path);
+            command.env("PATH", &child_path);
+            effective_path = Some(child_path);
         }
     }
+    // Route Manvi's child builds through `lease-bin` on Unix when build-lease
+    // or steward slow policies are active, while keeping per-worktree `PORT`,
+    // `COMPOSE_PROJECT_NAME`, and `CARGO_TARGET_DIR` unset on the shared
+    // `manvi serve` process so one sidecar never pins one worktree's settings
+    // onto another.
+    #[cfg(unix)]
+    let lease_enabled = {
+        let steward_settings = crate::tool_config::manvi_steward_settings();
+        let (steward_forced, _) = crate::harness::steward::env_override_of(
+            std::env::var(crate::harness::steward::STEWARD_ENV)
+                .ok()
+                .as_deref(),
+        );
+        crate::hooks::lease_wrapper::should_inject_lease_bin(
+            crate::tool_config::host_load_leases().mode,
+            crate::harness::steward::any_slow_policy_enabled(&steward_settings, steward_forced),
+        )
+    };
+    #[cfg(not(unix))]
+    let lease_enabled = false;
+    let lease_config = crate::tool_config::default_config_dir();
+    apply_sidecar_lease_env(
+        &mut command,
+        lease_config.as_deref(),
+        effective_path.as_deref(),
+        lease_enabled,
+    );
     // Always pin or clear model env. An ambient shell `MANVI_*` would otherwise
     // leak into a GUI-launched child and contradict the Local model servers card.
     match selection {
@@ -1973,6 +2001,27 @@ fn sidecar_command(
         }
     }
     command
+}
+
+/// Applies [`crate::sysload::lease::launch_env`] to a `manvi serve` command so
+/// child builds go through `lease-bin` when enabled and stale lease env vars
+/// are cleared otherwise.
+fn apply_sidecar_lease_env(
+    command: &mut Command,
+    config_dir: Option<&Path>,
+    existing_path: Option<&std::ffi::OsStr>,
+    enabled: bool,
+) {
+    for (name, value) in crate::sysload::lease::launch_env(config_dir, existing_path, enabled) {
+        match value {
+            Some(value) => {
+                command.env(name, value);
+            }
+            None => {
+                command.env_remove(name);
+            }
+        }
+    }
 }
 
 /// The `manvi serve` command with its credential attached: the one owner of
@@ -4705,6 +4754,12 @@ done
             !envs.contains_key(std::ffi::OsStr::new(CLAUDE_KEY_ENV)),
             "a local selection must never carry the Claude key"
         );
+        for key in ["PORT", "COMPOSE_PROJECT_NAME", "CARGO_TARGET_DIR"] {
+            assert!(
+                !envs.contains_key(std::ffi::OsStr::new(key)),
+                "shared manvi sidecar must not pin per-worktree {key}: {envs:?}"
+            );
+        }
 
         let without = sidecar_command("manvi", dir.path(), None, None);
         let cleared: std::collections::HashMap<_, _> = without
@@ -4724,6 +4779,71 @@ done
             assert!(
                 !matches!(cleared.get(std::ffi::OsStr::new(key)), Some(Some(_))),
                 "{key} must not be set when no selection is given: {cleared:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sidecar_lease_env_prepends_lease_bin_when_enabled_and_clears_when_disabled() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = tempfile::TempDir::new().unwrap();
+        let hook = config.path().join("waylode-hook");
+        std::fs::write(
+            &hook,
+            "#!/bin/sh\nprintf 'waylode-hook 1.0.0\\nsubcommands: lease\\n'\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&hook).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&hook, perms).unwrap();
+        crate::sysload::lease::ensure_links(config.path(), &hook).expect("install lease-bin links");
+
+        let expected_bin = crate::sysload::lease::bin_dir(config.path());
+        let base_path = std::ffi::OsStr::new("/usr/bin:/bin");
+
+        let mut enabled_cmd = sidecar_command("manvi", dir.path(), None, None);
+        apply_sidecar_lease_env(&mut enabled_cmd, Some(config.path()), Some(base_path), true);
+        let envs: std::collections::HashMap<_, _> = enabled_cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_owned(), v.map(|value| value.to_owned())))
+            .collect();
+        let path_val = envs
+            .get(std::ffi::OsStr::new("PATH"))
+            .and_then(|v| v.as_ref())
+            .expect("PATH must be set when lease-bin is injected");
+        let first = std::env::split_paths(path_val)
+            .next()
+            .expect("PATH must be non-empty");
+        assert_eq!(first, expected_bin, "lease-bin must lead sidecar PATH");
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new(crate::hooks::lease_env::BIN_ENV))
+                .and_then(|v| v.as_ref()),
+            Some(&expected_bin.clone().into_os_string())
+        );
+
+        let mut disabled_cmd = sidecar_command("manvi", dir.path(), None, None);
+        disabled_cmd.env(crate::hooks::lease_env::BIN_ENV, "/stale/lease-bin");
+        disabled_cmd.env(crate::hooks::lease_env::LEGACY_BIN_ENV, "/stale/lease-bin");
+        apply_sidecar_lease_env(
+            &mut disabled_cmd,
+            Some(config.path()),
+            Some(base_path),
+            false,
+        );
+        let disabled_envs: std::collections::HashMap<_, _> = disabled_cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_owned(), v.map(|value| value.to_owned())))
+            .collect();
+        for key in [
+            crate::hooks::lease_env::BIN_ENV,
+            crate::hooks::lease_env::LEGACY_BIN_ENV,
+        ] {
+            assert!(
+                !matches!(disabled_envs.get(std::ffi::OsStr::new(key)), Some(Some(_))),
+                "stale {key} must be cleared when lease-bin is disabled: {disabled_envs:?}"
             );
         }
     }

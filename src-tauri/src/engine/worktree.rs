@@ -4936,25 +4936,73 @@ pub fn add_worktree_with_devmap(
         created.cache_error = report.error();
         created.low_disk = report.low_disk;
     }
+    let env_provision = provision_worktree_env_excluded(target, new_branch);
     if run_hooks {
         let repo = validate_repo(repo_path)?;
         let branch_name = new_branch.unwrap_or("");
-        match run_repo_hooks(
-            &repo,
-            target,
-            "post_create",
-            &[
-                ("WAYLODE_BRANCH", branch_name),
-                ("WAYLODE_WORKTREE_PATH", &created.path),
-                ("GITPULSE_BRANCH", branch_name),
-                ("GITPULSE_WORKTREE_PATH", &created.path),
-            ],
-        ) {
+        let port_str = env_provision.as_ref().map(|p| p.port.to_string());
+        let mut hook_env: Vec<(&str, &str)> = vec![
+            ("WAYLODE_BRANCH", branch_name),
+            ("WAYLODE_WORKTREE_PATH", &created.path),
+            ("GITPULSE_BRANCH", branch_name),
+            ("GITPULSE_WORKTREE_PATH", &created.path),
+        ];
+        if let (Some(port), Some(provision)) = (port_str.as_deref(), env_provision.as_ref()) {
+            hook_env.push(("PORT", port));
+            hook_env.push((
+                "COMPOSE_PROJECT_NAME",
+                provision.compose_project_name.as_str(),
+            ));
+        }
+        match run_repo_hooks(&repo, target, "post_create", &hook_env) {
             Ok(outcome) => created.hook_notice = outcome.skipped,
             Err(e) => created.hook_error = Some(e.into_message()),
         }
     }
     Ok(created)
+}
+
+const ENV_WORKTREE_EXCLUDE_MARKER: &str =
+    "# Waylode: per-worktree port and compose isolation (local per-checkout, never committed)";
+
+/// Ensures `/.env.worktree` is excluded in `$GIT_COMMON_DIR/info/exclude`
+/// (matching [`propagate_claude_account_marker`], never touching tracked
+/// `.gitignore`) and provisions collision-free `PORT` and `COMPOSE_PROJECT_NAME`
+/// values via [`crate::engine::portless::provision_worktree_env`].
+///
+/// Logs a warning and returns `None` on exclusion or provisioning failure
+/// (e.g., all ports busy or `.env.worktree` is a symlink) so worktree creation
+/// and verification are never aborted or left with a dirty `git status`.
+pub(crate) fn provision_worktree_env_excluded(
+    worktree_path: &Path,
+    branch: Option<&str>,
+) -> Option<crate::engine::portless::WorktreeEnvProvision> {
+    let exclude = crate::devmap::init::ensure_file_excluded(
+        worktree_path,
+        crate::engine::portless::ENV_WORKTREE_FILE,
+        ENV_WORKTREE_EXCLUDE_MARKER,
+    );
+    if !exclude.is_clean() {
+        log::warn!(
+            target: "worktree",
+            "could not exclude {} in git info/exclude for {}: {exclude:?}; skipping env provisioning",
+            crate::engine::portless::ENV_WORKTREE_FILE,
+            worktree_path.display()
+        );
+        return None;
+    }
+    match crate::engine::portless::provision_worktree_env(worktree_path, branch) {
+        Ok(provision) => Some(provision),
+        Err(err) => {
+            log::warn!(
+                target: "worktree",
+                "could not provision {} for {}: {err}",
+                crate::engine::portless::ENV_WORKTREE_FILE,
+                worktree_path.display()
+            );
+            None
+        }
+    }
 }
 
 const MAX_FORK_UNTRACKED_FILES: usize = 2_000;
@@ -19961,6 +20009,120 @@ mod scan_once_adversarial_tests {
         assert_eq!(
             git_text(src, &["status", "--porcelain"]).unwrap(),
             src_porcelain
+        );
+    }
+
+    #[test]
+    fn add_worktree_with_devmap_provisions_distinct_ports_and_keeps_git_status_clean() {
+        let dir = crate::test_support::git_repo();
+        let repo = dir.path();
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        git_text(repo, &["add", "README.md"]).unwrap();
+        git_text(repo, &["commit", "-m", "initial"]).unwrap();
+
+        let parent = tempfile::tempdir().unwrap();
+        let wt_a = parent.path().join("wt-alpha");
+        let wt_b = parent.path().join("wt-beta");
+
+        let created_a = add_worktree_with_devmap(
+            repo.to_str().unwrap(),
+            wt_a.to_str().unwrap(),
+            Some("feat-alpha"),
+            None,
+            false,
+            None,
+            false,
+            DevmapMode::None,
+        )
+        .expect("create worktree alpha");
+        let created_b = add_worktree_with_devmap(
+            repo.to_str().unwrap(),
+            wt_b.to_str().unwrap(),
+            Some("feat-beta"),
+            None,
+            false,
+            None,
+            false,
+            DevmapMode::None,
+        )
+        .expect("create worktree beta");
+
+        let env_a = crate::engine::portless::read_worktree_env_file(Path::new(&created_a.path))
+            .expect("read alpha .env.worktree")
+            .expect("alpha .env.worktree must exist");
+        let env_b = crate::engine::portless::read_worktree_env_file(Path::new(&created_b.path))
+            .expect("read beta .env.worktree")
+            .expect("beta .env.worktree must exist");
+
+        let port_a = env_a.port.expect("alpha PORT");
+        let port_b = env_b.port.expect("beta PORT");
+        assert!((3100..4000).contains(&port_a), "alpha port {port_a}");
+        assert!((3100..4000).contains(&port_b), "beta port {port_b}");
+        assert_ne!(
+            port_a, port_b,
+            "distinct worktree branches must get distinct ports"
+        );
+        assert_ne!(
+            env_a.compose_project_name, env_b.compose_project_name,
+            "distinct worktrees must get distinct COMPOSE_PROJECT_NAME"
+        );
+
+        assert_eq!(
+            git_text(repo, &["status", "--porcelain"]).unwrap().trim(),
+            "",
+            "main repo git status must remain clean"
+        );
+        assert_eq!(
+            git_text(Path::new(&created_a.path), &["status", "--porcelain"])
+                .unwrap()
+                .trim(),
+            "",
+            "worktree alpha git status must remain clean"
+        );
+        assert_eq!(
+            git_text(Path::new(&created_b.path), &["status", "--porcelain"])
+                .unwrap()
+                .trim(),
+            "",
+            "worktree beta git status must remain clean"
+        );
+        assert!(
+            !repo.join(".gitignore").exists(),
+            "tracked .gitignore must not be created or modified"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn provision_worktree_env_excluded_warns_and_preserves_symlink() {
+        let dir = crate::test_support::git_repo();
+        let repo = dir.path();
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        git_text(repo, &["add", "README.md"]).unwrap();
+        git_text(repo, &["commit", "-m", "initial"]).unwrap();
+
+        let outside = tempfile::tempdir().unwrap();
+        let target_file = outside.path().join("sentinel.env");
+        std::fs::write(&target_file, "SENTINEL=keep\n").unwrap();
+        let symlink_path = repo.join(crate::engine::portless::ENV_WORKTREE_FILE);
+        std::os::unix::fs::symlink(&target_file, &symlink_path).unwrap();
+
+        let provisioned = provision_worktree_env_excluded(repo, Some("feat-sym"));
+        assert!(
+            provisioned.is_none(),
+            "symlink .env.worktree must not be overwritten"
+        );
+        assert!(
+            std::fs::symlink_metadata(&symlink_path)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "symlink must stay intact"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target_file).unwrap(),
+            "SENTINEL=keep\n",
+            "symlink target must remain untouched"
         );
     }
 }
