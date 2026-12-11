@@ -66,6 +66,20 @@ describe("thread records in storage", () => {
     ]);
   });
 
+  it("persists valid effort levels and drops unrecognized ones", () => {
+    const storage = new MemoryStorage();
+    writeThreadRecords(storage, [record("valid", { effort: "high" })]);
+    expect(readThreadRecords(storage)[0]?.effort).toBe("high");
+
+    storage.setItem(
+      THREADS_STORAGE_KEY,
+      JSON.stringify([
+        { key: "bad-effort", target: { kind: "local", root: "/r" }, effort: "turbo" },
+      ]),
+    );
+    expect(readThreadRecords(storage)[0]?.effort).toBeUndefined();
+  });
+
   it("reads nothing from no storage, an empty key, or text that is not a list", () => {
     const storage = new MemoryStorage();
     expect(readThreadRecords(null)).toEqual([]);

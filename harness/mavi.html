@@ -29,7 +29,7 @@
     document.documentElement.classList.remove("dark");
     document.documentElement.classList.add("light");
   }
-  const calls = { answers: [], sends: [], setModes: [], diffs: [], stops: [], summarizes: [], errors: [] };
+  const calls = { answers: [], sends: [], setModes: [], setModels: [], setEfforts: [], diffs: [], stops: [], summarizes: [], errors: [] };
   let liveSeq = 1000;
   const show = () => { const el = document.getElementById("result"); el.textContent = JSON.stringify(calls); };
   addEventListener("error", e => { calls.errors.push(e.message); show(); });
@@ -301,6 +301,60 @@
         await emit("mavi-event", {
           id,
           entries: [{ seq: ++liveSeq, line: JSON.stringify({ type: "mavi_mode", mode, at: now }) }],
+        });
+        await emit("mavi-status", updated);
+        return updated;
+      }
+      case "cmd_mavi_set_model": {
+        const id = args?.id;
+        const model = typeof args?.model === "string" && args.model.trim() ? args.model.trim() : null;
+        const prev = sessionStates.get(id);
+        if (!prev) {
+          throw new Error("That thread's agent is not running.");
+        }
+        if (prev.phase === "ended") {
+          throw new Error("The agent has ended. Choose the model and resume.");
+        }
+        calls.setModels.push({ id, model });
+        show();
+        const now = Date.now();
+        sessionStates.set(id, {
+          phase: prev.phase,
+          extra: { ...prev.extra, model, last_activity_ms: now },
+        });
+        const updated = sessionSummary(id);
+        await emit("mavi-event", {
+          id,
+          entries: [{ seq: ++liveSeq, line: JSON.stringify({ type: "mavi_model", model, at: now }) }],
+        });
+        await emit("mavi-status", updated);
+        return updated;
+      }
+      case "cmd_mavi_set_effort": {
+        const id = args?.id;
+        const effort = typeof args?.effort === "string" ? args.effort.trim().toLowerCase() : "";
+        const allowedEfforts = new Set(["low", "medium", "high", "xhigh", "max"]);
+        if (!allowedEfforts.has(effort)) {
+          throw new Error("Unsupported reasoning effort level.");
+        }
+        const prev = sessionStates.get(id);
+        if (!prev) {
+          throw new Error("That thread's agent is not running.");
+        }
+        if (prev.phase === "ended") {
+          throw new Error("The agent has ended. Choose the effort and resume.");
+        }
+        calls.setEfforts.push({ id, effort });
+        show();
+        const now = Date.now();
+        sessionStates.set(id, {
+          phase: prev.phase,
+          extra: { ...prev.extra, effort, last_activity_ms: now },
+        });
+        const updated = sessionSummary(id);
+        await emit("mavi-event", {
+          id,
+          entries: [{ seq: ++liveSeq, line: JSON.stringify({ type: "mavi_effort", effort, at: now }) }],
         });
         await emit("mavi-status", updated);
         return updated;

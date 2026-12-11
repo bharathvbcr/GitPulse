@@ -463,3 +463,35 @@ describe("mavi_mode", () => {
     expect(state.items).toHaveLength(countBefore);
   });
 });
+
+describe("mavi_model and mavi_effort", () => {
+  it("updates model and appends info notices for model and effort changes", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_model", model: "claude-sonnet-5-5", at: 1000 }));
+    expect(state.model).toBe("claude-sonnet-5-5");
+    expect(state.items.at(-1)).toMatchObject({
+      kind: "notice",
+      tone: "info",
+      text: "Model changed to claude-sonnet-5-5.",
+    });
+
+    applyLine(state, JSON.stringify({ type: "mavi_model", model: null, at: 1500 }));
+    expect(state.model).toBeNull();
+    expect(state.items.at(-1)).toMatchObject({
+      kind: "notice",
+      tone: "info",
+      text: "Model reset to default.",
+    });
+
+    applyLine(state, JSON.stringify({ type: "mavi_effort", effort: "high", at: 2000 }));
+    expect(state.items.at(-1)).toMatchObject({
+      kind: "notice",
+      tone: "info",
+      text: "Reasoning effort changed to high.",
+    });
+
+    const countBefore = state.items.length;
+    applyLine(state, JSON.stringify({ type: "mavi_effort", at: 3000 }));
+    expect(state.items).toHaveLength(countBefore);
+  });
+});

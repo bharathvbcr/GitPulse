@@ -157,6 +157,8 @@ pub struct StartRequest {
     acknowledged: bool,
     #[serde(default)]
     model: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
     /// A conversation to continue.
     #[serde(default)]
     resume: Option<String>,
@@ -224,12 +226,16 @@ fn reconnect_args(
     base: &StartRequest,
     observed_conv_id: Option<&str>,
     current_mode: &str,
+    current_model: Option<&str>,
+    current_effort: Option<&str>,
 ) -> Result<Vec<String>, String> {
     let mut req = base.clone();
     if let Some(id) = observed_conv_id {
         req.resume = Some(id.to_owned());
     }
     req.mode = current_mode.to_owned();
+    req.model = current_model.map(str::to_owned);
+    req.effort = current_effort.map(str::to_owned);
     refuse_unattended_remote(&req.mode)?;
     claude_args(&req)
 }
@@ -277,6 +283,16 @@ fn claude_args(request: &StartRequest) -> Result<Vec<String>, String> {
         crate::workbench::terminal_command::validate_model_id("model", model)?;
         args.push("--model".into());
         args.push(model.to_owned());
+    }
+    if let Some(effort) = request
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        crate::workbench::terminal_command::validate_effort_level(effort)?;
+        args.push("--effort".into());
+        args.push(effort.to_owned());
     }
     let expanded = crate::workbench::terminal_command::apply_permission_mode(
         Some("claude"),
@@ -505,9 +521,23 @@ fn start(
         state.counter.fetch_add(1, Ordering::Relaxed)
     );
     let mode = request.mode.trim().to_owned();
-    let model = request.model.clone().filter(|m| !m.trim().is_empty());
+    let model = request
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_owned);
     if let Some(m) = model.as_deref() {
         crate::workbench::terminal_command::validate_model_id("model", m)?;
+    }
+    let effort = request
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .map(str::to_owned);
+    if let Some(e) = effort.as_deref() {
+        crate::workbench::terminal_command::validate_effort_level(e)?;
     }
 
     let session = match request.backend {
@@ -523,10 +553,15 @@ fn start(
                     let dir = dir.clone();
                     let base_request = request.clone();
                     let _ = args;
-                    let factory: session::ReconnectFactory =
-                        Arc::new(move |observed_conv_id, current_mode| {
-                            let args =
-                                reconnect_args(&base_request, observed_conv_id, current_mode)?;
+                    let factory: session::ReconnectFactory = Arc::new(
+                        move |observed_conv_id, current_mode, current_model, current_effort| {
+                            let args = reconnect_args(
+                                &base_request,
+                                observed_conv_id,
+                                current_mode,
+                                current_model,
+                                current_effort,
+                            )?;
                             let (program, path) = resolve("ssh")?;
                             let mut command = ssh_command(&program, path);
                             command.args(ssh::ssh_args(
@@ -534,7 +569,8 @@ fn start(
                                 &ssh::remote_command(&dir, "claude", &args),
                             ));
                             Ok(command)
-                        });
+                        },
+                    );
                     Some(session::ReconnectPolicy {
                         delays: ssh::SSH_RECONNECT_DELAYS.to_vec(),
                         factory,
@@ -546,6 +582,7 @@ fn start(
                 target,
                 mode,
                 model,
+                effort,
                 command,
                 emit,
                 history,
@@ -781,6 +818,46 @@ pub async fn cmd_mavi_set_mode(
     .await
 }
 
+/// Changes a running Claude thread's model live over the control stream.
+#[tauri::command(async)]
+pub async fn cmd_mavi_set_model(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+    model: Option<String>,
+) -> Result<MaviSummary, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || {
+        let normalized = model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_owned);
+        if let Some(m) = normalized.as_deref() {
+            crate::workbench::terminal_command::validate_model_id("model", m)?;
+        }
+        let session = state.get(&id)?;
+        Ok(session.set_model(normalized)?)
+    })
+    .await
+}
+
+/// Changes a running Claude thread's reasoning effort live over the control stream.
+#[tauri::command(async)]
+pub async fn cmd_mavi_set_effort(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+    effort: String,
+) -> Result<MaviSummary, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || {
+        let trimmed = effort.trim().to_owned();
+        crate::workbench::terminal_command::validate_effort_level(&trimmed)?;
+        let session = state.get(&id)?;
+        Ok(session.set_effort(trimmed)?)
+    })
+    .await
+}
+
 /// Ends a thread's agent.
 #[tauri::command(async)]
 pub async fn cmd_mavi_stop(state: tauri::State<'_, MaviState>, id: String) -> Result<(), IpcError> {
@@ -948,6 +1025,7 @@ mod tests {
             mode: mode.into(),
             acknowledged,
             model: None,
+            effort: None,
             resume: None,
             thread_key: None,
             backend: MaviBackend::Claude,
@@ -1048,22 +1126,27 @@ mod tests {
         // The person moved the thread from edit to inspect; the ssh link then
         // dropped. The relaunched agent runs in inspect, not edit.
         assert_eq!(
-            reconnect_args(&start, None, "inspect").unwrap(),
+            reconnect_args(&start, None, "inspect", None, None).unwrap(),
             inspect_args
         );
-        // The observed conversation is resumed in the current mode.
+        // The observed conversation is resumed in the current mode, model, and effort.
         let conv = "0d235a3d-03cf-44a9-ad04-effb59321456";
-        let resumed = reconnect_args(&start, Some(conv), "inspect").unwrap();
+        let resumed =
+            reconnect_args(&start, Some(conv), "inspect", Some("opus"), Some("high")).unwrap();
         assert!(resumed.iter().any(|a| a == conv), "{resumed:?}");
         let flag = |args: &[String]| {
             let at = args.iter().position(|a| a == "--permission-mode").unwrap();
             args[at + 1].clone()
         };
         assert_eq!(flag(&resumed), flag(&inspect_args));
+        let model_at = resumed.iter().position(|a| a == "--model").unwrap();
+        assert_eq!(resumed[model_at + 1], "opus");
+        let effort_at = resumed.iter().position(|a| a == "--effort").unwrap();
+        assert_eq!(resumed[effort_at + 1], "high");
         // A mode an ssh thread may not use is refused on reconnect too.
         for mode in ["bypass", "auto_review", "preapproved"] {
             assert_eq!(
-                reconnect_args(&start, None, mode).unwrap_err(),
+                reconnect_args(&start, None, mode, None, None).unwrap_err(),
                 SSH_UNGATED_REFUSAL,
                 "{mode}"
             );
@@ -1166,6 +1249,36 @@ mod tests {
         let mut m = request("edit", false);
         m.model = Some("--settings".into());
         assert!(claude_args(&m).is_err());
+
+        for level in crate::workbench::terminal_command::EFFORT_LEVELS {
+            let mut e = request("edit", false);
+            e.effort = Some(level.into());
+            let args = claude_args(&e).unwrap();
+            let at = args.iter().position(|a| a == "--effort").unwrap();
+            assert_eq!(args[at + 1], level);
+        }
+        for bad in ["turbo", "minimal", "--model", "HIGH"] {
+            let mut e = request("edit", false);
+            e.effort = Some(bad.into());
+            assert!(claude_args(&e).is_err(), "{bad:?} must be rejected");
+        }
+        let parsed: StartRequest = serde_json::from_value(serde_json::json!({
+            "repoPath": "/r",
+            "mode": "ask",
+            "model": "sonnet",
+            "effort": "high"
+        }))
+        .expect("effort parses on StartRequest");
+        assert_eq!(parsed.effort.as_deref(), Some("high"));
+        assert!(
+            serde_json::from_value::<StartRequest>(serde_json::json!({
+                "repoPath": "/r",
+                "mode": "ask",
+                "unknownField": 1
+            }))
+            .is_err(),
+            "deny_unknown_fields stays intact"
+        );
     }
 
     #[test]
