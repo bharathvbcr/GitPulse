@@ -60,4 +60,28 @@ describe("which stacked branches need a push before their PR", () => {
       ["s/d", true],
     ]);
   });
+
+  it("classifies diverged branches (ahead and behind upstream) as force_with_lease", () => {
+    const nodes = [
+      node("main", null, ["s/a"]),
+      node("s/a", "main", ["s/b"]),
+      node("s/b", "s/a", ["s/c"]),
+      node("s/c", "s/b", []),
+    ];
+    const plan = planStackPrChain(
+      nodes,
+      "main",
+      [
+        branch("s/a", { ahead_count: 0, behind_count: 0 }),
+        branch("s/b", { ahead_count: 2, behind_count: 0 }),
+        branch("s/c", { ahead_count: 2, behind_count: 1 }),
+      ],
+      [],
+    );
+    expect(plan.items.map((item) => [item.branch, item.needsPush, item.pushMode])).toEqual([
+      ["s/a", false, "none"],
+      ["s/b", true, "push"],
+      ["s/c", true, "force_with_lease"],
+    ]);
+  });
 });

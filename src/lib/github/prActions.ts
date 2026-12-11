@@ -163,6 +163,22 @@ export function describePrAction(
         confirmLabel: "Open Pull Request",
         destructive: false,
       };
+    case "edit": {
+      const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
+      const changes: string[] = [];
+      if (action.base) changes.push(`Retarget base branch to ${action.base}.`);
+      if (action.body !== undefined && action.body !== null) changes.push("Update pull request description.");
+      return {
+        title: "Update Pull Request",
+        message: [
+          `Update ${subject}?`,
+          ...changes,
+          published,
+        ].join("\n\n"),
+        confirmLabel: "Update Pull Request",
+        destructive: false,
+      };
+    }
     case "review": {
       const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
       return {

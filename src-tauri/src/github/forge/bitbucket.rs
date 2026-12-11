@@ -5,7 +5,8 @@
 
 use super::{
     forge_http_request, lookup_forge_token, validate_https_api_base, ForgeIssue, ForgeKind,
-    ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgeRepoRef,
+    ForgeNoteReceipt, ForgePipelineRun, ForgePrActionResult, ForgeProvider, ForgePullRequest,
+    ForgeRepoRef,
 };
 use crate::ipc_error::CommandError;
 use base64::Engine;
@@ -140,6 +141,71 @@ impl ForgeProvider for BitbucketProvider {
         }
         parse_bitbucket_comment(&resp.body)
     }
+
+    fn get_pull_request_body(
+        &self,
+        repo: &ForgeRepoRef,
+        pr_number: u64,
+    ) -> Result<String, CommandError> {
+        let body = self.get_json(repo, &format!("pullrequests/{pr_number}"))?;
+        parse_bitbucket_pr_body(&body)
+    }
+
+    fn create_pull_request(
+        &self,
+        repo: &ForgeRepoRef,
+        head: &str,
+        base: &str,
+        title: &str,
+        body: &str,
+        draft: bool,
+    ) -> Result<ForgePrActionResult, CommandError> {
+        let auth = Self::auth_header_value(&repo.host).ok_or_else(|| {
+            CommandError::from(
+                "Creating a Bitbucket pull request requires a token in Keychain or BITBUCKET_TOKEN",
+            )
+        })?;
+        let url = Self::repo_endpoint(repo, "pullrequests")?;
+        let payload = build_bitbucket_create_pr_payload(head, base, title, body, draft);
+        let headers = [("Authorization", auth.as_str(), true)];
+        let resp = forge_http_request(Method::POST, url, &headers, Some(&payload))?;
+        if !(200..300).contains(&resp.status) {
+            return Err(CommandError::from(format!(
+                "Bitbucket PR create failed with HTTP {}",
+                resp.status
+            )));
+        }
+        parse_bitbucket_pr_action_result(&resp.body)
+    }
+
+    fn edit_pull_request(
+        &self,
+        repo: &ForgeRepoRef,
+        pr_number: u64,
+        base: Option<&str>,
+        body: Option<&str>,
+    ) -> Result<ForgePrActionResult, CommandError> {
+        let auth = Self::auth_header_value(&repo.host).ok_or_else(|| {
+            CommandError::from(
+                "Updating a Bitbucket pull request requires a token in Keychain or BITBUCKET_TOKEN",
+            )
+        })?;
+        // Bitbucket 2.0 PUT /pullrequests/{id} expects the PR title to be present.
+        let existing_bytes = self.get_json(repo, &format!("pullrequests/{pr_number}"))?;
+        let existing: BbPrRaw = serde_json::from_slice(&existing_bytes)
+            .map_err(|e| CommandError::from(format!("Invalid Bitbucket PR JSON: {e}")))?;
+        let url = Self::repo_endpoint(repo, &format!("pullrequests/{pr_number}"))?;
+        let payload = build_bitbucket_edit_pr_payload(&existing.title, base, body);
+        let headers = [("Authorization", auth.as_str(), true)];
+        let resp = forge_http_request(Method::PUT, url, &headers, Some(&payload))?;
+        if !(200..300).contains(&resp.status) {
+            return Err(CommandError::from(format!(
+                "Bitbucket PR update failed with HTTP {}",
+                resp.status
+            )));
+        }
+        parse_bitbucket_pr_action_result(&resp.body)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -185,6 +251,8 @@ struct BbPrRaw {
     id: u64,
     #[serde(default)]
     title: String,
+    #[serde(default)]
+    description: String,
     #[serde(default)]
     state: String,
     #[serde(default)]
@@ -466,6 +534,80 @@ pub fn parse_bitbucket_comment(bytes: &[u8]) -> Result<ForgeNoteReceipt, Command
     })
 }
 
+pub fn build_bitbucket_create_pr_payload(
+    head: &str,
+    base: &str,
+    title: &str,
+    body: &str,
+    draft: bool,
+) -> serde_json::Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert(
+        "title".into(),
+        serde_json::Value::String(title.trim().to_string()),
+    );
+    obj.insert(
+        "description".into(),
+        serde_json::Value::String(body.to_string()),
+    );
+    obj.insert(
+        "source".into(),
+        serde_json::json!({ "branch": { "name": head } }),
+    );
+    obj.insert(
+        "destination".into(),
+        serde_json::json!({ "branch": { "name": base } }),
+    );
+    if draft {
+        obj.insert("draft".into(), serde_json::Value::Bool(true));
+    }
+    serde_json::Value::Object(obj)
+}
+
+pub fn build_bitbucket_edit_pr_payload(
+    title: &str,
+    base: Option<&str>,
+    body: Option<&str>,
+) -> serde_json::Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("title".into(), serde_json::Value::String(title.to_string()));
+    if let Some(base_ref) = base {
+        obj.insert(
+            "destination".into(),
+            serde_json::json!({ "branch": { "name": base_ref } }),
+        );
+    }
+    if let Some(body_text) = body {
+        obj.insert(
+            "description".into(),
+            serde_json::Value::String(body_text.to_string()),
+        );
+    }
+    serde_json::Value::Object(obj)
+}
+
+pub fn parse_bitbucket_pr_action_result(bytes: &[u8]) -> Result<ForgePrActionResult, CommandError> {
+    let raw: BbPrRaw = serde_json::from_slice(bytes)
+        .map_err(|e| CommandError::from(format!("Invalid Bitbucket PR JSON: {e}")))?;
+    let url = raw
+        .links
+        .and_then(|l| l.html)
+        .map(|h| h.href)
+        .filter(|u| !u.is_empty());
+    let output = url.clone().unwrap_or_else(|| format!("PR #{}", raw.id));
+    Ok(ForgePrActionResult {
+        number: Some(raw.id),
+        url,
+        output,
+    })
+}
+
+pub fn parse_bitbucket_pr_body(bytes: &[u8]) -> Result<String, CommandError> {
+    let raw: BbPrRaw = serde_json::from_slice(bytes)
+        .map_err(|e| CommandError::from(format!("Invalid Bitbucket PR JSON: {e}")))?;
+    Ok(raw.description)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -513,5 +655,31 @@ mod tests {
         .unwrap();
         assert_eq!(comment.id, "77");
         assert_eq!(comment.body, "Looks solid");
+    }
+
+    #[test]
+    fn builds_and_parses_bitbucket_pr_create_edit_and_body() {
+        let create_payload =
+            build_bitbucket_create_pr_payload("feat/b1", "main", "Stack PR", "Details", true);
+        assert_eq!(create_payload["title"], "Stack PR");
+        assert_eq!(create_payload["description"], "Details");
+        assert_eq!(create_payload["source"]["branch"]["name"], "feat/b1");
+        assert_eq!(create_payload["destination"]["branch"]["name"], "main");
+        assert_eq!(create_payload["draft"], true);
+
+        let edit_payload =
+            build_bitbucket_edit_pr_payload("Stack PR", Some("feat/base"), Some("New body"));
+        assert_eq!(edit_payload["title"], "Stack PR");
+        assert_eq!(edit_payload["destination"]["branch"]["name"], "feat/base");
+        assert_eq!(edit_payload["description"], "New body");
+
+        let single_pr = br#"{"id": 19, "title": "Stack PR", "description": "Keep this", "links": {"html": {"href": "https://bitbucket.org/acme/app/pull-requests/19"}}}"#;
+        let receipt = parse_bitbucket_pr_action_result(single_pr).unwrap();
+        assert_eq!(receipt.number, Some(19));
+        assert_eq!(
+            receipt.url.as_deref(),
+            Some("https://bitbucket.org/acme/app/pull-requests/19")
+        );
+        assert_eq!(parse_bitbucket_pr_body(single_pr).unwrap(), "Keep this");
     }
 }

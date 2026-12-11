@@ -3028,6 +3028,14 @@ pub enum PrAction {
         base: String,
         draft: bool,
     },
+    /// Updates a pull request's base branch and/or body via `gh pr edit`.
+    Edit {
+        number: u64,
+        #[serde(default)]
+        base: Option<String>,
+        #[serde(default)]
+        body: Option<String>,
+    },
     Review {
         number: u64,
         verdict: PrReviewVerdict,
@@ -3085,6 +3093,24 @@ pub fn pr_action_argv(
             );
             if *draft {
                 args.push("--draft".into());
+            }
+        }
+        PrAction::Edit { number, base, body } => {
+            if *number == 0 {
+                return Err("Invalid pull request number".into());
+            }
+            if base.is_none() && body.is_none() {
+                return Err("Pull request edit needs a base branch or body to update".into());
+            }
+            args.extend(["edit".to_string(), number.to_string()]);
+            if let Some(base_ref) = base {
+                crate::engine::git_writer::validate_ref_name(base_ref)
+                    .map_err(|e| e.wrap(|e| format!("Base branch: {e}")))?;
+                args.extend(["--base".to_string(), base_ref.clone()]);
+            }
+            if let Some(body_text) = body {
+                validate_gh_body("Pull request", body_text)?;
+                args.extend(["--body".to_string(), body_text.clone()]);
             }
         }
         PrAction::Review {
@@ -3164,6 +3190,24 @@ pub fn run_pr_action(repo_path: &str, argv: &[String]) -> Result<String, Command
     let stdout = run_command_in("gh", &refs, Duration::from_secs(120), Some(&repo))
         .map_err(|e| e.wrap(|e| bounded_error(e.to_string())))?;
     Ok(String::from_utf8_lossy(&stdout).trim().to_string())
+}
+
+/// Extracts a pull-request URL and trailing numeric ID from `gh pr create` /
+/// `gh pr edit` stdout (e.g. `https://github.com/acme/repo/pull/42`).
+pub fn parse_pr_url_and_number(output: &str) -> (Option<u64>, Option<String>) {
+    for line in output.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+            let number = trimmed
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .and_then(|seg| seg.parse::<u64>().ok())
+                .filter(|n| *n > 0);
+            return (number, Some(trimmed.to_string()));
+        }
+    }
+    (None, None)
 }
 
 pub fn load_github_context(repo_path: &str) -> GitHubContext {
@@ -4316,6 +4360,97 @@ mod tests {
                 ..
             }
         ));
+        let edit: PrAction = serde_json::from_str(
+            r#"{"kind":"edit","number":42,"base":"main","body":"Updated stack table"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            edit,
+            PrAction::Edit {
+                number: 42,
+                base: Some(_),
+                body: Some(_),
+            }
+        ));
+    }
+
+    #[test]
+    fn pr_action_edit_builds_argv_and_validates_inputs() {
+        let remote = GitHubRepoRef {
+            host: "github.com".into(),
+            owner: "acme".into(),
+            name: "repo".into(),
+        };
+        let both = PrAction::Edit {
+            number: 17,
+            base: Some("feat/parent".into()),
+            body: Some("New description".into()),
+        };
+        let argv = pr_action_argv(&remote, &both, None).unwrap();
+        assert_eq!(
+            argv,
+            vec![
+                "gh",
+                "pr",
+                "edit",
+                "17",
+                "--base",
+                "feat/parent",
+                "--body",
+                "New description",
+                "--repo",
+                "acme/repo",
+            ]
+        );
+
+        let base_only = PrAction::Edit {
+            number: 18,
+            base: Some("main".into()),
+            body: None,
+        };
+        assert_eq!(
+            pr_action_argv(&remote, &base_only, None).unwrap(),
+            vec![
+                "gh",
+                "pr",
+                "edit",
+                "18",
+                "--base",
+                "main",
+                "--repo",
+                "acme/repo"
+            ]
+        );
+
+        let empty = PrAction::Edit {
+            number: 18,
+            base: None,
+            body: None,
+        };
+        assert!(pr_action_argv(&remote, &empty, None).is_err());
+
+        let zero = PrAction::Edit {
+            number: 0,
+            base: Some("main".into()),
+            body: None,
+        };
+        assert!(pr_action_argv(&remote, &zero, None).is_err());
+
+        let bad_base = PrAction::Edit {
+            number: 18,
+            base: Some("-evil".into()),
+            body: None,
+        };
+        assert!(pr_action_argv(&remote, &bad_base, None).is_err());
+
+        assert_eq!(
+            parse_pr_url_and_number("https://github.com/acme/repo/pull/42\n"),
+            (
+                Some(42),
+                Some("https://github.com/acme/repo/pull/42".into())
+            )
+        );
+        assert_eq!(parse_pr_url_and_number("done"), (None, None));
     }
 
     #[test]
