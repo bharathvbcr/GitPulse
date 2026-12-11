@@ -2,7 +2,10 @@ import { readFileSync } from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
 import UnifiedPatchView from "../UnifiedPatchView.svelte";
+import PullRequestConversation from "./PullRequestConversation.svelte";
 import { dispatchReviewCommentsToAgent, reviewCommentsStore } from "../../diff/reviewComments";
+import { formatSuggestionBlock, parseSuggestionBlocks } from "../../github/reviewSuggestions";
+import type { PrConversation, PrReviewThread } from "../../github/types";
 
 const SAMPLE_PATCH = [
   "diff --git a/src/auth.ts b/src/auth.ts",
@@ -83,5 +86,119 @@ describe("PullRequestDetail & UnifiedPatchView inline review comments", () => {
     expect(prSource).toContain('data-testid="pr-send-review-comments"');
     expect(prSource).toContain('data-testid="pr-send-review-comments-mavi"');
     expect(prSource).toContain("Send {prComments.length} review comment");
+    expect(prSource).toContain('data-testid="pr-publish-github-review"');
+    expect(prSource).toContain('data-testid="pr-batch-review-summary"');
+    expect(prSource).toContain('data-testid="pr-batch-review-verdict"');
+    expect(prSource).toContain("cmd_github_pr_conversation");
+  });
+
+  it("overlays active GitHub threads inline, groups outdated threads, and renders suggestion fences", () => {
+    const activeThread: PrReviewThread = {
+      id: "PRRT_active_1",
+      path: "src/auth.ts",
+      line: 11,
+      start_line: null,
+      diff_side: "RIGHT",
+      is_resolved: false,
+      is_outdated: false,
+      viewer_can_resolve: true,
+      viewer_can_unresolve: false,
+      comments: [
+        {
+          id: "PRRC_1",
+          author: "alexchen",
+          body: "Pin commit_id to head_oid.\n```suggestion\n  if (!ok) throw new AuthError('bad');\n```",
+          created_at: "2026-12-10T11:05:00Z",
+          url: "https://github.com/acme/repo/pull/42#discussion_r1",
+        },
+      ],
+    };
+    const outdatedThread: PrReviewThread = {
+      id: "PRRT_old_1",
+      path: "src/legacy.ts",
+      line: 3,
+      start_line: null,
+      diff_side: "RIGHT",
+      is_resolved: false,
+      is_outdated: true,
+      viewer_can_resolve: true,
+      viewer_can_unresolve: false,
+      comments: [
+        {
+          id: "PRRC_2",
+          author: "ada",
+          body: "Old note",
+          created_at: "2026-12-09T11:05:00Z",
+          url: "https://github.com/acme/repo/pull/42#discussion_r2",
+        },
+      ],
+    };
+
+    const { body } = render(UnifiedPatchView, {
+      props: {
+        patch: SAMPLE_PATCH,
+        threads: [activeThread, outdatedThread],
+        onReplyThread: () => true,
+        onToggleResolveThread: () => true,
+      },
+    });
+
+    expect(body).toContain('data-testid="unified-inline-thread"');
+    expect(body).toContain("@alexchen");
+    expect(body).toContain("Unresolved");
+    expect(body).toContain('data-testid="unified-thread-reply-btn"');
+    expect(body).toContain('data-testid="unified-thread-resolve-btn"');
+    expect(body).toContain('data-testid="review-suggestion-block"');
+    expect(body).toContain("AuthError");
+    expect(body).toContain('data-testid="unified-outdated-threads-toggle"');
+    expect(body).toContain("Outdated threads (1)");
+
+    const conv: PrConversation = {
+      number: 42,
+      comments: [
+        {
+          id: "IC_1",
+          author: "bharathvbcr",
+          body: "Ready for review",
+          created_at: "2026-12-10T09:00:00Z",
+          url: "https://github.com/acme/repo/pull/42#issuecomment-1",
+        },
+      ],
+      reviews: [
+        {
+          id: "PRR_1",
+          author: "alexchen",
+          state: "CHANGES_REQUESTED",
+          body: "One small fix needed",
+          submitted_at: "2026-12-10T11:00:00Z",
+          url: "https://github.com/acme/repo/pull/42#pullrequestreview-1",
+        },
+      ],
+      threads: [activeThread, { ...outdatedThread, is_resolved: true, viewer_can_resolve: false, viewer_can_unresolve: true }],
+    };
+
+    const { body: convBody } = render(PullRequestConversation, {
+      props: {
+        conversation: conv,
+        onReplyThread: () => true,
+        onToggleResolveThread: () => true,
+      },
+    });
+    expect(convBody).toContain('data-testid="pr-conversation-thread"');
+    expect(convBody).toContain('data-testid="pr-thread-reply-btn"');
+    expect(convBody).toContain('data-testid="pr-thread-resolve-btn"');
+    expect(convBody).toContain('data-testid="pr-thread-unresolve-btn"');
+    expect(convBody).toContain("Ready for review");
+    expect(convBody).toContain("One small fix needed");
+  });
+
+  it("formats and parses GitHub suggestion code fences cleanly", () => {
+    const fenced = formatSuggestionBlock("+   return { ok: false };");
+    expect(fenced).toBe("```suggestion\n  return { ok: false };\n```");
+    const parsed = parseSuggestionBlocks(`Please tighten this:\n\n${fenced}`);
+    expect(parsed).toEqual([
+      { kind: "text", text: "Please tighten this:" },
+      { kind: "suggestion", code: "  return { ok: false };" },
+    ]);
   });
 });

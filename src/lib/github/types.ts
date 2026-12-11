@@ -235,6 +235,68 @@ export interface PullRequestDiff {
   total_bytes: number;
 }
 
+/** Mirrors `PrIssueComment` in src-tauri/src/github/mod.rs. */
+export interface PrIssueComment {
+  id: string;
+  author: string;
+  body: string;
+  created_at: string;
+  url: string;
+}
+
+/** Mirrors `PrReview` in src-tauri/src/github/mod.rs. */
+export interface PrReview {
+  id: string;
+  author: string;
+  state: string;
+  body: string;
+  submitted_at: string;
+  url: string;
+}
+
+/** Mirrors `PrReviewThreadComment` in src-tauri/src/github/mod.rs. */
+export interface PrReviewThreadComment {
+  id: string;
+  author: string;
+  body: string;
+  created_at: string;
+  url: string;
+}
+
+/** Mirrors `PrReviewThread` in src-tauri/src/github/mod.rs. */
+export interface PrReviewThread {
+  id: string;
+  path: string;
+  line: number | null;
+  start_line: number | null;
+  diff_side: string;
+  is_resolved: boolean;
+  is_outdated: boolean;
+  viewer_can_resolve: boolean;
+  viewer_can_unresolve: boolean;
+  comments: PrReviewThreadComment[];
+}
+
+/** Mirrors `PrConversation` in src-tauri/src/github/mod.rs (`cmd_github_pr_conversation`). */
+export interface PrConversation {
+  number: number;
+  comments: PrIssueComment[];
+  reviews: PrReview[];
+  threads: PrReviewThread[];
+}
+
+export type PrDiffSide = "LEFT" | "RIGHT";
+
+/** Mirrors `PrInlineReviewComment` in src-tauri/src/github/mod.rs. */
+export interface PrInlineReviewComment {
+  path: string;
+  line: number;
+  side: PrDiffSide;
+  start_line?: number;
+  start_side?: PrDiffSide;
+  body: string;
+}
+
 export type PrReviewVerdict = "approve" | "request_changes" | "comment";
 export type PrMergeMethod = "merge" | "squash" | "rebase";
 
@@ -242,6 +304,16 @@ export type PrMergeMethod = "merge" | "squash" | "rebase";
 export type PrAction =
   | { kind: "create"; title: string; body: string; base: string; draft: boolean }
   | { kind: "review"; number: number; verdict: PrReviewVerdict; body: string }
+  | {
+      kind: "review_batch";
+      number: number;
+      head_oid: string;
+      verdict: PrReviewVerdict;
+      body: string;
+      comments: PrInlineReviewComment[];
+    }
+  | { kind: "reply_thread"; number: number; thread_id: string; body: string }
+  | { kind: "resolve_thread"; number: number; thread_id: string; resolved: boolean }
   | { kind: "merge"; number: number; method: PrMergeMethod; delete_branch: boolean; head_oid: string };
 
 /**

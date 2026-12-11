@@ -3,6 +3,7 @@ import {
   checkoutPullRequestInPlace,
   describePrAction,
   describePrWorktree,
+  mapReviewCommentsToGitHub,
   openPullRequestWorktree,
   type PrWorktreeOpened,
 } from "./prActions";
@@ -74,6 +75,88 @@ describe("describePrAction", () => {
     expect(review.message).toContain("Request changes on #7 Add search?");
     expect(review.message).toContain("Please add tests");
     expect(review.destructive).toBe(false);
+  });
+
+  it("describes review_batch, reply_thread, and resolve_thread with pinned commit and repo slug", () => {
+    const batch = describePrAction(
+      {
+        kind: "review_batch",
+        number: 7,
+        head_oid: pr.head_oid,
+        verdict: "request_changes",
+        body: "Two notes",
+        comments: [
+          { path: "src/a.ts", line: 12, side: "RIGHT", body: "Fix null check" },
+          { path: "src/b.ts", line: 20, side: "LEFT", start_line: 18, start_side: "LEFT", body: "Keep old guard" },
+        ],
+      },
+      "acme/gitpulse",
+      { pr },
+    );
+    expect(batch.title).toBe("Publish Inline Review");
+    expect(batch.confirmLabel).toBe("Publish to GitHub");
+    expect(batch.message).toContain("Request changes on #7 Add search with 2 inline comments?");
+    expect(batch.message).toContain("Pinned to commit ccccccc");
+    expect(batch.message).toContain("Two notes");
+    expect(batch.message).toContain("published on GitHub (acme/gitpulse)");
+
+    const reply = describePrAction(
+      { kind: "reply_thread", number: 7, thread_id: "PRRT_1", body: "Pinned in latest commit." },
+      "acme/gitpulse",
+      { pr },
+    );
+    expect(reply.title).toBe("Reply to Review Thread");
+    expect(reply.message).toContain("Pinned in latest commit.");
+    expect(reply.message).toContain("published on GitHub (acme/gitpulse)");
+
+    const resolve = describePrAction(
+      { kind: "resolve_thread", number: 7, thread_id: "PRRT_1", resolved: true },
+      "acme/gitpulse",
+      { pr },
+    );
+    expect(resolve.title).toBe("Resolve Review Thread");
+    expect(resolve.confirmLabel).toBe("Resolve");
+
+    const unresolve = describePrAction(
+      { kind: "resolve_thread", number: 7, thread_id: "PRRT_1", resolved: false },
+      "acme/gitpulse",
+      { pr },
+    );
+    expect(unresolve.title).toBe("Unresolve Review Thread");
+    expect(unresolve.confirmLabel).toBe("Unresolve");
+  });
+});
+
+describe("mapReviewCommentsToGitHub", () => {
+  it("maps single-line and multi-line draft comments to GitHub REST sides and ranges", () => {
+    const mapped = mapReviewCommentsToGitHub([
+      {
+        id: "1",
+        scopeKey: "pr:/repo:7",
+        filePath: "src/auth.ts",
+        startLine: 11,
+        endLine: 11,
+        side: "new",
+        snippet: "+ if (!ok) throw new Error();",
+        note: "Use typed error",
+        createdAt: 1,
+      },
+      {
+        id: "2",
+        scopeKey: "pr:/repo:7",
+        filePath: "src/auth.ts",
+        startLine: 5,
+        endLine: 8,
+        side: "old",
+        snippet: "- old",
+        note: "Explain removal",
+        createdAt: 2,
+      },
+    ]);
+    expect(mapped).toEqual([
+      { path: "src/auth.ts", line: 11, side: "RIGHT", body: "Use typed error" },
+      { path: "src/auth.ts", line: 8, side: "LEFT", start_line: 5, start_side: "LEFT", body: "Explain removal" },
+    ]);
   });
 });
 

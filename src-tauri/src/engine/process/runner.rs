@@ -126,6 +126,37 @@ pub fn run_command_in_env(
     Err(err.into())
 }
 
+/// Like [`run_command_in`], piping `stdin_bytes` into the child process's
+/// standard input through the bounded runner (e.g. `gh api --input -`).
+pub fn run_command_in_with_stdin(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+    cwd: Option<&Path>,
+    stdin_bytes: &[u8],
+) -> Result<Vec<u8>, CommandError> {
+    let path_var = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let cmd = build_capture_command_in(
+        program,
+        args,
+        cwd,
+        &[],
+        path_var.as_deref(),
+        home.as_deref(),
+        PathSource::Inherited,
+    );
+    let out = run_bounded(cmd, program, timeout, Some(stdin_bytes))?.require_complete(program)?;
+    if out.success {
+        return Ok(out.stdout);
+    }
+    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if err.is_empty() {
+        return Err(format!("{} failed with status {}", program, out.status_code).into());
+    }
+    Err(err.into())
+}
+
 /// Runs `program` with a hard timeout and bounded pipes.
 ///
 /// `cwd` is optional. When set, it must already be a directory the caller has

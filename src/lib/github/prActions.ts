@@ -1,4 +1,5 @@
-import type { PrAction, PullRequestDetail } from "./types";
+import type { PrAction, PrDiffSide, PrInlineReviewComment, PullRequestDetail } from "./types";
+import type { ReviewComment } from "../diff/reviewComments";
 import { shortHash } from "../format";
 import { invoke } from "../ipc/invoke";
 import { invalidateGitHubContext } from "../ipc/githubContext";
@@ -84,6 +85,29 @@ export async function checkoutPullRequestInPlace(
 }
 
 export { withVerdict };
+
+/**
+ * Maps local `reviewCommentsStore` items into GitHub REST inline review
+ * comments (`path`, `line`, `side`, and multi-line `start_line`/`start_side`).
+ */
+export function mapReviewCommentsToGitHub(
+  comments: readonly ReviewComment[],
+): PrInlineReviewComment[] {
+  return comments.map((comment) => {
+    const side: PrDiffSide = comment.side === "old" ? "LEFT" : "RIGHT";
+    const base: PrInlineReviewComment = {
+      path: comment.filePath,
+      line: comment.endLine,
+      side,
+      body: comment.note,
+    };
+    if (comment.startLine < comment.endLine) {
+      base.start_line = comment.startLine;
+      base.start_side = side;
+    }
+    return base;
+  });
+}
 
 /**
  * Confirms, sends and journals one pull-request action — the only way the
@@ -173,6 +197,50 @@ export function describePrAction(
           published,
         ].join("\n\n"),
         confirmLabel: action.verdict === "approve" ? "Approve" : "Submit Review",
+        destructive: false,
+      };
+    }
+    case "review_batch": {
+      const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
+      const count = action.comments.length;
+      const lines = [
+        `${VERDICT_LABEL[action.verdict]} ${subject} with ${count} inline comment${count === 1 ? "" : "s"}?`,
+        `Pinned to commit ${shortHash(action.head_oid)} — if a newer push landed, GitHub rejects the review and your local drafts stay intact.`,
+      ];
+      if (action.body.trim()) {
+        lines.push(`Review summary:\n${action.body.trim()}`);
+      }
+      lines.push(published);
+      return {
+        title: "Publish Inline Review",
+        message: lines.join("\n\n"),
+        confirmLabel: "Publish to GitHub",
+        destructive: false,
+      };
+    }
+    case "reply_thread": {
+      const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
+      return {
+        title: "Reply to Review Thread",
+        message: [
+          `Post a reply on ${subject}?`,
+          `Reply:\n${action.body.trim()}`,
+          published,
+        ].join("\n\n"),
+        confirmLabel: "Post Reply",
+        destructive: false,
+      };
+    }
+    case "resolve_thread": {
+      const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
+      const verb = action.resolved ? "Resolve" : "Unresolve";
+      return {
+        title: `${verb} Review Thread`,
+        message: [
+          `${verb} this review thread on ${subject}?`,
+          published,
+        ].join("\n\n"),
+        confirmLabel: verb,
         destructive: false,
       };
     }
