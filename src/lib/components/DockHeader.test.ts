@@ -85,16 +85,21 @@ describe("DockHeader section switcher", () => {
       // Named by its (visually collapsible) label text, never an aria-label,
       // which would drop the Agents button's screen-reader attention count.
       expect(tagOf(mac, `data-testid="dock-section-${id}"`)).not.toContain("aria-label=");
-      expect(mac).toContain(`<span class="@max-[34rem]:sr-only">${label}</span>`);
+      const expectedBreak = id === "shell" ? "@max-[20rem]:sr-only" : "@max-[26rem]:sr-only";
+      expect(mac).toContain(`<span class="${expectedBreak}">${label}</span>`);
       expect(tagOf(mac, `data-testid="dock-section-${id}"`)).toContain(`aria-keyshortcuts="Alt+Shift+Meta+${i + 1}"`);
       expect(tagOf(other, `data-testid="dock-section-${id}"`)).toContain(`aria-keyshortcuts="Control+Alt+Shift+${i + 1}"`);
     });
   });
 
-  it("collapses to icons in a narrow dock via a container query", () => {
-    const body = html();
+  it("collapses to icons in a narrow dock via tiered container queries", () => {
+    const body = html({ section: "agents" });
     expect(tagOf(body, 'data-testid="dock-header"')).toContain("@container");
-    expect(body).toContain("@max-[34rem]:sr-only");
+    // Active section keeps its label down to 20rem; inactive siblings collapse below 26rem.
+    expect(body).toContain('<span class="@max-[20rem]:sr-only">Agents</span>');
+    expect(body).toContain('<span class="@max-[26rem]:sr-only">Shell</span>');
+    expect(body).toContain('<span class="@max-[26rem]:sr-only">Console</span>');
+    expect(body).toContain('<span class="@max-[26rem]:sr-only">Explorer</span>');
     expect(tagOf(body, 'data-testid="terminal-checkout-pill"')).toContain("@max-[34rem]:hidden");
   });
 
@@ -218,11 +223,16 @@ describe("DockHeader window controls", () => {
     expect(tag).toContain('aria-haspopup="menu"');
   });
 
-  it("names expand, restore and hide", () => {
+  it("names expand, restore and hide, and swaps hide chevron for right placement", () => {
     const body = html({ onToggleExpanded: () => {}, onClose: () => {} });
     expect(body).toContain('aria-label="Expand the dock"');
     expect(body).toContain('aria-label="Hide the dock"');
     expect(body).toContain("sessions keep running");
+    expect(body).toContain("lucide-chevron-down");
+    expect(body).not.toContain("lucide-chevron-right");
+    const rightBody = html({ onClose: () => {}, dockPosition: "right" });
+    expect(rightBody).toContain("lucide-chevron-right");
+    expect(rightBody).not.toContain("lucide-chevron-down");
     expect(html({ onToggleExpanded: () => {}, expanded: true })).toContain('aria-label="Restore dock size"');
     expect(html()).not.toContain('aria-label="Hide the dock"');
   });
@@ -259,6 +269,9 @@ describe("DockHeader overflow menu", () => {
     expect(over).toContain("Float over the view");
     expect(over).not.toContain("Dock under the view");
     expect(tagOf(over, "data-terminal-dock-mode-toggle")).toContain('aria-checked="true"');
+    expect(tagOf(over, "data-terminal-dock-mode-toggle")).toContain("Give the dock its own row under the view");
+    const overRight = html({ menuOpen: true, dockMode: "overlay", dockPosition: "right", onToggleDockMode: () => {} });
+    expect(tagOf(overRight, "data-terminal-dock-mode-toggle")).toContain("Give the dock its own column beside the view");
     const docked = html({ menuOpen: true, dockMode: "docked", onToggleDockMode: () => {} });
     expect(tagOf(docked, "data-terminal-dock-mode-toggle")).toContain('aria-checked="false"');
   });

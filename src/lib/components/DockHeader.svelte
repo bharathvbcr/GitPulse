@@ -13,6 +13,7 @@
   import {
     Bot,
     ChevronDown,
+    ChevronRight,
     ChevronsUpDown,
     FolderTree,
     ListChecks,
@@ -89,6 +90,7 @@
     sessionListOpen?: boolean;
     onToggleSessionList: () => void;
     dockMode?: "docked" | "overlay";
+    dockPosition?: "bottom" | "right";
     onToggleDockMode?: () => void;
     canTabOptions?: boolean;
     tabOptionsOpen?: boolean;
@@ -133,6 +135,7 @@
     sessionListOpen = false,
     onToggleSessionList,
     dockMode = "docked",
+    dockPosition = "bottom",
     onToggleDockMode,
     canTabOptions = false,
     tabOptionsOpen = false,
@@ -260,13 +263,13 @@
     aria-pressed={pressed(entry.id)}
     data-active={pressed(entry.id) ? "true" : "false"}
     data-testid="dock-section-{entry.id}"
-    class="gp-seg-btn text-meta! relative inline-flex items-center gap-1 {FOCUS_RING}"
+    class="gp-seg-btn text-meta! relative inline-flex items-center gap-1 @max-[34rem]:px-1.5! {FOCUS_RING}"
     aria-keyshortcuts={os === "macos" ? `Alt+Shift+Meta+${index + 1}` : `Control+Alt+Shift+${index + 1}`}
     title={sectionTitle(entry)}
     disabled={entry.id === "files" && explorerDisabled}
     onclick={() => onSection(entry.id)}
   >
-    <Icon size={13} class="shrink-0" /><span class="@max-[34rem]:sr-only">{entry.label}</span>
+    <Icon size={13} class="shrink-0" /><span class={pressed(entry.id) ? "@max-[20rem]:sr-only" : "@max-[26rem]:sr-only"}>{entry.label}</span>
     {#if entry.id === "agents" && agentAttention > 0}
       <span class="inline-block h-1.5 w-1.5 rounded-full bg-warn shrink-0" aria-hidden="true" data-testid="dock-agents-attention"></span>
       <span class="sr-only">, {agentAttention} {agentAttention === 1 ? "agent needs" : "agents need"} you{agentsRunning > 0 ? `, ${agentsRunning} running` : ""}</span>
@@ -284,7 +287,7 @@
          pressed-button track for where the dock is. Explorer is not a place
          the dock goes but the file tree beside Shell's panes, so it is its
          own toggle after the track; it keeps the third chord. -->
-    <div class="flex items-center gap-1.5 shrink-0" role="group" aria-label="Dock section">
+    <div class="flex items-center gap-1.5 @max-[34rem]:gap-1 shrink-0" role="group" aria-label="Dock section">
       <div class="gp-segmented shrink-0">
         {#each DOCK_SECTIONS as entry, index (entry.id)}
           {#if entry.id !== "files"}
@@ -354,7 +357,7 @@
     {/if}
   </div>
 
-  <div class="flex items-center gap-1 shrink-0">
+  <div class="flex items-center gap-1 @max-[34rem]:gap-0.5 shrink-0">
     {#if section === "shell"}
       <button
         type="button"
@@ -405,7 +408,7 @@
         aria-label="Hide the dock"
         title="Hide the dock ({shortcutTextLabel('⌃`', os)}) — sessions keep running"
         onclick={onClose}
-      ><ChevronDown size={13} /></button>
+      >{#if dockPosition === "right"}<ChevronRight size={13} />{:else}<ChevronDown size={13} />{/if}</button>
     {/if}
   </div>
 </div>
@@ -467,7 +470,11 @@
         class="gp-menu-item"
         aria-checked={dockMode === "overlay"}
         data-terminal-dock-mode-toggle
-        title={dockMode === "overlay" ? "Give the dock its own row under the view" : "Let the dock float over the view"}
+        title={dockMode === "overlay"
+          ? dockPosition === "right"
+            ? "Give the dock its own column beside the view"
+            : "Give the dock its own row under the view"
+          : "Let the dock float over the view"}
         onclick={() => runItem(onToggleDockMode)}
       >
         <Pin size={13} class="shrink-0 text-textMuted" />

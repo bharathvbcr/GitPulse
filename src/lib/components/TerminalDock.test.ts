@@ -4,7 +4,15 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import TerminalDock, { MAX_HOSTED_IDLE_PANELS, pruneHostedTerminalsLru } from "./TerminalDock.svelte";
-import { TERMINAL_DOCK_DEFAULT_HEIGHT, TERMINAL_DOCK_MAX_HEIGHT, terminalDockCssHeight } from "../terminal/dockMetrics";
+import {
+  TERMINAL_DOCK_DEFAULT_HEIGHT,
+  TERMINAL_DOCK_DEFAULT_WIDTH,
+  TERMINAL_DOCK_MAX_HEIGHT,
+  TERMINAL_DOCK_MAX_WIDTH,
+  terminalDockCssHeight,
+  terminalDockCssWidth,
+} from "../terminal/dockMetrics";
+import { interfaceStore } from "../stores/interfaceStore";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "TerminalDock.svelte"), "utf8");
@@ -103,7 +111,7 @@ describe("TerminalDock", () => {
   it("sizes itself through the clamp rather than trusting the stored height", () => {
     expect(source).toContain("fitTerminalDockHeight($interfaceStore.terminalDockHeight");
     expect(source).toContain("fitTerminalDockHeight(TERMINAL_DOCK_MAX_HEIGHT, containerHeight, 0)");
-    expect(source).toContain("aria-valuemax={heightCeiling}");
+    expect(source).toContain("aria-valuemax={isRight ? widthCeiling : heightCeiling}");
   });
 
   it("renders its height as CSS against the column, so a window resize moves it with the width", () => {
@@ -188,7 +196,7 @@ describe("TerminalDock modes", () => {
   });
 
   it("floats over the view in overlay mode, held for its exit and then hidden", () => {
-    expect(source).toContain("{overlay ? 'absolute inset-x-0 bottom-0' : 'shrink-0'}");
+    expect(source).toContain("{overlay ? (isRight ? 'absolute inset-y-0 right-0' : 'absolute inset-x-0 bottom-0') : 'shrink-0'}");
     expect(source).toContain('const phase = $derived(leaving ? "slide-out" : "slide-in");');
     expect(source).toContain("class:hidden={!open && !leaving}");
     // The dock's exit is the `fast` duration, not the 70 ms backdrop-safe exit cap.
@@ -236,6 +244,40 @@ describe("TerminalDock modes", () => {
     expect(source).toContain('aria-label="Resize the dock"');
     expect(source).toContain("data-terminal-host={tab.id}");
     expect(source).toContain("data-terminal-dock");
+    expect(source).toContain("dockPosition,");
+  });
+
+  it("renders a vertical left-edge splitter, persisted width, and right-edge geometry in right placement", () => {
+    interfaceStore.setTerminalDockPosition("right");
+    try {
+      const body = render(TerminalDock, {
+        props: { open: true, onClose: () => {}, load: loader },
+      }).body;
+      expect(body).toContain('data-dock-position="right"');
+      expect(body).toContain("rounded-l-lg");
+      expect(body).not.toContain("rounded-t-lg");
+      expect(body).toContain('aria-orientation="vertical"');
+      expect(body).toContain("cursor-col-resize");
+      expect(body).toContain("Drag to resize · ←/→ to nudge");
+      expect(body).toContain("lucide-chevron-right");
+      const tag = body.match(/<div[^>]*data-terminal-dock[^>]*>/)?.[0] ?? "";
+      expect(tag).toContain(`style="width: ${terminalDockCssWidth(TERMINAL_DOCK_DEFAULT_WIDTH)};`);
+
+      const expandedBody = render(TerminalDock, {
+        props: { open: true, expanded: true, onClose: () => {}, load: loader },
+      }).body;
+      const expandedTag = expandedBody.match(/<div[^>]*data-terminal-dock[^>]*>/)?.[0] ?? "";
+      expect(expandedTag).toContain(`style="width: ${terminalDockCssWidth(TERMINAL_DOCK_MAX_WIDTH, 0)};`);
+
+      expect(source).toContain("startPaneWidthDrag(event, startWidth, TERMINAL_DOCK_WIDTH_BOUNDS, {");
+      expect(source).toContain("commitDragWidth();");
+      expect(source).toContain("nudgedPaneWidth(event.key, currentWidth, TERMINAL_DOCK_RESIZE_STEP)");
+      expect(source).toContain("interfaceStore.setTerminalDockWidth(next)");
+      expect(source).toContain("matrix.m41");
+      expect(source).toContain("el.offsetWidth");
+    } finally {
+      interfaceStore.reset();
+    }
   });
 });
 
