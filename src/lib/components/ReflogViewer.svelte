@@ -38,7 +38,7 @@
 
   type ReflogMode = "reflog" | "ops";
   const MODE_OPTIONS: readonly { value: ReflogMode; label: string; title: string }[] = [
-    { value: "reflog", label: "HEAD moves", title: "Git reflog entries for HEAD" },
+    { value: "reflog", label: "Git reflog", title: "Git reflog entries for HEAD" },
     { value: "ops", label: "Agent ops", title: "Pre-write snapshots recorded under refs/gitpulse/ops" },
   ];
 
@@ -358,6 +358,7 @@
         icon={History}
         title="No reflog entries match"
         hint="The commit filter narrows the entries already loaded. Clear it to see them all."
+        action={{ label: "Clear filter", onClick: () => filterStore.clear() }}
       />
     {:else}
       {#if entries.length >= REFLOG_ENTRY_LIMIT}
@@ -495,6 +496,7 @@
           icon={RotateCcw}
           title="No agent ops match"
           hint="The filter narrows the snapshots already loaded. Clear it to see them all."
+          action={{ label: "Clear filter", onClick: () => filterStore.clear() }}
         />
       {:else}
         <div class="flex-1 min-h-0 overflow-auto">

@@ -77,4 +77,27 @@ describe("ReflogViewer interaction contract", () => {
     expect(source).toContain("checked={confirmDirty}");
     expect(source).toContain('onclick={confirmUndo}');
   });
+
+  it("names the inner reflog mode Git reflog so HEAD moves is not duplicated under HistoryView", () => {
+    const modeBlock = source.slice(
+      source.indexOf("const MODE_OPTIONS"),
+      source.indexOf("const REFLOG_ENTRY_LIMIT"),
+    );
+    expect(modeBlock).toContain('value: "reflog", label: "Git reflog"');
+    expect(modeBlock).not.toContain('label: "HEAD moves"');
+  });
+
+  it("wires a Clear filter action on both filtered empty states", () => {
+    const reflogEmpty = source.slice(
+      source.indexOf('title="No reflog entries match"'),
+      source.indexOf("/>", source.indexOf('title="No reflog entries match"')),
+    );
+    expect(reflogEmpty).toContain('action={{ label: "Clear filter", onClick: () => filterStore.clear() }}');
+
+    const opsEmpty = source.slice(
+      source.indexOf('title="No agent ops match"'),
+      source.indexOf("/>", source.indexOf('title="No agent ops match"')),
+    );
+    expect(opsEmpty).toContain('action={{ label: "Clear filter", onClick: () => filterStore.clear() }}');
+  });
 });
