@@ -159,4 +159,43 @@ describe("dockStatus", () => {
     expect(result.primary?.kind).toBe("conflict");
     expect(result.others.map((entry) => entry.kind)).toEqual(["unverified"]);
   });
+
+  it("separates hard symbol or line conflicts from file overlaps when verdicts are present", () => {
+    const mixed = dockStatus({
+      conflictedCount: 0,
+      collision: {
+        ok: true,
+        overlapping_files: 3,
+        shared_worktree_files: 0,
+        items: [
+          { path: "a.rs", entity: { kind: "shared_symbol" } },
+          { path: "b.svelte", entity: { kind: "contended_line" } },
+          { path: "c.rs", entity: { kind: "duplicate_edit" } },
+        ],
+      },
+    });
+    expect(mixed.primary).toEqual({
+      kind: "collision",
+      tone: "danger",
+      label: "2 symbol conflicts · 1 overlap",
+    });
+
+    const disjointOnly = dockStatus({
+      conflictedCount: 0,
+      collision: {
+        ok: true,
+        overlapping_files: 2,
+        shared_worktree_files: 0,
+        items: [
+          { path: "a.rs", entity: { kind: "disjoint_symbols" } },
+          { path: "b.rs", entity: { kind: "duplicate_edit" } },
+        ],
+      },
+    });
+    expect(disjointOnly.primary).toEqual({
+      kind: "collision",
+      tone: "warn",
+      label: "2 cross-worktree collisions",
+    });
+  });
 });

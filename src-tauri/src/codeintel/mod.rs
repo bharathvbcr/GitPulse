@@ -1690,6 +1690,8 @@ pub fn symbols_for_file(repo_path: &str, file_path: &str, head_sha: &str) -> Cod
         }
     };
 
+    let head_matches = page.head_sha == head_sha;
+
     if let Some(ref st) = stacked {
         let ov = st.overlay();
         if ov.is_file_tombstoned(Path::new(file_path))
@@ -1709,63 +1711,70 @@ pub fn symbols_for_file(repo_path: &str, file_path: &str, head_sha: &str) -> Cod
                 truncated: false,
             };
         }
-        if let Some(ext) = ov.added_extractions.get(file_path) {
-            let full_path = Path::new(repo_path).join(file_path);
-            if let Ok(Some(bytes)) = worktree_overlay::read_bounded_file(
-                &full_path,
-                worktree_overlay::MAX_OVERLAY_FILE_BYTES,
-            ) {
-                let hash_ok = ov
-                    .modified_files
-                    .get(Path::new(file_path))
-                    .is_none_or(|expected| devmap_query::blake3_hash(&bytes) == *expected);
-                if hash_ok {
-                    let text = std::str::from_utf8(&bytes).ok();
-                    let non_file: Vec<&devmap_extract::ExtractedSymbol> = ext
-                        .symbols
-                        .iter()
-                        .filter(|s| !matches!(s.kind, devmap_extract::SymbolKind::File))
-                        .collect();
-                    let total = non_file.len() as u32;
-                    let truncated = non_file.len() > MAX_FILE_SYMBOLS;
-                    let items: Vec<CodeintelFileSymbol> = non_file
-                        .into_iter()
-                        .take(MAX_FILE_SYMBOLS)
-                        .map(|sym| {
-                            let (span_start_line, span_end_line) =
-                                text.map(|t| sym.span.line_range(t)).unwrap_or((0, 0));
-                            CodeintelFileSymbol {
-                                symbol_name: sym.name.clone(),
-                                qualified_name: sym.qualified_name.clone(),
-                                kind: sym.kind.as_str().to_string(),
-                                span_start_line,
-                                span_end_line,
-                            }
-                        })
-                        .collect();
-                    let shown = items.len() as u32;
-                    return CodeintelFileSymbols {
-                        available: true,
-                        reason: Some(
-                            "uncommitted file extracted from stacked delta.sqlite (not in indexed HEAD)"
-                                .to_string(),
-                        ),
-                        file_path: file_path.to_string(),
-                        requested_head_sha: head_sha.to_string(),
-                        generation_id: Some(page.generation),
-                        generation_head_sha: Some(page.head_sha),
-                        head_matches: false,
-                        items,
-                        total,
-                        shown,
-                        truncated,
-                    };
+        // Only fall back to uncommitted overlay extractions when the persisted
+        // HEAD generation does not already hold symbols for this file at the
+        // requested HEAD commit. When `head_matches && !page.rows.is_empty()`,
+        // callers joining old-side diff lines against HEAD need the persisted
+        // HEAD-side symbol spans with `head_matches: true` even if the stacked
+        // worktree also has uncommitted edits in `ov.added_extractions`.
+        if !(head_matches && !page.rows.is_empty()) {
+            if let Some(ext) = ov.added_extractions.get(file_path) {
+                let full_path = Path::new(repo_path).join(file_path);
+                if let Ok(Some(bytes)) = worktree_overlay::read_bounded_file(
+                    &full_path,
+                    worktree_overlay::MAX_OVERLAY_FILE_BYTES,
+                ) {
+                    let hash_ok = ov
+                        .modified_files
+                        .get(Path::new(file_path))
+                        .is_none_or(|expected| devmap_query::blake3_hash(&bytes) == *expected);
+                    if hash_ok {
+                        let text = std::str::from_utf8(&bytes).ok();
+                        let non_file: Vec<&devmap_extract::ExtractedSymbol> = ext
+                            .symbols
+                            .iter()
+                            .filter(|s| !matches!(s.kind, devmap_extract::SymbolKind::File))
+                            .collect();
+                        let total = non_file.len() as u32;
+                        let truncated = non_file.len() > MAX_FILE_SYMBOLS;
+                        let items: Vec<CodeintelFileSymbol> = non_file
+                            .into_iter()
+                            .take(MAX_FILE_SYMBOLS)
+                            .map(|sym| {
+                                let (span_start_line, span_end_line) =
+                                    text.map(|t| sym.span.line_range(t)).unwrap_or((0, 0));
+                                CodeintelFileSymbol {
+                                    symbol_name: sym.name.clone(),
+                                    qualified_name: sym.qualified_name.clone(),
+                                    kind: sym.kind.as_str().to_string(),
+                                    span_start_line,
+                                    span_end_line,
+                                }
+                            })
+                            .collect();
+                        let shown = items.len() as u32;
+                        return CodeintelFileSymbols {
+                            available: true,
+                            reason: Some(
+                                "uncommitted file extracted from stacked delta.sqlite (not in indexed HEAD)"
+                                    .to_string(),
+                            ),
+                            file_path: file_path.to_string(),
+                            requested_head_sha: head_sha.to_string(),
+                            generation_id: Some(page.generation),
+                            generation_head_sha: Some(page.head_sha),
+                            head_matches: false,
+                            items,
+                            total,
+                            shown,
+                            truncated,
+                        };
+                    }
                 }
             }
         }
     }
 
-    let head_matches = page.head_sha == head_sha;
     let mut reason = None;
     if !head_matches {
         reason = Some(format!(

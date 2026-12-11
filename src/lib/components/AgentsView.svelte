@@ -52,6 +52,7 @@
   import PageHeader from "./PageHeader.svelte";
   import RepoLogo from "./RepoLogo.svelte";
   import { formatAge } from "../storage/format";
+  import { openCollisionTriage } from "../ui/workCollisions";
   import { tick, untrack } from "svelte";
   import { repoStore } from "../stores/repoStore";
   import { interfaceStore } from "../stores/interfaceStore";
@@ -1169,13 +1170,31 @@
                     <span class="text-meta text-textMuted truncate">
                       {row.repoLabel}{row.checkout ? ` · ${row.checkout}` : ""}
                     </span>
-                    <span
-                      class="gp-chip font-medium"
-                      data-tone={tone}
-                      data-urgency={row.attentionUrgency ?? undefined}
-                    >
-                      <span>{row.attentionLabel || "—"}</span>
-                    </span>
+                    {#if row.attention.includes("collision")}
+                      <button
+                        type="button"
+                        class="gp-chip cursor-pointer font-medium"
+                        data-tone={tone}
+                        data-urgency={row.attentionUrgency ?? undefined}
+                        data-testid="agents-collision-badge"
+                        title="Inspect overlapping files in Work"
+                        onclick={() =>
+                          openCollisionTriage({
+                            repoPath: row.repoPath,
+                            worktreePath: row.checkoutPath ?? undefined,
+                          })}
+                      >
+                        <span>{row.attentionLabel || "—"}</span>
+                      </button>
+                    {:else}
+                      <span
+                        class="gp-chip font-medium"
+                        data-tone={tone}
+                        data-urgency={row.attentionUrgency ?? undefined}
+                      >
+                        <span>{row.attentionLabel || "—"}</span>
+                      </span>
+                    {/if}
                     {#if attTs !== null}
                       <time class="text-micro text-textMuted tabular-nums shrink-0" datetime={safeIsoDatetime(attTs)}>
                         {formatAge(attTs, now)}
@@ -1515,26 +1534,51 @@
                   {:else if row.attention.length > 0 || row.attentionLabel}
                     {@const tone = attentionTone(row)}
                     <div class="flex flex-wrap items-center gap-1.5 min-w-0">
-                      <span
-                        class="gp-chip font-medium"
-                        data-tone={tone}
-                        data-urgency={row.attentionUrgency ?? undefined}
-                      >
-                        {#if tone === "danger"}
-                          <AlertCircle size={11} />
-                        {:else if tone === "warn"}
-                          <ShieldAlert size={11} />
-                        {:else if rowDone && row.attention.includes("finished")}
-                          <CheckCircle2 size={11} class="text-ok shrink-0" />
-                        {:else if tone === "info"}
-                          <Bell size={11} />
-                        {:else if tone === "unknown"}
-                          <CircleHelp size={11} />
-                        {:else}
-                          <FileDiff size={11} />
-                        {/if}
-                        <span>{row.attentionLabel || "—"}</span>
-                      </span>
+                      {#if row.attention.includes("collision")}
+                        <button
+                          type="button"
+                          class="gp-chip cursor-pointer font-medium"
+                          data-tone={tone}
+                          data-urgency={row.attentionUrgency ?? undefined}
+                          data-testid="agents-collision-badge"
+                          title="Inspect overlapping files in Work"
+                          onclick={() =>
+                            openCollisionTriage({
+                              repoPath: row.repoPath,
+                              worktreePath: row.checkoutPath ?? undefined,
+                            })}
+                        >
+                          {#if tone === "danger"}
+                            <AlertCircle size={11} />
+                          {:else if tone === "warn"}
+                            <ShieldAlert size={11} />
+                          {:else}
+                            <FileDiff size={11} />
+                          {/if}
+                          <span>{row.attentionLabel || "—"}</span>
+                        </button>
+                      {:else}
+                        <span
+                          class="gp-chip font-medium"
+                          data-tone={tone}
+                          data-urgency={row.attentionUrgency ?? undefined}
+                        >
+                          {#if tone === "danger"}
+                            <AlertCircle size={11} />
+                          {:else if tone === "warn"}
+                            <ShieldAlert size={11} />
+                          {:else if rowDone && row.attention.includes("finished")}
+                            <CheckCircle2 size={11} class="text-ok shrink-0" />
+                          {:else if tone === "info"}
+                            <Bell size={11} />
+                          {:else if tone === "unknown"}
+                            <CircleHelp size={11} />
+                          {:else}
+                            <FileDiff size={11} />
+                          {/if}
+                          <span>{row.attentionLabel || "—"}</span>
+                        </span>
+                      {/if}
                       {#if attTs !== null}
                         <time
                           class="text-micro text-textMuted tabular-nums shrink-0"

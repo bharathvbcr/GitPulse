@@ -148,6 +148,33 @@ describe("validateWorkResponse", () => {
     expect(() => validateWorkResponse("cmd_collision_risk", { ...risk, claims_truncated: "yes" })).toThrow(/invalid response/);
   });
 
+  it("accepts cmd_collision_verdicts payloads including duplicate_edit and rejects unknown kinds", () => {
+    expect(() =>
+      validateWorkResponse("cmd_collision_verdicts", [
+        {
+          path: "src-tauri/src/insights/entity_collision.rs",
+          kind: "shared_symbol",
+          reason: "shared symbol classify_parties",
+          shared_symbols: ["classify_parties"],
+          contended_lines: [],
+        },
+        {
+          path: "src-tauri/src/codeintel/mod.rs",
+          kind: "duplicate_edit",
+          reason: "identical hunk fingerprint",
+          shared_symbols: [],
+          contended_lines: [],
+        },
+      ]),
+    ).not.toThrow();
+
+    expect(() =>
+      validateWorkResponse("cmd_collision_verdicts", [
+        { path: "src/a.rs", kind: "made_up_kind", reason: "bad", shared_symbols: [] },
+      ]),
+    ).toThrow(/unknown entity kind/);
+  });
+
   it("rejects malformed non-object payloads with command-scoped error", () => {
     expect(() => validateWorkResponse("cmd_task_scopes", "not-an-object")).toThrow(
       "cmd_task_scopes: invalid response",

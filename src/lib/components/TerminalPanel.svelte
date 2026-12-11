@@ -46,7 +46,7 @@
   import { consoleLaunchRequests, consumeConsoleLaunch } from "../terminal/consoleLaunches";
   import { boundedCommand, retainCommand, retainExecutions } from "../terminal/consoleHistory";
   import { harnessStore } from "../stores/harnessStore";
-  import { dockSection, dockSectionForChord, dockStatus, type DockSection } from "../terminal/dockSections";
+  import { dockSection, dockSectionForChord, dockStatus, summarizeCollisionSeverity, type DockSection } from "../terminal/dockSections";
   import { invoke } from "../ipc/invoke";
   import {
     Trash2,
@@ -177,7 +177,8 @@
   import type { AgentOscStatus } from "../terminal/commandBlocks";
   import { gatePostureBadge, isolationReducedBadge, oscAttentionLabel, oscStatusBadge } from "../terminal/dockAgents";
   import type { EffectiveIsolation } from "../isolation/types";
-  import { getCollisionRisk } from "../insights/client";
+  import { getCollisionRisk, getCollisionVerdicts, MAX_COLLISION_VERDICT_PATHS } from "../insights/client";
+  import { openCollisionTriage } from "../ui/workCollisions";
   import type { CollisionRisk } from "../insights/types";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import {
@@ -1789,10 +1790,17 @@
     const kind = dockStatusSummary.primary?.kind;
     if (kind === "unverified") return collisionSummary?.error || "Cross-worktree collision check unavailable";
     if (kind === "collision") {
-      return (
+      const { hardConflicts, overlaps, classified } = summarizeCollisionSeverity(collisionSummary);
+      const paths =
         collisionSummary?.items.slice(0, 6).map((item) => item.path).join(", ") ||
-        "Concurrent dirty files across worktrees or live sessions"
-      );
+        "Concurrent dirty files across worktrees or live sessions";
+      if (classified > 0) {
+        const parts: string[] = [];
+        if (hardConflicts > 0) parts.push(`${hardConflicts} symbol ${hardConflicts === 1 ? "conflict" : "conflicts"}`);
+        if (overlaps > 0) parts.push(`${overlaps} file ${overlaps === 1 ? "overlap" : "overlaps"}`);
+        return parts.length > 0 ? `${parts.join(", ")} — ${paths}` : paths;
+      }
+      return paths;
     }
     return null;
   });
@@ -1974,7 +1982,28 @@
     const poll = () => {
       void getCollisionRisk(here)
         .then((risk) => {
-          if (!cancelled) collisionSummary = risk;
+          if (cancelled) return;
+          collisionSummary = risk;
+          if (risk.ok && risk.items.length > 0) {
+            const paths = risk.items
+              .slice(0, MAX_COLLISION_VERDICT_PATHS)
+              .map((item) => item.path);
+            void getCollisionVerdicts(here, paths)
+              .then((verdicts) => {
+                if (cancelled || verdicts.length === 0) return;
+                const byPath = new Map(verdicts.map((v) => [v.path, v]));
+                collisionSummary = {
+                  ...risk,
+                  items: risk.items.map((item) => ({
+                    ...item,
+                    entity: byPath.get(item.path) ?? item.entity,
+                  })),
+                };
+              })
+              .catch(() => {
+                // Keep Stage 1 porcelain overlaps if verdict classification fails.
+              });
+          }
         })
         .catch(() => {
           if (!cancelled) collisionSummary = null;
@@ -5287,6 +5316,11 @@
     {onToggleExpanded}
     onPopout={() => void openPopoutWindow("terminal", repoPath)}
     {onClose}
+    onOpenCollisions={() =>
+      openCollisionTriage({
+        repoPath,
+        filePath: collisionSummary?.items[0]?.path,
+      })}
     bind:overflowEl={sessionListTrigger}
     bind:menuOpen={dockMenuOpen}
   />

@@ -1254,7 +1254,11 @@ pub fn collision_decision_with_claims(facts: &CollisionFacts, claims: &ClaimNoti
     // an Ask would turn an edit that cannot conflict into a refusal, because a
     // headless agent's Ask is a deny. The agent is told instead.
     if facts.entity.as_ref().is_some_and(|e| {
-        e.kind == crate::insights::EntityCollisionKind::DisjointSymbols || e.index_stale()
+        matches!(
+            e.kind,
+            crate::insights::EntityCollisionKind::DisjointSymbols
+                | crate::insights::EntityCollisionKind::DuplicateEdit
+        ) || e.index_stale()
     }) {
         let summary = format!(
             "GitPulse: {} is also changed in another worktree, but this edit is not known to conflict.",
@@ -1466,6 +1470,17 @@ fn entity_collision_tail(facts: &CollisionFacts) -> String {
         {
             format!(
                 "Same file, distinct symbols on the old-side ranges — file overlap, not a merge promise. {}",
+                entity.reason
+            )
+        }
+        Some(entity)
+            if matches!(
+                entity.kind,
+                crate::insights::EntityCollisionKind::DuplicateEdit
+            ) =>
+        {
+            format!(
+                "Identical whitespace-normalized hunks across worktrees — duplicate edit, not a blocking conflict. {}",
                 entity.reason
             )
         }

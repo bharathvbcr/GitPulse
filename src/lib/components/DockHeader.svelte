@@ -99,6 +99,7 @@
     onToggleExpanded?: () => void;
     onPopout?: () => void;
     onClose?: () => void;
+    onOpenCollisions?: () => void;
     /** The ⋯ button: the panel restores focus here when the session list closes. */
     overflowEl?: HTMLButtonElement | null;
     menuOpen?: boolean;
@@ -143,6 +144,7 @@
     onToggleExpanded,
     onPopout,
     onClose,
+    onOpenCollisions,
     overflowEl = $bindable(null),
     menuOpen = $bindable(false),
   }: Props = $props();
@@ -309,14 +311,27 @@
     >{contextParts.join(" · ")}</span>
 
     {#if status.primary}
-      <span
-        class="gp-chip min-w-0 max-w-48"
-        data-tone={status.primary.tone}
-        data-testid={STATUS_TESTID[status.primary.kind]}
-        title={statusTitle}
-      >
-        <span class="truncate">{status.primary.label}</span>{#if status.others.length > 0}<span class="ml-1 shrink-0 tabular-nums">+{status.others.length}</span>{/if}
-      </span>
+      {#if status.primary.kind === "collision" && onOpenCollisions}
+        <button
+          type="button"
+          class="gp-chip min-w-0 max-w-60 cursor-pointer {FOCUS_RING}"
+          data-tone={status.primary.tone}
+          data-testid={STATUS_TESTID[status.primary.kind]}
+          title={statusTitle}
+          onclick={onOpenCollisions}
+        >
+          <span class="truncate">{status.primary.label}</span>{#if status.others.length > 0}<span class="ml-1 shrink-0 tabular-nums">+{status.others.length}</span>{/if}
+        </button>
+      {:else}
+        <span
+          class="gp-chip min-w-0 max-w-60"
+          data-tone={status.primary.tone}
+          data-testid={STATUS_TESTID[status.primary.kind]}
+          title={statusTitle}
+        >
+          <span class="truncate">{status.primary.label}</span>{#if status.others.length > 0}<span class="ml-1 shrink-0 tabular-nums">+{status.others.length}</span>{/if}
+        </span>
+      {/if}
     {/if}
 
     {#if sessionsAtLimit}
