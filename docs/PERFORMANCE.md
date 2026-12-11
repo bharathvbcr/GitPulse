@@ -1181,9 +1181,9 @@ runs all 21 shared-harness benchmarks in smoke mode on both runner classes and
 uploads each run's JSON reports as `bench-<os>`. Rather than maintaining static
 committed baselines for shared GitHub runners, the workflow dynamically fetches
 the latest non-expired `bench-<os>` artifact from a successful `benches.yml` run
-on `main`, converts and validates it into `/tmp/prior-baseline.json` via
-`node scripts/bench-compare.mjs --results <prior-dir> --write-baseline /tmp/prior-baseline.json`,
-and runs `node scripts/bench-compare.mjs --results bench-results --baseline /tmp/prior-baseline.json`.
+on `main`, converts and validates it into a temporary `prior-baseline.json` via
+`node scripts/bench-compare.mjs --results <prior-dir> --write-baseline <baseline-file>`,
+and runs `node scripts/bench-compare.mjs --results bench-results --baseline <baseline-file>`.
 Scheduled runs fail closed with exit code 2 when no valid prior artifact exists
 (there is no `exit 0` bypass), and exit code 1 on work-counter changes or gated
 timing regressions. To seed the first artifact or recover after artifact

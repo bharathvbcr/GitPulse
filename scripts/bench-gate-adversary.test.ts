@@ -60,7 +60,9 @@ describe("docs/PERFORMANCE.md says what benches.yml does", () => {
 
     // docs/PERFORMANCE.md matches the dynamic-artifact and bootstrap_baseline contract.
     expect(perf).toMatch(/bootstrap_baseline=true/);
-    expect(perf).toMatch(/\/tmp\/prior-baseline\.json/);
+    expect(perf).toMatch(/prior-baseline\.json/);
+    expect(perf).toMatch(/--write-baseline\b/);
+    expect(perf).toMatch(/--baseline\b/);
     expect(perf).not.toMatch(/prints a notice that no baseline is committed, and compares\s+nothing/);
     expect(perf).not.toMatch(/does not name\s+`graph_spawns` or `churn_spawns`/);
   });

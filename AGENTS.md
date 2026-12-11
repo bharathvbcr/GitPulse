@@ -102,7 +102,7 @@ Do not add DevMap's whole-file ownership marker to this mixed, maintained guide.
 
 ## Benchmarks and regression gate
 
-`.github/workflows/benches.yml` runs all 21 shared-harness benchmarks in smoke mode on `ubuntu-latest` and `macos-latest` (`schedule` and `workflow_dispatch` only, never `pull_request`). After uploading `bench-<os>`, it fetches the latest non-expired `bench-<os>` artifact from a successful `benches.yml` run on `main`, builds `/tmp/prior-baseline.json` with `node scripts/bench-compare.mjs --results <prior-dir> --write-baseline /tmp/prior-baseline.json`, and compares the current run against it. Scheduled runs fail closed with exit code `2` when no valid prior artifact exists, and exit code `1` on work-counter changes or gated timing regressions.
+`.github/workflows/benches.yml` runs all 21 shared-harness benchmarks in smoke mode on `ubuntu-latest` and `macos-latest` (`schedule` and `workflow_dispatch` only, never `pull_request`). After uploading `bench-<os>`, it fetches the latest non-expired `bench-<os>` artifact from a successful `benches.yml` run on `main`, builds a temporary `prior-baseline.json` with `node scripts/bench-compare.mjs --results <prior-dir> --write-baseline <baseline-file>`, and compares the current run against it. Scheduled runs fail closed with exit code `2` when no valid prior artifact exists, and exit code `1` on work-counter changes or gated timing regressions.
 
 To seed the first CI baseline artifact or recover after artifact retention expires, trigger `.github/workflows/benches.yml` via `workflow_dispatch` with `bootstrap_baseline=true` on `main` (skips comparison only for that dispatch while uploading a fresh `bench-<os>` artifact).
 
