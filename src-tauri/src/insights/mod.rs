@@ -7,8 +7,10 @@
 //! claims are a sidecar under the common git directory; see [`claims`].
 
 mod app_facets;
+pub mod ast_fingerprint;
 pub mod claims;
 mod collision_memo;
+pub mod collision_radar;
 mod entity_collision;
 #[cfg(test)]
 mod head_divergence_tests;
@@ -407,6 +409,85 @@ pub struct CollisionRisk {
     /// Worktrees whose uncommitted-path scan stopped at [`worktree::MAX_CHANGED_PATHS`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub truncated_worktrees: Vec<String>,
+    /// Local 1-hop cross-file dependents affected by colliding files/symbols
+    /// (local analog of `remote_blast`), computed via `devmap-query` when a
+    /// local code graph is present. Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_blast: Vec<LocalBlastEntry>,
+}
+
+/// One 1-hop local cross-file dependent affected by a colliding file or symbol.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LocalBlastEntry {
+    /// The colliding file whose symbol is depended on.
+    pub source_file: String,
+    /// The affected dependent file (caller / importer).
+    pub target_file: String,
+    /// Symbol in `source_file` being depended on.
+    pub target_symbol: String,
+    /// Dependent symbol in `target_file` that references `target_symbol`.
+    pub caller_symbol: String,
+    /// Edge confidence scaled to basis points (0..=10000).
+    pub confidence_bps: u16,
+}
+
+/// Runs a local 1-hop cross-file blast-radius walk via `devmap-query` when a
+/// code graph is present for `repo_path`. Returns empty when no store exists.
+pub fn compute_local_blast(repo_path: &str, items: &[CollisionItem]) -> Vec<LocalBlastEntry> {
+    const MAX_BLAST_ENTRIES: usize = 32;
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let bounds = codeintel::WalkBounds {
+        max_depth: Some(1),
+        min_confidence: None,
+    };
+
+    for item in items.iter().take(16) {
+        if out.len() >= MAX_BLAST_ENTRIES {
+            break;
+        }
+        let targets: Vec<String> = match item.entity.as_ref() {
+            Some(verdict) if !verdict.shared_symbols.is_empty() => verdict
+                .shared_symbols
+                .iter()
+                .take(4)
+                .map(|sym| format!("{}::{sym}", item.path))
+                .collect(),
+            _ => vec![item.path.clone()],
+        };
+        for target in targets {
+            let response = codeintel::impact_at_rung(repo_path, &target, None, None, bounds, None);
+            if !response.available {
+                return Vec::new();
+            }
+            for edge in response.items {
+                if edge.source_file == item.path || edge.source_file.is_empty() {
+                    continue;
+                }
+                let dedup = (
+                    item.path.clone(),
+                    edge.source_file.clone(),
+                    edge.source_symbol.clone(),
+                    edge.target_symbol.clone(),
+                );
+                if !seen.insert(dedup) {
+                    continue;
+                }
+                let confidence_bps = (edge.confidence.clamp(0.0, 1.0) * 10_000.0).round() as u16;
+                out.push(LocalBlastEntry {
+                    source_file: item.path.clone(),
+                    target_file: edge.source_file,
+                    target_symbol: edge.target_symbol,
+                    caller_symbol: edge.source_symbol,
+                    confidence_bps,
+                });
+                if out.len() >= MAX_BLAST_ENTRIES {
+                    return out;
+                }
+            }
+        }
+    }
+    out
 }
 
 fn is_zero(value: &u32) -> bool {
@@ -641,7 +722,7 @@ fn empty_changes(error: impl Into<String>) -> ChangesFacet {
     }
 }
 
-fn empty_collisions(error: impl Into<String>) -> CollisionRisk {
+pub(crate) fn empty_collisions(error: impl Into<String>) -> CollisionRisk {
     let error = error.into();
     CollisionRisk {
         ok: false,
@@ -663,6 +744,7 @@ fn empty_collisions(error: impl Into<String>) -> CollisionRisk {
         claims_total: 0,
         claims_truncated: false,
         truncated_worktrees: Vec::new(),
+        local_blast: Vec::new(),
     }
 }
 
@@ -2341,6 +2423,7 @@ fn collision_from_list_reading(
         claims_total: 0,
         claims_truncated: false,
         truncated_worktrees,
+        local_blast: Vec::new(),
     }
 }
 

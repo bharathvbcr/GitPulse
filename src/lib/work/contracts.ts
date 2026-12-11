@@ -97,9 +97,11 @@ export function validateWorkResponse(command: string, value: unknown): void {
           if (item.entity != null) {
             const entity = fields(item.entity, ["path", "kind", "reason"]);
             const kind = String(entity.kind);
-            if (!["shared_symbol", "contended_line", "disjoint_symbols", "file_level"].includes(kind)) {
+            if (!["shared_symbol", "structural_duplicate", "contended_line", "disjoint_symbols", "file_level"].includes(kind)) {
               throw new Error(`unknown entity kind: ${kind}`);
             }
+            if (entity.merge_base != null) text(entity.merge_base);
+            if (entity.source != null) text(entity.source);
             list(entity.shared_symbols ?? [], (name) => { if (typeof name !== "string") throw new Error("shared_symbols entry"); });
             list(entity.contended_lines ?? [], (range) => {
               if (!Array.isArray(range) || range.length !== 2) throw new Error("contended_lines entry");
@@ -107,6 +109,12 @@ export function validateWorkResponse(command: string, value: unknown): void {
             });
           }
         });
+        if (risk.local_blast != null) {
+          list(risk.local_blast, (entry) => {
+            const blast = fields(entry, ["source_file", "target_file", "target_symbol", "caller_symbol"]);
+            count(blast.confidence_bps);
+          });
+        }
         if (risk.claims_error != null) text(risk.claims_error);
         if (risk.claims_total != null) count(risk.claims_total);
         if (risk.claims_truncated != null) flag(risk.claims_truncated);

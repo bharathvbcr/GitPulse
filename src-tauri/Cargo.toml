@@ -17,7 +17,13 @@ default-run = "waylode"
 # or WebKit in the graph (spec 004 T-25). `scripts/headless-build-contract.test.ts` pins
 # that every GUI-only crate is optional and enabled only here.
 [features]
-default = ["gui"]
+default = ["gui", "ast-collision"]
+ast-collision = [
+    "dep:tree-sitter-rust",
+    "dep:tree-sitter-python",
+    "dep:tree-sitter-typescript",
+    "dep:tree-sitter-go",
+]
 gui = [
     "dep:tauri",
     "dep:tauri-build",
@@ -217,6 +223,15 @@ syntect = { version = "5.2", default-features = false, features = ["default-synt
 # is a `links` crate, so these must move with it.
 tree-sitter = "0.26"
 tree-sitter-javascript = "0.25"
+# In-process AST structural fingerprinting for Collision Radar (5 core languages:
+# Rust, TypeScript, JavaScript, Python, Go). Optional behind `ast-collision` so
+# `--no-default-features` headless binaries (`waylode-hook`, `waylode-mcp`) stay lean.
+tree-sitter-rust = { version = "0.24", optional = true }
+tree-sitter-python = { version = "0.25", optional = true }
+tree-sitter-typescript = { version = "0.23", optional = true }
+tree-sitter-go = { version = "0.25", optional = true }
+# Already resolved in Cargo.lock (1.8.9); caches AST symbol tables by blob digest.
+blake3 = "1.8"
 tauri-plugin-autostart = { version = "2.7.0", optional = true }
 # In-process working-tree status (`engine::gix_status`): eliminates per-scan
 # `git status` spawns and `fsmonitor--daemon.ipc` hangs while falling back cleanly

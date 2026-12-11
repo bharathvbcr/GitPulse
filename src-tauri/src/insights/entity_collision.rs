@@ -8,22 +8,26 @@
 //! today's file-level notice plus why.
 
 use crate::codeintel::{self, CodeintelFileSymbol};
-use crate::engine::git_cli::git_text;
+use crate::engine::git_cli::{git_bytes_capped, git_text};
 use crate::engine::git_reader::GitReader;
 use crate::engine::process::read_cancel;
 use crate::engine::validate_repo_git_safe;
+use crate::insights::ast_fingerprint;
 use crate::insights::{CollisionItem, CollisionParty};
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// How the symbol join classified one overlapping path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EntityCollisionKind {
-    /// At least one symbol appears on both sides' old-side ranges.
+    /// At least one symbol appears on both sides' old-side ranges with divergent ASTs.
     SharedSymbol,
+    /// Both sides touched the same symbol(s), but their normalized AST subtrees
+    /// are structurally identical (e.g., formatting-only or equivalent refactors).
+    StructuralDuplicate,
     /// Edits touch or overlap in line ranges outside shared symbols,
     /// causing a git merge conflict.
     ContendedLine,
@@ -43,11 +47,17 @@ pub struct EntityCollisionVerdict {
     pub kind: EntityCollisionKind,
     /// Human-readable explanation. Always set — including for shared symbols.
     pub reason: String,
-    /// Symbol names shared across parties when `kind` is [`SharedSymbol`].
+    /// Symbol names shared across parties when `kind` is [`SharedSymbol`] or [`StructuralDuplicate`].
     pub shared_symbols: Vec<String>,
     /// Closed intervals [s, e + 1] in line-boundary coordinates where edits touch or overlap.
     #[serde(default)]
     pub contended_lines: Vec<(u64, u64)>,
+    /// Common git merge-base commit SHA verified against, when resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_base: Option<String>,
+    /// Classification backend that produced this verdict (`"ast"` or `"devmap"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     /// Set when the head_sha check failed for every party that failed. Never
     /// inferred from `reason`, which carries user-chosen worktree names and
     /// source text. Not part of the wire shape.
@@ -106,6 +116,12 @@ pub struct PartyEdits {
     /// occupy `[s, e + 1]`, an insertion after line `N` is the point `N + 1`.
     /// Git conflicts two edits whose intervals intersect, touching included.
     pub footprint: Vec<(u64, u64)>,
+    /// Normalized AST fingerprints of symbols in this party's working tree.
+    pub fingerprints: BTreeMap<String, Vec<String>>,
+    /// Base commit SHA this party was diffed against (merge-base or HEAD).
+    pub merge_base: Option<String>,
+    /// Extraction source (`"ast"` or `"devmap"`).
+    pub source: Option<String>,
 }
 
 #[cfg(test)]
@@ -114,6 +130,9 @@ impl From<BTreeSet<String>> for PartyEdits {
         Self {
             keys,
             footprint: Vec::new(),
+            fingerprints: BTreeMap::new(),
+            merge_base: None,
+            source: None,
         }
     }
 }
@@ -333,6 +352,9 @@ pub fn party_edits(
     Ok(PartyEdits {
         keys: out,
         footprint,
+        fingerprints: BTreeMap::new(),
+        merge_base: None,
+        source: None,
     })
 }
 
@@ -398,12 +420,25 @@ pub fn classify_parties(
     parties: &[PartyEdits],
     failures: &[PartyFailure],
 ) -> EntityCollisionVerdict {
+    let common_base = parties
+        .first()
+        .and_then(|p| p.merge_base.as_ref())
+        .filter(|base| parties.iter().all(|p| p.merge_base.as_ref() == Some(*base)))
+        .cloned();
+    let common_source = parties
+        .first()
+        .and_then(|p| p.source.as_ref())
+        .filter(|src| parties.iter().all(|p| p.source.as_ref() == Some(*src)))
+        .cloned();
+
     let file_level = |reason: String, stale: bool| EntityCollisionVerdict {
         path: path.to_string(),
         kind: EntityCollisionKind::FileLevel,
         reason,
         shared_symbols: Vec::new(),
         contended_lines: Vec::new(),
+        merge_base: common_base.clone(),
+        source: common_source.clone(),
         stale,
     };
     if !failures.is_empty() {
@@ -428,6 +463,36 @@ pub fn classify_parties(
     }
     if !shared.is_empty() {
         let names: Vec<String> = shared.into_iter().collect();
+        let all_structurally_identical = names.iter().all(|sym| {
+            let mut touching_fps = parties
+                .iter()
+                .filter(|p| p.keys.contains(sym))
+                .map(|p| p.fingerprints.get(sym));
+            let Some(Some(first)) = touching_fps.next() else {
+                return false;
+            };
+            if first.is_empty() {
+                return false;
+            }
+            touching_fps.all(|fp| fp == Some(first))
+        });
+
+        if all_structurally_identical {
+            return EntityCollisionVerdict {
+                path: path.to_string(),
+                kind: EntityCollisionKind::StructuralDuplicate,
+                reason: format!(
+                    "{path} has structurally identical AST edits to symbol(s) {} across worktrees (formatting-only or equivalent refactor)",
+                    names.join(", ")
+                ),
+                shared_symbols: names,
+                contended_lines: Vec::new(),
+                merge_base: common_base,
+                source: common_source,
+                stale: false,
+            };
+        }
+
         return EntityCollisionVerdict {
             path: path.to_string(),
             kind: EntityCollisionKind::SharedSymbol,
@@ -437,6 +502,8 @@ pub fn classify_parties(
             ),
             shared_symbols: names,
             contended_lines: Vec::new(),
+            merge_base: common_base,
+            source: common_source,
             stale: false,
         };
     }
@@ -469,6 +536,8 @@ pub fn classify_parties(
             ),
             shared_symbols: Vec::new(),
             contended_lines: contended,
+            merge_base: common_base,
+            source: common_source,
             stale: false,
         };
     }
@@ -480,6 +549,8 @@ pub fn classify_parties(
         ),
         shared_symbols: Vec::new(),
         contended_lines: Vec::new(),
+        merge_base: common_base,
+        source: common_source,
         stale: false,
     }
 }
@@ -506,12 +577,39 @@ pub fn try_classify_overlapping_path(
     Ok(classify_parties(&item.path, &parties, &failures))
 }
 
+fn resolve_common_merge_base(parties: &[CollisionParty]) -> Option<String> {
+    if parties.len() < 2 {
+        return None;
+    }
+    let first_repo = validate_repo_git_safe(&parties[0].path).ok()?;
+    let mut heads = Vec::with_capacity(parties.len());
+    for party in parties {
+        let repo = validate_repo_git_safe(&party.path).ok()?;
+        let head = GitReader::head_id(&repo.to_string_lossy()).ok()?;
+        heads.push(head);
+    }
+    if heads.iter().all(|h| h == &heads[0]) {
+        return Some(heads[0].clone());
+    }
+    let mut current = heads[0].clone();
+    for other in &heads[1..] {
+        let out = git_text(&first_repo, &["merge-base", &current, other]).ok()?;
+        let trimmed = out.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        current = trimmed.to_string();
+    }
+    Some(current)
+}
+
 fn gather_overlapping(item: &CollisionItem) -> (Vec<PartyEdits>, Vec<PartyFailure>) {
     let mut parties = Vec::new();
     let mut failures = Vec::new();
+    let merge_base = resolve_common_merge_base(&item.worktrees);
 
     for party in &item.worktrees {
-        match party_old_side_symbols(&item.path, party, None) {
+        match party_old_side_symbols(&item.path, party, None, merge_base.as_deref()) {
             Ok(edits) => parties.push(edits),
             Err(failure) => failures.push(PartyFailure {
                 reason: format!("{}: {}", short_party(party), failure.reason),
@@ -539,6 +637,7 @@ fn party_old_side_symbols(
     file_path: &str,
     party: &CollisionParty,
     incoming: Option<&[String]>,
+    merge_base: Option<&str>,
 ) -> Result<PartyEdits, PartyFailure> {
     let repo = validate_repo_git_safe(&party.path).map_err(PartyFailure::read)?;
     let repo_str = repo.to_string_lossy();
@@ -565,6 +664,70 @@ fn party_old_side_symbols(
     }
 
     let head = GitReader::head_id(&repo_str).map_err(PartyFailure::read)?;
+    let base_ref = merge_base.unwrap_or(head.as_str());
+
+    // Primary path: in-process Tree-sitter AST extraction for core workspace languages.
+    // No external `devmap` CLI or 256-symbol cap required.
+    if ast_fingerprint::supports_path(file_path) {
+        let spec = format!("{base_ref}:{file_path}");
+        if let Ok((base_bytes, None)) =
+            git_bytes_capped(&repo, &["show", &spec], MAX_INCOMING_FILE_BYTES)
+        {
+            if let Ok(base_index) =
+                ast_fingerprint::extract_symbols_and_fingerprints(file_path, &base_bytes)
+            {
+                if !base_index.symbols.is_empty() {
+                    let (mut hunks, head_diff) = old_side_diff_against(&repo, file_path, base_ref)
+                        .map_err(PartyFailure::read)?;
+                    if let Some(replaced) = incoming {
+                        let content =
+                            read_working_text(&repo, file_path).map_err(PartyFailure::other)?;
+                        for old in replaced {
+                            hunks.push(
+                                incoming_hunk(&content, old, &head_diff)
+                                    .map_err(PartyFailure::other)?,
+                            );
+                        }
+                        hunks.sort();
+                        hunks.dedup();
+                    }
+                    if hunks.is_empty() {
+                        return Err(PartyFailure::other(
+                            "no hunks in the worktree diff (binary, mode-only or empty)",
+                        ));
+                    }
+                    let mut edits = party_edits(file_path, &base_index.symbols, &hunks)
+                        .map_err(PartyFailure::other)?;
+                    edits.merge_base = Some(base_ref.to_string());
+                    edits.source = Some("ast".to_string());
+                    // Compute working-tree AST fingerprints for structural equivalence checks
+                    // when there is no pending unapplied incoming edit.
+                    if incoming.is_none() {
+                        if let Ok(working_bytes) = crate::fs_entry::read_bounded_nofollow(
+                            &repo.join(file_path),
+                            MAX_INCOMING_FILE_BYTES,
+                        ) {
+                            if let Ok(working_index) =
+                                ast_fingerprint::extract_symbols_and_fingerprints(
+                                    file_path,
+                                    &working_bytes,
+                                )
+                            {
+                                for key in &edits.keys {
+                                    if let Some(fps) = working_index.fingerprint_for(key) {
+                                        edits.fingerprints.insert(key.clone(), fps.to_vec());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return Ok(edits);
+                }
+            }
+        }
+    }
+
+    // Fallback path: DevMap code-graph index for unsupported languages or unparsed blobs.
     let spans = codeintel::symbols_for_file(&repo_str, file_path, &head);
     if !spans.available {
         return Err(PartyFailure::other(
@@ -616,29 +779,21 @@ fn party_old_side_symbols(
             "no hunks in the worktree diff (binary, mode-only or empty)",
         ));
     }
-    party_edits(file_path, &spans.items, &hunks).map_err(PartyFailure::other)
+    let mut edits = party_edits(file_path, &spans.items, &hunks).map_err(PartyFailure::other)?;
+    edits.merge_base = Some(head);
+    edits.source = Some("devmap".to_string());
+    Ok(edits)
 }
 
-/// Old-side hunks of the worktree against HEAD: the union of the staged and
-/// the working-tree edits.
-///
-/// Both diffs are taken against `HEAD`, so every hunk is numbered against the
-/// same HEAD blob the index map describes. A plain `git diff` would number the
-/// unstaged hunks against the index, which a staged line-count change has
-/// already shifted. The union is needed because each half alone misses edits:
-/// `git diff HEAD` cannot see a change staged and then reverted in the working
-/// tree, though the index still carries it into the next commit. A hunk both
-/// show is counted once. HEAD missing (an unborn branch) makes git fail, which
-/// fails the party.
-///
-/// The hunk cap applies to the union. The caller decides what no hunks at all
-/// (a binary or mode-only change, or an empty diff) means: with no incoming
-/// edit there is nothing to place, so no clean split to report.
-///
-/// The text of the `git diff HEAD` half comes back with the hunks: it is the
-/// only one that also numbers the working-tree side, which is what places an
-/// incoming edit in HEAD's coordinates.
 fn old_side_diff(repo: &Path, file_path: &str) -> Result<(Vec<OldSideHunk>, String), CommandError> {
+    old_side_diff_against(repo, file_path, "HEAD")
+}
+
+fn old_side_diff_against(
+    repo: &Path,
+    file_path: &str,
+    base_ref: &str,
+) -> Result<(Vec<OldSideHunk>, String), CommandError> {
     // `:(literal)` stops `*?[` in a filename from widening the pathspec.
     // `--no-textconv` keeps a configured textconv filter from rewriting the
     // diff into something whose line numbers are not the file's.
@@ -650,9 +805,15 @@ fn old_side_diff(repo: &Path, file_path: &str) -> Result<(Vec<OldSideHunk>, Stri
         if staged {
             args.push("--cached");
         }
-        args.extend(["--no-textconv", "--unified=0", "HEAD", "--", spec.as_str()]);
+        args.extend([
+            "--no-textconv",
+            "--unified=0",
+            base_ref,
+            "--",
+            spec.as_str(),
+        ]);
         let text = git_text(repo, &args)
-            .map_err(|e| e.wrap(|e| format!("git diff against HEAD failed: {e}")))?;
+            .map_err(|e| e.wrap(|e| format!("git diff against {base_ref} failed: {e}")))?;
         // A diff that says the file differs but prints no hunk header (binary,
         // or anything this parser was not written for) is not "no edits": the
         // working lines cannot be numbered, so no edit can be placed against
@@ -844,6 +1005,8 @@ pub fn classify_incoming(
                 reason: "this write replaces the whole file".into(),
                 shared_symbols: Vec::new(),
                 contended_lines: Vec::new(),
+                merge_base: None,
+                source: None,
                 stale: false,
             }
         }
@@ -851,12 +1014,18 @@ pub fn classify_incoming(
     };
     let mut parties = Vec::new();
     let mut failures = Vec::new();
+    let all_parties: Vec<CollisionParty> = others
+        .iter()
+        .cloned()
+        .chain(std::iter::once(here.clone()))
+        .collect();
+    let merge_base = resolve_common_merge_base(&all_parties);
     for (party, edit) in others
         .iter()
         .map(|party| (party, None))
         .chain(std::iter::once((here, Some(replaced))))
     {
-        match party_old_side_symbols(path, party, edit) {
+        match party_old_side_symbols(path, party, edit, merge_base.as_deref()) {
             Ok(edits) => parties.push(edits),
             Err(failure) => failures.push(PartyFailure {
                 reason: format!("{}: {}", short_party(party), failure.reason),
@@ -1184,6 +1353,7 @@ mod tests {
             claims_total: 0,
             claims_truncated: false,
             truncated_worktrees: Vec::new(),
+            local_blast: Vec::new(),
         }
     }
 
@@ -1611,32 +1781,65 @@ class C:
 
     #[test]
     fn a_truncated_symbol_list_is_file_level() {
-        let mut syms = rust_symbols();
+        // DevMap fallback path applies to languages without in-process AST grammars.
+        let fallback_file = "lib.rb";
+        let mut syms: Vec<(&str, &str, &str, u32, u32)> = vec![
+            ("lib.rb", "lib.rb", "File", 1, 22),
+            ("foo", "lib.rb::foo", "Function", 16, 18),
+            ("bar", "lib.rb::bar", "Function", 20, 22),
+        ];
         for i in 0..300 {
             syms.push((
                 "pad",
-                Box::leak(format!("lib.rs::pad{i}").into_boxed_str()),
+                Box::leak(format!("lib.rb::pad{i}").into_boxed_str()),
                 "Function",
                 16,
                 18,
             ));
         }
-        let left = rust_edit(&syms, &replace_line(RUST_TEXT, 17, "    let x = 9;"));
-        let right = rust_edit(&syms, &replace_line(RUST_TEXT, 21, "    let y = 9;"));
-        let v = verdict(&left, &right);
+        let left = worktree_named(
+            "c14-",
+            fallback_file,
+            RUST_TEXT,
+            &syms,
+            &replace_line(RUST_TEXT, 17, "    let x = 9;"),
+        );
+        let right = worktree_named(
+            "c14-",
+            fallback_file,
+            RUST_TEXT,
+            &syms,
+            &replace_line(RUST_TEXT, 21, "    let y = 9;"),
+        );
+        let v = verdict_for(fallback_file, &left, &right);
         assert_eq!(v.kind, EntityCollisionKind::FileLevel, "{v:?}");
         assert!(v.reason.contains("truncated"), "{}", v.reason);
     }
 
     #[test]
     fn duplicate_qualified_names_collapse_to_one_shared_key() {
-        let mut syms = rust_symbols();
-        syms.retain(|s| s.2 != "Function");
-        syms.push(("foo", "lib.rs::dup", "Function", 16, 18));
-        syms.push(("bar", "lib.rs::dup", "Function", 20, 22));
-        let left = rust_edit(&syms, &replace_line(RUST_TEXT, 17, "    let x = 9;"));
-        let right = rust_edit(&syms, &replace_line(RUST_TEXT, 21, "    let y = 9;"));
-        let v = verdict(&left, &right);
+        // DevMap fallback path for duplicate qualified names in an external store.
+        let fallback_file = "lib.rb";
+        let syms: Vec<(&str, &str, &str, u32, u32)> = vec![
+            ("lib.rb", "lib.rb", "File", 1, 22),
+            ("foo", "lib.rb::dup", "Function", 16, 18),
+            ("bar", "lib.rb::dup", "Function", 20, 22),
+        ];
+        let left = worktree_named(
+            "c14-",
+            fallback_file,
+            RUST_TEXT,
+            &syms,
+            &replace_line(RUST_TEXT, 17, "    let x = 9;"),
+        );
+        let right = worktree_named(
+            "c14-",
+            fallback_file,
+            RUST_TEXT,
+            &syms,
+            &replace_line(RUST_TEXT, 21, "    let y = 9;"),
+        );
+        let v = verdict_for(fallback_file, &left, &right);
         assert_eq!(v.kind, EntityCollisionKind::SharedSymbol, "{v:?}");
         assert_eq!(v.shared_symbols, vec!["dup".to_string()]);
     }
@@ -1842,19 +2045,28 @@ class C:
 
     #[test]
     fn an_unindexed_path_is_file_level_and_asks() {
-        let only_file = [("lib.rs", "lib.rs", "File", 1, 22)];
+        let fallback_file = "lib.rb";
+        let only_file = [("lib.rb", "lib.rb", "File", 1, 22)];
+        let indexed = [
+            ("lib.rb", "lib.rb", "File", 1, 22),
+            ("foo", "lib.rb::foo", "Function", 16, 18),
+            ("bar", "lib.rb::bar", "Function", 20, 22),
+        ];
         let left = worktree_named(
             "c14-",
-            FILE,
+            fallback_file,
             RUST_TEXT,
             &only_file,
             &replace_line(RUST_TEXT, 17, "    let x = 9;"),
         );
-        let right = rust_edit(
-            &rust_symbols(),
+        let right = worktree_named(
+            "c14-",
+            fallback_file,
+            RUST_TEXT,
+            &indexed,
             &replace_line(RUST_TEXT, 21, "    let y = 9;"),
         );
-        let v = verdict_for(FILE, &left, &right);
+        let v = verdict_for(fallback_file, &left, &right);
         assert_eq!(v.kind, EntityCollisionKind::FileLevel, "{v:?}");
         assert!(v.reason.contains("no indexed symbols"), "{}", v.reason);
         assert!(!v.index_stale());
@@ -2516,11 +2728,16 @@ class C:
 
     #[test]
     fn one_stale_party_is_file_level_and_a_stale_phrase_hides_the_other_partys_failure() {
-        let syms = rust_symbols();
+        let fallback_file = "lib.rb";
+        let syms = [
+            ("lib.rb", "lib.rb", "File", 1, 22),
+            ("foo", "lib.rb::foo", "Function", 16, 18),
+            ("bar", "lib.rb::bar", "Function", 20, 22),
+        ];
         // Left: index generation built for another commit.
         let left = worktree_named(
             "c14-",
-            FILE,
+            fallback_file,
             RUST_TEXT,
             &syms,
             &replace_line(RUST_TEXT, 17, "    let x = 9;"),
@@ -2536,15 +2753,15 @@ class C:
         // Right: not indexed at all (no store).
         let dir = tempfile::TempDir::new().unwrap();
         crate::test_support::git_in(dir.path(), &["init", "-b", "main"]);
-        crate::test_support::write(dir.path(), FILE, RUST_TEXT);
+        crate::test_support::write(dir.path(), fallback_file, RUST_TEXT);
         crate::test_support::git_in(dir.path(), &["add", "."]);
         crate::test_support::git_in(dir.path(), &["commit", "-m", "base"]);
         crate::test_support::write(
             dir.path(),
-            FILE,
+            fallback_file,
             &replace_line(RUST_TEXT, 21, "    let y = 9;"),
         );
-        let v = verdict_for(FILE, &left, &dir);
+        let v = verdict_for(fallback_file, &left, &dir);
         assert_eq!(v.kind, EntityCollisionKind::FileLevel, "{v:?}");
         // The unindexed party's failure is not staleness, so the hook must ask.
         assert!(
@@ -2554,9 +2771,15 @@ class C:
         );
         // And the unindexed party alone asks.
         let v = verdict_for(
-            FILE,
+            fallback_file,
             &dir,
-            &rust_edit(&syms, &replace_line(RUST_TEXT, 17, "    let x = 9;")),
+            &worktree_named(
+                "c14-",
+                fallback_file,
+                RUST_TEXT,
+                &syms,
+                &replace_line(RUST_TEXT, 17, "    let x = 9;"),
+            ),
         );
         assert_eq!(v.kind, EntityCollisionKind::FileLevel, "{v:?}");
         assert!(hook_asks(&v), "{}", v.reason);
@@ -2730,6 +2953,118 @@ class C:
             "the_join_over_256_symbols_and_4000_hunks_stays_cheap_and_scales_linearly",
             the_join_over_256_symbols_and_4000_hunks_stays_cheap_and_scales_linearly,
         );
+    }
+
+    fn plain_git_worktree(file: &str, base: &str, edited: &str) -> tempfile::TempDir {
+        use crate::test_support::{git_in, write};
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        git_in(dir.path(), &["init", "-b", "main"]);
+        write(dir.path(), file, base);
+        git_in(dir.path(), &["add", "."]);
+        git_in(dir.path(), &["commit", "-m", "base"]);
+        write(dir.path(), file, edited);
+        dir
+    }
+
+    #[test]
+    fn in_process_ast_classifies_all_five_languages_without_devmap() {
+        let cases: &[(&str, &str, &str, &str, &str)] = &[
+            (
+                "app.rs",
+                "fn alpha() -> i32 {\n    let a = 1;\n    a + 1\n}\n\nfn beta() -> i32 {\n    let b = 2;\n    b + 2\n}\n",
+                "fn alpha() -> i32 {\n    let a = 10;\n    a + 1\n}\n\nfn beta() -> i32 {\n    let b = 2;\n    b + 2\n}\n",
+                "fn alpha() -> i32 {\n    // comment\n    let a = 10;\n    a + 1\n}\n\nfn beta() -> i32 {\n    let b = 2;\n    b + 2\n}\n",
+                "fn alpha() -> i32 {\n    let a = 1;\n    a + 1\n}\n\nfn beta() -> i32 {\n    let b = 20;\n    b + 2\n}\n",
+            ),
+            (
+                "app.ts",
+                "export function alpha(x: number): number {\n  const a = x + 1;\n  return a;\n}\n\nexport function beta(y: number): number {\n  const b = y + 2;\n  return b;\n}\n",
+                "export function alpha(x: number): number {\n  const a = x + 10;\n  return a;\n}\n\nexport function beta(y: number): number {\n  const b = y + 2;\n  return b;\n}\n",
+                "export function alpha(x: number): number {\n  /* identical AST */\n  const a = x + 10;\n  return a;\n}\n\nexport function beta(y: number): number {\n  const b = y + 2;\n  return b;\n}\n",
+                "export function alpha(x: number): number {\n  const a = x + 1;\n  return a;\n}\n\nexport function beta(y: number): number {\n  const b = y + 20;\n  return b;\n}\n",
+            ),
+            (
+                "app.js",
+                "function alpha(x) {\n  const a = x + 1;\n  return a;\n}\n\nfunction beta(y) {\n  const b = y + 2;\n  return b;\n}\n",
+                "function alpha(x) {\n  const a = x + 10;\n  return a;\n}\n\nfunction beta(y) {\n  const b = y + 2;\n  return b;\n}\n",
+                "function alpha(x) {\n  // formatting only\n  const a = x + 10;\n  return a;\n}\n\nfunction beta(y) {\n  const b = y + 2;\n  return b;\n}\n",
+                "function alpha(x) {\n  const a = x + 1;\n  return a;\n}\n\nfunction beta(y) {\n  const b = y + 20;\n  return b;\n}\n",
+            ),
+            (
+                "app.py",
+                "def alpha(x):\n    a = x + 1\n    return a\n\ndef beta(y):\n    b = y + 2\n    return b\n",
+                "def alpha(x):\n    a = x + 10\n    return a\n\ndef beta(y):\n    b = y + 2\n    return b\n",
+                "def alpha(x):\n    # identical AST\n    a = x + 10\n    return a\n\ndef beta(y):\n    b = y + 2\n    return b\n",
+                "def alpha(x):\n    a = x + 1\n    return a\n\ndef beta(y):\n    b = y + 20\n    return b\n",
+            ),
+            (
+                "app.go",
+                "package main\n\nfunc alpha(x int) int {\n\ta := x + 1\n\treturn a\n}\n\nfunc beta(y int) int {\n\tb := y + 2\n\treturn b\n}\n",
+                "package main\n\nfunc alpha(x int) int {\n\ta := x + 10\n\treturn a\n}\n\nfunc beta(y int) int {\n\tb := y + 2\n\treturn b\n}\n",
+                "package main\n\nfunc alpha(x int) int {\n\t// comment\n\ta := x + 10\n\treturn a\n}\n\nfunc beta(y int) int {\n\tb := y + 2\n\treturn b\n}\n",
+                "package main\n\nfunc alpha(x int) int {\n\ta := x + 1\n\treturn a\n}\n\nfunc beta(y int) int {\n\tb := y + 20\n\treturn b\n}\n",
+            ),
+        ];
+
+        for &(file, base, edit_a, edit_a_same_ast, edit_b) in cases {
+            let wt_a = plain_git_worktree(file, base, edit_a);
+            let wt_a_dup = plain_git_worktree(file, base, edit_a_same_ast);
+            let wt_b = plain_git_worktree(file, base, edit_b);
+
+            // Disjoint symbols: alpha vs beta
+            let v_disjoint = verdict_for(file, &wt_a, &wt_b);
+            assert_eq!(
+                v_disjoint.kind,
+                EntityCollisionKind::DisjointSymbols,
+                "{file}: {v_disjoint:?}"
+            );
+            assert_eq!(v_disjoint.source.as_deref(), Some("ast"), "{file}");
+            assert!(v_disjoint.merge_base.is_some(), "{file}");
+
+            // Structural duplicate: alpha edited with identical normalized AST
+            let v_dup = verdict_for(file, &wt_a, &wt_a_dup);
+            assert_eq!(
+                v_dup.kind,
+                EntityCollisionKind::StructuralDuplicate,
+                "{file}: {v_dup:?}"
+            );
+            assert_eq!(v_dup.source.as_deref(), Some("ast"), "{file}");
+            assert!(
+                v_dup.shared_symbols.iter().any(|s| s.ends_with("alpha")),
+                "{file}: {v_dup:?}"
+            );
+
+            // Shared symbol: alpha edited differently by both parties
+            let wt_a_conflict = plain_git_worktree(file, base, &edit_a.replace("10", "99"));
+            let v_shared = verdict_for(file, &wt_a, &wt_a_conflict);
+            assert_eq!(
+                v_shared.kind,
+                EntityCollisionKind::SharedSymbol,
+                "{file}: {v_shared:?}"
+            );
+            assert_eq!(v_shared.source.as_deref(), Some("ast"), "{file}");
+        }
+    }
+
+    #[test]
+    fn in_process_ast_handles_over_256_symbols_without_truncation() {
+        let mut base = String::new();
+        for i in 0..280 {
+            base.push_str(&format!("fn f_{i}() -> i32 {{\n    {i}\n}}\n\n"));
+        }
+        let left_text = base.replace(
+            "fn f_275() -> i32 {\n    275\n}",
+            "fn f_275() -> i32 {\n    999\n}",
+        );
+        let right_text = base.replace(
+            "fn f_276() -> i32 {\n    276\n}",
+            "fn f_276() -> i32 {\n    888\n}",
+        );
+        let wt_left = plain_git_worktree("many.rs", &base, &left_text);
+        let wt_right = plain_git_worktree("many.rs", &base, &right_text);
+        let v = verdict_for("many.rs", &wt_left, &wt_right);
+        assert_eq!(v.kind, EntityCollisionKind::DisjointSymbols, "{v:?}");
+        assert_eq!(v.source.as_deref(), Some("ast"));
     }
 
     mod adv_w6_entity_tests;

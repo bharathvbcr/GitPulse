@@ -179,6 +179,7 @@
   import type { EffectiveIsolation } from "../isolation/types";
   import { getCollisionRisk } from "../insights/client";
   import type { CollisionRisk } from "../insights/types";
+  import { collisionRadarStore } from "../stores/collisionRadarStore";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import {
     adjacentPane,
@@ -5252,6 +5253,7 @@
     branch={checkoutInfo?.currentBranch ?? null}
     status={dockStatusSummary}
     {statusDetail}
+    onOpenCollisionRadar={repoPath ? () => collisionRadarStore.openDrawer(repoPath) : undefined}
     activeSession={activeTab && activeDisplay
       ? {
           launcher: activeTab.launcher,

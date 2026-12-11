@@ -43,6 +43,7 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
+  import { collisionRadarStore } from "../stores/collisionRadarStore";
   import { openExternal } from "../desktop/openExternal";
   import {
     AlertTriangle,
@@ -911,16 +912,29 @@
     <div
       class="mb-3 w-full rounded-xl border border-warn/35 bg-warn/15 p-2.5 text-meta text-warn"
     >
-      <div class="flex items-start gap-2 font-medium">
-        <AlertTriangle size={14} class="shrink-0 mt-px" />
-        <span>
-          {#if collisions.overlapping_files > 0}
-            {collisions.overlapping_files} file{collisions.overlapping_files === 1 ? "" : "s"} dirty in more than one worktree
-            ({collisions.worktrees_involved} worktrees).
-          {:else}
-            Overlap results are incomplete.
-          {/if}
-        </span>
+      <div class="flex items-start justify-between gap-2 font-medium">
+        <div class="flex items-start gap-2">
+          <AlertTriangle size={14} class="shrink-0 mt-px" />
+          <span>
+            {#if collisions.overlapping_files > 0}
+              {collisions.overlapping_files} file{collisions.overlapping_files === 1 ? "" : "s"} dirty in more than one worktree
+              ({collisions.worktrees_involved} worktrees).
+            {:else}
+              Overlap results are incomplete.
+            {/if}
+          </span>
+        </div>
+        {#if $repoStore.currentPath}
+          <button
+            type="button"
+            class="gp-btn shrink-0"
+            data-size="sm"
+            data-testid="work-open-collision-radar"
+            onclick={() => collisionRadarStore.openDrawer($repoStore.currentPath)}
+          >
+            Collision Radar
+          </button>
+        {/if}
       </div>
       {#if collisions.items[0]?.entity}
         {@const entity = collisions.items[0].entity}
@@ -928,6 +942,9 @@
           {#if entity.kind === "shared_symbol"}
             Shared symbol{entity.shared_symbols.length === 1 ? "" : "s"} on {entity.path}:
             {entity.shared_symbols.join(", ") || "unknown"} — real collision when these branches meet.
+          {:else if entity.kind === "structural_duplicate"}
+            {entity.path}: structurally identical AST edit{entity.shared_symbols.length === 1 ? "" : "s"} on
+            {entity.shared_symbols.join(", ") || "shared symbol"} — formatting-only or equivalent refactor.
           {:else if entity.kind === "contended_line"}
             {entity.path}: edits touch at adjacent or overlapping lines
             {entity.contended_lines?.length ? ` (${entity.contended_lines.map(([s, e]) => (s === e ? `${s}` : `${s}-${e}`)).join(", ")})` : ""}
@@ -947,7 +964,13 @@
         <ul class="mt-1.5 ml-6 space-y-0.5 font-mono text-micro">
           {#each collisions.items.slice(0, 8) as item, i (`${item.path}#${i}`)}
             <li>
-              {item.path}
+              <button
+                type="button"
+                class="text-left hover:underline cursor-pointer bg-transparent border-0 p-0 font-mono text-micro text-current"
+                onclick={() => collisionRadarStore.openDrawer($repoStore.currentPath, item.path)}
+              >
+                {item.path}
+              </button>
               <span class="text-textMuted">
                 — {item.worktrees.map((w) => w.agent_kind || w.branch || w.path).join(", ")}
               </span>

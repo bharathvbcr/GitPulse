@@ -11,6 +11,9 @@ fn make_party(footprint: Vec<(u64, u64)>) -> PartyEdits {
     PartyEdits {
         keys: BTreeSet::new(),
         footprint: sorted,
+        fingerprints: BTreeMap::new(),
+        merge_base: None,
+        source: None,
     }
 }
 
