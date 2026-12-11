@@ -199,6 +199,19 @@ pub(crate) fn install(app: &tauri::AppHandle) {
     }
 }
 
+/// The supervisor subsystem name for Diagnostics while the watcher is paused.
+const SUBSYSTEM: &str = "workbench-external-changes";
+/// Diagnostics reason while both Tasks surfaces are turned off.
+const TASKS_PAUSED_REASON: &str =
+    "turned off in Settings → Features (surface:tasks and section:work:tasks); external change polling is paused";
+
+/// True when at least one Tasks surface (`surface:tasks` or `section:work:tasks`)
+/// is enabled in `tools.json`.
+pub(crate) fn tasks_surfaces_enabled() -> bool {
+    crate::tool_config::feature_enabled("surface:tasks")
+        || crate::tool_config::feature_enabled("section:work:tasks")
+}
+
 /// What the loop needs from the world. The loop is the schedule; this is every
 /// way it touches anything, so a test or a bench can run the schedule without
 /// a window system.
@@ -206,6 +219,10 @@ pub(crate) trait Env {
     /// False once the task host is shutting down.
     fn is_open(&self) -> bool;
     fn now(&self) -> Instant;
+    /// True when at least one Tasks surface is enabled.
+    fn tasks_enabled(&self) -> bool {
+        true
+    }
     /// Daily retention's own clock, hidden window or not.
     fn retention_tick(&mut self, now: Instant);
     /// How long until retention next wants a tick.
@@ -233,6 +250,7 @@ pub(crate) trait Env {
 pub(crate) fn drive(env: &mut impl Env, beacon: &Beacon) {
     let mut last_error: Option<String> = None;
     let mut presence = Presence { verified: None };
+    let mut paused = false;
     loop {
         // Before the host is asked whether it is open and before the window is
         // looked at, so nothing can slip between: a close that lands after this
@@ -240,7 +258,22 @@ pub(crate) fn drive(env: &mut impl Env, beacon: &Beacon) {
         // `is_open`.
         let seen = beacon.generation();
         if !env.is_open() {
+            if paused {
+                crate::supervisor::note_recovered(SUBSYSTEM);
+            }
             break;
+        }
+        if !env.tasks_enabled() {
+            if !paused {
+                crate::supervisor::note_degraded(SUBSYSTEM, TASKS_PAUSED_REASON);
+                paused = true;
+            }
+            env.wait(beacon, seen, VERIFY_EVERY);
+            continue;
+        }
+        if paused {
+            crate::supervisor::note_recovered(SUBSYSTEM);
+            paused = false;
         }
         let now = env.now();
         env.retention_tick(now);
@@ -285,6 +318,9 @@ impl Env for Live {
     }
     fn now(&self) -> Instant {
         Instant::now()
+    }
+    fn tasks_enabled(&self) -> bool {
+        tasks_surfaces_enabled()
     }
     fn retention_tick(&mut self, _now: Instant) {
         self.retention.tick(&self.host);
@@ -794,6 +830,99 @@ mod tests {
         super::drive(&mut sim, &beacon);
         assert_eq!(sim.polls, 60);
         assert!(sim.waits.iter().all(|wait| *wait == VISIBLE_PERIOD));
+    }
+
+    #[test]
+    fn tasks_surfaces_enabled_requires_both_surface_and_section_disabled_to_pause() {
+        crate::tool_config::with_test_config(|_| {
+            assert!(super::tasks_surfaces_enabled());
+
+            crate::tool_config::set_features(vec!["surface:tasks".into()]).unwrap();
+            assert!(
+                super::tasks_surfaces_enabled(),
+                "section:work:tasks alone keeps tasks enabled"
+            );
+
+            crate::tool_config::set_features(vec!["section:work:tasks".into()]).unwrap();
+            assert!(
+                super::tasks_surfaces_enabled(),
+                "surface:tasks alone keeps tasks enabled"
+            );
+
+            crate::tool_config::set_features(vec![
+                "surface:tasks".into(),
+                "section:work:tasks".into(),
+            ])
+            .unwrap();
+            assert!(!super::tasks_surfaces_enabled());
+        });
+    }
+
+    #[test]
+    fn disabled_tasks_surfaces_skip_sqlite_polling_and_note_degraded() {
+        struct PausedSim<'a> {
+            inner: Sim<'a>,
+            enabled: bool,
+            saw_degraded: bool,
+        }
+        impl Env for PausedSim<'_> {
+            fn is_open(&self) -> bool {
+                self.inner.is_open()
+            }
+            fn now(&self) -> Instant {
+                self.inner.now()
+            }
+            fn tasks_enabled(&self) -> bool {
+                self.enabled
+            }
+            fn retention_tick(&mut self, now: Instant) {
+                self.inner.retention_tick(now);
+            }
+            fn retention_next_in(&self, now: Instant) -> Duration {
+                self.inner.retention_next_in(now)
+            }
+            fn query_window(&self) -> bool {
+                self.inner.query_window()
+            }
+            fn poll(&mut self) -> Result<bool, String> {
+                self.inner.poll()
+            }
+            fn announce(&self) -> Result<(), String> {
+                self.inner.announce()
+            }
+            fn wait(&mut self, beacon: &Beacon, seen: u64, timeout: Duration) {
+                if crate::supervisor::degraded()
+                    .iter()
+                    .any(|d| d.subsystem == super::SUBSYSTEM && d.reason.contains("turned off"))
+                {
+                    self.saw_degraded = true;
+                }
+                self.inner.wait(beacon, seen, timeout);
+            }
+        }
+
+        let beacon = Beacon::new(true);
+        let mut sim = PausedSim {
+            inner: Sim::new(&beacon, true, Duration::from_secs(60)),
+            enabled: false,
+            saw_degraded: false,
+        };
+        super::drive(&mut sim, &beacon);
+        assert_eq!(sim.inner.polls, 0, "no SQLite polls while tasks are off");
+        assert_eq!(
+            sim.inner.retention_checks, 0,
+            "no retention SQLite work while tasks are off"
+        );
+        assert!(
+            sim.saw_degraded,
+            "paused state must be noted in supervisor::note_degraded"
+        );
+        assert!(
+            !crate::supervisor::degraded()
+                .iter()
+                .any(|d| d.subsystem == super::SUBSYSTEM),
+            "degraded record is cleared on exit"
+        );
     }
 
     #[test]

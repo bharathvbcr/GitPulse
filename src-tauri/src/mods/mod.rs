@@ -58,6 +58,25 @@ pub fn mods_root_dir() -> Result<PathBuf, String> {
     Ok(parent.join("mods"))
 }
 
+/// True when `root` already exists as a directory and contains at least one
+/// non-hidden subdirectory (an installed mod directory).
+///
+/// Used at boot so installations with zero mods skip creating `root` and
+/// spawning the recursive `waylode-mod-watcher` thread.
+pub fn has_installed_mods(root: &std::path::Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        path.is_dir()
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| !n.starts_with('.'))
+    })
+}
+
 pub struct ModsState {
     pub registry: Arc<Mutex<registry::ModRegistry>>,
     pub watcher: Mutex<Option<watcher::ModWatcher>>,
@@ -70,5 +89,30 @@ impl ModsState {
             registry: Arc::new(Mutex::new(registry::ModRegistry::load(&root))),
             watcher: Mutex::new(None),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn has_installed_mods_is_false_when_root_is_absent_or_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let absent = dir.path().join("mods");
+        assert!(!has_installed_mods(&absent));
+        assert!(!absent.exists(), "checking must not create the mods dir");
+
+        std::fs::create_dir_all(&absent).unwrap();
+        assert!(!has_installed_mods(&absent));
+
+        // Files and hidden directories do not count as installed mods.
+        std::fs::write(absent.join("state.json"), "{}").unwrap();
+        std::fs::create_dir_all(absent.join(".staging")).unwrap();
+        assert!(!has_installed_mods(&absent));
+
+        // A non-hidden subdirectory counts as an installed mod directory.
+        std::fs::create_dir_all(absent.join("my-theme")).unwrap();
+        assert!(has_installed_mods(&absent));
     }
 }

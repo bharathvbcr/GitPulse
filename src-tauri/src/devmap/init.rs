@@ -394,6 +394,23 @@ pub struct InitReport {
 /// cross-repository search and import links anything to read. Passing an empty
 /// set skips the registry without touching it.
 pub fn initialize(repo_path: &str, open_repos: &[String]) -> Result<InitReport, CommandError> {
+    if !crate::tool_config::feature_enabled("view:code")
+        || !crate::tool_config::feature_enabled("section:code:map")
+    {
+        let reason = "Code Map is turned off in Settings → Features";
+        return Ok(InitReport {
+            repo: repo_path.to_string(),
+            state_dir: String::new(),
+            exclude: ExcludeOutcome::NotNeeded {
+                reason: reason.into(),
+            },
+            workspace_registry: None,
+            workspace_reason: Some(reason.into()),
+            skipped_untrusted: Vec::new(),
+            skipped_unavailable: Vec::new(),
+            devmap_available: false,
+        });
+    }
     let repo = validate_repo(repo_path)?;
     let state_dir = devmap_extract::paths::state_dir(&repo);
     let exclude = ensure_state_dir_excluded(&repo);
@@ -801,5 +818,32 @@ mod tests {
             "{confirmed_reason}"
         );
         assert!(!confirmed_reason.contains("deferred under load"));
+    }
+
+    #[test]
+    fn initialize_skips_work_when_code_map_feature_is_disabled() {
+        for disabled_id in ["view:code", "section:code:map"] {
+            crate::tool_config::with_test_config(|_| {
+                crate::tool_config::set_features(vec![disabled_id.into()]).unwrap();
+                // Non-existent path proves `initialize` returns before
+                // `validate_repo`, `check-ignore`, or workspace registry sync.
+                let path = "/gitpulse-test/nonexistent-code-map-disabled";
+                let report = initialize(path, &[path.to_string()]).expect("initialize");
+                assert!(
+                    matches!(report.exclude, ExcludeOutcome::NotNeeded { .. }),
+                    "expected NotNeeded for {disabled_id}: {report:?}"
+                );
+                assert!(report.workspace_registry.is_none());
+                assert!(!report.devmap_available);
+                assert!(
+                    report
+                        .workspace_reason
+                        .as_deref()
+                        .is_some_and(|r| r.contains("turned off")),
+                    "{:?}",
+                    report.workspace_reason
+                );
+            });
+        }
     }
 }
