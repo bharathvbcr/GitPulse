@@ -13,6 +13,7 @@
 //! - Streams large uncommitted diffs and DevMap blast-radius summaries over
 //!   resumable [`FrameClass::Workspace`] chunks obeying `MAX_TUNNEL_PLAINTEXT_BYTES`.
 
+use crate::engine::git_cli;
 use crate::engine::git_writer::{GitWriter, SecretPolicy, StashSaveOptions};
 use crate::remote::pty_gate::{BoundedNonceSet, MAX_USED_NONCES};
 use crate::remote::revocations::RevocationCache;
@@ -20,7 +21,6 @@ use crate::remote::tunnel::{now_unix_ms, now_unix_secs};
 use crate::runner::service::RunnerService;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use waylode_protocol::canonical::workspace_tx_plan_sha256_hex;
@@ -97,18 +97,8 @@ pub struct LocalHostWorkspaceExecutor;
 
 impl LocalHostWorkspaceExecutor {
     fn run_git(worktree_path: &Path, args: &[&str]) -> Result<String, String> {
-        let output = Command::new("git")
-            .current_dir(worktree_path)
-            .args(args)
-            .output()
-            .map_err(|e| format!("failed to spawn git {:?}: {e}", args))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            let detail = if !stderr.is_empty() { stderr } else { stdout };
-            return Err(format!("git {} failed: {detail}", args.join(" ")));
-        }
-        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+        git_cli::git_text(worktree_path, args)
+            .map_err(|e| format!("git {} failed: {e:?}", args.join(" ")))
     }
 
     fn count_unified_diff_stats(diff: &str) -> (u32, u32) {
