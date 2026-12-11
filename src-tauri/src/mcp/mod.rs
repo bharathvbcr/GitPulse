@@ -5978,6 +5978,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_worktree_create" => {
             let a: WorktreeCreateArgs = parse(name, arguments)?;
+            authorize_mcp_host_mutation("waylode_worktree_create")?;
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
             crate::engine::git_writer::validate_ref_name(&a.branch)
@@ -6207,6 +6208,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 }));
             }
             if a.create_if_missing.unwrap_or(false) {
+                authorize_mcp_host_mutation("waylode_worktree_switch")?;
                 crate::engine::git_writer::validate_ref_name(&a.branch)
                     .map_err(CommandError::into_message)?;
                 if let Some(base) = a.base.as_deref() {
@@ -6283,6 +6285,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_worktree_isolate" => {
             let a: WorktreeIsolateArgs = parse(name, arguments)?;
+            authorize_mcp_host_mutation("waylode_worktree_isolate")?;
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
             let family =
@@ -6376,6 +6379,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_worktree_prune" => {
             let a: WorktreePruneArgs = parse(name, arguments)?;
+            authorize_mcp_host_mutation("waylode_worktree_prune")?;
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
             let dry_run = a.dry_run.unwrap_or(false);
@@ -6455,6 +6459,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_worktree_merge" => {
             let a: WorktreeMergeArgs = parse(name, arguments)?;
+            authorize_mcp_host_mutation("waylode_worktree_merge")?;
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
             let res = crate::engine::worktree::merge_worktree_pipeline(
@@ -7874,7 +7879,26 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
     }))
 }
 
+fn authorize_mcp_host_mutation(operation: &str) -> Result<(), String> {
+    let policy = crate::isolation::effective::effective_isolation_policy()?;
+    authorize_mcp_host_mutation_for_posture(policy.posture, operation)
+}
+
+fn authorize_mcp_host_mutation_for_posture(
+    posture: crate::isolation::policy::IsolationPosture,
+    operation: &str,
+) -> Result<(), String> {
+    if !crate::isolation::policy::can_execute_host_mutation(posture) {
+        return Err(format!(
+            "isolation violation: session at '{}' posture cannot execute unsandboxed host operation '{operation}'",
+            posture.as_str()
+        ));
+    }
+    Ok(())
+}
+
 fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, String> {
+    authorize_mcp_host_mutation("waylode_worktree_merge_batch")?;
     crate::repository_trust::require(std::path::Path::new(&a.repo_path))
         .map_err(CommandError::into_message)?;
     let repo =
@@ -8492,6 +8516,7 @@ fn handle_stack_restack(a: StackRestackArgs) -> Result<Value, String> {
 }
 
 fn handle_checkpoint_restore(a: CheckpointRestoreArgs) -> Result<Value, String> {
+    authorize_mcp_host_mutation("waylode_checkpoint_restore")?;
     crate::repository_trust::require(std::path::Path::new(&a.repo_path))
         .map_err(CommandError::into_message)?;
 
@@ -8585,6 +8610,7 @@ fn handle_checkpoint_restore(a: CheckpointRestoreArgs) -> Result<Value, String> 
 }
 
 fn handle_worktree_commit(a: WorktreeCommitArgs) -> Result<Value, String> {
+    authorize_mcp_host_mutation("waylode_worktree_commit")?;
     crate::repository_trust::require(std::path::Path::new(&a.repo_path))
         .map_err(CommandError::into_message)?;
     let target_arg = a.worktree_path.as_deref().unwrap_or(&a.repo_path);
@@ -18403,6 +18429,118 @@ mod deferral_retry_tests {
         )
         .expect("decide held");
         assert_eq!(held["decision"]["allowed"], false, "{held}");
+    }
+
+    #[test]
+    fn authorize_mcp_host_mutation_enforces_posture_gate() {
+        use crate::isolation::policy::IsolationPosture;
+
+        assert!(authorize_mcp_host_mutation_for_posture(
+            IsolationPosture::Native,
+            "waylode_worktree_create"
+        )
+        .is_ok());
+
+        for posture in [IsolationPosture::Contained, IsolationPosture::Container] {
+            let err = authorize_mcp_host_mutation_for_posture(posture, "waylode_worktree_create")
+                .expect_err("non-native posture must be refused");
+            assert!(err.contains("isolation violation"), "{err}");
+            assert!(err.contains(posture.as_str()), "{err}");
+            assert!(err.contains("waylode_worktree_create"), "{err}");
+        }
+    }
+
+    #[test]
+    fn mcp_host_mutating_handlers_fail_closed_under_non_native_and_corrupt_policy() {
+        let _serial = crate::test_support::env_serial();
+        let cfg_root = tempfile::tempdir().expect("cfg root");
+        #[cfg(target_os = "macos")]
+        let _env_guard = crate::test_support::bind_env(&_serial, "HOME", cfg_root.path());
+        #[cfg(target_os = "windows")]
+        let _env_guard = crate::test_support::bind_env(&_serial, "APPDATA", cfg_root.path());
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let _env_guard =
+            crate::test_support::bind_env(&_serial, "XDG_CONFIG_HOME", cfg_root.path());
+
+        let policy_dir = crate::tool_config::default_config_dir().expect("config dir");
+        std::fs::create_dir_all(&policy_dir).expect("mkdir policy dir");
+        let policy_file = policy_dir.join("isolation-policy.json");
+
+        let repo_dir = tempfile::tempdir().expect("repo dir");
+        let repo_path = repo_dir.path().to_string_lossy().into_owned();
+
+        let calls: [(&str, Value); 7] = [
+            (
+                "waylode_worktree_create",
+                json!({
+                    "repo_path": repo_path,
+                    "branch": "feat/blocked",
+                    "execute_command": "echo should-not-run"
+                }),
+            ),
+            (
+                "waylode_worktree_isolate",
+                json!({
+                    "repo_path": repo_path,
+                    "worktree_path": repo_path
+                }),
+            ),
+            ("waylode_worktree_prune", json!({ "repo_path": repo_path })),
+            (
+                "waylode_worktree_merge",
+                json!({
+                    "repo_path": repo_path,
+                    "source_branch": "feat/blocked"
+                }),
+            ),
+            (
+                "waylode_worktree_merge_batch",
+                json!({
+                    "repo_path": repo_path,
+                    "lanes": [{ "branch": "feat/blocked" }]
+                }),
+            ),
+            (
+                "waylode_checkpoint_restore",
+                json!({
+                    "repo_path": repo_path,
+                    "checkpoint_ref": "refs/gitpulse/turns/key/1"
+                }),
+            ),
+            (
+                "waylode_worktree_commit",
+                json!({
+                    "repo_path": repo_path,
+                    "message": "blocked commit"
+                }),
+            ),
+        ];
+
+        for posture in ["contained", "container"] {
+            std::fs::write(&policy_file, format!(r#"{{"posture":"{posture}"}}"#))
+                .expect("write policy");
+            for (tool, args) in &calls {
+                let err = handle_tool_call(tool, args)
+                    .expect_err(&format!("{tool} must be refused under {posture}"));
+                assert!(
+                    err.contains("isolation violation")
+                        && err.contains(posture)
+                        && err.contains(tool),
+                    "{tool} under {posture}: {err}"
+                );
+            }
+        }
+
+        // Corrupt JSON must fail closed rather than defaulting to Native.
+        std::fs::write(&policy_file, "{not-json").expect("write corrupt policy");
+        for (tool, args) in &calls {
+            let err = handle_tool_call(tool, args)
+                .expect_err(&format!("{tool} must fail closed on corrupt policy"));
+            assert!(
+                !err.contains("REPOSITORY_TRUST_REQUIRED"),
+                "{tool} should fail closed on corrupt policy before trust check: {err}"
+            );
+        }
     }
 }
 
