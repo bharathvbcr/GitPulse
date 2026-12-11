@@ -37,6 +37,8 @@ pub const DEFAULT_REVOCATION_STALE_TTL: Duration = Duration::from_secs(15 * 60);
 pub const TRUST_ANCHOR_SERVICE: &str = "com.gitpulse.desktop.remote-trust";
 /// Keychain account name storing the 32-byte pinned Account IdentityKey Ed25519 pubkey.
 pub const IDENTITY_PUB_ACCOUNT: &str = "account-identity-ed25519-pub";
+/// Keychain account name storing the 32-byte Account IdentityKey Ed25519 signing seed.
+pub const IDENTITY_SEED_ACCOUNT: &str = "account-identity-ed25519-seed";
 /// Keychain account name storing the 32-byte host device Ed25519 signing seed.
 pub const HOST_ED25519_SEED_ACCOUNT: &str = "host-device-ed25519-seed";
 /// Keychain account name storing the 32-byte host static X25519 Noise IK secret.
@@ -105,8 +107,8 @@ pub trait TrustAnchorProvider: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct PlatformTrustAnchor {
     access_group: String,
-    /// Read only by the macOS Keychain lookup; elsewhere the anchor fails closed.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    /// Used by macOS Data Protection Keychain and Linux Secret Service backends.
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     service: String,
 }
 
@@ -136,13 +138,77 @@ impl PlatformTrustAnchor {
         {
             macos_data_protection::read_item_32(&self.access_group, &self.service, account)
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        {
+            linux_secret_service::read_item_32(&self.access_group, &self.service, account)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             let _ = account;
             Err(TrustAnchorError::Unavailable(
                 "OS Secret Service trust anchor is not provisioned on this platform".into(),
             ))
         }
+    }
+
+    fn write_fixed_32(&self, account: &str, value: &[u8; 32]) -> Result<(), TrustAnchorError> {
+        match self.keychain_status() {
+            KeychainStatus::Unlocked { .. } => {}
+            KeychainStatus::KeychainLocked { reason } => {
+                return Err(TrustAnchorError::KeychainLocked(reason));
+            }
+            KeychainStatus::Unavailable { reason } => {
+                return Err(TrustAnchorError::Unavailable(reason));
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            macos_data_protection::write_item_32(&self.access_group, &self.service, account, value)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            linux_secret_service::write_item_32(&self.access_group, &self.service, account, value)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = (account, value);
+            Err(TrustAnchorError::Unavailable(
+                "OS Secret Service trust anchor provisioning is unavailable on this platform"
+                    .into(),
+            ))
+        }
+    }
+
+    /// Provisions the three required 32-byte host trust anchor keys into the
+    /// OS Keychain (macOS Data Protection Keychain) or Linux Secret Service
+    /// (`org.freedesktop.secrets`) without ever calling `/usr/bin/security` or
+    /// writing key material to disk.
+    pub fn provision_keys(
+        &self,
+        identity_pub_ed25519: &[u8; 32],
+        host_ed25519_seed: &[u8; 32],
+        host_noise_static_x25519: &[u8; 32],
+    ) -> Result<(), TrustAnchorError> {
+        self.write_fixed_32(IDENTITY_PUB_ACCOUNT, identity_pub_ed25519)?;
+        self.write_fixed_32(HOST_ED25519_SEED_ACCOUNT, host_ed25519_seed)?;
+        self.write_fixed_32(HOST_NOISE_X25519_ACCOUNT, host_noise_static_x25519)?;
+        Ok(())
+    }
+
+    /// Provisions the 32-byte Account `IdentityKey` Ed25519 signing seed in
+    /// the same OS Keychain / Secret Service so Desktop can issue
+    /// `DeviceCertificate` v2 and `SignedRevocationList` without touching disk.
+    pub fn provision_identity_seed(
+        &self,
+        identity_seed: &[u8; 32],
+    ) -> Result<(), TrustAnchorError> {
+        self.write_fixed_32(IDENTITY_SEED_ACCOUNT, identity_seed)
+    }
+
+    /// Reads the Account `IdentityKey` Ed25519 signing seed from the OS
+    /// Keychain / Secret Service.
+    pub fn identity_ed25519_seed(&self) -> Result<Zeroizing<[u8; 32]>, TrustAnchorError> {
+        self.read_fixed_32(IDENTITY_SEED_ACCOUNT)
     }
 }
 
@@ -181,6 +247,7 @@ mod macos_data_protection {
     type OSStatus = i32;
 
     const ERR_SEC_SUCCESS: OSStatus = 0;
+    const ERR_SEC_DUPLICATE_ITEM: OSStatus = -25299;
     const ERR_SEC_ITEM_NOT_FOUND: OSStatus = -25300;
     const ERR_SEC_INTERACTION_NOT_ALLOWED: OSStatus = -25308;
     const ERR_SEC_MISSING_ENTITLEMENT: OSStatus = -34018;
@@ -193,11 +260,17 @@ mod macos_data_protection {
         static kSecAttrService: CFStringRef;
         static kSecAttrAccount: CFStringRef;
         static kSecAttrAccessGroup: CFStringRef;
+        static kSecAttrAccessible: CFStringRef;
+        static kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly: CFStringRef;
         static kSecUseDataProtectionKeychain: CFStringRef;
         static kSecReturnData: CFStringRef;
+        static kSecValueData: CFStringRef;
         static kSecMatchLimit: CFStringRef;
         static kSecMatchLimitOne: CFStringRef;
         fn SecItemCopyMatching(query: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
+        fn SecItemAdd(attributes: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
+        fn SecItemUpdate(query: CFDictionaryRef, attributes_to_update: CFDictionaryRef)
+            -> OSStatus;
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -212,6 +285,7 @@ mod macos_data_protection {
             encoding: u32,
             is_external_representation: u8,
         ) -> CFStringRef;
+        fn CFDataCreate(allocator: CFAllocatorRef, bytes: *const u8, length: CFIndex) -> CFDataRef;
         fn CFDictionaryCreate(
             allocator: CFAllocatorRef,
             keys: *const CFTypeRef,
@@ -347,6 +421,337 @@ mod macos_data_protection {
                 "Data Protection Keychain lookup for '{account}' failed (OSStatus {other})"
             ))),
         }
+    }
+
+    fn cf_data(bytes: &[u8]) -> Result<CfGuard, TrustAnchorError> {
+        // SAFETY: `bytes.as_ptr()` is valid for `bytes.len()` bytes.
+        let ptr = unsafe { CFDataCreate(std::ptr::null(), bytes.as_ptr(), bytes.len() as CFIndex) };
+        if ptr.is_null() {
+            return Err(TrustAnchorError::Unavailable(
+                "CFDataCreate returned null".into(),
+            ));
+        }
+        Ok(CfGuard(ptr))
+    }
+
+    /// Writes or updates a 32-byte key in the macOS Data Protection Keychain
+    /// Access Group via `SecItemAdd` / `SecItemUpdate` with
+    /// `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` (never calling
+    /// `/usr/bin/security`).
+    pub(super) fn write_item_32(
+        access_group: &str,
+        service: &str,
+        account: &str,
+        secret: &[u8; 32],
+    ) -> Result<(), TrustAnchorError> {
+        let cf_service = cf_string(service)?;
+        let cf_account = cf_string(account)?;
+        let cf_group = cf_string(access_group)?;
+        let cf_secret = cf_data(secret)?;
+
+        // SAFETY: Security.framework and CoreFoundation extern statics are valid
+        // constant CFTypeRefs for the lifetime of the process.
+        let (add_keys, add_values) = unsafe {
+            (
+                [
+                    kSecClass as CFTypeRef,
+                    kSecAttrService as CFTypeRef,
+                    kSecAttrAccount as CFTypeRef,
+                    kSecAttrAccessGroup as CFTypeRef,
+                    kSecUseDataProtectionKeychain as CFTypeRef,
+                    kSecAttrAccessible as CFTypeRef,
+                    kSecValueData as CFTypeRef,
+                ],
+                [
+                    kSecClassGenericPassword as CFTypeRef,
+                    cf_service.0,
+                    cf_account.0,
+                    cf_group.0,
+                    kCFBooleanTrue as CFTypeRef,
+                    kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as CFTypeRef,
+                    cf_secret.0,
+                ],
+            )
+        };
+        let add_dict_ptr = unsafe {
+            CFDictionaryCreate(
+                std::ptr::null(),
+                add_keys.as_ptr(),
+                add_values.as_ptr(),
+                add_keys.len() as CFIndex,
+                &kCFTypeDictionaryKeyCallBacks as *const c_void,
+                &kCFTypeDictionaryValueCallBacks as *const c_void,
+            )
+        };
+        if add_dict_ptr.is_null() {
+            return Err(TrustAnchorError::Unavailable(
+                "CFDictionaryCreate returned null".into(),
+            ));
+        }
+        let _add_dict = CfGuard(add_dict_ptr);
+
+        // SAFETY: `add_dict_ptr` is a valid CFDictionaryRef.
+        let status = unsafe { SecItemAdd(add_dict_ptr, std::ptr::null_mut()) };
+        if status == ERR_SEC_SUCCESS {
+            return Ok(());
+        }
+        if status == ERR_SEC_DUPLICATE_ITEM {
+            let (query_keys, query_values) = unsafe {
+                (
+                    [
+                        kSecClass as CFTypeRef,
+                        kSecAttrService as CFTypeRef,
+                        kSecAttrAccount as CFTypeRef,
+                        kSecAttrAccessGroup as CFTypeRef,
+                        kSecUseDataProtectionKeychain as CFTypeRef,
+                    ],
+                    [
+                        kSecClassGenericPassword as CFTypeRef,
+                        cf_service.0,
+                        cf_account.0,
+                        cf_group.0,
+                        kCFBooleanTrue as CFTypeRef,
+                    ],
+                )
+            };
+            let query_ptr = unsafe {
+                CFDictionaryCreate(
+                    std::ptr::null(),
+                    query_keys.as_ptr(),
+                    query_values.as_ptr(),
+                    query_keys.len() as CFIndex,
+                    &kCFTypeDictionaryKeyCallBacks as *const c_void,
+                    &kCFTypeDictionaryValueCallBacks as *const c_void,
+                )
+            };
+            if query_ptr.is_null() {
+                return Err(TrustAnchorError::Unavailable(
+                    "CFDictionaryCreate returned null for update query".into(),
+                ));
+            }
+            let _query = CfGuard(query_ptr);
+
+            let (update_keys, update_values) = unsafe {
+                (
+                    [kSecValueData as CFTypeRef, kSecAttrAccessible as CFTypeRef],
+                    [
+                        cf_secret.0,
+                        kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as CFTypeRef,
+                    ],
+                )
+            };
+            let update_ptr = unsafe {
+                CFDictionaryCreate(
+                    std::ptr::null(),
+                    update_keys.as_ptr(),
+                    update_values.as_ptr(),
+                    update_keys.len() as CFIndex,
+                    &kCFTypeDictionaryKeyCallBacks as *const c_void,
+                    &kCFTypeDictionaryValueCallBacks as *const c_void,
+                )
+            };
+            if update_ptr.is_null() {
+                return Err(TrustAnchorError::Unavailable(
+                    "CFDictionaryCreate returned null for update attrs".into(),
+                ));
+            }
+            let _update = CfGuard(update_ptr);
+
+            // SAFETY: Both `query_ptr` and `update_ptr` are valid CFDictionaryRefs.
+            let upd_status = unsafe { SecItemUpdate(query_ptr, update_ptr) };
+            return match upd_status {
+                ERR_SEC_SUCCESS => Ok(()),
+                ERR_SEC_INTERACTION_NOT_ALLOWED => Err(TrustAnchorError::KeychainLocked(format!(
+                    "Data Protection Keychain locked while updating '{account}' (OSStatus {upd_status})"
+                ))),
+                ERR_SEC_MISSING_ENTITLEMENT => Err(TrustAnchorError::Unavailable(format!(
+                    "Data Protection Keychain entitlement missing for access group '{access_group}' (OSStatus {upd_status})"
+                ))),
+                other => Err(TrustAnchorError::Unavailable(format!(
+                    "Data Protection Keychain update for '{account}' failed (OSStatus {other})"
+                ))),
+            };
+        }
+
+        match status {
+            ERR_SEC_INTERACTION_NOT_ALLOWED => Err(TrustAnchorError::KeychainLocked(format!(
+                "Data Protection Keychain locked while writing '{account}' (OSStatus {status})"
+            ))),
+            ERR_SEC_MISSING_ENTITLEMENT => Err(TrustAnchorError::Unavailable(format!(
+                "Data Protection Keychain entitlement missing for access group '{access_group}' (OSStatus {status})"
+            ))),
+            other => Err(TrustAnchorError::Unavailable(format!(
+                "Data Protection Keychain write for '{account}' failed (OSStatus {other})"
+            ))),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_secret_service {
+    use super::TrustAnchorError;
+    use std::collections::HashMap;
+    use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+    use zeroize::Zeroizing;
+
+    const SERVICE_BUS: &str = "org.freedesktop.secrets";
+    const SERVICE_PATH: &str = "/org/freedesktop/secrets";
+    const DEFAULT_COLLECTION_PATH: &str = "/org/freedesktop/secrets/aliases/default";
+    const SERVICE_IFACE: &str = "org.freedesktop.Secret.Service";
+    const COLLECTION_IFACE: &str = "org.freedesktop.Secret.Collection";
+    const ITEM_IFACE: &str = "org.freedesktop.Secret.Item";
+
+    fn open_plain_session(
+        conn: &zbus::blocking::Connection,
+    ) -> Result<OwnedObjectPath, TrustAnchorError> {
+        let svc = zbus::blocking::Proxy::new(conn, SERVICE_BUS, SERVICE_PATH, SERVICE_IFACE)
+            .map_err(|e| TrustAnchorError::Unavailable(format!("Secret Service proxy: {e}")))?;
+        let (_out, session): (OwnedValue, OwnedObjectPath) = svc
+            .call("OpenSession", &("plain", Value::from("")))
+            .map_err(|e| {
+                TrustAnchorError::Unavailable(format!("Secret Service OpenSession failed: {e}"))
+            })?;
+        Ok(session)
+    }
+
+    fn close_session(conn: &zbus::blocking::Connection, session: &OwnedObjectPath) {
+        if let Ok(proxy) = zbus::blocking::Proxy::new(
+            conn,
+            SERVICE_BUS,
+            session.as_str(),
+            "org.freedesktop.Secret.Session",
+        ) {
+            let _: Result<(), _> = proxy.call("Close", &());
+        }
+    }
+
+    fn ensure_collection_unlocked(
+        conn: &zbus::blocking::Connection,
+    ) -> Result<zbus::blocking::Proxy<'_>, TrustAnchorError> {
+        let collection = zbus::blocking::Proxy::new(
+            conn,
+            SERVICE_BUS,
+            DEFAULT_COLLECTION_PATH,
+            COLLECTION_IFACE,
+        )
+        .map_err(|e| TrustAnchorError::Unavailable(format!("Secret Service collection: {e}")))?;
+        match collection.get_property::<bool>("Locked") {
+            Ok(true) => Err(TrustAnchorError::KeychainLocked(
+                "Linux Secret Service default collection is locked".into(),
+            )),
+            Ok(false) => Ok(collection),
+            Err(e) => Err(TrustAnchorError::Unavailable(format!(
+                "Linux Secret Service Locked probe failed: {e}"
+            ))),
+        }
+    }
+
+    pub(super) fn read_item_32(
+        access_group: &str,
+        service: &str,
+        account: &str,
+    ) -> Result<Zeroizing<[u8; 32]>, TrustAnchorError> {
+        let conn = zbus::blocking::Connection::session().map_err(|e| {
+            TrustAnchorError::Unavailable(format!("Linux D-Bus session bus unavailable: {e}"))
+        })?;
+        let collection = ensure_collection_unlocked(&conn)?;
+        let session = open_plain_session(&conn)?;
+
+        let mut attrs: HashMap<&str, &str> = HashMap::new();
+        attrs.insert("service", service);
+        attrs.insert("account", account);
+        attrs.insert("access_group", access_group);
+
+        let search_res: Result<Vec<OwnedObjectPath>, _> = collection.call("SearchItems", &(attrs,));
+        let items = match search_res {
+            Ok(items) => items,
+            Err(err) => {
+                close_session(&conn, &session);
+                return Err(TrustAnchorError::Unavailable(format!(
+                    "Secret Service SearchItems failed: {err}"
+                )));
+            }
+        };
+        let Some(item_path) = items.into_iter().next() else {
+            close_session(&conn, &session);
+            return Err(TrustAnchorError::Unavailable(format!(
+                "Secret Service trust anchor '{account}' not provisioned in access group '{access_group}'"
+            )));
+        };
+
+        let item_proxy =
+            match zbus::blocking::Proxy::new(&conn, SERVICE_BUS, item_path.as_str(), ITEM_IFACE) {
+                Ok(p) => p,
+                Err(err) => {
+                    close_session(&conn, &session);
+                    return Err(TrustAnchorError::Unavailable(format!(
+                        "Secret Service item proxy: {err}"
+                    )));
+                }
+            };
+        let secret_res: Result<(OwnedObjectPath, Vec<u8>, Vec<u8>, String), _> =
+            item_proxy.call("GetSecret", &(&session,));
+        close_session(&conn, &session);
+
+        let (_sess, _params, raw, _content_type) = secret_res.map_err(|e| {
+            TrustAnchorError::Unavailable(format!(
+                "Secret Service GetSecret for '{account}' failed: {e}"
+            ))
+        })?;
+        if raw.len() != 32 {
+            return Err(TrustAnchorError::InvalidKeyMaterial(format!(
+                "Secret Service item '{account}' expected 32 bytes, got {}",
+                raw.len()
+            )));
+        }
+        let mut key = Zeroizing::new([0u8; 32]);
+        key.copy_from_slice(&raw);
+        Ok(key)
+    }
+
+    pub(super) fn write_item_32(
+        access_group: &str,
+        service: &str,
+        account: &str,
+        secret: &[u8; 32],
+    ) -> Result<(), TrustAnchorError> {
+        let conn = zbus::blocking::Connection::session().map_err(|e| {
+            TrustAnchorError::Unavailable(format!("Linux D-Bus session bus unavailable: {e}"))
+        })?;
+        let collection = ensure_collection_unlocked(&conn)?;
+        let session = open_plain_session(&conn)?;
+
+        let mut attrs: HashMap<&str, &str> = HashMap::new();
+        attrs.insert("service", service);
+        attrs.insert("account", account);
+        attrs.insert("access_group", access_group);
+
+        let label = format!("Waylode Remote Trust Anchor ({account})");
+        let mut props: HashMap<&str, Value<'_>> = HashMap::new();
+        props.insert(
+            "org.freedesktop.Secret.Item.Label",
+            Value::from(label.as_str()),
+        );
+        props.insert("org.freedesktop.Secret.Item.Attributes", Value::from(attrs));
+
+        let secret_struct: (&OwnedObjectPath, &[u8], &[u8], &str) =
+            (&session, &[], secret.as_slice(), "application/octet-stream");
+
+        let create_res: Result<(OwnedObjectPath, OwnedObjectPath), _> =
+            collection.call("CreateItem", &(props, secret_struct, true));
+        close_session(&conn, &session);
+
+        let (item_path, prompt_path) = create_res.map_err(|e| {
+            TrustAnchorError::Unavailable(format!(
+                "Secret Service CreateItem for '{account}' failed: {e}"
+            ))
+        })?;
+        if prompt_path.as_str() != "/" || item_path.as_str() == "/" {
+            return Err(TrustAnchorError::KeychainLocked(format!(
+                "Secret Service requires interactive unlock prompt to write '{account}'"
+            )));
+        }
+        Ok(())
     }
 }
 

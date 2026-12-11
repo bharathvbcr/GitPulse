@@ -322,6 +322,56 @@ impl RemoteControlConfig {
         parsed.version = REMOTE_CONFIG_SCHEMA_VERSION;
         Ok(parsed)
     }
+
+    /// Atomically persists `remote-control.json` to `config_dir` using a
+    /// private `0600` temp file opened with `create_new` + `O_NOFOLLOW`,
+    /// fsynced, and atomically renamed into place.
+    pub fn save_to_dir(&self, config_dir: &Path) -> Result<PathBuf, String> {
+        crate::fs_entry::ensure_private_dir(config_dir)?;
+        let mut normalized = self.clone();
+        normalized.version = REMOTE_CONFIG_SCHEMA_VERSION;
+        let bytes = serde_json::to_vec_pretty(&normalized)
+            .map_err(|e| format!("serialize remote config: {e}"))?;
+        if bytes.len() as u64 > MAX_REMOTE_CONFIG_BYTES {
+            return Err(format!(
+                "remote config exceeds {} byte cap",
+                MAX_REMOTE_CONFIG_BYTES
+            ));
+        }
+        static SAVE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SAVE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let target = config_dir.join(REMOTE_CONFIG_FILE);
+        let tmp = config_dir.join(format!(
+            "{REMOTE_CONFIG_FILE}.tmp.{}.{seq}",
+            std::process::id()
+        ));
+        match std::fs::remove_file(&tmp) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("clear {}: {e}", tmp.display())),
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let write = options.open(&tmp).and_then(|mut file| {
+            use std::io::Write;
+            file.write_all(&bytes)?;
+            file.sync_all()
+        });
+        if let Err(e) = write {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("write {}: {e}", tmp.display()));
+        }
+        std::fs::rename(&tmp, &target).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("rename to {}: {e}", target.display())
+        })?;
+        Ok(target)
+    }
 }
 
 /// Validated, ready-to-run relay settings produced only after all tier, opt-in,
@@ -647,6 +697,46 @@ mod macos_keychain_probe {
     }
 }
 
+#[cfg(target_os = "linux")]
+mod linux_secret_service_probe {
+    use super::KeychainStatus;
+
+    pub(super) fn probe(access_group: &str) -> KeychainStatus {
+        let conn = match zbus::blocking::Connection::session() {
+            Ok(c) => c,
+            Err(err) => {
+                return KeychainStatus::Unavailable {
+                    reason: format!("Linux D-Bus session bus unavailable: {err}"),
+                };
+            }
+        };
+        let proxy = match zbus::blocking::Proxy::new(
+            &conn,
+            "org.freedesktop.secrets",
+            "/org/freedesktop/secrets/aliases/default",
+            "org.freedesktop.Secret.Collection",
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                return KeychainStatus::Unavailable {
+                    reason: format!("Linux Secret Service proxy unavailable: {err}"),
+                };
+            }
+        };
+        match proxy.get_property::<bool>("Locked") {
+            Ok(true) => KeychainStatus::KeychainLocked {
+                reason: "Linux Secret Service default collection is locked".to_string(),
+            },
+            Ok(false) => KeychainStatus::Unlocked {
+                access_group: access_group.to_string(),
+            },
+            Err(err) => KeychainStatus::Unavailable {
+                reason: format!("Linux Secret Service org.freedesktop.secrets unavailable: {err}"),
+            },
+        }
+    }
+}
+
 /// Non-blocking (<1ms) Keychain probe. Never triggers a GUI prompt or hangs.
 pub fn probe_keychain_status(access_group: &str) -> KeychainStatus {
     if access_group.trim().is_empty() {
@@ -658,7 +748,11 @@ pub fn probe_keychain_status(access_group: &str) -> KeychainStatus {
     {
         macos_keychain_probe::probe(access_group)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_secret_service_probe::probe(access_group)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = access_group;
         KeychainStatus::Unavailable {

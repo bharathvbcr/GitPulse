@@ -161,6 +161,19 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "awake", label: "Browser throttling", settings: ["awake-browser-throttling"] },
   { section: "awake", label: "iPhone Hotspot", settings: ["awake-hotspot"] },
 
+  {
+    section: "remote",
+    label: "Connection & Daemon",
+    settings: ["remote-control-enable", "remote-relay-config"],
+  },
+  { section: "remote", label: "Trust Anchors", settings: ["remote-trust-anchors"] },
+  {
+    section: "remote",
+    label: "Mobile Pairing",
+    settings: ["remote-pairing-qr", "remote-paired-devices"],
+  },
+  { section: "remote", label: "PTY Consent", settings: ["remote-pty-consent"] },
+
   { section: "updates", label: "Releases", settings: ["update-check", "update-betas", "update-now"] },
 ];
 

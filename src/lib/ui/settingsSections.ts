@@ -24,6 +24,7 @@ export const SETTINGS_SECTION_IDS = [
   "permissions",
   "hygiene",
   "awake",
+  "remote",
   "updates",
 ] as const;
 
@@ -114,6 +115,12 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
     id: "awake",
     label: "Keep Awake",
     summary: KEEP_AWAKE_SUMMARY,
+  },
+  {
+    id: "remote",
+    label: "Remote Control",
+    summary:
+      "End-to-end encrypted mobile relay daemon, OS keychain trust anchors, device pairing, and time-bounded PTY input consent.",
   },
   {
     id: "updates",
