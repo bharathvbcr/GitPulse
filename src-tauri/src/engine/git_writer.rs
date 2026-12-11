@@ -2800,8 +2800,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
             }
         };
 
-        let work_dir = tempfile::TempDir::new()
-            .map_err(|e| CommandError::from(format!("Failed to prepare rebase workspace: {e}")))?;
+        let work_dir = RebaseWorkDir::new()?;
 
         // Build the native interactive todo list and pre-render any reword messages.
         let mut todo = String::new();
@@ -4447,6 +4446,51 @@ fn require_plan_covers_range(
     Ok(resolved)
 }
 
+/// A private temporary directory for interactive rebase editor scripts and
+/// pre-rendered reword messages, removed when dropped.
+struct RebaseWorkDir {
+    path: PathBuf,
+}
+
+impl RebaseWorkDir {
+    fn new() -> Result<Self, CommandError> {
+        let mut random = [0u8; 16];
+        getrandom::fill(&mut random).map_err(|e| {
+            CommandError::from(format!("Failed to generate rebase workspace name: {e}"))
+        })?;
+        let mut hex = String::with_capacity(random.len() * 2);
+        for byte in random {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{byte:02x}");
+        }
+        let path = std::env::temp_dir().join(format!("waylode-rebase-{hex}"));
+        std::fs::create_dir(&path)
+            .map_err(|e| CommandError::from(format!("Failed to prepare rebase workspace: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Err(e) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+            {
+                let _ = std::fs::remove_dir_all(&path);
+                return Err(CommandError::from(format!(
+                    "Failed to secure rebase workspace: {e}"
+                )));
+            }
+        }
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for RebaseWorkDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
 /// Writes cross-platform `GIT_SEQUENCE_EDITOR` and `GIT_EDITOR` scripts into
 /// `work_dir` without requiring a POSIX shell in `PATH`.
 ///
@@ -4573,6 +4617,7 @@ fn validate_rebase_plan(steps: &[RebaseStep]) -> Result<(), CommandError> {
 /// HEAD failed), an explicit clause names the failure and the true end-state,
 /// so a locked index or full disk can never hide behind the primary error.
 /// Pure: no git, fully unit-testable.
+#[cfg(test)]
 fn combine_step_failure_with_recovery(
     step_error: &str,
     abort_result: Option<&Result<(), CommandError>>, // None when no cherry-pick was in progress

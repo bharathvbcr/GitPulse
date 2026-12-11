@@ -1,4 +1,5 @@
 use super::*;
+use crate::engine::git_writer::reworded_message;
 use crate::ipc_error::CommandError;
 use crate::procguard::LockedSpawn;
 
