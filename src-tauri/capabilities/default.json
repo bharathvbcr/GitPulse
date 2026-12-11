@@ -485,6 +485,7 @@
     "allow-cmd-provision-teardown",
     "allow-cmd-get-cloud-vms-config",
     "allow-cmd-save-cloud-vms-config",
+    "allow-cmd-launchers-catalog",
     "allow-cmd-custom-launchers-list",
     "allow-cmd-custom-launchers-save",
     "allow-cmd-best-of-n-list",

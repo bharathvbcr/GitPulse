@@ -4723,6 +4723,202 @@ pub fn set_custom_launchers(
     Ok(validated)
 }
 
+/// Tauri event emitted whenever custom CLI launchers are persisted in `tools.json`.
+pub const CUSTOM_LAUNCHERS_CHANGED_EVENT: &str = "custom-launchers-changed";
+
+/// Unified launcher descriptor returned by `cmd_launchers_catalog` and shared
+/// across Settings, Terminal, and Mavi surfaces.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LauncherDescriptor {
+    pub id: String,
+    pub label: String,
+    pub is_builtin: bool,
+    pub binary: Option<String>,
+    pub args: Vec<String>,
+    pub env: std::collections::BTreeMap<String, String>,
+    pub mode: CustomLauncherMode,
+    pub ready_pattern: Option<String>,
+    pub supports_terminal: bool,
+    pub supports_mavi: bool,
+    pub supports_ssh: bool,
+    /// Mavi backend runtime (`"claude"`, `"codex"`, or `"acp"`) when this
+    /// launcher starts a structured Mavi session; `None` for terminal-only tools
+    /// and Antigravity (which opens in the terminal dock).
+    pub mavi_backend: Option<String>,
+    pub binary_found: bool,
+    pub resolved_binary: Option<String>,
+}
+
+/// Validated, mode-checked custom launcher ready to spawn in Terminal or Mavi.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedCustomLauncher {
+    pub id: String,
+    pub label: String,
+    pub binary: String,
+    pub resolved_binary: String,
+    pub args: Vec<String>,
+    pub env: std::collections::BTreeMap<String, String>,
+    pub mode: CustomLauncherMode,
+    pub ready_pattern: Option<String>,
+}
+
+/// Resolves a launcher executable name or path against the GUI-extended child
+/// `PATH`, returning its absolute path on disk when present.
+pub fn resolve_launcher_binary_on_path(binary: &str) -> Option<String> {
+    let trimmed = binary.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let path = crate::engine::process::extended_child_path(
+        std::env::var_os("PATH").as_deref(),
+        home.as_deref(),
+    );
+    let resolved = crate::engine::process::resolve_spawn_program_with(
+        trimmed,
+        path.as_deref().or(std::env::var_os("PATH").as_deref()),
+        home.as_deref(),
+    );
+    let candidate = Path::new(&resolved);
+    if candidate.is_absolute() && candidate.is_file() {
+        Some(resolved)
+    } else {
+        None
+    }
+}
+
+/// Shared launcher resolver used by both `cmd_terminal_spawn` and
+/// `cmd_mavi_start` to enforce ID/profile validation, mode compatibility,
+/// protected environment variable rules, and binary existence on disk.
+pub fn resolve_custom_launcher(
+    launcher_id: &str,
+    expected_mode: CustomLauncherMode,
+) -> Result<ResolvedCustomLauncher, String> {
+    let id = validate_custom_launcher_id(launcher_id)?;
+    let profile = custom_launcher(&id)
+        .ok_or_else(|| format!("Unknown custom launcher '{id}'."))?
+        .validated()?;
+    if profile.mode != expected_mode {
+        let expected_label = match expected_mode {
+            CustomLauncherMode::Terminal => "Terminal",
+            CustomLauncherMode::Acp => "ACP",
+        };
+        let actual_label = match profile.mode {
+            CustomLauncherMode::Terminal => "Terminal",
+            CustomLauncherMode::Acp => "ACP",
+        };
+        return Err(format!(
+            "Custom launcher '{id}' is configured for {actual_label} mode, not {expected_label}."
+        ));
+    }
+    let resolved_binary = resolve_launcher_binary_on_path(&profile.binary).ok_or_else(|| {
+        format!(
+            "Custom launcher '{id}' binary '{}' was not found on PATH.",
+            profile.binary
+        )
+    })?;
+    Ok(ResolvedCustomLauncher {
+        id: profile.id,
+        label: profile.label,
+        binary: profile.binary,
+        resolved_binary,
+        args: profile.args,
+        env: profile.env,
+        mode: profile.mode,
+        ready_pattern: profile.ready_pattern,
+    })
+}
+
+/// Returns the unified launcher catalog combining the six built-in launchers
+/// with all validated `tools.json` custom CLI profiles and binary availability.
+pub fn launchers_catalog() -> Vec<LauncherDescriptor> {
+    let builtins: [(&str, &str, Option<&str>, bool, bool, bool, Option<&str>); 6] = [
+        ("shell", "Shell", None, true, false, false, None),
+        (
+            "claude",
+            "Claude Code",
+            Some("claude"),
+            true,
+            true,
+            true,
+            Some("claude"),
+        ),
+        ("manvi", "Manvi", Some("manvi"), true, false, false, None),
+        (
+            "codex",
+            "Codex",
+            Some("codex"),
+            true,
+            true,
+            false,
+            Some("codex"),
+        ),
+        ("grok", "Grok", Some("grok"), true, false, false, None),
+        ("agy", "Antigravity", Some("agy"), true, true, false, None),
+    ];
+
+    let mut out = Vec::with_capacity(builtins.len());
+    for (id, label, binary, supports_terminal, supports_mavi, supports_ssh, mavi_backend) in
+        builtins
+    {
+        let resolved_binary = binary.and_then(resolve_launcher_binary_on_path);
+        let binary_found = binary.is_none() || resolved_binary.is_some();
+        out.push(LauncherDescriptor {
+            id: id.to_string(),
+            label: label.to_string(),
+            is_builtin: true,
+            binary: binary.map(str::to_string),
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            mode: CustomLauncherMode::Terminal,
+            ready_pattern: None,
+            supports_terminal,
+            supports_mavi,
+            supports_ssh,
+            mavi_backend: mavi_backend.map(str::to_string),
+            binary_found,
+            resolved_binary,
+        });
+    }
+
+    for profile in custom_launchers() {
+        let resolved_binary = resolve_launcher_binary_on_path(&profile.binary);
+        let binary_found = resolved_binary.is_some();
+        let is_acp = profile.mode == CustomLauncherMode::Acp;
+        out.push(LauncherDescriptor {
+            id: profile.id,
+            label: profile.label,
+            is_builtin: false,
+            binary: Some(profile.binary),
+            args: profile.args,
+            env: profile.env,
+            mode: profile.mode,
+            ready_pattern: profile.ready_pattern,
+            supports_terminal: !is_acp,
+            supports_mavi: is_acp,
+            supports_ssh: false,
+            mavi_backend: if is_acp {
+                Some("acp".to_string())
+            } else {
+                None
+            },
+            binary_found,
+            resolved_binary,
+        });
+    }
+    out
+}
+
+/// Returns the unified launcher catalog (built-in tools + validated `tools.json`
+/// custom profiles with capability flags and binary resolution status).
+#[cfg(feature = "gui")]
+#[tauri::command(async)]
+pub async fn cmd_launchers_catalog() -> Result<Vec<LauncherDescriptor>, crate::ipc_error::IpcError>
+{
+    crate::commands::off_thread(move || Ok(launchers_catalog())).await
+}
+
 /// Wave-3 IPC helper: lists validated BYO custom CLI launchers from `tools.json`.
 #[cfg(feature = "gui")]
 #[tauri::command(async)]
@@ -4731,16 +4927,21 @@ pub async fn cmd_custom_launchers_list(
     crate::commands::off_thread(move || Ok(custom_launchers())).await
 }
 
-/// Wave-3 IPC helper: validates and persists BYO custom CLI launchers to `tools.json`.
+/// Wave-3 IPC helper: validates and persists BYO custom CLI launchers to `tools.json`
+/// and broadcasts `custom-launchers-changed` so every window reloads its catalog.
 #[cfg(feature = "gui")]
 #[tauri::command(async)]
 pub async fn cmd_custom_launchers_save(
+    app: tauri::AppHandle,
     profiles: Vec<CustomLauncherProfile>,
 ) -> Result<Vec<CustomLauncherProfile>, crate::ipc_error::IpcError> {
-    crate::commands::off_thread(move || {
+    use tauri::Emitter;
+    let saved = crate::commands::off_thread(move || {
         set_custom_launchers(profiles).map_err(crate::ipc_error::CommandError::plain)
     })
-    .await
+    .await?;
+    let _ = app.emit(CUSTOM_LAUNCHERS_CHANGED_EVENT, &saved);
+    Ok(saved)
 }
 
 #[cfg(test)]
@@ -7702,6 +7903,115 @@ mod model_setting_tests {
             assert_eq!(serialized["args"], serde_json::json!([]));
             assert_eq!(serialized["env"], serde_json::json!({}));
             assert!(serialized.get("ready_pattern").is_some_and(|v| v.is_null()));
+        });
+    }
+
+    #[test]
+    fn launchers_catalog_and_shared_resolver_enforce_mode_and_binary_presence() {
+        with_temp_config(|path| {
+            let bin_dir = path.parent().unwrap().join("fake-bins");
+            fs::create_dir_all(&bin_dir).unwrap();
+            let fake_term_bin = bin_dir.join("my-term-cli");
+            let fake_acp_bin = bin_dir.join("my-acp-cli");
+            fs::write(&fake_term_bin, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::write(&fake_acp_bin, "#!/bin/sh\nexit 0\n").unwrap();
+
+            let term_profile = CustomLauncherProfile {
+                id: "my-term".into(),
+                label: "My Term".into(),
+                binary: fake_term_bin.to_string_lossy().into_owned(),
+                args: vec!["--interactive".into()],
+                env: [("CUSTOM_FLAG".into(), "1".into())].into_iter().collect(),
+                mode: CustomLauncherMode::Terminal,
+                ready_pattern: None,
+            };
+            let acp_profile = CustomLauncherProfile {
+                id: "my-acp".into(),
+                label: "My ACP".into(),
+                binary: fake_acp_bin.to_string_lossy().into_owned(),
+                args: vec!["--stdio".into()],
+                env: [("ACP_PROFILE".into(), "default".into())]
+                    .into_iter()
+                    .collect(),
+                mode: CustomLauncherMode::Acp,
+                ready_pattern: Some("^ready>".into()),
+            };
+            let missing_profile = CustomLauncherProfile {
+                id: "missing-cli".into(),
+                label: "Missing CLI".into(),
+                binary: "/nonexistent/waylode/missing-cli-bin".into(),
+                args: vec![],
+                env: Default::default(),
+                mode: CustomLauncherMode::Terminal,
+                ready_pattern: None,
+            };
+            set_custom_launchers(vec![term_profile, acp_profile, missing_profile])
+                .expect("save profiles");
+
+            let catalog = launchers_catalog();
+            // 6 built-ins + 3 custom profiles.
+            assert_eq!(catalog.len(), 9);
+            let claude = catalog.iter().find(|d| d.id == "claude").unwrap();
+            assert!(claude.is_builtin);
+            assert!(claude.supports_terminal);
+            assert!(claude.supports_mavi);
+            assert!(claude.supports_ssh);
+            assert_eq!(claude.mavi_backend.as_deref(), Some("claude"));
+
+            let my_term = catalog.iter().find(|d| d.id == "my-term").unwrap();
+            assert!(!my_term.is_builtin);
+            assert!(my_term.supports_terminal);
+            assert!(!my_term.supports_mavi);
+            assert!(!my_term.supports_ssh);
+            assert!(my_term.binary_found);
+            assert_eq!(
+                my_term.resolved_binary.as_deref(),
+                Some(fake_term_bin.to_string_lossy().as_ref())
+            );
+
+            let my_acp = catalog.iter().find(|d| d.id == "my-acp").unwrap();
+            assert!(!my_acp.supports_terminal);
+            assert!(my_acp.supports_mavi);
+            assert!(!my_acp.supports_ssh);
+            assert_eq!(my_acp.mavi_backend.as_deref(), Some("acp"));
+            assert!(my_acp.binary_found);
+
+            let missing = catalog.iter().find(|d| d.id == "missing-cli").unwrap();
+            assert!(!missing.binary_found);
+            assert!(missing.resolved_binary.is_none());
+
+            // Shared resolver accepts matching mode and rejects mismatches or missing binaries.
+            let resolved_term =
+                resolve_custom_launcher("my-term", CustomLauncherMode::Terminal).unwrap();
+            assert_eq!(resolved_term.args, vec!["--interactive"]);
+            assert_eq!(
+                resolved_term.env.get("CUSTOM_FLAG").map(String::as_str),
+                Some("1")
+            );
+
+            let wrong_mode_acp = resolve_custom_launcher("my-acp", CustomLauncherMode::Terminal);
+            assert!(wrong_mode_acp.is_err());
+            assert!(wrong_mode_acp
+                .unwrap_err()
+                .contains("ACP mode, not Terminal"));
+
+            let wrong_mode_term = resolve_custom_launcher("my-term", CustomLauncherMode::Acp);
+            assert!(wrong_mode_term.is_err());
+            assert!(wrong_mode_term
+                .unwrap_err()
+                .contains("Terminal mode, not ACP"));
+
+            let missing_err = resolve_custom_launcher("missing-cli", CustomLauncherMode::Terminal);
+            assert!(missing_err.is_err());
+            assert!(missing_err.unwrap_err().contains("not found on PATH"));
+
+            // CamelCase wire format check.
+            let wire = serde_json::to_value(my_acp).unwrap();
+            assert_eq!(wire["supportsTerminal"], serde_json::json!(false));
+            assert_eq!(wire["supportsMavi"], serde_json::json!(true));
+            assert_eq!(wire["supportsSsh"], serde_json::json!(false));
+            assert_eq!(wire["binaryFound"], serde_json::json!(true));
+            assert_eq!(wire["maviBackend"], serde_json::json!("acp"));
         });
     }
 

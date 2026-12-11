@@ -35,6 +35,19 @@ describe("thread records in storage", () => {
     expect(readThreadRecords(storage).map((r) => r.key)).toEqual(["new", "old"]);
   });
 
+  it("round-trips backend and launcherId and drops invalid backend values", () => {
+    const storage = new MemoryStorage();
+    writeThreadRecords(storage, [
+      record("acp-thread", { backend: "acp", launcherId: "goose-acp", lastActivityAt: 10 }),
+      record("bad-backend", { backend: "unknown" as never, launcherId: "   ", lastActivityAt: 5 }),
+    ]);
+    const read = readThreadRecords(storage);
+    expect(read[0]?.backend).toBe("acp");
+    expect(read[0]?.launcherId).toBe("goose-acp");
+    expect(read[1]?.backend).toBeUndefined();
+    expect(read[1]?.launcherId).toBeUndefined();
+  });
+
   it("drops unusable records and fields rather than repairing them", () => {
     const storage = new MemoryStorage();
     storage.setItem(

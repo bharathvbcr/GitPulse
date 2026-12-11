@@ -575,21 +575,18 @@ fn start(
                 .ok_or_else(|| {
                     CommandError::plain("Select an ACP custom launcher profile first.")
                 })?;
-            let profile = crate::tool_config::custom_launcher(launcher_id).ok_or_else(|| {
-                CommandError::plain(format!("Unknown custom launcher '{launcher_id}'."))
-            })?;
-            if profile.mode != crate::tool_config::CustomLauncherMode::Acp {
-                return Err(CommandError::plain(format!(
-                    "Custom launcher '{launcher_id}' is configured for Terminal mode, not ACP."
-                )));
-            }
+            let resolved = crate::tool_config::resolve_custom_launcher(
+                launcher_id,
+                crate::tool_config::CustomLauncherMode::Acp,
+            )
+            .map_err(CommandError::plain)?;
             let MaviTarget::Local { root } = &target else {
                 return Err(CommandError::plain("ACP requires a local worktree."));
             };
             let cwd = root.clone();
-            let mut cfg = crate::acp::AcpLaunchConfig::new(profile.binary, &cwd);
-            cfg.args = profile.args;
-            cfg.env = profile.env;
+            let mut cfg = crate::acp::AcpLaunchConfig::new(resolved.resolved_binary, &cwd);
+            cfg.args = resolved.args;
+            cfg.env = resolved.env;
             Session::spawn_acp(id.clone(), target, mode, model, cfg, cwd, emit)?
         }
     };

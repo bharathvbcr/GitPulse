@@ -58,6 +58,8 @@ export interface PillQuickLaunch {
   /** Workspace tab group name, when assigned on an open tab. */
   group: string | null;
   launcher: SessionKind;
+  /** Custom BYO launcher profile id from `tools.json` when this launch runs a custom terminal CLI. */
+  customLauncherId?: string;
   launcherLabel: string;
   label: string;
 }
@@ -80,6 +82,8 @@ export interface PillSearchInput {
   currentRepoPath?: string | null;
   defaultLauncher?: unknown;
   browserSessions?: boolean;
+  /** Optional custom `terminal`-mode launchers from `launcherRegistry`. */
+  customLaunchers?: readonly { id: string; label: string }[];
   identity?: PathIdentityOptions;
   maxLaunches?: number;
 }
@@ -271,10 +275,17 @@ export function searchTerminalPill(input: PillSearchInput): PillSearchResults {
   const tabs = Array.isArray(input.openTabs) ? input.openTabs : [];
   const recents = Array.isArray(input.recentRepos) ? input.recentRepos : [];
   const browserSessions = input.browserSessions === true;
-  const availableLaunchers = sessionTypesFor(browserSessions);
+  const availableLaunchers: readonly { kind: SessionKind; label: string; customLauncherId?: string }[] = [
+    ...sessionTypesFor(browserSessions),
+    ...(input.customLaunchers ?? []).map((entry) => ({
+      kind: "shell" as const,
+      label: entry.label,
+      customLauncherId: entry.id,
+    })),
+  ];
   const defaultKind = offeredSessionKind(input.defaultLauncher, browserSessions);
   const defaultLauncherEntry =
-    availableLaunchers.find((entry) => entry.kind === defaultKind) ?? availableLaunchers[0];
+    availableLaunchers.find((entry) => !entry.customLauncherId && entry.kind === defaultKind) ?? availableLaunchers[0];
   const { repos, groupByPathKey } = resolveLaunchRepos(
     tabs,
     recents,
@@ -324,10 +335,10 @@ export function searchTerminalPill(input: PillSearchInput): PillSearchResults {
 
   const addCandidate = (
     repo: ResolvedLaunchRepo,
-    launcher: { kind: SessionKind; label: string },
+    launcher: { kind: SessionKind; label: string; customLauncherId?: string },
     score: number,
   ) => {
-    const key = `${repo.idKey}::${launcher.kind}`;
+    const key = `${repo.idKey}::${launcher.customLauncherId ?? launcher.kind}`;
     const adjustedScore = score + (repo.source === "open" ? 6 : 0);
     const existing = candidates.get(key);
     if (existing) {
@@ -348,6 +359,7 @@ export function searchTerminalPill(input: PillSearchInput): PillSearchResults {
         source: repo.source,
         group: repo.group,
         launcher: launcher.kind,
+        ...(launcher.customLauncherId ? { customLauncherId: launcher.customLauncherId } : {}),
         launcherLabel: launcher.label,
         label: repo.isCurrentRepo
           ? `New ${launcher.label} session`

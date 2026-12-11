@@ -1114,7 +1114,8 @@ pub fn run() {
             cmd_provision_teardown,
             cmd_get_cloud_vms_config,
             cmd_save_cloud_vms_config,
-            // Wave-3 endpoints (12)
+            // Wave-3 endpoints (12) + unified launcher catalog
+            tool_config::cmd_launchers_catalog,
             tool_config::cmd_custom_launchers_list,
             tool_config::cmd_custom_launchers_save,
             engine::best_of_n::cmd_best_of_n_list,
