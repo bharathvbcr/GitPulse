@@ -11,9 +11,20 @@ import {
   filterTurnCheckpoints,
   formatOmissionSummary,
   formatRelativeTurnTime,
+  formatRuntimeBadge,
+  getTurnCheckpointSettings,
+  inferTurnRuntime,
+  isDirtyWorktreeError,
+  listCommandSafetyVerdicts,
+  listRecentRestoreSnapshots,
   listTurnCheckpoints,
+  parseCommandSafetyVerdict,
   restoreTurnCheckpoint,
+  saveTurnCheckpointSettings,
   totalOmittedFiles,
+  undoTurnCheckpointRestore,
+  verdictsForTurn,
+  type CommandSafetyVerdictEntry,
   type Omissions,
   type TurnCheckpointSummary,
 } from "./turnCheckpoints";
@@ -132,5 +143,180 @@ describe("turnCheckpoints helpers", () => {
     expect(formatRelativeTurnTime(now - 300, now)).toBe("5m ago");
     expect(formatRelativeTurnTime(now - 7_200, now)).toBe("2h ago");
     expect(formatRelativeTurnTime(now - 172_800, now)).toBe("2d ago");
+  });
+
+  it("calls settings, undo restore, verdicts, and op snapshot commands with exact parameters", async () => {
+    invoke.mockClear();
+    invoke.mockResolvedValueOnce({
+      global_enabled: false,
+      repo_override: true,
+      effective_enabled: true,
+      repositories: {},
+    });
+    invoke.mockResolvedValueOnce({
+      global_enabled: false,
+      repo_override: false,
+      effective_enabled: false,
+      repositories: {},
+    });
+    invoke.mockResolvedValueOnce({
+      op_snapshot_ref: "refs/gitpulse/ops/42",
+      op_snapshot_seq: 42,
+      restored_from_stash: true,
+      head_before: "abc",
+      head_after: "def",
+    });
+    invoke.mockResolvedValueOnce([
+      {
+        id: "ev-1",
+        seq: 1,
+        ts: 1_700_000_000_000,
+        actor: "broker",
+        session_id: "sess-42",
+        action: "command.safety.verdict",
+        outcome: "blocked",
+        detail: JSON.stringify({
+          runtime: "codex",
+          command: "git push --force origin main",
+          decision: "deny",
+          rule: "force-push",
+          reason: "Protected branch",
+          source: "codex",
+        }),
+      },
+    ]);
+    invoke.mockResolvedValueOnce({
+      entries: [
+        {
+          seq: 42,
+          op_ref: "refs/gitpulse/ops/42",
+          op_kind: "turn_checkpoint_restore",
+          label: "restore turn-001",
+          timestamp: 1_700_000_100,
+          stash_oid: "111",
+          head_oid: "222",
+          refs: [],
+        },
+        {
+          seq: 41,
+          op_ref: "refs/gitpulse/ops/41",
+          op_kind: "rebase",
+          label: "rebase main",
+          timestamp: 1_700_000_050,
+          stash_oid: null,
+          head_oid: "222",
+          refs: [],
+        },
+      ],
+      total: 2,
+    });
+
+    await getTurnCheckpointSettings("/tmp/repo");
+    await saveTurnCheckpointSettings("/tmp/repo", false);
+    await undoTurnCheckpointRestore("/tmp/repo", "refs/gitpulse/ops/42", { worktreePath: "/tmp/wt" });
+    const verdicts = await listCommandSafetyVerdicts("/tmp/repo", 100);
+    const restores = await listRecentRestoreSnapshots("/tmp/repo", 10);
+
+    expect(invoke.mock.calls).toEqual([
+      ["cmd_turn_checkpoint_settings", { repoPath: "/tmp/repo" }],
+      ["cmd_turn_checkpoint_settings_save", { repoPath: "/tmp/repo", enabled: false }],
+      [
+        "cmd_undo_turn_checkpoint_restore",
+        {
+          repoPath: "/tmp/repo",
+          worktreePath: "/tmp/wt",
+          opSnapshotRef: "refs/gitpulse/ops/42",
+        },
+      ],
+      [
+        "cmd_ledger_tail",
+        {
+          repoPath: "/tmp/repo",
+          cursor: 0,
+          limit: 100,
+          newest: true,
+          sessionIds: null,
+          action: "command.safety.verdict",
+        },
+      ],
+      ["cmd_list_op_snapshots", { repoPath: "/tmp/repo", limit: 10 }],
+    ]);
+    expect(verdicts).toHaveLength(1);
+    expect(verdicts[0]).toMatchObject({
+      runtime: "codex",
+      decision: "deny",
+      rule: "force-push",
+    });
+    expect(restores).toEqual([
+      {
+        seq: 42,
+        op_ref: "refs/gitpulse/ops/42",
+        label: "restore turn-001",
+        created_at: 1_700_000_100,
+        has_stash: true,
+      },
+    ]);
+  });
+
+  it("links verdicts to turns, prioritizes denials, and infers runtime badges", () => {
+    const turn = sampleTurn({ created_at: 1_700_000_200, session_id: "sess-42" });
+    const verdicts: CommandSafetyVerdictEntry[] = [
+      {
+        id: "v-1",
+        ts: 1_700_000_180,
+        session_id: "sess-42",
+        runtime: "codex",
+        command: "cargo test --lib broker",
+        decision: "allow",
+        rule: null,
+        reason: null,
+        source: "codex",
+        target: "local",
+      },
+      {
+        id: "v-2",
+        ts: 1_700_000_150,
+        session_id: "sess-42",
+        runtime: "codex",
+        command: "git push --force origin main",
+        decision: "deny",
+        rule: "force-push",
+        reason: "Blocked force push",
+        source: "codex",
+        target: "local",
+      },
+      {
+        id: "v-3",
+        ts: 1_700_000_170,
+        session_id: "other-session",
+        runtime: "claude",
+        command: "ls",
+        decision: "allow",
+        rule: null,
+        reason: null,
+        source: "claude",
+        target: "local",
+      },
+    ];
+
+    const linked = verdictsForTurn(turn, verdicts, 1_700_000_100);
+    expect(linked.map((v) => v.id)).toEqual(["v-2", "v-1"]);
+    expect(inferTurnRuntime(turn, linked)).toBe("Codex");
+    expect(formatRuntimeBadge("acp")).toBe("ACP");
+    expect(formatRuntimeBadge("claude")).toBe("Claude");
+    expect(isDirtyWorktreeError("Working tree has uncommitted changes; pass force=true")).toBe(true);
+    expect(isDirtyWorktreeError("unknown ref")).toBe(false);
+    expect(
+      parseCommandSafetyVerdict({
+        id: "bad",
+        seq: 1,
+        ts: 1,
+        actor: "broker",
+        session_id: null,
+        action: "command.safety.verdict",
+        outcome: "ok",
+        detail: "not-json",
+      }),
+    ).toBeNull();
   });
 });

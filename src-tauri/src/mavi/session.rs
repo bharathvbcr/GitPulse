@@ -926,6 +926,24 @@ impl Session {
             note["attachments"] = json!(timeline_attachments);
         }
         self.note("mavi_user", note);
+        if let MaviTarget::Local { root } = &self.target {
+            let sid = {
+                let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+                core.conversation_id
+                    .clone()
+                    .unwrap_or_else(|| self.id.clone())
+            };
+            let label = text
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .map(|l| l.trim().chars().take(160).collect::<String>());
+            crate::broker::PolicyAndCheckpointBroker::record_turn_checkpoint_async(
+                root.clone(),
+                Some(sid),
+                "turn_start",
+                label,
+            );
+        }
         let deliver = if self.has_backend_ctrl() {
             self.send_backend(super::codex::BackendControl::SendTurn {
                 text: text.trim_end().to_owned(),
@@ -955,12 +973,61 @@ impl Session {
         decision: wire::Decision,
         message: Option<&str>,
     ) -> Result<(), String> {
-        let (line, tool, input) = {
+        let (line, tool, input, session_id, runtime, bypass_mode) = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
             let (tool, input) = core
                 .pending
                 .peek(request_id)
                 .ok_or("That request is no longer waiting for an answer.")?;
+            // Route shell/command approvals through PolicyAndCheckpointBroker
+            // (signal_guard, load_gate, harness::check_command_in_scope, and
+            // durable ledger recording) across Claude, Codex, ACP, and SSH.
+            let sid = core
+                .conversation_id
+                .clone()
+                .unwrap_or_else(|| self.id.clone());
+            let runtime = if self.has_backend_ctrl() {
+                "mavi-backend"
+            } else {
+                "claude"
+            };
+            let bypass = core.mode == "bypass";
+            if decision == wire::Decision::Allow {
+                if let Some(cmd) = extract_shell_command(&tool, &input) {
+                    let eval_cwd = match &self.target {
+                        MaviTarget::Local { root } => root.as_str(),
+                        MaviTarget::Ssh { dir, .. } => dir.as_str(),
+                    };
+                    let verdict = crate::broker::PolicyAndCheckpointBroker::evaluate_command(
+                        eval_cwd,
+                        &cmd,
+                        Some(&sid),
+                        runtime,
+                        bypass,
+                    );
+                    if !verdict.allowed {
+                        let rule_label = verdict.rule.as_deref().unwrap_or("policy");
+                        let detail = verdict
+                            .reason
+                            .as_deref()
+                            .unwrap_or("Command blocked by GitPulse safety policy.");
+                        drop(core);
+                        self.note(
+                            "mavi_policy_blocked",
+                            json!({
+                                "request_id": request_id,
+                                "runtime": runtime,
+                                "command": crate::ledger::redact::text(&cmd),
+                                "rule": verdict.rule,
+                                "reason": detail,
+                                "source": verdict.source,
+                                "logged_to_ledger": verdict.logged_to_ledger,
+                            }),
+                        );
+                        return Err(format!("Blocked by {rule_label}: {detail}"));
+                    }
+                }
+            }
             // Built before the request closes: an answer the host refuses (a
             // question allowed without answers) leaves it open and answerable.
             let line = wire::Pending::respond(request_id, &tool, &input, decision, message)?;
@@ -968,8 +1035,9 @@ impl Session {
             if core.pending.len() == 0 && core.phase == MaviPhase::Approval {
                 core.phase = MaviPhase::Working;
             }
-            (line, tool, input)
+            (line, tool, input, sid, runtime, bypass)
         };
+        let _ = (session_id, runtime, bypass_mode);
         let deliver = if self.has_backend_ctrl() {
             self.send_backend(super::codex::BackendControl::Answer {
                 request_id: request_id.to_owned(),
@@ -1659,6 +1727,20 @@ impl Session {
     /// Fingerprints the worktree again and records what moved during the turn,
     /// off the processor thread (git status can take seconds).
     fn finish_turn(self: &Arc<Self>, baseline: Option<Fingerprint>, turn: u32) {
+        if let MaviTarget::Local { root } = &self.target {
+            let sid = {
+                let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+                core.conversation_id
+                    .clone()
+                    .unwrap_or_else(|| self.id.clone())
+            };
+            crate::broker::PolicyAndCheckpointBroker::record_turn_checkpoint_async(
+                root.clone(),
+                Some(sid),
+                "turn_end",
+                Some(format!("Turn {turn}")),
+            );
+        }
         let Some(baseline) = baseline else {
             let no_repo = self.core.lock().unwrap_or_else(|p| p.into_inner()).no_repo;
             if let Some(files) = unbaselined_turn_files(no_repo, turn) {
@@ -1697,6 +1779,38 @@ impl Session {
 /// compare, and the page shows no warning for it, since the probe said so when
 /// the thread started. A read that failed is `"unavailable"`, which the page
 /// warns about.
+/// Extracts a shell command from a Mavi tool permission request across
+/// Claude (`Bash`), Codex (`command`), and ACP shell tools.
+pub(crate) fn extract_shell_command(tool: &str, input: &Value) -> Option<String> {
+    let lower = tool.to_ascii_lowercase();
+    let is_shell_tool = matches!(
+        lower.as_str(),
+        "bash" | "shell" | "exec" | "exec_command" | "command" | "run_command" | "terminal"
+    ) || input.get("command").is_some();
+    if !is_shell_tool {
+        return None;
+    }
+    if let Some(cmd) = input.get("command") {
+        if let Some(s) = cmd.as_str() {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        } else if let Some(arr) = cmd.as_array() {
+            let joined: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+            if !joined.is_empty() {
+                return Some(joined.join(" "));
+            }
+        }
+    }
+    input
+        .get("cmd")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 fn turn_baseline(
     read: Result<Option<Fingerprint>, String>,
 ) -> (Option<Fingerprint>, Option<&'static str>) {

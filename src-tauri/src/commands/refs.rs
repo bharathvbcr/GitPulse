@@ -353,6 +353,42 @@ pub async fn cmd_restore_turn_checkpoint(
     .await
 }
 
+/// Undoes the last turn checkpoint restore using the `op_snapshot_ref`
+/// (`refs/gitpulse/ops/<seq>`) created by `cmd_restore_turn_checkpoint`.
+#[tauri::command(async)]
+pub async fn cmd_undo_turn_checkpoint_restore(
+    repo_path: String,
+    worktree_path: Option<String>,
+    op_snapshot_ref: String,
+) -> Result<crate::engine::turn_checkpoint::TurnCheckpointUndoOutcome, IpcError> {
+    off_thread(move || {
+        let wt_str = worktree_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&repo_path);
+        let argv = ["git", "read-tree", "--reset", "-u", &op_snapshot_ref];
+        let _ = guard(wt_str, &argv)?;
+        let outcome = crate::engine::turn_checkpoint::undo_turn_checkpoint_restore(
+            std::path::Path::new(&repo_path),
+            std::path::Path::new(wt_str),
+            &op_snapshot_ref,
+        )
+        .map_err(CommandError::from)?;
+        crate::ledger::record_op_undo_event(
+            wt_str,
+            outcome.op_snapshot_seq,
+            &outcome.op_snapshot_ref,
+            outcome.head_before.as_deref(),
+            outcome.head_after.as_deref(),
+            1,
+            crate::ledger::ids::now_millis(),
+        );
+        Ok(outcome)
+    })
+    .await
+}
+
 #[tauri::command(async)]
 pub async fn cmd_non_standard_ref_inventory(
     repo_path: String,

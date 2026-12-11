@@ -331,6 +331,33 @@ pub fn translate_codex_notification(notif: &CodexNotification) -> TranslatedCode
 
 /// Translates a `CodexApprovalRequest` into Mavi's `control_request` (`can_use_tool`)
 /// wire format so `wire::Pending` and the Mavi UI handle it uniformly.
+/// Extracts the shell command string from a Codex command approval request,
+/// returning `None` for non-shell approvals (e.g. file patch edits).
+pub(crate) fn extract_codex_command(req: &CodexApprovalRequest) -> Option<String> {
+    if matches!(
+        req.method.as_str(),
+        "item/fileChange/requestApproval" | "applyPatchApproval"
+    ) {
+        return None;
+    }
+    let parsed = serde_json::from_str::<Value>(&req.canonical_bytes).unwrap_or(Value::Null);
+    if let Some(cmd) = parsed.get("command") {
+        if let Some(s) = cmd.as_str() {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        } else if let Some(arr) = cmd.as_array() {
+            let joined: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+            if !joined.is_empty() {
+                return Some(joined.join(" "));
+            }
+        }
+    }
+    let summary = req.summary.trim();
+    (!summary.is_empty()).then(|| summary.to_string())
+}
+
 pub fn translate_codex_approval(req: &CodexApprovalRequest) -> String {
     let tool_name = match req.method.as_str() {
         "item/fileChange/requestApproval" | "applyPatchApproval" => "Edit",
@@ -559,6 +586,7 @@ pub(crate) fn spawn_codex_driver(
             return;
         };
         rt.block_on(async move {
+            let broker_cwd = config.cwd.to_string_lossy().into_owned();
             let client = match CodexAppServerClient::spawn(config) {
                 Ok(c) => {
                     let _ = ready_tx.send(Ok(()));
@@ -624,8 +652,54 @@ pub(crate) fn spawn_codex_driver(
 
             let appr_client = Arc::clone(&client);
             let appr_tx = msg_tx.clone();
+            let appr_cwd = broker_cwd.clone();
+            let appr_thread_id = thread_id.clone();
             let appr_task = tokio::spawn(async move {
                 while let Some(req) = appr_client.next_approval_request().await {
+                    if let Some(cmd) = extract_codex_command(&req) {
+                        let cwd_c = appr_cwd.clone();
+                        let sid_c = appr_thread_id.clone();
+                        let cmd_c = cmd.clone();
+                        let verdict = tokio::task::spawn_blocking(move || {
+                            crate::broker::PolicyAndCheckpointBroker::evaluate_command(
+                                &cwd_c,
+                                &cmd_c,
+                                Some(&sid_c),
+                                "codex",
+                                false,
+                            )
+                        })
+                        .await
+                        .ok();
+                        if let Some(v) = verdict {
+                            if !v.allowed {
+                                let _ = appr_client
+                                    .resolve_approval(
+                                        &req.item_id,
+                                        codex_decision_from_mavi(crate::mavi::wire::Decision::Deny),
+                                    )
+                                    .await;
+                                let blocked_line = json!({
+                                    "type": "mavi_policy_blocked",
+                                    "request_id": req.item_id,
+                                    "runtime": "codex",
+                                    "command": crate::ledger::redact::text(&cmd),
+                                    "rule": v.rule,
+                                    "reason": v.reason,
+                                    "source": v.source,
+                                    "logged_to_ledger": v.logged_to_ledger,
+                                })
+                                .to_string();
+                                if appr_tx
+                                    .send(super::session::Msg::Line(blocked_line))
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                                continue;
+                            }
+                        }
+                    }
                     let line = translate_codex_approval(&req);
                     if appr_tx.send(super::session::Msg::Line(line)).is_err() {
                         return;

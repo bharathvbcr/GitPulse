@@ -1446,3 +1446,46 @@ fn restore_turn_checkpoint_works_for_linked_worktree_without_detaching_head() {
         "refs/heads/other"
     );
 }
+
+#[test]
+fn undo_turn_checkpoint_restore_reverts_clean_and_dirty_restores() {
+    let dir = init();
+    let root = dir.path();
+    let rig = rig(5_000_000);
+    let captured = take(&dir, &rig.cfg);
+    let checkpoint_ref = captured.ref_name.unwrap();
+
+    // 1. Clean commit after checkpoint, restore checkpoint, then undo via op_snapshot_ref.
+    std::fs::write(root.join("tracked.txt"), "committed-v2\n").unwrap();
+    git_ok(root, &["commit", "-q", "-am", "v2"]);
+    let restored = restore_turn_checkpoint(root, root, &checkpoint_ref, false).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("tracked.txt")).unwrap(),
+        "base\n"
+    );
+    let undone = undo_turn_checkpoint_restore(root, root, &restored.op_snapshot_ref).unwrap();
+    assert_eq!(undone.op_snapshot_ref, restored.op_snapshot_ref);
+    assert!(!undone.restored_from_stash);
+    assert_eq!(
+        std::fs::read_to_string(root.join("tracked.txt")).unwrap(),
+        "committed-v2\n"
+    );
+
+    // 2. Dirty uncommitted edit, forced restore, then undo via stash_oid in op_snapshot_ref.
+    std::fs::write(root.join("tracked.txt"), "dirty-wip\n").unwrap();
+    let forced = restore_turn_checkpoint(root, root, &checkpoint_ref, true).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("tracked.txt")).unwrap(),
+        "base\n"
+    );
+    let undone_dirty = undo_turn_checkpoint_restore(root, root, &forced.op_snapshot_ref).unwrap();
+    assert!(undone_dirty.restored_from_stash);
+    assert_eq!(
+        std::fs::read_to_string(root.join("tracked.txt")).unwrap(),
+        "dirty-wip\n"
+    );
+
+    // 3. Invalid op_snapshot_ref is refused.
+    let err = undo_turn_checkpoint_restore(root, root, "refs/heads/main").unwrap_err();
+    assert!(err.contains("op snapshot"), "{err}");
+}

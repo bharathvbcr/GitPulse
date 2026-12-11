@@ -55,3 +55,38 @@ fn the_default_is_not_written_and_an_enabled_value_round_trips() {
     let back: ToolConfig = serde_json::from_str(&text).unwrap();
     assert!(back.turn_checkpoints.enabled);
 }
+
+#[test]
+fn per_repository_overrides_take_precedence_over_global_default() {
+    let mut settings = TurnCheckpointSettings::default();
+    assert!(!settings.effective_for(Some("/repo-a/.git")));
+    assert!(!settings.effective_for(Some("/repo-b/.git")));
+
+    // Enable only repo-a; repo-b stays off.
+    settings.repositories.insert("/repo-a/.git".into(), true);
+    assert!(settings.effective_for(Some("/repo-a/.git")));
+    assert!(!settings.effective_for(Some("/repo-b/.git")));
+    assert_eq!(settings.repo_override("/repo-a/.git"), Some(true));
+    assert_eq!(settings.repo_override("/repo-b/.git"), None);
+
+    // Enable global default and explicitly disable repo-b.
+    settings.enabled = true;
+    settings.repositories.insert("/repo-b/.git".into(), false);
+    assert!(settings.effective_for(Some("/repo-a/.git")));
+    assert!(!settings.effective_for(Some("/repo-b/.git")));
+    assert!(settings.effective_for(Some("/repo-c/.git")));
+
+    // Round-trip serialization preserves both global default and per-repo overrides.
+    let mut cfg = ToolConfig::default();
+    cfg.turn_checkpoints = settings.clone();
+    let raw = serde_json::to_string(&cfg).unwrap();
+    let parsed: ToolConfig = serde_json::from_str(&raw).unwrap();
+    assert_eq!(parsed.turn_checkpoints, settings);
+
+    // Legacy tools.json with only `{ "turn_checkpoints": { "enabled": true } }` still parses.
+    let legacy = dir_with(Some(r#"{"version":1,"turn_checkpoints":{"enabled":true}}"#));
+    let loaded = turn_checkpoint_settings_in(legacy.path());
+    assert!(loaded.enabled);
+    assert!(loaded.repositories.is_empty());
+    assert!(loaded.effective_for(Some("/any-repo/.git")));
+}

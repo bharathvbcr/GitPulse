@@ -1682,64 +1682,155 @@ pub fn restore_turn_checkpoint(
     })
 }
 
-// ── the app-side handler ──────────────────────────────────────────────────────
+/// Result of undoing a previous turn checkpoint restore via its `op_snapshot_ref`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnCheckpointUndoOutcome {
+    pub op_snapshot_ref: String,
+    pub op_snapshot_seq: u64,
+    pub restored_from_stash: bool,
+    pub head_before: Option<String>,
+    pub head_after: Option<String>,
+}
 
-/// Handles [`crate::desktop::instance::Request::RecordTurnCheckpoint`] inside
-/// the primary desktop process. The app owns the decision, not the hook: with
-/// `turn_checkpoints.enabled` off or unreadable the answer is `skipped`, and no
-/// git process runs, no ref is written and no ledger row is appended (the row
-/// needs the repository's address, which reads Git). Otherwise every attempt
-/// writes one ledger row naming its outcome; the reply carries the same result.
-#[cfg(target_os = "macos")]
-pub fn serve_turn_checkpoint(
-    request: &crate::desktop::instance::Request,
-) -> Result<serde_json::Value, String> {
-    serve_turn_checkpoint_with(request, &|| {
-        crate::tool_config::turn_checkpoint_settings().enabled
+/// Restores `worktree_path` back to the pre-restore state recorded in
+/// `op_snapshot_ref` (`refs/gitpulse/ops/<seq>` created by
+/// [`restore_turn_checkpoint`]).
+///
+/// If the worktree had uncommitted tracked changes before the restore,
+/// `op_snapshot_ref` holds a `stash_oid` whose tree captures those exact edits;
+/// otherwise `head_oid`'s tree restores the clean pre-restore working tree.
+pub fn undo_turn_checkpoint_restore(
+    repo: &Path,
+    worktree_path: &Path,
+    op_snapshot_ref: &str,
+) -> Result<TurnCheckpointUndoOutcome, String> {
+    let op_ref = op_snapshot_ref.trim();
+    let seq_str = op_ref
+        .strip_prefix("refs/gitpulse/ops/")
+        .ok_or_else(|| format!("ref '{op_ref}' is not a valid op snapshot ref"))?;
+    let seq: u64 = seq_str
+        .parse()
+        .map_err(|_| format!("op snapshot ref '{op_ref}' has invalid sequence number"))?;
+
+    let repo_str = repo
+        .to_str()
+        .ok_or_else(|| "repository path is not valid UTF-8".to_string())?;
+    let wt_str = worktree_path
+        .to_str()
+        .ok_or_else(|| "worktree path is not valid UTF-8".to_string())?;
+    let repo_canon = validate_repo(repo_str).map_err(|e| e.message().to_string())?;
+    let wt_canon = validate_repo(wt_str).map_err(|e| e.message().to_string())?;
+    if !wt_canon.join(".git").exists() {
+        return Err("cannot undo checkpoint restore into a bare repository".into());
+    }
+    let repo_common = resolve_git_common_dir(&repo_canon).map_err(|e| e.message().to_string())?;
+    let wt_common = resolve_git_common_dir(&wt_canon).map_err(|e| e.message().to_string())?;
+    if repo_common != wt_common {
+        return Err("worktree does not belong to the specified repository".into());
+    }
+
+    let lock = repo_mutation_lock(&repo_canon);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    ensure_no_parked_op(&wt_canon)?;
+
+    let snapshot_oid = run_ok(
+        &repo_canon,
+        &["rev-parse", "--verify", "--end-of-options", op_ref],
+    )?
+    .trim()
+    .to_string();
+    validate_oid(&snapshot_oid).map_err(|e| e.message().to_string())?;
+
+    let raw_commit = run_ok(&repo_canon, &["cat-file", "commit", &snapshot_oid])?;
+    let (_, body) = raw_commit
+        .split_once("\n\n")
+        .ok_or_else(|| format!("op snapshot {op_ref} has no payload body"))?;
+    let payload: serde_json::Value = serde_json::from_str(body.trim())
+        .map_err(|e| format!("op snapshot {op_ref} payload is invalid JSON: {e}"))?;
+
+    let stash_oid = payload
+        .get("stash_oid")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let head_oid = payload
+        .get("head_oid")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let (target_commit, restored_from_stash) = if let Some(stash) = stash_oid {
+        validate_oid(stash).map_err(|e| e.message().to_string())?;
+        (stash, true)
+    } else if let Some(head) = head_oid {
+        validate_oid(head).map_err(|e| e.message().to_string())?;
+        (head, false)
+    } else {
+        return Err(format!(
+            "op snapshot {op_ref} recorded neither a working-tree stash nor a HEAD commit"
+        ));
+    };
+
+    let tree_spec = format!("{target_commit}^{{tree}}");
+    let tree_oid = run_ok(&repo_canon, &["rev-parse", "--verify", &tree_spec])?
+        .trim()
+        .to_string();
+    validate_oid(&tree_oid).map_err(|e| e.message().to_string())?;
+
+    let head_before = resolve_head(&wt_canon)?;
+    run_ok(&wt_canon, &["read-tree", "--reset", "-u", &tree_oid])?;
+    let head_after = resolve_head(&wt_canon)?;
+
+    Ok(TurnCheckpointUndoOutcome {
+        op_snapshot_ref: op_ref.to_string(),
+        op_snapshot_seq: seq,
+        restored_from_stash,
+        head_before,
+        head_after,
     })
 }
 
-/// [`serve_turn_checkpoint`] with where the setting is read from passed in.
-#[cfg(target_os = "macos")]
-pub(crate) fn serve_turn_checkpoint_with(
-    request: &crate::desktop::instance::Request,
-    enabled: &dyn Fn() -> bool,
-) -> Result<serde_json::Value, String> {
-    let crate::desktop::instance::Request::RecordTurnCheckpoint {
-        cwd,
-        session_id,
-        event,
-        label,
-        ..
-    } = request
-    else {
-        return Err("not a turn-checkpoint request".into());
-    };
+// ── the app-side / broker handler ─────────────────────────────────────────────
+
+/// Cross-platform handler for recording a turn checkpoint inside the broker or
+/// app process. Evaluates `enabled(&root)` (which honors per-repository
+/// overrides before the global default); when off, returns `Skipped` without
+/// spawning git or writing a ledger row. Otherwise captures the checkpoint and
+/// records the durable ledger row.
+pub fn serve_turn_checkpoint_request(
+    cwd: &str,
+    session_id: Option<&str>,
+    event: &str,
+    label: Option<&str>,
+    enabled: &dyn Fn(&Path) -> bool,
+) -> Result<CaptureResult, String> {
     let event = TurnEvent::parse(event).ok_or("unknown turn checkpoint event")?;
-    if !enabled() {
-        return serde_json::to_value(CaptureResult::bare(
+    let root_path =
+        crate::engine::find_git_root(Path::new(cwd)).unwrap_or_else(|| PathBuf::from(cwd));
+    if !enabled(&root_path) {
+        return Ok(CaptureResult::bare(
             CaptureOutcome::Skipped,
             event,
-            Some("turn checkpoints are off: turn_checkpoints.enabled is not set".into()),
-        ))
-        .map_err(|e| e.to_string());
+            Some("turn checkpoints are off for this repository".into()),
+        ));
     }
-    let root = find_git_root(Path::new(cwd))
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| cwd.clone());
+    let root = root_path.to_string_lossy().into_owned();
     let cfg = CaptureConfig::production();
     let result = capture_turn_checkpoint(
         &root,
         &CaptureRequest {
             event,
-            session_id: session_id.as_deref(),
-            label: label.as_deref(),
+            session_id,
+            label,
         },
         &cfg,
     );
     crate::ledger::record_turn_checkpoint_event(
         &root,
-        session_id.as_deref(),
+        session_id,
         result.event.as_str(),
         result.outcome.as_str(),
         result.reason.as_deref(),
@@ -1765,6 +1856,45 @@ pub(crate) fn serve_turn_checkpoint_with(
         }),
         cfg.now_ms,
     );
+    Ok(result)
+}
+
+/// Handles [`crate::desktop::instance::Request::RecordTurnCheckpoint`] inside
+/// the primary desktop process (macOS compatibility shim delegating to
+/// [`serve_turn_checkpoint_request`]).
+#[cfg(target_os = "macos")]
+pub fn serve_turn_checkpoint(
+    request: &crate::desktop::instance::Request,
+) -> Result<serde_json::Value, String> {
+    serve_turn_checkpoint_with(request, &|| {
+        // Legacy test shim; production callers pass per-repo check below.
+        crate::tool_config::turn_checkpoint_settings().enabled
+    })
+}
+
+/// [`serve_turn_checkpoint`] with where the setting is read from passed in.
+#[cfg(target_os = "macos")]
+pub(crate) fn serve_turn_checkpoint_with(
+    request: &crate::desktop::instance::Request,
+    enabled: &dyn Fn() -> bool,
+) -> Result<serde_json::Value, String> {
+    let crate::desktop::instance::Request::RecordTurnCheckpoint {
+        cwd,
+        session_id,
+        event,
+        label,
+        ..
+    } = request
+    else {
+        return Err("not a turn-checkpoint request".into());
+    };
+    let result = serve_turn_checkpoint_request(
+        cwd,
+        session_id.as_deref(),
+        event,
+        label.as_deref(),
+        &|root| enabled() || crate::tool_config::turn_checkpoint_enabled_for_repo(root),
+    )?;
     serde_json::to_value(&result).map_err(|e| e.to_string())
 }
 

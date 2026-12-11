@@ -6691,6 +6691,66 @@ fn record_op_failure_row(
 /// Ledger action of a turn checkpoint attempt.
 pub const TURN_CHECKPOINT_ACTION: &str = "turn.checkpoint";
 
+/// Ledger action of a command safety verdict evaluated by `PolicyAndCheckpointBroker`
+/// (across CLI hooks, Mavi sessions, and MCP write tools).
+pub const COMMAND_SAFETY_VERDICT_ACTION: &str = "command.safety.verdict";
+
+/// Appends one durable ledger row for a command safety evaluation.
+///
+/// `decision` is `"allow"`, `"ask"`, or `"deny"`. `source` names the stage that
+/// decided it (`"signal_guard"`, `"load_gate"`, `"policy"`, or `"broker"`).
+/// `command` and `reason` are redacted before storage.
+#[allow(clippy::too_many_arguments)]
+pub fn record_command_safety_verdict(
+    repo_path: &str,
+    session_id: Option<&str>,
+    runtime: &str,
+    command: &str,
+    decision: &str,
+    rule: Option<&str>,
+    reason: Option<&str>,
+    source: &str,
+    detail_code: Option<&str>,
+    now_ms: u64,
+) -> Option<i64> {
+    let (anchor, worktree, resolved_task, stamp) = op_log_context(repo_path, None, now_ms);
+    let redacted_cmd = redact::text(command);
+    let redacted_reason = reason.map(redact::text);
+    let clean_rule = rule.map(str::trim).filter(|s| !s.is_empty());
+    let clean_code = detail_code.map(str::trim).filter(|s| !s.is_empty());
+    let detail_json = serde_json::to_string(&serde_json::json!({
+        "source": source,
+        "runtime": runtime,
+        "command": redacted_cmd,
+        "decision": decision,
+        "rule": clean_rule,
+        "reason": redacted_reason,
+        "detail_code": clean_code,
+    }))
+    .ok();
+    let outcome = match decision {
+        "deny" => Outcome::Blocked,
+        _ => Outcome::Ok,
+    };
+    record(Draft {
+        repo_path: anchor,
+        worktree_path: worktree,
+        actor_kind: Some(ActorKind::Agent),
+        actor_id: Some(format!("policy-broker:{runtime}")),
+        session_id: session_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        task_id: resolved_task,
+        action: COMMAND_SAFETY_VERDICT_ACTION.to_string(),
+        object: Some(redacted_cmd),
+        outcome: Some(outcome),
+        detail_json,
+        event_stamp: Some(stamp),
+        ..Default::default()
+    })
+}
+
 /// Appends one row for a turn checkpoint attempt that reached the app:
 /// `checkpoint` is `captured`, `unchanged`, `coalesced`, `skipped` or `failed`.
 /// Only `captured` and `unchanged` are `ok`; an attempt that produced no
