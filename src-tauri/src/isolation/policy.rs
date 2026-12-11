@@ -170,6 +170,14 @@ impl EgressMode {
             Self::DenyAll => "deny_all",
         }
     }
+
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::Open => 0,
+            Self::Allowlist => 1,
+            Self::DenyAll => 2,
+        }
+    }
 }
 
 /// Host-proxy credential injection rule bound to exact allowed origins.
@@ -513,7 +521,7 @@ pub const fn can_execute_host_mutation(posture: IsolationPosture) -> bool {
     matches!(posture, IsolationPosture::Native)
 }
 
-fn domain_within_cap(domain: &str, cap_list: &[String]) -> bool {
+pub(crate) fn domain_within_cap(domain: &str, cap_list: &[String]) -> bool {
     let norm = domain.trim().trim_end_matches('.').to_ascii_lowercase();
     if norm.is_empty() {
         return false;
@@ -531,7 +539,10 @@ fn domain_within_cap(domain: &str, cap_list: &[String]) -> bool {
     })
 }
 
-fn path_conflicts_with_deny_read(writable: &str, mandatory_deny_read: &[String]) -> bool {
+pub(crate) fn path_conflicts_with_deny_read(
+    writable: &str,
+    mandatory_deny_read: &[String],
+) -> bool {
     let w = writable.trim().trim_end_matches('/');
     if w.is_empty() {
         return false;
@@ -852,7 +863,7 @@ fn resolve_gitdir_and_common_from_dot_git(repo_root: &Path) -> (Option<PathBuf>,
     (None, None)
 }
 
-fn expand_tilde_path(raw: &str) -> Option<PathBuf> {
+pub(crate) fn expand_tilde_path(raw: &str) -> Option<PathBuf> {
     if raw == "~" {
         return std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))
@@ -1026,11 +1037,13 @@ pub fn save_policy(config_dir: &Path, policy: &IsolationPolicy) -> Result<(), St
 /// Loads `IsolationPolicy` from `<config_dir>/isolation-policy.json`, returning `Default` if absent.
 pub fn load_policy(config_dir: &Path) -> Result<IsolationPolicy, String> {
     let target = config_dir.join("isolation-policy.json");
-    if !target.exists() {
-        return Ok(IsolationPolicy::default());
-    }
-    let raw = std::fs::read_to_string(&target)
-        .map_err(|e| format!("failed to read isolation policy: {e}"))?;
+    let raw = match std::fs::read_to_string(&target) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(IsolationPolicy::default());
+        }
+        Err(e) => return Err(format!("failed to read isolation policy: {e}")),
+    };
     serde_json::from_str(&raw).map_err(|e| format!("failed to parse isolation policy: {e}"))
 }
 

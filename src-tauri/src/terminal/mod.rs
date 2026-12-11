@@ -5142,6 +5142,16 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     }
     validate_pty_options(program.as_deref(), args.as_deref(), env.as_ref())?;
     let (repo, start) = place.resolve()?;
+    let enforced_isolation = crate::isolation::effective::effective_isolation_policy_with_floor()
+        .map_err(CommandError::plain)?;
+    crate::isolation::effective::validate_spawn_isolation_against_policy(
+        isolation.as_ref(),
+        &enforced_isolation,
+        Some(&repo),
+        program.as_deref(),
+        args.as_deref(),
+    )
+    .map_err(CommandError::plain)?;
     if engine.lock_sessions().contains_key(&session_id) {
         return Err(format!("Terminal session '{session_id}' already exists").into());
     }
@@ -5188,6 +5198,10 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             // ONLY Waylode-owned OS sandbox targets (`grok` / raw shells) wrap here;
             // provider-owned sandboxes (`codex`, `claude`, `agy`) never double-sandbox.
             let mut effective_spec = spec.clone();
+            crate::isolation::effective::canonicalize_os_sandbox_spec_paths(
+                &mut effective_spec,
+                &repo,
+            );
             let mut proxy_url_override: Option<String> = None;
             if effective_spec.starts_egress_proxy() {
                 let secrets = collect_proxy_secrets(&effective_spec.egress, env.as_ref());

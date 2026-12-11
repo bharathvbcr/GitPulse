@@ -69,6 +69,218 @@ pub fn normalize_provider_name(program: Option<&str>) -> String {
         .to_ascii_lowercase()
 }
 
+fn resolve_on_path(basename: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(basename);
+        if candidate.is_file() {
+            return Some(crate::isolation::os_sandbox::canonicalize_for_sandbox(
+                &candidate,
+            ));
+        }
+    }
+    None
+}
+
+fn is_trusted_provider_program_path(raw: &str, basename: &str, repo_root: Option<&Path>) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // Bare binary name (no path separators): resolved from PATH by the launcher.
+    if !trimmed.contains('/') && !trimmed.contains('\\') {
+        return true;
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    let canon = crate::isolation::os_sandbox::canonicalize_for_sandbox(path);
+    // Reject binaries inside the repository or temp directory (e.g. /tmp/codex, <repo>/claude).
+    let temp_canon = crate::isolation::os_sandbox::canonicalize_for_sandbox(&std::env::temp_dir());
+    if canon.starts_with(&temp_canon) {
+        return false;
+    }
+    if let Some(repo) = repo_root {
+        let repo_canon = crate::isolation::os_sandbox::canonicalize_for_sandbox(repo);
+        if canon.starts_with(&repo_canon) {
+            return false;
+        }
+        if let Some(toplevel) = resolve_git_toplevel(repo) {
+            let top_canon = crate::isolation::os_sandbox::canonicalize_for_sandbox(&toplevel);
+            if canon.starts_with(&top_canon) {
+                return false;
+            }
+        }
+    }
+    // Accept if it resolves to the same binary found on PATH for this provider.
+    if let Some(on_path) = resolve_on_path(basename) {
+        if canon == on_path {
+            return true;
+        }
+    }
+    // Otherwise allow only standard system / user-install bin directories.
+    let trusted_prefixes: &[&str] = &["/usr/bin", "/usr/local/bin", "/opt/homebrew/bin", "/bin"];
+    if trusted_prefixes
+        .iter()
+        .any(|prefix| canon.starts_with(Path::new(prefix)))
+    {
+        return true;
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let home_canon = crate::isolation::os_sandbox::canonicalize_for_sandbox(&home);
+        let user_prefixes = [
+            ".local/bin",
+            ".claude/local",
+            ".npm-global/bin",
+            ".volta/bin",
+            ".nvm",
+            ".fnm",
+            ".asdf",
+            ".mise",
+            ".cargo/bin",
+        ];
+        if user_prefixes
+            .iter()
+            .any(|rel| canon.starts_with(home_canon.join(rel)))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns whether a provider-owned [`SandboxOwner`] matches the requested `program`
+/// and (when an explicit path is supplied) points to a trusted binary location.
+///
+/// Prevents a direct RPC caller from spoofing `ProviderCodex` / `ProviderClaude` /
+/// `ProviderAgy` with an arbitrary host binary (including `/tmp/codex` or `<repo>/claude`)
+/// to bypass Waylode's OS sandbox under `Contained` posture.
+pub(crate) fn owner_matches_program(
+    owner: SandboxOwner,
+    program: Option<&str>,
+    repo_root: Option<&Path>,
+) -> bool {
+    let norm = normalize_provider_name(program);
+    let name_matches = match owner {
+        SandboxOwner::ProviderCodex => {
+            norm == "codex"
+                || (cfg!(windows)
+                    && matches!(
+                        norm.as_str(),
+                        "codex.exe" | "codex.cmd" | "codex.bat" | "codex.ps1"
+                    ))
+        }
+        SandboxOwner::ProviderClaude => is_claude_provider(&norm, cfg!(windows)),
+        SandboxOwner::ProviderAgy => {
+            norm == "agy"
+                || (cfg!(windows)
+                    && matches!(norm.as_str(), "agy.exe" | "agy.cmd" | "agy.bat" | "agy.ps1"))
+        }
+        _ => return true,
+    };
+    if !name_matches {
+        return false;
+    }
+    match program {
+        Some(raw) => is_trusted_provider_program_path(raw, &norm, repo_root),
+        None => false,
+    }
+}
+
+/// Verifies that a provider-owned spawn actually passes the provider's native
+/// containment arguments (`--sandbox` for codex/agy; `--settings` with
+/// `sandbox.enabled == true` and `sandbox.failIfUnavailable == true` for claude).
+pub(crate) fn validate_provider_sandbox_args(
+    owner: SandboxOwner,
+    args: Option<&[String]>,
+) -> Result<(), String> {
+    let args = args.unwrap_or(&[]);
+    match owner {
+        SandboxOwner::ProviderCodex => {
+            let mut has_sandbox = false;
+            let mut iter = args.iter();
+            while let Some(arg) = iter.next() {
+                if arg == "--sandbox" {
+                    if let Some(val) = iter.next() {
+                        if !val.trim().is_empty() {
+                            has_sandbox = true;
+                            break;
+                        }
+                    }
+                } else if let Some(val) = arg.strip_prefix("--sandbox=") {
+                    if !val.trim().is_empty() {
+                        has_sandbox = true;
+                        break;
+                    }
+                }
+            }
+            if !has_sandbox {
+                return Err(
+                    "Isolation policy rejected provider_codex spawn: missing required '--sandbox' argument"
+                        .to_owned(),
+                );
+            }
+            Ok(())
+        }
+        SandboxOwner::ProviderAgy => {
+            let has_sandbox = args
+                .iter()
+                .any(|arg| arg == "--sandbox" || arg.starts_with("--sandbox="));
+            if !has_sandbox {
+                return Err(
+                    "Isolation policy rejected provider_agy spawn: missing required '--sandbox' argument"
+                        .to_owned(),
+                );
+            }
+            Ok(())
+        }
+        SandboxOwner::ProviderClaude => {
+            let mut settings_raw: Option<&str> = None;
+            let mut iter = args.iter();
+            while let Some(arg) = iter.next() {
+                if arg == "--settings" {
+                    settings_raw = iter.next().map(String::as_str);
+                } else if let Some(val) = arg.strip_prefix("--settings=") {
+                    settings_raw = Some(val);
+                }
+            }
+            let Some(raw) = settings_raw else {
+                return Err(
+                    "Isolation policy rejected provider_claude spawn: missing required '--settings' sandbox configuration"
+                        .to_owned(),
+                );
+            };
+            let parsed: Value = serde_json::from_str(raw).map_err(|_| {
+                "Isolation policy rejected provider_claude spawn: '--settings' must be inline JSON with sandbox enabled"
+                    .to_owned()
+            })?;
+            let enabled = parsed
+                .get("sandbox")
+                .and_then(|s| s.get("enabled"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let fail_if_unavailable = parsed
+                .get("sandbox")
+                .and_then(|s| s.get("failIfUnavailable"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !enabled || !fail_if_unavailable {
+                return Err(
+                    "Isolation policy rejected provider_claude spawn: '--settings' must enable sandbox with failIfUnavailable=true"
+                        .to_owned(),
+                );
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 fn collect_deny_read(policy: &IsolationPolicy, home_dir: Option<&Path>) -> Vec<String> {
     let mut deny_read = Vec::new();
     if let Some(home) = home_dir {
