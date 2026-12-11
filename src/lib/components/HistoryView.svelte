@@ -48,14 +48,18 @@
     loadReflog,
     /** The Suspects list's loader, same contract: stable identity or LazyView remounts. */
     loadSuspects,
+    /** The Turns checkpoint timeline's loader, same stable-identity contract. */
+    loadTurns,
   }: {
     loadReflog: ViewLoader;
     loadSuspects: ViewLoader;
+    loadTurns: ViewLoader;
   } = $props();
 
   const section = $derived(activeSectionFor("history", $repoStore.viewSections));
   const list = $derived($repoStore.historyList);
   const asksSuspects = $derived(section === "graph" && list === "suspects");
+  const showsTurns = $derived(section === "graph" && list === "turns");
 
   // The suspects answer belongs to one repository; a switch drops it before
   // any list or chip can draw it under another repository's name.
@@ -71,6 +75,7 @@
   providePageSearchScope("history:diff");
   $effect(() => {
     if (asksSuspects) return;
+    if (showsTurns) return;
     return registerPageSearch("history:graph", {
       kind: "filter",
       label: "Filter commits",
@@ -90,6 +95,7 @@
   $effect(() =>
     registerStandingFilter("history", () => {
       if (asksSuspects) return null;
+      if (showsTurns) return null;
       const { searchQuery, selectedBranch } = $filterStore;
       if (!searchQuery && !selectedBranch) return null;
       const parts = [searchQuery && `“${searchQuery}”`, selectedBranch].filter(Boolean).join(" · ");
@@ -100,7 +106,7 @@
 
 <div class="flex-1 flex flex-col min-h-0">
   {#if section === "graph"}
-    <!-- Graph's three lists. The commit filter that used to sit beside them is
+    <!-- Graph's lists. The commit filter that used to sit beside them is
          the view bar's search field now; the Suspects list's question lives in
          that list, so the bar holds exactly one search field. -->
     <ViewContextBar label="Graph list">
@@ -121,27 +127,33 @@
       <DiffViewer />
     {:else}
       <div class="flex-1 flex flex-col min-h-0">
-        <!-- What this graph is NOT drawing, above the graph it is about.
-             A repository fact, not a fault: faults go to diagnostics, and
-             filing these there too is what turned a crash log into a list of
-             true sentences. See `GraphNotes` in src-tauri/src/commands. -->
-        {#if list === "moves"}
-          <!-- Lazy: the reflog's chunk stays out of the entry bundle until
-               someone opens it. -->
-          <LazyView load={loadReflog} name="the reflog" />
-        {:else if list === "suspects"}
-          <!-- The list that reads the history backwards: from a symptom to
-               the commits that could have caused it. Lazy like the reflog. -->
-          <LazyView load={loadSuspects} name="regression suspects" />
+        {#if list === "turns"}
+          <!-- Lazy: the turn checkpoint timeline stays out of the entry bundle
+               until someone switches to Turns. -->
+          <LazyView load={loadTurns} name="the turn timeline" />
         {:else}
-          <GraphNotices notices={$graphStore.notices} />
-          <CommitTable />
+          <!-- What this graph is NOT drawing, above the graph it is about.
+               A repository fact, not a fault: faults go to diagnostics, and
+               filing these there too is what turned a crash log into a list of
+               true sentences. See `GraphNotes` in src-tauri/src/commands. -->
+          {#if list === "moves"}
+            <!-- Lazy: the reflog's chunk stays out of the entry bundle until
+                 someone opens it. -->
+            <LazyView load={loadReflog} name="the reflog" />
+          {:else if list === "suspects"}
+            <!-- The list that reads the history backwards: from a symptom to
+                 the commits that could have caused it. Lazy like the reflog. -->
+            <LazyView load={loadSuspects} name="regression suspects" />
+          {:else}
+            <GraphNotices notices={$graphStore.notices} />
+            <CommitTable />
+          {/if}
+          <!-- Under every commit list: the diff follows the selection whichever
+               one is on screen, including when History opens straight onto HEAD's
+               moves or Suspects and the commit table never mounts. -->
+          <CommitReconciler />
+          <CommitDetails />
         {/if}
-        <!-- Under every list: the diff follows the selection whichever one
-             is on screen, including when History opens straight onto HEAD's
-             moves or Suspects and the commit table never mounts. -->
-        <CommitReconciler />
-        <CommitDetails />
       </div>
     {/if}
   </ViewSectionPanel>

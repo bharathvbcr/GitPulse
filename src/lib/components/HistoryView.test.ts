@@ -104,6 +104,16 @@ describe("HistoryView", () => {
     expect(app).not.toMatch(/loadSuspects(=\{|:\s*)\(\)\s*=>/);
   });
 
+  it("hosts the turns checkpoint timeline lazily inside Graph", () => {
+    expect(historyList).toMatch(/value: "turns", *\n? *label: "Turns"/);
+    expect(history).toContain("loadTurns: ViewLoader");
+    expect(history).not.toContain("import TurnTimelineView");
+    expect(history).toContain('<LazyView load={loadTurns}');
+    expect(app).toContain("const loadTurnTimeline = () =>");
+    expect(app).toContain("loadTurns: loadTurnTimeline");
+    expect(app).not.toMatch(/loadTurns(=\{|:\s*)\(\)\s*=>/);
+  });
+
   it("swaps sections with {#if}, never {#key}", () => {
     // Keying would rebuild the pane on every switch, replay the entrance fade
     // and make CommitTable re-hydrate its virtual window from scratch.

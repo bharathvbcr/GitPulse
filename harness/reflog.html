@@ -137,6 +137,7 @@ const {filterStore}=await import("../src/lib/stores/filterStore.ts");
 const HistoryView=(await import("../src/lib/components/HistoryView.svelte")).default;
 const loadReflog=()=>import("../src/lib/components/ReflogViewer.svelte");
 const loadSuspects=()=>import("../src/lib/components/SuspectsList.svelte");
+const loadTurns=()=>import("../src/lib/components/TurnTimelineView.svelte");
 const {suspectsQuery}=await import("../src/lib/codeintel/suspectsQuery.ts");
 const {pageSearchFor}=await import("../src/lib/search/pageSearch.svelte.ts");
 const {promptState,completePrompt}=await import("../src/lib/stores/modalStore.ts");
@@ -169,7 +170,7 @@ const type=(input,value)=>{input.value=value;input.dispatchEvent(new Event("inpu
  // it does on mount may be what the details pane depends on.
  repoStore.setActiveTab("history","graph");
  repoStore.setHistoryList("moves");
- mount(HistoryView,{target:preview,props:{loadReflog,loadSuspects}});
+ mount(HistoryView,{target:preview,props:{loadReflog,loadSuspects,loadTurns}});
  await until(()=>toggle()&&entry("HEAD@{0}")&&details(),"opened on moves");
  check("opening on HEAD moves draws the reflog without the graph first",()=>option("HEAD moves").getAttribute("aria-pressed")==="true"&&!preview.querySelector("canvas"));
  await until(()=>!details().textContent.includes("Reading the diff…"),"preview settles when opened on moves");

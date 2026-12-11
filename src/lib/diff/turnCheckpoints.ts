@@ -67,6 +67,17 @@ export interface TurnCheckpointRestore {
   forced: boolean;
 }
 
+export interface TurnCheckpointSettings {
+  enabled: boolean;
+}
+
+export interface TurnCheckpointFork {
+  checkpoint_ref: string;
+  commit: string;
+  branch_name: string;
+  worktree_path: string | null;
+}
+
 export async function listTurnCheckpoints(
   repoPath: string,
   limit = 50,
@@ -92,6 +103,33 @@ export async function restoreTurnCheckpoint(
     worktreePath: options.worktreePath ?? null,
     checkpointRef,
     force: options.force ?? false,
+  });
+}
+
+/** Reads `turn_checkpoints` opt-in capture settings from `tools.json`. */
+export async function getTurnCheckpointSettings(): Promise<TurnCheckpointSettings> {
+  return invoke<TurnCheckpointSettings>("cmd_turn_checkpoint_settings");
+}
+
+/** Persists `turn_checkpoints` opt-in capture settings to `tools.json`. */
+export async function setTurnCheckpointSettings(
+  settings: TurnCheckpointSettings,
+): Promise<TurnCheckpointSettings> {
+  return invoke<TurnCheckpointSettings>("cmd_set_turn_checkpoint_settings", { settings });
+}
+
+/** Forks a turn checkpoint commit into a new local branch or linked worktree. */
+export async function forkTurnCheckpoint(
+  repoPath: string,
+  checkpointRef: string,
+  branchName: string,
+  options: { worktreePath?: string | null } = {},
+): Promise<TurnCheckpointFork> {
+  return invoke<TurnCheckpointFork>("cmd_fork_turn_checkpoint", {
+    repoPath,
+    checkpointRef,
+    branchName,
+    worktreePath: options.worktreePath ?? null,
   });
 }
 

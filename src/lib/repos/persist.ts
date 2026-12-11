@@ -64,7 +64,7 @@ export interface PersistedTab {
    * a blob from a session that never left it is unchanged, and an older build
    * ignores the field and opens on the graph.
    */
-  historyList?: "moves" | "suspects";
+  historyList?: "moves" | "suspects" | "turns";
   searchQuery: string;
   selectedBranch: string | null;
 }

@@ -106,6 +106,15 @@ describe("restoring a session left on regression suspects", () => {
     expect(persisted.tabs[0].historyList).toBe("suspects");
     expect(load({ viewTab: "history", historyList: "suspects" }).historyList).toBe("suspects");
   });
+  it("round-trips the Turns timeline list", () => {
+    const first = openTab(emptyWorkspace(), "/r/a", opts);
+    if (!first.ok) throw new Error("open");
+    const persisted = workspaceToPersisted(first.workspace, {
+      [first.id]: { activeTab: "history", historyList: "turns" },
+    });
+    expect(persisted.tabs[0].historyList).toBe("turns");
+    expect(load({ viewTab: "history", historyList: "turns" }).historyList).toBe("turns");
+  });
 });
 
 describe("historyList helpers", () => {
@@ -116,6 +125,8 @@ describe("historyList helpers", () => {
     expect(sanitizeHistoryList("reflog")).toBe("commits");
     expect(sanitizeHistoryList("suspects")).toBe("suspects");
     expect(sanitizeHistoryList("SUSPECTS")).toBe("commits");
+    expect(sanitizeHistoryList("turns")).toBe("turns");
+    expect(sanitizeHistoryList("TURNS")).toBe("commits");
   });
 
   it("does not read a hostile section map as the reflog", () => {

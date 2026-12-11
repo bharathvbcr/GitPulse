@@ -1682,6 +1682,34 @@ pub fn restore_turn_checkpoint(
     })
 }
 
+/// Result of forking a turn checkpoint into a new local branch or linked
+/// worktree without mutating the active working tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnCheckpointFork {
+    pub checkpoint_ref: String,
+    pub commit: String,
+    pub branch_name: String,
+    pub worktree_path: Option<String>,
+}
+
+/// Validates a fork request against `refs/gitpulse/turns/*` and returns the
+/// exact commit OID for `checkpoint_ref` so callers can create a branch or
+/// linked worktree without touching the active working tree.
+pub fn resolve_turn_checkpoint_for_fork(
+    repo: &Path,
+    checkpoint_ref: &str,
+    branch_name: &str,
+) -> Result<String, String> {
+    validate_turn_checkpoint_ref(checkpoint_ref)?;
+    crate::engine::git_writer::validate_short_ref_name(branch_name)
+        .map_err(|e| e.message().to_string())?;
+    let repo_str = repo
+        .to_str()
+        .ok_or_else(|| "repository path is not valid UTF-8".to_string())?;
+    let repo_canon = validate_repo(repo_str).map_err(|e| e.message().to_string())?;
+    resolve_exact_turn_ref(&repo_canon, checkpoint_ref)
+}
+
 // ── the app-side handler ──────────────────────────────────────────────────────
 
 /// Handles [`crate::desktop::instance::Request::RecordTurnCheckpoint`] inside

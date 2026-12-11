@@ -1,6 +1,7 @@
 <script lang="ts">
-  import { ArrowLeft, Filter, History, RefreshCw, ShieldAlert } from "@lucide/svelte";
+  import { ArrowLeft, ArrowUpRight, Filter, History, RefreshCw, ShieldAlert } from "@lucide/svelte";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
+  import { repoStore } from "../stores/repoStore";
   import { describeError } from "../ui/copy/describeFailure";
   import { shortHash } from "../format";
   import UnifiedPatchView from "./UnifiedPatchView.svelte";
@@ -121,6 +122,11 @@
   function setCompareMode(comparePrev: boolean) {
     againstPrevious = comparePrev;
     void loadDiffForSelected(comparePrev);
+  }
+
+  function openFullTimeline() {
+    repoStore.setActiveTab("history", "graph");
+    repoStore.setHistoryList("turns");
   }
 
   $effect(() => {
@@ -253,6 +259,16 @@
         aria-label="Filter turn checkpoints"
         class="flex-1 min-w-0 bg-transparent text-micro text-text outline-none placeholder:text-textMuted"
       />
+      <button
+        type="button"
+        class="gp-btn text-micro! shrink-0"
+        data-size="sm"
+        title="Open full Turns timeline in History view"
+        onclick={openFullTimeline}
+      >
+        <span>Timeline</span>
+        <ArrowUpRight size={11} />
+      </button>
       <button
         type="button"
         class="gp-icon-btn"

@@ -19,7 +19,7 @@ import { writable } from "svelte/store";
  * path (`repoStore.selectHistoryCommit`), the details pane stays underneath,
  * and switching lists keeps the selection.
  */
-export type HistoryList = "commits" | "moves" | "suspects";
+export type HistoryList = "commits" | "moves" | "suspects" | "turns";
 
 /** The toggle above the list, in order. Read by History and the palette. */
 export const HISTORY_LISTS: readonly { value: HistoryList; label: string; title: string }[] = [
@@ -35,6 +35,12 @@ export const HISTORY_LISTS: readonly { value: HistoryList; label: string; title:
     title:
       "Regression suspects: which commit since a known-good ref could have caused a symptom, ranked by what the call graph reaches",
   },
+  {
+    value: "turns",
+    label: "Turns",
+    title:
+      "Agent turn checkpoints: visual timeline across branches and sessions with diff inspection, rewind, and fork",
+  },
 ];
 
 /** The section id History's reflog had before it folded into Graph. */
@@ -49,7 +55,7 @@ export const RETIRED_SUSPECTS_SECTION = "suspects";
  * where History opens by default.
  */
 export function sanitizeHistoryList(raw: unknown): HistoryList {
-  return raw === "moves" || raw === "suspects" ? raw : "commits";
+  return raw === "moves" || raw === "suspects" || raw === "turns" ? raw : "commits";
 }
 
 /**
