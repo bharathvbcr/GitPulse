@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { CameraView, useCameraPermissions } from "expo-camera";
+import { deriveDeviceCertExpiryBadge } from "@/client/certExpiry";
 import {
   parsePairingQrPayload,
   type PairingQrPayload,
@@ -16,6 +17,14 @@ export default function PairAndDevicesScreen() {
   const [pendingPair, setPendingPair] = useState<PairingQrPayload | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [clockNowMs, setClockNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    const id = setInterval(() => {
+      setClockNowMs(Date.now());
+    }, 60_000);
+    return () => clearInterval(id);
+  }, []);
 
   const handleParsedQr = (raw: string) => {
     setError(null);
@@ -133,27 +142,59 @@ export default function PairAndDevicesScreen() {
         {state.pairedDevices.length === 0 ? (
           <Text style={styles.hint}>No paired devices synced yet.</Text>
         ) : (
-          state.pairedDevices.map((device) => (
-            <View key={device.device_id} style={styles.deviceRow}>
-              <View style={styles.deviceInfo}>
-                <Text style={styles.deviceName}>
-                  {device.name} ({device.kind})
-                </Text>
-                <Text style={styles.mono}>{device.device_id}</Text>
-                <Text style={styles.hint}>
-                  {device.revoked ? "REVOKED" : device.hardware_backed ? "Hardware P-256" : "Software/TEE"}
-                </Text>
+          state.pairedDevices.map((device) => {
+            const expiryBadge = deriveDeviceCertExpiryBadge(device.expires_at, clockNowMs);
+            return (
+              <View key={device.device_id} style={styles.deviceRow}>
+                <View style={styles.deviceInfo}>
+                  <View style={styles.deviceNameRow}>
+                    <Text style={styles.deviceName}>
+                      {device.name} ({device.kind})
+                    </Text>
+                    <View
+                      style={[
+                        styles.expiryBadge,
+                        expiryBadge.tone === "danger"
+                          ? styles.expiryBadgeDanger
+                          : expiryBadge.tone === "warning"
+                            ? styles.expiryBadgeWarning
+                            : styles.expiryBadgeNeutral,
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.expiryBadgeText,
+                          expiryBadge.tone === "danger"
+                            ? styles.expiryBadgeTextDanger
+                            : expiryBadge.tone === "warning"
+                              ? styles.expiryBadgeTextWarning
+                              : styles.expiryBadgeTextNeutral,
+                        ]}
+                      >
+                        {expiryBadge.label}
+                      </Text>
+                    </View>
+                  </View>
+                  <Text style={styles.mono}>{device.device_id}</Text>
+                  <Text style={styles.hint}>
+                    {device.revoked
+                      ? "REVOKED"
+                      : device.hardware_backed
+                        ? "Hardware P-256"
+                        : "Software/TEE"}
+                  </Text>
+                </View>
+                {!device.revoked && (
+                  <Pressable
+                    style={styles.revokeBtn}
+                    onPress={() => void revokeDevice(device.device_id)}
+                  >
+                    <Text style={styles.revokeText}>Revoke</Text>
+                  </Pressable>
+                )}
               </View>
-              {!device.revoked && (
-                <Pressable
-                  style={styles.revokeBtn}
-                  onPress={() => void revokeDevice(device.device_id)}
-                >
-                  <Text style={styles.revokeText}>Revoke</Text>
-                </Pressable>
-              )}
-            </View>
-          ))
+            );
+          })
         )}
       </View>
     </ScrollView>
@@ -249,8 +290,37 @@ const styles = StyleSheet.create({
     borderTopWidth: 1,
     borderTopColor: colors.border,
   },
-  deviceInfo: { flex: 1 },
+  deviceInfo: { flex: 1, marginRight: spacing.sm },
+  deviceNameRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: spacing.xs,
+    marginBottom: 2,
+  },
   deviceName: { color: colors.text, fontWeight: "700", fontSize: 14 },
+  expiryBadge: {
+    borderRadius: radii.pill,
+    borderWidth: 1,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: 2,
+  },
+  expiryBadgeDanger: {
+    backgroundColor: colors.dangerBg,
+    borderColor: colors.danger,
+  },
+  expiryBadgeWarning: {
+    backgroundColor: colors.warningBg,
+    borderColor: colors.warning,
+  },
+  expiryBadgeNeutral: {
+    backgroundColor: colors.surfaceElevated,
+    borderColor: colors.border,
+  },
+  expiryBadgeText: { fontSize: 11, fontWeight: "700" },
+  expiryBadgeTextDanger: { color: colors.danger },
+  expiryBadgeTextWarning: { color: colors.warning },
+  expiryBadgeTextNeutral: { color: colors.textMuted },
   revokeBtn: {
     backgroundColor: colors.dangerBg,
     borderWidth: 1,

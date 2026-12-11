@@ -27,8 +27,15 @@ const FILTERS: ReadonlyArray<{ id: InboxFilter; label: string }> = [
 
 export default function UnifiedInboxScreen() {
   const router = useRouter();
-  const { state, dismissBanner, resyncNow } = useControlPlane();
+  const {
+    state,
+    certExpiryWarning,
+    dismissCertExpiryWarning,
+    dismissBanner,
+    resyncNow,
+  } = useControlPlane();
   const [filter, setFilter] = useState<InboxFilter>("all");
+  const isCertExpired = state.connectionState === "cert_expired";
 
   const filteredSessions = useMemo<readonly SessionSnapshot[]>(() => {
     if (filter === "all" || filter === "gaps") return state.sessions;
@@ -47,18 +54,29 @@ export default function UnifiedInboxScreen() {
     <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
       {/* Connection & Header Bar */}
       <View style={styles.topBar}>
-        <View>
-          <Text style={styles.connStatus}>
-            Relay: {state.connectionState.toUpperCase()}
-            {state.resyncing ? " • RESYNCING" : ""}
-          </Text>
+        <View style={styles.statusCol}>
+          <View style={styles.statusRow}>
+            {isCertExpired && <View style={styles.expiredDot} />}
+            <Text style={[styles.connStatus, isCertExpired && styles.connStatusExpired]}>
+              Relay: {state.connectionState.toUpperCase()}
+              {state.resyncing ? " • RESYNCING" : ""}
+            </Text>
+          </View>
           <Text style={styles.epochMeta}>
-            epoch {state.hostEpoch} • seq {state.lastSeq}
+            {isCertExpired
+              ? `Reconnect paused • epoch ${state.hostEpoch}`
+              : `epoch ${state.hostEpoch} • seq ${state.lastSeq}`}
           </Text>
         </View>
         <View style={styles.topActions}>
-          <Pressable style={styles.smallBtn} onPress={resyncNow}>
-            <Text style={styles.smallBtnText}>Resync</Text>
+          <Pressable
+            style={[styles.smallBtn, isCertExpired && styles.smallBtnDisabled]}
+            onPress={resyncNow}
+            disabled={isCertExpired}
+          >
+            <Text style={[styles.smallBtnText, isCertExpired && styles.smallBtnTextDisabled]}>
+              Resync
+            </Text>
           </Pressable>
           <Pressable
             style={[styles.smallBtn, styles.accentBtn]}
@@ -69,28 +87,60 @@ export default function UnifiedInboxScreen() {
         </View>
       </View>
 
-      {/* Banners (not_applied late decisions, steering_expired, cursor_gap, revoked) */}
-      {state.banners.map((banner) => (
-        <View
-          key={banner.id}
-          style={[
-            styles.banner,
-            banner.severity === "error"
-              ? styles.bannerError
-              : banner.severity === "warning"
-                ? styles.bannerWarn
-                : styles.bannerInfo,
-          ]}
-        >
+      {/* Pre-Expiry Warning Banner (<7 days remaining, dismissible per session) */}
+      {certExpiryWarning && !isCertExpired && (
+        <View style={[styles.banner, styles.bannerWarn]}>
           <View style={styles.bannerHeader}>
-            <Text style={styles.bannerTitle}>{banner.title}</Text>
-            <Pressable onPress={() => dismissBanner(banner.id)}>
+            <Text style={styles.bannerTitle}>{certExpiryWarning.title}</Text>
+            <Pressable onPress={dismissCertExpiryWarning}>
               <Text style={styles.dismiss}>Dismiss</Text>
             </Pressable>
           </View>
-          <Text style={styles.bannerMsg}>{banner.message}</Text>
+          <Text style={styles.bannerMsg}>{certExpiryWarning.message}</Text>
+          <Pressable
+            style={[styles.bannerActionBtn, styles.bannerWarnActionBtn]}
+            onPress={() => router.push("/pair")}
+          >
+            <Text style={styles.bannerWarnActionText}>Re-pair Host</Text>
+          </Pressable>
         </View>
-      ))}
+      )}
+
+      {/* Banners (cert_expired, not_applied late decisions, steering_expired, cursor_gap, revoked) */}
+      {state.banners.map((banner) => {
+        const isExpiredBanner = banner.kind === "cert_expired";
+        return (
+          <View
+            key={banner.id}
+            style={[
+              styles.banner,
+              banner.severity === "error"
+                ? styles.bannerError
+                : banner.severity === "warning"
+                  ? styles.bannerWarn
+                  : styles.bannerInfo,
+            ]}
+          >
+            <View style={styles.bannerHeader}>
+              <Text style={styles.bannerTitle}>{banner.title}</Text>
+              {!isExpiredBanner && (
+                <Pressable onPress={() => dismissBanner(banner.id)}>
+                  <Text style={styles.dismiss}>Dismiss</Text>
+                </Pressable>
+              )}
+            </View>
+            <Text style={styles.bannerMsg}>{banner.message}</Text>
+            {isExpiredBanner && (
+              <Pressable
+                style={[styles.bannerActionBtn, styles.repairPrimaryBtn]}
+                onPress={() => router.push("/pair")}
+              >
+                <Text style={styles.repairPrimaryBtnText}>Re-pair Host</Text>
+              </Pressable>
+            )}
+          </View>
+        );
+      })}
 
       {/* Pending Approvals Queue */}
       {state.openTickets.length > 0 && (
@@ -156,9 +206,14 @@ export default function UnifiedInboxScreen() {
 
       {/* Cross-Repo / Cross-Harness Session Rows */}
       <View style={styles.section}>
-        <Text style={styles.sectionTitle}>
-          Active Sessions ({filteredSessions.length})
-        </Text>
+        <View style={styles.sectionHeaderRow}>
+          <Text style={styles.sectionTitle}>
+            {isCertExpired
+              ? `Last Known Sessions (${filteredSessions.length})`
+              : `Active Sessions (${filteredSessions.length})`}
+          </Text>
+          {isCertExpired && <Text style={styles.readOnlyTag}>READ-ONLY</Text>}
+        </View>
         {filteredSessions.length === 0 ? (
           <View style={styles.emptyCard}>
             <Text style={styles.emptyTitle}>No sessions match "{filter}"</Text>
@@ -173,7 +228,8 @@ export default function UnifiedInboxScreen() {
             return (
               <Pressable
                 key={session.session_key}
-                style={styles.sessionCard}
+                style={[styles.sessionCard, isCertExpired && styles.sessionCardDimmed]}
+                disabled={isCertExpired}
                 onPress={() =>
                   router.push({
                     pathname: "/sessions/[key]",
@@ -193,20 +249,26 @@ export default function UnifiedInboxScreen() {
                   {session.branch ?? "detached"} • {session.worktree_path}
                 </Text>
 
-                <View style={styles.badgesWrap}>
-                  {badges.map((badge) => (
-                    <CapabilityBadge key={badge.label} badge={badge} />
-                  ))}
-                </View>
+                {isCertExpired ? (
+                  <Text style={styles.offlineNotice}>Offline — Re-pair required</Text>
+                ) : (
+                  <>
+                    <View style={styles.badgesWrap}>
+                      {badges.map((badge) => (
+                        <CapabilityBadge key={badge.label} badge={badge} />
+                      ))}
+                    </View>
 
-                {session.attention && (
-                  <Text style={styles.attentionLine}>
-                    Attention: {session.attention}
-                    {session.attention_detail ? ` — ${session.attention_detail}` : ""}
-                  </Text>
+                    {session.attention && (
+                      <Text style={styles.attentionLine}>
+                        Attention: {session.attention}
+                        {session.attention_detail ? ` — ${session.attention_detail}` : ""}
+                      </Text>
+                    )}
+
+                    <SubagentTree subagents={session.active_subagents} />
+                  </>
                 )}
-
-                <SubagentTree subagents={session.active_subagents} />
               </Pressable>
             );
           })
@@ -225,7 +287,16 @@ const styles = StyleSheet.create({
     alignItems: "center",
     marginBottom: spacing.md,
   },
+  statusCol: { flex: 1, marginRight: spacing.sm },
+  statusRow: { flexDirection: "row", alignItems: "center", gap: 6 },
+  expiredDot: {
+    width: 8,
+    height: 8,
+    borderRadius: radii.pill,
+    backgroundColor: colors.danger,
+  },
   connStatus: { fontSize: 12, fontWeight: "800", color: colors.accent },
+  connStatusExpired: { color: colors.danger },
   epochMeta: { fontSize: 11, fontFamily: "Courier", color: colors.textDim },
   topActions: { flexDirection: "row", gap: spacing.sm },
   smallBtn: {
@@ -236,8 +307,10 @@ const styles = StyleSheet.create({
     paddingHorizontal: spacing.md,
     paddingVertical: spacing.xs + 2,
   },
+  smallBtnDisabled: { opacity: 0.45 },
   accentBtn: { borderColor: colors.accent },
   smallBtnText: { color: colors.text, fontSize: 12, fontWeight: "700" },
+  smallBtnTextDisabled: { color: colors.textDim },
   banner: {
     borderRadius: radii.md,
     borderWidth: 1,
@@ -251,14 +324,50 @@ const styles = StyleSheet.create({
   bannerTitle: { color: colors.text, fontWeight: "800", fontSize: 13 },
   dismiss: { color: colors.textMuted, fontSize: 12 },
   bannerMsg: { color: colors.text, fontSize: 12, lineHeight: 17 },
+  bannerActionBtn: {
+    marginTop: spacing.md,
+    paddingVertical: spacing.sm + 2,
+    paddingHorizontal: spacing.md,
+    borderRadius: radii.sm,
+    alignItems: "center",
+  },
+  repairPrimaryBtn: {
+    backgroundColor: colors.accent,
+  },
+  repairPrimaryBtnText: {
+    color: colors.bg,
+    fontSize: 13,
+    fontWeight: "800",
+  },
+  bannerWarnActionBtn: {
+    backgroundColor: colors.surfaceElevated,
+    borderWidth: 1,
+    borderColor: colors.warning,
+  },
+  bannerWarnActionText: {
+    color: colors.warning,
+    fontSize: 12,
+    fontWeight: "800",
+  },
   section: { marginTop: spacing.md },
+  sectionHeaderRow: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    marginBottom: spacing.sm,
+  },
   sectionTitle: {
     fontSize: 12,
     fontWeight: "800",
     color: colors.textMuted,
     textTransform: "uppercase",
     letterSpacing: 0.4,
-    marginBottom: spacing.sm,
+  },
+  readOnlyTag: {
+    fontSize: 11,
+    fontFamily: "Courier",
+    color: colors.textDim,
+    fontWeight: "600",
   },
   ticketCard: {
     backgroundColor: colors.warningBg,
@@ -292,6 +401,13 @@ const styles = StyleSheet.create({
     borderRadius: radii.md,
     padding: spacing.md,
     marginBottom: spacing.md,
+  },
+  sessionCardDimmed: { opacity: 0.65 },
+  offlineNotice: {
+    color: colors.textMuted,
+    fontSize: 11,
+    fontWeight: "600",
+    marginTop: spacing.sm,
   },
   rowBetween: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
   repoName: { color: colors.text, fontWeight: "800", fontSize: 15 },

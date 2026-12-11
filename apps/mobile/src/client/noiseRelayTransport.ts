@@ -7,6 +7,21 @@ import type {
   ControlPlaneTransport,
   EncryptedTunnelSocket,
 } from "./ControlPlaneClient";
+import {
+  CERT_EXPIRED_CLOSE_CODE,
+  CERT_EXPIRED_CLOSE_REASON,
+  checkPairedHostCertExpiry,
+  isCertificateExpiredError,
+  parseCertExpiresAt,
+} from "./certExpiry";
+
+export {
+  CERT_EXPIRED_CLOSE_CODE,
+  CERT_EXPIRED_CLOSE_REASON,
+  checkPairedHostCertExpiry,
+  isCertificateExpiredError,
+  parseCertExpiresAt,
+};
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 
@@ -420,6 +435,18 @@ export function createNoiseRelayTransport(
           return;
         }
 
+        const preConnectExpiry = checkPairedHostCertExpiry(pairedHost, now());
+        if (preConnectExpiry.status === "expired") {
+          failClosedClose(
+            CERT_EXPIRED_CLOSE_CODE,
+            CERT_EXPIRED_CLOSE_REASON,
+            new Error(
+              `Fail-closed: ${preConnectExpiry.target === "host" ? "Host" : "Device"} certificate expired at ${preConnectExpiry.expiresAt}.`,
+            ),
+          );
+          return;
+        }
+
         let requestUri: string;
         let fullUrl: string;
         try {
@@ -466,16 +493,44 @@ export function createNoiseRelayTransport(
               "GET",
               "/v1/identity/revocations",
             );
+            if (closed) return;
             if (!isValidSignedRevocationList(revocations)) {
               throw new Error(
                 "Fail-closed: Relay returned invalid or unsigned SignedRevocationList.",
               );
             }
 
+            const currentHost = options.getPairedHost();
+            if (
+              !currentHost?.remoteCertJson ||
+              currentHost.hostId !== activeHost.hostId ||
+              currentHost.remoteCertJson !== activeHost.remoteCertJson ||
+              currentHost.deviceCertJson !== activeHost.deviceCertJson
+            ) {
+              failClosedClose(
+                1008,
+                "paired_host_changed",
+                new Error("Fail-closed: Paired host changed during Noise IK setup."),
+              );
+              return;
+            }
+
+            const activeExpiry = checkPairedHostCertExpiry(currentHost, now());
+            if (activeExpiry.status === "expired") {
+              failClosedClose(
+                CERT_EXPIRED_CLOSE_CODE,
+                CERT_EXPIRED_CLOSE_REASON,
+                new Error(
+                  `Fail-closed: ${activeExpiry.target === "host" ? "Host" : "Device"} certificate expired at ${activeExpiry.expiresAt}.`,
+                ),
+              );
+              return;
+            }
+
             const hostEpoch = options.getHostEpoch();
-            const streamId = `${activeHost.hostId}:${hostEpoch}`;
+            const streamId = `${currentHost.hostId}:${hostEpoch}`;
             const init = await crypto.tunnelInitiatorNew({
-              remote_cert_json: activeHost.remoteCertJson,
+              remote_cert_json: currentHost.remoteCertJson,
               revocations_json: JSON.stringify(revocations),
               min_revocation_version: revocations.version,
               now_sec: Math.floor(now() / 1000),
@@ -486,7 +541,7 @@ export function createNoiseRelayTransport(
 
             tunnelSessionId = init.session_id;
             activeStreamId = streamId;
-            activeHostId = activeHost.hostId;
+            activeHostId = currentHost.hostId;
             tunnelReady = false;
 
             const initPayload: Record<string, unknown> = {
@@ -494,16 +549,20 @@ export function createNoiseRelayTransport(
               type: "noise_ik_init",
               stream_id: streamId,
               from_device: deviceId,
-              to_devices: [activeHost.hostId],
+              to_devices: [currentHost.hostId],
               handshake_init_b64: init.handshake_init_b64,
             };
-            if (activeHost.deviceCertJson) {
-              initPayload.certificate_b64 = utf8ToBase64(activeHost.deviceCertJson);
+            if (currentHost.deviceCertJson) {
+              initPayload.certificate_b64 = utf8ToBase64(currentHost.deviceCertJson);
             }
             socket.send(JSON.stringify(initPayload));
           };
 
           void setupTunnel().catch((err) => {
+            if (isCertificateExpiredError(err)) {
+              failClosedClose(CERT_EXPIRED_CLOSE_CODE, CERT_EXPIRED_CLOSE_REASON, err);
+              return;
+            }
             failClosedClose(1011, "noise_ik_handshake_failed", err);
           });
         };
@@ -621,7 +680,10 @@ export function createNoiseRelayTransport(
           }
           if (!closed) {
             closed = true;
-            closeHandler?.({ code: ev.code, reason: ev.reason ?? "" });
+            // Never allow an untrusted remote close reason to spoof local certificate expiry.
+            const remoteReason =
+              ev.reason === CERT_EXPIRED_CLOSE_REASON ? "relay_closed" : (ev.reason ?? "");
+            closeHandler?.({ code: ev.code, reason: remoteReason });
           }
         };
       };
