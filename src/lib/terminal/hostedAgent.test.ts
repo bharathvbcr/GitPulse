@@ -561,4 +561,46 @@ describe("resolveTranscriptAnswer and fresh Antigravity signal-exit recovery", (
       }),
     ).toThrow("distinct");
   });
+
+  it("supports Codex resume with canonical UUID and CODEX_LAST_SENTINEL in conversationForStart", () => {
+    const record = { repoPath: "/work/repo", startDir: null, mode: "edit" as const, startedAt: 10 };
+    const storage = memory();
+    const store = createHostedAgentStore(storage);
+
+    const fresh = conversationForStart(store, {
+      attach: null,
+      resumeId: null,
+      args: undefined,
+      record,
+      provider: "codex",
+    });
+    expect(fresh).toEqual({ args: undefined, sessionId: null, resume: null });
+
+    const byUuid = conversationForStart(store, {
+      attach: null,
+      resumeId: ID.toUpperCase(),
+      args: undefined,
+      record,
+      provider: "codex",
+    });
+    expect(byUuid).toEqual({
+      args: undefined,
+      sessionId: ID,
+      resume: { session_id: ID.toUpperCase(), fork: false },
+    });
+    expect(store.get(ID)?.provider).toBe("codex");
+
+    const byLast = conversationForStart(store, {
+      attach: null,
+      resumeId: "__codex_last__",
+      args: undefined,
+      record,
+      provider: "codex",
+    });
+    expect(byLast).toEqual({
+      args: undefined,
+      sessionId: null,
+      resume: { session_id: "__codex_last__", fork: false },
+    });
+  });
 });

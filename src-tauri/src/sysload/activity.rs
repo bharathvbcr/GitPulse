@@ -170,6 +170,11 @@ pub fn park_blocker(
     let provider = match kind {
         AgentKind::Claude => "claude",
         AgentKind::Antigravity => "agy",
+        AgentKind::Codex => {
+            return Some(
+                "Codex idle parking is not yet enabled because Codex does not report waiting state (crash recovery is supported)".into(),
+            )
+        }
         _ => {
             return Some(format!(
                 "{} sessions cannot be resumed from Waylode",

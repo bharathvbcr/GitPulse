@@ -327,10 +327,25 @@ describe("a resumed conversation's tab", () => {
     }
   });
 
-  it("opens nothing for a launcher or session id Claude Code would refuse", () => {
+  it("opens a resumed tab for Codex with a UUID or __codex_last__ sentinel", () => {
+    const byUuid = openTab(initialState(), "codex", resume);
+    expect(byUuid.tabs.find((item) => item.id === byUuid.activeId)?.resume).toMatchObject(resume.resume);
+    const byLast = openTab(initialState(), "codex", {
+      runId: "run-last",
+      title: "Codex last",
+      resume: { sessionId: "__codex_last__", mode: "edit" as const },
+    });
+    expect(byLast.tabs.find((item) => item.id === byLast.activeId)?.resume).toMatchObject({
+      sessionId: "__codex_last__",
+      mode: "edit",
+    });
+  });
+
+  it("opens nothing for a launcher or session id the host would refuse", () => {
     const start = initialState();
-    expect(openTab(start, "codex", resume)).toBe(start);
+    expect(openTab(start, "grok", resume)).toBe(start);
     expect(openTab(start, "claude", { ...resume, resume: { sessionId: "run-1", mode: "edit" as const } })).toBe(start);
+    expect(openTab(start, "claude", { ...resume, resume: { sessionId: "__codex_last__", mode: "edit" as const } })).toBe(start);
   });
 });
 

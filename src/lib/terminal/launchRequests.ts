@@ -207,10 +207,10 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
             throw new Error("Forking a conversation requires Claude Code with a valid session UUID.");
           }
         } else if (
-          (launcher !== "claude" && launcher !== "agy")
+          (launcher !== "claude" && launcher !== "agy" && launcher !== "codex")
           || !isResumableSessionRef(options.resume.sessionId, launcher)
         ) {
-          throw new Error("Only a Claude Code or Antigravity conversation with a valid session id can be resumed.");
+          throw new Error("Only a Claude Code, Antigravity, or Codex conversation with a valid session id can be resumed.");
         }
       }
       // The one place every session start passes (palette, shortcuts, the pill,

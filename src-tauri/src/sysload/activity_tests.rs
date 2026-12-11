@@ -195,7 +195,7 @@ fn park_refuses_codex_and_observed_sessions() {
     let observed =
         park_blocker(AgentKind::Claude, None, Some(("claude", UUID)), Some("/w")).unwrap();
     assert!(observed.contains("did not launch"), "{observed}");
-    // Codex cannot be resumed from GitPulse, launched or not.
+    // Codex supports crash recovery, but idle parking is not yet enabled because Codex does not report waiting state.
     let codex = park_blocker(
         AgentKind::Codex,
         Some("term-1"),
@@ -203,7 +203,11 @@ fn park_refuses_codex_and_observed_sessions() {
         Some("/w"),
     )
     .unwrap();
-    assert!(codex.contains("cannot be resumed"), "{codex}");
+    assert!(
+        codex.contains("idle parking is not yet enabled") && codex.contains("waiting state"),
+        "{codex}"
+    );
+    assert!(!codex.contains("cannot be resumed"), "{codex}");
     // No conversation id, a malformed one, another agent's: not resumable.
     assert!(
         park_blocker(AgentKind::Claude, Some("term-1"), None, Some("/w"))

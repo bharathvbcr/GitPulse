@@ -921,6 +921,11 @@ pub(crate) fn is_canonical_uuid(id: &str) -> bool {
 /// [`resume`] into `agy --continue --add-dir <checkout>`.
 pub const AGY_CONTINUE_SENTINEL: &str = "__agy_continue__";
 
+/// Sentinel session id recorded when a single unambiguous Codex session in a
+/// working directory exited before a thread UUID could be resolved, resolved
+/// by [`resume`] into `codex resume --last`.
+pub const CODEX_LAST_SENTINEL: &str = "__codex_last__";
+
 /// The provider-specific flag pair that assigns a *fresh* conversation id
 /// ahead of launch (`claude --session-id <uuid>`).
 ///
@@ -961,8 +966,9 @@ pub const CLAUDE_FORK_VERIFIED_VERSION: &str = "2.1.325";
 /// The single Rust owner of resume CLI arguments beside [`policy`].
 ///
 /// Maps `(provider, session_id, checkout)` into the provider's documented
-/// resume flags (`claude --resume <uuid>`, `agy --conversation <uuid>`, or
-/// `agy --continue --add-dir <checkout>` for [`AGY_CONTINUE_SENTINEL`]).
+/// resume flags (`claude --resume <uuid>`, `agy --conversation <uuid>`,
+/// `agy --continue --add-dir <checkout>` for [`AGY_CONTINUE_SENTINEL`],
+/// `codex resume <uuid>`, or `codex resume --last` for [`CODEX_LAST_SENTINEL`]).
 /// Refuses unsupported providers and malformed ids instead of letting callers
 /// construct raw resume flags.
 pub fn resume(provider: &str, session_id: &str, checkout: &Path) -> Result<Vec<String>, String> {
@@ -993,6 +999,17 @@ pub fn resume(provider: &str, session_id: &str, checkout: &Path) -> Result<Vec<S
                 ));
             }
             Ok(vec!["--conversation".into(), sid.to_ascii_lowercase()])
+        }
+        "codex" => {
+            if sid == CODEX_LAST_SENTINEL {
+                return Ok(vec!["resume".into(), "--last".into()]);
+            }
+            if !is_canonical_uuid(sid) {
+                return Err(format!(
+                    "Codex resume requires a canonical session UUID, got {sid:?}."
+                ));
+            }
+            Ok(vec!["resume".into(), sid.to_ascii_lowercase()])
         }
         _ => Err(format!(
             "Provider {provider:?} does not support resuming conversations from Waylode."
@@ -4092,10 +4109,80 @@ mod hook_launch_tests {
             super::resume("agy", super::AGY_CONTINUE_SENTINEL, repo).unwrap(),
             vec!["--continue", "--add-dir", "/tmp/repo"]
         );
-        assert!(super::resume("codex", SID, repo).is_err());
+        assert_eq!(
+            super::resume("codex", SID, repo).unwrap(),
+            vec!["resume", SID]
+        );
+        assert_eq!(
+            super::resume("codex", super::CODEX_LAST_SENTINEL, repo).unwrap(),
+            vec!["resume", "--last"]
+        );
+        assert!(super::resume("codex", "not-a-uuid", repo).is_err());
+        assert!(super::resume("codex", super::AGY_CONTINUE_SENTINEL, repo).is_err());
         assert!(super::resume("grok", SID, repo).is_err());
         assert!(super::resume("", SID, repo).is_err());
         assert!(super::resume("claude", "not-a-uuid", repo).is_err());
+
+        // Codex interactive_args places global policy & launch flags before `resume <id>` and `-- <prompt>`.
+        let codex_argv = super::interactive_args(
+            Some("codex"),
+            Some("edit"),
+            false,
+            &LaunchOptions {
+                notify: true,
+                setting_sources: None,
+                model: None,
+                hook: None,
+            },
+            repo,
+            Some(SID),
+            None,
+            false,
+            Some(vec!["--".into(), "continue task".into()]),
+        )
+        .unwrap()
+        .unwrap();
+        let resume_pos = codex_argv.iter().position(|a| a == "resume").unwrap();
+        assert!(codex_argv.starts_with(&[
+            "--sandbox".to_owned(),
+            "workspace-write".to_owned(),
+            "--ask-for-approval".to_owned(),
+            "on-request".to_owned(),
+        ]));
+        assert_eq!(
+            &codex_argv[resume_pos..],
+            ["resume", SID, "--", "continue task"]
+        );
+
+        let codex_last_argv = super::interactive_args(
+            Some("codex"),
+            Some("ask"),
+            false,
+            &LaunchOptions {
+                notify: false,
+                setting_sources: None,
+                model: None,
+                hook: None,
+            },
+            repo,
+            Some(super::CODEX_LAST_SENTINEL),
+            None,
+            false,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            codex_last_argv,
+            vec![
+                "--sandbox",
+                "read-only",
+                "--ask-for-approval",
+                "on-request",
+                "resume",
+                "--last"
+            ]
+        );
 
         assert_eq!(
             super::session_id_args("claude", SID).unwrap(),

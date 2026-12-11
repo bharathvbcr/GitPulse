@@ -83,8 +83,19 @@ describe("resumed conversations in the task terminal queue", () => {
     expect(get(taskTerminalRequests)).toEqual([]);
   });
 
-  it("refuses a resume Claude Code could not act on", () => {
-    for (const [provider, sessionId] of [["codex", SESSION], ["claude", "run-1"], ["claude", `${SESSION}x`], ["claude", ""]] as const) {
+  it("enqueues Codex resumes for UUIDs and __codex_last__", () => {
+    enqueueTaskTerminal({ runId: "c1", repoPath: "/one", provider: "codex", title: "Codex", resume: { sessionId: SESSION, mode: "edit" } });
+    enqueueTaskTerminal({ runId: "c2", repoPath: "/one", provider: "codex", title: "Codex last", resume: { sessionId: "__codex_last__", mode: "edit" } });
+    expect(get(taskTerminalRequests).map((r) => [r.provider, r.resume?.sessionId])).toEqual([
+      ["codex", SESSION],
+      ["codex", "__codex_last__"],
+    ]);
+    for (const req of get(taskTerminalRequests)) consumeTaskTerminalRequest(req);
+    expect(get(taskTerminalRequests)).toEqual([]);
+  });
+
+  it("refuses a resume the host could not act on", () => {
+    for (const [provider, sessionId] of [["grok", SESSION], ["claude", "run-1"], ["claude", `${SESSION}x`], ["claude", ""], ["claude", "__codex_last__"]] as const) {
       expect(() => enqueueTaskTerminal({ runId: "a", repoPath: "/one", provider, title: "First", resume: { sessionId, mode: "edit" } })).toThrow(/resumed/);
     }
     expect(get(taskTerminalRequests)).toEqual([]);

@@ -30,6 +30,7 @@ export {
   endedFromOutside,
   settleConversation,
   AGY_CONTINUE_SENTINEL,
+  CODEX_LAST_SENTINEL,
   type TranscriptCheckAnswer,
   resolveTranscriptAnswer,
   unindexedExitOffer,
