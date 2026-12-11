@@ -37,7 +37,7 @@ function makeStore(extra: (cmd: string, args?: Record<string, unknown>) => unkno
       default: return extra(cmd, args) as never;
     }
   };
-  const filter = writable<FilterState>({ searchQuery: "", selectedBranch: null });
+  const filter = writable<Pick<FilterState, "searchQuery" | "selectedBranch">>({ searchQuery: "", selectedBranch: null });
   const store = createRepoStore({
     invoke, storage: memoryStorage(), caseInsensitive: true,
     graph: { showRepo: () => {}, loadGraph: async () => {}, evict: () => {} },

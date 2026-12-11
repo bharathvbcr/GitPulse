@@ -27,7 +27,7 @@ function deferred<T>() {
 const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
 function makeFilter() {
-  const store = writable<FilterState>({ searchQuery: "", selectedBranch: null });
+  const store = writable<Pick<FilterState, "searchQuery" | "selectedBranch">>({ searchQuery: "", selectedBranch: null });
   return {
     subscribe: store.subscribe,
     setSearch: (query: string) => store.update((s) => ({ ...s, searchQuery: query })),

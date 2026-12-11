@@ -117,8 +117,8 @@ describe("PulseView export card wiring", () => {
 });
 
 describe("PulseHeatmap click-to-filter", () => {
-  it("writes a date: prefix the Graph filter actually understands", () => {
-    expect(heatmap).toContain("date:${day.date}");
+  it("sets a structured single-day date range on filterStore and switches to history", () => {
+    expect(heatmap).toContain("filterStore.setDateRange(day.date, day.date)");
     expect(heatmap).toContain('repoStore.setActiveTab("history")');
   });
 

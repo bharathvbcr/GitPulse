@@ -54,7 +54,7 @@ function makeInvoke(overrides: Partial<Record<string, InvokeFn>> = {}): InvokeFn
 }
 
 function makeStore(invoke: InvokeFn = makeInvoke()) {
-  const filter = writable<FilterState>({ searchQuery: "", selectedBranch: null });
+  const filter = writable<Pick<FilterState, "searchQuery" | "selectedBranch">>({ searchQuery: "", selectedBranch: null });
   return createRepoStore({
     invoke,
     storage: memoryStorage(),

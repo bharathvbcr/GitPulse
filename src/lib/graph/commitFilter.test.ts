@@ -154,6 +154,11 @@ describe("commitFilter validation and canonicalization", () => {
 
     const loads: ScheduledLoad[] = [];
     let pending: (() => void) | null = null;
+    const runPending = () => {
+      const fn = pending;
+      pending = null;
+      fn?.();
+    };
     const scheduler = createGraphFetchScheduler({
       load: (req) => loads.push(req),
       setTimeoutFn: (fn) => {
@@ -166,7 +171,7 @@ describe("commitFilter validation and canonicalization", () => {
     });
 
     scheduler.sync({ path: "/repo", query: "", revision: null, filter: filterA });
-    pending?.();
+    runPending();
     expect(loads).toHaveLength(1);
     expect(loads[0]?.filter).toEqual(filterA);
 
@@ -177,7 +182,7 @@ describe("commitFilter validation and canonicalization", () => {
     // Changed topology re-arms and fires with new filter.
     scheduler.sync({ path: "/repo", query: "", revision: null, filter: filterB });
     expect(scheduler.armed).toBe(true);
-    pending?.();
+    runPending();
     expect(loads).toHaveLength(2);
     expect(loads[1]?.filter).toEqual(filterB);
   });
