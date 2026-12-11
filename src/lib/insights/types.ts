@@ -3,6 +3,14 @@
  */
 
 import type { CodeintelStatus } from "../codeintel/types";
+import type {
+  CoverageArtifact,
+  CoverageFamilyStatus,
+  CoverageLanguageSplit,
+  CoverageScanLimit,
+  CoverageTotals,
+  FileCoverageSummary,
+} from "../coverage/types";
 import type { Freshness, LedgerStatus } from "../ledger/types";
 import type { RepoOperation } from "../repos/operation";
 
@@ -256,6 +264,24 @@ export interface CollisionRisk {
 }
 
 /**
+ * Compact repository-level test coverage summary for MCP resource reads and
+ * opt-in `InsightsSnapshot.coverage` (Rust `CoverageFacet`).
+ */
+export interface CoverageFacet {
+  ok: boolean;
+  /** Non-empty when scanning could not run (e.g. `REPOSITORY_TRUST_REQUIRED`). Omitted when empty. */
+  error?: string;
+  /** Repository-wide totals; omitted when `ok` is false. */
+  overall?: CoverageTotals;
+  languages: CoverageLanguageSplit[];
+  artifacts: CoverageArtifact[];
+  families: CoverageFamilyStatus[];
+  files: FileCoverageSummary[];
+  truncated: boolean;
+  limit_notices: CoverageScanLimit[];
+}
+
+/**
  * Milliseconds spent in each stage of one snapshot (Rust `StageTimings`). A
  * stage that did not run in this process is absent, never 0.
  */
@@ -274,6 +300,8 @@ export interface StageTimings {
   derive?: number;
   ledger?: number;
   codeintel?: number;
+  /** Opt-in repository coverage scan (only when `include_coverage: true`). */
+  coverage?: number;
 }
 
 export interface InsightsSnapshot {
@@ -293,6 +321,8 @@ export interface InsightsSnapshot {
   collisions: CollisionRisk;
   ledger: LedgerStatus;
   codeintel: CodeintelStatus;
+  /** Opt-in repository test coverage summary, populated only when `include_coverage: true`. */
+  coverage?: CoverageFacet;
 }
 
 export interface ChangedFile {
