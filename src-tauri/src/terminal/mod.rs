@@ -5520,6 +5520,8 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 }
             }
         }
+        #[cfg(not(unix))]
+        let _ = provider;
     }
     if let Some(observer) = &observer {
         observer.before_spawn(&session_id)?;
