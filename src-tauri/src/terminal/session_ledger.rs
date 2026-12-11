@@ -1960,13 +1960,13 @@ impl SessionLedger {
             .iter()
             .filter(|o| o.end_state == SessionEndState::Unreadable)
             .count();
-        let view = SessionLedgerView {
+
+        SessionLedgerView {
             offers,
             reopenable_count,
             unreadable_count,
             reconcile_pending: self.reconcile_pending(),
-        };
-        view
+        }
     }
 
     #[cfg(test)]

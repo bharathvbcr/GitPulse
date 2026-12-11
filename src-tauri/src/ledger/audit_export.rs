@@ -284,8 +284,7 @@ fn format_ocsf(events: &[RedactedAuditEvent]) -> Result<String, CommandError> {
 fn cef_escape_header(raw: &str) -> String {
     raw.replace('\\', "\\\\")
         .replace('|', "\\|")
-        .replace('\n', " ")
-        .replace('\r', " ")
+        .replace(['\n', '\r'], " ")
 }
 
 fn cef_escape_ext(raw: &str) -> String {

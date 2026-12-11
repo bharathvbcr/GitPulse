@@ -500,6 +500,15 @@ pub struct TickReport {
     pub unusable: Option<String>,
 }
 
+/// Where an agent-socket failover may look: the leased candidates, the live
+/// inherited agent, and the directory holding the stable socket link.
+#[derive(Debug, Clone, Copy)]
+pub struct AuthSockSources<'a> {
+    pub candidates: &'a [AuthSockCandidate],
+    pub inherited_sock: Option<&'a Path>,
+    pub link_dir: &'a Path,
+}
+
 /// What the later provisioning lane asks about a runner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Activity {
@@ -740,17 +749,22 @@ impl RunnerService {
     }
 
     /// Marks `failed_lease_id` unhealthy for `runner_id` and fails over to the
-    /// next healthy agent socket lease (or live inherited agent).
+    /// next healthy agent socket lease (or live inherited agent) among
+    /// `sources`, under the same opt-in and repository-trust policy as
+    /// [`Self::resolve_auth_sock`].
     pub fn failover_auth_sock(
         &self,
         runner_id: &str,
         repo_path: &Path,
         opt_in: bool,
         failed_lease_id: &str,
-        candidates: &[AuthSockCandidate],
-        inherited_sock: Option<&Path>,
-        link_dir: &Path,
+        sources: AuthSockSources<'_>,
     ) -> Result<AuthSockOutcome, RunnerRefusal> {
+        let AuthSockSources {
+            candidates,
+            inherited_sock,
+            link_dir,
+        } = sources;
         let policy = if opt_in {
             let repo_trusted = crate::repository_trust::require(repo_path).is_ok();
             AuthSockPolicy::opt_in(repo_trusted)

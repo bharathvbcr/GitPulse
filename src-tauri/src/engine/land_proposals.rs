@@ -2130,13 +2130,17 @@ pub(crate) fn inspect_merge_conflicts_quarantined_with_blobs(
     })
 }
 
+/// Per requested path: the tree entry's mode and the blob's bytes, each absent
+/// when the path or its blob is not in the quarantined tree.
+type QuarantinedBlobs = HashMap<String, (Option<String>, Option<Vec<u8>>)>;
+
 fn read_blobs_from_quarantined_tree_batch(
     repo: &Path,
     quarantine: &ObjectQuarantine,
     alternates: &OsStr,
     tree_oid: &str,
     rel_paths: &[&str],
-) -> Result<HashMap<String, (Option<String>, Option<Vec<u8>>)>, CommandError> {
+) -> Result<QuarantinedBlobs, CommandError> {
     struct QuarantinedTreeEntry {
         mode: String,
         blob_oid: Option<(String, usize)>,

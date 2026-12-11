@@ -260,8 +260,11 @@ pub struct TransportStream {
 #[derive(Clone, Default)]
 pub struct TunnelObservers {
     pub on_rx_bytes: Option<Arc<dyn Fn(u64) + Send + Sync>>,
-    pub on_disconnect: Option<Arc<dyn Fn(&TunnelError, Option<&str>) + Send + Sync>>,
+    pub on_disconnect: Option<DisconnectObserver>,
 }
+
+/// Called with the classified disconnect and the transport's stderr tail.
+pub type DisconnectObserver = Arc<dyn Fn(&TunnelError, Option<&str>) + Send + Sync>;
 
 /// Pluggable transport factory so production uses strict SSH while tests can
 /// inject deterministic in-process pipes/mocks.

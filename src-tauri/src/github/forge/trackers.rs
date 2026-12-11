@@ -599,11 +599,14 @@ struct JiraIssueRaw {
     fields: JiraFields,
 }
 
+/// One Jira search page: `(issues, total_count, has_more, next_cursor)`.
+pub type JiraSearchPage = (Vec<TrackerIssue>, Option<u64>, bool, Option<String>);
+
 /// Parses a Jira REST v3 search response into `(issues, total_count, has_more, next_cursor)`.
 pub fn parse_jira_search_page(
     bytes: &[u8],
     site_base_url: &str,
-) -> Result<(Vec<TrackerIssue>, Option<u64>, bool, Option<String>), CommandError> {
+) -> Result<JiraSearchPage, CommandError> {
     let parsed: JiraSearchResp = serde_json::from_slice(bytes)
         .map_err(|e| CommandError::from(format!("Invalid Jira REST v3 JSON: {e}")))?;
     let base = site_base_url.trim_end_matches('/');

@@ -1958,7 +1958,8 @@ mod unix {
     #[derive(Debug)]
     pub enum LaunchAcquired {
         Granted {
-            grant: Grant,
+            /// Boxed: the grant dwarfs the other variants.
+            grant: Box<Grant>,
             waited: Duration,
             capacity: LeaseCapacity,
             overridden: bool,
@@ -2043,7 +2044,7 @@ mod unix {
                         if after.occupied() < cap.slots as usize {
                             ticket.withdraw();
                             return Ok(LaunchAcquired::Granted {
-                                grant,
+                                grant: Box::new(grant),
                                 waited,
                                 capacity: cap,
                                 overridden,

@@ -153,8 +153,12 @@ pub struct ManviSingleUseGrant {
 /// Outcome of submitting a mobile decision to [`ManviTicketBridge`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ManviDecisionOutcome {
-    Granted(ManviSingleUseGrant),
-    Denied { ticket_id: String, interrupt: bool },
+    /// Boxed: a grant is an order of magnitude larger than a denial.
+    Granted(Box<ManviSingleUseGrant>),
+    Denied {
+        ticket_id: String,
+        interrupt: bool,
+    },
 }
 
 /// Structured audit log record for Enterprise `audit_export`.
@@ -617,7 +621,7 @@ impl ManviTicketBridge {
                     &ticket.action_sha256,
                     "allow_once",
                 );
-                Ok(ManviDecisionOutcome::Granted(grant))
+                Ok(ManviDecisionOutcome::Granted(Box::new(grant)))
             }
             ApprovalDecisionKind::Deny => {
                 self.record_audit(

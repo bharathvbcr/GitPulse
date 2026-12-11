@@ -666,7 +666,7 @@ fn index_disk_file(path: &Path, compute_base: bool) -> Result<IndexedStats, Comm
         lone_cr += 1;
     }
 
-    let eol = (!is_binary).then(|| match (lf, crlf, lone_cr) {
+    let eol = (!is_binary).then_some(match (lf, crlf, lone_cr) {
         (_, 0, 0) => LineEnding::Lf,
         (0, _, 0) => LineEnding::Crlf,
         _ => LineEnding::Mixed,

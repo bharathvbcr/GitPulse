@@ -1823,8 +1823,8 @@ fn build_context_bundle_graphql_query(
     )
 }
 
-fn extract_graphql_connection<'a>(
-    stdout: &'a [u8],
+fn extract_graphql_connection(
+    stdout: &[u8],
     section: &str,
 ) -> Result<(Option<Value>, Vec<String>), String> {
     let envelope: GqlEnvelope = serde_json::from_slice(stdout)
@@ -7062,7 +7062,7 @@ fn fetch_graphql_context_bundle(remote: &GitHubRepoRef) -> GraphQlContextBundle 
     );
     match capture_gh_graphql(remote, &query, Duration::from_secs(45)) {
         Ok(out) if out.success => match parse_graphql_context_bundle(&out.stdout, &base_url) {
-            Ok(bundle) => return bundle,
+            Ok(bundle) => bundle,
             Err(msg) if is_ghes_field_error(&msg) => {
                 let compat_query = build_context_bundle_graphql_query(
                     PR_DISPLAY_LIMIT,
@@ -7085,19 +7085,17 @@ fn fetch_graphql_context_bundle(remote: &GitHubRepoRef) -> GraphQlContextBundle 
                         }
                     }
                 }
-                return GraphQlContextBundle {
+                GraphQlContextBundle {
                     prs: Err(CommandError::from(format_graphql_cursor_warning(&msg))),
                     issues: Err(CommandError::from(format_graphql_cursor_warning(&msg))),
                     releases: Err(CommandError::from(format_graphql_cursor_warning(&msg))),
-                };
+                }
             }
-            Err(msg) => {
-                return GraphQlContextBundle {
-                    prs: Err(CommandError::from(msg.clone())),
-                    issues: Err(CommandError::from(msg.clone())),
-                    releases: Err(CommandError::from(msg)),
-                };
-            }
+            Err(msg) => GraphQlContextBundle {
+                prs: Err(CommandError::from(msg.clone())),
+                issues: Err(CommandError::from(msg.clone())),
+                releases: Err(CommandError::from(msg)),
+            },
         },
         Ok(out) => {
             let msg = gh_api_error_message(&out);

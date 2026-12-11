@@ -29,6 +29,11 @@ use std::time::Duration;
 
 type HitMap = BTreeMap<usize, u64>;
 type FileHitMaps = HashMap<String, HitMap>;
+/// A scan's report with its merged live and stale per-file hit maps.
+type ScannedFileHits = (Arc<CoverageReport>, Arc<FileHitMaps>, Arc<FileHitMaps>);
+/// [`partition_stale_and_out_of_range`]'s live hits, stale hits, stale file
+/// count, dropped past-EOF line count and the artifact's mtime in ms.
+type PartitionedLineHits = (FileHitMaps, FileHitMaps, usize, usize, Option<u64>);
 
 /// File-level branch and function totals carried alongside [`FileHitMaps`]
 /// without storing per-line branch maps inside [`HitMap`].
@@ -1100,7 +1105,7 @@ impl CoverageScanner {
     fn scan_file_hits_with_limits(
         repo_path: &str,
         limits: ScanLimits,
-    ) -> Result<(Arc<CoverageReport>, Arc<FileHitMaps>, Arc<FileHitMaps>), CommandError> {
+    ) -> Result<ScannedFileHits, CommandError> {
         let core = Self::scan_core_with_limits(repo_path, limits)?;
         Ok((core.report, core.maps, core.stale_maps))
     }
@@ -7838,13 +7843,7 @@ fn partition_stale_and_out_of_range(
     artifact_rel: &str,
     map: HashMap<String, BTreeMap<usize, u64>>,
     checks: &mut SourceChecks,
-) -> (
-    HashMap<String, BTreeMap<usize, u64>>,
-    HashMap<String, BTreeMap<usize, u64>>,
-    usize,
-    usize,
-    Option<u64>,
-) {
+) -> PartitionedLineHits {
     let report_mtime = std::fs::metadata(repo.join(artifact_rel))
         .and_then(|m| m.modified())
         .ok();

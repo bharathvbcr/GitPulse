@@ -797,7 +797,7 @@ fn score_signals(item: &BoardItem, unblocks: i64, now: i64) -> Vec<SuggestSignal
 
 fn suggest_reason(signals: &[SuggestSignal]) -> String {
     let mut sorted = signals.to_vec();
-    sorted.sort_by(|a, b| b.points.cmp(&a.points));
+    sorted.sort_by_key(|s| std::cmp::Reverse(s.points));
     let parts: Vec<&str> = sorted
         .iter()
         .filter(|s| s.points > 0)

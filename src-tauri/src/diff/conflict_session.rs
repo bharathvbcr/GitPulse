@@ -1200,7 +1200,7 @@ fn batch_check_attrs(
     }
 
     let mut result: HashMap<String, HashMap<String, String>> = HashMap::with_capacity(paths.len());
-    for triple in fields[..expected_triples * 3].chunks_exact(3) {
+    for triple in fields[..expected_triples * 3].as_chunks::<3>().0 {
         let path = std::str::from_utf8(triple[0])
             .map_err(|e| format!("Invalid UTF-8 in check-attr path: {e}"))?;
         let attr = std::str::from_utf8(triple[1])
