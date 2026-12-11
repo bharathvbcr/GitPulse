@@ -3821,11 +3821,19 @@ fn indexed_link_commits_20k_rows_256_commits_meets_latency_budget() {
     let (_dir, repo) = repo_dir();
     let commits = seed_20k_ledger_256_commits(&repo, t0());
 
-    let started = std::time::Instant::now();
+    let baseline_started = std::time::Instant::now();
+    let baseline = link_commits_linear_reference(&repo, &commits);
+    let baseline_elapsed = baseline_started.elapsed();
+
+    let indexed_started = std::time::Instant::now();
     let linked = link_commits(&repo, &commits);
-    let elapsed = started.elapsed();
+    let indexed_elapsed = indexed_started.elapsed();
 
     assert_eq!(linked.len(), LINK_MAX_COMMITS);
+    assert_eq!(
+        linked, baseline,
+        "indexed link_commits must match linear baseline on 20k ledger"
+    );
     for commit in &commits {
         let link = &linked[commit];
         assert_eq!(
@@ -3834,10 +3842,10 @@ fn indexed_link_commits_20k_rows_256_commits_meets_latency_budget() {
             "commit {commit} should be inferred: {link:?}"
         );
     }
-    // Unindexed baseline takes multiple seconds even in release and tens of seconds in debug;
-    // the indexed matcher completes well under 5 seconds even under heavy debug CI load.
+    // Relative budget avoids absolute wall-clock flakes on slow or loaded CI
+    // runners while still catching regressions back toward linear scanning.
     assert!(
-        elapsed < std::time::Duration::from_secs(5),
-        "indexed link_commits over 20k rows / 256 commits took {elapsed:?}, exceeding 5s budget"
+        indexed_elapsed.saturating_mul(2) < baseline_elapsed,
+        "indexed link_commits ({indexed_elapsed:?}) should be at least 2x faster than linear baseline ({baseline_elapsed:?})"
     );
 }

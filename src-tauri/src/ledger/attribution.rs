@@ -895,23 +895,111 @@ struct TimedReflog {
     parsed: ParsedReflog,
 }
 
-/// An untimed origin reflog row that may render a command's interval unordered.
-struct UntimedOriginReflog {
-    id: i64,
-    after_ref: Option<String>,
-    verb_bit: u8,
-    append_ms: u64,
+/// Whether a bucket of untimed origin rows with unparseable `ts_utc` contains
+/// an entry whose `after_ref` differs from a queried commit SHA.
+#[derive(Default)]
+enum UnparseableRefs {
+    #[default]
+    None,
+    /// Every unparseable untimed origin in this bucket has this exact `after_ref`.
+    OnlySha(String),
+    /// At least one has `after_ref == None`, or at least two have distinct SHAs.
+    Any,
 }
 
-/// Per-worktree indexed reflog rows for `O(log R + R_window)` interval queries.
+impl UnparseableRefs {
+    fn record(&mut self, after_ref: Option<&str>) {
+        match (&*self, after_ref) {
+            (Self::Any, _) => {}
+            (_, None) => *self = Self::Any,
+            (Self::None, Some(sha)) => *self = Self::OnlySha(sha.to_owned()),
+            (Self::OnlySha(cur), Some(sha)) if cur == sha => {}
+            (Self::OnlySha(_), Some(_)) => *self = Self::Any,
+        }
+    }
+
+    fn matches_other_than(&self, sha: &str) -> bool {
+        match self {
+            Self::None => false,
+            Self::OnlySha(cur) => cur != sha,
+            Self::Any => true,
+        }
+    }
+}
+
+/// `O(1)` summary of untimed origin reflog rows in a bucket, answering whether
+/// any untimed origin with `after_ref != Some(sha)` could fall at or after
+/// `earliest` (either via unparseable `ts_utc` or parsed `append_ms >= earliest`).
+#[derive(Default)]
+struct UntimedOriginSummary {
+    unparseable: UnparseableRefs,
+    /// Maximum parsed `append_ms` among untimed origins with `after_ref == None`.
+    max_none_append_ms: Option<u64>,
+    /// Highest `(append_ms, after_ref)` among untimed origins with `after_ref == Some(_)`.
+    top1: Option<(u64, String)>,
+    /// Highest `(append_ms, after_ref)` among untimed origins with `after_ref` distinct from `top1`.
+    top2: Option<(u64, String)>,
+}
+
+impl UntimedOriginSummary {
+    fn record(&mut self, append_ms: Option<u64>, after_ref: Option<&str>) {
+        let Some(ms) = append_ms else {
+            self.unparseable.record(after_ref);
+            return;
+        };
+        let Some(sha) = after_ref else {
+            self.max_none_append_ms = Some(self.max_none_append_ms.map_or(ms, |cur| cur.max(ms)));
+            return;
+        };
+        match &mut self.top1 {
+            None => {
+                self.top1 = Some((ms, sha.to_owned()));
+            }
+            Some((m1, s1)) if s1 == sha => {
+                if ms > *m1 {
+                    *m1 = ms;
+                }
+            }
+            Some((m1, _)) if ms > *m1 => {
+                self.top2 = self.top1.replace((ms, sha.to_owned()));
+            }
+            Some(_) => {
+                let replace = match &self.top2 {
+                    None => true,
+                    Some((m2, _)) => ms > *m2,
+                };
+                if replace {
+                    self.top2 = Some((ms, sha.to_owned()));
+                }
+            }
+        }
+    }
+
+    fn has_other_than(&self, sha: &str, earliest: u64) -> bool {
+        if self.unparseable.matches_other_than(sha) {
+            return true;
+        }
+        if self.max_none_append_ms.is_some_and(|ms| ms >= earliest) {
+            return true;
+        }
+        match &self.top1 {
+            None => false,
+            Some((ms, s)) if s != sha => *ms >= earliest,
+            Some(_) => self.top2.as_ref().is_some_and(|(ms, _)| *ms >= earliest),
+        }
+    }
+}
+
+/// Per-worktree indexed reflog rows for `O(log R + R_window)` interval queries
+/// and `O(1)` untimed origin checks.
 #[derive(Default)]
 struct WorktreeReflogs {
     /// Timed reflog rows where `is_origin || closes`, sorted by `(at_ms, id)`.
     timed: Vec<TimedReflog>,
-    /// Untimed origin reflog rows whose `ts_utc` failed to parse (always in-window).
-    untimed_origins_unparseable_ts: Vec<UntimedOriginReflog>,
-    /// Untimed origin reflog rows with parsed `append_ms`, sorted by `append_ms`.
-    untimed_origins_by_append: Vec<UntimedOriginReflog>,
+    /// Summary of all untimed origin reflog rows in this worktree (used when `shape.run`).
+    untimed_all: UntimedOriginSummary,
+    /// Per-verb summary of untimed origin reflog rows, indexed by [`VERBS`] position.
+    untimed_by_verb: [UntimedOriginSummary; VERBS.len()],
 }
 
 /// An eligible timed command row paired with its trusted event timestamp.
@@ -1003,29 +1091,20 @@ impl<'a> BatchIndex<'a> {
                 }
             } else if parsed.is_origin {
                 let bucket = wt_reflogs.entry(placed.worktree).or_default();
-                match ids::parse_event_time(&placed.row.ts_utc) {
-                    None => bucket
-                        .untimed_origins_unparseable_ts
-                        .push(UntimedOriginReflog {
-                            id: placed.row.id,
-                            after_ref: placed.row.after_ref,
-                            verb_bit: parsed.verb_bit,
-                            append_ms: 0,
-                        }),
-                    Some(append_ms) => bucket.untimed_origins_by_append.push(UntimedOriginReflog {
-                        id: placed.row.id,
-                        after_ref: placed.row.after_ref,
-                        verb_bit: parsed.verb_bit,
-                        append_ms,
-                    }),
+                let append_ms = ids::parse_event_time(&placed.row.ts_utc);
+                let after_ref = placed.row.after_ref.as_deref();
+                bucket.untimed_all.record(append_ms, after_ref);
+                if parsed.verb_bit != 0 {
+                    let verb_idx = parsed.verb_bit.trailing_zeros() as usize;
+                    if let Some(slot) = bucket.untimed_by_verb.get_mut(verb_idx) {
+                        slot.record(append_ms, after_ref);
+                    }
                 }
             }
         }
 
         for wt in wt_reflogs.values_mut() {
             wt.timed.sort_unstable_by_key(|r| (r.at_ms, r.id));
-            wt.untimed_origins_by_append
-                .sort_unstable_by_key(|r| r.append_ms);
         }
 
         let mut wt_commands: HashMap<String, WorktreeCommands> = HashMap::new();
@@ -1159,25 +1238,17 @@ fn between(
         }
     }
     // Neither `Spent` nor `Contested` triggered; check untimed origin rows
-    // that could fall inside the window.
-    for other in &wt.untimed_origins_unparseable_ts {
-        if other.id == entry.id || other.after_ref.as_deref() == Some(sha) {
-            continue;
-        }
-        if shape.run || shape.writes_bit(other.verb_bit) {
-            return Between::Unordered;
-        }
-    }
+    // that could fall inside the window in O(1).
     let earliest = at.saturating_sub(LINK_WINDOW_MS);
-    let u_lo = wt
-        .untimed_origins_by_append
-        .partition_point(|r| r.append_ms < earliest);
-    for other in &wt.untimed_origins_by_append[u_lo..] {
-        if other.id == entry.id || other.after_ref.as_deref() == Some(sha) {
-            continue;
-        }
-        if shape.run || shape.writes_bit(other.verb_bit) {
+    if shape.run {
+        if wt.untimed_all.has_other_than(sha, earliest) {
             return Between::Unordered;
+        }
+    } else {
+        for (idx, summary) in wt.untimed_by_verb.iter().enumerate() {
+            if shape.writes_bit(1 << idx) && summary.has_other_than(sha, earliest) {
+                return Between::Unordered;
+            }
         }
     }
     Between::Clear
