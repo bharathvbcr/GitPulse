@@ -213,7 +213,7 @@ export function parentFolderOf(preview: TrustPreview): string | null {
  * else, including an inspection that could not run, offers nothing; a choice
  * the backend would refuse is not shown.
  */
-async function folderOffer(preview: TrustPreview, invokeFn: InvokeFn): Promise<FolderPreview | null> {
+export async function folderOffer(preview: TrustPreview, invokeFn: InvokeFn): Promise<FolderPreview | null> {
   const parent = parentFolderOf(preview);
   if (!parent) return null;
   try {

@@ -170,6 +170,8 @@
   const loadCommandPalette = () => import("./lib/components/CommandPalette.svelte");
   const loadDiagnosticsModal = () => import("./lib/components/DiagnosticsModal.svelte");
   const loadBranchCleanupModal = () => import("./lib/components/BranchCleanupModal.svelte");
+  const loadWorkspaceImportModal = () => import("./lib/components/settings/WorkspaceImportModal.svelte");
+  const loadTrustedFoldersModal = () => import("./lib/components/TrustedFoldersModal.svelte");
   // Opened from the first-run card, the tools panels and the palette, never
   // at startup; it renders nothing until `onboardingStore.wizard.open`.
   const loadSetupWizard = () => import("./lib/components/onboarding/SetupWizard.svelte");
@@ -181,6 +183,8 @@
     Download,
     Clock,
     Bug,
+    FolderGit2,
+    ShieldCheck,
   } from "@lucide/svelte";
   import {
     GRAPH_FETCH_DEBOUNCE_MS,
@@ -251,6 +255,8 @@
   let requestedSettingsSection = $state<SettingsSectionId | null>(null);
   let isShortcutsOpen = $state(false);
   let isDiagnosticsOpen = $state(false);
+  let isWorkspaceImportOpen = $state(false);
+  let isTrustedFoldersOpen = $state(false);
 
   // The one route to a page of the project's GitHub site: the Help menu and the
   // Diagnostics modal's "Report an issue" both come through here.
@@ -272,6 +278,8 @@
   let diagnosticsMounted = $state(false);
   let branchCleanupMounted = $state(false);
   let setupWizardMounted = $state(false);
+  let workspaceImportMounted = $state(false);
+  let trustedFoldersMounted = $state(false);
   // The palette owns ⌘K itself, so App has to arm it before the first press
   // can reach it; see the global keydown handler.
   let paletteMounted = $state(false);
@@ -280,6 +288,8 @@
   function openCloneDialog() { isCloneModalOpen = true; }
   function openRebaseDialog() { isRebaseModalOpen = true; }
   function openBranchCleanupDialog() { isBranchCleanupOpen = true; }
+  function openWorkspaceImportDialog() { isWorkspaceImportOpen = true; }
+  function openTrustedFoldersDialog() { isTrustedFoldersOpen = true; }
 
   /** Arms the palette chunk and asks it to open once it is there. */
   function openCommandPalette() {
@@ -302,6 +312,8 @@
     if (isShortcutsOpen) shortcutsMounted = true;
     if (isDiagnosticsOpen) diagnosticsMounted = true;
     if (isBranchCleanupOpen) branchCleanupMounted = true;
+    if (isWorkspaceImportOpen) workspaceImportMounted = true;
+    if (isTrustedFoldersOpen) trustedFoldersMounted = true;
     if ($setupWizard.open) setupWizardMounted = true;
   });
   let dropActive = $state(false);
@@ -1892,18 +1904,42 @@
           <p class="text-xs text-textMuted mt-1">High-performance, native Git client built with Rust & Svelte</p>
         </div>
 
-        <div class="w-full flex gap-3">
-          <button
-            onclick={() => repoStore.pickAndOpenRepo()}
-            class="gp-btn-primary flex-1 py-2.5! px-4! text-xs!"
-          >
-            <FolderOpen size={15} />
-            <span>Open repository</span>
-          </button>
-          <button onclick={openCloneDialog} class="gp-btn flex-1 py-2.5! px-4!">
-            <Download size={15} />
-            <span>Clone repository</span>
-          </button>
+        <div class="w-full flex flex-col gap-2.5">
+          <div class="w-full flex gap-3">
+            <button
+              type="button"
+              onclick={() => repoStore.pickAndOpenRepo()}
+              class="gp-btn-primary flex-1 py-2.5! px-4! text-xs!"
+            >
+              <FolderOpen size={15} />
+              <span>Open repository</span>
+            </button>
+            <button type="button" onclick={openCloneDialog} class="gp-btn flex-1 py-2.5! px-4!">
+              <Download size={15} />
+              <span>Clone repository</span>
+            </button>
+          </div>
+          <div class="w-full flex gap-3">
+            <button
+              type="button"
+              onclick={openWorkspaceImportDialog}
+              class="gp-btn flex-1 py-2! px-3!"
+              data-testid="welcome-import-ide-btn"
+            >
+              <FolderGit2 size={14} />
+              <span>Import from IDE</span>
+            </button>
+            <button
+              type="button"
+              onclick={openTrustedFoldersDialog}
+              class="gp-btn flex-1 py-2! px-3!"
+              title="Manage trusted folders"
+              data-testid="welcome-trusted-folders-btn"
+            >
+              <ShieldCheck size={14} />
+              <span>Trusted folders</span>
+            </button>
+          </div>
         </div>
 
         {#if $repoStore.recentRepos.length > 0}
@@ -2135,7 +2171,13 @@
       <LazyMount load={loadCloneModal} name="The clone dialog" props={{ isOpen: isCloneModalOpen, onClose: () => (isCloneModalOpen = false) }} />
     {/if}
     {#if settingsMounted}
-      <LazyMount load={loadSettingsModal} name="Settings" props={{ isOpen: isSettingsModalOpen, requestedSection: requestedSettingsSection, onClose: () => { isSettingsModalOpen = false; requestedSettingsSection = null; } }} />
+      <LazyMount load={loadSettingsModal} name="Settings" props={{ isOpen: isSettingsModalOpen, requestedSection: requestedSettingsSection, onClose: () => { isSettingsModalOpen = false; requestedSettingsSection = null; }, onOpenWorkspaceImporter: openWorkspaceImportDialog }} />
+    {/if}
+    {#if workspaceImportMounted}
+      <LazyMount load={loadWorkspaceImportModal} name="Workspace Importer" props={{ isOpen: isWorkspaceImportOpen, onClose: () => (isWorkspaceImportOpen = false) }} />
+    {/if}
+    {#if trustedFoldersMounted}
+      <LazyMount load={loadTrustedFoldersModal} name="Trusted folders" props={{ isOpen: isTrustedFoldersOpen, onClose: () => (isTrustedFoldersOpen = false) }} />
     {/if}
     {#if shortcutsMounted}
       <LazyMount load={loadShortcutsModal} name="The shortcuts sheet" props={{ isOpen: isShortcutsOpen, onClose: () => (isShortcutsOpen = false) }} />

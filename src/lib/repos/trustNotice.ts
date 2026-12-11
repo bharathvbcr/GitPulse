@@ -1,4 +1,5 @@
 import { isFullyTrusted, needsExtension, type TrustPreview } from "./repositoryTrust";
+import type { FolderPreview } from "./trustedFolders";
 
 /**
  * What the sidebar says about how far a repository's approval reaches:
@@ -40,4 +41,28 @@ export async function trustInertRepository(
   if (trusted === null) return false;
   await deps.rehydrate(trusted);
   return isFullyTrusted(await deps.inspect(repo));
+}
+
+/**
+ * Grants trust to an eligible parent folder of an inert repository via the
+ * backend's native confirmation dialog, then re-inspects and rehydrates the
+ * repository if the approval took effect.
+ */
+export async function trustInertParentFolder(
+  repo: string,
+  folder: Pick<FolderPreview, "path" | "identity">,
+  deps: {
+    grantFolder(path: string, expectedIdentity: string): Promise<boolean>;
+    rehydrate(path: string): Promise<void>;
+    inspect(path: string): Promise<TrustPreview>;
+    announceGranted(path: string): void;
+  },
+): Promise<boolean> {
+  const granted = await deps.grantFolder(folder.path, folder.identity);
+  if (!granted) return false;
+  const after = await deps.inspect(repo);
+  if (!isFullyTrusted(after)) return false;
+  await deps.rehydrate(after.path);
+  deps.announceGranted(after.path);
+  return true;
 }

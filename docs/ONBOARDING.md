@@ -30,7 +30,7 @@ anytime with **Later**, the close button, or `Escape`.
 | # | Chapter | Focus & interactive actions |
 | --- | --- | --- |
 | 1 | **Welcome** | Introduces the local-first workspace model ("Your work, in one place") and how optional steps work. |
-| 2 | **Repository & Trust** | Guides opening or cloning a repository with **Choose a repository** and reviewing **Trust and Open**. Canceling the picker keeps you on the step without claiming success. |
+| 2 | **Repository & Trust** | Guides opening, cloning, importing repositories from Cursor / VS Code / GitKraken, or managing **Trusted folders** from the welcome screen, and reviewing **Trust and Open**. Canceling the picker keeps you on the step without claiming success. |
 | 3 | **Five Views & 11 Lenses** | Interactive switcher for **Work** (`F10`), **Mavi** (`⌥⌘4` / `Ctrl+Shift+4`), **Code** (`⌥⌘1` / `Ctrl+Shift+1`), **History** (`⌥⌘2` / `Ctrl+Shift+2`), and **Insights** (`⌥⌘3` / `Ctrl+Shift+3`), explaining their 11 lenses. |
 | 4 | **Workspace — Fleet, Agents & Terminal Dock** | Covers the three global/docked surfaces: **Fleet** (`⌘⇧F` / `Ctrl+Shift+F`), **Agents** plane (`⌘⇧A` / `Ctrl+Shift+A`), and persistent **Terminal Dock** (`⌃\`` / `Ctrl+\``). |
 | 5 | **Shared Task Board** | Opens the real 5-column **Tasks** board (Backlog, Ready, In progress, Review, Done) without creating placeholder cards, and explains `waylode_add_task` and card-to-agent handoffs. |
@@ -111,12 +111,15 @@ Repository trust is Waylode's own execution boundary, independent of macOS folde
 - **Allowed automatically (inert repositories):** a repository whose own Git setup names no program to run
   (no hooks but samples, no `include`, no submodule) opens with no prompt, and Git and the repository read
   tools work in it. Staging, committing, stashing, scripts, installs, agents, terminals and the task board
-  still ask; the sidebar says so and offers **Trust**. This is Unix only.
-- **Trusted folders:** **Settings → Agents → Trusted folders** (or the `Trust <parent folder>` choice in the
-  trust prompt) trusts every repository inside a folder, including ones added later. The home folder and what
-  contains it, temporary and shared folders, Downloads, the Trash and drive-holding folders cannot be trusted,
-  a folder another account owns or can write is refused, and at most 32 folders can be trusted
-  ([Security](SECURITY.md) has the full rules).
+  still ask; the sidebar says so and offers **Trust this repository** (and **Trust parent folder** when the
+  parent folder is eligible). This is Unix only.
+- **Trusted folders:** **Welcome screen → Trusted folders**, **Settings → Agents → Trusted folders**, the
+  **Trust folder** action on eligible parent folders inside **Import from IDE**, the **Trust parent folder**
+  shortcut on an inert repository's sidebar banner, or the `Trust <parent folder>` choice in the trust prompt
+  all trust every repository inside a folder (including ones added later) behind the native OS confirmation
+  dialog. The home folder and what contains it, temporary and shared folders, Downloads, the Trash and
+  drive-holding folders cannot be trusted, a folder another account owns or can write is refused, and at most
+  32 folders can be trusted ([Security](SECURITY.md) has the full rules).
 - **Revoking means "always ask":** revoking a repository also records that it is to be asked about, which
   overrides both an inert Git setup and a trusted folder, so Git and the read tools stop working in it too,
   until you trust it again.
