@@ -7,7 +7,7 @@
   import { portal } from "../../dom/portal";
   import { LAYERS } from "../../ui/layers";
   import { popupEnter } from "../../ui/headerMotion";
-  import { popover, popoverExit, restoreFocusTo, type PopoverOptions } from "../../ui/popover";
+  import { popover, popoverExit, type PopoverOptions } from "../../ui/popover";
   import { shortcutTextLabel } from "../../ui/platformCopy";
   import { hostPlatform } from "../../stores/platformStore";
   import {
@@ -34,9 +34,10 @@
       escape: "capture",
       resize: true,
     },
-    onDismiss: (reason) => {
+    focusEntry: true,
+    restoreFocus: triggerEl,
+    onDismiss: () => {
       open = false;
-      if (reason === "escape") restoreFocusTo(triggerEl);
     },
   });
 

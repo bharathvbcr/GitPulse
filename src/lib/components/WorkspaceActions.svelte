@@ -38,6 +38,7 @@
   /** The last sweep's one-line outcome. It names failures and skips, never just "done". */
   let sweepLine = $state<string | null>(null);
   let detailsOpen = $state(false);
+  let triggerEl: HTMLButtonElement | undefined = $state();
   /** Cooperative cancellation handed to the run. */
   let cancelToken = $state<{ aborted: boolean } | null>(null);
 
@@ -114,13 +115,15 @@
    * The trigger counts as inside, or its own pointerdown would close the
    * panel a beat before its click reopened it.
    */
-  const dismissal = {
+  const dismissal = $derived({
     dismiss: {
       inside: "[data-workspace-wip], [data-workspace-wip-trigger]",
       escape: "bubble" as const,
     },
+    focusEntry: true,
+    restoreFocus: triggerEl,
     onDismiss: () => { detailsOpen = false; },
-  };
+  });
 
   async function run(kind: "fetch" | "pull") {
     if (running) return;
@@ -214,6 +217,7 @@
     <span class="sr-only" role="status" aria-live="polite" aria-atomic="true">{sweepLine ?? ""}</span>
 
     <button
+      bind:this={triggerEl}
       type="button"
       data-workspace-wip-trigger
       class="gp-chip min-h-6 shrink-0 cursor-pointer"

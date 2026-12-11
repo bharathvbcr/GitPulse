@@ -287,6 +287,58 @@ describe("trapFocus action", () => {
     action.destroy();
     expect(currentTarget()).toBe(outside);
   });
+
+  it("invokes onEscape on Escape, stops propagation, and ignores IME composition Escape", async () => {
+    installFakeDocument();
+    (globalThis as Record<string, unknown>).HTMLElement = FakeNodeWithEvents;
+
+    const dialog = new FakeNodeWithEvents();
+    const btn1 = new FakeNodeWithEvents();
+    dialog.children = [btn1];
+
+    let escapes = 0;
+    const { trapFocus } = await import("./focusTrap");
+    const action = trapFocus(dialog as unknown as HTMLElement, {
+      onEscape: () => {
+        escapes += 1;
+      },
+    });
+
+    let prevented = 0;
+    let stopped = 0;
+    const composingEsc = {
+      type: "keydown",
+      key: "Escape",
+      isComposing: true,
+      preventDefault: () => { prevented += 1; },
+      stopPropagation: () => { stopped += 1; },
+    };
+    const keyCodeEsc = {
+      type: "keydown",
+      key: "Escape",
+      keyCode: 229,
+      preventDefault: () => { prevented += 1; },
+      stopPropagation: () => { stopped += 1; },
+    };
+    dialog.dispatchEvent(composingEsc);
+    dialog.dispatchEvent(keyCodeEsc);
+    expect(escapes).toBe(0);
+    expect(prevented).toBe(0);
+    expect(stopped).toBe(0);
+
+    const plainEsc = {
+      type: "keydown",
+      key: "Escape",
+      preventDefault: () => { prevented += 1; },
+      stopPropagation: () => { stopped += 1; },
+    };
+    dialog.dispatchEvent(plainEsc);
+    expect(escapes).toBe(1);
+    expect(prevented).toBe(1);
+    expect(stopped).toBe(1);
+
+    action.destroy();
+  });
 });
 
 describe("focusAdjacentToMenuOpener", () => {

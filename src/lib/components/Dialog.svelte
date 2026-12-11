@@ -74,6 +74,7 @@
   import type { Snippet } from "svelte";
   import { fade, scale } from "svelte/transition";
   import { X } from "@lucide/svelte";
+  import { portal as portalAction, type PortalTarget } from "../dom/portal";
   import { backdropFade, backdropFadeOut } from "../ui/transitions";
   import { trapFocus } from "../ui/focusTrap";
   import { LAYERS } from "../ui/layers";
@@ -101,9 +102,15 @@
     title,
     children,
     footer,
+    headerActions,
     size = "md",
     edge = "right",
     dismissable = true,
+    portal = false,
+    ariaDescribedBy,
+    titleId: customTitleId,
+    closeLabel = "Close",
+    "data-testid": testId,
     onclose,
     initialFocus,
   }: {
@@ -114,18 +121,50 @@
     children: Snippet;
     /** Buttons row; omitted when the dialog has no actions of its own. */
     footer?: Snippet;
+    /** Optional controls placed in the header row beside the title. */
+    headerActions?: Snippet;
     size?: DialogSize;
     /** Which edge a `sheet` is anchored to. Ignored for `md` and `lg`. */
     edge?: SheetEdge;
     dismissable?: boolean;
+    /** Relocate the scrim to document.body (or a custom target) to escape clipping/stacking contexts. */
+    portal?: boolean | PortalTarget;
+    /** Optional ID of an element inside the dialog that describes its purpose. */
+    ariaDescribedBy?: string;
+    /** Optional ID for the dialog heading (defaults to a generated unique ID). */
+    titleId?: string;
+    /** Accessible label for the header close button. */
+    closeLabel?: string;
+    /** Optional test identifier forwarded to the `role="dialog"` element. */
+    "data-testid"?: string;
     onclose?: () => void;
     /** Preferred element to focus on open; the first focusable otherwise. */
     initialFocus?: () => HTMLElement | null;
   } = $props();
 
   const uid = $props.id();
-  const titleId = `dialog-title-${uid}`;
+  const titleId = $derived(customTitleId ?? `dialog-title-${uid}`);
   const sheet = $derived(size === "sheet");
+
+  function maybePortal(node: HTMLElement, target: boolean | PortalTarget) {
+    let active = target ? portalAction(node, target === true ? "body" : target) : null;
+    return {
+      update(next: boolean | PortalTarget) {
+        if (next) {
+          const resolved = next === true ? "body" : next;
+          if (active) active.update(resolved);
+          else active = portalAction(node, resolved);
+        } else if (active) {
+          active.destroy();
+          active = null;
+        }
+      },
+      destroy() {
+        active?.destroy();
+        active = null;
+      },
+    };
+  }
 
   function close() {
     if (!dismissable) return;
@@ -180,6 +219,7 @@
        key handler), so a key handler here would be a second, unreachable path. -->
   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
   <div
+    use:maybePortal={portal}
     role="presentation"
     data-dialog-scrim
     onpointerdown={onScrimPointerDown}
@@ -198,8 +238,10 @@
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
+        aria-describedby={ariaDescribedBy}
         tabindex="-1"
         data-dialog-size={size}
+        data-testid={testId}
         use:trapped
         onkeydown={onKeydown}
         in:sheetSlide|global={{ edge }}
@@ -214,8 +256,10 @@
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
+        aria-describedby={ariaDescribedBy}
         tabindex="-1"
         data-dialog-size={size}
+        data-testid={testId}
         use:trapped
         onkeydown={onKeydown}
         in:scale|global={cardScale()}
@@ -236,8 +280,13 @@
     <h2 id={titleId} class="m-0 min-w-0 flex-1 text-lg font-semibold text-textPrimary">
       {#if typeof title === "string"}{title}{:else}{@render title()}{/if}
     </h2>
+    {#if headerActions}
+      <div class="flex shrink-0 items-center gap-2">
+        {@render headerActions()}
+      </div>
+    {/if}
     {#if dismissable}
-      <button type="button" class="gp-icon-btn -mr-1.5 -mt-1 shrink-0" data-size="md" aria-label="Close" onclick={close}>
+      <button type="button" class="gp-icon-btn -mr-1.5 -mt-1 shrink-0" data-size="md" aria-label={closeLabel} onclick={close}>
         <X size={16} />
       </button>
     {/if}

@@ -260,6 +260,107 @@ describe("popover dismissal", () => {
     expect(prevented).not.toHaveBeenCalled();
     handle.destroy();
   });
+
+  it("ignores Escape during an active IME composition", () => {
+    const win = fakeWindow();
+    const { seen, options } = dismissals({ dismiss: { escape: "capture" } });
+    const handle = popover(fakeNode(), options as PopoverOptions);
+    const prevented = vi.fn();
+    win.dispatch(
+      "keydown",
+      { key: "Escape", isComposing: true, preventDefault: prevented, stopPropagation() {} },
+      true,
+    );
+    win.dispatch(
+      "keydown",
+      { key: "Escape", keyCode: 229, preventDefault: prevented, stopPropagation() {} },
+      true,
+    );
+    expect(seen).toEqual([]);
+    expect(prevented).not.toHaveBeenCalled();
+    handle.destroy();
+  });
+
+  it("restores focus to the configured trigger automatically on Escape only", () => {
+    const win = fakeWindow();
+    const triggerFocus = vi.fn();
+    const trigger = { isConnected: true, focus: triggerFocus } as unknown as HTMLElement;
+    const { seen, options } = dismissals({
+      dismiss: { escape: "capture", resize: true },
+      restoreFocus: trigger,
+    });
+    const handle = popover(fakeNode(), options as PopoverOptions);
+
+    win.dispatch("resize", {});
+    expect(seen).toEqual(["resize"]);
+    expect(triggerFocus).not.toHaveBeenCalled();
+
+    win.dispatch("keydown", { key: "Escape", preventDefault() {}, stopPropagation() {} }, true);
+    expect(seen).toEqual(["resize", "escape"]);
+    expect(triggerFocus).toHaveBeenCalledTimes(1);
+    handle.destroy();
+  });
+});
+
+describe("popover focusEntry", () => {
+  const focusableChild = (attrs: Record<string, string> = {}) => {
+    const focus = vi.fn();
+    return {
+      focus,
+      hasAttribute: (name: string) => name in attrs,
+      getAttribute: (name: string) => attrs[name] ?? null,
+    };
+  };
+
+  function focusableNode(children: ReturnType<typeof focusableChild>[]) {
+    const attrs = new Map<string, string>();
+    const focus = vi.fn();
+    const node = {
+      ...fakeNode(),
+      focus,
+      attrs,
+      hasAttribute: (name: string) => attrs.has(name),
+      getAttribute: (name: string) => attrs.get(name) ?? null,
+      setAttribute: (name: string, value: string) => attrs.set(name, value),
+      querySelectorAll: () => children,
+    };
+    return node;
+  }
+
+  it("focuses the first focusable descendant when focusEntry is true", () => {
+    fakeWindow();
+    const hidden = focusableChild({ hidden: "" });
+    const first = focusableChild();
+    const second = focusableChild();
+    const node = focusableNode([hidden, first, second]);
+    const handle = popover(node as unknown as HTMLElement, { focusEntry: true });
+    expect(hidden.focus).not.toHaveBeenCalled();
+    expect(first.focus).toHaveBeenCalledTimes(1);
+    expect(second.focus).not.toHaveBeenCalled();
+    handle.destroy();
+  });
+
+  it("prefers the custom focusEntry callback when it returns a focusable element", () => {
+    fakeWindow();
+    const first = focusableChild();
+    const preferred = focusableChild();
+    const node = focusableNode([first, preferred]);
+    const handle = popover(node as unknown as HTMLElement, {
+      focusEntry: () => preferred as unknown as HTMLElement,
+    });
+    expect(preferred.focus).toHaveBeenCalledTimes(1);
+    expect(first.focus).not.toHaveBeenCalled();
+    handle.destroy();
+  });
+
+  it("falls back to focusing the container with tabindex='-1' when no focusable child exists", () => {
+    fakeWindow();
+    const node = focusableNode([]);
+    const handle = popover(node as unknown as HTMLElement, { focusEntry: true });
+    expect(node.attrs.get("tabindex")).toBe("-1");
+    expect(node.focus).toHaveBeenCalledTimes(1);
+    handle.destroy();
+  });
 });
 
 describe("popover placement", () => {

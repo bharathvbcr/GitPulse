@@ -67,6 +67,23 @@ describe("Dialog markup", () => {
     expect(dialog()).not.toContain("data-dialog-footer");
   });
 
+  it("supports optional ariaDescribedBy, headerActions, titleId, closeLabel, data-testid, and portal", () => {
+    const html = dialog({
+      ariaDescribedBy: "custom-desc",
+      titleId: "custom-title-id",
+      closeLabel: "Close without sending",
+      "data-testid": "custom-dialog",
+      headerActions: createRawSnippet(() => ({ render: () => '<button type="button">Switch</button>' })),
+    });
+    expect(html).toContain('aria-describedby="custom-desc"');
+    expect(html).toContain('aria-labelledby="custom-title-id"');
+    expect(html).toContain('id="custom-title-id"');
+    expect(html).toContain('aria-label="Close without sending"');
+    expect(html).toContain('data-testid="custom-dialog"');
+    expect(html).toContain("<button type=\"button\">Switch</button>");
+    expect(source).toContain("use:maybePortal={portal}");
+  });
+
   describe("sizes", () => {
     it("md is 480 wide and lg is 720, centred in the scrim", () => {
       const md = dialog({ size: "md" });

@@ -31,9 +31,10 @@
       escape: "capture",
       resize: true,
     },
-    onDismiss: (reason) => {
+    focusEntry: true,
+    restoreFocus: triggerEl,
+    onDismiss: () => {
       open = false;
-      if (reason === "escape") restoreFocusTo(triggerEl);
     },
   });
 

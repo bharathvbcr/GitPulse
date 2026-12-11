@@ -639,6 +639,8 @@
     estimate: { width: 272, height: 220 },
     inset: 8,
     dismiss: { inside: "[data-terminal-recipes-menu], [data-terminal-recipes-btn]", pointer: "pointerdown" as const, escape: "capture" as const },
+    focusEntry: true,
+    restoreFocus: recipesAnchorEl,
     onDismiss: () => (recipesMenuOpen = false),
   });
   let draggedTabId = $state<string | null>(null);

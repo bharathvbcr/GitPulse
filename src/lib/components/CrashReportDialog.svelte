@@ -10,16 +10,15 @@
    * than one that may be offered again at the next launch, and says so.
    */
   import { onMount } from "svelte";
-  import { AlertTriangle, X } from "@lucide/svelte";
+  import { AlertTriangle } from "@lucide/svelte";
   import { interfaceStore } from "../stores/interfaceStore";
   import { toastStore } from "../stores/toastStore";
   import { modStore } from "../mods/modStore";
   import { crashDeps as deps } from "../diagnostics/crashIpc";
   import { describeError } from "../ui/copy/describeFailure";
-  import { trapFocus } from "../ui/focusTrap";
-  import { portal } from "../dom/portal";
   import { LAYERS } from "../ui/layers";
   import Checkbox from "./Checkbox.svelte";
+  import Dialog from "./Dialog.svelte";
   import {
     buildReport,
     commentOnIssue,
@@ -260,34 +259,26 @@
   </div>
 {/if}
 
-{#if view && open}
-  <div
-    use:portal={"body"}
-    role="dialog"
-    aria-modal="true"
-    aria-labelledby="crash-report-title"
-    aria-describedby="crash-report-description"
-    class="gp-scrim bg-black/40 flex items-center justify-center p-4"
-    style="z-index: {LAYERS.MODAL}"
+{#if view}
+  <Dialog
+    {open}
+    portal={true}
+    size="lg"
+    dismissable={!busy}
+    titleId="crash-report-title"
+    ariaDescribedBy="crash-report-description"
+    closeLabel="Close without sending"
     data-testid="crash-report-dialog"
+    onclose={() => void resolve(false)}
   >
-    <div
-      use:trapFocus={{ autofocus: false }}
-      class="gp-card w-full max-w-2xl max-h-[90vh] rounded-2xl shadow-float flex flex-col overflow-hidden text-textPrimary text-xs"
-    >
-      <div class="p-5 pb-3 flex items-start justify-between gap-3">
-        <div>
-          <h2 id="crash-report-title" class="flex items-center gap-2 text-base font-semibold">
-            <AlertTriangle size={18} class="text-accent" /> {crashHeadline(view.marker)}
-          </h2>
-          <p id="crash-report-description" class="mt-1.5 text-textMuted">{crashSummary(view.marker)}</p>
-        </div>
-        <button type="button" class="gp-icon-btn shrink-0" data-size="md" aria-label="Close without sending" disabled={busy} onclick={() => resolve(false)}>
-          <X size={16} />
-        </button>
-      </div>
+    {#snippet title()}
+      <span class="flex items-center gap-2 text-base font-semibold">
+        <AlertTriangle size={18} class="text-accent" /> {view ? crashHeadline(view.marker) : ""}
+      </span>
+    {/snippet}
 
-      <div class="px-5 pb-3 flex flex-col gap-3 overflow-y-auto">
+    <div class="flex flex-col gap-3">
+      <p id="crash-report-description" class="text-textMuted">{crashSummary(view.marker)}</p>
         {#if step === "review"}
           <label class="flex flex-col gap-1">
             <span class="font-medium">Title (editable)</span>
@@ -384,7 +375,8 @@
         {/if}
       </div>
 
-      <div class="p-5 pt-3 flex flex-wrap items-center justify-between gap-2">
+    {#snippet footer()}
+      <div class="flex w-full flex-wrap items-center justify-between gap-2">
         <div class="flex gap-2">
           <button type="button" class="gp-btn" data-size="sm" disabled={busy} onclick={() => resolve(false)}>Don't send</button>
           <button type="button" class="gp-btn" data-size="sm" disabled={busy} onclick={() => resolve(true)}>Don't ask again for this crash</button>
@@ -399,6 +391,6 @@
           {/if}
         </div>
       </div>
-    </div>
-  </div>
+    {/snippet}
+  </Dialog>
 {/if}

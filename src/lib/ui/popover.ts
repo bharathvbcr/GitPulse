@@ -35,7 +35,9 @@
 
 import type { TransitionConfig } from "svelte/transition";
 import { clampMenuPosition } from "../branches/menuPosition";
+import { isDialogEscape } from "../keyboard/dialogEscape";
 import { shouldDismissOverlay } from "./dismiss";
+import { enumerateFocusables } from "./focusTrap";
 import { headerTransition } from "./headerMotion";
 
 /**
@@ -150,6 +152,23 @@ export interface PopoverOptions {
    * conditional items changed under a background refresh.
    */
   revision?: unknown;
+  /**
+   * Move keyboard focus into the popover when it opens.
+   *
+   * - `true`: focuses the first focusable descendant via `enumerateFocusables`,
+   *   or falls back to the popover node itself (adding `tabindex="-1"` when
+   *   absent so screen readers still announce the dialog container).
+   * - `() => HTMLElement | null | undefined`: focuses the returned element when
+   *   available, otherwise falls back to the first focusable descendant or the
+   *   container with `tabindex="-1"`.
+   */
+  focusEntry?: boolean | (() => HTMLElement | null | undefined);
+  /**
+   * Element to restore focus to automatically on Escape dismissal via
+   * `restoreFocusTo`. Accepts an element, a getter, or `true` to reuse
+   * `anchor.element` when anchored to an element.
+   */
+  restoreFocus?: HTMLElement | null | undefined | (() => HTMLElement | null | undefined) | boolean;
 }
 
 type ListenerKind = "pointer" | "contextmenu" | "scroll" | "resize" | "escape";
@@ -253,11 +272,52 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
     fire("resize");
   };
 
+  const resolveRestoreTarget = (): HTMLElement | null | undefined => {
+    const target = config.restoreFocus;
+    if (!target) return null;
+    if (target === true) {
+      return config.anchor?.kind === "element" ? config.anchor.element : null;
+    }
+    return typeof target === "function" ? target() : target;
+  };
+
+  const enterFocus = () => {
+    const entry = config.focusEntry;
+    if (!entry) return;
+    const focusNode = (el: unknown): boolean => {
+      if (typeof el !== "object" || el === null) return false;
+      const candidate = el as { focus?: (options?: FocusOptions) => void };
+      if (typeof candidate.focus !== "function") return false;
+      candidate.focus({ preventScroll: true });
+      return true;
+    };
+    if (typeof entry === "function") {
+      const preferred = entry();
+      if (focusNode(preferred)) return;
+    }
+    if (typeof node.querySelectorAll === "function") {
+      const first = enumerateFocusables(node).find((el) =>
+        typeof (el as unknown as { focus?: unknown }).focus === "function",
+      );
+      if (focusNode(first)) return;
+    }
+    if (
+      typeof node.hasAttribute === "function" &&
+      !node.hasAttribute("tabindex") &&
+      typeof node.setAttribute === "function"
+    ) {
+      node.setAttribute("tabindex", "-1");
+    }
+    focusNode(node);
+  };
+
   const onKey = (event: KeyboardEvent) => {
-    if (event.key !== "Escape") return;
+    if (!isDialogEscape(event)) return;
     event.preventDefault();
     if (config.dismiss?.escape === "capture") event.stopPropagation();
+    const restoreTarget = resolveRestoreTarget();
     fire("escape");
+    if (restoreTarget) restoreFocusTo(restoreTarget);
   };
 
   const place = () => {
@@ -356,6 +416,7 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
 
   syncListeners();
   place();
+  enterFocus();
 
   // Svelte 5 calls action `update()` before inner conditional blocks settle layout,
   // and live-updating popovers can also change box size between ticks. Observe
