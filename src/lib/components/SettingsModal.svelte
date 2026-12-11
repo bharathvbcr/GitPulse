@@ -1723,11 +1723,6 @@
                       <KeybindingsSettings mode="editor" />
                     </div>
                   </section>
-                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["config-portability"])}>
-                    <div data-setting="config-portability" hidden={!shown("config-portability")}>
-                      <KeybindingsSettings mode="portability" />
-                    </div>
-                  </section>
                 </div>
               {:else if entry.id === "agents"}
                 <div class="flex flex-col gap-4">

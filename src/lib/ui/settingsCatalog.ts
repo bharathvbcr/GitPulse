@@ -66,12 +66,6 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     label: "Keybindings editor & presets",
     keywords: "keybindings shortcuts keymap vim triage leader rebind chord conflict preset",
   },
-  {
-    id: "config-portability",
-    section: "keybindings",
-    label: "Export / import Waylode config JSON",
-    keywords: "dotfiles export import config json backup keybindings editor notifications recipes",
-  },
   { id: "status-icon-counts", section: "layout", label: "Show counts beside the icon",
     keywords: "tray title counts conflicts changed menu bar" },
   { id: "launch-at-login", section: "layout", label: "Open at login",
@@ -344,52 +338,6 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     section: "appearance",
     label: "Reduce motion",
     keywords: "animation animations transition accessibility vestibular reduce motion",
-  },
-  {
-    id: "terminal-screen-reader",
-    section: "appearance",
-    label: "Terminal screen reader support",
-    keywords: "terminal screen reader voiceover accessibility a11y announce assistive shell console",
-  },
-  {
-    id: "terminal-option-as-meta",
-    section: "appearance",
-    label: "Option as Meta in terminals",
-    keywords:
-      "terminal option alt meta mac macos keyboard layout at sign german word motion escape b f shell console",
-    requires: "macos",
-  },
-  {
-    id: "terminal-gpu",
-    section: "appearance",
-    label: "GPU terminal rendering",
-    keywords: "terminal gpu webgl hardware acceleration renderer rendering draw cpu performance glitch shell console",
-  },
-  {
-    id: "terminal-smooth-wheel",
-    section: "appearance",
-    label: "Smooth mouse-wheel scrolling",
-    keywords: "terminal smooth mouse wheel scroll scrolling glide animate animation notch trackpad shell console",
-  },
-  {
-    id: "terminal-copy-on-select",
-    section: "appearance",
-    label: "Select to copy in terminals",
-    keywords: "terminal select to copy selection auto copy mouse highlight clipboard xterm shell console",
-  },
-  {
-    id: "terminal-agent-composer",
-    section: "appearance",
-    label: "Prompt box under agent terminals",
-    keywords:
-      "terminal agent prompt box composer input field message claude codex dictation voice typing proofread devtype writing tools send",
-  },
-  {
-    id: "terminal-scrollback",
-    section: "appearance",
-    label: "Terminal scrollback",
-    keywords:
-      "terminal scrollback history rows lines buffer memory ram agent shell console output scroll back",
   },
   {
     id: "timestamps",
@@ -767,13 +715,15 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     id: "terminal-type",
     section: "terminal",
     label: "Terminal font size & scrollback",
-    keywords: "terminal font size text scrollback rows lines buffer history shell agent session memory",
+    keywords:
+      "terminal font size text scrollback rows lines buffer history shell agent session memory ram console output scroll back",
   },
   {
     id: "terminal-input",
     section: "terminal",
     label: "Terminal input & rendering",
-    keywords: "terminal copy select option alt meta smooth wheel scroll webgl gpu renderer hardware screen reader voiceover accessibility",
+    keywords:
+      "terminal copy select selection auto mouse highlight clipboard xterm option alt meta mac macos keyboard layout at sign german word motion escape b f smooth wheel scroll scrolling glide animate animation notch trackpad webgl gpu renderer rendering hardware acceleration draw cpu performance glitch screen reader voiceover accessibility a11y announce assistive shell console agent prompt box composer input field message claude codex dictation voice typing proofread devtype writing tools send",
   },
   {
     id: "profiles-presets",
@@ -785,7 +735,8 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     id: "profiles-portable",
     section: "profiles",
     label: "Portable profile export & import",
-    keywords: "export import profile json tools.json backup restore portable share copy settings",
+    keywords:
+      "export import profile json tools.json backup restore portable share copy settings dotfiles keybindings editor notifications recipes config",
   },
   {
     id: "update-now",

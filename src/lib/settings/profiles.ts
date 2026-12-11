@@ -13,6 +13,7 @@ import { sanitizeViewOrder } from "../views/viewNav";
 import type { InterfacePrefs, SavedInterfaceProfile } from "../stores/interfaceStore";
 
 export const PROFILE_SCHEMA_ID = "waylode-profile/1" as const;
+export const TOOLS_EXPORT_SCHEMA_ID = "waylode-tools-export/1" as const;
 
 export interface WorkspacePresetSpec {
   readonly id: string;
