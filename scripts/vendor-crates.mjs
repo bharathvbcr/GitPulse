@@ -263,6 +263,7 @@ export function sources(env = process.env, from = REPO) {
         "dc-store",
         "devmap-analyze",
         "devmap-extract",
+        "devmap-mcp-contract",
         "devmap-query",
         "devmap-resolve",
         "devmap-store",

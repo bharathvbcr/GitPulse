@@ -267,8 +267,12 @@ export function schemasAt(devcouncil, rev, run = spawnSync) {
 }
 
 export const TOOL_NAMES_READER = "Waylode devmap tools (vs devmap-serve TOOL_NAMES)";
+export const TOOL_SCHEMAS_READER = "Waylode devmap schemas (vs devmap-mcp-contract schemas.json)";
+const UPSTREAM_CONTRACT_TOOLS_FILE = "devmap-mcp-contract/src/lib.rs";
 const UPSTREAM_TOOLS_FILE = "devmap-serve/src/mcp.rs";
+const UPSTREAM_SCHEMAS_FILE = "devmap-mcp-contract/src/schemas.json";
 const GITPULSE_TOOLS_FILE = path.join("src-tauri", "src", "mcp", "devmap_parity.rs");
+const GITPULSE_SNAPSHOT_FILE = path.join("src-tauri", "src", "mcp", "tool_input_schemas.snapshot.json");
 
 /**
  * The quoted strings in the `[...]` that follows `declaration`, or null when
@@ -355,25 +359,142 @@ export function toolNamesRowAt(devcouncil, rev, run = spawnSync) {
     // reported by toolNamesRow as an unreadable GitPulse list
   }
   const ours = gitpulse === null ? null : gitpulseToolNames(gitpulse);
-  if (rev === null) return toolNamesRow(ours, { error: "VENDOR.json names no DevCouncil commit for devmap-query" });
-  const shown = run("git", ["show", `${rev}:${OWNER_PREFIX}/${UPSTREAM_TOOLS_FILE}`], { cwd: devcouncil, encoding: "utf8", timeout: 15_000 });
+  if (rev === null) return toolNamesRow(ours, { error: "VENDOR.json names no DevCouncil commit for devmap-mcp-contract or devmap-query" });
+  let shown = run("git", ["show", `${rev}:${OWNER_PREFIX}/${UPSTREAM_CONTRACT_TOOLS_FILE}`], { cwd: devcouncil, encoding: "utf8", timeout: 15_000 });
+  let sourceFile = UPSTREAM_CONTRACT_TOOLS_FILE;
   if (shown.error || shown.status !== 0) {
-    return toolNamesRow(ours, { error: `git show ${rev}:${OWNER_PREFIX}/${UPSTREAM_TOOLS_FILE} failed: ${(shown.error?.message || String(shown.stderr)).trim()}` });
+    shown = run("git", ["show", `${rev}:${OWNER_PREFIX}/${UPSTREAM_TOOLS_FILE}`], { cwd: devcouncil, encoding: "utf8", timeout: 15_000 });
+    sourceFile = UPSTREAM_TOOLS_FILE;
+  }
+  if (shown.error || shown.status !== 0) {
+    return toolNamesRow(ours, { error: `git show ${rev}:${OWNER_PREFIX}/${sourceFile} failed: ${(shown.error?.message || String(shown.stderr)).trim()}` });
   }
   const names = upstreamToolNames(String(shown.stdout));
-  return toolNamesRow(ours, names === null ? { error: `no TOOLS table in ${UPSTREAM_TOOLS_FILE} at ${rev.slice(0, 8)}` } : { names });
+  return toolNamesRow(ours, names === null ? { error: `no TOOLS table in ${sourceFile} at ${rev.slice(0, 8)}` } : { names });
 }
 
 /**
- * The DevCouncil commit GitPulse vendored devmap-query at: devmap-serve is not
- * vendored, and devmap-query is the crate its tools call into.
+ * Compare required properties, property keys, and `additionalProperties` for
+ * every shared `devmap_*` tool between GitPulse's published input schema
+ * snapshot and upstream `devmap-mcp-contract/src/schemas.json`.
+ *
+ * @param {string[] | null} toolNames
+ * @param {Record<string, any> | null} gitpulseSnapshot
+ * @param {{ schemas: Record<string, any> } | { error: string }} upstream
+ * @returns {Row}
+ */
+export function toolSchemasRow(toolNames, gitpulseSnapshot, upstream) {
+  const reader = TOOL_SCHEMAS_READER;
+  if (toolNames === null) return { reader, verdict: "unverifiable", detail: `no tool list in ${GITPULSE_TOOLS_FILE}` };
+  if (gitpulseSnapshot === null || typeof gitpulseSnapshot !== "object") {
+    return { reader, verdict: "unverifiable", detail: `unreadable snapshot ${GITPULSE_SNAPSHOT_FILE}` };
+  }
+  if ("error" in upstream) return { reader, verdict: "unverifiable", detail: `upstream schemas unreadable: ${upstream.error}` };
+
+  const sortedSet = (/** @type {unknown} */ items) =>
+    Array.isArray(items) ? [...new Set(items.filter((x) => typeof x === "string"))].sort() : [];
+  const sortedKeys = (/** @type {unknown} */ obj) =>
+    obj && typeof obj === "object" && !Array.isArray(obj) ? Object.keys(obj).sort() : [];
+
+  /** @type {string[]} */
+  const diffs = [];
+  for (const name of toolNames) {
+    const ours = gitpulseSnapshot[name];
+    const theirs = upstream.schemas[name];
+    if (!ours || typeof ours !== "object") {
+      diffs.push(`${name}: missing from ${GITPULSE_SNAPSHOT_FILE}`);
+      continue;
+    }
+    if (!theirs || typeof theirs !== "object") {
+      diffs.push(`${name}: missing from ${UPSTREAM_SCHEMAS_FILE}`);
+      continue;
+    }
+    const ourReq = sortedSet(ours.required);
+    const theirReq = sortedSet(theirs.required);
+    if (JSON.stringify(ourReq) !== JSON.stringify(theirReq)) {
+      diffs.push(`${name}: required differs (waylode: [${ourReq.join(", ")}], contract: [${theirReq.join(", ")}])`);
+    }
+    const ourProps = sortedKeys(ours.properties);
+    const theirProps = sortedKeys(theirs.properties);
+    if (JSON.stringify(ourProps) !== JSON.stringify(theirProps)) {
+      const onlyOurs = ourProps.filter((k) => !theirProps.includes(k));
+      const onlyTheirs = theirProps.filter((k) => !ourProps.includes(k));
+      const parts = [
+        ...(onlyOurs.length > 0 ? [`extra in waylode: ${onlyOurs.join(", ")}`] : []),
+        ...(onlyTheirs.length > 0 ? [`missing in waylode: ${onlyTheirs.join(", ")}`] : []),
+      ];
+      diffs.push(`${name}: properties differ (${parts.join("; ")})`);
+    }
+    if (ours.additionalProperties !== theirs.additionalProperties || ours.additionalProperties !== false) {
+      diffs.push(
+        `${name}: additionalProperties differs (waylode: ${JSON.stringify(ours.additionalProperties)}, contract: ${JSON.stringify(theirs.additionalProperties)})`,
+      );
+    }
+  }
+  if (diffs.length > 0) {
+    return { reader, verdict: "stale", detail: diffs.join("; ") };
+  }
+  return {
+    reader,
+    verdict: "match",
+    detail: `${toolNames.length} shared devmap_* tools match on required, properties, and additionalProperties`,
+  };
+}
+
+/**
+ * The schema-parity row for a DevCouncil checkout: GitPulse's input schema
+ * snapshot against `devmap-mcp-contract/src/schemas.json` at `rev`.
+ *
+ * @param {string} devcouncil
+ * @param {string | null} rev the DevCouncil commit GitPulse vendored
+ * @param {typeof spawnSync} [run]
+ * @returns {Row}
+ */
+export function toolSchemasRowAt(devcouncil, rev, run = spawnSync) {
+  /** @type {string[] | null} */
+  let ours = null;
+  try {
+    ours = gitpulseToolNames(readFileSync(path.join(REPO_ROOT, GITPULSE_TOOLS_FILE), "utf8"));
+  } catch {
+    // reported by toolSchemasRow
+  }
+  /** @type {Record<string, any> | null} */
+  let snapshot = null;
+  try {
+    snapshot = JSON.parse(readFileSync(path.join(REPO_ROOT, GITPULSE_SNAPSHOT_FILE), "utf8"));
+  } catch {
+    // reported by toolSchemasRow
+  }
+  if (rev === null) {
+    return toolSchemasRow(ours, snapshot, { error: "VENDOR.json names no DevCouncil commit for devmap-mcp-contract or devmap-query" });
+  }
+  const shown = run("git", ["show", `${rev}:${OWNER_PREFIX}/${UPSTREAM_SCHEMAS_FILE}`], { cwd: devcouncil, encoding: "utf8", timeout: 15_000 });
+  if (shown.error || shown.status !== 0) {
+    return toolSchemasRow(ours, snapshot, { error: `git show ${rev}:${OWNER_PREFIX}/${UPSTREAM_SCHEMAS_FILE} failed: ${(shown.error?.message || String(shown.stderr)).trim()}` });
+  }
+  try {
+    const schemas = JSON.parse(String(shown.stdout));
+    if (!schemas || typeof schemas !== "object" || Array.isArray(schemas)) {
+      return toolSchemasRow(ours, snapshot, { error: `${UPSTREAM_SCHEMAS_FILE} at ${rev.slice(0, 8)} is not a JSON object` });
+    }
+    return toolSchemasRow(ours, snapshot, { schemas });
+  } catch (err) {
+    return toolSchemasRow(ours, snapshot, { error: `${UPSTREAM_SCHEMAS_FILE} at ${rev.slice(0, 8)} is invalid JSON: ${err instanceof Error ? err.message : String(err)}` });
+  }
+}
+
+/**
+ * The DevCouncil commit GitPulse vendored devmap-mcp-contract (or devmap-query)
+ * at: prefers devmap-mcp-contract because it owns the canonical MCP surface.
  *
  * @returns {string | null}
  */
 export function vendoredDevmapRev() {
   try {
     const manifest = JSON.parse(readFileSync(path.join(REPO_ROOT, VENDORED_PREFIX, "VENDOR.json"), "utf8"));
-    const commit = manifest?.crates?.find((/** @type {{ name?: string }} */ c) => c?.name === "devmap-query")?.origin?.commit;
+    const findCommit = (/** @type {string} */ name) =>
+      manifest?.crates?.find((/** @type {{ name?: string }} */ c) => c?.name === name)?.origin?.commit;
+    const commit = findCommit("devmap-mcp-contract") ?? findCommit("devmap-query");
     return typeof commit === "string" && /^[0-9a-f]{40}$/.test(commit) ? commit : null;
   } catch {
     return null;
@@ -718,7 +839,9 @@ export async function collect({ app, timeoutMs, env = process.env }) {
 
   const rows = readings.map((reading) => judge(owner, reading));
   rows.push(contractRow("Waylode copy of Manvi's serve contract", path.join(REPO_ROOT, SERVE_CONTRACT), manvi));
-  rows.push(toolNamesRowAt(devcouncil, vendoredDevmapRev()));
+  const devmapRev = vendoredDevmapRev();
+  rows.push(toolNamesRowAt(devcouncil, devmapRev));
+  rows.push(toolSchemasRowAt(devcouncil, devmapRev));
   return { owner, ownerError: null, devcouncil, rows };
 }
 

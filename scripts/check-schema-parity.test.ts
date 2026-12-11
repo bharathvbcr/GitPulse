@@ -25,6 +25,8 @@ import {
   summarize,
   toolNamesRow,
   toolNamesRowAt,
+  toolSchemasRow,
+  toolSchemasRowAt,
   upstreamToolNames,
 } from "./check-schema-parity.mjs";
 
@@ -511,6 +513,93 @@ pub const TOOL_NAMES: &[&str] = &[
   });
   it("is unverifiable when the file at the rev has no TOOLS table", () => {
     expect(toolNamesRowAt("/nowhere", REV, shown("fn x() {}")).verdict).toBe("unverifiable");
+  });
+});
+
+describe("toolSchemasRow and toolSchemasRowAt", () => {
+  const REV = "a".repeat(40);
+  const shown = (stdout: string) =>
+    ((..._a: unknown[]) => ({ status: 0, stdout, stderr: "" }) as never) as never;
+  const vendoredSchemasPath = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "../src-tauri/vendored/devmap-mcp-contract/src/schemas.json",
+  );
+  const vendoredSchemasJson = readFileSync(vendoredSchemasPath, "utf8");
+
+  it("matches GitPulse's real snapshot against vendored devmap-mcp-contract schemas.json", () => {
+    const row = toolSchemasRowAt("/nowhere", REV, shown(vendoredSchemasJson));
+    expect(row.verdict).toBe("match");
+    expect(row.detail).toContain("12 shared devmap_* tools match");
+  });
+
+  it("flags required-field drift such as repo_path or devmap_trace.to", () => {
+    const base = {
+      devmap_trace: {
+        type: "object",
+        additionalProperties: false,
+        properties: { repo_path: {}, from: {}, to: {} },
+        required: ["repo_path", "from"],
+      },
+    };
+    const drifted = {
+      devmap_trace: {
+        ...base.devmap_trace,
+        required: ["repo_path", "from", "to"],
+      },
+    };
+    const row = toolSchemasRow(["devmap_trace"], drifted, { schemas: base });
+    expect(row.verdict).toBe("stale");
+    expect(row.detail).toContain("devmap_trace: required differs");
+    expect(summarize([row]).ok).toBe(false);
+  });
+
+  it("flags property-key drift such as a legacy root alias or missing optional flag", () => {
+    const base = {
+      devmap_status: {
+        type: "object",
+        additionalProperties: false,
+        properties: { repo_path: {} },
+        required: ["repo_path"],
+      },
+    };
+    const withRoot = {
+      devmap_status: {
+        ...base.devmap_status,
+        properties: { repo_path: {}, root: {} },
+      },
+    };
+    const row = toolSchemasRow(["devmap_status"], withRoot, { schemas: base });
+    expect(row.verdict).toBe("stale");
+    expect(row.detail).toContain("extra in waylode: root");
+  });
+
+  it("flags additionalProperties drift when either side omits or relaxes it", () => {
+    const base = {
+      devmap_status: {
+        type: "object",
+        additionalProperties: false,
+        properties: { repo_path: {} },
+        required: ["repo_path"],
+      },
+    };
+    const relaxed = {
+      devmap_status: {
+        type: "object",
+        properties: { repo_path: {} },
+        required: ["repo_path"],
+      },
+    };
+    const row = toolSchemasRow(["devmap_status"], relaxed, { schemas: base });
+    expect(row.verdict).toBe("stale");
+    expect(row.detail).toContain("additionalProperties differs");
+  });
+
+  it("is unverifiable when upstream schemas cannot be read or rev is null", () => {
+    expect(toolSchemasRowAt("/nowhere", null, shown(vendoredSchemasJson)).verdict).toBe("unverifiable");
+    const fail = ((..._a: unknown[]) => ({ status: 128, stdout: "", stderr: "fatal: path not found" }) as never) as never;
+    const row = toolSchemasRowAt("/nowhere", REV, fail);
+    expect(row.verdict).toBe("unverifiable");
+    expect(row.detail).toContain("path not found");
   });
 });
 

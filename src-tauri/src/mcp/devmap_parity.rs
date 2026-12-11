@@ -1,16 +1,15 @@
 //! DevMap tool-name parity for `waylode-mcp` (legacy alias `gitpulse-mcp`).
 //!
-//! Upstream `devmap_serve::mcp::TOOL_NAMES` is the published surface of the
-//! standalone `devmap mcp` server. Waylode does not vendor that crate (it
-//! pulls `hyper` / HTTP transport crates Waylode does not otherwise need);
-//! instead this module serves a subset of it (12 of upstream's tools) with
-//! in-process dispatch through [`crate::codeintel`]. That every name served
-//! here is one upstream publishes is checked by `scripts/check-schema-parity.mjs`
-//! against `TOOL_NAMES` at the DevCouncil commit vendored in VENDOR.json.
+//! Canonical tool names, descriptions, and input schemas live in the vendored
+//! transport-free `devmap-mcp-contract` crate (shared with standalone
+//! `devmap-serve` without pulling `hyper` / HTTP transport crates). This module
+//! serves a subset of it (12 of upstream's 24 tools) with in-process dispatch
+//! through [`crate::codeintel`]. That every name and schema served here matches
+//! upstream is verified both in Rust unit tests against `devmap-mcp-contract`
+//! and by `scripts/check-schema-parity.mjs`.
 //!
-//! Every call still requires Waylode's `repo_path` — this process mediates
-//! many repositories. The standalone `devmap mcp` server accepts the same
-//! argument and refuses first-wins when more than one store is in scope.
+//! Every call requires `repo_path` — both `waylode-mcp` and standalone
+//! `devmap mcp` mark `repo_path` required in the published contract.
 
 use crate::ipc_error::CommandError;
 use serde_json::{json, Value};
@@ -21,14 +20,12 @@ use super::validate::{tool_args, Spec, ToolArgs, Unit};
 use super::{budget_spec, parse, path_spec, repo_spec, tool, BudgetArgs, RepoArgs, MAX_ARG_CHARS};
 
 /// The `devmap_*` tools Waylode serves: a subset of
-/// `devmap_serve::mcp::TOOL_NAMES` (upstream publishes more), listed in the
+/// `devmap_mcp_contract::TOOL_NAMES` (upstream publishes 24), listed in the
 /// order Waylode advertises them.
 ///
-/// Waylode does not vendor devmap-serve, so nothing in this crate can read
-/// upstream's list. The test below only checks `tool_definitions()` against
-/// this list. That every name here is one upstream publishes is checked by the
-/// tool-list row of `scripts/check-schema-parity.mjs` (`bun run
-/// check:schema-parity`), at the DevCouncil commit vendored in VENDOR.json.
+/// Membership, descriptions, and input schema parity against the vendored
+/// `devmap-mcp-contract` crate are checked by unit tests below and by
+/// `scripts/check-schema-parity.mjs` (`bun run check:schema-parity`).
 pub const TOOL_NAMES: &[&str] = &[
     "devmap_status",
     "devmap_search",
@@ -97,6 +94,7 @@ tool_args! {
         depth: Option<usize> = depth_spec(),
         min_confidence: Option<f32> = confidence_spec(),
         min_rung: Option<String> = min_rung_spec(),
+        layers: Option<bool> = Spec::flag("Return blast radius grouped by hop layer instead of flat edges"),
     }
 }
 
@@ -104,7 +102,7 @@ tool_args! {
     pub(super) struct TraceArgs {
         repo_path: String = repo_spec(),
         from: String = path_spec("Origin symbol or file"),
-        to: String = path_spec("Destination symbol or file"),
+        to: Option<String> = path_spec("Optional destination symbol or file; if provided, finds the shortest path from origin to destination"),
         budget: Option<u32> = budget_spec(),
         depth: Option<usize> = depth_spec(),
         min_confidence: Option<f32> = confidence_spec(),
@@ -119,6 +117,17 @@ tool_args! {
         budget: Option<u32> = budget_spec(),
         depth: Option<usize> = depth_spec(),
         min_confidence: Option<f32> = confidence_spec(),
+        min_rung: Option<String> = min_rung_spec(),
+    }
+}
+
+tool_args! {
+    pub(super) struct ClonesArgs {
+        repo_path: String = repo_spec(),
+        budget: Option<u32> = budget_spec(),
+        kind: Option<String> = Spec::chars("Filter by symbol kind (e.g. function, method)", 1, 64),
+        min_nodes: Option<u32> = Spec::int("Minimum AST node count to include (default 0)", 0, 100_000),
+        path: Option<String> = path_spec("Filter by file path prefix"),
     }
 }
 
@@ -128,6 +137,7 @@ tool_args! {
         file: String = path_spec("Repository-relative path being edited"),
         content: String = Spec::chars("Proposed full replacement content", 0, 1_048_576),
         budget: Option<u32> = budget_spec(),
+        min_confidence: Option<f32> = confidence_spec(),
     }
 }
 
@@ -163,6 +173,7 @@ tool_args! {
         repo_path: String = repo_spec(),
         query: String = path_spec("Symbol name or prefix"),
         budget: Option<u32> = budget_spec(),
+        semantic: Option<bool> = Spec::flag("Enable BM25 semantic/concept search instead of exact symbol name matching"),
         paths: Option<Vec<String>> = paths_spec(),
         path: Option<String> = path_spec("One path prefix; same as a single entry of paths"),
         languages: Option<Vec<String>> = languages_spec(),
@@ -189,26 +200,32 @@ tool_args! {
     }
 }
 
-/// The options both name queries run with on this surface: the caller's
-/// filters, a verified freshness verdict, and (for `explore`) the neighbourhood.
-fn name_query_options(
+struct NameQueryFilters {
     paths: Option<Vec<String>>,
     path: Option<String>,
     languages: Option<Vec<String>>,
     language: Option<String>,
     kinds: Option<Vec<String>>,
     kind: Option<String>,
+}
+
+/// The options both name queries run with on this surface: the caller's
+/// filters, a verified freshness verdict, and (for `explore`) the neighbourhood.
+fn name_query_options(
+    filters: NameQueryFilters,
     neighborhood: bool,
+    semantic: bool,
 ) -> NameQueryOptions {
     let joined = |list: Option<Vec<String>>, one: Option<String>| -> Vec<String> {
         list.into_iter().flatten().chain(one).collect()
     };
     NameQueryOptions {
-        paths: joined(paths, path),
-        languages: joined(languages, language),
-        kinds: joined(kinds, kind),
+        paths: joined(filters.paths, filters.path),
+        languages: joined(filters.languages, filters.language),
+        kinds: joined(filters.kinds, filters.kind),
         verify_freshness: true,
         neighborhood,
+        semantic,
     }
 }
 
@@ -511,13 +528,18 @@ fn ask_evidence_output_schema() -> Value {
     )
 }
 
+fn contract_description(name: &str) -> String {
+    devmap_mcp_contract::tool_description(name)
+        .unwrap_or_else(|| panic!("devmap-mcp-contract is missing tool description for {name}"))
+}
+
 /// Tool definitions for the DevMap-parity surface, each requiring `repo_path`.
 pub fn tool_definitions() -> Vec<Value> {
     vec![
         tool(
             "devmap_status",
             "DevMap status",
-            "Index health for a repository: generation, node/edge counts, freshness. Call first when another DevMap tool returns an empty or surprising answer.",
+            &contract_description("devmap_status"),
             RepoArgs::properties(),
             &RepoArgs::required(),
             status_output_schema(),
@@ -525,7 +547,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "devmap_search",
             "DevMap search",
-            "Find symbols by name across the indexed repository.",
+            &contract_description("devmap_search"),
             SearchArgs::properties(),
             &SearchArgs::required(),
             search_output_schema(),
@@ -533,7 +555,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "devmap_dependencies",
             "DevMap dependencies",
-            "Outgoing edges from a file in the code graph. These are the file's direct edges, so there is no depth to bound.",
+            &contract_description("devmap_dependencies"),
             DependenciesArgs::properties(),
             &DependenciesArgs::required(),
             envelope_schema(edge_schema()),
@@ -541,7 +563,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "devmap_impact",
             "DevMap impact",
-            "Downstream blast radius / affected callers for a symbol or file.",
+            &contract_description("devmap_impact"),
             ImpactArgs::properties(),
             &ImpactArgs::required(),
             envelope_schema(edge_schema()),
@@ -549,7 +571,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "devmap_trace",
             "DevMap trace",
-            "Shortest edge path between two symbols in the code graph.",
+            &contract_description("devmap_trace"),
             TraceArgs::properties(),
             &TraceArgs::required(),
             envelope_schema(edge_schema()),
@@ -557,7 +579,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "devmap_neighbors",
             "DevMap neighbors",
-            "Callers and callees for up to 16 targets in one exchange.",
+            &contract_description("devmap_neighbors"),
             NeighborsArgs::properties(),
             &NeighborsArgs::required(),
             neighbors_output_schema(),
@@ -565,7 +587,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "devmap_dead_symbols",
             "DevMap dead symbols",
-            "Unreferenced symbols. Unavailable is reported; an empty list never means the check did not run.",
+            &contract_description("devmap_dead_symbols"),
             BudgetArgs::properties(),
             &BudgetArgs::required(),
             dead_symbols_output_schema(),
@@ -573,15 +595,15 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "devmap_clones",
             "DevMap clones",
-            "Duplicate and structurally similar code groups.",
-            BudgetArgs::properties(),
-            &BudgetArgs::required(),
+            &contract_description("devmap_clones"),
+            ClonesArgs::properties(),
+            &ClonesArgs::required(),
             clones_output_schema(),
         ),
         tool(
             "devmap_preview",
             "DevMap preview",
-            "Speculative edit preview: proxies to `devmap preview --json` in a repository a person approved when `devmap` is available on PATH, and otherwise answers `available: false` with the reason (the binary is missing, or the repository is readable without an approval but running devmap in it needs one).",
+            &contract_description("devmap_preview"),
             PreviewArgs::properties(),
             &PreviewArgs::required(),
             preview_output_schema(),
@@ -589,7 +611,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "devmap_explore",
             "DevMap explore",
-            "Definitions matching a query plus callers, callees, and layered blast radius.",
+            &contract_description("devmap_explore"),
             ExploreArgs::properties(),
             &ExploreArgs::required(),
             explore_output_schema(),
@@ -597,7 +619,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "devmap_affected_tests",
             "DevMap affected tests",
-            "Test files reachable through the inbound blast radius of the given targets.",
+            &contract_description("devmap_affected_tests"),
             AffectedTestsArgs::properties(),
             &AffectedTestsArgs::required(),
             affected_tests_output_schema(),
@@ -605,7 +627,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "devmap_ask_evidence",
             "DevMap ask evidence",
-            "Plain-language behaviour query returning ranked files with verbatim source, call relations between hits, and reachable test files.",
+            &contract_description("devmap_ask_evidence"),
             AskEvidenceArgs::properties(),
             &AskEvidenceArgs::required(),
             ask_evidence_output_schema(),
@@ -634,13 +656,16 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
         "devmap_search" => {
             let a: SearchArgs = parse(name, arguments)?;
             let options = name_query_options(
-                a.paths,
-                a.path,
-                a.languages,
-                a.language,
-                a.kinds,
-                a.kind,
+                NameQueryFilters {
+                    paths: a.paths,
+                    path: a.path,
+                    languages: a.languages,
+                    language: a.language,
+                    kinds: a.kinds,
+                    kind: a.kind,
+                },
                 false,
+                a.semantic.unwrap_or(false),
             );
             Ok(json!(crate::codeintel::search_with(
                 &a.repo_path,
@@ -662,6 +687,16 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
         }
         "devmap_impact" => {
             let a: ImpactArgs = parse(name, arguments)?;
+            if a.layers.unwrap_or(false) {
+                if a.min_rung.is_some() {
+                    return Err("min_rung cannot be combined with layers=true".into());
+                }
+                return Ok(json!(crate::codeintel::impact_layered(
+                    &a.repo_path,
+                    &a.target,
+                    a.budget,
+                )));
+            }
             Ok(json!(crate::codeintel::impact_at_rung(
                 &a.repo_path,
                 &a.target,
@@ -673,15 +708,26 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
         }
         "devmap_trace" => {
             let a: TraceArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::trace_between_at_rung(
-                &a.repo_path,
-                &a.from,
-                &a.to,
-                a.budget,
-                a.min_rung.as_deref(),
-                bounds(a.depth, a.min_confidence),
-                None
-            )))
+            if let Some(to) = a.to.as_deref() {
+                Ok(json!(crate::codeintel::trace_between_at_rung(
+                    &a.repo_path,
+                    &a.from,
+                    to,
+                    a.budget,
+                    a.min_rung.as_deref(),
+                    bounds(a.depth, a.min_confidence),
+                    None
+                )))
+            } else {
+                Ok(json!(crate::codeintel::trace_at_rung(
+                    &a.repo_path,
+                    &a.from,
+                    a.budget,
+                    a.min_rung.as_deref(),
+                    bounds(a.depth, a.min_confidence),
+                    None
+                )))
+            }
         }
         "devmap_neighbors" => {
             let a: NeighborsArgs = parse(name, arguments)?;
@@ -690,7 +736,7 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
                     &a.repo_path,
                     &a.targets,
                     a.budget,
-                    None,
+                    a.min_rung.as_deref(),
                     bounds(a.depth, a.min_confidence)
                 )
             )))
@@ -703,8 +749,14 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
             )))
         }
         "devmap_clones" => {
-            let a: BudgetArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::clones(&a.repo_path, a.budget)))
+            let a: ClonesArgs = parse(name, arguments)?;
+            Ok(json!(crate::codeintel::clones_filtered(
+                &a.repo_path,
+                a.budget,
+                a.kind.as_deref(),
+                a.min_nodes,
+                a.path.as_deref(),
+            )))
         }
         "devmap_preview" => {
             let a: PreviewArgs = parse(name, arguments)?;
@@ -713,18 +765,22 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
                 &a.file,
                 &a.content,
                 a.budget,
+                a.min_confidence,
             ))
         }
         "devmap_explore" => {
             let a: ExploreArgs = parse(name, arguments)?;
             let options = name_query_options(
-                a.paths,
-                a.path,
-                a.languages,
-                a.language,
-                a.kinds,
-                a.kind,
+                NameQueryFilters {
+                    paths: a.paths,
+                    path: a.path,
+                    languages: a.languages,
+                    language: a.language,
+                    kinds: a.kinds,
+                    kind: a.kind,
+                },
                 true,
+                false,
             );
             Ok(json!(crate::codeintel::explore_with(
                 &a.repo_path,
@@ -771,7 +827,13 @@ fn preview_unavailable(file: &str, reason: impl Into<String>) -> Value {
     })
 }
 
-fn proxy_devmap_preview(repo_path: &str, file: &str, content: &str, budget: Option<u32>) -> Value {
+fn proxy_devmap_preview(
+    repo_path: &str,
+    file: &str,
+    content: &str,
+    budget: Option<u32>,
+    min_confidence: Option<f32>,
+) -> Value {
     // Trust is decided before anything else, so the answer for a repository
     // does not depend on whether `devmap` happens to be on this host's PATH.
     // A repository that names a program is refused, as every other devmap_*
@@ -805,6 +867,7 @@ fn proxy_devmap_preview(repo_path: &str, file: &str, content: &str, budget: Opti
         file,
         content,
         budget,
+        min_confidence,
         |bin, repo, args, stdin| {
             let cmd = crate::engine::process::build_capture_command(
                 bin,
@@ -833,6 +896,7 @@ fn proxy_devmap_preview_with<F>(
     file: &str,
     content: &str,
     budget: Option<u32>,
+    min_confidence: Option<f32>,
     runner: F,
 ) -> Value
 where
@@ -852,6 +916,7 @@ where
     };
     let repo_str = repo.to_string_lossy().into_owned();
     let budget_str = budget.map(|b| b.to_string());
+    let min_confidence_str = min_confidence.map(|c| c.to_string());
     let mut args: Vec<&str> = vec![
         "preview",
         "--file",
@@ -867,6 +932,10 @@ where
     if let Some(b) = budget_str.as_deref() {
         args.push("--budget");
         args.push(b);
+    }
+    if let Some(c) = min_confidence_str.as_deref() {
+        args.push("--min-confidence");
+        args.push(c);
     }
     let (success, status_code, stdout, stderr) =
         match runner(binary_path, &repo, &args, content.as_bytes()) {
@@ -1563,11 +1632,13 @@ mod tests {
             "src/lib.rs",
             "pub fn f() {}",
             Some(500),
+            Some(0.5),
             |bin, _, args, stdin| {
                 assert_eq!(bin, "/fake/bin/devmap");
                 assert!(args.contains(&"--json"));
                 assert!(args.contains(&"preview"));
                 assert!(args.windows(2).any(|w| w == ["--budget", "500"]));
+                assert!(args.windows(2).any(|w| w == ["--min-confidence", "0.5"]));
                 assert_eq!(stdin, b"pub fn f() {}");
                 Ok((
                     true,
@@ -1588,6 +1659,7 @@ mod tests {
             &repo,
             "src/lib.rs",
             "pub fn f() {}",
+            None,
             None,
             |_, _, _, _| Ok((false, 1, Vec::new(), b"no devmap index".to_vec())),
         );
@@ -1615,10 +1687,88 @@ mod tests {
             "src/lib.rs",
             "x",
             None,
+            None,
             |_, _, _, _| panic!("must not spawn devmap on untrusted repo"),
         );
         assert_eq!(refused["available"], false);
         assert_eq!(refused["delta_available"], false);
+    }
+
+    #[test]
+    fn devmap_tools_match_vendored_contract_names_descriptions_and_schemas() {
+        use std::collections::BTreeSet;
+
+        let definitions = tool_definitions();
+        assert_eq!(definitions.len(), TOOL_NAMES.len());
+
+        for def in &definitions {
+            let name = def["name"].as_str().expect("tool name");
+            assert!(
+                devmap_mcp_contract::TOOL_NAMES.contains(&name),
+                "{name} is not in devmap_mcp_contract::TOOL_NAMES"
+            );
+
+            let expected_desc = devmap_mcp_contract::tool_description(name)
+                .unwrap_or_else(|| panic!("missing contract description for {name}"));
+            assert_eq!(
+                def["description"].as_str().expect("description"),
+                expected_desc,
+                "{name} description drifted from devmap-mcp-contract"
+            );
+            assert!(
+                expected_desc.contains("repo_path") && expected_desc.contains("repository.root"),
+                "{name} description missing Cursor multi-tab repo_path / repository.root guidance"
+            );
+
+            let actual = &def["inputSchema"];
+            let contract = devmap_mcp_contract::tool_input_schema(name)
+                .unwrap_or_else(|| panic!("missing contract schema for {name}"));
+
+            let actual_required: BTreeSet<&str> = actual["required"]
+                .as_array()
+                .expect("actual required")
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            let contract_required: BTreeSet<&str> = contract["required"]
+                .as_array()
+                .expect("contract required")
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            assert_eq!(
+                actual_required, contract_required,
+                "{name} required fields drifted from devmap-mcp-contract"
+            );
+
+            let actual_props: BTreeSet<&str> = actual["properties"]
+                .as_object()
+                .expect("actual properties")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            let contract_props: BTreeSet<&str> = contract["properties"]
+                .as_object()
+                .expect("contract properties")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(
+                actual_props, contract_props,
+                "{name} property keys drifted from devmap-mcp-contract"
+            );
+
+            assert_eq!(
+                actual["additionalProperties"],
+                json!(false),
+                "{name} must keep additionalProperties: false"
+            );
+            assert_eq!(
+                contract["additionalProperties"],
+                json!(false),
+                "{name} contract schema must declare additionalProperties: false"
+            );
+        }
     }
 
     #[test]

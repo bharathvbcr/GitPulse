@@ -1,0 +1,18 @@
+[package]
+name = "devmap-mcp-contract"
+version = "0.2.5"
+edition = "2021"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/bharathvbcr/DevCouncil"
+description = "Transport-free DevMap MCP contract: tool names, instructions, descriptions, and input schemas"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "warn"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive", "rc"] }
+serde_json = { version = "1.0" }
