@@ -530,7 +530,9 @@ pub fn reflink_copy_file(src: &Path, dst: &Path) -> Result<ReflinkResult, Comman
         }
         #[cfg(target_os = "linux")]
         {
-            if try_linux_ficlone(src, &staging).unwrap_or(false) {
+            use std::os::unix::fs::PermissionsExt;
+            let executable = meta.permissions().mode() & 0o111 != 0;
+            if try_linux_ficlone(src, &staging, executable).unwrap_or(false) {
                 is_cow = true;
             }
         }
@@ -941,25 +943,149 @@ fn try_clone_file(src: &Path, dst: &Path) -> bool {
     false
 }
 
+#[cfg(target_os = "macos")]
+fn try_macos_clonefile(src: &Path, dst: &Path) -> bool {
+    if let (Some(src_s), Some(dst_s)) = (src.to_str(), dst.to_str()) {
+        if let (Ok(src_c), Ok(dst_c)) = (CString::new(src_s), CString::new(dst_s)) {
+            // SAFETY: `src_c` and `dst_c` are valid NUL-terminated C strings.
+            if unsafe { libc::clonefile(src_c.as_ptr(), dst_c.as_ptr(), 0) } == 0 {
+                return true;
+            }
+            let _ = fs::remove_file(dst);
+        }
+    }
+    false
+}
+
+/// Reusable per-file Copy-on-Write cloner initialized from a single volume probe.
+///
+/// Probing once per worktree checkout avoids repeating `statfs` or Windows
+/// `GetVolumePathNameW`/`GetVolumeInformationW` and cluster-size lookups for
+/// every tracked file in a repository.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CowFileCloner {
+    backend: CowBackend,
+    #[cfg(windows)]
+    cluster_size: u64,
+}
+
+impl CowFileCloner {
+    /// Probes CoW capability for `dir` once and returns a cloner when the volume
+    /// supports a native file-clone backend.
+    pub(crate) fn probe(dir: &Path) -> Option<Self> {
+        if byte_copy_forced() {
+            return None;
+        }
+        let report = probe_cow_capability(dir);
+        if !report.supported {
+            return None;
+        }
+        match report.backend {
+            CowBackend::ApfsClonefile
+            | CowBackend::LinuxFiclone
+            | CowBackend::WindowsRefsDuplicateExtents => Some(Self {
+                backend: report.backend,
+                #[cfg(windows)]
+                cluster_size: crate::sysload::block_size(dir).unwrap_or(4096).max(4096),
+            }),
+            CowBackend::ByteCopyFallback => None,
+        }
+    }
+
+    /// Clones a single regular file from `src` to `dst`, applying `executable`
+    /// permissions on platforms where the clone primitive creates a new inode
+    /// rather than copying metadata (Linux `FICLONE`).
+    pub(crate) fn clone_file(&self, src: &Path, dst: &Path, executable: bool) -> bool {
+        if byte_copy_forced() {
+            return false;
+        }
+        match self.backend {
+            CowBackend::ApfsClonefile => {
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = executable;
+                    try_macos_clonefile(src, dst)
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = (src, dst, executable);
+                    false
+                }
+            }
+            CowBackend::LinuxFiclone => {
+                #[cfg(target_os = "linux")]
+                {
+                    try_linux_ficlone(src, dst, executable).unwrap_or(false)
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = (src, dst, executable);
+                    false
+                }
+            }
+            CowBackend::WindowsRefsDuplicateExtents => {
+                #[cfg(windows)]
+                {
+                    let _ = executable;
+                    try_windows_refs_duplicate_extents_with_cluster(src, dst, self.cluster_size)
+                        .unwrap_or(false)
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = (src, dst, executable);
+                    false
+                }
+            }
+            CowBackend::ByteCopyFallback => false,
+        }
+    }
+}
+
+/// Returns whether two existing filesystem paths reside on the same volume,
+/// which is required by APFS `clonefile(2)`, Linux `FICLONE`, and Windows ReFS
+/// `FSCTL_DUPLICATE_EXTENTS_TO_FILE`.
+pub(crate) fn paths_on_same_volume(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (Ok(meta_a), Ok(meta_b)) = (fs::metadata(a), fs::metadata(b)) else {
+            return false;
+        };
+        meta_a.dev() == meta_b.dev()
+    }
+    #[cfg(windows)]
+    {
+        if !a.exists() || !b.exists() {
+            return false;
+        }
+        let (Some(root_a), Some(root_b)) = (windows_volume_root(a), windows_volume_root(b)) else {
+            return false;
+        };
+        let str_a = String::from_utf16_lossy(&root_a[..root_a.len().saturating_sub(1)]);
+        let str_b = String::from_utf16_lossy(&root_b[..root_b.len().saturating_sub(1)]);
+        str_a.eq_ignore_ascii_case(&str_b)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (a, b);
+        false
+    }
+}
+
 /// This platform's per-file clone: `clonefile(2)` on macOS, FICLONE on Linux,
-/// none elsewhere.
+/// ReFS `FSCTL_DUPLICATE_EXTENTS_TO_FILE` on Windows, none elsewhere.
 fn clone_primitive(src: &Path, dst: &Path) -> bool {
     #[cfg(target_os = "macos")]
     {
-        if let (Some(src_s), Some(dst_s)) = (src.to_str(), dst.to_str()) {
-            if let (Ok(src_c), Ok(dst_c)) = (CString::new(src_s), CString::new(dst_s)) {
-                // SAFETY: `src_c` and `dst_c` are valid NUL-terminated C strings.
-                if unsafe { libc::clonefile(src_c.as_ptr(), dst_c.as_ptr(), 0) } == 0 {
-                    return true;
-                }
-                let _ = fs::remove_file(dst);
-            }
-        }
-        false
+        try_macos_clonefile(src, dst)
     }
     #[cfg(target_os = "linux")]
     {
-        try_linux_ficlone(src, dst).unwrap_or(false)
+        use std::os::unix::fs::PermissionsExt;
+        let executable = fs::metadata(src)
+            .ok()
+            .is_some_and(|m| m.permissions().mode() & 0o111 != 0);
+        try_linux_ficlone(src, dst, executable).unwrap_or(false)
     }
     #[cfg(windows)]
     {
@@ -1183,7 +1309,7 @@ pub fn probe_cow_capability(path: &Path) -> CowCapabilityReport {
 }
 
 #[cfg(windows)]
-fn probe_windows_volume_capability(path: &Path) -> CowCapabilityReport {
+fn windows_volume_root(path: &Path) -> Option<Vec<u16>> {
     use std::os::windows::ffi::OsStrExt;
 
     #[link(name = "kernel32")]
@@ -1193,6 +1319,28 @@ fn probe_windows_volume_capability(path: &Path) -> CowCapabilityReport {
             lpszVolumePathName: *mut u16,
             cchBufferLength: u32,
         ) -> i32;
+    }
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut vol_root = vec![0u16; wide.len().max(260)];
+    // SAFETY: valid NUL-terminated input and writable output buffer.
+    if unsafe { GetVolumePathNameW(wide.as_ptr(), vol_root.as_mut_ptr(), vol_root.len() as u32) }
+        == 0
+    {
+        return None;
+    }
+    let len = vol_root
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(vol_root.len());
+    vol_root.truncate(len + 1);
+    Some(vol_root)
+}
+
+#[cfg(windows)]
+fn probe_windows_volume_capability(path: &Path) -> CowCapabilityReport {
+    #[link(name = "kernel32")]
+    extern "system" {
         fn GetVolumeInformationW(
             lpRootPathName: *const u16,
             lpVolumeNameBuffer: *mut u16,
@@ -1205,12 +1353,7 @@ fn probe_windows_volume_capability(path: &Path) -> CowCapabilityReport {
         ) -> i32;
     }
 
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    let mut vol_root = [0u16; 260];
-    // SAFETY: valid NUL-terminated input and writable output buffer.
-    if unsafe { GetVolumePathNameW(wide.as_ptr(), vol_root.as_mut_ptr(), vol_root.len() as u32) }
-        == 0
-    {
+    let Some(vol_root) = windows_volume_root(path) else {
         return CowCapabilityReport {
             backend: CowBackend::ByteCopyFallback,
             supported: false,
@@ -1220,7 +1363,7 @@ fn probe_windows_volume_capability(path: &Path) -> CowCapabilityReport {
                     .to_owned(),
             ),
         };
-    }
+    };
 
     let mut fs_flags: u32 = 0;
     let mut fs_name = [0u16; 64];
@@ -1258,6 +1401,21 @@ fn probe_windows_volume_capability(path: &Path) -> CowCapabilityReport {
 
 #[cfg(windows)]
 fn try_windows_refs_duplicate_extents(src: &Path, dst: &Path) -> Result<bool, ()> {
+    let parent = dst.parent().unwrap_or(dst);
+    let cap = probe_windows_volume_capability(parent);
+    if !cap.supported || cap.backend != CowBackend::WindowsRefsDuplicateExtents {
+        return Ok(false);
+    }
+    let cluster_size = crate::sysload::block_size(parent).unwrap_or(4096).max(4096);
+    try_windows_refs_duplicate_extents_with_cluster(src, dst, cluster_size)
+}
+
+#[cfg(windows)]
+fn try_windows_refs_duplicate_extents_with_cluster(
+    src: &Path,
+    dst: &Path,
+    cluster_size: u64,
+) -> Result<bool, ()> {
     use std::ffi::c_void;
     use std::fs::OpenOptions;
     use std::os::windows::io::AsRawHandle;
@@ -1287,12 +1445,6 @@ fn try_windows_refs_duplicate_extents(src: &Path, dst: &Path) -> Result<bool, ()
         ) -> i32;
     }
 
-    let parent = dst.parent().unwrap_or(dst);
-    let cap = probe_windows_volume_capability(parent);
-    if !cap.supported || cap.backend != CowBackend::WindowsRefsDuplicateExtents {
-        return Ok(false);
-    }
-
     let src_file = OpenOptions::new().read(true).open(src).map_err(|_| ())?;
     let src_len = src_file.metadata().map_err(|_| ())?.len();
     let dst_file = OpenOptions::new()
@@ -1306,12 +1458,22 @@ fn try_windows_refs_duplicate_extents(src: &Path, dst: &Path) -> Result<bool, ()
         return Ok(true);
     }
 
-    let cluster_size = crate::sysload::block_size(parent).unwrap_or(4096).max(4096);
-    let aligned = src_len
+    let cluster_size = cluster_size.max(4096);
+    let Some(aligned) = src_len
         .checked_add(cluster_size - 1)
         .map(|v| (v / cluster_size) * cluster_size)
-        .ok_or(())?;
+    else {
+        drop(dst_file);
+        let _ = fs::remove_file(dst);
+        return Err(());
+    };
+    let Ok(byte_count) = i64::try_from(aligned) else {
+        drop(dst_file);
+        let _ = fs::remove_file(dst);
+        return Err(());
+    };
     if dst_file.set_len(aligned).is_err() {
+        drop(dst_file);
         let _ = fs::remove_file(dst);
         return Ok(false);
     }
@@ -1320,7 +1482,7 @@ fn try_windows_refs_duplicate_extents(src: &Path, dst: &Path) -> Result<bool, ()
         file_handle: src_file.as_raw_handle(),
         source_file_offset: 0,
         target_file_offset: 0,
-        byte_count: i64::try_from(aligned).map_err(|_| ())?,
+        byte_count,
     };
     let mut returned: u32 = 0;
     // SAFETY: `dst_file` and `src_file` stay open for the duration of the ioctl,
@@ -1483,9 +1645,21 @@ fn copy_link(link: &Path, _target: &Path) -> Result<(), CommandError> {
     .into())
 }
 
+/// Permission mode passed to `open(2)` when creating a Linux `FICLONE` target,
+/// matching Git's `0o777` (`100755`) / `0o666` (`100644`) umask-filtered modes.
 #[cfg(target_os = "linux")]
-fn try_linux_ficlone(src: &Path, dst: &Path) -> Result<bool, ()> {
+pub(crate) fn linux_ficlone_open_mode(executable: bool) -> u32 {
+    if executable {
+        0o777
+    } else {
+        0o666
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn try_linux_ficlone(src: &Path, dst: &Path, executable: bool) -> Result<bool, ()> {
     use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::AsRawFd;
 
     const FICLONE: libc::c_ulong = 0x40049409;
@@ -1494,6 +1668,7 @@ fn try_linux_ficlone(src: &Path, dst: &Path) -> Result<bool, ()> {
     let dst_file = OpenOptions::new()
         .write(true)
         .create_new(true)
+        .mode(linux_ficlone_open_mode(executable))
         .open(dst)
         .map_err(|_| ())?;
 
@@ -1505,6 +1680,7 @@ fn try_linux_ficlone(src: &Path, dst: &Path) -> Result<bool, ()> {
     if res == 0 {
         Ok(true)
     } else {
+        drop(dst_file);
         let _ = fs::remove_file(dst);
         Ok(false)
     }

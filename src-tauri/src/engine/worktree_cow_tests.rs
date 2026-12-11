@@ -1,4 +1,4 @@
-//! What `try_add_worktree_cow_macos` may clone and what git must check out.
+//! What `try_add_worktree_cow` may clone and what git must check out.
 //!
 //! A clone is only right when the donor's working-tree bytes are exactly what
 //! `git checkout` writes for that path in the new worktree. The oracle in
@@ -9,9 +9,11 @@ use crate::test_support::{git_in, trust_repo};
 use std::time::{Duration, SystemTime};
 
 /// Tracked files that conversion cannot change, and so may be cloned.
+#[cfg(unix)]
 const CLONEABLE: &[&str] = &[".gitattributes", "plain.txt", "sub/plain2.rs"];
 /// Tracked files git must write, because the form checkout produces depends
 /// on a filter, an encoding, `ident` or a CRLF conversion.
+#[cfg(unix)]
 const CHECKED_OUT: &[&str] = &["run.bat", "doc.filt", "a.id", "w.enc"];
 
 fn old_time() -> SystemTime {
@@ -31,6 +33,7 @@ fn mtime(path: &Path) -> SystemTime {
     std::fs::metadata(path).unwrap().modified().unwrap()
 }
 
+#[cfg(unix)]
 fn utf16le(text: &str) -> Vec<u8> {
     text.encode_utf16().flat_map(u16::to_le_bytes).collect()
 }
@@ -38,6 +41,7 @@ fn utf16le(text: &str) -> Vec<u8> {
 /// A GitPulse-shaped donor: `* text=auto eol=lf` plus a CRLF script, a real
 /// clean/smudge filter, an `ident` file and a re-encoded file, all checked out
 /// by git and then made old so a fresh mtime means "written by this lane".
+#[cfg(unix)]
 fn donor(sandbox: &Path) -> PathBuf {
     let main = sandbox.join("main");
     std::fs::create_dir_all(main.join("sub")).unwrap();
@@ -79,6 +83,7 @@ fn donor(sandbox: &Path) -> PathBuf {
     main
 }
 
+#[cfg(unix)]
 #[test]
 fn cow_checkout_runs_on_text_auto_eol_lf_and_leaves_converted_paths_to_git() {
     let sandbox = tempfile::TempDir::new().unwrap();
@@ -105,6 +110,7 @@ fn cow_checkout_runs_on_text_auto_eol_lf_and_leaves_converted_paths_to_git() {
             "{rel} must be byte-identical to a plain `git worktree add`"
         );
     }
+    #[cfg(target_os = "macos")]
     for rel in CLONEABLE {
         assert_eq!(
             mtime(&lane.join(rel)),
@@ -170,6 +176,7 @@ fn autocrlf_true_leaves_every_text_path_to_git_and_matches_a_plain_checkout() {
     );
 }
 
+#[cfg(target_os = "macos")]
 fn load1() -> f64 {
     let mut load = [0f64; 3];
     // SAFETY: `getloadavg` writes at most the 3 doubles it is given.
@@ -178,6 +185,7 @@ fn load1() -> f64 {
 }
 
 /// (min, median, max) of `values`, which must not be empty.
+#[cfg(target_os = "macos")]
 fn spread(values: &[f64]) -> (f64, f64, f64) {
     let mut sorted = values.to_vec();
     sorted.sort_by(f64::total_cmp);
@@ -190,8 +198,10 @@ fn spread(values: &[f64]) -> (f64, f64, f64) {
 
 /// A round whose 1-minute load average, before or after, is above this is
 /// reported as contaminated, never dropped.
+#[cfg(target_os = "macos")]
 const QUIET_LOAD: f64 = 30.0;
 
+#[cfg(target_os = "macos")]
 fn measure_env() -> (PathBuf, usize) {
     let repo = PathBuf::from(std::env::var("GITPULSE_COW_MEASURE_REPO").expect("repo path"));
     let runs = std::env::var("GITPULSE_COW_MEASURE_N")
@@ -206,11 +216,12 @@ fn measure_env() -> (PathBuf, usize) {
 /// lanes of each arm from the scratch repository named by
 /// `GITPULSE_COW_MEASURE_REPO`, interleaved, both through `add_worktree` (the
 /// lock, validation and account marker are in both). `plain` passes neither a
-/// branch nor `--detach`, which `try_add_worktree_cow_macos` declines, so
+/// branch nor `--detach`, which `try_add_worktree_cow` declines, so
 /// `add_worktree` runs the plain `git worktree add`; `cow` passes a branch.
 /// Wall time is reported without and with a `sync(2)` flush of the lane's
 /// freshly written pages, with the load average either side of each lane, and
 /// the bytes the lane owns (clone-private; a clone of the donor owns nothing).
+#[cfg(target_os = "macos")]
 #[test]
 #[ignore = "measurement: set GITPULSE_COW_MEASURE_REPO to a scratch clone"]
 fn cow_lane_creation_cost() {
@@ -279,12 +290,13 @@ fn cow_lane_creation_cost() {
 }
 
 /// Measurement, not a check. Runs each phase of the clone path by itself, in
-/// the order `try_add_worktree_cow_macos` runs them and through the same
+/// the order `try_add_worktree_cow` runs them and through the same
 /// helpers and the same git wrapper, and prints each phase's min / median /
 /// max over `GITPULSE_COW_MEASURE_N` rounds. The phases are re-run here, not
 /// instrumented in production code, so their sum is the clone path without
 /// `add_worktree`'s own overhead. One raw plain `git worktree add` is traced
 /// with `GIT_TRACE_PERFORMANCE` for the plain arm's breakdown.
+#[cfg(target_os = "macos")]
 #[test]
 #[ignore = "measurement: set GITPULSE_COW_MEASURE_REPO to a scratch clone"]
 fn cow_phase_timings() {
@@ -379,9 +391,11 @@ fn cow_phase_timings() {
             &mut phases,
             "clonefile loop (create_dir_all + clone)",
             || {
+                let cloner = crate::engine::cow_clone::CowFileCloner::probe(&parent)
+                    .expect("CoW cloner available on measurement volume");
                 let mut created: std::collections::HashSet<PathBuf> =
                     std::collections::HashSet::new();
-                for (_, oid, rel) in &target_entries {
+                for (mode, oid, rel) in &target_entries {
                     if !candidate_set.contains(rel.as_str()) || converted.contains(rel) {
                         continue;
                     }
@@ -391,7 +405,7 @@ fn cow_phase_timings() {
                             std::fs::create_dir_all(parent).unwrap();
                         }
                     }
-                    if try_apfs_clone_regular_file(&repo.join(rel), &dst) {
+                    if cloner.clone_file(&repo.join(rel), &dst, mode == "100755") {
                         cloned.push((rel.clone(), oid.clone()));
                     }
                 }
@@ -481,6 +495,7 @@ fn attrs(
 /// A repository with files named so that `git hash-object --stdin-paths`
 /// would read a different file than the one named: it unquotes a line that
 /// starts with `"` and drops a trailing CR.
+#[cfg(unix)]
 fn repo_with_awkward_names(sandbox: &Path, same_content: bool) -> PathBuf {
     let repo = sandbox.join("main");
     std::fs::create_dir_all(&repo).unwrap();
@@ -500,6 +515,7 @@ fn repo_with_awkward_names(sandbox: &Path, same_content: bool) -> PathBuf {
     repo
 }
 
+#[cfg(unix)]
 #[test]
 fn a_clone_is_never_verified_against_a_file_that_stdin_paths_would_name_instead() {
     let sandbox = tempfile::TempDir::new().unwrap();
@@ -526,6 +542,7 @@ fn a_clone_is_never_verified_against_a_file_that_stdin_paths_would_name_instead(
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn paths_stdin_paths_cannot_name_exactly_are_checked_out_by_git_not_cloned() {
     let sandbox = tempfile::TempDir::new().unwrap();
@@ -544,6 +561,7 @@ fn paths_stdin_paths_cannot_name_exactly_are_checked_out_by_git_not_cloned() {
     )
     .expect("add_worktree");
 
+    #[cfg(target_os = "macos")]
     for rel in ["x", "y"] {
         assert_eq!(mtime(&lane.join(rel)), old_time(), "{rel:?} is cloned");
     }
@@ -709,6 +727,9 @@ fn a_hook_that_is_not_executable_does_not_stop_the_clone() {
         false,
     )
     .expect("add_worktree");
+    assert_eq!(post_checkout_hook_file_is_executable(&main), Some(false));
+    assert_eq!(std::fs::read(lane.join("a.txt")).unwrap(), b"a\n");
+    #[cfg(target_os = "macos")]
     assert_eq!(
         mtime(&lane.join("a.txt")),
         old_time(),
@@ -788,4 +809,243 @@ fn a_clone_whose_bytes_are_not_its_blob_is_reported() {
     assert!(clones_that_are_not_their_blob(&repo, &[])
         .unwrap()
         .is_empty());
+}
+
+#[test]
+fn config_eol_may_be_crlf_handles_windows_and_unix_defaults() {
+    // Windows (`native_is_crlf = true`): unset or `native` core.eol may produce CRLF.
+    assert!(config_eol_may_be_crlf(None, None, true));
+    assert!(config_eol_may_be_crlf(None, Some("native"), true));
+    assert!(config_eol_may_be_crlf(Some("false"), None, true));
+    assert!(config_eol_may_be_crlf(Some("false"), Some("native"), true));
+    assert!(config_eol_may_be_crlf(Some("input"), None, true));
+    assert!(!config_eol_may_be_crlf(None, Some("lf"), true));
+    assert!(!config_eol_may_be_crlf(Some("false"), Some("lf"), true));
+    assert!(config_eol_may_be_crlf(Some("true"), Some("lf"), true));
+    assert!(config_eol_may_be_crlf(None, Some("crlf"), true));
+
+    // Unix (`native_is_crlf = false`): unset or `native` core.eol is LF.
+    assert!(!config_eol_may_be_crlf(None, None, false));
+    assert!(!config_eol_may_be_crlf(None, Some("native"), false));
+    assert!(!config_eol_may_be_crlf(Some("false"), None, false));
+    assert!(!config_eol_may_be_crlf(Some("input"), None, false));
+    assert!(!config_eol_may_be_crlf(None, Some("lf"), false));
+    assert!(config_eol_may_be_crlf(Some("true"), None, false));
+    assert!(config_eol_may_be_crlf(None, Some("crlf"), false));
+    assert!(config_eol_may_be_crlf(None, Some("unknown"), false));
+}
+
+#[test]
+fn collect_donor_clean_and_probe_prefers_non_empty_file() {
+    let sandbox = tempfile::TempDir::new().unwrap();
+    let repo = sandbox.path();
+    std::fs::write(repo.join("empty.txt"), b"").unwrap();
+    std::fs::write(repo.join("data.sh"), b"#!/bin/sh\necho ok\n").unwrap();
+
+    let entries = vec![
+        (
+            "100644".to_string(),
+            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391".to_string(),
+            "empty.txt".to_string(),
+        ),
+        (
+            "100755".to_string(),
+            "1111111111111111111111111111111111111111".to_string(),
+            "data.sh".to_string(),
+        ),
+    ];
+    let dirty = std::collections::HashSet::new();
+    let result = collect_donor_clean_and_probe(repo, entries, &dirty);
+    assert_eq!(result.clean_entries.len(), 2);
+    assert_eq!(result.probe_src, Some((repo.join("data.sh"), true)));
+
+    // When only empty files exist, fall back to the empty file.
+    let only_empty = vec![(
+        "100644".to_string(),
+        "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391".to_string(),
+        "empty.txt".to_string(),
+    )];
+    let empty_result = collect_donor_clean_and_probe(repo, only_empty, &dirty);
+    assert_eq!(
+        empty_result.probe_src,
+        Some((repo.join("empty.txt"), false))
+    );
+}
+
+#[test]
+fn same_volume_helper_matches_siblings_in_same_tempdir() {
+    let sandbox = tempfile::TempDir::new().unwrap();
+    let child = sandbox.path().join("child");
+    std::fs::create_dir_all(&child).unwrap();
+    assert!(crate::engine::cow_clone::paths_on_same_volume(
+        sandbox.path(),
+        &child
+    ));
+    assert!(!crate::engine::cow_clone::paths_on_same_volume(
+        sandbox.path(),
+        &sandbox.path().join("does-not-exist")
+    ));
+}
+
+#[test]
+fn unsupported_filesystem_falls_back_to_plain_git_worktree_add() {
+    let sandbox = tempfile::TempDir::new().unwrap();
+    let main = sandbox.path().join("main");
+    std::fs::create_dir_all(&main).unwrap();
+    git_in(&main, &["init", "-b", "main"]);
+    trust_repo(&main);
+    std::fs::write(main.join("hello.txt"), "hello world\n").unwrap();
+    git_in(&main, &["add", "."]);
+    git_in(&main, &["commit", "-m", "initial"]);
+
+    let lane = sandbox.path().join("lane");
+    crate::engine::cow_clone::with_forced_byte_copy(|| {
+        assert!(
+            crate::engine::cow_clone::CowFileCloner::probe(sandbox.path()).is_none(),
+            "forced byte copy simulates an unsupported filesystem"
+        );
+        let cow_res =
+            try_add_worktree_cow(&main, lane.to_str().unwrap(), Some("lane"), None, false)
+                .expect("try_add_worktree_cow should return Ok(None) on unsupported FS");
+        assert!(cow_res.is_none());
+        assert!(
+            !lane.exists(),
+            "fallback must happen before running any git write"
+        );
+
+        add_worktree(
+            main.to_str().unwrap(),
+            lane.to_str().unwrap(),
+            Some("lane"),
+            None,
+            false,
+        )
+        .expect("add_worktree should fall back to plain git worktree add");
+    });
+
+    assert_eq!(
+        std::fs::read(lane.join("hello.txt")).unwrap(),
+        b"hello world\n"
+    );
+    let status = crate::engine::git_cli::git_captured(&lane, &["status", "--porcelain"]).unwrap();
+    assert!(status.stdout.is_empty(), "fallback lane must be clean");
+}
+
+#[cfg(unix)]
+#[test]
+fn worktree_checkout_preserves_100755_executable_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sandbox = tempfile::TempDir::new().unwrap();
+    let main = sandbox.path().join("main");
+    std::fs::create_dir_all(&main).unwrap();
+    git_in(&main, &["init", "-b", "main"]);
+    trust_repo(&main);
+
+    let script = main.join("run.sh");
+    std::fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(main.join("plain.txt"), "data\n").unwrap();
+    git_in(&main, &["add", "."]);
+    git_in(&main, &["commit", "-m", "initial"]);
+
+    let lane = sandbox.path().join("lane");
+    add_worktree(
+        main.to_str().unwrap(),
+        lane.to_str().unwrap(),
+        Some("lane"),
+        None,
+        false,
+    )
+    .expect("add_worktree");
+
+    let script_mode = std::fs::metadata(lane.join("run.sh"))
+        .unwrap()
+        .permissions()
+        .mode();
+    let plain_mode = std::fs::metadata(lane.join("plain.txt"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_ne!(
+        script_mode & 0o100,
+        0,
+        "100755 tracked script must remain executable, got mode 0o{script_mode:o}"
+    );
+    assert_eq!(
+        plain_mode & 0o111,
+        0,
+        "100644 tracked file must not gain execute bits, got mode 0o{plain_mode:o}"
+    );
+    let status = crate::engine::git_cli::git_captured(&lane, &["status", "--porcelain"]).unwrap();
+    assert!(status.stdout.is_empty(), "lane must be clean");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_ficlone_open_mode_preserves_git_executable_bit() {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    assert_eq!(
+        crate::engine::cow_clone::linux_ficlone_open_mode(true),
+        0o777
+    );
+    assert_eq!(
+        crate::engine::cow_clone::linux_ficlone_open_mode(false),
+        0o666
+    );
+
+    let sandbox = tempfile::TempDir::new().unwrap();
+    let exec_path = sandbox.path().join("exec.sh");
+    let plain_path = sandbox.path().join("plain.txt");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(crate::engine::cow_clone::linux_ficlone_open_mode(true))
+        .open(&exec_path)
+        .unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(crate::engine::cow_clone::linux_ficlone_open_mode(false))
+        .open(&plain_path)
+        .unwrap();
+
+    let exec_mode = std::fs::metadata(&exec_path).unwrap().permissions().mode();
+    let plain_mode = std::fs::metadata(&plain_path).unwrap().permissions().mode();
+    assert_ne!(
+        exec_mode & 0o100,
+        0,
+        "mode 0o777 with umask must preserve owner execute bit, got 0o{exec_mode:o}"
+    );
+    assert_eq!(
+        plain_mode & 0o111,
+        0,
+        "mode 0o666 with umask must not set execute bits, got 0o{plain_mode:o}"
+    );
+
+    // If running on a FICLONE-capable Linux filesystem (btrfs/XFS/bcachefs),
+    // exercise CowFileCloner::clone_file end-to-end as well.
+    if let Some(cloner) = crate::engine::cow_clone::CowFileCloner::probe(sandbox.path()) {
+        let src = sandbox.path().join("src.bin");
+        std::fs::write(&src, b"#!/bin/sh\necho cloned\n").unwrap();
+        let cloned_exec = sandbox.path().join("cloned_exec.sh");
+        let cloned_plain = sandbox.path().join("cloned_plain.txt");
+        assert!(cloner.clone_file(&src, &cloned_exec, true));
+        assert!(cloner.clone_file(&src, &cloned_plain, false));
+        let ce_mode = std::fs::metadata(&cloned_exec)
+            .unwrap()
+            .permissions()
+            .mode();
+        let cp_mode = std::fs::metadata(&cloned_plain)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_ne!(ce_mode & 0o100, 0);
+        assert_eq!(cp_mode & 0o111, 0);
+        assert_eq!(
+            std::fs::read(&cloned_exec).unwrap(),
+            b"#!/bin/sh\necho cloned\n"
+        );
+    }
 }
