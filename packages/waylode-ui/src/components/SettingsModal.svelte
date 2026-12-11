@@ -1118,7 +1118,7 @@
               >
                 <span class="truncate flex-1">{ext.label}</span>
                 {#if ext.badge}
-                  <span class="gp-chip text-[10px]" data-kind="label">{ext.badge}</span>
+                  <span class="gp-chip text-micro" data-kind="label">{ext.badge}</span>
                 {/if}
               </button>
             {/each}

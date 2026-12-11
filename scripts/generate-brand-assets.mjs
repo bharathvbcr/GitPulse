@@ -805,7 +805,7 @@ function main() {
   const markSvg = renderWaylodeMarkSvg(spec);
   const iconSvg = renderWaylodeIconSvg(spec);
   const logoSvelte = syncLogoSvelte(
-    readFileSync(path.join(REPO_ROOT, "src", "lib", "components", "Logo.svelte"), "utf8"),
+    readFileSync(path.join(REPO_ROOT, "packages", "waylode-ui", "src", "components", "Logo.svelte"), "utf8"),
     spec,
   );
   const indexHtml = updateIndexHtml(readFileSync(path.join(REPO_ROOT, "index.html"), "utf8"), spec);
@@ -853,7 +853,7 @@ function main() {
 
   /** @type {[string, string | Buffer][]} */
   const targets = [
-    ["src/lib/components/Logo.svelte", logoSvelte],
+    ["packages/waylode-ui/src/components/Logo.svelte", logoSvelte],
     ["index.html", indexHtml],
     ["public/waylode-mark.svg", markSvg],
     ["public/waylode-icon.svg", iconSvg],

@@ -889,13 +889,9 @@ mod tests {
         assert_eq!(err.exit_code(), EXIT_CODE_FREE_OR_DISABLED);
         assert_eq!(err.exit_code(), 4);
 
-        let cap_err = evaluate_capability_gate(
-            &cfg,
-            RelayCapability::SpaceRadar,
-            None,
-            1_800_000_000,
-        )
-        .unwrap_err();
+        let cap_err =
+            evaluate_capability_gate(&cfg, RelayCapability::SpaceRadar, None, 1_800_000_000)
+                .unwrap_err();
         assert!(matches!(cap_err, RelayGateError::FreeOrDisabled(_)));
         assert_eq!(cap_err.exit_code(), 4);
     }
@@ -926,13 +922,9 @@ mod tests {
         assert_eq!(inbox.relay_url, DEFAULT_CLOUD_RELAY_URL);
 
         // Paid capabilities are refused on Free even in TestingWhileBillingPending.
-        let pro_err = evaluate_capability_gate(
-            &cfg,
-            RelayCapability::DeviceSync,
-            None,
-            1_800_000_000,
-        )
-        .unwrap_err();
+        let pro_err =
+            evaluate_capability_gate(&cfg, RelayCapability::DeviceSync, None, 1_800_000_000)
+                .unwrap_err();
         assert_eq!(pro_err.exit_code(), 4);
     }
 
@@ -1161,8 +1153,9 @@ mod tests {
 
         // If running inside the monorepo checkout, verify our embedded copy is
         // byte-identical to specs/003-primary-and-labs-editions/contracts/edition-boundary.schema.json.
-        let repo_schema = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../specs/003-primary-and-labs-editions/contracts/edition-boundary.schema.json");
+        let repo_schema = Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "../../specs/003-primary-and-labs-editions/contracts/edition-boundary.schema.json",
+        );
         if repo_schema.exists() {
             let on_disk: serde_json::Value = serde_json::from_str(
                 &std::fs::read_to_string(&repo_schema).expect("read repo schema"),
