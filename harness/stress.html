@@ -139,8 +139,10 @@
                      tool_detail: "cargo-llvm-cov 0.6", duration_hint: "first scan ~2s" }],
         languages: [{ language: "Rust", color_hex: "#dea584", files: 3, lines_found: 50, lines_hit: 40, percentage: 80 }],
         artifacts: [{ path: "lcov.info", format: "lcov", family: "rust", skipped: false,
-                      skip_reason: null, totals: { lines_found: 50, lines_hit: 40, percentage: 80 } }],
+                      skip_reason: null, modified_at_ms: Date.now() - 60_000,
+                      totals: { lines_found: 50, lines_hit: 40, percentage: 80 } }],
         files: [{ path: "src/a.rs", language: "Rust", color_hex: "#dea584", lines_found: 50, lines_hit: 40, percentage: 80 }],
+        stale_files: [],
         overall: { lines_found: 50, lines_hit: 40, percentage: 80 },
         truncated: false,
         limit_notices: [],
@@ -158,6 +160,7 @@
         totals: { lines_found: 50, lines_hit: 40, percentage: 80 },
         truncated: false,
         lines_truncated: false,
+        stale: false,
       });
       // Complete DepsHealthReport, per src/lib/health/types.ts. The previous
       // manifest omitted `lifecycle_scripts` (and the rest of NpmManifest), so

@@ -31,6 +31,8 @@ export interface CoverageArtifact {
   unresolved_files?: number;
   /** Hit lines past the end of their source file, dropped. Absent on older reports. */
   lines_past_eof?: number;
+  /** Filesystem modification time of the artifact on disk (Unix epoch ms). Absent on older reports. */
+  modified_at_ms?: number | null;
 }
 
 export interface FileCoverageSummary {
@@ -55,6 +57,8 @@ export interface FileCoverage {
   totals: CoverageTotals;
   truncated: boolean;
   lines_truncated: boolean;
+  /** True when `lines` are last-known hits from an artifact older than the edited source file. */
+  stale?: boolean;
 }
 
 export interface CoverageLanguageSplit {
@@ -98,4 +102,6 @@ export interface CoverageReport {
   go_modules?: string[];
   /** Whether a bound cut the module search short; a partial list means partial coverage. */
   go_modules_partial?: boolean;
+  /** Files excluded from totals because the source file on disk is newer than the coverage artifact. */
+  stale_files?: FileCoverageSummary[];
 }
