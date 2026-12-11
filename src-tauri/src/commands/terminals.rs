@@ -769,6 +769,24 @@ pub async fn cmd_terminal_session_ledger(
     off_thread(move || Ok(state.session_ledger().view())).await
 }
 
+fn dismiss_ledger_row_with<V, E>(
+    ledger: &crate::terminal::SessionLedger,
+    row_id: &str,
+    mut compute_view: V,
+    mut emit_snapshot: E,
+) -> crate::terminal::SessionLedgerView
+where
+    V: FnMut(&crate::terminal::SessionLedger) -> crate::terminal::SessionLedgerView,
+    E: FnMut(&crate::terminal::SessionLedgerView),
+{
+    let changed = ledger.dismiss(row_id);
+    let view = compute_view(ledger);
+    if changed {
+        emit_snapshot(&view);
+    }
+    view
+}
+
 /// Dismisses one recovery row (or corrupt ledger row) from the durable
 /// ledger (`S2-05`) and pushes the updated view.
 #[tauri::command(async)]
@@ -779,12 +797,12 @@ pub async fn cmd_terminal_session_ledger_dismiss(
 ) -> Result<crate::terminal::SessionLedgerView, IpcError> {
     let state = state.inner().clone();
     off_thread(move || {
-        let changed = state.session_ledger().dismiss(&row_id);
-        let view = state.session_ledger().view();
-        if changed {
-            state.session_ledger().emit_view(&app);
-        }
-        Ok(view)
+        Ok(dismiss_ledger_row_with(
+            state.session_ledger(),
+            &row_id,
+            crate::terminal::SessionLedger::view,
+            |view| state.session_ledger().emit_snapshot(&app, view),
+        ))
     })
     .await
 }
@@ -898,3 +916,7 @@ pub async fn cmd_terminal_grant_to_parent(
     .await
     .map_err(|e| e.to_string())?
 }
+
+#[cfg(test)]
+#[path = "terminals_tests.rs"]
+mod tests;
