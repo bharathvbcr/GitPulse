@@ -94,7 +94,7 @@
   import type { TerminalRunResult } from "../terminal/runResult";
   import { isImeComposition } from "../keyboard/imeGuard";
   import { copyText } from "../desktop/clipboard";
-  import { openPopoutWindow } from "../windowing/popout";
+  import { openPopoutWindow, POPOUT_FIND_EVENT } from "../windowing/popout";
   import { describeError } from "../ui/copy/describeFailure";
   import TerminalSession from "./TerminalSession.svelte";
   import BrowserSession from "./BrowserSession.svelte";
@@ -499,8 +499,15 @@
           .catch(() => {});
       }
     }
+    const onPopoutFind = () => {
+      if (activeId && !activeIsNonTerminal) {
+        sessions[activeId]?.openFind();
+      }
+    };
+    window.addEventListener(POPOUT_FIND_EVENT, onPopoutFind);
     window.addEventListener("pagehide", flushPendingSplitPersist);
     return () => {
+      window.removeEventListener(POPOUT_FIND_EVENT, onPopoutFind);
       window.removeEventListener("pagehide", flushPendingSplitPersist);
       flushPendingSplitPersist();
       releaseLastSurface();

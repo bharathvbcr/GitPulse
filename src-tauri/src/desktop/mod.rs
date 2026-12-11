@@ -49,6 +49,8 @@ pub const OPEN_ERROR_EVENT: &str = "gitpulse-open-error";
 pub const EXIT_REQUESTED_EVENT: &str = "gitpulse-exit-requested";
 pub const PEER_INBOX_EVENT: &str = "gitpulse-peer-inbox";
 pub const AGENT_KICKOFF_EVENT: &str = "gitpulse-agent-kickoff";
+pub const POPOUT_REDOCK_EVENT: &str = "gitpulse-popout-redock";
+pub const POPOUT_WINDOW_PREFIX: &str = "waylode-popout-";
 
 #[derive(Default)]
 pub struct DesktopState {
@@ -56,11 +58,63 @@ pub struct DesktopState {
     menu_state: Mutex<MenuState>,
     menu_slot: std::sync::Arc<MenuStateSlot>,
     pending_open: Mutex<Option<String>>,
+    focused_window: Mutex<Option<String>>,
     exit: exit::ExitGate,
     tray_glyph: Mutex<Option<GlyphVariant>>,
     popover: popover::Presence,
     pub hibernation: hibernate::HibernationState,
     pub peer_wakes: peer_wake::PeerWakeQueue,
+}
+
+impl DesktopState {
+    pub fn set_focused_window(&self, label: &str) {
+        *crate::supervisor::lock_or_recover(&self.focused_window) = Some(label.to_string());
+    }
+
+    pub fn clear_focused_window_if(&self, label: &str) {
+        let mut guard = crate::supervisor::lock_or_recover(&self.focused_window);
+        if guard.as_deref() == Some(label) {
+            *guard = None;
+        }
+    }
+
+    pub fn focused_window_label(&self) -> Option<String> {
+        crate::supervisor::lock_or_recover(&self.focused_window).clone()
+    }
+}
+
+#[derive(Clone, Serialize)]
+pub struct PopoutRedockPayload {
+    pub kind: String,
+    pub repo_path: Option<String>,
+}
+
+/// Returns whether a native menu action applies locally to the focused
+/// detached window instead of targeting the main workspace window.
+pub fn is_window_local_action(action: &NativeAction) -> bool {
+    matches!(
+        action,
+        NativeAction::FocusFilter
+            | NativeAction::Refresh
+            | NativeAction::ZoomIn
+            | NativeAction::ZoomOut
+            | NativeAction::ResetZoom
+            | NativeAction::ToggleTheme
+            | NativeAction::ThemeSystem
+            | NativeAction::ThemeLight
+            | NativeAction::ThemeDark
+    )
+}
+
+fn focused_popout_label<R: Runtime>(app: &AppHandle<R>) -> Option<String> {
+    let label = app
+        .try_state::<DesktopState>()
+        .and_then(|desktop| desktop.focused_window_label())?;
+    if label.starts_with(POPOUT_WINDOW_PREFIX) && app.get_webview_window(&label).is_some() {
+        Some(label)
+    } else {
+        None
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -135,7 +189,23 @@ pub fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, id: &str) {
         path: action.path().map(str::to_string),
         repo_path: state.active_path.clone(),
     };
-    if let Err(e) = deliver_to_main(app, MENU_EVENT, event_payload, should_reveal) {
+    let focused_popout = if from_tray {
+        None
+    } else {
+        focused_popout_label(app)
+    };
+    if let Some(popout_label) = focused_popout {
+        if is_window_local_action(&action) {
+            if let Err(e) = app.emit_to(&popout_label, MENU_EVENT, event_payload) {
+                log::warn!(
+                    target: "desktop",
+                    "menu event {id} emit to {popout_label} failed: {e}"
+                );
+            }
+        } else if let Err(e) = deliver_to_main(app, MENU_EVENT, event_payload, true) {
+            log::warn!(target: "desktop", "menu event {id} emit failed: {e}");
+        }
+    } else if let Err(e) = deliver_to_main(app, MENU_EVENT, event_payload, should_reveal) {
         log::warn!(target: "desktop", "menu event {id} emit failed: {e}");
     }
     if from_tray {
@@ -153,6 +223,13 @@ pub fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, id: &str) {
 }
 
 pub fn handle_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
+    // Track whichever window currently holds focus so window-local native menu
+    // actions route to a focused detached window instead of mutating main.
+    if matches!(event, WindowEvent::Focused(true)) {
+        if let Some(desktop) = window.app_handle().try_state::<DesktopState>() {
+            desktop.set_focused_window(window.label());
+        }
+    }
     // A window that has just taken focus is on screen. (Losing focus says
     // nothing: the window may still be showing.)
     if matches!(event, WindowEvent::Focused(true)) && window.label() == "main" {
@@ -163,6 +240,11 @@ pub fn handle_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) 
                     .hibernation
                     .set_lifecycle(hibernate::MainWindowLifecycle::Visible);
             }
+        }
+    }
+    if matches!(event, WindowEvent::Destroyed) {
+        if let Some(desktop) = window.app_handle().try_state::<DesktopState>() {
+            desktop.clear_focused_window_if(window.label());
         }
     }
     if matches!(event, WindowEvent::Destroyed) && window.label() == "main" {
@@ -1810,6 +1892,44 @@ pub fn cmd_take_pending_open(state: State<DesktopState>) -> Option<String> {
     pending.take()
 }
 
+pub fn redock_popout_window<R: Runtime>(
+    app: &AppHandle<R>,
+    caller_label: &str,
+    kind: String,
+    repo_path: Option<String>,
+) -> Result<(), String> {
+    if kind != "diff" && kind != "terminal" {
+        return Err(format!("Unsupported popout kind: {kind}"));
+    }
+    deliver_to_main(
+        app,
+        POPOUT_REDOCK_EVENT,
+        PopoutRedockPayload { kind, repo_path },
+        true,
+    )?;
+    if caller_label.starts_with(POPOUT_WINDOW_PREFIX) {
+        if let Some(popout) = app.get_webview_window(caller_label) {
+            let _ = popout.close();
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn cmd_focus_main_window(app: AppHandle) -> Result<(), String> {
+    reveal_main(&app)
+}
+
+#[tauri::command]
+pub fn cmd_redock_popout_window(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    kind: String,
+    repo_path: Option<String>,
+) -> Result<(), String> {
+    redock_popout_window(&app, window.label(), kind, repo_path)
+}
+
 /// Records the recent-repository list and rebuilds the native menu from it.
 ///
 /// Extracted from `cmd_set_recent_menu` so the logic is reachable on a runtime
@@ -2545,6 +2665,148 @@ mod tests {
         .unwrap();
         assert_eq!(desktop.hibernation.pending_len(), 0);
         assert_eq!(delivered.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn window_local_action_partition_matches_contract() {
+        for local in [
+            NativeAction::FocusFilter,
+            NativeAction::Refresh,
+            NativeAction::ZoomIn,
+            NativeAction::ZoomOut,
+            NativeAction::ResetZoom,
+            NativeAction::ToggleTheme,
+            NativeAction::ThemeSystem,
+            NativeAction::ThemeLight,
+            NativeAction::ThemeDark,
+        ] {
+            assert!(
+                is_window_local_action(&local),
+                "{local:?} should be window-local"
+            );
+        }
+        for main_only in [
+            NativeAction::Palette,
+            NativeAction::Settings,
+            NativeAction::Shortcuts,
+            NativeAction::Fleet,
+            NativeAction::Agents,
+            NativeAction::TerminalDock,
+            NativeAction::TabWork,
+            NativeAction::TabHistory,
+            NativeAction::Fetch,
+            NativeAction::Open,
+        ] {
+            assert!(
+                !is_window_local_action(&main_only),
+                "{main_only:?} should target main"
+            );
+        }
+    }
+
+    #[test]
+    fn handle_menu_event_routes_window_local_actions_to_focused_popout_and_main_actions_to_main() {
+        use tauri::{Listener, WebviewUrl, WebviewWindowBuilder};
+        keep_off_screen();
+        let app = tauri::test::mock_builder()
+            .manage(DesktopState::default())
+            .build(crate::context())
+            .unwrap();
+        let desktop = app.state::<DesktopState>();
+        let main = WebviewWindowBuilder::new(&app, "main", WebviewUrl::App("index.html".into()))
+            .build()
+            .unwrap();
+        let popout = WebviewWindowBuilder::new(
+            &app,
+            "waylode-popout-diff-1",
+            WebviewUrl::App("index.html?popout=diff".into()),
+        )
+        .build()
+        .unwrap();
+        desktop
+            .hibernation
+            .set_lifecycle(hibernate::MainWindowLifecycle::Visible);
+        desktop.hibernation.set_main_ready(true);
+
+        let main_events = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+        let popout_events = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+        let main_sink = std::sync::Arc::clone(&main_events);
+        let popout_sink = std::sync::Arc::clone(&popout_events);
+        let _main_listener = main.listen(MENU_EVENT, move |event| {
+            main_sink.lock().unwrap().push(event.payload().to_string());
+        });
+        let _popout_listener = popout.listen(MENU_EVENT, move |event| {
+            popout_sink
+                .lock()
+                .unwrap()
+                .push(event.payload().to_string());
+        });
+
+        // Focus the detached diff window.
+        handle_window_event(popout.as_ref().window(), &WindowEvent::Focused(true));
+        assert_eq!(
+            desktop.focused_window_label().as_deref(),
+            Some("waylode-popout-diff-1")
+        );
+
+        // Window-local actions emit only to the focused popout.
+        handle_menu_event(app.handle(), actions::FOCUS_FILTER);
+        handle_menu_event(app.handle(), actions::ZOOM_IN);
+        handle_menu_event(app.handle(), actions::REFRESH);
+        handle_menu_event(app.handle(), actions::TOGGLE_THEME);
+        assert_eq!(popout_events.lock().unwrap().len(), 4);
+        assert_eq!(main_events.lock().unwrap().len(), 0);
+
+        // Main-window action reveals main and emits only to main.
+        handle_menu_event(app.handle(), actions::PALETTE);
+        assert_eq!(popout_events.lock().unwrap().len(), 4);
+        assert_eq!(main_events.lock().unwrap().len(), 1);
+
+        // Destroying the popout clears focus so subsequent local actions route to main.
+        handle_window_event(popout.as_ref().window(), &WindowEvent::Destroyed);
+        assert_eq!(desktop.focused_window_label(), None);
+        handle_menu_event(app.handle(), actions::REFRESH);
+        assert_eq!(main_events.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn redock_popout_window_emits_redock_payload_to_main() {
+        use tauri::{Listener, WebviewUrl, WebviewWindowBuilder};
+        keep_off_screen();
+        let app = tauri::test::mock_builder()
+            .manage(DesktopState::default())
+            .build(crate::context())
+            .unwrap();
+        let desktop = app.state::<DesktopState>();
+        let main = WebviewWindowBuilder::new(&app, "main", WebviewUrl::App("index.html".into()))
+            .build()
+            .unwrap();
+        desktop
+            .hibernation
+            .set_lifecycle(hibernate::MainWindowLifecycle::Visible);
+        desktop.hibernation.set_main_ready(true);
+
+        let received = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = std::sync::Arc::clone(&received);
+        let _listener = main.listen(POPOUT_REDOCK_EVENT, move |event| {
+            sink.lock().unwrap().push(event.payload().to_string());
+        });
+
+        redock_popout_window(
+            app.handle(),
+            "waylode-popout-diff-1",
+            "diff".into(),
+            Some("/work/repo".into()),
+        )
+        .unwrap();
+        let payloads = received.lock().unwrap();
+        assert_eq!(payloads.len(), 1);
+        assert!(payloads[0].contains("\"kind\":\"diff\""));
+        assert!(payloads[0].contains("/work/repo"));
+
+        assert!(
+            redock_popout_window(app.handle(), "waylode-popout-1", "invalid".into(), None).is_err()
+        );
     }
 
     #[cfg(target_os = "macos")]

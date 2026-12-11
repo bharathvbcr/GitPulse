@@ -104,6 +104,10 @@ export const KEY_ACTION_CATALOG: readonly KeyActionDescriptor[] = [
   { id: "zoom.in", label: "Zoom in", scope: "global", description: "Increase interface zoom" },
   { id: "zoom.out", label: "Zoom out", scope: "global", description: "Decrease interface zoom" },
   { id: "zoom.reset", label: "Actual size", scope: "global", description: "Reset interface zoom" },
+  { id: "window.popout_diff", label: "Pop out Diff", scope: "global", description: "Open DiffViewer in a detached window" },
+  { id: "window.popout_terminal", label: "Pop out Terminal", scope: "global", description: "Open Terminal in a detached window" },
+  { id: "window.redock", label: "Re-dock Window", scope: "global", description: "Return a detached window to the main window" },
+  { id: "window.focus_main", label: "Focus Main Window", scope: "global", description: "Bring the main Waylode window to the front" },
 ];
 
 export const DEFAULT_KEYS: UserKeysConfig = {
@@ -129,6 +133,10 @@ export const DEFAULT_KEYS: UserKeysConfig = {
     "CmdOrCtrl+=": "zoom.in",
     "CmdOrCtrl+-": "zoom.out",
     "CmdOrCtrl+0": "zoom.reset",
+    "Alt+CmdOrCtrl+D": "window.popout_diff",
+    "Alt+CmdOrCtrl+T": "window.popout_terminal",
+    "CmdOrCtrl+Shift+D": "window.redock",
+    "CmdOrCtrl+Shift+M": "window.focus_main",
   },
   terminal: {},
   tasks: {},
@@ -223,6 +231,10 @@ const ALIAS_MAP: Readonly<Record<string, string>> = {
   "zoom-in": "zoom.in",
   "zoom-out": "zoom.out",
   "reset-zoom": "zoom.reset",
+  "popout.diff": "window.popout_diff",
+  "popout.terminal": "window.popout_terminal",
+  redock: "window.redock",
+  "focus.main": "window.focus_main",
 };
 
 export function canonicalAction(raw: string): string {

@@ -285,7 +285,7 @@
     Trash2,
     WrapText,
   } from "@lucide/svelte";
-  import { openPopoutWindow } from "../windowing/popout";
+  import { openPopoutWindow, POPOUT_FIND_EVENT } from "../windowing/popout";
   import LazyMount from "./LazyMount.svelte";
   import FindField from "./FindField.svelte";
   import { pageSearchScope, registerPageSearch } from "../search/pageSearch.svelte";
@@ -853,25 +853,39 @@
   // on mount. Not an $effect: its getters and setters read and write this
   // pane's search state, which an effect would then depend on.
   onMount(() => {
-    if (!searchScope) return;
-    return registerPageSearch(searchScope, {
-      kind: "find",
-      label: "Find in this diff",
-      placeholder: "Find in this diff…",
-      query: () => searchQuery,
-      setQuery: (next) => {
-        searchQuery = next;
-        if (next && showingImage && isTextSvgDiff) {
-          svgDiffView = "code";
-        }
-      },
-      caseSensitive: () => searchCase,
-      setCaseSensitive: (next) => (searchCase = next),
-      regex: () => searchRegex,
-      setRegex: (next) => (searchRegex = next),
-      status: () => ({ text: matchLabel(search, searchIndex), invalid: search.invalid, hasMatches: search.matches.length > 0 }),
-      step: stepSearch,
-    });
+    const onPopoutFind = () => {
+      if (searchScope) return;
+      if (showingImage) {
+        if (!isTextSvgDiff) return;
+        svgDiffView = "code";
+      }
+      openSearch();
+    };
+    window.addEventListener(POPOUT_FIND_EVENT, onPopoutFind);
+    const unregisterSearch = searchScope
+      ? registerPageSearch(searchScope, {
+          kind: "find",
+          label: "Find in this diff",
+          placeholder: "Find in this diff…",
+          query: () => searchQuery,
+          setQuery: (next) => {
+            searchQuery = next;
+            if (next && showingImage && isTextSvgDiff) {
+              svgDiffView = "code";
+            }
+          },
+          caseSensitive: () => searchCase,
+          setCaseSensitive: (next) => (searchCase = next),
+          regex: () => searchRegex,
+          setRegex: (next) => (searchRegex = next),
+          status: () => ({ text: matchLabel(search, searchIndex), invalid: search.invalid, hasMatches: search.matches.length > 0 }),
+          step: stepSearch,
+        })
+      : undefined;
+    return () => {
+      window.removeEventListener(POPOUT_FIND_EVENT, onPopoutFind);
+      unregisterSearch?.();
+    };
   });
 
   // Re-anchor on the visible row whenever the result set changes, so typing
