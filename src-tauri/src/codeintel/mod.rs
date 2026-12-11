@@ -13,7 +13,10 @@ use devmap_query::{
 use devmap_resolve::model::ResolvedEdge;
 use devmap_store::{Store, CURRENT_SCHEMA_VERSION};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 
 /// Default token budget for in-process query operations.
 pub mod blast;
@@ -321,10 +324,119 @@ fn rewrite_schema_mismatch(raw: &str) -> Option<String> {
     ))
 }
 
+/// Thread-safe pool of warm read-only [`devmap_store::Store`] handles owned by
+/// the `wayloded` storage broker.
+///
+/// Each entry records the file's [`crate::ledger::FileId`] so an atomic rebuild
+/// or deletion of `devmap.sqlite` on disk transparently invalidates and reopens
+/// the handle.
+#[derive(Default)]
+pub(crate) struct DevmapPool {
+    entries: Mutex<HashMap<PathBuf, PooledDevmap>>,
+    opens: std::sync::atomic::AtomicU64,
+}
+
+struct PooledDevmap {
+    store: Arc<Store>,
+    file_id: Option<crate::ledger::FileId>,
+    last_used: std::time::Instant,
+}
+
+impl DevmapPool {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn get_or_open(&self, repo: &Path) -> Result<Arc<Store>, String> {
+        let db_path = map_path(repo);
+        if let Some(parent) = db_path.parent() {
+            if parent.exists() {
+                crate::storage::hygiene::tree::no_symlinks(parent)?;
+            }
+        }
+        if !db_path.exists() {
+            let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            map.remove(&db_path);
+            return Err(format!(
+                "No devmap database at {}",
+                db_path.to_string_lossy()
+            ));
+        }
+        crate::storage::hygiene::tree::no_symlinks(&db_path)?;
+        let current_id = crate::ledger::file_id(&db_path);
+        {
+            let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = map.get_mut(&db_path) {
+                if current_id.is_some() && entry.file_id == current_id {
+                    entry.last_used = std::time::Instant::now();
+                    return Ok(Arc::clone(&entry.store));
+                }
+            }
+        }
+        let store = Arc::new(open_local_store_direct(repo)?);
+        self.opens.fetch_add(1, Ordering::Relaxed);
+        let post_id = crate::ledger::file_id(&db_path).or(current_id);
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(
+            db_path,
+            PooledDevmap {
+                store: Arc::clone(&store),
+                file_id: post_id,
+                last_used: std::time::Instant::now(),
+            },
+        );
+        Ok(store)
+    }
+
+    /// Prunes departed files and evicts handles idle longer than `idle_threshold`.
+    pub(crate) fn trim_idle(&self, idle_threshold: std::time::Duration) -> usize {
+        let now = std::time::Instant::now();
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let before = map.len();
+        map.retain(|path, entry| {
+            let file_ok = entry.file_id.is_some() && crate::ledger::file_id(path) == entry.file_id;
+            let fresh = now.saturating_duration_since(entry.last_used) < idle_threshold;
+            file_ok && fresh
+        });
+        before.saturating_sub(map.len())
+    }
+
+    pub(crate) fn open_count(&self) -> u64 {
+        self.opens.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn cached_count(&self) -> usize {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+thread_local! {
+    static ACTIVE_DEVMAP_POOL: std::cell::RefCell<Option<Arc<DevmapPool>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Installs `pool` on the current thread for the duration of `f` so all
+/// `codeintel::*` queries inside `f` reuse the broker's warm `devmap.sqlite`
+/// handles instead of cold-opening per call.
+pub(crate) fn with_devmap_pool<R>(pool: &Arc<DevmapPool>, f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<Arc<DevmapPool>>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            ACTIVE_DEVMAP_POOL.with(|cell| {
+                *cell.borrow_mut() = prev;
+            });
+        }
+    }
+    let prev = ACTIVE_DEVMAP_POOL.with(|cell| cell.borrow_mut().replace(Arc::clone(pool)));
+    let _guard = Guard(prev);
+    f()
+}
+
 enum OpenedRepoStore {
-    Local(Store),
+    Local(Arc<Store>),
     Stacked {
-        store: Store,
+        store: Arc<Store>,
         meta: StackedBaseMeta,
         stacked: Box<devmap_query::StackedStore>,
     },
@@ -333,7 +445,7 @@ enum OpenedRepoStore {
 impl OpenedRepoStore {
     fn store(&self) -> &Store {
         match self {
-            Self::Local(store) | Self::Stacked { store, .. } => store,
+            Self::Local(store) | Self::Stacked { store, .. } => store.as_ref(),
         }
     }
 
@@ -344,13 +456,7 @@ impl OpenedRepoStore {
         }
     }
 
-    fn into_store(self) -> Store {
-        match self {
-            Self::Local(store) | Self::Stacked { store, .. } => store,
-        }
-    }
-
-    fn into_store_and_stacked(self) -> (Store, Option<devmap_query::StackedStore>) {
+    fn into_store_and_stacked(self) -> (Arc<Store>, Option<devmap_query::StackedStore>) {
         match self {
             Self::Local(store) => (store, None),
             Self::Stacked { store, stacked, .. } => (store, Some(*stacked)),
@@ -358,7 +464,7 @@ impl OpenedRepoStore {
     }
 }
 
-fn open_local_store(repo: &Path) -> Result<Store, String> {
+fn open_local_store_direct(repo: &Path) -> Result<Store, String> {
     let db_path = map_path(repo);
     if !db_path.exists() {
         return Err(format!(
@@ -379,8 +485,16 @@ fn open_local_store(repo: &Path) -> Result<Store, String> {
     Ok(store)
 }
 
+fn open_local_store(repo: &Path) -> Result<Arc<Store>, String> {
+    let active_pool = ACTIVE_DEVMAP_POOL.with(|cell| cell.borrow().clone());
+    if let Some(pool) = active_pool {
+        return pool.get_or_open(repo);
+    }
+    open_local_store_direct(repo).map(Arc::new)
+}
+
 pub(super) fn open_local_indexed_store(repo: &Path) -> Result<Store, String> {
-    let store = open_local_store(repo)?;
+    let store = open_local_store_direct(repo)?;
     match store.latest_generation_id() {
         Ok(Some(_)) => Ok(store),
         Ok(None) => Err(format!(
@@ -399,7 +513,7 @@ fn open_store_any(repo: &Path) -> Result<OpenedRepoStore, String> {
         match worktree_overlay::open_verified_stacked_store(repo) {
             Ok(Some((store, meta, stacked))) => {
                 return Ok(OpenedRepoStore::Stacked {
-                    store,
+                    store: Arc::new(store),
                     meta,
                     stacked: Box::new(stacked),
                 });
@@ -415,7 +529,7 @@ fn open_store_any(repo: &Path) -> Result<OpenedRepoStore, String> {
         match worktree_overlay::open_verified_stacked_store(repo) {
             Ok(Some((store, meta, stacked))) => {
                 return Ok(OpenedRepoStore::Stacked {
-                    store,
+                    store: Arc::new(store),
                     meta,
                     stacked: Box::new(stacked),
                 });
@@ -431,8 +545,8 @@ fn open_store_any(repo: &Path) -> Result<OpenedRepoStore, String> {
 }
 
 #[cfg(test)]
-fn open_store(repo: &Path) -> Result<Store, String> {
-    open_store_any(repo).map(OpenedRepoStore::into_store)
+fn open_store(repo: &Path) -> Result<Arc<Store>, String> {
+    open_store_any(repo).map(|o| o.into_store_and_stacked().0)
 }
 
 /// Opens the store AND requires that it actually hold an indexed generation.
@@ -459,19 +573,19 @@ fn open_indexed_store_any(repo: &Path) -> Result<OpenedRepoStore, String> {
     }
 }
 
-fn open_indexed_store(repo: &Path) -> Result<Store, String> {
-    open_indexed_store_any(repo).map(OpenedRepoStore::into_store)
+fn open_indexed_store(repo: &Path) -> Result<Arc<Store>, String> {
+    open_indexed_store_any(repo).map(|o| o.into_store_and_stacked().0)
 }
 
 /// Validates the repository and opens its built map — the whole preamble every
 /// query surface shares.
-pub(crate) fn open_repo_map(repo_path: &str) -> Result<Store, CommandError> {
+pub(crate) fn open_repo_map(repo_path: &str) -> Result<Arc<Store>, CommandError> {
     open_indexed_store(&resolve_repo(repo_path)?).map_err(CommandError::from)
 }
 
 fn open_repo_map_with_stacked(
     repo_path: &str,
-) -> Result<(Store, Option<devmap_query::StackedStore>), CommandError> {
+) -> Result<(Arc<Store>, Option<devmap_query::StackedStore>), CommandError> {
     open_indexed_store_any(&resolve_repo(repo_path)?)
         .map(OpenedRepoStore::into_store_and_stacked)
         .map_err(CommandError::from)
@@ -1347,7 +1461,7 @@ impl NameQueryOptions {
 
 struct OpenedCheckedStore {
     repo: PathBuf,
-    store: Store,
+    store: Arc<Store>,
     anchor_root: Option<PathBuf>,
     stacked: Option<devmap_query::StackedStore>,
     freshness_override: Option<SourceFreshness>,

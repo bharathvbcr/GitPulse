@@ -1446,3 +1446,57 @@ fn restore_turn_checkpoint_works_for_linked_worktree_without_detaching_head() {
         "refs/heads/other"
     );
 }
+
+#[test]
+fn batched_list_turn_checkpoints_and_watermark_track_multiple_captures() {
+    let dir = init();
+    let repo_str = dir.path().to_str().unwrap();
+    let wm_empty = turn_checkpoint_watermark(repo_str).unwrap();
+    assert!(
+        wm_empty.ends_with(":0:"),
+        "expected empty watermark, got {wm_empty}"
+    );
+
+    let mut r = rig(2_000_000);
+    for i in 1..=4u64 {
+        std::fs::write(dir.path().join("tracked.txt"), format!("rev-{i}\n")).unwrap();
+        r.cfg.now_ms = 2_000_000 + i * 1_000;
+        let cap = capture_turn_checkpoint(
+            repo_str,
+            &CaptureRequest {
+                event: TurnEvent::TurnEnd,
+                session_id: Some("sess-batch"),
+                label: Some(&format!("batch label {i}")),
+            },
+            &r.cfg,
+        );
+        assert_eq!(cap.outcome, CaptureOutcome::Captured, "{cap:?}");
+    }
+
+    let listed = list_turn_checkpoints(repo_str, 10).unwrap();
+    assert_eq!(listed.entries.len(), 4);
+    assert_eq!(listed.entries[0].label, "batch label 4");
+    assert_eq!(listed.entries[3].label, "batch label 1");
+    assert!(listed.entries.iter().all(|c| !c.commit.is_empty()));
+
+    let wm1 = turn_checkpoint_watermark(repo_str).unwrap();
+    let wm2 = turn_checkpoint_watermark(repo_str).unwrap();
+    assert_ne!(wm1, wm_empty);
+    assert_eq!(wm1, wm2, "watermark must be stable when refs are unchanged");
+
+    // Capturing one more checkpoint must change the watermark.
+    std::fs::write(dir.path().join("tracked.txt"), "rev-5\n").unwrap();
+    r.cfg.now_ms = 2_010_000;
+    let cap5 = capture_turn_checkpoint(
+        repo_str,
+        &CaptureRequest {
+            event: TurnEvent::TurnEnd,
+            session_id: Some("sess-batch"),
+            label: Some("batch label 5"),
+        },
+        &r.cfg,
+    );
+    assert_eq!(cap5.outcome, CaptureOutcome::Captured);
+    let wm3 = turn_checkpoint_watermark(repo_str).unwrap();
+    assert_ne!(wm1, wm3, "watermark must change after a new capture");
+}

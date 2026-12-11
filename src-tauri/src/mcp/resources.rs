@@ -399,10 +399,12 @@ pub fn ledger_page(anchor: &str, cursor: i64, limit: u32) -> Result<Value, Strin
 /// text `status_readonly` carries (`caveat`, with its `caveat_code`; both
 /// empty when there is none). A page with rows and no such block reads as
 /// "this is everything, as of now", which nothing here can promise.
-fn with_freshness(mut page: Value, anchor: &str, caveat: Option<&str>) -> Value {
-    // The same status the status and insights facets serialize, minus the two
-    // fields the page already spends on its own `error`.
-    let view = json!(crate::ledger::status_readonly(anchor));
+fn with_status_freshness(
+    mut page: Value,
+    status: crate::ledger::LedgerStatus,
+    caveat: Option<&str>,
+) -> Value {
+    let view = json!(status);
     if let (Some(page), Some(fields)) = (page.as_object_mut(), view.as_object()) {
         for (key, value) in fields {
             if key != "error" && key != "error_code" {
@@ -422,27 +424,18 @@ fn with_freshness(mut page: Value, anchor: &str, caveat: Option<&str>) -> Value 
     page
 }
 
-/// [`ledger_page`] for a filtered, ordered query: the same bounds and the same
-/// `truncated` / `next_cursor` contract, in the query's own order. In newest
-/// first order `next_cursor` is the lowest id returned, to be passed back as
-/// the next query's `before`.
-pub fn ledger_query_page(
-    anchor: &str,
-    query: &crate::ledger::EventQuery,
+/// Formats a queried ledger page and its [`crate::ledger::LedgerStatus`] into
+/// the MCP tool response schema (shared between `wayloded` broker RPC and local
+/// fallback).
+pub(crate) fn format_ledger_query_page(
+    page_opt: Option<crate::ledger::EventPage>,
+    status: crate::ledger::LedgerStatus,
     caveat: Option<&str>,
-) -> Result<Value, String> {
-    match crate::ledger::query_readonly_page(anchor, query, crate::ledger::PAGE_MAX_BYTES)
-        .map_err(|e| e.to_string())?
-    {
+) -> Value {
+    match page_opt {
         Some(page) => {
             let next_cursor = page.events.last().map(|event| event.id);
-            // The read took one row past the limit to settle this, so a full
-            // final page is not truncated, and a page cut for its size always
-            // has more behind it.
             let truncated = page.byte_capped || page.more;
-            // Every row says whether its verdict was cut: `verdict_truncated`
-            // is null for a whole one. The verdict has no room for a marker,
-            // so the record is the row's own optional field.
             let events: Vec<Value> = page
                 .events
                 .iter()
@@ -455,7 +448,7 @@ pub fn ledger_query_page(
                     row
                 })
                 .collect();
-            Ok(with_freshness(
+            with_status_freshness(
                 json!({
                     "ok": true,
                     "returned": events.len(),
@@ -463,12 +456,12 @@ pub fn ledger_query_page(
                     "next_cursor": next_cursor,
                     "events": events,
                 }),
-                anchor,
+                status,
                 caveat,
-            ))
+            )
         }
         // No ledger is not an empty ledger, and must not read as one.
-        None => Ok(with_freshness(
+        None => with_status_freshness(
             json!({
                 "ok": false,
                 "error": "no ledger in this repository yet; nothing has been recorded",
@@ -476,10 +469,48 @@ pub fn ledger_query_page(
                 "truncated": false,
                 "events": [],
             }),
-            anchor,
+            status,
             caveat,
-        )),
+        ),
     }
+}
+
+/// [`ledger_page`] for a filtered, ordered query: the same bounds and the same
+/// `truncated` / `next_cursor` contract, in the query's own order. In newest
+/// first order `next_cursor` is the lowest id returned, to be passed back as
+/// the next query's `before`.
+pub fn ledger_query_page(
+    anchor: &str,
+    query: &crate::ledger::EventQuery,
+    caveat: Option<&str>,
+) -> Result<Value, String> {
+    let params = json!({
+        "repo_path": anchor,
+        "after": query.after,
+        "before": query.before,
+        "limit": query.limit,
+        "descending": query.descending,
+        "since_ts": query.since_ts,
+        "action": query.action,
+        "object": query.object,
+        "worktree_path": query.worktree_path,
+        "task_id": query.task_id,
+        "session_id": query.session_id,
+        "after_ref": query.after_ref,
+        "caveat": caveat,
+    });
+    match crate::daemon::broker_client::call_broker("ledger.query_page", params) {
+        crate::daemon::broker_client::BrokerOutcome::Ok(val) => return Ok(val),
+        crate::daemon::broker_client::BrokerOutcome::RpcError(err) => return Err(err.message),
+        crate::daemon::broker_client::BrokerOutcome::Unavailable => {}
+    }
+    let (page_opt, status) = crate::ledger::query_readonly_page_with_status(
+        anchor,
+        query,
+        crate::ledger::PAGE_MAX_BYTES,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(format_ledger_query_page(page_opt, status, caveat))
 }
 
 /// The insights snapshot as MCP reports it: the in-process snapshot, which the

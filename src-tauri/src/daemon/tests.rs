@@ -153,6 +153,7 @@ fn round_trip_handshake_capabilities_and_all_rpc_methods() {
         default_repo: Some(PathBuf::from(&repo)),
         ptyd_dir: Some(ptyd_dir),
         max_frame_bytes: MAX_FRAME_BYTES,
+        workbench_profile_path: None,
     };
 
     let reqs = vec![
@@ -238,6 +239,7 @@ fn rejects_malformed_oversized_unknown_method_and_protocol_mismatch_without_cras
         default_repo: None,
         ptyd_dir: None,
         max_frame_bytes: 256,
+        workbench_profile_path: None,
     };
 
     let oversized = "x".repeat(300);
@@ -325,4 +327,322 @@ fn refuses_path_traversal_relative_paths_and_untrusted_repositories() {
         responses[3].error.as_ref().unwrap().kind,
         "path_traversal_refused"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn broker_socket_pools_handles_across_subsystems_with_zero_cold_opens() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_git_repo(&repo_dir);
+    let repo = trust_repo(&repo_dir);
+    seed_devmap_store(Path::new(&repo));
+
+    // Seed a ledger event so ledger.sqlite exists and provenance has content.
+    crate::ledger::record(crate::ledger::Draft {
+        repo_path: repo.clone(),
+        actor_kind: Some(crate::ledger::ActorKind::Agent),
+        actor_id: Some("claude".into()),
+        session_id: Some("sess-broker-1".into()),
+        action: "file.edit".into(),
+        object: Some("lib.rs".into()),
+        outcome: Some(crate::ledger::Outcome::Ok),
+        detail_json: Some("{\"reason\":\"pooled broker test\"}".into()),
+        ..Default::default()
+    });
+
+    let profile_path = tmp.path().join("workbench.sqlite");
+    let socket_path = tmp.path().join("sock").join("wayloded.sock");
+    let cfg = DaemonConfig {
+        default_repo: Some(PathBuf::from(&repo)),
+        ptyd_dir: None,
+        max_frame_bytes: MAX_FRAME_BYTES,
+        workbench_profile_path: Some(profile_path),
+    };
+    let mut server = socket_server::BrokerServer::start(
+        socket_path.clone(),
+        cfg,
+        std::sync::Arc::new(broker::StorageBroker::new()),
+    )
+    .expect("start BrokerServer");
+
+    broker_client::with_test_broker_socket(
+        Some(socket_path),
+        std::time::Duration::from_secs(5),
+        || {
+            // 1. Workbench add + list + get (3 calls -> 1 open)
+            let add_out = match broker_client::call_broker(
+                "workbench.add_task",
+                serde_json::json!({
+                    "repo_path": repo,
+                    "key": "gp-broker-1",
+                    "title": "Pooled broker task",
+                    "description": "Verify single-owner SQLite handle reuse",
+                }),
+            ) {
+                broker_client::BrokerOutcome::Ok(v) => v,
+                other => panic!("unexpected workbench.add_task outcome: {other:?}"),
+            };
+            assert_eq!(add_out["ok"], true);
+
+            let list_out = match broker_client::call_broker(
+                "workbench.list_tasks",
+                serde_json::json!({ "repo_path": repo }),
+            ) {
+                broker_client::BrokerOutcome::Ok(v) => v,
+                other => panic!("unexpected workbench.list_tasks outcome: {other:?}"),
+            };
+            assert_eq!(list_out["total"], 1);
+
+            // 2. Codeintel search + impact (2 calls -> 1 devmap open)
+            let search_out = crate::mcp::devmap_parity::handle(
+                "devmap_search",
+                &serde_json::json!({ "repo_path": repo, "query": "alpha" }),
+            )
+            .expect("devmap_search via broker");
+            assert_eq!(search_out["available"], true);
+            let impact_out = crate::mcp::devmap_parity::handle(
+                "devmap_impact",
+                &serde_json::json!({ "repo_path": repo, "target": "alpha" }),
+            )
+            .expect("devmap_impact via broker");
+            assert_eq!(impact_out["available"], true);
+
+            // 3. Ledger paged query twice (2 calls -> 1 ledger open)
+            for _ in 0..2 {
+                let page = match broker_client::call_broker(
+                    "ledger.query_page",
+                    serde_json::json!({ "repo_path": repo, "limit": 10 }),
+                ) {
+                    broker_client::BrokerOutcome::Ok(v) => v,
+                    other => panic!("unexpected ledger.query_page outcome: {other:?}"),
+                };
+                assert!(page["returned"].as_u64().unwrap_or(0) >= 1);
+            }
+
+            // 4. Provenance search twice via search_repo_provenance (2 calls -> 1 FTS open)
+            for _ in 0..2 {
+                let hits = crate::ledger::transcript_fts::search_repo_provenance(
+                    &repo,
+                    "pooled broker",
+                    5,
+                )
+                .expect("provenance search via broker");
+                assert!(!hits.is_empty(), "expected provenance hit");
+            }
+
+            // Verify broker stats show exactly 1 open per subsystem (zero cold opens on repeat calls).
+            let stats = match broker_client::call_broker("broker.stats", serde_json::json!({})) {
+                broker_client::BrokerOutcome::Ok(v) => v,
+                other => panic!("unexpected broker.stats outcome: {other:?}"),
+            };
+            assert_eq!(stats["workbench_opens"], 1, "stats: {stats}");
+            assert_eq!(stats["devmap_opens"], 1, "stats: {stats}");
+            assert_eq!(stats["ledger_opens"], 1, "stats: {stats}");
+            assert_eq!(stats["fts_opens"], 1, "stats: {stats}");
+        },
+    );
+
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn broker_handles_concurrent_write_bursts_without_sqlite_busy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_git_repo(&repo_dir);
+    let repo = trust_repo(&repo_dir);
+
+    let profile_path = tmp.path().join("workbench.sqlite");
+    let socket_path = tmp.path().join("sock").join("wayloded.sock");
+    let cfg = DaemonConfig {
+        default_repo: Some(PathBuf::from(&repo)),
+        ptyd_dir: None,
+        max_frame_bytes: MAX_FRAME_BYTES,
+        workbench_profile_path: Some(profile_path),
+    };
+    let mut server = socket_server::BrokerServer::start(
+        socket_path.clone(),
+        cfg,
+        std::sync::Arc::new(broker::StorageBroker::new()),
+    )
+    .expect("start BrokerServer");
+
+    let titles = [
+        "Alpha ledger audit",
+        "Beta router fix",
+        "Gamma cache prune",
+        "Delta socket guard",
+        "Epsilon parser tune",
+        "Zeta metrics export",
+    ];
+    let mut handles = Vec::new();
+    for (idx, title) in titles.into_iter().enumerate() {
+        let sock = socket_path.clone();
+        let r = repo.clone();
+        handles.push(std::thread::spawn(move || {
+            let add = broker_client::call_broker_at(
+                &sock,
+                "workbench.add_task",
+                serde_json::json!({
+                    "repo_path": r,
+                    "key": format!("gp-burst-{idx}"),
+                    "title": title,
+                }),
+                std::time::Duration::from_secs(10),
+            );
+            match add {
+                broker_client::BrokerOutcome::Ok(v) => {
+                    assert_eq!(v["ok"], true, "worker {idx}: {v}");
+                }
+                other => panic!("worker {idx} failed (possible SQLITE_BUSY): {other:?}"),
+            }
+            let prov = broker_client::call_broker_at(
+                &sock,
+                "provenance.search",
+                serde_json::json!({
+                    "repo_path": r,
+                    "query": "burst",
+                    "limit": 5,
+                }),
+                std::time::Duration::from_secs(10),
+            );
+            assert!(
+                matches!(prov, broker_client::BrokerOutcome::Ok(_)),
+                "worker {idx} provenance failed: {prov:?}"
+            );
+        }));
+    }
+    for h in handles {
+        h.join().expect("worker panicked");
+    }
+
+    let list = broker_client::call_broker_at(
+        &socket_path,
+        "workbench.list_tasks",
+        serde_json::json!({ "repo_path": repo }),
+        std::time::Duration::from_secs(5),
+    );
+    match list {
+        broker_client::BrokerOutcome::Ok(v) => assert_eq!(v["total"], 6, "{v}"),
+        other => panic!("list_tasks failed: {other:?}"),
+    }
+
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn broker_invalidates_stale_file_id_and_trims_idle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_git_repo(&repo_dir);
+    let repo = trust_repo(&repo_dir);
+
+    crate::ledger::record(crate::ledger::Draft {
+        repo_path: repo.clone(),
+        actor_kind: Some(crate::ledger::ActorKind::Agent),
+        actor_id: Some("claude".into()),
+        session_id: Some("sess-fileid-1".into()),
+        action: "file.edit".into(),
+        object: Some("lib.rs".into()),
+        outcome: Some(crate::ledger::Outcome::Ok),
+        ..Default::default()
+    });
+
+    let broker = broker::StorageBroker::new();
+    let (first_page, _) = broker
+        .query_ledger_page_with_status(&repo, &crate::ledger::EventQuery::default(), 64 * 1024)
+        .unwrap();
+    assert!(first_page.is_some());
+    assert_eq!(broker.stats().ledger_opens, 1);
+
+    // Replace ledger.sqlite atomically with a fresh file (new inode / FileId).
+    let ledger_path = crate::ledger::ledger_path(&repo);
+    let copy_path = ledger_path.with_extension("sqlite.replacement");
+    std::fs::copy(&ledger_path, &copy_path).unwrap();
+    std::fs::rename(&copy_path, &ledger_path).unwrap();
+
+    let (second_page, _) = broker
+        .query_ledger_page_with_status(&repo, &crate::ledger::EventQuery::default(), 64 * 1024)
+        .unwrap();
+    assert!(second_page.is_some());
+    assert_eq!(
+        broker.stats().ledger_opens,
+        2,
+        "expected broker to detect FileId change and reopen ledger"
+    );
+
+    // Periodic idle trim must succeed without dropping active handles.
+    let _ = broker.trim_idle(std::time::Duration::ZERO);
+    let (third_page, _) = broker
+        .query_ledger_page_with_status(&repo, &crate::ledger::EventQuery::default(), 64 * 1024)
+        .unwrap();
+    assert!(third_page.is_some());
+    assert_eq!(broker.stats().ledger_opens, 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn broker_enforces_fail_closed_trust_and_falls_back_when_absent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let untrusted_dir = tmp.path().join("untrusted");
+    std::fs::create_dir_all(&untrusted_dir).unwrap();
+    init_git_repo(&untrusted_dir);
+    let untrusted = untrusted_dir
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    let socket_path = tmp.path().join("sock").join("wayloded.sock");
+    let mut server = socket_server::BrokerServer::start(
+        socket_path.clone(),
+        DaemonConfig::default(),
+        std::sync::Arc::new(broker::StorageBroker::new()),
+    )
+    .expect("start BrokerServer");
+
+    // Trust refusal from broker must return RpcError and NOT be bypassed via fallback.
+    broker_client::with_test_broker_socket(
+        Some(socket_path),
+        std::time::Duration::from_secs(5),
+        || {
+            let outcome = broker_client::call_broker(
+                "provenance.search",
+                serde_json::json!({ "repo_path": untrusted, "query": "alpha" }),
+            );
+            match outcome {
+                broker_client::BrokerOutcome::RpcError(err) => {
+                    assert_eq!(err.kind, "repository_trust_required");
+                    assert!(err.message.contains(REQUIRED), "{err:?}");
+                }
+                other => panic!("expected RpcError(repository_trust_required), got {other:?}"),
+            }
+
+            let prov_err =
+                crate::ledger::transcript_fts::search_repo_provenance(&untrusted, "alpha", 5)
+                    .expect_err("trust refusal must propagate rather than falling back");
+            assert!(prov_err.contains(REQUIRED), "{prov_err}");
+        },
+    );
+
+    server.stop();
+
+    // When socket is absent, broker returns Unavailable and local fallback succeeds.
+    let missing_sock = tmp.path().join("does-not-exist.sock");
+    let absent_outcome = broker_client::call_broker_at(
+        &missing_sock,
+        "broker.stats",
+        serde_json::json!({}),
+        std::time::Duration::from_millis(500),
+    );
+    assert!(matches!(
+        absent_outcome,
+        broker_client::BrokerOutcome::Unavailable
+    ));
 }

@@ -1217,11 +1217,11 @@ struct Live {
 /// On Windows the volume serial and the 128-bit file ID (`FILE_ID_INFO`), so
 /// the second field is wide enough to hold it whole: a truncated ID could
 /// call two different files the same one.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct FileId(u64, u128);
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct FileId(u64, u128);
 
 #[cfg(unix)]
-fn file_id(path: &Path) -> Option<FileId> {
+pub(crate) fn file_id(path: &Path) -> Option<FileId> {
     use std::os::unix::fs::MetadataExt;
     std::fs::symlink_metadata(path)
         .ok()
@@ -1232,7 +1232,7 @@ fn file_id(path: &Path) -> Option<FileId> {
 /// sibling ledger: [`consolidated::is_current`] trusts a remembered import only
 /// for a known anchor file, and without an identity there never was one.
 #[cfg(windows)]
-fn file_id(path: &Path) -> Option<FileId> {
+pub(crate) fn file_id(path: &Path) -> Option<FileId> {
     use std::os::windows::fs::OpenOptionsExt;
     // FILE_READ_ATTRIBUTES, every share mode so SQLite's own handles are never
     // refused, and the reparse point itself rather than its target, as
@@ -1249,7 +1249,7 @@ fn file_id(path: &Path) -> Option<FileId> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn file_id(_path: &Path) -> Option<FileId> {
+pub(crate) fn file_id(_path: &Path) -> Option<FileId> {
     None
 }
 
@@ -2054,6 +2054,12 @@ fn with_access<T>(
             f(&conn)
         }
     }
+}
+
+/// Broker-visible wrapper around [`open_readonly`] preserving the exact
+/// symlink, repo-boundary, and writer-version checks.
+pub(crate) fn open_readonly_checked(db_path: &Path) -> Result<Option<Connection>, LedgerError> {
+    open_readonly(db_path)
 }
 
 /// [`open_readonly`] for a reader that needs a ledger to read: a missing
@@ -3536,78 +3542,184 @@ fn read_events(
 ) -> Result<EventPage, LedgerError> {
     #[cfg(test)]
     tests::LEDGER_READS.with(|reads| reads.set(reads.get() + 1));
+    with_access(repo_path, access, |conn| {
+        read_events_on_conn(conn, repo_path, query, max_bytes)
+    })
+}
+
+/// Executes [`read_events`] against an already-open SQLite connection.
+fn read_events_on_conn(
+    conn: &Connection,
+    repo_path: &str,
+    query: &EventQuery,
+    max_bytes: Option<usize>,
+) -> Result<EventPage, LedgerError> {
     // An unbounded limit would let one call page an entire history into the
     // webview. 1000 is well past a screenful and far short of a memory problem.
     let limit = query.limit.clamp(1, 1000);
     let canonical_repo_path = canonical_repo(repo_path);
     let stored_repo_path = redact::text(&canonical_repo_path);
-    with_access(repo_path, access, |conn| {
-        let since = query.since_plan(conn, limit)?;
-        let (sql, values) = query.sql(limit + 1, since);
-        let mut stmt = conn
-            .prepare(&sql)
-            .map_err(|e| LedgerError::new("prepare_failed", e.to_string()))?;
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(values), event_from_row)
-            .map_err(|e| LedgerError::new("query_failed", e.to_string()))?;
-        let mut events = rows
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| LedgerError::new("row_failed", e.to_string()))?;
-        let more = events.len() > limit as usize;
-        events.truncate(limit as usize);
-        // The earlier locations of a repository that moved, read only when a
-        // row names a path that is not the repository's own.
-        let mut prior: Option<Vec<String>> = None;
-        for event in &mut events {
-            if event.repo_path != canonical_repo_path && event.repo_path != stored_repo_path {
-                if prior.is_none() {
-                    prior = Some(anchor::aliases(conn, &home_spellings(repo_path))?);
-                }
-                if !prior.iter().flatten().any(|path| *path == event.repo_path) {
-                    return Err(LedgerError::new(
-                        "repository_mismatch",
-                        "the ledger contains an event attributed to a different repository",
-                    ));
-                }
+    let since = query.since_plan(conn, limit)?;
+    let (sql, values) = query.sql(limit + 1, since);
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| LedgerError::new("prepare_failed", e.to_string()))?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(values), event_from_row)
+        .map_err(|e| LedgerError::new("query_failed", e.to_string()))?;
+    let mut events = rows
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| LedgerError::new("row_failed", e.to_string()))?;
+    let more = events.len() > limit as usize;
+    events.truncate(limit as usize);
+    // The earlier locations of a repository that moved, read only when a
+    // row names a path that is not the repository's own.
+    let mut prior: Option<Vec<String>> = None;
+    for event in &mut events {
+        if event.repo_path != canonical_repo_path && event.repo_path != stored_repo_path {
+            if prior.is_none() {
+                prior = Some(anchor::aliases(conn, &home_spellings(repo_path))?);
             }
-            // The caller already supplied this repository identity. Returning
-            // that identity keeps a redacted on-disk spelling from becoming a
-            // second, unmatched repository in the frontend projection without
-            // ever persisting the unredacted spelling in this row.
-            event.repo_path.clone_from(&canonical_repo_path);
+            if !prior.iter().flatten().any(|path| *path == event.repo_path) {
+                return Err(LedgerError::new(
+                    "repository_mismatch",
+                    "the ledger contains an event attributed to a different repository",
+                ));
+            }
         }
-        let Some(budget) = max_bytes else {
-            return Ok(EventPage {
-                events,
-                byte_capped: false,
-                more,
-                verdict_cuts: Default::default(),
-            });
-        };
-        let mut used = 0;
-        let mut page = Vec::with_capacity(events.len());
-        let mut verdict_cuts = std::collections::BTreeMap::new();
-        let mut capped = false;
-        for event in events {
-            let (event, verdict_cut) = event.bounded_recorded();
-            let size = serde_json::to_string(&event).map_or(0, |text| text.len() + 1);
-            if !page.is_empty() && used + size > budget {
-                capped = true;
-                break;
-            }
-            used += size;
-            if let Some(cut) = verdict_cut {
-                verdict_cuts.insert(event.id, cut);
-            }
-            page.push(event);
-        }
-        Ok(EventPage {
-            events: page,
-            byte_capped: capped,
+        // The caller already supplied this repository identity. Returning
+        // that identity keeps a redacted on-disk spelling from becoming a
+        // second, unmatched repository in the frontend projection without
+        // ever persisting the unredacted spelling in this row.
+        event.repo_path.clone_from(&canonical_repo_path);
+    }
+    let Some(budget) = max_bytes else {
+        return Ok(EventPage {
+            events,
+            byte_capped: false,
             more,
-            verdict_cuts,
-        })
+            verdict_cuts: Default::default(),
+        });
+    };
+    let mut used = 0;
+    let mut page = Vec::with_capacity(events.len());
+    let mut verdict_cuts = std::collections::BTreeMap::new();
+    let mut capped = false;
+    for event in events {
+        let (event, verdict_cut) = event.bounded_recorded();
+        let size = serde_json::to_string(&event).map_or(0, |text| text.len() + 1);
+        if !page.is_empty() && used + size > budget {
+            capped = true;
+            break;
+        }
+        used += size;
+        if let Some(cut) = verdict_cut {
+            verdict_cuts.insert(event.id, cut);
+        }
+        page.push(event);
+    }
+    Ok(EventPage {
+        events: page,
+        byte_capped: capped,
+        more,
+        verdict_cuts,
     })
+}
+
+/// Computes [`LedgerStatus`] from an already-open read-only connection without
+/// reopening `ledger.sqlite` for freshness or history-only binding counts.
+pub(crate) fn status_on_conn(conn: &Connection, repo_path: &str, now_ms: u64) -> LedgerStatus {
+    let path = ledger_path(repo_path);
+    let has_events = has_table(conn, "events");
+    let (readable, error, error_code) = match &has_events {
+        Ok(true) => (true, String::new(), String::new()),
+        Ok(false) => (
+            false,
+            "the ledger file has no schema yet; nothing has been recorded".to_string(),
+            "not_initialised".to_string(),
+        ),
+        Err(e) => (false, e.message.clone(), e.code.to_string()),
+    };
+    let freshness = if readable {
+        match freshness::read(conn, now_ms) {
+            Ok(f) => f,
+            Err(e) => Freshness::unavailable(e.to_string()),
+        }
+    } else {
+        Freshness::unavailable(error.clone())
+    };
+    let bindings_count = if readable {
+        conn.query_row(
+            "SELECT COUNT(*) FROM events WHERE id > 0 AND action IN (?1, ?2)",
+            params![bindings::BIND_IMPORTED, bindings::UNBIND_IMPORTED],
+            |row| row.get::<_, i64>(0),
+        )
+        .ok()
+        .map(|c| c.max(0) as u64)
+    } else {
+        Some(0)
+    };
+    let mut status = LedgerStatus {
+        recording: false,
+        recording_state: if readable {
+            STATE_READABLE
+        } else {
+            STATE_UNKNOWN
+        }
+        .to_string(),
+        path: path.display().to_string(),
+        dropped: if readable {
+            dropped_appends(repo_path)
+        } else {
+            0
+        },
+        dropped_scope: DROPPED_SCOPE.to_string(),
+        catch_up_failures: if readable {
+            catch_up_failures(repo_path)
+        } else {
+            0
+        },
+        history_only_bindings: 0,
+        history_only_bindings_unknown: false,
+        error,
+        error_code,
+        freshness,
+    };
+    set_history_only_bindings(&mut status, bindings_count);
+    status
+}
+
+/// Executes a paged ledger query AND reads its freshness/status on a single
+/// already-open read-only connection (used by the `wayloded` storage broker).
+pub(crate) fn query_page_and_status_on_conn(
+    conn: &Connection,
+    repo_path: &str,
+    query: &EventQuery,
+    max_bytes: usize,
+) -> Result<(Option<EventPage>, LedgerStatus), LedgerError> {
+    let status = status_on_conn(conn, repo_path, ids::now_millis());
+    if !has_table(conn, "events")? {
+        return Ok((None, status));
+    }
+    let page = read_events_on_conn(conn, repo_path, query, Some(max_bytes))?;
+    Ok((Some(page), status))
+}
+
+/// Local single-open fallback for `ledger_query_page`: opens `ledger.sqlite`
+/// at most once to read both the event page and its freshness/status.
+pub(crate) fn query_readonly_page_with_status(
+    repo_path: &str,
+    query: &EventQuery,
+    max_bytes: usize,
+) -> Result<(Option<EventPage>, LedgerStatus), LedgerError> {
+    let path = ledger_path(repo_path);
+    if !is_initialised(repo_path) {
+        return Ok((None, status_readonly(repo_path)));
+    }
+    match open_readonly(&path)? {
+        Some(conn) => query_page_and_status_on_conn(&conn, repo_path, query, max_bytes),
+        None => Ok((None, status_readonly(repo_path))),
+    }
 }
 
 fn valid_ulid(value: &str) -> bool {
