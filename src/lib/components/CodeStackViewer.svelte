@@ -49,7 +49,29 @@
   } from "../stack/submitStack";
   import { invalidateGitHubContext, readGitHubContext } from "../ipc/githubContext";
   import type { GitHubContext, PrAction } from "../github/types";
-  import { copyText } from "../desktop/clipboard";
+
+  interface StackSyncBranchOutcome {
+    branch: string;
+    parent_branch: string | null;
+    push_status: string;
+    push_error: string | null;
+    pr_number: number | null;
+    pr_base_before: string | null;
+    pr_base_after: string | null;
+    pr_status: string;
+    pr_error: string | null;
+  }
+
+  interface StackSyncResult {
+    ok: boolean;
+    repo_path: string;
+    remote: string;
+    dry_run: boolean;
+    pushed_count: number;
+    retargeted_count: number;
+    failed_count: number;
+    branches: StackSyncBranchOutcome[];
+  }
   import { toastStore } from "../stores/toastStore";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { reportPanelError } from "../diagnostics/report";
@@ -176,7 +198,7 @@
     submitNotice = null;
     let createdCount = 0;
     let pushedCount = 0;
-    const manualBaseUpdates: string[] = [];
+    let retargetedCount = 0;
 
     try {
       for (const item of plan.items) {
@@ -215,9 +237,22 @@
           });
           createdCount += 1;
         } else if (item.action === "update_base" && item.existingPr) {
-          manualBaseUpdates.push(
-            `gh pr edit ${item.existingPr.number} --base ${item.baseBranch}`,
-          );
+          submitProgress = `Retargeting PR #${item.existingPr.number} base → ${item.baseBranch}…`;
+          const action: PrAction = {
+            kind: "edit_base",
+            number: item.existingPr.number,
+            base: item.baseBranch,
+          };
+          const res: Guarded<string> = await invoke("cmd_github_pr_action", { repoPath, action });
+          harnessStore.recordVerdict(res.policy, repoPath);
+          harnessStore.recordAction({
+            repoPath,
+            kind: "pr-edit-base",
+            label: `pr edit #${item.existingPr.number} --base ${item.baseBranch}`,
+            ok: true,
+            verdict: res.policy,
+          });
+          retargetedCount += 1;
         }
       }
       invalidateGitHubContext(repoPath);
@@ -226,9 +261,86 @@
       const summary = [
         pushedCount > 0 ? `Pushed ${pushedCount} branch(es)` : null,
         createdCount > 0 ? `Created ${createdCount} chained PR(s)` : null,
-        manualBaseUpdates.length > 0
-          ? `Retarget existing PR bases with: ${manualBaseUpdates.join(" && ")}`
-          : null,
+        retargetedCount > 0 ? `Retargeted ${retargetedCount} PR base(s)` : null,
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      submitNotice = summary || "Stack is already in sync.";
+      toastStore.info(submitNotice);
+    } catch (err) {
+      submitError = reportPanelError("stack", err);
+    } finally {
+      submitSyncing = false;
+      submitProgress = null;
+    }
+  }
+
+  async function retargetPrBase(prNumber: number, baseBranch: string) {
+    const repoPath = $repoStore.currentPath;
+    if (!repoPath || submitSyncing) return;
+    submitSyncing = true;
+    submitError = null;
+    submitNotice = null;
+    submitProgress = `Retargeting PR #${prNumber} base → ${baseBranch}…`;
+    try {
+      const action: PrAction = {
+        kind: "edit_base",
+        number: prNumber,
+        base: baseBranch,
+      };
+      const res: Guarded<string> = await invoke("cmd_github_pr_action", { repoPath, action });
+      harnessStore.recordVerdict(res.policy, repoPath);
+      harnessStore.recordAction({
+        repoPath,
+        kind: "pr-edit-base",
+        label: `pr edit #${prNumber} --base ${baseBranch}`,
+        ok: true,
+        verdict: res.policy,
+      });
+      invalidateGitHubContext(repoPath);
+      await openSubmitStackPreview();
+      submitNotice = `Retargeted PR #${prNumber} base to ${baseBranch}.`;
+      toastStore.info(submitNotice);
+    } catch (err) {
+      submitError = reportPanelError("stack", err);
+    } finally {
+      submitSyncing = false;
+      submitProgress = null;
+    }
+  }
+
+  async function syncStackRemote() {
+    const repoPath = $repoStore.currentPath;
+    if (!repoPath || submitSyncing) return;
+    submitSyncing = true;
+    submitError = null;
+    submitNotice = null;
+    submitProgress = "Syncing stacked branches and PR bases…";
+    try {
+      const branches = stackPrPlan?.items.map((item) => item.branch) ?? null;
+      const res = await invoke<Guarded<StackSyncResult>>("cmd_stack_sync", {
+        repoPath,
+        branches,
+        remote: null,
+        push: pushBeforeCreate,
+        retargetPrs: true,
+        dryRun: false,
+      });
+      harnessStore.recordVerdict(res.policy, repoPath);
+      harnessStore.recordAction({
+        repoPath,
+        kind: "stack-sync",
+        label: `stack sync (${res.output.pushed_count} pushed, ${res.output.retargeted_count} retargeted)`,
+        ok: res.output.ok,
+        verdict: res.policy,
+      });
+      invalidateGitHubContext(repoPath);
+      await repoStore.refresh();
+      await loadStack(repoPath);
+      const summary = [
+        res.output.pushed_count > 0 ? `Pushed ${res.output.pushed_count} branch(es)` : null,
+        res.output.retargeted_count > 0 ? `Retargeted ${res.output.retargeted_count} PR base(s)` : null,
+        res.output.failed_count > 0 ? `${res.output.failed_count} failed` : null,
       ]
         .filter(Boolean)
         .join(" · ");
@@ -722,15 +834,19 @@
                   bind:value={stackPrTitles[item.branch]}
                 />
               {:else if item.action === "update_base" && item.existingPr}
-                <div class="flex items-center gap-2 text-micro text-textMuted font-mono">
-                  <span class="truncate">gh pr edit {item.existingPr.number} --base {item.baseBranch}</span>
+                {@const existingPrNumber = item.existingPr.number}
+                <div class="flex items-center justify-between gap-2 text-micro text-textMuted font-mono">
+                  <span class="truncate">PR #{existingPrNumber} · base retarget needed ({item.existingPr.base_ref} → {item.baseBranch})</span>
                   <button
                     type="button"
                     class="gp-btn shrink-0"
+                    data-variant="primary"
                     data-size="sm"
-                    onclick={() => void copyText(`gh pr edit ${item.existingPr?.number} --base ${item.baseBranch}`)}
+                    disabled={submitSyncing}
+                    data-testid="stack-retarget-pr-btn"
+                    onclick={() => void retargetPrBase(existingPrNumber, item.baseBranch)}
                   >
-                    Copy cmd
+                    Retarget PR #{existingPrNumber} base
                   </button>
                 </div>
               {/if}
@@ -764,6 +880,17 @@
         <div class="flex items-center justify-end gap-2">
           <button type="button" class="gp-btn" data-size="sm" onclick={() => (submitModalOpen = false)}>
             Close
+          </button>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            disabled={submitSyncing}
+            data-testid="stack-remote-sync-btn"
+            onclick={() => void syncStackRemote()}
+          >
+            <RefreshCw size={11} />
+            <span>Push &amp; Retarget Remote</span>
           </button>
           <button
             type="button"

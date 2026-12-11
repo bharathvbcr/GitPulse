@@ -1217,6 +1217,10 @@ fn every_read_tool_answers_in_an_inert_repository_and_the_listed_ones_do_not() {
         "waylode_agent_peek",
         "waylode_agent_peers",
         "waylode_agent_status",
+        "waylode_github_actions_runs",
+        "waylode_github_pr_diff",
+        "waylode_github_pr_list",
+        "waylode_github_pr_view",
     ];
 
     let inert = repo();

@@ -21,6 +21,7 @@
   import { loadTaskScopes } from "../tasks/scopes";
   import { invoke } from "../ipc/invoke";
   import { reportPanelError } from "../diagnostics/report";
+  import { openConflictProposal } from "../ui/workConflicts";
   import { currentRepoPath, repoStore, type MutationOutcome, type MutationTarget } from "../stores/repoStore";
   import { repoScope } from "../repos/repoScope.svelte";
   import { reportFailure } from "../stores/mutationOutcome";
@@ -1191,13 +1192,33 @@
         {/if}
       {/if}
       {#if batchResult}
-        <div class="space-y-0.5 mt-1 pt-1" data-testid="worktrees-land-queue-result">
+        <div class="space-y-1 mt-1 pt-1" data-testid="worktrees-land-queue-result">
           {#each batchResult.outcomes as out (out.branch)}
-            <div class="flex items-center justify-between gap-1 font-mono">
-              <span class="truncate">{out.branch}</span>
-              <span class={out.ok ? "text-ok" : "text-danger"}>
-                {out.ok ? (out.already_landed ? "already landed" : "landed") : out.error_code ?? "held"}
-              </span>
+            <div class="flex flex-col gap-1 font-mono">
+              <div class="flex items-center justify-between gap-1">
+                <span class="truncate">{out.branch}</span>
+                <span class={out.ok ? "text-ok" : "text-danger"}>
+                  {out.ok ? (out.already_landed ? "already landed" : "landed") : out.error_code ?? "held"}
+                </span>
+              </div>
+              {#if !out.ok && out.proposal_ref}
+                {@const proposalRef = out.proposal_ref}
+                <div class="flex items-center justify-between gap-1.5 text-micro text-textMuted">
+                  <span class="truncate" title={proposalRef}>
+                    {out.conflict_paths.length} file{out.conflict_paths.length === 1 ? "" : "s"} · {proposalRef.slice(proposalRef.lastIndexOf("/") + 1, proposalRef.lastIndexOf("/") + 9)}
+                  </span>
+                  <button
+                    type="button"
+                    class="gp-btn shrink-0 px-1.5! text-micro"
+                    data-size="sm"
+                    data-variant="primary"
+                    data-testid="worktrees-open-proposal-btn"
+                    onclick={() => openConflictProposal(proposalRef)}
+                  >
+                    Open proposal
+                  </button>
+                </div>
+              {/if}
             </div>
           {/each}
         </div>

@@ -6,7 +6,12 @@ const { invoke } = vi.hoisted(() => ({
 
 vi.mock("../ipc/invoke", () => ({ invoke }));
 
-import { buildResolvedProposalTree, loadConflictProposal } from "./conflictSession";
+import {
+  buildResolvedProposalTree,
+  landProposalTree,
+  loadConflictProposal,
+  verifyProposalTree,
+} from "./conflictSession";
 
 describe("conflict proposal IPC wrappers", () => {
   it("invokes cmd_load_conflict_proposal and cmd_build_resolved_proposal_tree with exact payloads", async () => {
@@ -47,6 +52,55 @@ describe("conflict proposal IPC wrappers", () => {
                 choice: "AcceptProposal",
               },
             ],
+          },
+        },
+      ],
+    ]);
+  });
+
+  it("invokes cmd_verify_proposal_tree and cmd_land_proposal_tree with exact payloads", async () => {
+    invoke.mockClear();
+    const treeOid = "a".repeat(40);
+    await verifyProposalTree("/tmp/repo", {
+      proposal_ref: "refs/gitpulse/proposals/0123456789abcdef/deadbeef",
+      tree_oid: treeOid,
+      target_tip_oid: null,
+      squash: false,
+    });
+    await landProposalTree("/tmp/repo", {
+      proposal_ref: "refs/gitpulse/proposals/0123456789abcdef/deadbeef",
+      target_branch: "main",
+      tree_oid: treeOid,
+      verified_tree_oid: treeOid,
+      origin: "human",
+      held: false,
+      squash: false,
+    });
+    expect(invoke.mock.calls).toEqual([
+      [
+        "cmd_verify_proposal_tree",
+        {
+          repoPath: "/tmp/repo",
+          request: {
+            proposal_ref: "refs/gitpulse/proposals/0123456789abcdef/deadbeef",
+            tree_oid: treeOid,
+            target_tip_oid: null,
+            squash: false,
+          },
+        },
+      ],
+      [
+        "cmd_land_proposal_tree",
+        {
+          repoPath: "/tmp/repo",
+          request: {
+            proposal_ref: "refs/gitpulse/proposals/0123456789abcdef/deadbeef",
+            target_branch: "main",
+            tree_oid: treeOid,
+            verified_tree_oid: treeOid,
+            origin: "human",
+            held: false,
+            squash: false,
           },
         },
       ],

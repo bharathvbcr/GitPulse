@@ -195,5 +195,17 @@ export function describePrAction(
         destructive: true,
       };
     }
+    case "edit_base": {
+      const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
+      return {
+        title: "Retarget Pull Request Base",
+        message: [
+          `Retarget pull request ${subject} to base branch ${action.base}?`,
+          published,
+        ].join("\n\n"),
+        confirmLabel: "Retarget Base",
+        destructive: false,
+      };
+    }
   }
 }

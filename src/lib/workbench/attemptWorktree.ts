@@ -409,6 +409,8 @@ export interface WorktreeMergeBatchOutcome {
   error: string | null;
   conflict_paths: string[];
   held_reason: HeldReason | null;
+  /** Persisted ODB conflict proposal ref (`refs/gitpulse/proposals/...`) when a lane conflicted. */
+  proposal_ref?: string | null;
 }
 
 export interface WorktreeMergeBatchResult {

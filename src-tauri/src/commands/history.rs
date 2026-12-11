@@ -108,6 +108,41 @@ pub async fn cmd_restack(
     .await
 }
 
+/// Pushes diverged stacked branches with `--force-with-lease --force-if-includes`
+/// and retargets existing GitHub PR base branches through [`PrAction::EditBase`].
+/// Every push and `gh pr edit` command is judged by the policy gate before execution.
+#[tauri::command(async)]
+pub async fn cmd_stack_sync(
+    repo_path: String,
+    branches: Option<Vec<String>>,
+    remote: Option<String>,
+    push: Option<bool>,
+    retarget_prs: Option<bool>,
+    dry_run: Option<bool>,
+) -> Result<Guarded<crate::stack::StackSyncResult>, IpcError> {
+    off_thread(move || {
+        let fold = VerdictFold::default();
+        let req = crate::stack::StackSyncRequest {
+            repo_path: repo_path.clone(),
+            branches,
+            remote,
+            push: push.unwrap_or(true),
+            retarget_prs: retarget_prs.unwrap_or(true),
+            dry_run: dry_run.unwrap_or(false),
+        };
+        let output = crate::stack::sync_stack(&req, |repo, argv| {
+            let verdict = guard(repo, argv)?;
+            fold.record(verdict);
+            Ok(())
+        })?;
+        Ok(Guarded {
+            policy: fold.finish().unwrap_or_else(no_git_verdict),
+            output,
+        })
+    })
+    .await
+}
+
 #[tauri::command(async)]
 pub async fn cmd_stash_save(
     repo_path: String,
