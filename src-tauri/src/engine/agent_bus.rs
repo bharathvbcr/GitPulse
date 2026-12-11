@@ -19,7 +19,7 @@
 //!    merge conflicts across worktree `HEAD`s in an isolated scratch object store.
 
 use crate::codeintel::worktree_overlay::{
-    compute_worktree_dirty_nodes_readonly, open_worktree_or_anchor_csr, DirtyNodeScan,
+    compute_worktree_dirty_nodes_readonly_with_context, DirtyNodeScan, RadarAnchorContext,
 };
 use crate::engine::git_cli::{resolve_git_common_dir, validate_repo, validate_repo_git_safe};
 use crate::engine::object_quarantine::MergeCandidate;
@@ -845,15 +845,19 @@ struct OverlayScan {
 #[cfg(test)]
 fn scan_worktree_overlays(
     worktrees: &[&WorktreeInfo],
-    scan: impl FnMut(&WorktreeInfo) -> Result<DirtyNodeScan, CommandError>,
+    mut scan: impl FnMut(&WorktreeInfo) -> Result<DirtyNodeScan, CommandError>,
 ) -> OverlayScan {
-    scan_worktree_overlays_within(worktrees, None, scan)
+    scan_worktree_overlays_within(worktrees, None, None, |wt, _| scan(wt))
 }
 
 fn scan_worktree_overlays_within(
     worktrees: &[&WorktreeInfo],
     deadline: Option<Instant>,
-    mut scan: impl FnMut(&WorktreeInfo) -> Result<DirtyNodeScan, CommandError>,
+    anchor_ctx: Option<&RadarAnchorContext>,
+    mut scan: impl FnMut(
+        &WorktreeInfo,
+        Option<&RadarAnchorContext>,
+    ) -> Result<DirtyNodeScan, CommandError>,
 ) -> OverlayScan {
     let mut out = OverlayScan::default();
     let mut deadline_logged = false;
@@ -874,7 +878,7 @@ fn scan_worktree_overlays_within(
             out.unscanned += 1;
             continue;
         }
-        match scan(wt) {
+        match scan(wt, anchor_ctx) {
             Ok(found) => {
                 out.scanned += 1;
                 out.truncated |= found.truncated;
@@ -7226,9 +7230,9 @@ pub fn scan_parallel_agent_radar(
         truncated = true;
     }
 
-    let csr_opt = open_worktree_or_anchor_csr(&anchor_path);
-    let csr_graph_available = csr_opt.is_some();
-    let csr_generation = csr_opt.as_ref().map(|(_, g)| *g);
+    let anchor_ctx = RadarAnchorContext::open(&anchor_path);
+    let csr_graph_available = anchor_ctx.is_some();
+    let csr_generation = anchor_ctx.as_ref().map(RadarAnchorContext::csr_generation);
 
     let OverlayScan {
         scanned: worktrees_scanned,
@@ -7236,16 +7240,25 @@ pub fn scan_parallel_agent_radar(
         truncated: overlays_truncated,
         errors: overlay_errors,
         overlays,
-    } = scan_worktree_overlays_within(&non_bare, Some(overlay_deadline), |wt| {
-        compute_worktree_dirty_nodes_readonly(&wt.path, Some(&anchor_path))
-    });
+    } = scan_worktree_overlays_within(
+        &non_bare,
+        Some(overlay_deadline),
+        anchor_ctx.as_ref(),
+        |wt, ctx| {
+            compute_worktree_dirty_nodes_readonly_with_context(&wt.path, Some(&anchor_path), ctx)
+        },
+    );
     scan_errors.extend(overlay_errors);
     truncated |= overlays_truncated;
 
-    let mut semantic_conflicts = match csr_opt.as_ref() {
-        Some((csr, _)) => compute_semantic_conflicts(&overlays, csr),
+    let mut semantic_conflicts = match anchor_ctx.as_ref() {
+        Some(ctx) => compute_semantic_conflicts(&overlays, ctx.csr_reader()),
         None => Vec::new(),
     };
+    // Release the scan-scoped CSR lookup and any bulk-cached symbol map immediately
+    // after Layer 2 finishes so memory is not retained across the ODB merge phase or
+    // between radar runs.
+    drop(anchor_ctx);
     if semantic_conflicts.len() > MAX_RADAR_CONFLICTS_PER_LAYER {
         semantic_conflicts.truncate(MAX_RADAR_CONFLICTS_PER_LAYER);
         truncated = true;
