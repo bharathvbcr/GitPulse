@@ -187,6 +187,7 @@ SUBCOMMANDS:
       --squash           Squash each lane into a single commit on target
       --message <msg>    Explicit commit message for landed commits
       --verify-in-scratch Check the candidate out in pooled scratch before advancing target (runs no command: not verified, green ref not advanced)
+      --dry-run          Preview mergeability and conflicts in a read-only object quarantine without mutating refs or objects
 
     proposals            List or sweep persisted ODB conflict proposals (refs/gitpulse/proposals/)
       list | sweep       Action (positional or via --action <list|sweep>)
@@ -355,6 +356,7 @@ enum Subcommand {
         squash: bool,
         message: Option<String>,
         verify_in_scratch: bool,
+        dry_run: bool,
     },
     Proposals {
         repo: String,
@@ -1030,6 +1032,7 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
             let mut squash = false;
             let mut message = None;
             let mut verify_in_scratch = false;
+            let mut dry_run = false;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
@@ -1049,6 +1052,7 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
                         message = Some(take_val(rest, &mut i, "--message").map_err(map_err)?)
                     }
                     "--verify-in-scratch" => verify_in_scratch = true,
+                    "--dry-run" => dry_run = true,
                     other => {
                         return Err((json_mode, format!("unknown flag for land-batch: {other}")))
                     }
@@ -1068,6 +1072,7 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
                 squash,
                 message,
                 verify_in_scratch,
+                dry_run,
             }
         }
         "proposals" => {
@@ -2193,6 +2198,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             squash,
             message,
             verify_in_scratch,
+            dry_run,
         } => {
             waylode_lib::repository_trust::require(Path::new(&repo))
                 .map_err(CommandError::into_message)?;
@@ -2282,13 +2288,18 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             }
 
             if !requests.is_empty() {
-                let results = waylode_lib::engine::land_queue::global_land_queue()
-                    .submit_batch_static(requests);
+                let results = if dry_run {
+                    waylode_lib::engine::land_queue::global_land_queue().preview_batch(requests)
+                } else {
+                    waylode_lib::engine::land_queue::global_land_queue()
+                        .submit_batch_static(requests)
+                };
                 for (idx, res) in queued_indices.into_iter().zip(results) {
                     outcomes[idx] = Some(match res {
                         Ok(landed) if landed.reverted_by.is_some() => json!({
                             "branch": landed.branch,
                             "ok": false,
+                            "status": "reverted_previously",
                             "already_landed": landed.already_landed,
                             "reverted_by": landed.reverted_by,
                             "source_oid": landed.source_oid,
@@ -2306,6 +2317,13 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                         Ok(landed) => json!({
                             "branch": landed.branch,
                             "ok": true,
+                            "status": if landed.already_landed {
+                                "already_landed"
+                            } else if dry_run {
+                                "ready"
+                            } else {
+                                "landed"
+                            },
                             "already_landed": landed.already_landed,
                             "reverted_by": landed.reverted_by,
                             "source_oid": landed.source_oid,
@@ -2350,6 +2368,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                             json!({
                                 "branch": branches[idx],
                                 "ok": false,
+                                "status": code,
                                 "error_code": code,
                                 "error": err.to_string(),
                                 "conflict_paths": paths,
@@ -2388,6 +2407,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             let failed = final_outcomes.len().saturating_sub(succeeded);
             let mut payload = json!({
                 "ok": failed == 0,
+                "dry_run": dry_run,
                 "target_branch": target_branch,
                 "before_oid": before_oid,
                 "after_oid": after_oid,
@@ -2397,10 +2417,17 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 "outcomes": final_outcomes,
             });
             if failed > 0 {
-                payload["error"] = json!(format!(
-                    "{failed} of {} branch(es) failed to land onto {target_branch}",
-                    final_outcomes.len()
-                ));
+                payload["error"] = json!(if dry_run {
+                    format!(
+                        "{failed} of {} branch(es) have conflicts or failed dry-run preflight onto {target_branch}",
+                        final_outcomes.len()
+                    )
+                } else {
+                    format!(
+                        "{failed} of {} branch(es) failed to land onto {target_branch}",
+                        final_outcomes.len()
+                    )
+                });
             }
             Ok(payload)
         }
@@ -3060,6 +3087,33 @@ mod tests {
                     squash: true,
                     message: None,
                     verify_in_scratch: true,
+                    dry_run: false,
+                },
+            }
+        );
+
+        let dry_batch = parse_cli(&vec_str(&[
+            "land-batch",
+            "--repo",
+            "/tmp/repo",
+            "--branches",
+            "lane-a,lane-b",
+            "--dry-run",
+            "--json",
+        ]))
+        .expect("land-batch --dry-run");
+        assert_eq!(
+            dry_batch,
+            Invocation::Command {
+                json: true,
+                cmd: Subcommand::LandBatch {
+                    repo: "/tmp/repo".to_string(),
+                    branches: vec!["lane-a".to_string(), "lane-b".to_string()],
+                    target: None,
+                    squash: false,
+                    message: None,
+                    verify_in_scratch: false,
+                    dry_run: true,
                 },
             }
         );
@@ -3310,6 +3364,36 @@ mod tests {
         run_git(repo, &["add", "base.txt"]);
         run_git(repo, &["commit", "-q", "-m", "advance main"]);
 
+        let tip_before = run_git(repo, &["rev-parse", "refs/heads/main"]);
+        let dry_batch = execute_subcommand(Subcommand::LandBatch {
+            repo: repo_str.clone(),
+            branches: vec![
+                "batch/one".to_string(),
+                "batch/conflict".to_string(),
+                "batch/two".to_string(),
+            ],
+            target: Some("main".to_string()),
+            squash: true,
+            message: None,
+            verify_in_scratch: false,
+            dry_run: true,
+        })
+        .expect("land-batch --dry-run");
+        assert_eq!(dry_batch["dry_run"], json!(true), "dry_batch={dry_batch:#}");
+        assert_eq!(dry_batch["ok"], json!(false), "dry_batch={dry_batch:#}");
+        assert_eq!(dry_batch["succeeded"], json!(2), "dry_batch={dry_batch:#}");
+        assert_eq!(dry_batch["failed"], json!(1));
+        assert_eq!(dry_batch["before_oid"], json!(tip_before));
+        assert_eq!(dry_batch["after_oid"], json!(tip_before));
+        assert_eq!(dry_batch["outcomes"][0]["status"], json!("ready"));
+        assert_eq!(dry_batch["outcomes"][1]["status"], json!("conflict"));
+        assert_eq!(dry_batch["outcomes"][2]["status"], json!("ready"));
+        assert_eq!(
+            run_git(repo, &["rev-parse", "refs/heads/main"]),
+            tip_before,
+            "land-batch --dry-run must not advance main"
+        );
+
         let batch = execute_subcommand(Subcommand::LandBatch {
             repo: repo_str,
             branches: vec![
@@ -3321,6 +3405,7 @@ mod tests {
             squash: true,
             message: None,
             verify_in_scratch: false,
+            dry_run: false,
         })
         .expect("land-batch");
         assert_eq!(batch["ok"], json!(false), "batch={batch:#}");

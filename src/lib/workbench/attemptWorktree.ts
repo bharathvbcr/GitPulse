@@ -415,6 +415,7 @@ export interface WorktreeMergeBatchResult {
   target_branch: string;
   before_oid: string | null;
   after_oid: string | null;
+  dry_run?: boolean;
   policy: PolicyVerdict;
   outcomes: WorktreeMergeBatchOutcome[];
 }

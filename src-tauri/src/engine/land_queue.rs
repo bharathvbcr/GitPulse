@@ -502,6 +502,162 @@ impl LandQueueRegistry {
         submit_batch_inner(RegistryRef::Static(self), requests)
     }
 
+    /// Runs a standalone, read-only dry-run preflight for `requests` outside
+    /// the mutating AIMD lane queue.
+    ///
+    /// Executes [`Self::run_quarantine_attempt`] per `(repo_common_dir, target_branch)`
+    /// without acquiring cross-process FIFO tickets, packing objects into
+    /// `.git/objects`, advancing `refs/heads/<target>` or green refs, recording
+    /// ledger/unverified warnings, or creating/dropping conflict proposals.
+    /// When any clean member sets `verify_in_scratch: true`, the combined
+    /// candidate is checked out in a detached temporary scratch directory using
+    /// the quarantine as the object store before dropping it.
+    pub fn preview_batch(&self, requests: Vec<LandRequest>) -> Vec<Result<LandOutcome, LandError>> {
+        if requests.is_empty() {
+            return Vec::new();
+        }
+        let total = requests.len();
+        let mut results: Vec<Option<Result<LandOutcome, LandError>>> = vec![None; total];
+        let mut group_order: Vec<LaneKey> = Vec::new();
+        let mut groups: HashMap<LaneKey, Vec<(usize, LandRequest)>> = HashMap::new();
+
+        for (orig_idx, req) in requests.into_iter().enumerate() {
+            let key = lane_key(&req.repo, &req.target_branch);
+            if !groups.contains_key(&key) {
+                group_order.push(key.clone());
+            }
+            groups.entry(key).or_default().push((orig_idx, req));
+        }
+
+        for key in group_order {
+            let Some(items) = groups.remove(&key) else {
+                continue;
+            };
+            let group_size = items.len();
+            let repo = items[0].1.repo.clone();
+            let mut batch: Vec<Arc<QueueEntry>> = Vec::with_capacity(group_size);
+            let mut orig_indices: Vec<usize> = Vec::with_capacity(group_size);
+            let mut remaining: Vec<usize> = Vec::with_capacity(group_size);
+
+            for (local_idx, (orig_idx, req)) in items.into_iter().enumerate() {
+                let canceled = req
+                    .cancel
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::Acquire));
+                batch.push(Arc::new(QueueEntry {
+                    id: 0,
+                    req,
+                    enqueued: Instant::now(),
+                    state: Mutex::new(EntryState::Executing),
+                    outcome: Mutex::new(None),
+                    done_cv: Condvar::new(),
+                }));
+                orig_indices.push(orig_idx);
+                if canceled {
+                    results[orig_idx] = Some(Err(LandError::Canceled));
+                } else {
+                    remaining.push(local_idx);
+                }
+            }
+
+            if remaining.is_empty() {
+                continue;
+            }
+
+            let tip = match read_target_tip(&repo, &key.target_branch) {
+                Ok(tip) => tip,
+                Err(err) => {
+                    for local_idx in remaining {
+                        results[orig_indices[local_idx]] = Some(Err(err.clone()));
+                    }
+                    continue;
+                }
+            };
+
+            let mut attempt = match self.run_quarantine_attempt(
+                &repo,
+                &key.target_branch,
+                &tip,
+                &batch,
+                &remaining,
+                group_size,
+                1,
+                0,
+                false,
+            ) {
+                Ok(attempt) => attempt,
+                Err(err) => {
+                    for local_idx in remaining {
+                        results[orig_indices[local_idx]] = Some(Err(err.clone()));
+                    }
+                    continue;
+                }
+            };
+
+            let batch_members = attempt.members.len();
+            let any_verify = attempt
+                .members
+                .iter()
+                .any(|&local_idx| batch[local_idx].req.verify_in_scratch);
+            let verify_err = if !attempt.members.is_empty() && any_verify {
+                let mut gate = |args: &[&str]| harness_policy_gate(&repo, args);
+                let mut verifier =
+                    |scratch: &Path, candidate: &str| self.verify_candidate(scratch, candidate);
+                attempt
+                    .quarantine
+                    .verify_candidate_in_detached_scratch(
+                        &attempt.cur_tip,
+                        &mut verifier,
+                        &mut gate,
+                    )
+                    .err()
+            } else {
+                None
+            };
+
+            // Drop the quarantine directory without packing or migrating any objects.
+            drop(attempt.quarantine);
+
+            let member_set: HashSet<usize> = attempt.members.iter().copied().collect();
+            let batch_tip = if attempt.members.is_empty() {
+                &tip
+            } else {
+                &attempt.cur_tip
+            };
+            for (local_idx, step_res) in attempt.steps {
+                let orig_idx = orig_indices[local_idx];
+                if let Some(ref err) = verify_err {
+                    if member_set.contains(&local_idx) {
+                        results[orig_idx] = Some(Err(err.clone()));
+                        continue;
+                    }
+                }
+                let out = step_res.to_result(
+                    &batch[local_idx].req,
+                    batch_tip,
+                    LandTelemetry {
+                        quarantine_runs: 1,
+                        cas_attempts: 0,
+                        batch_size: group_size,
+                        batch_members,
+                        completed_early: false,
+                        solo_fallback: false,
+                    },
+                );
+                results[orig_idx] = Some(out);
+            }
+        }
+
+        results
+            .into_iter()
+            .map(|opt| {
+                opt.unwrap_or(Err(LandError::Failed {
+                    message: "preview batch terminated without an outcome".into(),
+                }))
+            })
+            .collect()
+    }
+
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
         let lanes: Vec<Arc<Lane>> = {
@@ -2339,6 +2495,100 @@ impl QuarantineSession {
         }
 
         Ok(())
+    }
+
+    /// Checks `candidate` out in a detached temporary scratch directory using
+    /// this quarantine as the object store (reading existing objects via
+    /// `self.alternates`) and runs `verifier` before removing the scratch
+    /// worktree. Never writes to `.git/objects` or updates refs.
+    fn verify_candidate_in_detached_scratch(
+        &mut self,
+        candidate: &str,
+        verifier: &mut CandidateVerifier<'_>,
+        gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    ) -> Result<(), LandError> {
+        // Close merge-tree --stdin first so all loose objects are flushed.
+        self.stream.take();
+
+        let scratch = std::env::temp_dir().join(format!(
+            "gitpulse-preview-scratch-{}-{}",
+            std::process::id(),
+            PACK_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        if scratch.exists() {
+            return Err(LandError::Failed {
+                message: format!(
+                    "The preview scratch checkout {} already exists, so {} was not checked.",
+                    scratch.display(),
+                    candidate
+                ),
+            });
+        }
+        let path = scratch.to_str().ok_or_else(|| LandError::Failed {
+            message: "The preview scratch checkout path is not UTF-8.".to_string(),
+        })?;
+        let add = ["worktree", "add", "--detach", path, candidate];
+        gate(&add).map_err(|e| LandError::Failed {
+            message: e.into_message(),
+        })?;
+        let add_run = self
+            .quarantine
+            .run(&self.repo, &add, self.deadline)
+            .map_err(|e| LandError::Failed {
+                message: e.to_string(),
+            })?;
+        if !add_run.success {
+            return Err(LandError::Failed {
+                message: format!(
+                    "preview scratch checkout failed for {candidate}: {}",
+                    String::from_utf8_lossy(&add_run.stderr).trim()
+                ),
+            });
+        }
+
+        let verdict = verifier(Path::new(path), candidate);
+
+        let remove = ["worktree", "remove", "--force", path];
+        let removed = gate(&remove).and_then(|()| {
+            self.quarantine
+                .run(&self.repo, &remove, Instant::now() + DEFAULT_TIMEOUT)
+                .map_err(|e| CommandError::plain(e.to_string()))
+                .and_then(|r| {
+                    if r.success {
+                        Ok(())
+                    } else {
+                        Err(CommandError::plain(
+                            String::from_utf8_lossy(&r.stderr).trim().to_string(),
+                        ))
+                    }
+                })
+        });
+        if scratch.exists() {
+            let _ = std::fs::remove_dir_all(&scratch);
+        }
+        let leftover = match &removed {
+            Err(error) => format!(
+                " The preview scratch worktree at {path} could not be removed: {}.",
+                error.message()
+            ),
+            Ok(()) => String::new(),
+        };
+        match verdict {
+            Err(why) => Err(LandError::Failed {
+                message: format!(
+                    "The candidate {candidate} for merging into the target failed verification ({why}). \
+                     Nothing was merged.{leftover}"
+                ),
+            }),
+            Ok(()) => match removed {
+                Ok(()) => Ok(()),
+                Err(_) => Err(LandError::Failed {
+                    message: format!(
+                        "The candidate {candidate} was verified, but its preview scratch worktree could not be removed.{leftover} Nothing was merged."
+                    ),
+                }),
+            },
+        }
     }
 }
 
@@ -4517,5 +4767,151 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let err = open_tickets_db(&link).expect_err("symlinked db must be refused");
         assert!(err.to_string().contains("symlink"), "{err:?}");
+    }
+
+    #[test]
+    fn preview_batch_reports_clean_and_conflicts_without_mutating_repo() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid_a = make_branch_commit(repo, "preview/a", "a.txt", "from-a\n", &base);
+        let oid_conflict = make_branch_commit(
+            repo,
+            "preview/conflict",
+            "base.txt",
+            "conflict-side\n",
+            &base,
+        );
+        let oid_b = make_branch_commit(repo, "preview/b", "b.txt", "from-b\n", &base);
+
+        // Advance main on base.txt so preview/conflict conflicts.
+        std::fs::write(repo.join("base.txt"), "main-side\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "base.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-q", "-m", "advance main"]);
+        let tip_before = git(repo, &["rev-parse", "refs/heads/main"]);
+
+        // Snapshot object database files before preview_batch.
+        let pack_dir = repo.join(".git").join("objects").join("pack");
+        let packs_before: Vec<_> = std::fs::read_dir(&pack_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+
+        let registry = LandQueueRegistry::new(LandQueueConfig::default());
+        let mut req_a = LandRequest::new(repo, "preview/a", "main", &oid_a);
+        assert!(
+            !req_a.verify_in_scratch,
+            "LandRequest::new must keep verify_in_scratch defaulting to false"
+        );
+        req_a.squash = true;
+        let mut req_conflict = LandRequest::new(repo, "preview/conflict", "main", &oid_conflict);
+        req_conflict.squash = true;
+        let mut req_b = LandRequest::new(repo, "preview/b", "main", &oid_b);
+        req_b.squash = true;
+
+        let outcomes = registry.preview_batch(vec![req_a, req_conflict, req_b]);
+        assert_eq!(outcomes.len(), 3);
+
+        let ok_a = outcomes[0].as_ref().expect("preview/a should be clean");
+        assert_eq!(ok_a.branch, "preview/a");
+        assert!(is_full_oid(&ok_a.landed_oid));
+        assert_eq!(ok_a.telemetry.cas_attempts, 0);
+        assert_eq!(ok_a.telemetry.quarantine_runs, 1);
+
+        match &outcomes[1] {
+            Err(LandError::Conflict { paths, .. }) => {
+                assert!(paths.contains(&"base.txt".to_string()), "{paths:?}");
+            }
+            other => panic!("expected Conflict for preview/conflict, got {other:?}"),
+        }
+
+        let ok_b = outcomes[2].as_ref().expect("preview/b should be clean");
+        assert_eq!(ok_b.branch, "preview/b");
+        assert_eq!(ok_a.batch_tip, ok_b.batch_tip);
+
+        // Target ref, packfiles, and conflict proposals must be completely untouched.
+        assert_eq!(git(repo, &["rev-parse", "refs/heads/main"]), tip_before);
+        let packs_after: Vec<_> = std::fs::read_dir(&pack_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(
+            packs_before, packs_after,
+            "preview_batch must not create packfiles"
+        );
+        let proposals = git(repo, &["for-each-ref", "refs/gitpulse/proposals/"]);
+        assert!(
+            proposals.trim().is_empty(),
+            "preview_batch must not create conflict proposals: {proposals}"
+        );
+    }
+
+    #[test]
+    fn preview_batch_verifies_in_scratch_using_quarantine_without_packing() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid_a = make_branch_commit(repo, "preview/v-a", "checked_a.txt", "hello-a\n", &base);
+        let oid_b = make_branch_commit(repo, "preview/v-b", "checked_b.txt", "hello-b\n", &base);
+        let tip_before = git(repo, &["rev-parse", "refs/heads/main"]);
+
+        // Passing verifier asserts both merged files exist in the scratch checkout.
+        let saw_both = Arc::new(AtomicBool::new(false));
+        let saw_both_clone = Arc::clone(&saw_both);
+        let pass_verifier: ScratchVerifier = Arc::new(move |scratch, _candidate| {
+            if scratch.join("checked_a.txt").exists() && scratch.join("checked_b.txt").exists() {
+                saw_both_clone.store(true, Ordering::Release);
+                Ok(())
+            } else {
+                Err("expected merged files missing from preview scratch".into())
+            }
+        });
+        let registry = LandQueueRegistry::with_verifier(LandQueueConfig::default(), pass_verifier);
+
+        let mut req_a = LandRequest::new(repo, "preview/v-a", "main", &oid_a);
+        req_a.squash = true;
+        req_a.verify_in_scratch = true;
+        let mut req_b = LandRequest::new(repo, "preview/v-b", "main", &oid_b);
+        req_b.squash = true;
+        req_b.verify_in_scratch = true;
+
+        let outcomes = registry.preview_batch(vec![req_a.clone(), req_b.clone()]);
+        assert!(
+            saw_both.load(Ordering::Acquire),
+            "verifier must inspect merged candidate files"
+        );
+        assert!(outcomes[0].is_ok(), "{:?}", outcomes[0]);
+        assert!(outcomes[1].is_ok(), "{:?}", outcomes[1]);
+        assert_eq!(git(repo, &["rev-parse", "refs/heads/main"]), tip_before);
+        assert!(
+            git(repo, &["for-each-ref", "refs/gitpulse/green/"])
+                .trim()
+                .is_empty(),
+            "preview_batch must not advance refs/gitpulse/green/"
+        );
+
+        // Failing verifier must fail the preview members without mutating the repo.
+        let fail_verifier: ScratchVerifier =
+            Arc::new(|_scratch, candidate| Err(format!("ci failed on {candidate}")));
+        let fail_registry =
+            LandQueueRegistry::with_verifier(LandQueueConfig::default(), fail_verifier);
+        let failed = fail_registry.preview_batch(vec![req_a, req_b]);
+        assert!(
+            matches!(failed[0], Err(LandError::Failed { .. })),
+            "{:?}",
+            failed[0]
+        );
+        assert!(
+            matches!(failed[1], Err(LandError::Failed { .. })),
+            "{:?}",
+            failed[1]
+        );
+        assert_eq!(git(repo, &["rev-parse", "refs/heads/main"]), tip_before);
     }
 }

@@ -3871,6 +3871,10 @@
   "waylode_worktree_merge_batch": {
     "additionalProperties": false,
     "properties": {
+      "dry_run": {
+        "description": "Preview mergeability and conflicts in a read-only object quarantine without acquiring FIFO tickets, packing objects, advancing target_branch, creating conflict proposals, or removing worktrees (default false)",
+        "type": "boolean"
+      },
       "lanes": {
         "description": "Ordered lanes to coalesce and land through the batched ODB landing queue (1 to 32 lanes)",
         "items": {

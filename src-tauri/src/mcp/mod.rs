@@ -2278,6 +2278,9 @@ tool_args! {
         remove_worktrees: Option<bool> = Spec::flag(
             "Remove clean lane worktrees and delete their branches after landing (default false; respects lockedBranch/archive/ and creates backup refs)",
         ),
+        dry_run: Option<bool> = Spec::flag(
+            "Preview mergeability and conflicts in a read-only object quarantine without acquiring FIFO tickets, packing objects, advancing target_branch, creating conflict proposals, or removing worktrees (default false)",
+        ),
     }
 }
 
@@ -7904,6 +7907,7 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
     let remove_worktrees = a.remove_worktrees.unwrap_or(false);
+    let dry_run = a.dry_run.unwrap_or(false);
 
     let mut outcomes: Vec<Option<Value>> = vec![None; a.lanes.len()];
     let mut queued_indices: Vec<usize> = Vec::new();
@@ -8008,8 +8012,11 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
     }
 
     if !requests.is_empty() {
-        let queue_outcomes =
-            crate::engine::land_queue::global_land_queue().submit_batch_static(requests);
+        let queue_outcomes = if dry_run {
+            crate::engine::land_queue::global_land_queue().preview_batch(requests)
+        } else {
+            crate::engine::land_queue::global_land_queue().submit_batch_static(requests)
+        };
         for (idx, res) in queued_indices.into_iter().zip(queue_outcomes) {
             let lane = &a.lanes[idx];
             let branch = lane.branch.trim();
@@ -8038,7 +8045,7 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                     let mut backup_ref: Option<String> = None;
                     let mut note: Option<String> = None;
 
-                    if remove_worktrees {
+                    if remove_worktrees && !dry_run {
                         let mut safe_to_delete_branch = true;
                         if let Some(wt_path) = lane
                             .worktree_path
@@ -8138,7 +8145,13 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
 
                     json!({
                         "branch": branch,
-                        "status": if landed.already_landed { "already_landed" } else { "landed" },
+                        "status": if landed.already_landed {
+                            "already_landed"
+                        } else if dry_run {
+                            "ready"
+                        } else {
+                            "landed"
+                        },
                         "source_oid": landed.source_oid,
                         "landed_oid": landed.landed_oid,
                         "already_landed": landed.already_landed,
@@ -8205,7 +8218,12 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
     let final_outcomes: Vec<Value> = outcomes.into_iter().flatten().collect();
     let landed_count = final_outcomes
         .iter()
-        .filter(|o| matches!(o["status"].as_str(), Some("landed" | "already_landed")))
+        .filter(|o| {
+            matches!(
+                o["status"].as_str(),
+                Some("landed" | "already_landed" | "ready")
+            )
+        })
         .count();
     let failed_count = final_outcomes.len().saturating_sub(landed_count);
     let after_oid =
@@ -8216,6 +8234,7 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
 
     Ok(json!({
         "ok": failed_count == 0,
+        "dry_run": dry_run,
         "target_branch": target,
         "before_oid": before_oid,
         "after_oid": after_oid,
@@ -18403,6 +18422,97 @@ mod deferral_retry_tests {
         )
         .expect("decide held");
         assert_eq!(held["decision"]["allowed"], false, "{held}");
+    }
+
+    #[test]
+    fn mcp_worktree_merge_batch_dry_run_previews_without_mutating_or_removing_worktrees() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path();
+        crate::test_support::git_in(repo, &["init", "-b", "main", "."]);
+        crate::test_support::git_in(repo, &["config", "user.name", "Tester"]);
+        crate::test_support::git_in(repo, &["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join("shared.txt"), "base\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "shared.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-q", "-m", "init"]);
+        let base_oid = crate::engine::git_cli::git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let wt_dir = tempfile::tempdir().expect("wt dir");
+        let wt_path = wt_dir.path().join("wt-mcp");
+        crate::test_support::git_in(
+            repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/mcp-clean",
+                wt_path.to_str().unwrap(),
+                &base_oid,
+            ],
+        );
+        std::fs::write(wt_path.join("clean.txt"), "mcp\n").unwrap();
+        crate::test_support::git_in(&wt_path, &["add", "clean.txt"]);
+        crate::test_support::git_in(&wt_path, &["commit", "-q", "-m", "mcp clean"]);
+
+        crate::test_support::git_in(
+            repo,
+            &["checkout", "-q", "-b", "feat/mcp-conflict", &base_oid],
+        );
+        std::fs::write(repo.join("shared.txt"), "conflict-branch\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "shared.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-q", "-m", "mcp conflict"]);
+
+        crate::test_support::git_in(repo, &["checkout", "-q", "main"]);
+        std::fs::write(repo.join("shared.txt"), "conflict-main\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "shared.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-q", "-m", "advance main"]);
+        let tip_before = crate::engine::git_cli::git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        crate::test_support::trust_repo(repo);
+
+        let res = handle_tool_call(
+            "waylode_worktree_merge_batch",
+            &json!({
+                "repo_path": repo.to_string_lossy(),
+                "target_branch": "main",
+                "remove_worktrees": true,
+                "dry_run": true,
+                "lanes": [
+                    {
+                        "branch": "feat/mcp-clean",
+                        "worktree_path": wt_path.to_string_lossy(),
+                        "squash": true
+                    },
+                    {
+                        "branch": "feat/mcp-conflict",
+                        "squash": true
+                    }
+                ]
+            }),
+        )
+        .expect("mcp dry_run batch");
+
+        assert_eq!(res["dry_run"], json!(true), "{res}");
+        assert_eq!(res["ok"], json!(false), "{res}");
+        assert_eq!(res["before_oid"], json!(tip_before));
+        assert_eq!(res["after_oid"], json!(tip_before));
+        assert_eq!(res["outcomes"][0]["status"], json!("ready"));
+        assert_eq!(res["outcomes"][0]["worktree_removed"], json!(false));
+        assert_eq!(res["outcomes"][0]["branch_deleted"], json!(false));
+        assert_eq!(res["outcomes"][1]["status"], json!("conflict"));
+        assert!(wt_path.exists(), "MCP dry_run must not remove worktrees");
+        assert!(
+            crate::engine::git_cli::git_text(
+                repo,
+                &["rev-parse", "--verify", "refs/heads/feat/mcp-clean"]
+            )
+            .is_ok(),
+            "MCP dry_run must not delete branches"
+        );
     }
 }
 

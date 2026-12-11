@@ -172,6 +172,7 @@
   let batchRemoveWorktrees = $state(true);
   let batchVerifyInScratch = $state(true);
   let batchBusy = $state(false);
+  let batchPreviewBusy = $state(false);
   let batchConfirm = $state(false);
   let batchResult = $state<WorktreeMergeBatchResult | null>(null);
   let inflight: AsyncGuard | null = null;
@@ -868,8 +869,53 @@
     batchConfirm = false;
   }
 
+  async function runBatchPreview() {
+    if (batchBusy || batchPreviewBusy || batchSelected.size === 0) return;
+    batchConfirm = false;
+    const target = repoStore.captureTarget();
+    if (!target) return;
+    const epoch = tabScope.epoch;
+    batchPreviewBusy = true;
+    error = null;
+    batchResult = null;
+    try {
+      const lanes = buildBatchMergeLanes(worktrees, batchSelected, { verifyInScratch: batchVerifyInScratch });
+      if (lanes.length === 0) return;
+      for (const lane of lanes) {
+        if (!lane.worktree_path) continue;
+        const trusted = await repoStore.trustRepo(lane.worktree_path);
+        if (!trusted) return;
+      }
+      if (!repoStore.targetIsActive(target)) {
+        toastStore.error("Repository changed while preparing dry-run preview; nothing was run.");
+        return;
+      }
+      const res = await invoke<WorktreeMergeBatchResult>("cmd_worktree_merge_batch", {
+        repoPath: target.path,
+        targetBranch: null,
+        lanes,
+        removeWorktrees: false,
+        dryRun: true,
+      });
+      if (tabScope.isCurrent(epoch)) batchResult = { ...res, dry_run: true };
+      const readyCount = res.outcomes.filter((o) => o.ok).length;
+      const failedCount = res.outcomes.length - readyCount;
+      if (failedCount === 0) {
+        toastStore.info(`Preview: ${readyCount} branch${readyCount === 1 ? "" : "es"} ready to land into ${res.target_branch}.`);
+      } else {
+        toastStore.warning(`Preview: ${readyCount} ready, ${failedCount} conflicted or held.`);
+      }
+    } catch (err: unknown) {
+      const msg = reportPanelError("worktrees", err);
+      if (tabScope.isCurrent(epoch)) error = msg;
+      else toastStore.error(`Dry-run preview failed: ${msg}`);
+    } finally {
+      if (tabScope.isCurrent(epoch)) batchPreviewBusy = false;
+    }
+  }
+
   async function runBatchLand() {
-    if (batchBusy || batchSelected.size === 0) return;
+    if (batchBusy || batchPreviewBusy || batchSelected.size === 0) return;
     if (!batchConfirm) {
       batchConfirm = true;
       return;
@@ -1153,24 +1199,38 @@
           >
             {batchSelected.size === eligibleLand.length ? "Clear queue" : `Select ${eligibleLand.length} clean`}
           </button>
-          <button
-            type="button"
-            class="gp-btn px-2! text-micro flex items-center gap-1"
-            data-size="sm"
-            data-variant={batchConfirm ? "danger" : "primary"}
-            disabled={batchBusy || batchSelected.size === 0}
-            data-testid="worktrees-land-queue-btn"
-            onclick={() => void runBatchLand()}
-          >
-            <Layers size={11} />
-            <span>
-              {batchBusy
-                ? "Landing…"
-                : batchConfirm
-                  ? `Confirm Land (${batchSelected.size})`
-                  : `Land Queue (${batchSelected.size})`}
-            </span>
-          </button>
+          <div class="flex items-center gap-1.5">
+            <button
+              type="button"
+              class="gp-btn px-2! text-micro"
+              data-size="sm"
+              data-variant="ghost"
+              disabled={batchBusy || batchPreviewBusy || batchSelected.size === 0}
+              data-testid="worktrees-preview-queue-btn"
+              title="Run a read-only dry-run preflight without advancing branches or removing worktrees"
+              onclick={() => void runBatchPreview()}
+            >
+              {batchPreviewBusy ? "Previewing…" : "Preview"}
+            </button>
+            <button
+              type="button"
+              class="gp-btn px-2! text-micro flex items-center gap-1"
+              data-size="sm"
+              data-variant={batchConfirm ? "danger" : "primary"}
+              disabled={batchBusy || batchPreviewBusy || batchSelected.size === 0}
+              data-testid="worktrees-land-queue-btn"
+              onclick={() => void runBatchLand()}
+            >
+              <Layers size={11} />
+              <span>
+                {batchBusy
+                  ? "Landing…"
+                  : batchConfirm
+                    ? `Confirm Land (${batchSelected.size})`
+                    : `Land Queue (${batchSelected.size})`}
+              </span>
+            </button>
+          </div>
         </div>
         <div class="flex flex-wrap items-center gap-3 pt-0.5 text-micro text-textMuted">
           <Checkbox
@@ -1195,8 +1255,16 @@
           {#each batchResult.outcomes as out (out.branch)}
             <div class="flex items-center justify-between gap-1 font-mono">
               <span class="truncate">{out.branch}</span>
-              <span class={out.ok ? "text-ok" : "text-danger"}>
-                {out.ok ? (out.already_landed ? "already landed" : "landed") : out.error_code ?? "held"}
+              <span class={out.ok ? "text-ok shrink-0" : "text-danger shrink-0"}>
+                {#if batchResult.dry_run}
+                  {out.ok
+                    ? out.already_landed
+                      ? "preview: already landed"
+                      : "preview: clean"
+                    : `preview: ${(out.error_code ?? "held").replaceAll("_", " ")}`}
+                {:else}
+                  {out.ok ? (out.already_landed ? "already landed" : "landed") : (out.error_code ?? "held").replaceAll("_", " ")}
+                {/if}
               </span>
             </div>
           {/each}
