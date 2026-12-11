@@ -123,6 +123,7 @@ export interface CloudVmView {
   size: string | null;
   hourly_cost_cents: number;
   hourly_cost_usd: string;
+  reserved_cents: number;
   idle_destroy_after_s: number;
   live_sessions: number;
   not_brought_back: number;
@@ -134,6 +135,7 @@ export interface ProvisionBudgetView {
   monthly_cap_cents: number;
   current_spend_cents: number;
   remaining_cents: number;
+  period_ym: string;
   vms: CloudVmView[];
 }
 
@@ -144,6 +146,8 @@ export interface TeardownOutcome {
   detail: string;
 }
 
+export const VM_LIFETIME_HOURS = [2, 4, 8, 12, 24] as const;
+
 export interface ProvisionRequest {
   alias: string;
   label: string;
@@ -152,6 +156,7 @@ export interface ProvisionRequest {
   region: string;
   idle_destroy_after_s: number;
   estimated_hourly_cents: number;
+  max_lifetime_s?: number | null;
 }
 
 export interface CloudVmsConfigInput {

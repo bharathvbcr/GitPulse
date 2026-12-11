@@ -20,6 +20,7 @@
   import BringBackReview from "./BringBackReview.svelte";
   import UngatedChip from "./UngatedChip.svelte";
   import {
+    VM_LIFETIME_HOURS,
     VM_SIZES,
     RUNNER_LAUNCHERS,
     RUNNER_PERMISSION_MODES,
@@ -108,6 +109,7 @@
   let cfgOwnerTag = $state("solo");
   let cfgInstanceType = $state("t3.large");
   let cfgIdleSeconds = $state("3600");
+  let cfgMaxLifetimeHours = $state("4");
 
   // Provision VM form
   let vmAlias = $state("");
@@ -115,6 +117,7 @@
   let vmSize = $state<(typeof VM_SIZES)[number]>("medium");
   let vmRegion = $state("us-east-1");
   let vmIdleSeconds = $state("3600");
+  let vmMaxLifetimeHours = $state("");
   // Only used when the configured instance type is one Waylode has no price for.
   // `<input type="number">` binds a number, or null once cleared.
   let vmHourlyCents = $state<string | number | null>("");
@@ -145,6 +148,9 @@
         cfgOwnerTag = nextCfg.owner_tag || "solo";
         cfgInstanceType = nextCfg.instance_type ?? "t3.large";
         cfgIdleSeconds = String(nextCfg.idle_destroy_after_s ?? 3600);
+        cfgMaxLifetimeHours = nextCfg.max_lifetime_s
+          ? String(Math.max(1, Math.ceil(nextCfg.max_lifetime_s / 3600)))
+          : "";
         budgetCapDollars = String(Math.round((nextCfg.monthly_budget_cap_cents || nextBudget.monthly_cap_cents || 5000) / 100));
       }
     } catch (err) {
@@ -377,6 +383,7 @@
       return;
     }
     const capCents = cap.value;
+    const parsedCfgLifetimeHours = cfgMaxLifetimeHours ? Number(cfgMaxLifetimeHours) : null;
     const input: CloudVmsConfigInput = {
       provider: "aws",
       region: cfgRegion.trim() || "us-east-1",
@@ -385,6 +392,10 @@
       monthly_budget_cap_cents: capCents,
       instance_type: cfgInstanceType.trim() || null,
       idle_destroy_after_s: idle.value,
+      max_lifetime_s:
+        parsedCfgLifetimeHours && Number.isFinite(parsedCfgLifetimeHours) && parsedCfgLifetimeHours > 0
+          ? Math.round(parsedCfgLifetimeHours * 3600)
+          : null,
     };
     busyId = "save-cloud-cfg";
     error = null;
@@ -413,6 +424,11 @@
     busyId = "provision-vm";
     error = null;
     notice = null;
+    const parsedVmLifetimeHours = vmMaxLifetimeHours ? Number(vmMaxLifetimeHours) : null;
+    const vmMaxLifetimeSeconds =
+      parsedVmLifetimeHours && Number.isFinite(parsedVmLifetimeHours) && parsedVmLifetimeHours > 0
+        ? Math.round(parsedVmLifetimeHours * 3600)
+        : null;
     try {
       const created = await createProvisionedVm({
         alias: vmAlias.trim(),
@@ -422,6 +438,7 @@
         region: vmRegion.trim() || cfgRegion.trim() || "us-east-1",
         idle_destroy_after_s: idle.value,
         estimated_hourly_cents: estimate.value,
+        ...(vmMaxLifetimeSeconds ? { max_lifetime_s: vmMaxLifetimeSeconds } : {}),
       });
       vmAlias = "";
       vmLabel = "";
@@ -695,15 +712,18 @@
 
       {#if budget}
         <div class="gp-card p-3 flex flex-col gap-1.5 bg-background/60" data-testid="cloud-budget-card">
-          <div class="flex items-center justify-between text-meta">
-            <span class="font-medium text-textPrimary">Committed hourly estimates / cap</span>
+          <div class="flex items-center justify-between gap-2 text-meta flex-wrap">
+            <span class="font-medium text-textPrimary flex items-center gap-1.5">
+              <span>Reserved monthly spend</span>
+              <span class="font-mono text-micro text-textMuted" data-testid="cloud-budget-period">{budget.period_ym}</span>
+            </span>
             <span class="font-mono text-textMuted">
               {formatCentsUsd(budget.current_spend_cents)} / {budget.cap_set ? formatCentsUsd(budget.monthly_cap_cents) : "not set"}
               ({formatCentsUsd(budget.remaining_cents)} remaining)
             </span>
           </div>
           <div class="text-micro text-textMuted" data-testid="cloud-budget-honesty">
-            A sum of one-hour estimates, one added per VM provisioned, from Waylode's price table or the value you typed. It is not AWS billing and does not grow while a VM runs.
+            Reserves each VM's full max lifetime upfront at launch using Waylode's price table or your typed hourly rate. Unused hours refund automatically on teardown within the same UTC billing month, and spend resets each UTC month. Not AWS billing.
           </div>
           {#if cloudConfig}
             <div class="text-micro text-textMuted">
@@ -720,10 +740,16 @@
           <input type="text" class="gp-field" placeholder="Region (us-east-1)" bind:value={cfgRegion} aria-label="AWS region" />
           <input type="text" class="gp-field" placeholder="Owner tag" bind:value={cfgOwnerTag} aria-label="Owner tag" />
         </div>
-        <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+        <div class="grid grid-cols-1 sm:grid-cols-4 gap-2">
           <input type="text" class="gp-field" placeholder="Instance type (t3.large)" bind:value={cfgInstanceType} aria-label="Instance type" />
           <input type="number" min="1" class="gp-field" placeholder="Monthly cap ($)" bind:value={budgetCapDollars} aria-label="Monthly budget cap USD" />
           <input type="number" min="60" class="gp-field" placeholder="Idle TTL (s)" bind:value={cfgIdleSeconds} aria-label="Idle destroy seconds" />
+          <select class="gp-select" bind:value={cfgMaxLifetimeHours} aria-label="Default max VM lifetime" data-testid="cloud-config-max-lifetime">
+            <option value="">Max lifetime: 24h (default)</option>
+            {#each VM_LIFETIME_HOURS as hours (hours)}
+              <option value={String(hours)}>Max lifetime: {hours}h</option>
+            {/each}
+          </select>
         </div>
         <div class="flex justify-end">
           <button type="submit" class="gp-btn" data-size="sm" disabled={busyId === "save-cloud-cfg"} data-testid="cloud-config-save">
@@ -748,11 +774,30 @@
             {/each}
           </select>
         </div>
-        <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+        <div class="grid grid-cols-1 sm:grid-cols-4 gap-2">
           <input type="text" class="gp-field" placeholder="Region" bind:value={vmRegion} aria-label="VM region" />
           <input type="number" min="60" class="gp-field" placeholder="Idle TTL (s)" bind:value={vmIdleSeconds} aria-label="VM idle TTL" />
+          <select class="gp-select" bind:value={vmMaxLifetimeHours} aria-label="VM max lifetime" data-testid="vm-max-lifetime-select">
+            <option value="">
+              {cloudConfig?.max_lifetime_s
+                ? `Config default (${Math.ceil(cloudConfig.max_lifetime_s / 3600)}h)`
+                : "Default lifetime (24h)"}
+            </option>
+            {#each VM_LIFETIME_HOURS as hours (hours)}
+              <option value={String(hours)}>{hours}h max lifetime</option>
+            {/each}
+          </select>
           <input type="number" min="1" class="gp-field" placeholder="Est. ¢/hr (only for an unpriced instance type)" bind:value={vmHourlyCents} aria-label="Estimated hourly cents" />
         </div>
+        <p class="text-micro text-textMuted" data-testid="vm-lifetime-warning">
+          {#if vmMaxLifetimeHours}
+            Upfront reservation covers the full {vmMaxLifetimeHours}h max lifetime; unused hours refund on teardown.
+          {:else if cloudConfig?.max_lifetime_s}
+            Upfront reservation covers the configured {Math.ceil(cloudConfig.max_lifetime_s / 3600)}h max lifetime; unused hours refund on teardown.
+          {:else}
+            No max lifetime set: launch reserves the full 24h default lifetime upfront (choose a shorter lifetime above to reserve less; unused hours refund on teardown).
+          {/if}
+        </p>
         <div class="flex justify-end">
           <button
             type="submit"
@@ -779,7 +824,7 @@
                     {#if vm.ungated}<UngatedChip />{/if}
                   </div>
                   <div class="text-micro text-textMuted">
-                    {vm.region ?? "?"} · {vm.size ?? "?"} · {vm.hourly_cost_usd}/hr · {vm.live_sessions} live · {vm.not_brought_back} unquarantined
+                    {vm.region ?? "?"} · {vm.size ?? "?"} · {vm.hourly_cost_usd}{#if vm.reserved_cents > 0} · {formatCentsUsd(vm.reserved_cents)} reserved{/if} · {vm.live_sessions} live · {vm.not_brought_back} unquarantined
                   </div>
                 </div>
                 <div class="flex items-center gap-1 shrink-0">

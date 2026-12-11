@@ -619,13 +619,22 @@ fn move_work_start_bring_back_lands_in_quarantine() {
         "the capability token reached ssh: {tokens}"
     );
 
-    // The agent ran in the session's checkout with the policy flags before the
-    // separator and the prompt after it, from a file, not a command line.
+    // The agent ran in the session's checkout with the policy and session-cap
+    // flags before the separator and the prompt after it, from a file, not a command line.
     let argv = std::fs::read_to_string(w.home("mini").join("claude.argv")).unwrap();
     let words: Vec<&str> = argv.lines().collect();
     assert_eq!(
         words,
-        ["--permission-mode", "acceptEdits", "--", "Please add tests"]
+        [
+            "--permission-mode",
+            "acceptEdits",
+            "--max-budget-usd",
+            "5.00",
+            "--max-turns",
+            "50",
+            "--",
+            "Please add tests"
+        ]
     );
     let cwd = std::fs::read_to_string(w.home("mini").join("claude.cwd")).unwrap();
     assert!(cwd.trim().ends_with(&format!("worktrees/{sid}")), "{cwd}");
@@ -1348,6 +1357,7 @@ fn assert_provision_refused_off_platform(service: &RunnerService, cloud: &Counti
             region: "us-east".into(),
             idle_destroy_after_s: 3600,
             estimated_hourly_cents: 12,
+            max_lifetime_s: None,
         })
         .map(|view| view.id);
     let calls = cloud.calls.load(Ordering::SeqCst);
@@ -3477,6 +3487,7 @@ fn remove_refuses_provisioned_cloud_vm_without_teardown() {
                 created_at: NOW_MS,
                 idle_destroy_after_s: 3600,
                 hourly_cost_cents: Some(12),
+                reserved_cents: Some(288),
                 region: Some("us-east".into()),
                 size: Some("small".into()),
             }),
@@ -5194,4 +5205,62 @@ fn turning_the_switch_off_forgets_the_account() {
     w.start(repo.path(), &runner, &tabs).unwrap();
     assert!(tabs.finish());
     assert_eq!(token_check(&w), token_proof(FAKE_TOKEN));
+}
+
+#[cfg(unix)]
+#[test]
+fn start_session_blocks_when_local_daily_spend_breaker_is_tripped() {
+    use crate::insights::spend::{save_breaker_config_in_dir, SpendBreakerConfig};
+    use crate::ledger::{append, ActorKind, Draft, Outcome};
+
+    let (w, runner, _approval) = signed_in_world();
+    let repo = laptop();
+    let repo_str = repo
+        .path()
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    // Configure a tight $1.00 daily breaker in the runner service's config directory.
+    let cfg_dir = w.root();
+    save_breaker_config_in_dir(
+        &cfg_dir,
+        &SpendBreakerConfig {
+            enabled: true,
+            daily_cap_usd: Some(1.0),
+            session_cap_usd: Some(2.5),
+        },
+    )
+    .unwrap();
+
+    // Record local usage exceeding $1.00 today (claude-sonnet-4-6: 100k in = $0.30, 70k out = $1.05 -> $1.35).
+    append(Draft {
+        repo_path: repo_str,
+        action: "session.usage".into(),
+        actor_kind: Some(ActorKind::Agent),
+        actor_id: Some("claude".into()),
+        session_id: Some("sess-over-daily".into()),
+        outcome: Some(Outcome::Ok),
+        detail_json: Some(
+            serde_json::json!({
+                "model": "claude-sonnet-4-6",
+                "usage": { "input": 100_000, "output": 70_000, "cache_read": 0, "cache_creation": 0 }
+            })
+            .to_string(),
+        ),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let tabs = RunningTabs::new();
+    let err = w
+        .start(repo.path(), &runner, &tabs)
+        .expect_err("tripped daily spend breaker must block remote session launch");
+    assert_eq!(err.code(), Some(Code::BudgetExceeded));
+    assert!(
+        err.message().contains("Daily AI spend cap reached"),
+        "{}",
+        err.message()
+    );
 }

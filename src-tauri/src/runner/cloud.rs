@@ -719,6 +719,10 @@ impl Provisioner for CloudProvisioner {
 
         // The cap the service checked, passed on so the helper can refuse
         // without it. A missing one is a refusal here, not a zero.
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0));
+        let current_period_ym = super::provision::utc_period_ym_from_ms(now_ms);
         let file = registry::load(Some(self.state_path.as_path())).map_err(|e| e.0)?;
         let budget = if let Some(b) = file
             .provision_budget
@@ -733,14 +737,16 @@ impl Provisioner for CloudProvisioner {
                 current_spend_cents: file
                     .provision_budget
                     .as_ref()
-                    .map_or(0, |b| b.current_spend_cents),
+                    .map_or(0, |b| b.effective_spend_cents(&current_period_ym)),
                 hard_stop: Some(true),
+                period_ym: Some(current_period_ym.clone()),
             }
         } else {
             return Err(
                 "Set an explicit monthly budget cap before provisioning a Cloud VM.".to_string(),
             );
         };
+        let effective_spend_cents = budget.effective_spend_cents(&current_period_ym);
 
         let mut params = json!({
             "alias": req.alias,
@@ -754,9 +760,9 @@ impl Provisioner for CloudProvisioner {
             "client_token": client_token()?,
             "estimated_hourly_cents": hourly_cents,
             "monthly_cap_cents": budget.monthly_cap_cents,
-            "current_spend_cents": budget.current_spend_cents,
+            "current_spend_cents": effective_spend_cents,
         });
-        if let Some(max_lifetime_s) = cfg.max_lifetime_s {
+        if let Some(max_lifetime_s) = req.max_lifetime_s.or(cfg.max_lifetime_s) {
             params["max_lifetime_s"] = json!(max_lifetime_s);
         }
         if let Some(subnet) = &cfg.subnet_id {

@@ -98,6 +98,8 @@ pub struct ProvisionerRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hourly_cost_cents: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserved_cents: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub region: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<String>,
@@ -375,6 +377,15 @@ fn validate(file: &RunnersFile) -> Result<(), Unusable> {
     if file.runners.len() > MAX_RUNNERS {
         return Err(unusable("it lists too many runners"));
     }
+    if let Some(period_ym) = file
+        .provision_budget
+        .as_ref()
+        .and_then(|b| b.period_ym.as_deref())
+    {
+        if crate::insights::spend::validate_period_ym(period_ym).is_err() {
+            return Err(unusable("the provision budget period_ym is not YYYY-MM"));
+        }
+    }
     let mut ids = std::collections::BTreeSet::new();
     let mut aliases = std::collections::BTreeSet::new();
     for runner in &file.runners {
@@ -584,6 +595,7 @@ mod tests {
                 monthly_cap_cents: 5000,
                 current_spend_cents: 120,
                 hard_stop: Some(true),
+                period_ym: Some("2026-11".into()),
             }),
             runners: vec![Runner {
                 id: "r-0123456789ab".into(),
@@ -599,6 +611,7 @@ mod tests {
                     created_at: 1_800_000_000_000,
                     idle_destroy_after_s: 3600,
                     hourly_cost_cents: Some(12),
+                    reserved_cents: Some(288),
                     region: Some("us-east".into()),
                     size: Some("small".into()),
                 }),
@@ -840,12 +853,14 @@ mod tests {
             "created_at",
             "idle_destroy_after_s",
             "hourly_cost_cents",
+            "reserved_cents",
             "region",
             "size",
             "provision_budget",
             "monthly_cap_cents",
             "current_spend_cents",
             "hard_stop",
+            "period_ym",
             "at",
             "ready",
             "checks",
