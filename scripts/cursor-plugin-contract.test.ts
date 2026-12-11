@@ -8,6 +8,7 @@ const EXPECTED_SKILLS = [
   "a2a",
   "collisions",
   "commit-and-merge",
+  "coverage",
   "insights",
   "load",
   "merge-prs",
@@ -77,7 +78,7 @@ describe("native Cursor plugin package", () => {
     expect([...bytes.subarray(0, 8)]).toEqual([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
   });
 
-  it("exposes all 12 shared skills with valid Agent Plugins 1.0.0 frontmatter", () => {
+  it("exposes all 13 shared skills with valid Agent Plugins 1.0.0 frontmatter", () => {
     const skillsDir = path.join(PLUGIN, "skills");
     const actualSkills = readdirSync(skillsDir)
       .filter((name) => statSync(path.join(skillsDir, name)).isDirectory())

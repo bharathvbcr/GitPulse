@@ -10,6 +10,7 @@ const EXPECTED_SKILLS = [
   "a2a",
   "collisions",
   "commit-and-merge",
+  "coverage",
   "insights",
   "load",
   "merge-prs",
@@ -44,7 +45,7 @@ describe("native Codex plugin package", () => {
     expect(manifest.mcpServers).toBe("./.mcp.json");
   });
 
-  it("declares one portable stdio server and exposes all 12 shared skills", () => {
+  it("declares one portable stdio server and exposes all 13 shared skills", () => {
     const mcp = readJson(path.join(PLUGIN, ".mcp.json"));
     expect(mcp).toEqual({
       mcpServers: {
