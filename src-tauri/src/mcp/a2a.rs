@@ -2344,6 +2344,7 @@ fn collect_deduped_peer_inbox(
                 EnvelopeProvenance::PeerAgent { repo_root, .. }
                 | EnvelopeProvenance::TeammatePeerAgent { repo_root, .. }
                 | EnvelopeProvenance::SystemSteward { repo_root, .. }
+                | EnvelopeProvenance::UntrustedSpacePeer { repo_root, .. }
                     if !repo_root.trim().is_empty() =>
                 {
                     Some(repo_root.trim())
@@ -2363,6 +2364,12 @@ fn collect_deduped_peer_inbox(
                 EnvelopeProvenance::PeerAgent { msg_id, .. }
                 | EnvelopeProvenance::TeammatePeerAgent { msg_id, .. }
                 | EnvelopeProvenance::SystemSteward { msg_id, .. } => msg_id.clone(),
+                EnvelopeProvenance::UntrustedSpacePeer {
+                    space_id,
+                    channel_id,
+                    seq,
+                    ..
+                } => format!("space:{space_id}:{channel_id}:{seq}"),
                 EnvelopeProvenance::HumanConfirmed => env.claim.request_id.clone(),
             };
             let env_created_ms = if env.created_at_ms > 0 {
@@ -2448,6 +2455,29 @@ fn collect_deduped_peer_inbox(
                             ),
                         }
                     }
+                    EnvelopeProvenance::UntrustedSpacePeer {
+                        ref space_id,
+                        ref channel_id,
+                        ref sender_account,
+                        ..
+                    } => (
+                        AgentBusMessage {
+                            seq: bus_page.latest_seq,
+                            from_agent: format!("space:{sender_account}"),
+                            to_agent: Some(canonical_reader.clone()),
+                            kind: "space_peer".to_string(),
+                            body: env.claim.text,
+                            branch: None,
+                            created_at_ms: env_created_ms,
+                            thread_key: Some(format!("space:{space_id}:{channel_id}")),
+                            msg_id: Some(env_id.clone()),
+                            read_by: Vec::new(),
+                            hop: Some(0),
+                            max_hops: Some(1),
+                        },
+                        false,
+                        false,
+                    ),
                     EnvelopeProvenance::HumanConfirmed => (
                         AgentBusMessage {
                             seq: bus_page.latest_seq,

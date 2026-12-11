@@ -5324,6 +5324,9 @@ pub(crate) fn compaction_state_capsule(
                         crate::agent_mailbox::EnvelopeProvenance::SystemSteward { .. } => {
                             "manvi-steward"
                         }
+                        crate::agent_mailbox::EnvelopeProvenance::UntrustedSpacePeer { .. } => {
+                            "space-peer"
+                        }
                         crate::agent_mailbox::EnvelopeProvenance::HumanConfirmed => "human",
                     };
                     unread_lines.push(format!(

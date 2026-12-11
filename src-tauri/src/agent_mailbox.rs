@@ -340,83 +340,7 @@ fn io(context: &str, error: &std::io::Error) -> MailboxError {
     MailboxError::Io(format!("{context}: {error}"))
 }
 
-/// Who originated a mailbox envelope, governing whether delivery frames it as
-/// human-confirmed instructions, host-governor Manvi steward guidance, or
-/// untrusted peer-agent output.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub(crate) enum EnvelopeProvenance {
-    HumanConfirmed,
-    PeerAgent {
-        msg_id: String,
-        from_peer: String,
-        provider: String,
-        #[serde(default)]
-        branch: String,
-        #[serde(default)]
-        thread_key: String,
-        hop: u32,
-        max_hops: u32,
-        #[serde(default)]
-        truncated_in_bus: bool,
-        #[serde(default)]
-        repo_root: String,
-    },
-    /// Cross-teammate Cloud A2A envelope received over Waylode Labs relay.
-    /// Never promotable to `HumanConfirmed` or `SystemSteward`.
-    TeammatePeerAgent {
-        msg_id: String,
-        space_id: String,
-        from_member: String,
-        from_device: String,
-        from_peer: String,
-        provider: String,
-        #[serde(default)]
-        branch: String,
-        #[serde(default)]
-        thread_key: String,
-        hop: u32,
-        max_hops: u32,
-        #[serde(default)]
-        handoff_id: String,
-        #[serde(default)]
-        allow_auto_wake: bool,
-        #[serde(default)]
-        repo_root: String,
-    },
-    SystemSteward {
-        msg_id: String,
-        model: String,
-        mode: String,
-        tier: String,
-        binding: String,
-        #[serde(default)]
-        repo_root: String,
-        #[serde(default)]
-        bus_seq: u64,
-    },
-}
-
-impl EnvelopeProvenance {
-    /// Whether delivering this envelope may wake or continue a host that is idle: a person's
-    /// message always, a peer's only while it is under its hop limit (the message at the limit is
-    /// shown to a running turn and is never a reason to start one), and a steward directive
-    /// never (waking a quiet session under host pressure would add load). The one answer behind
-    /// every continue-or-wake decision.
-    pub(crate) fn can_wake(&self) -> bool {
-        match self {
-            Self::HumanConfirmed => true,
-            Self::PeerAgent { hop, max_hops, .. } => hop < max_hops,
-            Self::TeammatePeerAgent {
-                allow_auto_wake,
-                hop,
-                max_hops,
-                ..
-            } => *allow_auto_wake && hop < max_hops,
-            Self::SystemSteward { .. } => false,
-        }
-    }
-}
+pub(crate) use waylode_protocol::relay::EnvelopeProvenance;
 
 fn same_steward_repo(existing_root: &str, new_root: &str) -> bool {
     let a = existing_root.trim();
@@ -1454,7 +1378,9 @@ impl Mailbox {
         let mut peer_pending = 0usize;
         let counts_as_peer = matches!(
             provenance,
-            EnvelopeProvenance::PeerAgent { .. } | EnvelopeProvenance::TeammatePeerAgent { .. }
+            EnvelopeProvenance::PeerAgent { .. }
+                | EnvelopeProvenance::TeammatePeerAgent { .. }
+                | EnvelopeProvenance::UntrustedSpacePeer { .. }
         ) && !overflow_notice;
         let steward_repo = match &provenance {
             EnvelopeProvenance::SystemSteward { repo_root, .. } => Some(repo_root.as_str()),
@@ -1487,7 +1413,8 @@ impl Mailbox {
                     if matches!(
                         self.read_provenance(&key, id),
                         Ok(ref held @ (EnvelopeProvenance::PeerAgent { .. }
-                            | EnvelopeProvenance::TeammatePeerAgent { .. }))
+                            | EnvelopeProvenance::TeammatePeerAgent { .. }
+                            | EnvelopeProvenance::UntrustedSpacePeer { .. }))
                             if !is_overflow_notice(id, held)
                     ) {
                         peer_pending += 1;
