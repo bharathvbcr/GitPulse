@@ -295,6 +295,16 @@ pub enum IndexAction {
     Unstage,
 }
 
+/// Returns true when `git stash push` exited 0 without creating a stash entry.
+/// Matches exact trimmed lines so a user stash message containing the phrase
+/// ("Saved working directory and index state On main: No local changes to save")
+/// is never misclassified as a no-op.
+fn is_stash_noop_output(output: &str) -> bool {
+    output
+        .lines()
+        .any(|line| line.trim().eq_ignore_ascii_case("No local changes to save"))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct StashSaveOptions {
@@ -4069,7 +4079,11 @@ Unset the local override with `git config --local --unset-all user.name` and \
         Self::refuse_if_parked(&repo, "stash")?;
         let argv = options.argv(message);
         let args: Vec<&str> = argv.iter().skip(1).map(String::as_str).collect();
-        git_text(&repo, &args)
+        let output = git_text(&repo, &args)?;
+        if is_stash_noop_output(&output) {
+            return Err("No local changes to stash.".into());
+        }
+        Ok(output)
     }
 
     /// Refuses when the worktree is already parked mid-operation, naming it.
@@ -11164,6 +11178,17 @@ mod tests {
             "{err}",
             err = err.message()
         );
+    }
+
+    #[test]
+    fn stash_save_rejects_clean_tree_noop_instead_of_succeeding_silently() {
+        let dir = init_test_repo();
+        let err = GitWriter::stash_save(&repo_path(&dir), None).unwrap_err();
+        assert_eq!(err.message(), "No local changes to stash.");
+        assert!(is_stash_noop_output("No local changes to save\n"));
+        assert!(!is_stash_noop_output(
+            "Saved working directory and index state On main: No local changes to save\n"
+        ));
     }
 
     #[test]

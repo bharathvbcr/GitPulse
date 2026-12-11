@@ -240,12 +240,22 @@ describe("Sidebar repo pulse strip", () => {
 });
 
 describe("Sidebar quick actions", () => {
-  it("wires fetch/pull/push/stash as fire-and-forget actions disabled while loading", () => {
+  it("wires fetch/pull/push/stash with per-action busy state, spinning loaders, aria-busy, and clean-tree stash guard", () => {
     expect(source).toContain("void repoStore.fetch()");
     expect(source).toContain("void repoStore.pull()");
     expect(source).toContain("void repoStore.push()");
     expect(source).toContain("void repoStore.stashSave()");
-    expect((source.match(/disabled={\$repoStore\.isLoading}/g) ?? []).length).toBeGreaterThanOrEqual(4);
+    expect(source).toContain("const activeActionGroups = repoStore.activeActionGroups;");
+    expect(source).toContain("disabled={$repoStore.isLoading || isFetching}");
+    expect(source).toContain("disabled={$repoStore.isLoading || isPulling}");
+    expect(source).toContain("disabled={$repoStore.isLoading || isPushing}");
+    expect(source).toContain("let stashDisabled = $derived($repoStore.isLoading || isStashing || dirtyCount === 0);");
+    expect(source).toContain("disabled={stashDisabled}");
+    expect(source).toContain('aria-busy={isFetching ? "true" : undefined}');
+    expect(source).toContain('aria-busy={isPulling ? "true" : undefined}');
+    expect(source).toContain('aria-busy={isPushing ? "true" : undefined}');
+    expect(source).toContain('aria-busy={isStashing ? "true" : undefined}');
+    expect(source).toContain('No local changes to stash');
     expect(source).toContain('aria-label="Fetch from remote"');
     expect(source).toContain('aria-label="Pull from upstream"');
     expect(source).toContain('aria-label="Push to upstream"');
@@ -266,11 +276,12 @@ describe("Sidebar quick actions", () => {
     expect(row).toContain(">Push</span>");
     expect(row).toContain(">Stash</span>");
     expect(row).not.toContain(">Stash changes</span>");
-    expect(row).toContain('title="Stash changes"');
+    expect(row).toContain("title={stashTitle}");
     expect(row).toContain('aria-label="Fetch from remote"');
     expect(row).toContain('aria-label="Pull from upstream"');
     expect(row).toContain('aria-label="Push to upstream"');
     expect(row).toContain('aria-label="Stash changes"');
+    expect(row).toContain("animate-spin");
     // The row's own width, not the collapsed rail, hides the words together.
     expect(row).toContain("@max-[279px]/actions:hidden");
     expect(row.match(/@max-\[279px\]\/actions:hidden/g)?.length).toBe(4);
