@@ -50,6 +50,18 @@ CREATE VIRTUAL TABLE IF NOT EXISTS provenance_fts USING fts5(
 );
 "#;
 
+const FTS_SEARCH_SQL: &str = "SELECT doc_id,
+        source_kind,
+        session_id,
+        NULLIF(file_path, ''),
+        timestamp,
+        snippet(provenance_fts, 5, '[[', ']]', '…', 20),
+        -bm25(provenance_fts, 0.0, 1.0, 1.5, 3.0, 0.0, 2.0) AS rank_score
+ FROM provenance_fts
+ WHERE provenance_fts MATCH ?1
+ ORDER BY rank_score DESC, timestamp DESC
+ LIMIT ?2";
+
 /// A single provenance document ready for FTS5 indexing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProvenanceDoc {
@@ -208,19 +220,7 @@ impl TranscriptFtsStore {
         let capped = limit.clamp(1, MAX_FTS_LIMIT);
         let mut stmt = self
             .conn
-            .prepare(
-                "SELECT doc_id,
-                        source_kind,
-                        session_id,
-                        NULLIF(file_path, ''),
-                        timestamp,
-                        snippet(provenance_fts, 5, '[', ']', '…', 20),
-                        -bm25(provenance_fts, 0.0, 1.0, 1.5, 3.0, 0.0, 2.0) AS rank_score
-                 FROM provenance_fts
-                 WHERE provenance_fts MATCH ?1
-                 ORDER BY rank_score DESC, timestamp DESC
-                 LIMIT ?2",
-            )
+            .prepare(FTS_SEARCH_SQL)
             .map_err(|e| format!("prepare FTS5 query: {e}"))?;
 
         let rows = stmt
@@ -241,12 +241,17 @@ impl TranscriptFtsStore {
             .map_err(|e| format!("read FTS5 row: {e}"))
     }
 
-    /// Syncs new ledger events and recent turn checkpoints for `repo_path` into
-    /// this FTS5 index.
+    /// Syncs ingested transcripts, new ledger events, and recent turn checkpoints
+    /// for `repo_path` into this FTS5 index.
     pub fn sync_repo_sources(&mut self, repo_path: &str) -> Result<usize, String> {
         let mut docs = Vec::new();
+        let mut synced_ledger_id: Option<i64> = None;
 
-        // 1) Ledger events since last synced id.
+        // 0) Trigger bounded, coalesced transcript + reflog ingestion so recent
+        // Claude Code and Codex transcript calls enter the ledger before indexing.
+        let _ = crate::ingest::catch_up_coalesced(repo_path);
+
+        // 1) Ledger events since last synced id (paginated across all new pages).
         if ledger::is_initialised(repo_path) {
             let last_id: i64 = self
                 .conn
@@ -259,19 +264,27 @@ impl TranscriptFtsStore {
                 .and_then(|v| v.parse::<i64>().ok())
                 .unwrap_or(0);
 
-            let query = EventQuery {
-                after: last_id,
-                limit: 1000,
-                descending: false,
-                ..EventQuery::default()
-            };
-            if let Ok(Some(page)) = ledger::query_readonly_page(repo_path, &query, 4 << 20) {
-                let mut max_id = last_id;
+            let mut cursor = last_id;
+            loop {
+                let query = EventQuery {
+                    after: cursor,
+                    limit: 1000,
+                    descending: false,
+                    ..EventQuery::default()
+                };
+                let Ok(Some(page)) = ledger::query_readonly_page(repo_path, &query, 4 << 20) else {
+                    break;
+                };
+                if page.events.is_empty() {
+                    break;
+                }
+                let mut max_id = cursor;
                 for ev in page.events {
                     if ev.id > max_id {
                         max_id = ev.id;
                     }
-                    let source_kind = if ev.action.starts_with("session.")
+                    let source_kind = if crate::ingest::transcript::ACTIONS
+                        .contains(&ev.action.as_str())
                         || ev.action.starts_with("transcript.")
                         || ev.action.starts_with("agent.")
                     {
@@ -300,17 +313,20 @@ impl TranscriptFtsStore {
                         body: body_parts.join(" "),
                     });
                 }
-                if max_id > last_id {
-                    let _ = self.conn.execute(
-                        "INSERT INTO fts_sync_state (key, value) VALUES ('last_ledger_id', ?1)
-                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                        params![max_id.to_string()],
-                    );
+                if max_id <= cursor {
+                    break;
                 }
+                cursor = max_id;
+                if !page.more && !page.byte_capped {
+                    break;
+                }
+            }
+            if cursor > last_id {
+                synced_ledger_id = Some(cursor);
             }
         }
 
-        // 2) Turn checkpoints (with branch, label, ref_name, session_id).
+        // 2) Turn checkpoints (with branch, label, ref_name, session_id, touched_files).
         if let Ok(list) = turn_checkpoint::list_turn_checkpoints(repo_path, 200) {
             for cp in list.entries {
                 let ts = crate::ledger::ids::iso8601_utc(
@@ -320,22 +336,36 @@ impl TranscriptFtsStore {
                 );
                 let branch = cp.branch.clone().unwrap_or_default();
                 let event = cp.event.clone().unwrap_or_default();
-                let body = format!(
+                let touched_joined = cp.touched_files.join(", ");
+                let mut body = format!(
                     "turn checkpoint {} {} branch={} files={} +{} -{} ref={}",
                     cp.label, event, branch, cp.files, cp.additions, cp.deletions, cp.ref_name
                 );
+                if !touched_joined.is_empty() {
+                    body.push(' ');
+                    body.push_str(&touched_joined);
+                }
+                let file_path = (!touched_joined.is_empty()).then_some(touched_joined);
                 docs.push(ProvenanceDoc {
                     doc_id: format!("turn:{}", cp.id),
                     source_kind: "turn_checkpoint".to_string(),
                     session_id: cp.session_id.unwrap_or_else(|| "turn".to_string()),
-                    file_path: Some(cp.ref_name),
+                    file_path,
                     timestamp: ts,
                     body,
                 });
             }
         }
 
-        self.index_docs(&docs)
+        let indexed = self.index_docs(&docs)?;
+        if let Some(max_id) = synced_ledger_id {
+            let _ = self.conn.execute(
+                "INSERT INTO fts_sync_state (key, value) VALUES ('last_ledger_id', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![max_id.to_string()],
+            );
+        }
+        Ok(indexed)
     }
 
     /// Reads the raw SQLite WAL checkpoint state for diagnostics/tests.
@@ -444,17 +474,7 @@ pub fn search_readonly_if_exists(
     )
     .map_err(|e| format!("open {}: {e}", db.display()))?;
     let capped = limit.clamp(1, MAX_FTS_LIMIT);
-    let mut stmt = conn
-        .prepare(
-            "SELECT doc_id, source_kind, session_id, NULLIF(file_path, ''), timestamp,
-                    snippet(provenance_fts, 5, '[', ']', '…', 20),
-                    -bm25(provenance_fts, 0.0, 1.0, 1.5, 3.0, 0.0, 2.0) AS rank_score
-             FROM provenance_fts
-             WHERE provenance_fts MATCH ?1
-             ORDER BY rank_score DESC, timestamp DESC
-             LIMIT ?2",
-        )
-        .map_err(|e| e.to_string())?;
+    let mut stmt = conn.prepare(FTS_SEARCH_SQL).map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map(params![match_expr, capped as i64], |row| {
             Ok(TranscriptFtsHit {
@@ -514,8 +534,8 @@ mod tests {
         assert!(hits.iter().all(|h| h.session_id == "sess-alpha"));
         assert!(hits.iter().all(|h| h.score > 0.0));
         assert!(
-            hits.iter().any(|h| h.snippet.contains("[auth")),
-            "expected highlighted snippet in {hits:?}"
+            hits.iter().any(|h| h.snippet.contains("[[auth")),
+            "expected double-bracket highlighted snippet in {hits:?}"
         );
     }
 
@@ -571,5 +591,125 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].session_id, "sess-ledger-1");
         assert_eq!(hits[0].file_path.as_deref(), Some("src/auth.rs"));
+    }
+
+    #[test]
+    fn syncs_ingested_transcripts_and_classifies_session_actions() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo = repo.canonicalize().unwrap();
+        let repo_str = repo.to_string_lossy().into_owned();
+        crate::test_support::git_in(&repo, &["init", "-b", "main"]);
+        crate::test_support::git_in(&repo, &["config", "user.email", "test@example.com"]);
+        crate::test_support::git_in(&repo, &["config", "user.name", "Test"]);
+        std::fs::write(repo.join("README.md"), "# test\n").unwrap();
+        crate::test_support::git_in(&repo, &["add", "README.md"]);
+        crate::test_support::git_in(&repo, &["commit", "-m", "init"]);
+
+        let corpus = dir.path().join("transcripts");
+        let slug = corpus.join("projects").join("slug");
+        std::fs::create_dir_all(&slug).unwrap();
+        let target_file = repo.join("src/oauth_refresh.rs");
+        let line = serde_json::json!({
+            "type": "assistant",
+            "sessionId": "sess-claude-fts",
+            "timestamp": "2026-09-01T12:00:01.000Z",
+            "version": "2.1.241",
+            "cwd": repo_str,
+            "message": { "content": [
+                { "type": "tool_use", "name": "Edit", "input": { "file_path": target_file.to_string_lossy() } }
+            ]}
+        })
+        .to_string();
+        std::fs::write(slug.join("sess-claude-fts.jsonl"), format!("{line}\n")).unwrap();
+
+        // Non-transcript `session.spawn` row should stay classified as "ledger".
+        ledger::record(ledger::Draft {
+            repo_path: repo_str.clone(),
+            actor_kind: Some(ledger::ActorKind::Agent),
+            session_id: Some("sess-spawn-1".into()),
+            action: "session.spawn".into(),
+            object: Some("terminal-spawn-marker".into()),
+            outcome: Some(ledger::Outcome::Ok),
+            ..Default::default()
+        });
+
+        let serial = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("GITPULSE_TRANSCRIPT_ROOT", &corpus)
+            .remove("CODEX_HOME");
+
+        let hits = search_repo_provenance(&repo_str, "oauth_refresh.rs", 10).unwrap();
+        let tx_hit = hits
+            .iter()
+            .find(|h| h.session_id == "sess-claude-fts")
+            .unwrap_or_else(|| panic!("expected ingested transcript hit in {hits:?}"));
+        assert_eq!(tx_hit.source_kind, "transcript");
+        assert_eq!(
+            tx_hit.file_path.as_deref(),
+            Some(target_file.to_string_lossy().as_ref())
+        );
+        assert!(
+            tx_hit.snippet.contains("[[oauth_refresh"),
+            "expected double-bracket snippet marker in {:?}",
+            tx_hit.snippet
+        );
+
+        let spawn_hits = search_repo_provenance(&repo_str, "terminal-spawn-marker", 10).unwrap();
+        assert_eq!(spawn_hits.len(), 1);
+        assert_eq!(spawn_hits[0].source_kind, "ledger");
+    }
+
+    #[test]
+    fn syncs_turn_checkpoint_touched_file_paths_into_fts5_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap();
+        let repo_str = repo.to_string_lossy().into_owned();
+        crate::test_support::git_in(&repo, &["init", "-b", "main"]);
+        crate::test_support::git_in(&repo, &["config", "user.email", "test@example.com"]);
+        crate::test_support::git_in(&repo, &["config", "user.name", "Test"]);
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/checkpoint_target.rs"), "pub fn v1() {}\n").unwrap();
+        crate::test_support::git_in(&repo, &["add", "src/checkpoint_target.rs"]);
+        crate::test_support::git_in(&repo, &["commit", "-m", "initial"]);
+
+        // Modify the tracked file and capture a turn checkpoint.
+        std::fs::write(repo.join("src/checkpoint_target.rs"), "pub fn v2() {}\n").unwrap();
+        let cfg = turn_checkpoint::CaptureConfig::production();
+        let capture = turn_checkpoint::capture_turn_checkpoint(
+            &repo_str,
+            &turn_checkpoint::CaptureRequest {
+                event: turn_checkpoint::TurnEvent::TurnEnd,
+                session_id: Some("sess-cp-fts"),
+                label: Some("update target"),
+            },
+            &cfg,
+        );
+        assert_eq!(capture.outcome, turn_checkpoint::CaptureOutcome::Captured);
+
+        let hits = search_repo_provenance(&repo_str, "checkpoint_target.rs", 10).unwrap();
+        let cp_hit = hits
+            .iter()
+            .find(|h| h.source_kind == "turn_checkpoint")
+            .unwrap_or_else(|| panic!("expected turn_checkpoint hit in {hits:?}"));
+        assert_eq!(cp_hit.session_id, "sess-cp-fts");
+        assert_eq!(
+            cp_hit.file_path.as_deref(),
+            Some("src/checkpoint_target.rs")
+        );
+        assert!(
+            cp_hit.snippet.contains("[[checkpoint_target"),
+            "expected double-bracket snippet marker in {:?}",
+            cp_hit.snippet
+        );
+
+        let ro_hits = search_readonly_if_exists(&repo_str, "checkpoint_target.rs", 10).unwrap();
+        assert!(
+            ro_hits
+                .iter()
+                .any(|h| h.snippet.contains("[[checkpoint_target")),
+            "expected readonly FTS5 search to emit double-bracket snippet markers in {ro_hits:?}"
+        );
     }
 }
