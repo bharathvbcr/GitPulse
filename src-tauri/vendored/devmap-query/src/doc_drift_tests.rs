@@ -369,6 +369,7 @@ fn qualifier_rule_uses_the_qualified_name_then_the_path() {
         span_end: 2,
         is_exported: true,
         content_hash: 0,
+        docstring: None,
     };
     let method = symbol(
         "rust/devmap-store/src/db/query.rs::Store::latest_file",

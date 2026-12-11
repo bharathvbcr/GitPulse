@@ -662,8 +662,8 @@ impl Store {
                 tx.prepare_cached(
                     "INSERT INTO payload_nodes
                         (payload_id, ord_in_file, name, qualified_name, kind, span_start,
-                         span_end, is_exported, body_exact, body_structural, body_nodes)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                         span_end, is_exported, body_exact, body_structural, body_nodes, docstring)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 )?
                 .execute(params![
                     payload_id,
@@ -684,6 +684,7 @@ impl Store {
                     sym.body_signature.map(|s| s.exact as i64),
                     sym.body_signature.map(|s| s.structural as i64),
                     sym.body_signature.map(|s| i64::from(s.nodes)),
+                    crate::payload_codec::normalize_docstring(sym.docstring.as_deref()),
                 ])?;
             }
             fts_chunk.push((fts_rowid, sym.name.as_str(), sym.qualified_name.as_str()));

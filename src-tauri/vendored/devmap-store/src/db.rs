@@ -797,6 +797,12 @@ pub struct Store {
     /// The index is unfiltered; `min_confidence` is applied per request against
     /// the same rounding rule the SQL used, so the answer is unchanged.
     edge_index: Mutex<Option<(u32, std::sync::Arc<GenerationEdges>)>>,
+    /// Unscoped per-generation TF-IDF index cache slots, keyed by generation id
+    /// and bounded to at most one generation per slot (matching `edge_index`).
+    /// `devmap-query` owns the concrete cached type while `Store` owns the
+    /// generation-scoped memo lifecycle.
+    semantic_name_index: Mutex<Option<(u32, std::sync::Arc<dyn std::any::Any + Send + Sync>)>>,
+    semantic_ask_index: Mutex<Option<(u32, std::sync::Arc<dyn std::any::Any + Send + Sync>)>>,
     /// `(generation, node_count, edge_count)` for the generation last asked
     /// about.
     ///
@@ -1538,6 +1544,15 @@ pub struct FileSymbolsPage {
     pub rows: Vec<StoredSymbol>,
 }
 
+/// Cache slot selector for unscoped per-generation TF-IDF indexes owned by [`Store`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SemanticCacheSlot {
+    /// Name-only TF-IDF index (`search_semantic`).
+    NameOnly,
+    /// Name-plus-docstring TF-IDF index (`ask` and `ask_evidence`).
+    NameAndDocstring,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoredSymbol {
     pub name: String,
@@ -1549,6 +1564,8 @@ pub struct StoredSymbol {
     pub is_exported: bool,
     /// Source identity from the same generation as the symbol row.
     pub content_hash: u64,
+    /// Trimmed, non-empty docstring persisted on `payload_nodes`, if present.
+    pub docstring: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2415,6 +2432,7 @@ fn stored_symbol_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredSym
         span_end,
         is_exported: row.get::<_, i64>(6)? != 0,
         content_hash: row.get::<_, i64>(7)? as u64,
+        docstring: row.get(8)?,
     })
 }
 
@@ -2774,6 +2792,7 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "body_exact",
             "body_structural",
             "body_nodes",
+            "docstring",
         ],
     ),
     (
@@ -2952,6 +2971,7 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "body_exact",
             "body_structural",
             "body_nodes",
+            "docstring",
         ],
     ),
     (

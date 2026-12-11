@@ -971,7 +971,8 @@ impl Store {
         )?;
         let mut stmt = snapshot.prepare(
             "SELECT n.name, n.qualified_name, n.kind, p.path,
-                    n.span_start, n.span_end, n.is_exported, f.content_hash
+                    n.span_start, n.span_end, n.is_exported, f.content_hash,
+                    n.docstring
              FROM generations g
              JOIN file_rows r
                ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
@@ -995,6 +996,7 @@ impl Store {
                     span_end,
                     is_exported: row.get::<_, i64>(6)? != 0,
                     content_hash: row.get::<_, i64>(7)? as u64,
+                    docstring: row.get(8)?,
                 })
             })?
             .collect::<Result<Vec<_>>>()?;

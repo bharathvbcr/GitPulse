@@ -34,6 +34,18 @@ required-features = ["parse"]
 name = "query_work_is_bounded_by_the_answer"
 required-features = ["parse"]
 
+[[test]]
+name = "bench_semantic_ask"
+required-features = ["parse"]
+
+[[test]]
+name = "semantic_cache_and_docstrings"
+required-features = ["parse"]
+
+[[test]]
+name = "semantic_warm_work_is_bounded"
+required-features = ["parse"]
+
 [dependencies]
 devmap-extract = { path = "../devmap-extract", default-features = false }
 # The one is_test_path; a path dependency inside this workspace, already

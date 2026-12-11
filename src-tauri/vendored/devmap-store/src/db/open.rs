@@ -345,6 +345,8 @@ impl Store {
         Ok(Self {
             conn: Mutex::new(conn),
             edge_index: Mutex::new(None),
+            semantic_name_index: Mutex::new(None),
+            semantic_ask_index: Mutex::new(None),
             generation_counts: Mutex::new(None),
             fts_reachable: Mutex::new(None),
             generation_analysis_status: Mutex::new(None),
@@ -536,6 +538,8 @@ impl Store {
         Ok(Self {
             conn: Mutex::new(conn),
             edge_index: Mutex::new(None),
+            semantic_name_index: Mutex::new(None),
+            semantic_ask_index: Mutex::new(None),
             generation_counts: Mutex::new(None),
             fts_reachable: Mutex::new(None),
             generation_analysis_status: Mutex::new(None),
@@ -1440,6 +1444,8 @@ impl Store {
         Ok(Self {
             conn: Mutex::new(conn),
             edge_index: Mutex::new(None),
+            semantic_name_index: Mutex::new(None),
+            semantic_ask_index: Mutex::new(None),
             generation_counts: Mutex::new(None),
             fts_reachable: Mutex::new(None),
             generation_analysis_status: Mutex::new(None),
@@ -1463,6 +1469,8 @@ impl Store {
         Ok(Self {
             conn: Mutex::new(conn),
             edge_index: Mutex::new(None),
+            semantic_name_index: Mutex::new(None),
+            semantic_ask_index: Mutex::new(None),
             generation_counts: Mutex::new(None),
             fts_reachable: Mutex::new(None),
             generation_analysis_status: Mutex::new(None),
