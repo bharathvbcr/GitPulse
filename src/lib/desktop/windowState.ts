@@ -19,6 +19,59 @@
 
 const STORAGE_KEY = "gitpulse_window_state";
 
+/** Logical window kind used to isolate persisted window geometry. */
+export type WindowKind = "main" | "diff" | "terminal";
+
+/** Diagonal pixel step applied to repeated popout windows before clamping. */
+export const CASCADE_STEP_PX = 28;
+
+const POPOUT_LABEL_RE = /^waylode-popout-(?:diff|terminal)-(\d+)$/;
+
+/**
+ * Storage key for a window kind.
+ *
+ * The main window keeps `gitpulse_window_state` so existing users keep their
+ * saved bounds; detached popouts get isolated per-kind keys so moving or
+ * resizing a diff/terminal popout never overwrites the main window geometry.
+ */
+export function windowStateStorageKey(kind: WindowKind = "main"): string {
+  return kind === "main" ? STORAGE_KEY : `${STORAGE_KEY}_${kind}`;
+}
+
+/**
+ * Derives a 0-based cascade index from a popout window's Tauri label
+ * (`waylode-popout-{kind}-{counter}`). The first popout (`counter <= 1`)
+ * gets index 0; each subsequent popout steps by one cascade increment.
+ */
+export function parsePopoutCascadeIndex(label: string | null | undefined): number {
+  if (!label) return 0;
+  const match = POPOUT_LABEL_RE.exec(label);
+  if (!match) return 0;
+  const counter = Number.parseInt(match[1], 10);
+  if (!Number.isFinite(counter) || counter <= 1) return 0;
+  return counter - 1;
+}
+
+/**
+ * Shifts a restored popout rect diagonally so repeated popouts do not stack
+ * identically on top of each other. Call before `clampToMonitors` so an
+ * offset that pushes a window off-screen is safely clamped back on-screen.
+ */
+export function applyCascadeOffset(
+  rect: WindowRect | null,
+  cascadeIndex: number,
+): WindowRect | null {
+  if (!rect) return null;
+  const step = Number.isFinite(cascadeIndex) ? Math.max(0, Math.floor(cascadeIndex)) : 0;
+  if (step === 0) return rect;
+  const delta = step * CASCADE_STEP_PX;
+  return {
+    ...rect,
+    x: rect.x + delta,
+    y: rect.y + delta,
+  };
+}
+
 /** Physical pixels, as Tauri reports and accepts them. */
 export interface WindowRect {
   x: number;
@@ -140,10 +193,13 @@ export interface WindowStateStorage {
   setItem(key: string, value: string): void;
 }
 
-export function readWindowState(storage: WindowStateStorage | null): WindowRect | null {
+export function readWindowState(
+  storage: WindowStateStorage | null,
+  storageKey: string = STORAGE_KEY,
+): WindowRect | null {
   if (!storage) return null;
   try {
-    return parseWindowState(storage.getItem(STORAGE_KEY));
+    return parseWindowState(storage.getItem(storageKey));
   } catch {
     return null;
   }
@@ -158,12 +214,13 @@ export function readWindowState(storage: WindowStateStorage | null): WindowRect 
 export function writeWindowState(
   storage: WindowStateStorage | null,
   rect: WindowRect,
+  storageKey: string = STORAGE_KEY,
 ): void {
   if (!storage) return;
   try {
     const next = shouldPersist(rect)
       ? rect
-      : { ...(readWindowState(storage) ?? rect), maximized: rect.maximized };
+      : { ...(readWindowState(storage, storageKey) ?? rect), maximized: rect.maximized };
     if (
       !isFiniteNumber(next.x) ||
       !isFiniteNumber(next.y) ||
@@ -174,7 +231,7 @@ export function writeWindowState(
     ) {
       return;
     }
-    storage.setItem(STORAGE_KEY, JSON.stringify(next));
+    storage.setItem(storageKey, JSON.stringify(next));
   } catch {
     /* a full or unavailable store must never break window handling */
   }
@@ -199,6 +256,11 @@ export function stampFullscreen(
 
 // --- Tauri wiring -----------------------------------------------------------
 
+export interface WindowStatePersistenceOptions {
+  kind?: WindowKind;
+  cascadeIndex?: number;
+}
+
 /**
  * Restores the saved rect and starts recording changes.
  *
@@ -214,12 +276,19 @@ export async function installWindowStatePersistence(
   storage: WindowStateStorage | null =
     typeof localStorage === "undefined" ? null : localStorage,
   debounceMs = 400,
+  options: WindowStatePersistenceOptions = {},
 ): Promise<() => void> {
   if (!isTauriHost || !storage) return () => {};
 
   try {
+    const kind = options.kind ?? "main";
+    const storageKey = windowStateStorageKey(kind);
     const { getCurrentWindow, availableMonitors } = await import("@tauri-apps/api/window");
     const win = getCurrentWindow();
+    const cascadeIndex =
+      kind === "main"
+        ? 0
+        : (options.cascadeIndex ?? parsePopoutCascadeIndex(win.label));
 
     const monitors = (await availableMonitors()).map((monitor) => ({
       x: monitor.position.x,
@@ -228,7 +297,10 @@ export async function installWindowStatePersistence(
       height: monitor.size.height,
     }));
 
-    const restored = clampToMonitors(readWindowState(storage), monitors);
+    const restored = clampToMonitors(
+      applyCascadeOffset(readWindowState(storage, storageKey), cascadeIndex),
+      monitors,
+    );
     if (restored) {
       const { PhysicalPosition, PhysicalSize } = await import("@tauri-apps/api/dpi");
       await win.setSize(new PhysicalSize(restored.width, restored.height));
@@ -246,13 +318,17 @@ export async function installWindowStatePersistence(
           win.outerPosition(),
           win.isMaximized(),
         ]);
-        writeWindowState(storage, {
-          x: position.x,
-          y: position.y,
-          width: size.width,
-          height: size.height,
-          maximized,
-        });
+        writeWindowState(
+          storage,
+          {
+            x: position.x,
+            y: position.y,
+            width: size.width,
+            height: size.height,
+            maximized,
+          },
+          storageKey,
+        );
       } catch {
         /* the window can go away mid-capture during shutdown */
       }

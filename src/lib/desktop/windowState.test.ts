@@ -1,12 +1,16 @@
 import { describe, expect, it } from "vitest";
 import {
+  applyCascadeOffset,
+  CASCADE_STEP_PX,
   clampToMonitors,
   MIN_WINDOW_HEIGHT,
   MIN_WINDOW_WIDTH,
+  parsePopoutCascadeIndex,
   parseWindowState,
   readWindowState,
   shouldPersist,
   stampFullscreen,
+  windowStateStorageKey,
   writeWindowState,
   type MonitorArea,
   type WindowRect,
@@ -171,6 +175,92 @@ describe("writeWindowState", () => {
     writeWindowState(storage, rect({ width: 0, height: 0, maximized: false }));
     expect(storage.map.has("gitpulse_window_state")).toBe(false);
     expect(readWindowState(storage)).toBeNull();
+  });
+
+  it("isolates reads and writes across custom storage keys", () => {
+    const mainRect = rect({ x: 50, y: 60, width: 1400, height: 900 });
+    const diffRect = rect({ x: 300, y: 180, width: 1180, height: 820 });
+    const storage = fakeStorage(JSON.stringify(mainRect));
+    const diffKey = windowStateStorageKey("diff");
+
+    expect(readWindowState(storage, diffKey)).toBeNull();
+    writeWindowState(storage, diffRect, diffKey);
+
+    expect(readWindowState(storage)).toEqual(mainRect);
+    expect(readWindowState(storage, diffKey)).toEqual(diffRect);
+  });
+
+  it("merges maximized state against the same storage key rather than main", () => {
+    const mainRect = rect({ x: 50, y: 60, width: 1400, height: 900 });
+    const terminalRect = rect({ x: 240, y: 140, width: 960, height: 620 });
+    const storage = fakeStorage(JSON.stringify(mainRect));
+    const terminalKey = windowStateStorageKey("terminal");
+
+    writeWindowState(storage, terminalRect, terminalKey);
+    writeWindowState(
+      storage,
+      rect({ x: 0, y: 0, width: 3840, height: 2160, maximized: true }),
+      terminalKey,
+    );
+
+    expect(readWindowState(storage)).toEqual(mainRect);
+    expect(readWindowState(storage, terminalKey)).toEqual({ ...terminalRect, maximized: true });
+  });
+});
+
+describe("windowStateStorageKey", () => {
+  it("keeps the legacy key for main and scopes diff and terminal popouts", () => {
+    expect(windowStateStorageKey()).toBe("gitpulse_window_state");
+    expect(windowStateStorageKey("main")).toBe("gitpulse_window_state");
+    expect(windowStateStorageKey("diff")).toBe("gitpulse_window_state_diff");
+    expect(windowStateStorageKey("terminal")).toBe("gitpulse_window_state_terminal");
+  });
+});
+
+describe("parsePopoutCascadeIndex", () => {
+  it("maps popout counter suffixes to 0-based cascade indices", () => {
+    expect(parsePopoutCascadeIndex("waylode-popout-diff-1")).toBe(0);
+    expect(parsePopoutCascadeIndex("waylode-popout-diff-2")).toBe(1);
+    expect(parsePopoutCascadeIndex("waylode-popout-terminal-4")).toBe(3);
+  });
+
+  it("returns 0 for main, non-popout, or non-positive labels", () => {
+    expect(parsePopoutCascadeIndex("main")).toBe(0);
+    expect(parsePopoutCascadeIndex("waylode-popout-diff-0")).toBe(0);
+    expect(parsePopoutCascadeIndex("waylode-popout-other-3")).toBe(0);
+    expect(parsePopoutCascadeIndex("")).toBe(0);
+    expect(parsePopoutCascadeIndex(null)).toBe(0);
+    expect(parsePopoutCascadeIndex(undefined)).toBe(0);
+  });
+});
+
+describe("applyCascadeOffset", () => {
+  it("leaves null or non-positive indices unchanged", () => {
+    expect(applyCascadeOffset(null, 2)).toBeNull();
+    expect(applyCascadeOffset(rect(), 0)).toEqual(rect());
+    expect(applyCascadeOffset(rect(), -3)).toEqual(rect());
+    expect(applyCascadeOffset(rect(), Number.NaN)).toEqual(rect());
+  });
+
+  it("offsets x and y diagonally by CASCADE_STEP_PX per cascade step", () => {
+    const shifted = applyCascadeOffset(rect({ x: 100, y: 120 }), 2);
+    expect(shifted).toEqual(
+      rect({
+        x: 100 + 2 * CASCADE_STEP_PX,
+        y: 120 + 2 * CASCADE_STEP_PX,
+      }),
+    );
+  });
+
+  it("recentres on an active monitor when cascading pushes a popout off-screen", () => {
+    const nearEdge = rect({ x: 1800, y: 980, width: 960, height: 620 });
+    const cascaded = applyCascadeOffset(nearEdge, 10);
+    const clamped = clampToMonitors(cascaded, [LAPTOP]);
+    expect(clamped).not.toBeNull();
+    expect(clamped!.x).toBeGreaterThanOrEqual(LAPTOP.x);
+    expect(clamped!.y).toBeGreaterThanOrEqual(LAPTOP.y);
+    expect(clamped!.x + clamped!.width).toBeLessThanOrEqual(LAPTOP.x + LAPTOP.width);
+    expect(clamped!.y + clamped!.height).toBeLessThanOrEqual(LAPTOP.y + LAPTOP.height);
   });
 });
 
