@@ -1,9 +1,10 @@
-//! Unified `waylode` CLI dispatch (`status`, `doctor`, `open`, `worktree`, `daemon`).
+//! Unified `waylode` CLI dispatch (`status`, `doctor`, `open`, `worktree`, `daemon`, `attach`, `sessions`, `tui`).
 
 pub mod daemon;
 pub mod doctor;
 pub mod open;
 pub mod status;
+pub mod terminal;
 pub mod worktree;
 
 use std::ffi::OsString;
@@ -28,6 +29,22 @@ pub enum CliCommand {
     Daemon {
         serve_stdio: bool,
         repo: Option<String>,
+    },
+    Attach {
+        session: Option<String>,
+        ssh: Option<String>,
+        dir: Option<String>,
+        read_only: bool,
+    },
+    Sessions {
+        ssh: Option<String>,
+        dir: Option<String>,
+        json: bool,
+    },
+    Tui {
+        ssh: Option<String>,
+        dir: Option<String>,
+        read_only: bool,
     },
     Help(&'static str),
 }
@@ -79,6 +96,48 @@ OPTIONS:
     -h, --help       Print this help message
 ";
 
+const ATTACH_USAGE: &str = "\
+waylode attach — Attach interactively to a running waylode-ptyd terminal session
+
+USAGE:
+    waylode attach [<session-id>] [--ssh <host>] [--dir <path>] [--read-only]
+
+OPTIONS:
+    --ssh <host>     Attach over SSH via `waylode-ptyd connect`
+    --dir <path>     Custom local waylode-ptyd host directory
+    --read-only      Attach as a read-only observer without sending keystrokes or resizes
+    -h, --help       Print this help message
+
+DETACH:
+    Press Ctrl-] d or Ctrl-] . to detach without terminating the session.
+";
+
+const SESSIONS_USAGE: &str = "\
+waylode sessions — List active waylode-ptyd terminal sessions
+
+USAGE:
+    waylode sessions [--ssh <host>] [--dir <path>] [--json]
+
+OPTIONS:
+    --ssh <host>     Query a remote host over SSH via `waylode-ptyd connect`
+    --dir <path>     Custom local waylode-ptyd host directory
+    --json           Emit machine-readable JSON
+    -h, --help       Print this help message
+";
+
+const TUI_USAGE: &str = "\
+waylode tui — Interactive terminal session picker and attachment
+
+USAGE:
+    waylode tui [--ssh <host>] [--dir <path>] [--read-only]
+
+OPTIONS:
+    --ssh <host>     Connect to a remote host over SSH via `waylode-ptyd connect`
+    --dir <path>     Custom local waylode-ptyd host directory
+    --read-only      Attach in read-only observer mode
+    -h, --help       Print this help message
+";
+
 /// Parses unified CLI subcommands from `args` (excluding `argv[0]`).
 ///
 /// Returns `None` when `args` does not name a CLI subcommand so GUI launches,
@@ -99,6 +158,9 @@ pub fn parse_args(args: &[OsString]) -> Option<Result<CliCommand, String>> {
             },
         })),
         "daemon" => Some(parse_daemon(rest)),
+        "attach" => Some(parse_attach(rest)),
+        "sessions" => Some(parse_sessions(rest)),
+        "tui" => Some(parse_tui(rest)),
         _ => None,
     }
 }
@@ -218,6 +280,177 @@ fn parse_daemon(args: &[OsString]) -> Result<CliCommand, String> {
     Ok(CliCommand::Daemon { serve_stdio, repo })
 }
 
+fn parse_attach(args: &[OsString]) -> Result<CliCommand, String> {
+    let mut session: Option<String> = None;
+    let mut ssh: Option<String> = None;
+    let mut dir: Option<String> = None;
+    let mut read_only = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i]
+            .to_str()
+            .ok_or_else(|| "non-UTF-8 argument to `waylode attach`".to_string())?;
+        match arg {
+            "-h" | "--help" => return Ok(CliCommand::Help(ATTACH_USAGE)),
+            "--read-only" | "--observer" => read_only = true,
+            "--ssh" => {
+                let val = args
+                    .get(i + 1)
+                    .and_then(|v| v.to_str())
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| "`--ssh` requires a host argument".to_string())?;
+                ssh = Some(val.to_string());
+                i += 1;
+            }
+            _ if arg.starts_with("--ssh=") => {
+                let val = &arg["--ssh=".len()..];
+                if val.is_empty() {
+                    return Err("`--ssh=` requires a non-empty host".to_string());
+                }
+                ssh = Some(val.to_string());
+            }
+            "--dir" => {
+                let val = args
+                    .get(i + 1)
+                    .and_then(|v| v.to_str())
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| "`--dir` requires a path argument".to_string())?;
+                dir = Some(val.to_string());
+                i += 1;
+            }
+            _ if arg.starts_with("--dir=") => {
+                let val = &arg["--dir=".len()..];
+                if val.is_empty() {
+                    return Err("`--dir=` requires a non-empty path".to_string());
+                }
+                dir = Some(val.to_string());
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown option `{other}` for `waylode attach`"));
+            }
+            other => {
+                if session.is_some() {
+                    return Err("`waylode attach` accepts at most one <session-id>".to_string());
+                }
+                session = Some(other.to_string());
+            }
+        }
+        i += 1;
+    }
+    Ok(CliCommand::Attach {
+        session,
+        ssh,
+        dir,
+        read_only,
+    })
+}
+
+fn parse_sessions(args: &[OsString]) -> Result<CliCommand, String> {
+    let mut ssh: Option<String> = None;
+    let mut dir: Option<String> = None;
+    let mut json = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i]
+            .to_str()
+            .ok_or_else(|| "non-UTF-8 argument to `waylode sessions`".to_string())?;
+        match arg {
+            "-h" | "--help" => return Ok(CliCommand::Help(SESSIONS_USAGE)),
+            "--json" => json = true,
+            "--ssh" => {
+                let val = args
+                    .get(i + 1)
+                    .and_then(|v| v.to_str())
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| "`--ssh` requires a host argument".to_string())?;
+                ssh = Some(val.to_string());
+                i += 1;
+            }
+            _ if arg.starts_with("--ssh=") => {
+                let val = &arg["--ssh=".len()..];
+                if val.is_empty() {
+                    return Err("`--ssh=` requires a non-empty host".to_string());
+                }
+                ssh = Some(val.to_string());
+            }
+            "--dir" => {
+                let val = args
+                    .get(i + 1)
+                    .and_then(|v| v.to_str())
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| "`--dir` requires a path argument".to_string())?;
+                dir = Some(val.to_string());
+                i += 1;
+            }
+            _ if arg.starts_with("--dir=") => {
+                let val = &arg["--dir=".len()..];
+                if val.is_empty() {
+                    return Err("`--dir=` requires a non-empty path".to_string());
+                }
+                dir = Some(val.to_string());
+            }
+            other => return Err(format!("unknown option `{other}` for `waylode sessions`")),
+        }
+        i += 1;
+    }
+    Ok(CliCommand::Sessions { ssh, dir, json })
+}
+
+fn parse_tui(args: &[OsString]) -> Result<CliCommand, String> {
+    let mut ssh: Option<String> = None;
+    let mut dir: Option<String> = None;
+    let mut read_only = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i]
+            .to_str()
+            .ok_or_else(|| "non-UTF-8 argument to `waylode tui`".to_string())?;
+        match arg {
+            "-h" | "--help" => return Ok(CliCommand::Help(TUI_USAGE)),
+            "--read-only" | "--observer" => read_only = true,
+            "--ssh" => {
+                let val = args
+                    .get(i + 1)
+                    .and_then(|v| v.to_str())
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| "`--ssh` requires a host argument".to_string())?;
+                ssh = Some(val.to_string());
+                i += 1;
+            }
+            _ if arg.starts_with("--ssh=") => {
+                let val = &arg["--ssh=".len()..];
+                if val.is_empty() {
+                    return Err("`--ssh=` requires a non-empty host".to_string());
+                }
+                ssh = Some(val.to_string());
+            }
+            "--dir" => {
+                let val = args
+                    .get(i + 1)
+                    .and_then(|v| v.to_str())
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| "`--dir` requires a path argument".to_string())?;
+                dir = Some(val.to_string());
+                i += 1;
+            }
+            _ if arg.starts_with("--dir=") => {
+                let val = &arg["--dir=".len()..];
+                if val.is_empty() {
+                    return Err("`--dir=` requires a non-empty path".to_string());
+                }
+                dir = Some(val.to_string());
+            }
+            other => return Err(format!("unknown option `{other}` for `waylode tui`")),
+        }
+        i += 1;
+    }
+    Ok(CliCommand::Tui {
+        ssh,
+        dir,
+        read_only,
+    })
+}
+
 /// Executes a parsed CLI command and returns the process exit code.
 pub fn execute(cmd: CliCommand) -> i32 {
     match cmd {
@@ -231,6 +464,25 @@ pub fn execute(cmd: CliCommand) -> i32 {
         CliCommand::Open { path } => open::run(&path),
         CliCommand::Worktree { args } => worktree::run(&args),
         CliCommand::Daemon { serve_stdio, repo } => daemon::run(serve_stdio, repo.as_deref()),
+        CliCommand::Attach {
+            session,
+            ssh,
+            dir,
+            read_only,
+        } => terminal::run_attach(
+            session.as_deref(),
+            ssh.as_deref(),
+            dir.as_deref(),
+            read_only,
+        ),
+        CliCommand::Sessions { ssh, dir, json } => {
+            terminal::run_sessions(ssh.as_deref(), dir.as_deref(), json)
+        }
+        CliCommand::Tui {
+            ssh,
+            dir,
+            read_only,
+        } => terminal::run_tui(ssh.as_deref(), dir.as_deref(), read_only),
     }
 }
 

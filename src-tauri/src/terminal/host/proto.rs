@@ -15,207 +15,21 @@ use super::super::{
     TerminalLossPayload, TerminalSpawned,
 };
 use serde::{Deserialize, Serialize};
-use std::io::{self, Read, Write};
 
-/// What this build speaks. Bumped whenever a frame changes shape or meaning.
-/// 3 added `Request::Transcript`; 4 added child-orchestration lineage,
-/// `Telemetry`, `SetAgentMeta`, `OrchestrationSnapshot`, and `TranscriptTail::total_bytes`;
-/// 5 added the `screen` notice channel (an agent dialog read off the screen)
-/// and the prompt fields of `Telemetry`. A protocol-4 host never sends either,
-/// so its sessions cannot say "waiting on you": it is another protocol's host.
-/// 6 added `SpawnRequest.isolation` (`Option<IsolationSpawnSpec>`) for runtime
-/// isolation postures (`Native` / `Contained` / `Container`).
-pub const PROTOCOL: u32 = 6;
+pub use waylode_ptyd_proto::{
+    decode, decode_frame, encode_frame, negotiate_protocol, read_frame, write_frame,
+    CapabilityFlags, ClientRole, Hello, Retired, AUTOMATIC_INPUT, MAX_HEADER_BYTES,
+    MAX_PAYLOAD_BYTES, MIN_SUPPORTED_PROTOCOL, PROTOCOL,
+};
 
-/// Longest JSON header accepted. A spawn request (argv and environment are
-/// bounded at 128 KiB each by `validate_pty_options`) is the largest a caller
-/// can send, so the bound is generous and still bounded.
-pub const MAX_HEADER_BYTES: usize = 512 * 1024;
-
-/// Longest payload: one output message (`OUTPUT_CHUNK_BYTES`), one write's
-/// worth of keystrokes (`MAX_PTY_INPUT_BYTES`), whichever is larger.
-pub const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
-
-/// App → host. Every request gets exactly one reply.
-///
-/// `Spawn` is large (its request carries the isolation spec), but a request is
-/// built once per call, serialized onto the socket and consumed, never stored,
-/// so boxing it would only add an allocation per spawn and a deref at every
-/// constructor and match arm.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
-#[allow(clippy::large_enum_variant)]
-pub enum Request {
-    /// Frozen. Answered with [`Hello`].
-    Hello {
-        protocol: u32,
-        build: String,
-    },
-    /// Frozen. A host with no sessions exits; one with sessions stays and
-    /// says how many. Answered with [`Retired`].
-    Retire,
-    Spawn {
-        request: SpawnRequest,
-    },
-    /// The payload is the bytes to type.
-    Write {
-        session: String,
-    },
-    Resize {
-        session: String,
-        rows: u16,
-        cols: u16,
-    },
-    /// The view painted `bytes` of `session`'s output. Answered inline, with
-    /// the window's refusal when it owes nothing that large.
-    Ack {
-        session: String,
-        bytes: usize,
-    },
-    Detach {
-        session: String,
-    },
-    DetachAll,
-    Attach {
-        session: String,
-        rows: u16,
-        cols: u16,
-    },
-    AttachTracked {
-        run_id: String,
-        rows: u16,
-        cols: u16,
-    },
-    Kill {
-        session: String,
-    },
-    /// Every session, closed as a quit that chose to stop them closes them.
-    StopAll,
-    List,
-    Context {
-        session: String,
-    },
-    /// Lightweight foreground process probe (skipping `all_pids()` session-member scans).
-    Foreground {
-        session: String,
-    },
-    ListeningPorts {
-        session: String,
-    },
-    Background {
-        sessions: Vec<String>,
-    },
-    Limit {
-        limit: usize,
-    },
-    Stall {
-        ms: u64,
-    },
-    /// Exits recorded and not yet forgotten: sessions that ended while no
-    /// app was there to hear it, or before it processed what it heard.
-    Receipts,
-    /// The app has recorded this session's exit; its receipt can go.
-    Forget {
-        session: String,
-    },
-    Wakeups {
-        session: String,
-    },
-    Size {
-        session: String,
-    },
-    Hold {
-        session: String,
-    },
-    Release {
-        session: String,
-    },
-    /// The newest `max_bytes` of the session's saved output, read-only: live
-    /// or finished, it never attaches. Answered with `terminal::TranscriptRead`.
-    /// `redact` masks secrets in the host before the bytes leave it. `run_id`,
-    /// when sent, asks for that run's output only: an id a later session
-    /// reused is answered as such, not read as the run's. Left out on the wire
-    /// when absent, and optional when received, so protocol 3 is unchanged.
-    Transcript {
-        session: String,
-        max_bytes: usize,
-        #[serde(default)]
-        redact: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        run_id: Option<String>,
-    },
-    /// Current OSC 7 / 133 / 7501 + loopback readiness snapshot for `session`.
-    Telemetry {
-        session: String,
-    },
-    /// Persists `SessionStart` metadata (`agent`, `conversation_id`, `artifact_dir`)
-    /// inside `gitpulse-ptyd` so a reconnecting app adopts it intact.
-    SetAgentMeta {
-        session: String,
-        meta: AgentSessionMeta,
-    },
-    /// Returns orchestration lineage, session token hashes (RAM-only), telemetry,
-    /// and `AgentSessionMeta` for live sessions held by `gitpulse-ptyd`.
-    OrchestrationSnapshot,
-}
+/// App → host request parameterized with the daemon's concrete spawn and agent metadata types.
+pub type Request = waylode_ptyd_proto::Request<SpawnRequest, AgentSessionMeta>;
 
 /// A request with the id its reply will carry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Envelope {
-    pub id: u64,
-    #[serde(flatten)]
-    pub request: Request,
-}
+pub type Envelope = waylode_ptyd_proto::Envelope<SpawnRequest, AgentSessionMeta>;
 
-/// Host → app.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum HostFrame {
-    /// The answer to request `id`: `ok` or `error`, never both.
-    Reply {
-        id: u64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        ok: Option<serde_json::Value>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        error: Option<String>,
-    },
-    /// The payload is output for `session`'s current view.
-    Output {
-        session: String,
-    },
-    /// `session` will send nothing more; its exit follows.
-    End {
-        session: String,
-    },
-    Loss {
-        loss: TerminalLossPayload,
-    },
-    Notice {
-        notice: WireNotice,
-    },
-    ScanDrops {
-        dropped: u64,
-    },
-    Exit {
-        ended: WireEnded,
-    },
-}
-
-/// Answer to [`Request::Hello`]. Frozen.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Hello {
-    pub protocol: u32,
-    pub build: String,
-    pub pid: u32,
-    pub sessions: usize,
-}
-
-/// Answer to [`Request::Retire`]. Frozen.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Retired {
-    pub retired: bool,
-    pub sessions: usize,
-}
+/// Host → app frame parameterized with the daemon's concrete loss, notice, and exit types.
+pub type HostFrame = waylode_ptyd_proto::HostFrame<TerminalLossPayload, WireNotice, WireEnded>;
 
 /// A notice as it crosses the socket: `alerts::Notice` with its two closed
 /// vocabularies (`event`, `channel`) as text, read back against them.
@@ -356,84 +170,6 @@ pub type Spawned = TerminalSpawned;
 /// What `context` answers.
 pub type Context = TerminalContext;
 
-/// Writes one frame in a single `write_all`, so frames written by different
-/// threads under one lock never interleave.
-pub fn write_frame(
-    out: &mut impl Write,
-    header: &impl Serialize,
-    payload: &[u8],
-) -> io::Result<()> {
-    let header = serde_json::to_vec(header).map_err(io::Error::other)?;
-    if header.len() > MAX_HEADER_BYTES || payload.len() > MAX_PAYLOAD_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "a terminal host frame of {} + {} bytes is over its bound",
-                header.len(),
-                payload.len()
-            ),
-        ));
-    }
-    let mut frame = Vec::with_capacity(8 + header.len() + payload.len());
-    frame.extend_from_slice(&(header.len() as u32).to_be_bytes());
-    frame.extend_from_slice(&header);
-    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    frame.extend_from_slice(payload);
-    out.write_all(&frame)?;
-    out.flush()
-}
-
-/// Reads one frame: its JSON header and its payload. `Ok(None)` is a clean
-/// end of stream between frames; an end inside one is an error.
-pub fn read_frame(input: &mut impl Read) -> io::Result<Option<(Vec<u8>, Vec<u8>)>> {
-    let mut length = [0u8; 4];
-    if !read_exact_or_eof(input, &mut length)? {
-        return Ok(None);
-    }
-    let header_len = u32::from_be_bytes(length) as usize;
-    if header_len == 0 || header_len > MAX_HEADER_BYTES {
-        return Err(oversized("header", header_len));
-    }
-    let mut header = vec![0u8; header_len];
-    input.read_exact(&mut header)?;
-    input.read_exact(&mut length)?;
-    let payload_len = u32::from_be_bytes(length) as usize;
-    if payload_len > MAX_PAYLOAD_BYTES {
-        return Err(oversized("payload", payload_len));
-    }
-    let mut payload = vec![0u8; payload_len];
-    input.read_exact(&mut payload)?;
-    Ok(Some((header, payload)))
-}
-
-fn oversized(what: &str, len: usize) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        format!("a terminal host frame's {what} of {len} bytes is out of bounds"),
-    )
-}
-
-/// Fills `buf`, or reports a clean end of stream before its first byte.
-fn read_exact_or_eof(input: &mut impl Read, buf: &mut [u8]) -> io::Result<bool> {
-    let mut filled = 0;
-    while filled < buf.len() {
-        match input.read(&mut buf[filled..]) {
-            Ok(0) if filled == 0 => return Ok(false),
-            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
-            Ok(n) => filled += n,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(true)
-}
-
-/// Decodes a frame's header as `T`.
-pub fn decode<T: for<'de> Deserialize<'de>>(header: &[u8]) -> io::Result<T> {
-    serde_json::from_slice(header)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -445,6 +181,7 @@ mod tests {
             id: 7,
             request: Request::Write {
                 session: "term-1-a".into(),
+                flags: 0,
             },
         };
         write_frame(&mut wire, &envelope, b"\x1b[A\xff").unwrap();
@@ -465,6 +202,70 @@ mod tests {
         assert_eq!(decode::<Envelope>(&header).unwrap().request, Request::List);
         assert!(payload.is_empty());
         assert!(read_frame(&mut input).unwrap().is_none(), "a clean end");
+    }
+
+    #[test]
+    fn write_flags_and_client_role_round_trip_without_breaking_v4_defaults() {
+        let human = serde_json::to_value(Envelope {
+            id: 3,
+            request: Request::Write {
+                session: "term-1-a".into(),
+                flags: 0,
+            },
+        })
+        .unwrap();
+        assert_eq!(
+            human,
+            serde_json::json!({"id": 3, "op": "write", "session": "term-1-a"})
+        );
+        let auto = serde_json::to_value(Envelope {
+            id: 4,
+            request: Request::Write {
+                session: "term-1-a".into(),
+                flags: AUTOMATIC_INPUT,
+            },
+        })
+        .unwrap();
+        assert_eq!(
+            auto,
+            serde_json::json!({"id": 4, "op": "write", "session": "term-1-a", "flags": AUTOMATIC_INPUT})
+        );
+        let decoded: Envelope = serde_json::from_value(auto).unwrap();
+        assert_eq!(
+            decoded.request,
+            Request::Write {
+                session: "term-1-a".into(),
+                flags: AUTOMATIC_INPUT,
+            }
+        );
+
+        let peer = serde_json::to_value(Envelope {
+            id: 5,
+            request: Request::HelloPeer {
+                protocol: PROTOCOL,
+                build: "1.0.0".into(),
+                role: ClientRole::Observer,
+                min_protocol: None,
+                max_protocol: None,
+                capabilities: None,
+            },
+        })
+        .unwrap();
+        assert_eq!(
+            peer,
+            serde_json::json!({"id": 5, "op": "hello_peer", "protocol": PROTOCOL, "build": "1.0.0", "role": "observer"})
+        );
+        assert_eq!(
+            serde_json::from_value::<Envelope>(peer).unwrap().request,
+            Request::HelloPeer {
+                protocol: PROTOCOL,
+                build: "1.0.0".into(),
+                role: ClientRole::Observer,
+                min_protocol: None,
+                max_protocol: None,
+                capabilities: None,
+            }
+        );
     }
 
     /// The two frames another version must still understand.
@@ -498,6 +299,8 @@ mod tests {
                     build: "b".into(),
                     pid: 4,
                     sessions: 2,
+                    negotiated_protocol: None,
+                    granted_capabilities: None,
                 })
                 .unwrap(),
             ),
@@ -744,6 +547,7 @@ mod tests {
             child_launcher: None,
             child_title: None,
             token_hash_hex: None,
+            secret_env: Vec::new(),
             isolation: None,
         };
         let wire_none = serde_json::to_value(Envelope {
@@ -770,6 +574,7 @@ mod tests {
             child_launcher: None,
             child_title: None,
             token_hash_hex: None,
+            secret_env: Vec::new(),
             isolation: Some(IsolationSpawnSpec {
                 posture: IsolationPosture::Contained,
                 owner: SandboxOwner::WaylodeSeatbelt,

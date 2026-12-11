@@ -12,6 +12,7 @@
 
 pub mod client;
 pub mod compat_v4;
+pub mod connect;
 pub mod legacy;
 pub mod proto;
 mod receipts;
