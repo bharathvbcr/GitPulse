@@ -3,6 +3,7 @@ import { parseUnifiedDiff } from "./wordDiff";
 import {
   buildFilePatchForHunk,
   buildFilePatchFromLines,
+  buildFilePatchFromMaviHunk,
   parseHunkHeaderNumbers,
   serializeSelectivePatch,
 } from "./patchBuilder";
@@ -333,5 +334,38 @@ describe("serializeSelectivePatch (wire-format twin)", () => {
     expect(reverse).toBe(
       ["--- a/u.txt", "+++ b/u.txt", "@@ -1,2 +1,1 @@", " base", "-added by me"].join("\n") + "\n"
     );
+  });
+
+  it("converts a MaviHunk into a FilePatch with all additions/deletions selected", () => {
+    const patch = buildFilePatchFromMaviHunk("src/app.ts", {
+      oldStart: 10,
+      oldLines: 2,
+      newStart: 10,
+      newLines: 3,
+      lines: [" keep", "-oldVal", "+newVal", "+extra"],
+    });
+    expect(patch).not.toBeNull();
+    expect(patch!.old_path).toBe("src/app.ts");
+    expect(patch!.new_path).toBe("src/app.ts");
+    expect(patch!.hunks).toHaveLength(1);
+    expect(patch!.hunks[0].lines).toEqual([
+      { line_type: "Context", old_line_no: 10, new_line_no: 10, content: "keep", is_selected: false },
+      { line_type: "Deletion", old_line_no: 11, content: "oldVal", is_selected: true },
+      { line_type: "Addition", new_line_no: 11, content: "newVal", is_selected: true },
+      { line_type: "Addition", new_line_no: 12, content: "extra", is_selected: true },
+    ]);
+  });
+
+  it("marks old_path as /dev/null for whole-file creation MaviHunk", () => {
+    const patch = buildFilePatchFromMaviHunk("src/new.ts", {
+      oldStart: 0,
+      oldLines: 0,
+      newStart: 1,
+      newLines: 1,
+      lines: ["+export const ok = true;"],
+    });
+    expect(patch).not.toBeNull();
+    expect(patch!.old_path).toBe("/dev/null");
+    expect(patch!.new_path).toBe("src/new.ts");
   });
 });

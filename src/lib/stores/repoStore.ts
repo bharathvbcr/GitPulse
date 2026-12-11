@@ -852,6 +852,13 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         );
       }
     },
+    discardSelectivePatch: async (filePatch: FilePatch, target?: MutationTarget | null) =>
+      runMutating(
+        "discard-patch",
+        filePatch.new_path !== "/dev/null" ? filePatch.new_path : filePatch.old_path,
+        (path) => invokeFn("cmd_discard_selective_patch", { repoPath: path, filePatch }),
+        { target, ...WORKTREE_ONLY },
+      ),
     stageAll: () => runStageBatch("stage"),
     unstageAll: () => runStageBatch("unstage"),
     discardChanges: async (filePath: string, target?: MutationTarget | null) =>

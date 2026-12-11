@@ -7,6 +7,7 @@ import MaviRail from "./MaviRail.svelte";
 import type { ThreadState, ToolItem } from "../../mavi/types";
 import { fallbackHostPlatform, type HostOS } from "../../platform";
 import { resetHostPlatformForTests } from "../../stores/platformStore";
+import { reviewCommentsStore } from "../../diff/reviewComments";
 
 describe("MaviApproval keyboard triage", () => {
   const sampleTool: ToolItem = {
@@ -151,5 +152,135 @@ describe("MaviChanges cross-worktree actions", () => {
     expect(source).toContain("let canOpen = $derived(Boolean(root));");
     expect(source).not.toContain("root === $currentRepoPath");
     expect(source).toContain("openInPreferredEditor(root, change.path, { line })");
+  });
+
+  it("renders interactive hunks, Revert hunk, Discard file, and ReviewCommentsDrawer for applied edits", () => {
+    const scopeKey = "mavi:thread-review-1";
+    reviewCommentsStore.add({
+      scopeKey,
+      filePath: "src/app.ts",
+      startLine: 12,
+      endLine: 12,
+      side: "new",
+      snippet: "+const a = 2;",
+      note: "Prefer a named constant",
+    });
+    try {
+      const thread: ThreadState = {
+        items: [
+          {
+            kind: "tool",
+            id: "t-applied",
+            turn: 1,
+            name: "Edit",
+            input: { file_path: "/repo/src/app.ts", old_string: "const a = 1;", new_string: "const a = 2;" },
+            partialInput: "",
+            status: "ok",
+            result: "",
+            patch: [
+              {
+                oldStart: 12,
+                oldLines: 1,
+                newStart: 12,
+                newLines: 1,
+                lines: ["-const a = 1;", "+const a = 2;"],
+              },
+            ],
+            parentId: null,
+            approval: null,
+            background: false,
+            startedAt: null,
+          },
+        ],
+        turn: 1,
+        conversationId: null,
+        model: null,
+        permissionMode: null,
+        cwd: "/repo",
+        agentVersion: null,
+        activity: null,
+        costUsd: 0,
+        backgroundTasks: [],
+        lineAt: null,
+        turnFiles: {},
+        stderr: [],
+        ended: null,
+        lastSeq: 1,
+      };
+
+      const { body } = render(MaviChanges, {
+        props: {
+          thread,
+          root: "/repo",
+          sessionId: "sess-1",
+          threadKey: "thread-review-1",
+          focus: "src/app.ts",
+          onHide: () => {},
+        },
+      });
+
+      expect(body).toContain('data-testid="interactive-diff-hunks"');
+      expect(body).toContain('data-readonly="false"');
+      expect(body).toContain('data-testid="mavi-revert-hunk"');
+      expect(body).toContain('data-testid="mavi-copy-hunk"');
+      expect(body).toContain('data-testid="mavi-change-discard-file"');
+      expect(body).toContain('data-testid="mavi-review-comments-drawer"');
+      expect(body).toContain("Prefer a named constant");
+      expect(body).toContain("Send 1 comment to thread");
+    } finally {
+      reviewCommentsStore.clearScope(scopeKey);
+    }
+  });
+
+  it("renders proposed edits (fromInput) in read-only mode without Revert hunk or Discard file", () => {
+    const thread: ThreadState = {
+      items: [
+        {
+          kind: "tool",
+          id: "t-proposed",
+          turn: 1,
+          name: "Edit",
+          input: { file_path: "/repo/src/proposed.ts", old_string: "old", new_string: "new" },
+          partialInput: "",
+          status: "running",
+          result: "",
+          patch: null,
+          parentId: null,
+          approval: { requestId: "req-1", state: "open", reason: null },
+          background: false,
+          startedAt: null,
+        },
+      ],
+      turn: 1,
+      conversationId: null,
+      model: null,
+      permissionMode: null,
+      cwd: "/repo",
+      agentVersion: null,
+      activity: null,
+      costUsd: 0,
+      backgroundTasks: [],
+      lineAt: null,
+      turnFiles: {},
+      stderr: [],
+      ended: null,
+      lastSeq: 1,
+    };
+
+    const { body } = render(MaviChanges, {
+      props: {
+        thread,
+        root: "/repo",
+        sessionId: "sess-1",
+        threadKey: "thread-proposed",
+        focus: "src/proposed.ts",
+        onHide: () => {},
+      },
+    });
+
+    expect(body).toContain('data-testid="interactive-diff-hunks"');
+    expect(body).toContain('data-readonly="true"');
+    expect(body).not.toContain('data-testid="mavi-revert-hunk"');
+    expect(body).not.toContain('data-testid="mavi-change-discard-file"');
   });
 });
