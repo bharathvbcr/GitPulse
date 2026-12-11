@@ -323,6 +323,7 @@ fn server_document(name: &str) -> Result<Value, ReadError> {
                                 | "waylode_worktree_commit"
                                 | "waylode_land_proposals"
                                 | "waylode_stack_restack"
+                                | "waylode_checkpoint_record"
                                 | "waylode_checkpoint_restore"
                         )
                     })
@@ -1069,6 +1070,7 @@ mod tests {
                 "waylode_land_proposals",
                 "waylode_stack_restack",
                 "waylode_checkpoint_restore",
+                "waylode_checkpoint_record",
                 "waylode_worktree_commit",
                 "waylode_awake_session"
             ])

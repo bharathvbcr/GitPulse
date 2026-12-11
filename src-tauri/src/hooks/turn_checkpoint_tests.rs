@@ -30,7 +30,7 @@ fn probe() -> (
     Arc<AtomicBool>,
     impl FnOnce(
             PathBuf,
-            crate::desktop::instance::Request,
+            crate::checkpoint_daemon::TurnCheckpointRequest,
             Duration,
         ) -> Result<serde_json::Value, String>
         + Send
@@ -40,10 +40,7 @@ fn probe() -> (
     let flag = reached.clone();
     (reached, move |_dir, request, _deadline| {
         flag.store(true, Ordering::SeqCst);
-        assert!(matches!(
-            request,
-            crate::desktop::instance::Request::RecordTurnCheckpoint { .. }
-        ));
+        assert!(matches!(request.event.as_str(), "turn_start" | "turn_end"));
         Ok(serde_json::json!({"outcome": "captured"}))
     })
 }
@@ -125,7 +122,7 @@ fn an_owner_that_does_not_know_the_request_reads_as_not_captured() {
     );
     assert_eq!(
         outcome,
-        Outcome::NotCaptured("not captured: app does not support checkpoints".into())
+        Outcome::NotCaptured("not captured: daemon does not support checkpoints".into())
     );
 }
 
@@ -162,14 +159,12 @@ fn the_label_is_one_redacted_bounded_line() {
 
 const SESSION: &str = "8a2f4b10-3c9e-4d12-8b77-112233445566";
 
-/// A repository with one commit, an app owning a temporary profile that
-/// answers turn checkpoints, and the settings file saying `enabled`.
+/// A repository with one commit, an in-process checkpoint daemon owning the
+/// temporary profile directory, and the settings file saying `enabled`.
 struct Wired {
     _env: crate::test_support::env::EnvBinding<'static>,
     _home: tempfile::TempDir,
-    _profile: tempfile::TempDir,
-    _owner: crate::desktop::instance::Primary,
-    _registered: Box<dyn std::any::Any>,
+    _daemon: crate::checkpoint_daemon::server::InProcessDaemon,
     _repo_dir: tempfile::TempDir,
     repo: PathBuf,
 }
@@ -212,30 +207,20 @@ fn wired(enabled: bool, trusted: bool) -> Wired {
     if trusted {
         crate::test_support::trust_repo(&repo);
     }
-    let profile = tempfile::tempdir().unwrap();
+    let profile = crate::tool_config::default_config_dir().expect("temp config dir");
+    std::fs::create_dir_all(&profile).unwrap();
     std::fs::write(
-        profile.path().join("tools.json"),
+        profile.join("tools.json"),
         format!(r#"{{"version":1,"turn_checkpoints":{{"enabled":{enabled}}}}}"#),
     )
     .unwrap();
-    let crate::desktop::instance::Claim::Primary(owner) =
-        crate::desktop::instance::claim(profile.path(), Duration::from_secs(2))
-    else {
-        panic!("expected to own the mailbox");
-    };
-    // The app's own setting read is injected: this fixture's `tools.json` is
-    // the hook's, and the developer's real one must not be consulted.
-    owner.attach_turn_checkpointer(std::sync::Arc::new(|request| {
-        crate::engine::turn_checkpoint::serve_turn_checkpoint_with(request, &|| true)
-    }));
-    let registered: Box<dyn std::any::Any> =
-        Box::new(super::super::test_apps::register(&repo, profile.path()));
+    let cfg = crate::checkpoint_daemon::server::ServeConfig::new(profile);
+    let daemon = crate::checkpoint_daemon::server::spawn_in_process(cfg)
+        .expect("in-process checkpoint daemon starts");
     Wired {
         _env: env,
         _home: home,
-        _profile: profile,
-        _owner: owner,
-        _registered: registered,
+        _daemon: daemon,
         _repo_dir: repo_dir,
         repo,
     }
@@ -368,4 +353,77 @@ fn a_disabled_setting_or_an_untrusted_repository_leaves_no_ref_and_no_ledger_row
         );
         assert_eq!(w.ledger_rows(), 0);
     }
+}
+
+#[test]
+fn antigravity_pre_invocation_step_one_captures_turn_start_but_continuations_and_later_steps_do_not(
+) {
+    let w = wired(true, true);
+    std::fs::write(w.repo.join("ag.txt"), "step1\n").unwrap();
+
+    // Continuation PreInvocation (peer-inbox loop) is NOT a fresh turn start.
+    let cont = HookInput {
+        host: super::super::HostKind::Antigravity,
+        invocation_num: Some(1),
+        continuation_active: true,
+        ..w.input("PreInvocation")
+    };
+    let _ = super::super::run_peer_inbox(&cont);
+    assert!(w.checkpoints().is_empty(), "continuation must not capture");
+
+    // Step 2 inside the same turn is NOT a turn start.
+    let step2 = HookInput {
+        host: super::super::HostKind::Antigravity,
+        invocation_num: Some(2),
+        continuation_active: false,
+        ..w.input("PreInvocation")
+    };
+    let _ = super::super::run_peer_inbox(&step2);
+    assert!(w.checkpoints().is_empty(), "step 2 must not capture");
+
+    // Fresh invocation 1 captures turn_start.
+    let step1 = HookInput {
+        host: super::super::HostKind::Antigravity,
+        invocation_num: Some(1),
+        continuation_active: false,
+        ..w.input("PreInvocation")
+    };
+    let _ = super::super::run_peer_inbox(&step1);
+    let taken = w.checkpoints();
+    assert_eq!(taken.len(), 1, "{taken:?}");
+    assert_eq!(taken[0].event.as_deref(), Some("turn_start"));
+}
+
+#[test]
+fn cursor_before_submit_prompt_and_stop_capture_turn_boundaries() {
+    let w = wired(true, true);
+    std::fs::write(w.repo.join("cursor.txt"), "before\n").unwrap();
+
+    let start = HookInput::from_value(&serde_json::json!({
+        "conversation_id": SESSION,
+        "hook_event_name": "beforeSubmitPrompt",
+        "cursor_version": "2.0.0",
+        "workspace_roots": [w.repo.to_string_lossy()],
+    }));
+    assert_eq!(start.host, super::super::HostKind::Cursor);
+    let out = super::super::run_turn_checkpoint(&start);
+    assert!(out.is_silent());
+    let taken = w.checkpoints();
+    assert_eq!(taken.len(), 1, "{taken:?}");
+    assert_eq!(taken[0].event.as_deref(), Some("turn_start"));
+
+    // Modify worktree so turn_end is distinct from turn_start.
+    std::fs::write(w.repo.join("cursor.txt"), "after\n").unwrap();
+    let stop = HookInput::from_value(&serde_json::json!({
+        "conversation_id": SESSION,
+        "hook_event_name": "stop",
+        "cursor_version": "2.0.0",
+        "workspace_roots": [w.repo.to_string_lossy()],
+        "last_assistant_message": "cursor turn complete",
+    }));
+    let out = super::super::run_turn_checkpoint(&stop);
+    assert!(out.is_silent());
+    let taken = w.checkpoints();
+    assert_eq!(taken.len(), 2, "{taken:?}");
+    assert!(taken.iter().any(|c| c.event.as_deref() == Some("turn_end")));
 }

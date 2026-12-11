@@ -21,6 +21,7 @@ pub mod alerts;
 pub mod analyzer;
 pub mod browser;
 pub mod campaigns;
+pub mod checkpoint_daemon;
 pub mod ci_local;
 pub mod codeintel;
 #[cfg(feature = "gui")]

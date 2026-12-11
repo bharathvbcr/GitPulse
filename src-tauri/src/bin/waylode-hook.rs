@@ -53,6 +53,18 @@ fn main() {
     if let Some(code) = hooks::lease_wrapper::maybe_run() {
         std::process::exit(code);
     }
+    // The standalone checkpoint daemon is a long-running user-scoped process
+    // with its own idle timer and signal handling; dispatch it before the 8 s
+    // hook deadline is armed.
+    if std::env::args().nth(1).as_deref() == Some(waylode_lib::checkpoint_daemon::cli::SUBCOMMAND) {
+        let daemon_args: Vec<String> = std::env::args().skip(2).collect();
+        let code = waylode_lib::checkpoint_daemon::cli::run(&daemon_args);
+        let sweep = waylode_lib::procguard::reap_all(waylode_lib::procguard::CHILD_GRACE);
+        if !sweep.is_complete() {
+            log::warn!(target: "checkpoint_daemon", "{}", sweep.describe());
+        }
+        waylode_lib::procguard::exit(code);
+    }
     // The one deadline for the whole process starts here, before anything that
     // can block, so every later wait is cut to what the host's timeout leaves.
     hooks::start_deadline();
