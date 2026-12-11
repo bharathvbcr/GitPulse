@@ -51,7 +51,7 @@ describe("IssueTaskActions is the issue block's task wiring, not a second list",
   });
 
   it("reports an issue through the gated store action and shows the verdict", () => {
-    expect(source).toContain("repoStore.reportIssue(title, issueBody, labels)");
+    expect(source).toContain("repoStore.reportIssue(title, issueBody, labels, undefined, remoteName)");
     expect(source).toContain("verdictLabel(outcome.policy)");
     expect(source).toContain("onReported();");
     expect(source).toContain("disabled={!issueTitle.trim() || working}");

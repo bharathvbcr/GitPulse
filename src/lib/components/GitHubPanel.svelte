@@ -162,23 +162,18 @@
     return !!host && host.toLowerCase() !== "github.com";
   }
 
-  $effect(() => {
+  function onRemoteMenuPointerDown(event: MouseEvent) {
     if (!remoteMenuOpen) return;
-    const onPointerDown = (event: MouseEvent) => {
-      if (remoteMenuEl && !remoteMenuEl.contains(event.target as Node)) {
-        remoteMenuOpen = false;
-      }
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") remoteMenuOpen = false;
-    };
-    document.addEventListener("mousedown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("mousedown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  });
+    if (remoteMenuEl && !remoteMenuEl.contains(event.target as Node)) {
+      remoteMenuOpen = false;
+    }
+  }
+
+  function onRemoteMenuKeyDown(event: KeyboardEvent) {
+    if (remoteMenuOpen && event.key === "Escape") {
+      remoteMenuOpen = false;
+    }
+  }
 
   /**
    * Runs from the live poll, superseding the ones the full context carried.
@@ -1024,6 +1019,8 @@
     }
   }
 </script>
+
+<svelte:window onmousedown={onRemoteMenuPointerDown} onkeydown={onRemoteMenuKeyDown} />
 
 <div class="flex-1 flex flex-col bg-background h-full text-xs font-sans">
   <PageHeader title="Remote">
