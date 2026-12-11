@@ -2870,6 +2870,87 @@
     ],
     "type": "object"
   },
+  "waylode_shadow_mirror_clusters": {
+    "additionalProperties": false,
+    "properties": {
+      "min_shared_commits": {
+        "description": "Minimum shared per-commit patch-ids required for tier-3 shared_commit_set clusters (default 1, max 128)",
+        "maximum": 128,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
+  "waylode_shadow_mirror_dedup_plan": {
+    "additionalProperties": false,
+    "properties": {
+      "min_shared_commits": {
+        "description": "Minimum shared per-commit patch-ids required for tier-3 shared_commit_set clusters (default 1, max 128)",
+        "maximum": 128,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
+  "waylode_shadow_mirror_sync": {
+    "additionalProperties": false,
+    "properties": {
+      "max_cache_mb": {
+        "description": "Maximum disk-space budget in MiB for the shadow mirror cache (default 512, max 16384)",
+        "maximum": 16384,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "max_prs": {
+        "description": "Maximum pull request refs to mirror in this sync pass (default 2000, max 10000)",
+        "maximum": 10000,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "remote_name": {
+        "description": "Git remote name to fetch PR refs from (default origin) (at most 128 characters)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "target_branch": {
+        "description": "Target base branch to diff and merge-tree against (default primary HEAD branch or main) (at most 256 characters)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
   "waylode_stack_info": {
     "additionalProperties": false,
     "properties": {

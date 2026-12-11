@@ -648,6 +648,43 @@ tool_args! {
 }
 
 tool_args! {
+    struct ShadowMirrorSyncArgs {
+        repo_path: String = repo_spec(),
+        remote_name: Option<String> = Spec::chars(
+            "Git remote name to fetch PR refs from (default origin)",
+            1,
+            128,
+        ),
+        target_branch: Option<String> = Spec::chars(
+            "Target base branch to diff and merge-tree against (default primary HEAD branch or main)",
+            1,
+            256,
+        ),
+        max_prs: Option<u32> = Spec::int(
+            "Maximum pull request refs to mirror in this sync pass (default 2000, max 10000)",
+            1,
+            10_000,
+        ),
+        max_cache_mb: Option<u32> = Spec::int(
+            "Maximum disk-space budget in MiB for the shadow mirror cache (default 512, max 16384)",
+            1,
+            16_384,
+        ),
+    }
+}
+
+tool_args! {
+    struct ShadowMirrorClustersArgs {
+        repo_path: String = repo_spec(),
+        min_shared_commits: Option<u32> = Spec::int(
+            "Minimum shared per-commit patch-ids required for tier-3 shared_commit_set clusters (default 1, max 128)",
+            1,
+            128,
+        ),
+    }
+}
+
+tool_args! {
     struct SessionsArgs {
         repo_path: String = repo_spec(),
         limit: Option<u32> = Spec::int(
@@ -3114,6 +3151,78 @@ fn build_tools() -> Vec<Value> {
                     "worktrees", "pairs_total", "pairs_checked", "same_head_pairs", "clean",
                     "conflict", "unknown", "truncated", "items",
                 ],
+            ),
+        ),
+        tool(
+            "waylode_shadow_mirror_sync",
+            "Sync isolated shadow bare PR mirror",
+            "Syncs forge pull request refs (`refs/pull/*/head`, `refs/merge-requests/*/head`, or `refs/pull-requests/*/from`) in bounded batches into an isolated local shadow bare mirror under Waylode's cache directory backed by Git alternates, and indexes canonical `patch-id --stable`, per-commit patch-id sets, and quarantined `merge-tree --write-tree` hashes into SQLite WAL. Writes zero refs or objects inside the primary repository `.git` directory, refuses partial clones, and auto-recovers if primary GC/repacking invalidates alternates.",
+            ShadowMirrorSyncArgs::properties(),
+            &ShadowMirrorSyncArgs::required(),
+            ok_error_output(
+                json!({
+                    "repo_path": { "type": "string" },
+                    "mirror_path": { "type": "string" },
+                    "forge_kind": { "type": "string" },
+                    "remote_name": { "type": "string" },
+                    "target_branch": { "type": "string" },
+                    "target_oid": { "type": "string" },
+                    "fetched_refs": { "type": "integer" },
+                    "indexed_prs": { "type": "integer" },
+                    "skipped_unchanged_prs": { "type": "integer" },
+                    "pruned_refs": { "type": "integer" },
+                    "recovered_from_gc": { "type": "boolean" },
+                    "rebuilt_count": { "type": "integer" },
+                    "disk_usage_bytes": { "type": "integer" },
+                    "max_cache_bytes": { "type": "integer" },
+                    "truncated": { "type": "boolean" },
+                    "errors": { "type": "array", "items": { "type": "string" } }
+                }),
+                &[],
+            ),
+        ),
+        tool(
+            "waylode_shadow_mirror_clusters",
+            "Inspect offline PR duplicate clusters",
+            "Queries tiered semantic duplicate pull request clusters (`exact_patch_id`, `identical_merged_tree`, `shared_commit_set`) offline from the repository's shadow mirror SQLite WAL index. Never spawns remote CLI calls or touches primary repository locks.",
+            ShadowMirrorClustersArgs::properties(),
+            &ShadowMirrorClustersArgs::required(),
+            ok_error_output(
+                json!({
+                    "repo_path": { "type": "string" },
+                    "mirror_path": { "type": "string" },
+                    "target_branch": { "type": "string" },
+                    "target_oid": { "type": "string" },
+                    "indexed_pr_count": { "type": "integer" },
+                    "cluster_count": { "type": "integer" },
+                    "exact_patch_id_clusters": { "type": "integer" },
+                    "identical_merged_tree_clusters": { "type": "integer" },
+                    "shared_commit_set_clusters": { "type": "integer" },
+                    "disk_usage_bytes": { "type": "integer" },
+                    "clusters": { "type": "array", "items": { "type": "object" } }
+                }),
+                &[],
+            ),
+        ),
+        tool(
+            "waylode_shadow_mirror_dedup_plan",
+            "Export dry-run PR deduplication plan",
+            "Exports a strictly dry-run pull request deduplication plan (`dry_run: true`, `requires_human_approval: true`, `remote_mutations_executed: 0`) from the offline shadow mirror index for explicit human review. Never closes, edits, or merges remote pull requests.",
+            ShadowMirrorClustersArgs::properties(),
+            &ShadowMirrorClustersArgs::required(),
+            ok_error_output(
+                json!({
+                    "repo_path": { "type": "string" },
+                    "target_branch": { "type": "string" },
+                    "target_oid": { "type": "string" },
+                    "dry_run": { "type": "boolean" },
+                    "requires_human_approval": { "type": "boolean" },
+                    "remote_mutations_executed": { "type": "integer" },
+                    "total_clusters": { "type": "integer" },
+                    "total_candidate_duplicates": { "type": "integer" },
+                    "actions": { "type": "array", "items": { "type": "object" } }
+                }),
+                &[],
             ),
         ),
         tool(
@@ -5773,6 +5882,68 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     retry,
                 )
             }))
+        }
+        "waylode_shadow_mirror_sync" => {
+            let a: ShadowMirrorSyncArgs = parse(name, arguments)?;
+            let max_cache_bytes = a.max_cache_mb.map(|mb| u64::from(mb) * 1024 * 1024);
+            let options = crate::engine::shadow_mirror::ShadowMirrorSyncOptions {
+                remote_name: a.remote_name,
+                target_branch: a.target_branch,
+                max_prs: a.max_prs,
+                max_cache_bytes,
+                forge_kind: None,
+            };
+            Ok(
+                match crate::engine::shadow_mirror::sync_shadow_mirror(&a.repo_path, options) {
+                    Ok(report) => {
+                        let mut val = json!(report);
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert("ok".into(), json!(true));
+                            obj.insert("error".into(), json!(""));
+                        }
+                        val
+                    }
+                    Err(err) => json!({ "ok": false, "error": err.message() }),
+                },
+            )
+        }
+        "waylode_shadow_mirror_clusters" => {
+            let a: ShadowMirrorClustersArgs = parse(name, arguments)?;
+            Ok(
+                match crate::engine::shadow_mirror::query_shadow_mirror_clusters(
+                    &a.repo_path,
+                    a.min_shared_commits,
+                ) {
+                    Ok(report) => {
+                        let mut val = json!(report);
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert("ok".into(), json!(true));
+                            obj.insert("error".into(), json!(""));
+                        }
+                        val
+                    }
+                    Err(err) => json!({ "ok": false, "error": err.message() }),
+                },
+            )
+        }
+        "waylode_shadow_mirror_dedup_plan" => {
+            let a: ShadowMirrorClustersArgs = parse(name, arguments)?;
+            Ok(
+                match crate::engine::shadow_mirror::export_shadow_mirror_dedup_plan(
+                    &a.repo_path,
+                    a.min_shared_commits,
+                ) {
+                    Ok(plan) => {
+                        let mut val = json!(plan);
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert("ok".into(), json!(true));
+                            obj.insert("error".into(), json!(""));
+                        }
+                        val
+                    }
+                    Err(err) => json!({ "ok": false, "error": err.message() }),
+                },
+            )
         }
         "waylode_change_context" => {
             let a: ChangeContextArgs = parse(name, arguments)?;
@@ -10628,6 +10799,18 @@ mod tests {
         (
             "waylode_merge_conflicts",
             "no two fixture worktrees sit on different commits, so there are no pairs",
+        ),
+        (
+            "waylode_shadow_mirror_sync",
+            "fixture repositories have no configured forge remote with PR refs",
+        ),
+        (
+            "waylode_shadow_mirror_clusters",
+            "fixture repositories have no synced shadow mirror index yet",
+        ),
+        (
+            "waylode_shadow_mirror_dedup_plan",
+            "fixture repositories have no synced shadow mirror index yet",
         ),
         (
             "waylode_ledger_events",
@@ -15615,6 +15798,9 @@ mod tests {
             ("waylode_active_changes", ActiveChangesArgs),
             ("waylode_collision_risk", CollisionRiskArgs),
             ("waylode_merge_conflicts", RepoArgs),
+            ("waylode_shadow_mirror_sync", ShadowMirrorSyncArgs),
+            ("waylode_shadow_mirror_clusters", ShadowMirrorClustersArgs),
+            ("waylode_shadow_mirror_dedup_plan", ShadowMirrorClustersArgs),
             ("waylode_change_context", ChangeContextArgs),
             ("waylode_ledger_events", LedgerEventsArgs),
             ("waylode_turn_checkpoints", TurnCheckpointsArgs),
@@ -15769,6 +15955,9 @@ mod tests {
                 ("waylode_active_changes", ActiveChangesArgs),
                 ("waylode_collision_risk", CollisionRiskArgs),
                 ("waylode_merge_conflicts", RepoArgs),
+                ("waylode_shadow_mirror_sync", ShadowMirrorSyncArgs),
+                ("waylode_shadow_mirror_clusters", ShadowMirrorClustersArgs),
+                ("waylode_shadow_mirror_dedup_plan", ShadowMirrorClustersArgs),
                 ("waylode_change_context", ChangeContextArgs),
                 ("waylode_ledger_events", LedgerEventsArgs),
                 ("waylode_turn_checkpoints", TurnCheckpointsArgs),

@@ -494,3 +494,59 @@ pub async fn cmd_ci_local(
     })
     .await
 }
+
+/// Syncs forge pull request refs into an isolated local shadow bare mirror
+/// backed by Git alternates and indexes multi-signal equivalence fingerprints
+/// in SQLite WAL without writing any refs or objects into the primary repository.
+#[tauri::command(async)]
+pub async fn cmd_shadow_mirror_sync(
+    repo_path: String,
+    remote_name: Option<String>,
+    target_branch: Option<String>,
+    max_prs: Option<u32>,
+    max_cache_bytes: Option<u64>,
+) -> Result<crate::engine::shadow_mirror::ShadowMirrorSyncReport, IpcError> {
+    off_thread(move || {
+        crate::engine::shadow_mirror::sync_shadow_mirror(
+            &repo_path,
+            crate::engine::shadow_mirror::ShadowMirrorSyncOptions {
+                remote_name,
+                target_branch,
+                max_prs,
+                max_cache_bytes,
+                forge_kind: None,
+            },
+        )
+    })
+    .await
+}
+
+/// Queries tiered semantic duplicate pull request clusters offline from the
+/// repository's shadow mirror SQLite WAL index without spawning remote CLI
+/// calls or touching primary repository locks.
+#[tauri::command(async)]
+pub async fn cmd_shadow_mirror_clusters(
+    repo_path: String,
+    min_shared_commits: Option<u32>,
+) -> Result<crate::engine::shadow_mirror::ShadowMirrorClusterReport, IpcError> {
+    off_thread(move || {
+        crate::engine::shadow_mirror::query_shadow_mirror_clusters(&repo_path, min_shared_commits)
+    })
+    .await
+}
+
+/// Exports a strictly dry-run deduplication plan for explicit human approval
+/// from the offline shadow mirror index. Executes zero remote mutations.
+#[tauri::command(async)]
+pub async fn cmd_shadow_mirror_dedup_plan(
+    repo_path: String,
+    min_shared_commits: Option<u32>,
+) -> Result<crate::engine::shadow_mirror::ShadowMirrorDedupPlan, IpcError> {
+    off_thread(move || {
+        crate::engine::shadow_mirror::export_shadow_mirror_dedup_plan(
+            &repo_path,
+            min_shared_commits,
+        )
+    })
+    .await
+}
