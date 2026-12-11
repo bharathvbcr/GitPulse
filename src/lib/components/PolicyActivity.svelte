@@ -485,7 +485,7 @@
         {/if}
 
         <!-- Read-only active org policy bundle summary & rule viewer -->
-        <div class="rounded-xl border border-edge/60 bg-background/60 p-3 space-y-2" data-testid="policy-active-org-bundle">
+        <div class="rounded-xl border border-edge/65 bg-background/60 p-3 space-y-2" data-testid="policy-active-org-bundle">
           <div class="flex items-center justify-between gap-2 flex-wrap">
             <div class="flex items-center gap-1.5">
               <ShieldCheck size={12} class="text-accent shrink-0" />
@@ -524,7 +524,7 @@
               </button>
 
               {#if orgBundleRulesOpen}
-                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1 text-micro" data-testid="policy-org-bundle-rules-viewer">
+                <div class="grid grid-cols-1 @md:grid-cols-2 gap-2 pt-1 text-micro" data-testid="policy-org-bundle-rules-viewer">
                   <div class="rounded-lg bg-surface p-2 space-y-1">
                     <div class="font-medium text-textMuted">Allowed commands ({activeOrgBundle.allowed_commands_count})</div>
                     {#if activeOrgBundle.allowed_commands.length === 0}

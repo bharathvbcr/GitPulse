@@ -92,10 +92,6 @@ const NO_TS_MIRROR = new Map<string, string>([
     "the host-configured sandbox `wayloded` hands to `codex app-server` over JSON-RPC stdio; no IPC command carries it",
   ],
   [
-    "RemoteApprovalPolicy",
-    "read from `remote-control.json` by `wayloded` and the approval path; no IPC command carries it and the frontend never branches on it",
-  ],
-  [
     "KeychainStatus",
     "internally tagged enum, not a unit enum; reported by the remote-control config code so `wayloded --relay` never hangs on a locked Keychain; no IPC command carries it and the frontend never reads it",
   ],
