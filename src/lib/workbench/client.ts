@@ -885,6 +885,80 @@ export async function listRepositories(cursor?: string): Promise<Page<Repository
 export async function listWorkspaces(cursor?: string): Promise<Page<WorkspaceCard>> { return page(await request("workspaces.list", { limit: NAVIGATOR_PAGE_SIZE, include_archived: true, ...(cursor ? { cursor } : {}) }), workspaceCard); }
 export async function getWorkspace(id: string): Promise<Workspace> { return record(await request("workspaces.get", { id }), workspace); }
 export async function getTask(id: string): Promise<Task> { return record(await request("items.get", { id }), task); }
+export interface BoardEvent {
+  sequence: number;
+  kind: string;
+  entity_id: string;
+  revision: number;
+  at: number;
+  payload: unknown;
+}
+export interface SeriesPage<T> {
+  items: T[];
+  total: number;
+  total_exact: boolean;
+  shown: number;
+  next_cursor: number;
+  has_more: boolean;
+}
+export interface BoardEventsPage extends SeriesPage<BoardEvent> {
+  latest_sequence: number;
+}
+export interface TaskHistoryParams {
+  limit?: number;
+  newest_first?: boolean;
+  after_revision?: number;
+  before_revision?: number;
+}
+export interface BoardEventsParams {
+  limit?: number;
+  after?: number;
+}
+function boardEvent(value: unknown): BoardEvent {
+  const raw = object(value);
+  return {
+    sequence: integer(raw.sequence),
+    kind: text(raw.kind),
+    entity_id: text(raw.entity_id),
+    revision: integer(raw.revision),
+    at: integer(raw.at),
+    payload: raw.payload ?? null,
+  };
+}
+function seriesPage<T>(value: unknown, decode: (entry: unknown) => T): SeriesPage<T> {
+  const raw = object(value);
+  if (raw.ok !== true || !Array.isArray(raw.items)) return invalid();
+  return {
+    items: raw.items.map(decode),
+    total: integer(raw.total),
+    total_exact: raw.total_exact === undefined ? true : boolean(raw.total_exact),
+    shown: integer(raw.shown),
+    next_cursor: integer(raw.next_cursor),
+    has_more: boolean(raw.has_more),
+  };
+}
+export async function getTaskHistory(
+  id: string,
+  params: TaskHistoryParams = {},
+): Promise<SeriesPage<Task>> {
+  const input: Record<string, unknown> = { id };
+  if (params.limit !== undefined) input.limit = params.limit;
+  if (params.newest_first !== undefined) input.newest_first = params.newest_first;
+  if (params.after_revision !== undefined) input.after_revision = params.after_revision;
+  if (params.before_revision !== undefined) input.before_revision = params.before_revision;
+  const result = seriesPage(await request("items.history", input), task);
+  return result.items.every((item) => item.id === id) ? result : invalid();
+}
+export async function listBoardEvents(
+  params: BoardEventsParams = {},
+): Promise<BoardEventsPage> {
+  const input: Record<string, unknown> = {};
+  if (params.limit !== undefined) input.limit = params.limit;
+  if (params.after !== undefined) input.after = params.after;
+  const raw = object(await request("events.list", input));
+  const base = seriesPage(raw, boardEvent);
+  return { ...base, latest_sequence: integer(raw.latest_sequence) };
+}
 export async function getTaskBrief(id: string, expectedRevision: number): Promise<TaskBrief> {
   const brief = record(await request("items.brief.get", { id, expected_revision: expectedRevision }), taskBrief);
   if (brief.id !== id || brief.revision !== expectedRevision) return invalid();

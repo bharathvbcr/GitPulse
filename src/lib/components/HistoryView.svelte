@@ -48,9 +48,12 @@
     loadReflog,
     /** The Suspects list's loader, same contract: stable identity or LazyView remounts. */
     loadSuspects,
+    /** The Audit timeline's loader, same contract: stable identity or LazyView remounts. */
+    loadAudit,
   }: {
     loadReflog: ViewLoader;
     loadSuspects: ViewLoader;
+    loadAudit: ViewLoader;
   } = $props();
 
   const section = $derived(activeSectionFor("history", $repoStore.viewSections));
@@ -71,6 +74,7 @@
   providePageSearchScope("history:diff");
   $effect(() => {
     if (asksSuspects) return;
+    if (section === "audit") return;
     return registerPageSearch("history:graph", {
       kind: "filter",
       label: "Filter commits",
@@ -90,6 +94,7 @@
   $effect(() =>
     registerStandingFilter("history", () => {
       if (asksSuspects) return null;
+      if (section === "audit") return null;
       const { searchQuery, selectedBranch } = $filterStore;
       if (!searchQuery && !selectedBranch) return null;
       const parts = [searchQuery && `“${searchQuery}”`, selectedBranch].filter(Boolean).join(" · ");
@@ -119,6 +124,8 @@
          re-hydrate its virtual window from scratch. -->
     {#if section === "diff"}
       <DiffViewer />
+    {:else if section === "audit"}
+      <LazyView load={loadAudit} name="the audit timeline" />
     {:else}
       <div class="flex-1 flex flex-col min-h-0">
         <!-- What this graph is NOT drawing, above the graph it is about.

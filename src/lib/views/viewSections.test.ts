@@ -20,7 +20,7 @@ describe("view sections", () => {
     // folded into Graph as its "HEAD moves" list (views/historyList.ts), and
     // Suspects — the history read backwards, from a symptom to its causes —
     // followed as Graph's third list, so neither is a section any more.
-    expect(sectionsFor("history").map((s) => s.id)).toEqual(["graph", "diff"]);
+    expect(sectionsFor("history").map((s) => s.id)).toEqual(["graph", "diff", "audit"]);
   });
 
   it("lands a remembered Suspects section on Graph", () => {

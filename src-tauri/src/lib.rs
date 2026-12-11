@@ -988,6 +988,7 @@ pub fn run() {
             cmd_grants_view,
             cmd_provenance_freshness,
             cmd_provenance_freshness_batch,
+            cmd_audit_timeline,
             cmd_local_scan,
             cmd_codeintel_status,
             cmd_codeintel_search,

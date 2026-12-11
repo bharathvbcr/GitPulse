@@ -1,4 +1,5 @@
 pub mod agent_bus;
+pub mod audit;
 pub mod best_of_n;
 pub mod budget;
 pub mod campaign_formal;

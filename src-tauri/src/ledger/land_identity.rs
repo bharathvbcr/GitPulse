@@ -42,6 +42,268 @@ pub struct LandIdentityMatch {
     pub recorded_at: String,
 }
 
+/// One persisted row from `land_identities`, enriched with active revert detection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LandIdentityRecord {
+    pub id: i64,
+    pub target_ref: String,
+    pub source_oid: String,
+    pub landed_oid: String,
+    pub status: String,
+    pub invocation_id: Option<String>,
+    pub recorded_at: String,
+    pub reverted_by: Option<String>,
+}
+
+/// Page of landing identity records returned by [`list_land_identities_page`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LandIdentityPage {
+    pub records: Vec<LandIdentityRecord>,
+    pub has_more: bool,
+}
+
+/// Outcome of reading landing identities for the audit timeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LandIdentityQueryOutcome {
+    Ready(LandIdentityPage),
+    Unavailable(String),
+}
+
+/// Lists landing identity rows for `repo` newest-first using a composite
+/// `(recorded_at, id)` cursor so large ledgers are never loaded unbounded.
+pub fn list_land_identities_page(
+    repo: &Path,
+    branch_filter: Option<&str>,
+    before: Option<(&str, i64)>,
+    limit: usize,
+) -> Result<LandIdentityQueryOutcome, CommandError> {
+    let canon = repo_key(repo).map_err(|e| CommandError::plain(e.to_string()))?;
+    let db_path = ledger_path(&canon);
+    let conn = match open_readonly(&db_path) {
+        Ok(Some(conn)) => conn,
+        Ok(None) => {
+            return Ok(LandIdentityQueryOutcome::Unavailable(
+                "Ledger database (.devcouncil/ledger.sqlite) is not present; landing records are unavailable."
+                    .to_string(),
+            ));
+        }
+        Err(err) => {
+            return Ok(LandIdentityQueryOutcome::Unavailable(format!(
+                "Ledger database (.devcouncil/ledger.sqlite) could not be read: {err}"
+            )));
+        }
+    };
+    match has_table(&conn, "land_identities") {
+        Ok(true) => {}
+        Ok(false) => {
+            return Ok(LandIdentityQueryOutcome::Unavailable(
+                "Ledger database has no land_identities table yet; landing records are unavailable."
+                    .to_string(),
+            ));
+        }
+        Err(err) => {
+            return Ok(LandIdentityQueryOutcome::Unavailable(format!(
+                "Could not inspect land_identities table: {err}"
+            )));
+        }
+    }
+
+    let normalized_branch = branch_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_target_ref);
+    let fetch_limit = (limit.max(1) + 1) as i64;
+
+    let mut raw_rows: Vec<(i64, String, String, String, String, Option<String>, String)> =
+        Vec::new();
+    match (&normalized_branch, before) {
+        (Some(target), Some((before_at, before_id))) => {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, target_ref, source_oid, landed_oid, status, invocation_id, recorded_at
+                     FROM land_identities
+                     WHERE repo_path = ?1
+                       AND target_ref = ?2
+                       AND (recorded_at < ?3 OR (recorded_at = ?3 AND id < ?4))
+                     ORDER BY recorded_at DESC, id DESC
+                     LIMIT ?5",
+                )
+                .map_err(|e| CommandError::plain(format!("land_identities prepare: {e}")))?;
+            let mapped = stmt
+                .query_map(
+                    params![canon, target, before_at, before_id, fetch_limit],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, String>(4)?,
+                            row.get::<_, Option<String>>(5)?,
+                            row.get::<_, String>(6)?,
+                        ))
+                    },
+                )
+                .map_err(|e| CommandError::plain(format!("land_identities query: {e}")))?;
+            for row in mapped {
+                raw_rows.push(
+                    row.map_err(|e| CommandError::plain(format!("land_identities row: {e}")))?,
+                );
+            }
+        }
+        (Some(target), None) => {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, target_ref, source_oid, landed_oid, status, invocation_id, recorded_at
+                     FROM land_identities
+                     WHERE repo_path = ?1
+                       AND target_ref = ?2
+                     ORDER BY recorded_at DESC, id DESC
+                     LIMIT ?3",
+                )
+                .map_err(|e| CommandError::plain(format!("land_identities prepare: {e}")))?;
+            let mapped = stmt
+                .query_map(params![canon, target, fetch_limit], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, String>(6)?,
+                    ))
+                })
+                .map_err(|e| CommandError::plain(format!("land_identities query: {e}")))?;
+            for row in mapped {
+                raw_rows.push(
+                    row.map_err(|e| CommandError::plain(format!("land_identities row: {e}")))?,
+                );
+            }
+        }
+        (None, Some((before_at, before_id))) => {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, target_ref, source_oid, landed_oid, status, invocation_id, recorded_at
+                     FROM land_identities
+                     WHERE repo_path = ?1
+                       AND (recorded_at < ?2 OR (recorded_at = ?2 AND id < ?3))
+                     ORDER BY recorded_at DESC, id DESC
+                     LIMIT ?4",
+                )
+                .map_err(|e| CommandError::plain(format!("land_identities prepare: {e}")))?;
+            let mapped = stmt
+                .query_map(params![canon, before_at, before_id, fetch_limit], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, String>(6)?,
+                    ))
+                })
+                .map_err(|e| CommandError::plain(format!("land_identities query: {e}")))?;
+            for row in mapped {
+                raw_rows.push(
+                    row.map_err(|e| CommandError::plain(format!("land_identities row: {e}")))?,
+                );
+            }
+        }
+        (None, None) => {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, target_ref, source_oid, landed_oid, status, invocation_id, recorded_at
+                     FROM land_identities
+                     WHERE repo_path = ?1
+                     ORDER BY recorded_at DESC, id DESC
+                     LIMIT ?2",
+                )
+                .map_err(|e| CommandError::plain(format!("land_identities prepare: {e}")))?;
+            let mapped = stmt
+                .query_map(params![canon, fetch_limit], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, String>(6)?,
+                    ))
+                })
+                .map_err(|e| CommandError::plain(format!("land_identities query: {e}")))?;
+            for row in mapped {
+                raw_rows.push(
+                    row.map_err(|e| CommandError::plain(format!("land_identities row: {e}")))?,
+                );
+            }
+        }
+    }
+
+    let has_more = raw_rows.len() > limit.max(1);
+    raw_rows.truncate(limit.max(1));
+
+    // Cache target_ref -> tip OID so we resolve each ref at most once per page.
+    let mut tip_cache: std::collections::HashMap<String, Option<String>> =
+        std::collections::HashMap::new();
+    let mut records = Vec::with_capacity(raw_rows.len());
+    for (id, target_ref, source_oid, landed_oid, status, invocation_id, recorded_at) in raw_rows {
+        let tip = tip_cache
+            .entry(target_ref.clone())
+            .or_insert_with(|| resolve_ref_oid(repo, &target_ref))
+            .clone();
+        let reverted_by = if status != "aborted" {
+            if let Some(tip_oid) = tip.as_deref() {
+                if is_ancestor_or_skip_missing(repo, &landed_oid, tip_oid).unwrap_or(false) {
+                    find_revert_of(repo, &landed_oid, tip_oid).unwrap_or(None)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        records.push(LandIdentityRecord {
+            id,
+            target_ref,
+            source_oid,
+            landed_oid,
+            status,
+            invocation_id,
+            recorded_at,
+            reverted_by,
+        });
+    }
+
+    Ok(LandIdentityQueryOutcome::Ready(LandIdentityPage {
+        records,
+        has_more,
+    }))
+}
+
+fn resolve_ref_oid(repo: &Path, full_ref: &str) -> Option<String> {
+    let run = git_captured(
+        repo,
+        &["rev-parse", "--verify", "--end-of-options", full_ref],
+    )
+    .ok()?
+    .require_complete("git rev-parse")
+    .ok()?;
+    if !run.success {
+        return None;
+    }
+    let oid = String::from_utf8_lossy(&run.stdout).trim().to_string();
+    if is_full_oid(&oid) {
+        Some(oid)
+    } else {
+        None
+    }
+}
+
 fn normalize_target_ref(target_ref: &str) -> String {
     if target_ref.starts_with("refs/") {
         target_ref.to_string()

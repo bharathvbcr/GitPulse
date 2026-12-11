@@ -36,7 +36,8 @@ export type PanelSource =
   | "submodules"
   | "conflict"
   | "suspects"
-  | "fleet";
+  | "fleet"
+  | "audit-timeline";
 
 export interface ReporterOptions {
   /** Defaults to "warning": a failed panel load is degraded, not fatal. */

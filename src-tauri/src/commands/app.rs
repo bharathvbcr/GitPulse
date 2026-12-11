@@ -771,6 +771,41 @@ pub async fn cmd_provenance_freshness_batch(
     .await
 }
 
+/// Unified chronological audit timeline merging task revisions, board events,
+/// landing identities, and verified branch green-ref watermarks.
+#[tauri::command(async)]
+#[allow(clippy::too_many_arguments)]
+pub async fn cmd_audit_timeline(
+    repo_path: String,
+    sources: Option<Vec<String>>,
+    branch: Option<String>,
+    task_id: Option<String>,
+    query: Option<String>,
+    reverted_only: Option<bool>,
+    cursor: Option<String>,
+    limit: Option<u32>,
+    workbench: State<'_, crate::workbench::WorkbenchState>,
+) -> Result<crate::engine::audit::AuditTimelinePage, IpcError> {
+    let repo = validate_repo(&repo_path).map_err(|e| IpcError::from(e.into_message()))?;
+    let workbench = workbench.inner().clone();
+    off_thread(move || {
+        crate::engine::audit::query_audit_timeline(
+            &repo,
+            &workbench,
+            crate::engine::audit::AuditTimelineParams {
+                sources,
+                branch,
+                task_id,
+                query,
+                reverted_only: reverted_only.unwrap_or(false),
+                cursor,
+                limit,
+            },
+        )
+    })
+    .await
+}
+
 #[tauri::command]
 pub async fn cmd_cleaner_state() -> Result<crate::storage::hygiene::global::CleanerState, IpcError>
 {
