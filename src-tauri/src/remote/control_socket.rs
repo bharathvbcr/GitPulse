@@ -7,9 +7,12 @@
 //! - Every accepted connection verifies `peer_uid == geteuid()` before reading.
 //! - `PtyInputConsentToken` leases live strictly in daemon memory and are never
 //!   written to disk.
+//!
+//! There is no `TakeoverPtyd` request: `waylode-ptyd` serves one controller
+//! plus concurrent observers (see [`crate::remote::ptyd_handoff`]), so Desktop
+//! attaches as a controller without asking the relay daemon to let go.
 
 use crate::remote::pty_gate::PtyInputConsentToken;
-use crate::remote::ptyd_handoff::{TakeoverAck, TakeoverPtydRequest};
 use crate::remote::revocations::{DeviceCertificate, SignedRevocationList};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -45,9 +48,6 @@ pub enum RelayControlRequest {
     RegisterPairedCert {
         cert: DeviceCertificate,
     },
-    TakeoverPtyd {
-        req: TakeoverPtydRequest,
-    },
     Shutdown,
 }
 
@@ -79,9 +79,6 @@ pub enum RelayControlResponse {
     },
     PairedCertRegistered {
         device_id: String,
-    },
-    TakeoverAck {
-        ack: TakeoverAck,
     },
     ShuttingDown,
     Error {
@@ -196,27 +193,9 @@ impl RelayControlServer {
                                     line.trim(),
                                 ) {
                                     Ok(req) => handler(req),
-                                    Err(e) => {
-                                        // Legacy framing: a bare `TakeoverPtydRequest`
-                                        // line is answered with a bare `TakeoverAck`.
-                                        if let Ok(req) =
-                                            serde_json::from_str::<TakeoverPtydRequest>(line.trim())
-                                        {
-                                            if let RelayControlResponse::TakeoverAck { ack } =
-                                                handler(RelayControlRequest::TakeoverPtyd { req })
-                                            {
-                                                if let Ok(mut out) = serde_json::to_string(&ack) {
-                                                    out.push('\n');
-                                                    let _ = stream.write_all(out.as_bytes());
-                                                    let _ = stream.flush();
-                                                }
-                                                continue;
-                                            }
-                                        }
-                                        RelayControlResponse::Error {
-                                            message: format!("invalid control request: {e}"),
-                                        }
-                                    }
+                                    Err(e) => RelayControlResponse::Error {
+                                        message: format!("invalid control request: {e}"),
+                                    },
                                 },
                                 Err(e) => RelayControlResponse::Error {
                                     message: format!("read control request: {e}"),

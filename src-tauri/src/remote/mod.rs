@@ -33,16 +33,13 @@ use config::{
     acquire_relay_lock, discover_trusted_repositories, evaluate_relay_gate, EffectiveRelayConfig,
     KeychainStatus, RemoteControlConfig, EXIT_CODE_FREE_OR_DISABLED,
 };
-use ptyd_handoff::PtydHandoffCoordinator;
-#[cfg(unix)]
-use ptyd_handoff::{TakeoverAck, TakeoverPtydRequest};
+use ptyd_handoff::PtydPeerCoordinator;
 use revocations::{
     PlatformTrustAnchor, RevocationCache, SignedRevocationList, TrustAnchorError,
     TrustAnchorProvider, DEFAULT_REVOCATION_STALE_TTL,
 };
 use serde::Serialize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
@@ -56,8 +53,8 @@ use tunnel::{
 };
 
 /// Local Unix control socket filename under `<config_dir>/wayloded/` that
-/// accepts [`control_socket::RelayControlRequest`] (and bare
-/// `TakeoverPtydRequest`) JSON lines from Waylode Desktop.
+/// accepts [`control_socket::RelayControlRequest`] JSON lines from Waylode
+/// Desktop.
 pub const RELAY_CONTROL_SOCKET_FILE: &str = "relay-control.sock";
 
 /// Cached signed revocation list filename under `<config_dir>/wayloded/`.
@@ -87,13 +84,12 @@ fn try_load_cached_revocations(config_dir: &Path, cache: &Arc<Mutex<RevocationCa
 /// Starts the private local control socket (`0600` in a `0700` directory,
 /// peer-UID checked) that Waylode Desktop uses to reach `wayloded --relay`:
 /// status, in-memory PTY consent leases, revocation propagation, paired
-/// certificate registration, `TakeoverPtyd` handoff, and clean shutdown.
-/// A bare `TakeoverPtydRequest` line is still answered with a bare
-/// `TakeoverAck` (see [`control_socket::RelayControlServer`]).
+/// certificate registration, and clean shutdown. Desktop never asks the daemon
+/// to release `waylode-ptyd`: it attaches as a concurrent controller (see
+/// [`ptyd_handoff`]).
 #[cfg(unix)]
 fn start_relay_control_server(
     config_dir: &Path,
-    handoff: Arc<PtydHandoffCoordinator>,
     revocations: Arc<Mutex<RevocationCache>>,
     noise_mgr: Arc<Mutex<HostNoiseManager>>,
     pty_gate: Arc<pty_gate::PtyInputGate>,
@@ -180,9 +176,6 @@ fn start_relay_control_server(
                     device_id: cert.device_id,
                 }
             }
-            RelayControlRequest::TakeoverPtyd { req } => RelayControlResponse::TakeoverAck {
-                ack: handoff.handle_takeover(req),
-            },
             RelayControlRequest::Shutdown => {
                 let _ = shutdown_tx.send(true);
                 RelayControlResponse::ShuttingDown
@@ -198,8 +191,8 @@ fn start_relay_control_server(
     }
 }
 
-/// Supervised relay runtime: runs the local `PtydHandoffCoordinator` control
-/// listener alongside a jittered-backoff reconnect loop calling
+/// Supervised relay runtime: runs the local Desktop control socket listener
+/// alongside a jittered-backoff reconnect loop calling
 /// [`run_host_tunnel_once`].
 ///
 /// Returns exit code `0` on graceful shutdown, or [`EXIT_CODE_FREE_OR_DISABLED`]
@@ -213,7 +206,7 @@ pub async fn run_relay_runtime_with_components(
     revocations: Arc<Mutex<RevocationCache>>,
     noise_mgr: Arc<Mutex<HostNoiseManager>>,
     snapshot_provider: &dyn InboxSnapshotProvider,
-    handoff: Arc<PtydHandoffCoordinator>,
+    ptyd_peer: Arc<PtydPeerCoordinator>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> i32 {
     run_relay_runtime_with_broker_keys(
@@ -223,7 +216,7 @@ pub async fn run_relay_runtime_with_components(
         revocations,
         noise_mgr,
         snapshot_provider,
-        handoff,
+        ptyd_peer,
         shutdown_rx,
         Arc::new(TrustedApprovalKeyStore::new()),
         DEFAULT_REVOCATION_REFRESH_INTERVAL,
@@ -302,7 +295,9 @@ async fn refresh_revocations_from_relay(
 /// - fetches the SRL from the relay when the cache is missing or stale, then
 ///   polls it every `revocation_refresh_interval`, evicting revoked sessions and,
 ///   once stale past TTL, dropping every Noise session and releasing remote
-///   approval holds to `ReleasedToNative { reason: "revocation_list_stale" }`.
+///   approval holds to `ReleasedToNative { reason: "revocation_list_stale" }`;
+/// - closes the daemon's concurrent `waylode-ptyd` observer link (`ptyd_peer`)
+///   on exit.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_relay_runtime_with_broker_keys(
     config_dir: &Path,
@@ -311,7 +306,7 @@ pub async fn run_relay_runtime_with_broker_keys(
     revocations: Arc<Mutex<RevocationCache>>,
     noise_mgr: Arc<Mutex<HostNoiseManager>>,
     snapshot_provider: &dyn InboxSnapshotProvider,
-    handoff: Arc<PtydHandoffCoordinator>,
+    ptyd_peer: Arc<PtydPeerCoordinator>,
     shutdown_rx: watch::Receiver<bool>,
     broker_keys: Arc<TrustedApprovalKeyStore>,
     revocation_refresh_interval: Duration,
@@ -346,7 +341,6 @@ pub async fn run_relay_runtime_with_broker_keys(
     #[cfg(unix)]
     let control_server = start_relay_control_server(
         config_dir,
-        Arc::clone(&handoff),
         Arc::clone(&revocations),
         Arc::clone(&noise_mgr),
         Arc::new(pty_gate::PtyInputGate::new(
@@ -357,7 +351,7 @@ pub async fn run_relay_runtime_with_broker_keys(
         Arc::clone(&merged_shutdown_tx),
     );
     #[cfg(not(unix))]
-    let _ = (&handoff, &merged_shutdown_tx);
+    let _ = &merged_shutdown_tx;
 
     {
         let rev = revocations
@@ -648,6 +642,12 @@ pub async fn run_relay_runtime_with_broker_keys(
     if let Some(task) = rev_task {
         task.abort();
     }
+    // Close any concurrent observer link to waylode-ptyd; Desktop's controller
+    // link is independent and never waited on.
+    #[cfg(unix)]
+    ptyd_peer.disconnect();
+    #[cfg(not(unix))]
+    let _ = &ptyd_peer;
     #[cfg(unix)]
     drop(control_server);
     #[cfg(unix)]
@@ -659,20 +659,6 @@ pub async fn run_relay_runtime_with_broker_keys(
     exit_code
 }
 
-/// Control-plane commands handled concurrently with the outbound relay tunnel.
-#[derive(Debug)]
-pub enum RelayControlCommand {
-    /// Desktop asks `wayloded --relay` to detach and close its `waylode-ptyd`
-    /// link so Desktop can take over within [`ptyd_handoff::HandoffRetryPolicy`].
-    #[cfg(unix)]
-    TakeoverPtyd {
-        request: TakeoverPtydRequest,
-        reply: tokio::sync::oneshot::Sender<TakeoverAck>,
-    },
-    /// Desktop disconnected cleanly; daemon may re-attach to `waylode-ptyd`.
-    DesktopDisconnected,
-}
-
 /// Summary returned when [`run_supervised_relay_loop`] exits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SupervisedRelayOutcome {
@@ -680,11 +666,13 @@ pub struct SupervisedRelayOutcome {
     pub last_end: TunnelSessionEnd,
     pub attempts: u32,
     pub reconnects: u32,
-    pub takeovers_handled: u32,
 }
 
-/// Runs the supervised `wayloded --relay` outbound tunnel loop alongside a
-/// concurrent [`PtydHandoffCoordinator`] control-plane handler.
+/// Runs the supervised `wayloded --relay` outbound tunnel loop.
+///
+/// The daemon's `waylode-ptyd` link (`ptyd_peer`) is a concurrent
+/// [`ptyd_handoff::PtydPeerCoordinator`] observer, so Desktop never has to ask
+/// this loop to release it; the link is closed when the loop exits.
 ///
 /// - Reconnects on [`TunnelSessionEnd::GoingAway`] and
 ///   [`TunnelSessionEnd::TransportError`] using jittered [`ReconnectBackoff`]
@@ -693,8 +681,6 @@ pub struct SupervisedRelayOutcome {
 ///   [`TunnelSessionEnd::RevokedOrDowngraded`],
 ///   [`TunnelSessionEnd::KeychainLocked`], or
 ///   [`TunnelSessionEnd::RevocationStale`].
-/// - Processes [`RelayControlCommand::TakeoverPtyd`] concurrently so Desktop
-///   always receives [`TakeoverAck`] without waiting for tunnel reconnects.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_supervised_relay_loop(
     params: HostTunnelParams,
@@ -702,49 +688,11 @@ pub async fn run_supervised_relay_loop(
     revocations: Arc<Mutex<RevocationCache>>,
     noise_mgr: Arc<Mutex<HostNoiseManager>>,
     snapshot_provider: Arc<dyn InboxSnapshotProvider>,
-    handoff: Arc<PtydHandoffCoordinator>,
-    control_rx: Option<mpsc::Receiver<RelayControlCommand>>,
+    ptyd_peer: Arc<PtydPeerCoordinator>,
     mut shutdown: watch::Receiver<bool>,
     inbound_tx: Option<mpsc::Sender<(String, ControlPlaneEvent)>>,
     mut outbound_rx: Option<mpsc::Receiver<RelayWireMessage>>,
 ) -> SupervisedRelayOutcome {
-    let takeovers_handled = Arc::new(AtomicU32::new(0));
-
-    // Spawn the ptyd handoff control handler so Desktop takeover requests are
-    // serviced immediately even while the tunnel is in reconnect backoff.
-    let control_task = control_rx.map(|mut rx| {
-        let handoff = Arc::clone(&handoff);
-        let takeovers = Arc::clone(&takeovers_handled);
-        let mut ctrl_shutdown = shutdown.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = ctrl_shutdown.changed() => {
-                        if *ctrl_shutdown.borrow() {
-                            break;
-                        }
-                    }
-                    maybe_cmd = rx.recv() => {
-                        let Some(cmd) = maybe_cmd else {
-                            break;
-                        };
-                        match cmd {
-                            #[cfg(unix)]
-                            RelayControlCommand::TakeoverPtyd { request, reply } => {
-                                let ack = handoff.handle_takeover(request);
-                                takeovers.fetch_add(1, Ordering::Relaxed);
-                                let _ = reply.send(ack);
-                            }
-                            RelayControlCommand::DesktopDisconnected => {
-                                handoff.on_desktop_disconnected();
-                            }
-                        }
-                    }
-                }
-            }
-        })
-    });
-
     let mut supervisor = MachineSupervisor::new(
         format!("relay:{}", params.host_device_id),
         crate::runner::transport::RemotePosture::default(),
@@ -850,17 +798,11 @@ pub async fn run_supervised_relay_loop(
         }
     };
 
-    // Release any held waylode-ptyd link on shutdown so Desktop never blocks.
+    // Close the daemon's concurrent observer link to waylode-ptyd on exit.
     #[cfg(unix)]
-    if handoff.holds_ptyd_link() {
-        let _ = handoff.handle_takeover(TakeoverPtydRequest {
-            desktop_pid: std::process::id(),
-        });
-    }
-
-    if let Some(handle) = control_task {
-        handle.abort();
-    }
+    ptyd_peer.disconnect();
+    #[cfg(not(unix))]
+    let _ = &ptyd_peer;
 
     if matches!(last_end, TunnelSessionEnd::Shutdown) {
         let _ = write_remote_approval_state(
@@ -877,7 +819,6 @@ pub async fn run_supervised_relay_loop(
         last_end,
         attempts,
         reconnects,
-        takeovers_handled: takeovers_handled.load(Ordering::Relaxed),
     }
 }
 
@@ -1106,7 +1047,7 @@ pub fn run_relay_with_trust_anchor(
     let host_device_id = derive_host_device_id(&host_seed);
     let noise_mgr = Arc::new(Mutex::new(HostNoiseManager::new(host_device_id, 1)));
     let snapshot_provider = StaticInboxSnapshotProvider::default();
-    let handoff = Arc::new(PtydHandoffCoordinator::new());
+    let ptyd_peer = Arc::new(PtydPeerCoordinator::new());
     #[cfg(unix)]
     let _broker_guard = match crate::alerts::approval_broker::HostedApprovalBroker::try_start(
         config_dir,
@@ -1174,7 +1115,7 @@ pub fn run_relay_with_trust_anchor(
             revocations,
             noise_mgr,
             &snapshot_provider,
-            handoff,
+            ptyd_peer,
             shutdown_rx,
         )
         .await;

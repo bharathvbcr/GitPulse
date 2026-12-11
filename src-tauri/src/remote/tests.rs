@@ -2903,8 +2903,8 @@ fn approval_state_write_does_not_follow_a_planted_temp_symlink_and_is_private() 
 
 #[cfg(unix)]
 #[tokio::test]
-async fn relay_runtime_reconnects_on_going_away_handles_takeover_ptyd_and_releases_on_4003() {
-    use super::ptyd_handoff::TakeoverAck;
+async fn relay_runtime_reconnects_on_going_away_serves_control_socket_and_releases_on_4003() {
+    use super::control_socket::{RelayControlRequest, RelayControlResponse};
     use super::{relay_control_socket_path, run_relay_runtime_with_components};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -2919,11 +2919,11 @@ async fn relay_runtime_reconnects_on_going_away_handles_takeover_ptyd_and_releas
     let revocations = Arc::new(Mutex::new(rev_cache));
     let noise_mgr = Arc::new(Mutex::new(HostNoiseManager::new("host-relay-test", 1)));
     let snapshots = StaticInboxSnapshotProvider::default();
-    let handoff = Arc::new(PtydHandoffCoordinator::new());
+    let ptyd_peer = Arc::new(PtydPeerCoordinator::new());
 
     // Local mock WS relay:
     // - Connection 1: immediately sends CloseGoingAway (1001) to trigger reconnect.
-    // - Connection 2: waits for notify after TakeoverPtyd is verified, then sends 4003.
+    // - Connection 2: waits for notify after the control socket answered, then sends 4003.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let conn_count = Arc::new(AtomicUsize::new(0));
@@ -2969,7 +2969,7 @@ async fn relay_runtime_reconnects_on_going_away_handles_takeover_ptyd_and_releas
 
     let (_shutdown_tx, shutdown_rx) = watch::channel(false);
     let dir_path = dir.path().to_path_buf();
-    let handoff_bg = Arc::clone(&handoff);
+    let ptyd_peer_bg = Arc::clone(&ptyd_peer);
     let runtime_task = tokio::spawn(async move {
         run_relay_runtime_with_components(
             &dir_path,
@@ -2978,7 +2978,7 @@ async fn relay_runtime_reconnects_on_going_away_handles_takeover_ptyd_and_releas
             revocations,
             noise_mgr,
             &snapshots,
-            handoff_bg,
+            ptyd_peer_bg,
             shutdown_rx,
         )
         .await
@@ -2990,13 +2990,15 @@ async fn relay_runtime_reconnects_on_going_away_handles_takeover_ptyd_and_releas
         .expect("relay must reconnect after GoingAway");
     assert_eq!(conn_count.load(Ordering::SeqCst), 2);
 
-    // Send TakeoverPtyd over the local control socket and verify PtydHandoffCoordinator handles it.
+    // The local control socket answers Desktop while the tunnel loop runs. There
+    // is no TakeoverPtyd handoff any more (#942): Desktop attaches to
+    // waylode-ptyd as a concurrent controller, so the daemon never releases a link.
     let sock_path = relay_control_socket_path(dir.path());
     let stream = UnixStream::connect(&sock_path)
         .await
         .expect("control socket must be bound");
     let (reader, mut writer) = stream.into_split();
-    let req = serde_json::to_string(&TakeoverPtydRequest { desktop_pid: 4242 }).unwrap();
+    let req = serde_json::to_string(&RelayControlRequest::Status).unwrap();
     writer
         .write_all(format!("{req}\n").as_bytes())
         .await
@@ -3005,11 +3007,18 @@ async fn relay_runtime_reconnects_on_going_away_handles_takeover_ptyd_and_releas
 
     let mut line = String::new();
     BufReader::new(reader).read_line(&mut line).await.unwrap();
-    let ack: TakeoverAck = serde_json::from_str(line.trim()).expect("valid TakeoverAck");
-    assert_eq!(ack.handoff_grace_ms, HANDOFF_GRACE.as_millis() as u64);
+    let resp: RelayControlResponse =
+        serde_json::from_str(line.trim()).expect("valid RelayControlResponse");
     assert!(
-        handoff.is_desktop_active(),
-        "PtydHandoffCoordinator must mark desktop active after TakeoverPtyd"
+        matches!(
+            resp,
+            RelayControlResponse::Status { ref host_device_id, .. } if host_device_id == "host-relay-test"
+        ),
+        "control socket must answer Status while the relay loop runs, got {resp:?}"
+    );
+    assert!(
+        !ptyd_peer.holds_ptyd_link(),
+        "the relay daemon holds no waylode-ptyd link Desktop would have to wait for"
     );
 
     // Trigger WS Close 4003 and verify runtime exits with code 4 and releases remote holds.
@@ -3086,11 +3095,9 @@ fn run_relay_with_trust_anchor_executes_host_tunnel_and_exits_4_on_4003() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn supervised_relay_loop_reconnects_and_handles_ptyd_takeover_within_retry_policy() {
-    use super::{run_supervised_relay_loop, RelayControlCommand};
-    use crate::remote::ptyd_handoff::TakeoverPtydRequest;
+async fn supervised_relay_loop_reconnects_and_closes_ptyd_observer_link_on_shutdown() {
+    use super::run_supervised_relay_loop;
     use std::sync::atomic::{AtomicU32, Ordering};
-    use std::time::Instant;
 
     let tmp = tempfile::tempdir().expect("state dir");
     let now = now_secs();
@@ -3126,15 +3133,14 @@ async fn supervised_relay_loop_reconnects_and_handles_ptyd_takeover_within_retry
     let revocations = Arc::new(Mutex::new(rev_cache));
     let noise_mgr = Arc::new(Mutex::new(HostNoiseManager::new("host-supervised-test", 1)));
     let snapshot_provider = Arc::new(StaticInboxSnapshotProvider::default());
-    let handoff = Arc::new(PtydHandoffCoordinator::new());
-    let (control_tx, control_rx) = mpsc::channel::<RelayControlCommand>(8);
+    let ptyd_peer = Arc::new(PtydPeerCoordinator::new());
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     let loop_task = tokio::spawn({
         let revocations = Arc::clone(&revocations);
         let noise_mgr = Arc::clone(&noise_mgr);
         let snapshot_provider = Arc::clone(&snapshot_provider);
-        let handoff = Arc::clone(&handoff);
+        let ptyd_peer = Arc::clone(&ptyd_peer);
         async move {
             run_supervised_relay_loop(
                 params,
@@ -3142,8 +3148,7 @@ async fn supervised_relay_loop_reconnects_and_handles_ptyd_takeover_within_retry
                 revocations,
                 noise_mgr,
                 snapshot_provider,
-                handoff,
-                Some(control_rx),
+                ptyd_peer,
                 shutdown_rx,
                 None,
                 None,
@@ -3151,25 +3156,6 @@ async fn supervised_relay_loop_reconnects_and_handles_ptyd_takeover_within_retry
             .await
         }
     });
-
-    // Send a TakeoverPtyd request while the supervised relay loop is actively running
-    // and verify it completes well within HandoffRetryPolicy::default().total_deadline.
-    let started = Instant::now();
-    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-    control_tx
-        .send(RelayControlCommand::TakeoverPtyd {
-            request: TakeoverPtydRequest { desktop_pid: 4242 },
-            reply: reply_tx,
-        })
-        .await
-        .unwrap();
-    let ack = tokio::time::timeout(HandoffRetryPolicy::default().total_deadline, reply_rx)
-        .await
-        .expect("takeover ack must arrive within HandoffRetryPolicy deadline")
-        .expect("takeover reply channel must not drop");
-    assert!(started.elapsed() < HandoffRetryPolicy::default().total_deadline);
-    assert_eq!(ack.handoff_grace_ms, HANDOFF_GRACE.as_millis() as u64);
-    assert!(handoff.is_desktop_active());
 
     // Wait long enough for at least one supervised reconnect backoff cycle (>300ms).
     tokio::time::sleep(Duration::from_millis(400)).await;
@@ -3190,7 +3176,10 @@ async fn supervised_relay_loop_reconnects_and_handles_ptyd_takeover_within_retry
         outcome.reconnects >= 1,
         "expected >= 1 reconnect, got {outcome:?}"
     );
-    assert_eq!(outcome.takeovers_handled, 1);
+    assert!(
+        !ptyd_peer.holds_ptyd_link(),
+        "the daemon's waylode-ptyd observer link must be closed when the loop exits"
+    );
 
     let persisted = read_remote_approval_state(tmp.path()).unwrap();
     assert!(persisted.is_released());
@@ -4731,7 +4720,7 @@ async fn relay_runtime_fetches_srl_syncs_broker_keys_and_runs_tunnel() {
         super::derive_host_device_id(&host_ed_seed),
         1,
     )));
-    let handoff = Arc::new(super::ptyd_handoff::PtydHandoffCoordinator::new());
+    let ptyd_peer = Arc::new(super::ptyd_handoff::PtydPeerCoordinator::new());
 
     let keys_for_check = Arc::clone(&broker_keys);
     let sup_dir = dir.path().to_path_buf();
@@ -4744,7 +4733,7 @@ async fn relay_runtime_fetches_srl_syncs_broker_keys_and_runs_tunnel() {
             revocations,
             noise_mgr,
             &snapshots,
-            handoff,
+            ptyd_peer,
             shutdown_rx,
             broker_keys,
             Duration::from_secs(60),
