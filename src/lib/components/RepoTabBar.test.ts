@@ -84,36 +84,38 @@ describe("RepoTabBar", () => {
     expect(openTag).toContain("shrink-0");
   });
 
-  it("is one tablist, Workspace, holding the surfaces and the repositories with one roving stop", async () => {
+  it("is one toolbar, Workspace, holding the surfaces and the repositories with one roving stop", async () => {
     interfaceStore.setFleetOpen(false);
     await repoStore.openRepo("/repo/one-list", { allowBroken: true, activate: true });
     try {
       const { body } = render(RepoTabBar);
-      expect(body.match(/role="tablist"/g)).toHaveLength(1);
+      expect(body.match(/role="toolbar"/g)).toHaveLength(1);
+      expect(body).not.toContain('role="tablist"');
       expect(body).toContain('aria-label="Workspace"');
-      // The surfaces are tabs of that list, in Fleet, Agents, Tasks order.
-      const tabs = [...body.matchAll(/<button\b[^>]*role="tab"[^>]*>/g)].map((match) => match[0]);
+      expect(body).toContain('aria-orientation="horizontal"');
+      // The surfaces are primary triggers of that toolbar, in Fleet, Agents, Tasks order.
+      const tabs = [...body.matchAll(/<button\b[^>]*data-closable-tab-trigger[^>]*>/g)].map((match) => match[0]);
       const surfaces = tabs.filter((tag) => tag.includes("data-surface-tab"));
       expect(surfaces.map((tag) => /data-surface-tab="(\w+)"/.exec(tag)?.[1])).toEqual(["fleet", "agents", "tasks"]);
       // Exactly one tab is the roving stop: the active repository, with the
       // repository surface showing.
       expect(tabs.filter((tag) => tag.includes('tabindex="0"'))).toHaveLength(1);
-      expect(tabs.filter((tag) => tag.includes('aria-selected="true"'))).toHaveLength(1);
+      expect(tabs.filter((tag) => tag.includes('aria-current="page"'))).toHaveLength(1);
       const stop = tabs.find((tag) => tag.includes('tabindex="0"')) ?? "";
       expect(stop).toContain("data-tab-id");
-      expect(surfaces.every((tag) => tag.includes('aria-selected="false"'))).toBe(true);
+      expect(surfaces.every((tag) => !tag.includes('aria-current="page"'))).toBe(true);
     } finally {
       await repoStore.closeActiveTab();
     }
   });
 
-  it("moves the one selected tab and the roving stop onto the open surface", async () => {
+  it("moves the one active tab and the roving stop onto the open surface", async () => {
     await repoStore.openRepo("/repo/surface-stop", { allowBroken: true, activate: true });
     interfaceStore.setTasksOpen(true);
     try {
       const { body } = render(RepoTabBar);
-      const tabs = [...body.matchAll(/<button\b[^>]*role="tab"[^>]*>/g)].map((match) => match[0]);
-      expect(tabs.filter((tag) => tag.includes('aria-selected="true"'))).toHaveLength(1);
+      const tabs = [...body.matchAll(/<button\b[^>]*data-closable-tab-trigger[^>]*>/g)].map((match) => match[0]);
+      expect(tabs.filter((tag) => tag.includes('aria-current="page"'))).toHaveLength(1);
       const stops = tabs.filter((tag) => tag.includes('tabindex="0"'));
       expect(stops).toHaveLength(1);
       expect(stops[0]).toContain('data-surface-tab="tasks"');
@@ -125,7 +127,7 @@ describe("RepoTabBar", () => {
 
   it("makes Fleet the way in when nothing is selected", () => {
     const { body } = render(RepoTabBar);
-    const tabs = [...body.matchAll(/<button\b[^>]*role="tab"[^>]*>/g)].map((match) => match[0]);
+    const tabs = [...body.matchAll(/<button\b[^>]*data-closable-tab-trigger[^>]*>/g)].map((match) => match[0]);
     const stops = tabs.filter((tag) => tag.includes('tabindex="0"'));
     expect(stops).toHaveLength(1);
     expect(stops[0]).toContain('data-surface-tab="fleet"');
@@ -375,7 +377,7 @@ describe("RepoTabBar", () => {
 
       const { body } = render(RepoTabBar);
       const tablist = body.slice(
-        body.indexOf('role="tablist"'),
+        body.indexOf('role="toolbar"'),
         body.indexOf('data-testid="open-repo-tab"'),
       );
       // All 3 group heads are visible in tablist with counts of 5

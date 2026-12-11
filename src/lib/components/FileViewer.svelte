@@ -99,8 +99,10 @@
   import EmptyState from "./EmptyState.svelte";
   import LanguageLogo from "./LanguageLogo.svelte";
   import ScrollCue from "./ScrollCue.svelte";
+  import ClosableTabBar from "./ClosableTabBar.svelte";
+  import ClosableTabItem from "./ClosableTabItem.svelte";
   import { classifyFileChange, statusBadgeClass, statusBadgeLabel } from "../files/fileStatus";
-  import { focusTabAt, handleTablistKeydown } from "../dom/tablist";
+  import { focusToolbarAfterClose, focusToolbarItemAt, handleToolbarKeydown } from "../dom/tablist";
   import { observeResize } from "../dom/observeResize";
   import { isCommitSearchChord } from "../views/commitFilter";
   import { isImeComposition } from "../keyboard/imeGuard";
@@ -573,22 +575,35 @@
     void tick().then(() => livePulseToggle?.focus());
   }
 
+  async function closeTabFromKeyboard(path: string, index: number) {
+    await closeTab(path);
+    await tick();
+    focusToolbarAfterClose(tabStrip, index);
+  }
+
   /**
-   * Arrow keys walk the tab strip, as `role="tab"` implies. Focus follows the
-   * key rather than activating on arrival: moving across tabs should not load
-   * six files on the way to the seventh.
+   * Arrow keys, Home/End, and Delete/Backspace walk and close items in the
+   * open-files toolbar, restoring focus cleanly when a tab closes.
    */
   function handleTabStripKeydown(e: KeyboardEvent) {
-    const current = openTabs.findIndex((tab) => tab.path === activeTabPath);
-    const move = handleTablistKeydown(e.key, current, openTabs.length);
-    if (!move) return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const focusedPath = e.target instanceof HTMLElement
+      ? e.target.closest<HTMLElement>("[data-editor-tab]")?.dataset.editorTab
+      : undefined;
+    const current = focusedPath
+      ? openTabs.findIndex((tab) => tab.path === focusedPath)
+      : openTabs.findIndex((tab) => tab.path === activeTabPath);
+    const action = handleToolbarKeydown(e.key, current, openTabs.length);
+    if (!action) return;
     e.preventDefault();
-    const target = openTabs[move.index];
+    const target = openTabs[action.index];
     if (!target) return;
-    // Selection follows focus, as it does in the view and section switchers:
-    // the tab a keyboard user has arrowed onto is the one that is open.
+    if (action.kind === "close") {
+      void closeTabFromKeyboard(target.path, action.index);
+      return;
+    }
     activateTab(target.path);
-    focusTabAt(tabStrip, move.index);
+    focusToolbarItemAt(tabStrip, action.index);
   }
 
   function handleWindowKeydown(e: KeyboardEvent) {
@@ -922,38 +937,32 @@
       <!-- The strip listens for the arrow keys but is not itself a tab stop:
            the roving tabindex on the tabs is what the user lands on. -->
       <div class="relative min-w-0 flex-1 h-full">
-      <div
-        bind:this={tabStrip}
+      <ClosableTabBar
+        bind:element={tabStrip}
         class="flex items-stretch gap-1 min-w-0 h-full overflow-x-auto gp-header-scroll py-1"
-        role="tablist"
         aria-label="Open files"
-        tabindex="-1"
+        tabindex={-1}
         onkeydown={handleTabStripKeydown}
       >
         {#each openTabs as tab (tab.path)}
           {@const isActive = tab.path === activeTabPath}
           {@const tabDirty = isTabDirty(tab.path)}
           {@const tabKind = isBrowseFolder ? "clean" : classifyFileChange($repoStore.statuses.find((s) => s.path === tab.path))}
-          <div
-            role="tab"
-            data-editor-tab={tab.path}
-            tabindex={isActive ? 0 : -1}
-            aria-selected={isActive}
-            aria-controls={EDITOR_PANE_ID}
-            onclick={() => activateTab(tab.path)}
-            ondblclick={() => pinFile(tab.path)}
-            onkeydown={(e) => {
-              if (e.key === "Enter" || e.key === " ") {
-                e.preventDefault();
-                activateTab(tab.path);
-              }
-            }}
-            class="px-2 flex items-center gap-1.5 rounded-lg text-xs transition-colors shrink-0 max-w-[190px] group cursor-pointer {isActive
+          <ClosableTabItem
+            label={tab.name}
+            active={isActive}
+            class="flex items-center gap-0.5 pr-1 rounded-lg text-xs transition-colors shrink-0 max-w-[190px] group {isActive
               ? 'bg-background text-textPrimary font-semibold shadow-card'
               : 'text-textMuted hover:bg-surfaceHover hover:text-textPrimary'} {tab.preview ? 'italic' : ''}"
-            title={tabDirty
-              ? `${tab.path} — Unsaved changes`
-              : tab.preview ? `${tab.path} (preview — double-click to pin)` : tab.path}
+            triggerClass="pl-2 pr-1 h-full flex items-center gap-1.5 min-w-0 flex-1 text-left bg-transparent border-0 cursor-pointer focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-accent/70 rounded-l-lg"
+            triggerProps={{
+              "data-editor-tab": tab.path,
+              title: tabDirty
+                ? `${tab.path} — Unsaved changes`
+                : tab.preview ? `${tab.path} (preview — double-click to pin)` : tab.path,
+            }}
+            onclick={() => activateTab(tab.path)}
+            ondblclick={() => pinFile(tab.path)}
           >
             <LanguageLogo filePath={tab.path} size={13} class="shrink-0" />
             <span class="truncate">{tab.name}</span>
@@ -970,19 +979,21 @@
                 aria-label={statusBadgeLabel(tabKind, true)}
               ></span>
             {/if}
-            <button
-              type="button"
-              tabindex="-1"
-              onclick={(e) => closeTab(tab.path, e)}
-              class="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-surfaceHover text-textMuted hover:text-danger transition-opacity shrink-0"
-              aria-label={`Close ${tab.name}`}
-              title="Close tab"
-            >
-              <X size={11} />
-            </button>
-          </div>
+            {#snippet actions()}
+              <button
+                type="button"
+                tabindex={-1}
+                onclick={(e) => closeTab(tab.path, e)}
+                class="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 p-0.5 rounded hover:bg-surfaceHover text-textMuted hover:text-danger transition-opacity shrink-0"
+                aria-label={`Close ${tab.name}`}
+                title="Close tab"
+              >
+                <X size={11} aria-hidden="true" />
+              </button>
+            {/snippet}
+          </ClosableTabItem>
         {/each}
-      </div>
+      </ClosableTabBar>
       <ScrollCue target={tabStrip} axis="x" />
       </div>
     {/if}

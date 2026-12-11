@@ -584,8 +584,8 @@
         // "New Shell session" and moved out of that parent, so the filter
         // matched nothing and every run opened zero tabs while reporting clean.
         const newButtons = () => [...target.querySelectorAll("[data-terminal-new]:not([disabled])")];
-        const tabButtons = () => [...target.querySelectorAll('[data-terminal-tab] button[role="tab"]')];
-        const closeButtons = () => [...target.querySelectorAll('[data-terminal-tab] button:not([role="tab"])')];
+        const tabButtons = () => [...target.querySelectorAll('[data-terminal-tab] button[data-closable-tab-trigger]')];
+        const closeButtons = () => [...target.querySelectorAll('[data-terminal-tab] button:not([data-closable-tab-trigger])')];
         // The panel opens one shell on mount by itself, so a tab existing
         // proves nothing about the opener. Only tabs that appear after the
         // scenario starts clicking count as opened.
@@ -698,7 +698,7 @@
         // Arming failures first, so the four-entry cap can never hide them.
         otherCrashes: [...new Set([...armFailures, ...crashes.filter((c) => !c.includes("effect_update_depth_exceeded"))])].slice(0, 4),
         renderedChars: target.textContent.trim().length,
-        terminalTabs: target.querySelectorAll('[role="tablist"] button[role="tab"]').length,
+        terminalTabs: target.querySelectorAll('[role="toolbar"] button[data-closable-tab-trigger]').length,
         terminalPanels: target.querySelectorAll('[role="tabpanel"]').length,
         xtermScreens: target.querySelectorAll(".xterm-screen").length,
       };

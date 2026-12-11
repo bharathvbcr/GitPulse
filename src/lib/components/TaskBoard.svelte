@@ -82,7 +82,9 @@
     taskTabLabel,
     type TaskTabState,
   } from "../workbench/taskTabs";
-  import { focusTabAt, handleTablistKeydown } from "../dom/tablist";
+  import { focusToolbarAfterClose, focusToolbarItemAt, handleToolbarKeydown } from "../dom/tablist";
+  import ClosableTabBar from "./ClosableTabBar.svelte";
+  import ClosableTabItem from "./ClosableTabItem.svelte";
   import ScrollCue from "./ScrollCue.svelte";
   import TaskActionDialog from "./TaskActionDialog.svelte";
   import TaskMergeDialog from "./TaskMergeDialog.svelte";
@@ -1527,15 +1529,30 @@
     session = null;
     void restoreActiveTab();
   }
+  async function closeOpenTabFromKeyboard(id: string, index: number) {
+    await closeOpenTab(id);
+    await tick();
+    focusToolbarAfterClose(tabStrip, index);
+  }
   function onTaskTabStripKeydown(event: KeyboardEvent) {
-    const current = taskTabs.tabs.findIndex((tab) => tab.id === taskTabs.activeId);
-    const move = handleTablistKeydown(event.key, current, taskTabs.tabs.length);
-    if (!move) return;
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    const focusedId = event.target instanceof HTMLElement
+      ? event.target.closest<HTMLElement>("[data-task-tab]")?.dataset.taskTab
+      : undefined;
+    const current = focusedId
+      ? taskTabs.tabs.findIndex((tab) => tab.id === focusedId)
+      : taskTabs.tabs.findIndex((tab) => tab.id === taskTabs.activeId);
+    const action = handleToolbarKeydown(event.key, current, taskTabs.tabs.length);
+    if (!action) return;
     event.preventDefault();
-    const target = taskTabs.tabs[move.index];
+    const target = taskTabs.tabs[action.index];
     if (!target) return;
+    if (action.kind === "close") {
+      void closeOpenTabFromKeyboard(target.id, action.index);
+      return;
+    }
     void focusOpenTab(target.id);
-    focusTabAt(tabStrip, move.index);
+    focusToolbarItemAt(tabStrip, action.index);
   }
   /**
    * Move a workspace one place up or down the navigator (`workspaceOrder.ts`).
@@ -3562,51 +3579,42 @@
   {#if taskTabs.tabs.length}
     <div class="editor-dock">
       <div class="task-tabs">
-        <div
-          bind:this={tabStrip}
+        <ClosableTabBar
+          bind:element={tabStrip}
           class="task-tab-strip gp-header-scroll"
-          role="tablist"
           aria-label="Open tasks"
-          tabindex="-1"
+          tabindex={-1}
           onkeydown={onTaskTabStripKeydown}
         >
           {#each taskTabs.tabs as tab (tab.id)}
             {@const isActive = tab.id === taskTabs.activeId}
-            <div class="task-tab-shell" class:is-active={isActive} class:is-draft={tab.draft}>
-              <div
-                role="tab"
-                data-task-tab={tab.id}
-                tabindex={isActive ? 0 : -1}
-                aria-selected={isActive}
-                aria-controls={TASK_EDITOR_PANE_ID}
-                title={tab.draft ? `${taskTabLabel(tab)} (draft)` : tab.title}
-                onclick={() => void focusOpenTab(tab.id)}
-                onkeydown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    void focusOpenTab(tab.id);
-                  }
-                  if (e.key === "Delete" || e.key === "Backspace") {
-                    e.preventDefault();
-                    void closeOpenTab(tab.id);
-                  }
-                }}
-              >
-                {#if !tab.draft}<span class="tab-pip" data-status={tab.status ?? "backlog"}></span>{/if}
-                <span class="tab-title">{taskTabLabel(tab)}</span>
-              </div>
-              <button
-                type="button"
-                class="gp-icon-btn" data-size="sm" data-tone="danger"
-                tabindex="-1"
-                data-testid="task-tab-close"
-                aria-label={`Close ${taskTabLabel(tab)}`}
-                title="Close tab"
-                onclick={(e) => { e.stopPropagation(); void closeOpenTab(tab.id); }}
-              ><X size={11} /></button>
-            </div>
+            <ClosableTabItem
+              label={taskTabLabel(tab)}
+              active={isActive}
+              class="task-tab-shell {isActive ? 'is-active' : ''} {tab.draft ? 'is-draft' : ''}"
+              triggerClass="flex items-center gap-1.5 min-w-0 flex-1 py-[5px] bg-transparent border-0 text-left text-inherit cursor-pointer text-meta {tab.draft ? 'italic' : ''}"
+              triggerProps={{
+                "data-task-tab": tab.id,
+                title: tab.draft ? `${taskTabLabel(tab)} (draft)` : tab.title,
+              }}
+              onclick={() => void focusOpenTab(tab.id)}
+            >
+              {#if !tab.draft}<span class="tab-pip" data-status={tab.status ?? "backlog"}></span>{/if}
+              <span class="tab-title">{taskTabLabel(tab)}</span>
+              {#snippet actions()}
+                <button
+                  type="button"
+                  class="gp-icon-btn" data-size="sm" data-tone="danger"
+                  tabindex={-1}
+                  data-testid="task-tab-close"
+                  aria-label={`Close ${taskTabLabel(tab)}`}
+                  title="Close tab"
+                  onclick={(e) => { e.stopPropagation(); void closeOpenTab(tab.id); }}
+                ><X size={11} aria-hidden="true" /></button>
+              {/snippet}
+            </ClosableTabItem>
           {/each}
-        </div>
+        </ClosableTabBar>
         <ScrollCue target={tabStrip} axis="x" />
       </div>
       {#if session}
@@ -3785,12 +3793,10 @@
   /* Same token the sheet below uses (app.css): the strip and the sheet are
      one column and must not be able to disagree about its width. */
   .task-tabs{position:relative;width:var(--gp-task-sheet-w);flex-shrink:0}
-  .task-tab-strip{display:flex;align-items:stretch;gap:4px;min-width:0;overflow-x:auto;padding:6px 8px}
-  .task-tab-shell{display:flex;align-items:center;gap:2px;flex-shrink:0;max-width:190px;border-radius:var(--gp-r-full);border:1px solid transparent;padding:0 2px 0 8px}
-  .task-tab-shell.is-active{border-color:rgb(var(--c-accent) / 0.35);background:color-mix(in srgb,rgb(var(--c-accent)) 12%,transparent)}
-  .task-tab-shell.is-draft [role="tab"]{font-style:italic}
-  .task-tab-shell [role="tab"]{display:flex;align-items:center;gap:6px;min-width:0;flex:1;padding:5px 0;cursor:pointer;font-size:var(--text-meta)}
-  .task-tab-shell .gp-icon-btn{flex-shrink:0}
+  .task-tabs :global(.task-tab-strip){display:flex;align-items:stretch;gap:4px;min-width:0;overflow-x:auto;padding:6px 8px}
+  .task-tabs :global(.task-tab-shell){display:flex;align-items:center;gap:2px;flex-shrink:0;max-width:190px;border-radius:var(--gp-r-full);border:1px solid transparent;padding:0 2px 0 8px}
+  .task-tabs :global(.task-tab-shell.is-active){border-color:rgb(var(--c-accent) / 0.35);background:color-mix(in srgb,rgb(var(--c-accent)) 12%,transparent)}
+  .task-tabs :global(.task-tab-shell .gp-icon-btn){flex-shrink:0}
   .tab-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
   .tab-pip{width:6px;height:6px;border-radius:var(--gp-r-full);flex-shrink:0;background:rgb(var(--c-accent))}
   .task-panel{flex:1;min-height:0;display:flex}

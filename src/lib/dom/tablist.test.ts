@@ -1,6 +1,16 @@
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
-import { handleTablistKeydown, isTablistKey, panelId, tabId, tabProps } from "./tablist";
+import { describe, expect, it, vi } from "vitest";
+import {
+  CLOSABLE_TAB_SELECTOR,
+  focusToolbarAfterClose,
+  focusToolbarItemAt,
+  handleTablistKeydown,
+  handleToolbarKeydown,
+  isTablistKey,
+  panelId,
+  tabId,
+  tabProps,
+} from "./tablist";
 
 const read = (path: string) =>
   readFileSync(new URL(`../components/${path}`, import.meta.url), "utf8");
@@ -45,11 +55,72 @@ describe("handleTablistKeydown", () => {
   });
 });
 
+describe("handleToolbarKeydown", () => {
+  it("moves horizontally with ArrowLeft, ArrowRight, Home, and End", () => {
+    expect(handleToolbarKeydown("ArrowRight", 0, 3)).toEqual({ kind: "move", index: 1 });
+    expect(handleToolbarKeydown("ArrowRight", 2, 3)).toEqual({ kind: "move", index: 0 });
+    expect(handleToolbarKeydown("ArrowLeft", 0, 3)).toEqual({ kind: "move", index: 2 });
+    expect(handleToolbarKeydown("Home", 2, 3)).toEqual({ kind: "move", index: 0 });
+    expect(handleToolbarKeydown("End", 0, 3)).toEqual({ kind: "move", index: 2 });
+  });
+
+  it("returns close action on Delete and Backspace unless closable is false", () => {
+    expect(handleToolbarKeydown("Delete", 1, 3)).toEqual({ kind: "close", index: 1 });
+    expect(handleToolbarKeydown("Backspace", 2, 3)).toEqual({ kind: "close", index: 2 });
+    expect(handleToolbarKeydown("Delete", 1, 3, { closable: false })).toBeNull();
+    expect(handleToolbarKeydown("Backspace", 1, 3, { closable: false })).toBeNull();
+    expect(handleToolbarKeydown("Delete", -1, 3)).toBeNull();
+    expect(handleToolbarKeydown("Delete", 3, 3)).toBeNull();
+  });
+
+  it("ignores keys it does not own", () => {
+    for (const key of ["ArrowUp", "ArrowDown", "Enter", " ", "Tab", "a"]) {
+      expect(handleToolbarKeydown(key, 0, 3), key).toBeNull();
+    }
+  });
+});
+
+describe("focusToolbarItemAt and focusToolbarAfterClose", () => {
+  const makeFakeEl = (name: string) => ({ name, focus: vi.fn() }) as unknown as HTMLElement;
+  const makeContainer = (items: HTMLElement[]) =>
+    ({
+      focus: vi.fn(),
+      querySelectorAll: vi.fn((selector: string) => (selector === CLOSABLE_TAB_SELECTOR ? items : [])),
+    }) as unknown as HTMLElement;
+
+  it("focuses the requested trigger index", () => {
+    const items = [makeFakeEl("a"), makeFakeEl("b"), makeFakeEl("c")];
+    const container = makeContainer(items);
+    expect(focusToolbarItemAt(container, 1)).toBe(items[1]);
+    expect(items[1].focus).toHaveBeenCalledTimes(1);
+  });
+
+  it("recovers focus to the next remaining tab after closing, or the last tab when closing the end", () => {
+    const afterMiddleClose = [makeFakeEl("a"), makeFakeEl("c")];
+    const container1 = makeContainer(afterMiddleClose);
+    expect(focusToolbarAfterClose(container1, 1)).toBe(afterMiddleClose[1]);
+    expect(afterMiddleClose[1].focus).toHaveBeenCalledTimes(1);
+
+    const afterLastClose = [makeFakeEl("a"), makeFakeEl("b")];
+    const container2 = makeContainer(afterLastClose);
+    expect(focusToolbarAfterClose(container2, 2)).toBe(afterLastClose[1]);
+    expect(afterLastClose[1].focus).toHaveBeenCalledTimes(1);
+  });
+
+  it("falls back to container or explicit fallback when the last tab closes", () => {
+    const container = makeContainer([]);
+    const fallback = makeFakeEl("fallback");
+    expect(focusToolbarAfterClose(container, 0, CLOSABLE_TAB_SELECTOR, fallback)).toBe(fallback);
+    expect(fallback.focus).toHaveBeenCalledTimes(1);
+
+    expect(focusToolbarAfterClose(container, 0)).toBe(container);
+    expect(container.focus).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("every tablist in the app implements the pattern it announces", () => {
   const TABLISTS: Array<[string, string]> = [
     ["ViewSectionTabs.svelte", "section switcher"],
-    ["FileViewer.svelte", "open-file strip"],
-    ["TaskBoard.svelte", "open-task strip"],
   ];
 
   it.each(TABLISTS)("%s handles arrow keys", (file) => {
@@ -68,12 +139,18 @@ describe("every tablist in the app implements the pattern it announces", () => {
     expect(read(file)).toContain("aria-controls=");
   });
 
-  it("has a real tabpanel for each of them", () => {
-    // The defect: three tablists declared `role="tab"` and `aria-controls`
-    // while no element in the app carried `role="tabpanel"` at all.
+  it("has a real tabpanel for the section switcher", () => {
     expect(read("ViewSectionPanel.svelte")).toContain('role="tabpanel"');
-    expect(read("FileViewer.svelte")).toContain('role="tabpanel"');
-    expect(read("TaskBoard.svelte")).toContain('role="tabpanel"');
+  });
+
+  it("migrates closable tab strips onto ClosableTabBar with toolbar semantics", () => {
+    for (const file of ["RepoTabBar.svelte", "TerminalPanel.svelte", "FileViewer.svelte", "TaskBoard.svelte"]) {
+      const source = read(file).replace(/<!--[\s\S]*?-->/g, "");
+      expect(source, file).toContain("<ClosableTabBar");
+      expect(source, file).toContain("<ClosableTabItem");
+      expect(source, file).not.toContain('role="tablist"');
+      expect(source, file).not.toContain('role="tab"');
+    }
   });
 
   it("names the section tablist by its display label, not its raw id", () => {
