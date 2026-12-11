@@ -8,6 +8,9 @@
    *   pending inline review submission (pinned to `head_oid`), and merge controls
    */
   import { untrack } from "svelte";
+  import { crossfade } from "svelte/transition";
+  import { isMacOS } from "../../platform";
+  import { liquidSelection } from "../../ui/transitions";
   import {
     ArrowLeft,
     CheckCircle2,
@@ -73,6 +76,9 @@
     toInlineReviewComments,
     type AddReviewCommentInput,
   } from "../../diff/reviewComments";
+
+  const macos = isMacOS();
+  const [sendSelection, receiveSelection] = crossfade(liquidSelection());
 
   let {
     repoPath,
@@ -939,7 +945,7 @@
           </div>
 
           <div class="flex items-center gap-2 shrink-0">
-            <div class="gp-segmented inline-flex p-0.5!" role="tablist" aria-label="Diff layout mode">
+            <div class="gp-segmented inline-flex p-0.5!" class:gp-liquid-tabs={macos} role="tablist" aria-label="Diff layout mode">
               <button
                 type="button"
                 role="tab"
@@ -948,7 +954,15 @@
                 data-active={diffViewMode === "single" ? "true" : "false"}
                 onclick={() => (diffViewMode = "single")}
               >
-                Single file
+                {#if macos && diffViewMode === "single"}
+                  <span
+                    class="gp-liquid-selection gp-gpu"
+                    aria-hidden="true"
+                    in:receiveSelection={{ key: "pr-workspace-diff-mode" }}
+                    out:sendSelection={{ key: "pr-workspace-diff-mode" }}
+                  ></span>
+                {/if}
+                <span>Single file</span>
               </button>
               <button
                 type="button"
@@ -958,7 +972,15 @@
                 data-active={diffViewMode === "multi" ? "true" : "false"}
                 onclick={() => (diffViewMode = "multi")}
               >
-                Loaded ({Object.keys(loadedFileDiffs).length})
+                {#if macos && diffViewMode === "multi"}
+                  <span
+                    class="gp-liquid-selection gp-gpu"
+                    aria-hidden="true"
+                    in:receiveSelection={{ key: "pr-workspace-diff-mode" }}
+                    out:sendSelection={{ key: "pr-workspace-diff-mode" }}
+                  ></span>
+                {/if}
+                <span>Loaded ({Object.keys(loadedFileDiffs).length})</span>
               </button>
             </div>
           </div>
@@ -1089,7 +1111,7 @@
           data-testid="pr-workspace-right-drawer"
         >
           <div class="px-3 pt-2.5 pb-1.5 flex items-center justify-between gap-2">
-            <div class="gp-segmented inline-flex p-0.5!" role="tablist" aria-label="Review drawer tabs">
+            <div class="gp-segmented inline-flex p-0.5!" class:gp-liquid-tabs={macos} role="tablist" aria-label="Review drawer tabs">
               <button
                 type="button"
                 role="tab"
@@ -1098,7 +1120,15 @@
                 data-active={drawerTab === "threads" ? "true" : "false"}
                 onclick={() => (drawerTab = "threads")}
               >
-                Threads ({syncedThreads.length})
+                {#if macos && drawerTab === "threads"}
+                  <span
+                    class="gp-liquid-selection gp-gpu"
+                    aria-hidden="true"
+                    in:receiveSelection={{ key: "pr-workspace-drawer-tab" }}
+                    out:sendSelection={{ key: "pr-workspace-drawer-tab" }}
+                  ></span>
+                {/if}
+                <span>Threads ({syncedThreads.length})</span>
               </button>
               <button
                 type="button"
@@ -1108,7 +1138,15 @@
                 data-active={drawerTab === "review" ? "true" : "false"}
                 onclick={() => (drawerTab = "review")}
               >
-                Review ({draftComments.length})
+                {#if macos && drawerTab === "review"}
+                  <span
+                    class="gp-liquid-selection gp-gpu"
+                    aria-hidden="true"
+                    in:receiveSelection={{ key: "pr-workspace-drawer-tab" }}
+                    out:sendSelection={{ key: "pr-workspace-drawer-tab" }}
+                  ></span>
+                {/if}
+                <span>Review ({draftComments.length})</span>
               </button>
             </div>
           </div>
@@ -1133,7 +1171,7 @@
               <!-- Review threads filter & bulk dispatch -->
               <section class="space-y-2">
                 <div class="flex flex-wrap items-center justify-between gap-2">
-                  <div class="gp-segmented inline-flex p-0.5!" role="tablist" aria-label="Filter review threads">
+                  <div class="gp-segmented inline-flex p-0.5!" class:gp-liquid-tabs={macos} role="tablist" aria-label="Filter review threads">
                     {#each ["all", "unresolved", "resolved"] as mode (mode)}
                       <button
                         type="button"
@@ -1143,7 +1181,15 @@
                         data-active={threadFilter === mode ? "true" : "false"}
                         onclick={() => (threadFilter = mode as "all" | "unresolved" | "resolved")}
                       >
-                        {mode}
+                        {#if macos && threadFilter === mode}
+                          <span
+                            class="gp-liquid-selection gp-gpu"
+                            aria-hidden="true"
+                            in:receiveSelection={{ key: "pr-workspace-thread-filter" }}
+                            out:sendSelection={{ key: "pr-workspace-thread-filter" }}
+                          ></span>
+                        {/if}
+                        <span>{mode}</span>
                       </button>
                     {/each}
                   </div>
