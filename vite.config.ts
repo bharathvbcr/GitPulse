@@ -8,7 +8,7 @@ import { gitpulseIgnoreNestedWorktrees } from "./scripts/vite-watch.mjs";
 
 /**
  * Entry-chunk ceiling. Vendor runtimes (svelte, xterm, lucide, tauri) are split
- * out by `gitpulseManualChunk`, so this bounds FIRST-PARTY application code
+ * out by `gitpulseCodeSplitting`, so this bounds FIRST-PARTY application code
  * only — its job is to catch a dependency accidentally landing in the entry
  * chunk, which shows up as a jump of tens of kilobytes, not as steady growth.
  *
@@ -57,33 +57,109 @@ const MAX_PRODUCTION_CHUNK_BYTES = 640_000;
  * Each icon is its own module, so this does not fragment the build the way an
  * unsplit monolithic package would: an icon is placed with its importers.
  */
-export function gitpulseManualChunk(id: string): string | undefined {
-  const normalized = id.replaceAll("\\", "/");
-  if (!normalized.includes("/node_modules/")) return undefined;
-  if (normalized.includes("/node_modules/@xterm/addon-")) return "vendor-xterm-addons";
-  if (normalized.includes("/node_modules/@xterm/")) return "vendor-xterm";
-  if (normalized.includes("/node_modules/@lucide/svelte/")) return undefined;
-  if (normalized.includes("/node_modules/svelte/")) return "vendor-svelte";
-  if (normalized.includes("/node_modules/@tauri-apps/")) return "vendor-tauri";
-  return "vendor";
+function normalizeModuleId(id: string): string {
+  return id.replaceAll("\\", "/");
 }
 
+export const gitpulseVendorGroups = [
+  {
+    name: "vendor-xterm-addons",
+    priority: 40,
+    minSize: 0,
+    test: (id: string) => normalizeModuleId(id).includes("/node_modules/@xterm/addon-"),
+  },
+  {
+    name: "vendor-xterm",
+    priority: 30,
+    minSize: 0,
+    test: (id: string) => normalizeModuleId(id).includes("/node_modules/@xterm/"),
+  },
+  {
+    name: "vendor-svelte",
+    priority: 20,
+    minSize: 0,
+    test: (id: string) => normalizeModuleId(id).includes("/node_modules/svelte/"),
+  },
+  {
+    name: "vendor-tauri",
+    priority: 20,
+    minSize: 0,
+    test: (id: string) => normalizeModuleId(id).includes("/node_modules/@tauri-apps/"),
+  },
+  {
+    name: "vendor",
+    priority: 10,
+    minSize: 0,
+    test: (id: string) => {
+      const normalized = normalizeModuleId(id);
+      return (
+        normalized.includes("/node_modules/") &&
+        !normalized.includes("/node_modules/@lucide/svelte/")
+      );
+    },
+  },
+];
+
+/**
+ * Resolve which named vendor `codeSplitting` group captures a module id, in
+ * priority then declaration order. Exported so unit tests exercise the live
+ * vendor matcher directly.
+ */
+export function gitpulseCodeSplittingGroup(id: string): string | undefined {
+  const ordered = [...gitpulseVendorGroups].sort(
+    (a, b) => (b.priority ?? 0) - (a.priority ?? 0),
+  );
+  for (const group of ordered) {
+    if (group.test(id)) return group.name;
+  }
+  return undefined;
+}
+
+const isAppModule = (id: string) => !normalizeModuleId(id).includes("/node_modules/");
+
+export const gitpulseCodeSplitting = {
+  minSize: 4_000,
+  groups: [
+    ...gitpulseVendorGroups,
+    {
+      name: "shared",
+      tags: ["$initial"] as ["$initial"],
+      minShareCount: 2,
+      entriesAware: true,
+      entriesAwareMergeThreshold: 20_000,
+      priority: 5,
+      test: isAppModule,
+    },
+    {
+      name: "shared-lazy",
+      minShareCount: 2,
+      entriesAware: true,
+      entriesAwareMergeThreshold: 0,
+      priority: 0,
+      test: isAppModule,
+    },
+  ],
+};
+
 /** Fail the build if later imports silently recreate the monolithic bundle. */
-function gitpulseBundleBudget(): Plugin {
+export function gitpulseBundleBudget(): Plugin {
   return {
     name: "gitpulse-bundle-budget",
     apply: "build",
-    generateBundle(_options, bundle) {
-      for (const output of Object.values(bundle)) {
-        if (output.type !== "chunk") continue;
-        const bytes = Buffer.byteLength(output.code, "utf8");
-        if (bytes > MAX_PRODUCTION_CHUNK_BYTES) {
-          this.error(
-            `production chunk ${output.fileName} is ${bytes} bytes; ` +
-              `the GitPulse limit is ${MAX_PRODUCTION_CHUNK_BYTES} bytes`,
-          );
+    generateBundle: {
+      order: "post",
+      handler(_options, bundle) {
+        for (const output of Object.values(bundle)) {
+          if (output.type !== "chunk") continue;
+          const bytes = Buffer.byteLength(output.code, "utf8");
+          if (bytes > MAX_PRODUCTION_CHUNK_BYTES) {
+            this.error(
+              `production chunk ${output.fileName} is ${bytes} bytes; ` +
+                `the GitPulse limit is ${MAX_PRODUCTION_CHUNK_BYTES} bytes`,
+            );
+          }
         }
-      }
+      },
     },
   };
 }
@@ -161,10 +237,15 @@ export default defineConfig({
     // WKWebView/WebKitGTK follow the system WebKit, WebView2 follows Edge.
     target: ["safari16.4", "chrome111", "edge111"],
     sourcemap: "hidden",
-    rollupOptions: {
+    rolldownOptions: {
       input: { main: "index.html", status: "status.html" },
       output: {
-        manualChunks: gitpulseManualChunk,
+        // Merging small `entriesAware` subgroups (`entriesAwareMergeThreshold`)
+        // can introduce cross-chunk import cycles between shared `$initial`
+        // chunks; `strictExecutionOrder` wraps module bodies so exports always
+        // initialize in source order instead of throwing a startup TypeError.
+        strictExecutionOrder: true,
+        codeSplitting: gitpulseCodeSplitting,
       },
     },
   },
