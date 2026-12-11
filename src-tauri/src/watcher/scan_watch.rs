@@ -29,10 +29,9 @@
 //! rules and narrowing take on start and after index writes.
 
 use super::{start_watch_observed, unwatch, WatcherState};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
-use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Scan watches kept at once, beside the tab watches' own limit.
@@ -45,6 +44,13 @@ const REAP_TICK: Duration = Duration::from_secs(60);
 /// the next scan asks again.
 const QUEUE: usize = 64;
 
+#[derive(Default)]
+struct ScanQueue {
+    requests: VecDeque<String>,
+    paused: bool,
+    stopped: bool,
+}
+
 struct ScanWatches {
     /// The scan watches' own sessions.
     state: WatcherState,
@@ -52,7 +58,10 @@ struct ScanWatches {
     tabs: WatcherState,
     /// When each worktree (canonical path) was last asked for.
     wanted: Mutex<HashMap<String, Instant>>,
-    requests: SyncSender<String>,
+    /// Bounded request queue plus pause/stop control flags.
+    queue: Mutex<ScanQueue>,
+    /// Signals the background loop on new requests, pause, resume, or stop.
+    cvar: Condvar,
 }
 
 fn installed() -> &'static OnceLock<ScanWatches> {
@@ -63,18 +72,12 @@ fn installed() -> &'static OnceLock<ScanWatches> {
 /// Starts the scan watches beside the app's tab watches (`tabs`), and lets
 /// both vouch to the status cell. Called once, from the app's setup.
 pub fn install(tabs: &WatcherState) {
-    super::vouch::install(tabs);
+    super::lifecycle::register(tabs);
     if !cfg!(target_os = "macos") {
         return;
     }
-    let (tx, rx) = sync_channel::<String>(QUEUE);
-    let scan = ScanWatches {
-        state: WatcherState::default(),
-        tabs: tabs.clone(),
-        wanted: Mutex::new(HashMap::new()),
-        requests: tx,
-    };
-    super::vouch::install(&scan.state);
+    let scan = ScanWatches::new(tabs.clone());
+    super::lifecycle::register(&scan.state);
     if installed().set(scan).is_err() {
         return;
     }
@@ -82,17 +85,43 @@ pub fn install(tabs: &WatcherState) {
         let Some(scan) = installed().get() else {
             return;
         };
-        loop {
-            let asked = match rx.recv_timeout(REAP_TICK) {
-                Ok(key) => Some(key),
-                Err(RecvTimeoutError::Timeout) => None,
-                Err(RecvTimeoutError::Disconnected) => return,
-            };
-            scan.step(asked, Instant::now());
-        }
+        scan.run_loop(REAP_TICK);
     });
     if let Err(error) = started {
         log::warn!(target: "watcher", "scan watches not started: {error}");
+    }
+}
+
+/// Pauses `scan_watch` admission and parks its background loop without timer
+/// wakeups (used when the main WebView hibernates). Safe and O(1) on the main
+/// thread; a no-op when `scan_watch` is not installed.
+pub(crate) fn pause() {
+    if let Some(scan) = installed().get() {
+        scan.pause_admission();
+    }
+}
+
+/// Re-enables `scan_watch` admission after waking from hibernation.
+/// A no-op when `scan_watch` is not installed.
+pub(crate) fn resume() {
+    if let Some(scan) = installed().get() {
+        scan.resume_admission();
+    }
+}
+
+/// Permanently stops the `scan_watch` background loop on application exit.
+/// A no-op when `scan_watch` is not installed.
+pub(crate) fn stop() {
+    if let Some(scan) = installed().get() {
+        scan.stop_loop();
+    }
+}
+
+/// Drops any pending or remembered scan-watch interest in `target_path` so a
+/// worktree being removed is not re-admitted by the scan-watch loop.
+pub(crate) fn forget(target_path: &str) {
+    if let Some(scan) = installed().get() {
+        scan.forget_path(target_path);
     }
 }
 
@@ -102,18 +131,145 @@ pub(crate) fn want(dir: &Path) {
     let Some(scan) = installed().get() else {
         return;
     };
-    let key = dir.to_string_lossy().into_owned();
-    scan.wanted
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(key.clone(), Instant::now());
-    if super::vouch::voucher_for(dir).is_none() {
-        let _ = scan.requests.try_send(key);
-    }
+    scan.enqueue_want(dir);
 }
 
 impl ScanWatches {
+    fn new(tabs: WatcherState) -> Self {
+        Self {
+            state: WatcherState::default(),
+            tabs,
+            wanted: Mutex::new(HashMap::new()),
+            queue: Mutex::new(ScanQueue::default()),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn is_paused_or_stopped(&self) -> bool {
+        let q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        q.paused || q.stopped
+    }
+
+    fn pause_admission(&self) {
+        {
+            let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            q.paused = true;
+            q.requests.clear();
+        }
+        self.wanted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.cvar.notify_all();
+    }
+
+    fn resume_admission(&self) {
+        {
+            let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            if q.stopped {
+                return;
+            }
+            q.paused = false;
+        }
+        self.cvar.notify_all();
+    }
+
+    fn stop_loop(&self) {
+        {
+            let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            q.paused = true;
+            q.stopped = true;
+            q.requests.clear();
+        }
+        self.wanted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.cvar.notify_all();
+    }
+
+    fn forget_path(&self, target_path: &str) {
+        let mut keys = super::watch_lookup_keys(target_path);
+        for lexical in super::lexical_normalizations(target_path) {
+            if !keys.contains(&lexical) {
+                keys.push(lexical);
+            }
+        }
+        {
+            let mut wanted = self.wanted.lock().unwrap_or_else(PoisonError::into_inner);
+            for key in &keys {
+                wanted.remove(key);
+            }
+        }
+        let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        q.requests
+            .retain(|queued| !keys.iter().any(|k| k == queued));
+    }
+
+    fn enqueue_want(&self, dir: &Path) {
+        let key = dir.to_string_lossy().into_owned();
+        {
+            let q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            if q.paused || q.stopped {
+                return;
+            }
+        }
+        self.wanted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.clone(), Instant::now());
+        if super::vouch::voucher_for(dir).is_none() {
+            let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            if !q.paused && !q.stopped && q.requests.len() < QUEUE {
+                q.requests.push_back(key);
+                self.cvar.notify_one();
+            }
+        }
+    }
+
+    fn run_loop(&self, reap_tick: Duration) {
+        loop {
+            let asked = {
+                let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+                loop {
+                    if q.stopped {
+                        return;
+                    }
+                    if q.paused {
+                        // Park with zero timer wakeups while hibernated.
+                        q = self.cvar.wait(q).unwrap_or_else(PoisonError::into_inner);
+                        continue;
+                    }
+                    if let Some(key) = q.requests.pop_front() {
+                        break Some(key);
+                    }
+                    let (guard, timeout) = self
+                        .cvar
+                        .wait_timeout(q, reap_tick)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    q = guard;
+                    if q.stopped {
+                        return;
+                    }
+                    if q.paused {
+                        continue;
+                    }
+                    if let Some(key) = q.requests.pop_front() {
+                        break Some(key);
+                    }
+                    if timeout.timed_out() {
+                        break None;
+                    }
+                }
+            };
+            self.step(asked, Instant::now());
+        }
+    }
+
     fn step(&self, asked: Option<String>, now: Instant) {
+        if self.is_paused_or_stopped() {
+            return;
+        }
         let watched: HashSet<String> = self.state.watched_roots().into_iter().collect();
         let wanted = self
             .wanted
@@ -139,12 +295,25 @@ impl ScanWatches {
             }
         }
         if let Some(key) = decision.start {
-            if let Err(error) = start_watch_observed(&self.state, key.clone(), |_| {}, |_| {}) {
-                log::debug!(
-                    target: "watcher",
-                    "scan watch on {key} not started: {}",
-                    error.message()
-                );
+            if self.is_paused_or_stopped() {
+                return;
+            }
+            match start_watch_observed(&self.state, key.clone(), |_| {}, |_| {}) {
+                Ok(_) => {
+                    // If pause/stop raced with native registration, retire the
+                    // just-created session immediately so hibernation/exit
+                    // leaves zero leaked scan watches.
+                    if self.is_paused_or_stopped() {
+                        let _ = unwatch(&self.state, key);
+                    }
+                }
+                Err(error) => {
+                    log::debug!(
+                        target: "watcher",
+                        "scan watch on {key} not started: {}",
+                        error.message()
+                    );
+                }
             }
         }
     }
@@ -310,5 +479,49 @@ mod tests {
         // The unit-test process never runs the app's setup.
         want(Path::new("/definitely/not/installed"));
         assert!(installed().get().is_none());
+    }
+
+    #[test]
+    fn pause_suppresses_admission_parks_loop_and_stop_exits_cleanly() {
+        let scan = std::sync::Arc::new(ScanWatches::new(WatcherState::default()));
+        let worker_scan = std::sync::Arc::clone(&scan);
+        let handle = std::thread::spawn(move || {
+            worker_scan.run_loop(Duration::from_millis(20));
+        });
+
+        scan.pause_admission();
+        scan.enqueue_want(Path::new("/worktree/while-paused"));
+        assert!(
+            scan.wanted
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty(),
+            "paused scan_watch must ignore want()"
+        );
+        assert!(
+            scan.queue
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .requests
+                .is_empty(),
+            "paused scan_watch must not enqueue requests"
+        );
+
+        scan.resume_admission();
+        scan.enqueue_want(Path::new("/worktree/after-resume"));
+        scan.forget_path("/worktree/after-resume");
+        assert!(
+            !scan
+                .wanted
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains_key("/worktree/after-resume"),
+            "forget_path must drop wanted entry"
+        );
+
+        scan.stop_loop();
+        handle
+            .join()
+            .expect("scan_watch loop must exit cleanly on stop");
     }
 }

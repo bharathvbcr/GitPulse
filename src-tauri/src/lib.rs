@@ -342,7 +342,11 @@ pub fn run() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--background"]),
         ))
-        .manage(crate::watcher::WatcherState::default())
+        .manage({
+            let watcher_state = crate::watcher::WatcherState::default();
+            crate::watcher::lifecycle::register(&watcher_state);
+            watcher_state
+        })
         .manage(desktop::DesktopState::default())
         .manage(workbench::WorkbenchState::default())
         .manage(mavi::MaviState::default())
