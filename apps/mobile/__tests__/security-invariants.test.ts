@@ -31,6 +31,10 @@ import {
   isPtyInputUnlocked,
   type EncryptedTunnelSocket,
 } from "../src/client/ControlPlaneClient";
+import {
+  assertSecureRelayUrl,
+  setActiveMdmAllowedRelayOrigins,
+} from "../src/client/noiseRelayTransport";
 import { parsePairingQrPayload } from "../src/protocol/types";
 
 const MOBILE_ROOT = path.resolve(__dirname, "..");
@@ -751,3 +755,97 @@ describe("Opus #23 P1: Steering authenticity via native biometric P-256 SignedSt
     expect(kotlinSheet).toContain('"text_sha256" to textSha256');
   });
 });
+
+describe("Enterprise OTA certificate & MDM relay allowlist", () => {
+  afterEach(() => {
+    setActiveMdmAllowedRelayOrigins(null, null);
+  });
+
+  it("commits a valid offline-generated public X.509 OTA certificate with zero private keys", () => {
+    const certPath = path.join(MOBILE_ROOT, "certificates/code-signing-certificate.pem");
+    expect(fs.existsSync(certPath)).toBe(true);
+    const pem = fs.readFileSync(certPath, "utf8");
+    expect(pem).toContain("-----BEGIN CERTIFICATE-----");
+    expect(pem).toContain("-----END CERTIFICATE-----");
+    expect(pem).not.toMatch(/PRIVATE KEY/i);
+  });
+
+  it("validateMobileAppConfig fails when .pem is absent or updates.url uses zero UUID in release builds", () => {
+    const base = buildMobileAppConfig({});
+    expect(() =>
+      validateMobileAppConfig({
+        ...base,
+        updates: {
+          ...base.updates,
+          codeSigningCertificate: "./certificates/nonexistent-ota-cert.pem",
+        },
+      }),
+    ).toThrow(/missing/i);
+
+    expect(() =>
+      validateMobileAppConfig(
+        {
+          ...base,
+          updates: {
+            ...base.updates,
+            url: "https://u.expo.dev/00000000-0000-0000-0000-000000000000",
+          },
+        },
+        { release: true },
+      ),
+    ).toThrow(/zero UUID/i);
+
+    expect(() =>
+      validateMobileAppConfig(
+        {
+          ...base,
+          updates: {
+            ...base.updates,
+            url: "https://u.expo.dev/11111111-2222-3333-4444-555555555555",
+          },
+        },
+        { release: true },
+      ),
+    ).not.toThrow();
+  });
+
+  it("assertSecureRelayUrl enforces MDM allowed_relay_origins and fails closed when malformed", () => {
+    const allowlist = ["https://relay.corp.example", "https://relay-eu.corp.example:8443"];
+
+    expect(
+      assertSecureRelayUrl("https://relay.corp.example/v1/devices/enroll", {
+        allowedRelayOrigins: allowlist,
+      }).hostname,
+    ).toBe("relay.corp.example");
+
+    expect(
+      assertSecureRelayUrl("wss://relay-eu.corp.example:8443/v1/tunnel/ws", {
+        allowedRelayOrigins: allowlist,
+      }).hostname,
+    ).toBe("relay-eu.corp.example");
+
+    expect(() =>
+      assertSecureRelayUrl("https://rogue.attacker.example/v1/devices/enroll", {
+        allowedRelayOrigins: allowlist,
+      }),
+    ).toThrow(/MDM POLICY VIOLATION/i);
+
+    expect(() =>
+      assertSecureRelayUrl("http://127.0.0.1:8787/v1/devices/enroll", {
+        allowedRelayOrigins: allowlist,
+      }),
+    ).toThrow(/MDM POLICY VIOLATION/i);
+
+    expect(() =>
+      assertSecureRelayUrl("https://relay.corp.example", {
+        allowedRelayOrigins: [],
+      }),
+    ).toThrow(/MDM POLICY VIOLATION/i);
+
+    setActiveMdmAllowedRelayOrigins(null, "invalid allowed_relay_origins");
+    expect(() => assertSecureRelayUrl("https://relay.corp.example")).toThrow(
+      /MDM POLICY VIOLATION.*malformed/i,
+    );
+  });
+});
+

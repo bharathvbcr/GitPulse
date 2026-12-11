@@ -263,6 +263,7 @@ opencode.json
 *.db-shm
 *.rdb
 *.pem
+!apps/mobile/certificates/code-signing-certificate.pem
 *.key
 *.cert
 *.crt

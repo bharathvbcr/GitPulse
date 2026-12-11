@@ -54,6 +54,68 @@ export interface NoiseRelayTransportOptions {
   readonly fetchImpl?: RelayFetchImpl;
   readonly crypto?: NoiseRelayCryptoFacade;
   readonly now?: () => number;
+  /** Optional MDM-enforced relay origin allowlist (e.g. ["https://relay.corp.example"]). */
+  readonly allowedRelayOrigins?: readonly string[] | null;
+}
+
+export interface AssertSecureRelayUrlOptions {
+  readonly allowedRelayOrigins?: readonly string[] | null;
+}
+
+let activeMdmAllowedRelayOrigins: readonly string[] | null = null;
+let activeMdmMalformedError: string | null = null;
+
+/**
+ * Configures the process-wide MDM `allowed_relay_origins` policy enforced by
+ * `assertSecureRelayUrl`. Pass `null` when unmanaged. Pass a malformed error
+ * string to fail closed on every relay URL check.
+ */
+export function setActiveMdmAllowedRelayOrigins(
+  origins: readonly string[] | null,
+  malformedError: string | null = null,
+): void {
+  activeMdmAllowedRelayOrigins = origins;
+  activeMdmMalformedError = malformedError;
+}
+
+export function getActiveMdmAllowedRelayOrigins(): readonly string[] | null {
+  return activeMdmAllowedRelayOrigins;
+}
+
+export function normalizeRelayOrigin(rawUrl: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new Error(`MDM POLICY VIOLATION: Malformed relay origin "${rawUrl}".`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("MDM POLICY VIOLATION: Relay origin must not contain credentials.");
+  }
+  const proto = parsed.protocol.toLowerCase();
+  if (proto !== "https:" && proto !== "wss:") {
+    throw new Error(
+      `MDM POLICY VIOLATION: Allowed relay origin "${rawUrl}" must use https:// or wss://.`,
+    );
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (!host) {
+    throw new Error(`MDM POLICY VIOLATION: Relay origin "${rawUrl}" is missing a hostname.`);
+  }
+  const port = parsed.port && parsed.port !== "443" ? `:${parsed.port}` : "";
+  return `https://${host}${port}`;
+}
+
+export function isRelayOriginAllowed(
+  rawUrl: string,
+  allowedRelayOrigins: readonly string[],
+): boolean {
+  if (!Array.isArray(allowedRelayOrigins) || allowedRelayOrigins.length === 0) {
+    return false;
+  }
+  const targetOrigin = normalizeRelayOrigin(rawUrl);
+  const normalizedAllowed = new Set(allowedRelayOrigins.map((o) => normalizeRelayOrigin(o)));
+  return normalizedAllowed.has(targetOrigin);
 }
 
 export class RelayHttpError extends Error {
@@ -74,7 +136,16 @@ export class RelayHttpError extends Error {
  * - Cleartext `http://` / `ws://` is permitted ONLY for strict loopback hosts
  *   (`127.0.0.1`, `localhost`, `[::1]`).
  */
-export function assertSecureRelayUrl(rawUrl: string): URL {
+export function assertSecureRelayUrl(
+  rawUrl: string,
+  options?: AssertSecureRelayUrlOptions,
+): URL {
+  if (activeMdmMalformedError && options?.allowedRelayOrigins === undefined) {
+    throw new Error(
+      `MDM POLICY VIOLATION: Managed configuration is malformed (${activeMdmMalformedError}); relay access is blocked fail-closed.`,
+    );
+  }
+
   const trimmed = rawUrl.trim();
   if (!trimmed) {
     throw new Error("SECURITY VIOLATION: Relay URL must be non-empty.");
@@ -92,6 +163,31 @@ export function assertSecureRelayUrl(rawUrl: string): URL {
   }
 
   const proto = parsed.protocol.toLowerCase();
+  const effectiveAllowlist =
+    options?.allowedRelayOrigins !== undefined
+      ? options.allowedRelayOrigins
+      : activeMdmAllowedRelayOrigins;
+
+  if (effectiveAllowlist !== null && effectiveAllowlist !== undefined) {
+    if (!Array.isArray(effectiveAllowlist) || effectiveAllowlist.length === 0) {
+      throw new Error(
+        "MDM POLICY VIOLATION: allowed_relay_origins is empty or malformed; refusing all relay connections fail-closed.",
+      );
+    }
+    if (proto !== "https:" && proto !== "wss:") {
+      throw new Error(
+        `MDM POLICY VIOLATION: Managed devices forbid cleartext ${proto} relay URL "${rawUrl}".`,
+      );
+    }
+    if (!isRelayOriginAllowed(trimmed, effectiveAllowlist)) {
+      const origin = normalizeRelayOrigin(trimmed);
+      throw new Error(
+        `MDM POLICY VIOLATION: Relay origin "${origin}" is not permitted by MDM allowed_relay_origins.`,
+      );
+    }
+    return parsed;
+  }
+
   if (proto === "https:" || proto === "wss:") {
     return parsed;
   }
@@ -111,27 +207,33 @@ export function assertSecureRelayUrl(rawUrl: string): URL {
   );
 }
 
-export function toHttpBaseUrl(wsOrHttpUrl: string): string {
-  assertSecureRelayUrl(wsOrHttpUrl);
+export function toHttpBaseUrl(
+  wsOrHttpUrl: string,
+  options?: AssertSecureRelayUrlOptions,
+): string {
+  assertSecureRelayUrl(wsOrHttpUrl, options);
   const converted = wsOrHttpUrl
     .trim()
     .replace(/^wss:\/\//i, "https://")
     .replace(/^ws:\/\//i, "http://")
     .replace(/\/v1\/tunnel\/ws.*$/i, "")
     .replace(/\/+$/, "");
-  assertSecureRelayUrl(converted);
+  assertSecureRelayUrl(converted, options);
   return converted;
 }
 
-export function toWsOrigin(wsOrHttpUrl: string): string {
-  assertSecureRelayUrl(wsOrHttpUrl);
+export function toWsOrigin(
+  wsOrHttpUrl: string,
+  options?: AssertSecureRelayUrlOptions,
+): string {
+  assertSecureRelayUrl(wsOrHttpUrl, options);
   const converted = wsOrHttpUrl
     .trim()
     .replace(/^https:\/\//i, "wss://")
     .replace(/^http:\/\//i, "ws://")
     .replace(/\/v1\/tunnel\/ws.*$/i, "")
     .replace(/\/+$/, "");
-  assertSecureRelayUrl(converted);
+  assertSecureRelayUrl(converted, options);
   return converted;
 }
 
@@ -268,8 +370,12 @@ export function createNoiseRelayTransport(
   const crypto = (options.crypto ?? WaylodeCrypto) as NoiseRelayCryptoFacade;
   const createRawSocket = options.createRawSocket ?? defaultCreateRawSocket;
   const now = options.now ?? (() => Date.now());
-  const httpBase = toHttpBaseUrl(options.relayBaseUrl);
-  const wsOrigin = toWsOrigin(options.relayBaseUrl);
+  const urlPolicy: AssertSecureRelayUrlOptions | undefined =
+    options.allowedRelayOrigins !== undefined
+      ? { allowedRelayOrigins: options.allowedRelayOrigins }
+      : undefined;
+  const httpBase = toHttpBaseUrl(options.relayBaseUrl, urlPolicy);
+  const wsOrigin = toWsOrigin(options.relayBaseUrl, urlPolicy);
 
   async function fetchJson<TResponse>(
     method: "GET" | "POST" | "PUT" | "DELETE",
@@ -280,7 +386,7 @@ export function createNoiseRelayTransport(
     assertCryptoFacadeAvailable(crypto);
     const normalizedPath = path.startsWith("/") ? path : `/${path}`;
     const targetUrl = `${httpBase}${normalizedPath}`;
-    assertSecureRelayUrl(targetUrl);
+    assertSecureRelayUrl(targetUrl, urlPolicy);
 
     const bodyStr = body !== undefined ? JSON.stringify(body) : "";
     const bodyB64 = bodyStr ? utf8ToBase64(bodyStr) : "";
