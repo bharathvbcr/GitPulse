@@ -5,6 +5,7 @@ import {
   ControlPlaneClient,
   RECONNECT_MAX_MS,
   RECONNECT_MIN_MS,
+  WS_CLOSE_CERT_EXPIRED,
   WS_CLOSE_GOING_AWAY,
   WS_CLOSE_REVOKED,
   type ApprovalResolvedEvent,
@@ -392,5 +393,43 @@ describe("packages/waylode-core ControlPlaneClient", () => {
         },
       }),
     ).toThrow(/text_sha256/);
+  });
+
+  it("halts reconnect loop permanently on 4004 / cert_expired and fires onCertExpired", () => {
+    const sockets: FakeSocket[] = [];
+    const timers = new FakeTimers();
+    const expiredReasons: string[] = [];
+
+    const client = new ControlPlaneClient({
+      transport: {
+        async fetchJson() {
+          throw new Error("unused");
+        },
+        openWebSocket() {
+          const s = new FakeSocket();
+          sockets.push(s);
+          return s;
+        },
+      },
+      timers,
+      callbacks: {
+        onCertExpired: (reason) => expiredReasons.push(reason),
+      },
+    });
+
+    client.connect();
+    sockets[0].emitOpen();
+    expect(client.getState().connection).toBe("connected");
+
+    sockets[0].emitClose(WS_CLOSE_CERT_EXPIRED, "cert_expired");
+    expect(client.getState().connection).toBe("cert_expired");
+    expect(timers.pending.size).toBe(0);
+    expect(expiredReasons).toHaveLength(1);
+    expect(expiredReasons[0]).toMatch(/expired/i);
+
+    // Subsequent connect() does not reopen while cert_expired
+    client.connect();
+    expect(sockets).toHaveLength(1);
+    expect(client.getState().connection).toBe("cert_expired");
   });
 });

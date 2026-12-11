@@ -133,6 +133,30 @@ class WaylodeCryptoModule : Module() {
             WaylodeRustBridge.tunnelClose(sessionId)
         }
 
+        AsyncFunction("stageX25519KeyRotation") { requestId: String ->
+            val deviceId = ensureDeviceId()
+            WaylodeRustBridge.stageX25519KeyRotation(reactContext, deviceId, requestId)
+        }
+
+        AsyncFunction("commitStagedX25519KeyRotation") { expectedNewX25519PubB64: String, gracePeriodSecs: Long ->
+            WaylodeRustBridge.commitStagedX25519KeyRotation(
+                reactContext,
+                expectedNewX25519PubB64,
+                gracePeriodSecs,
+            )
+        }
+
+        AsyncFunction("discardStagedX25519KeyRotation") {
+            WaylodeRustBridge.discardStagedX25519KeyRotation(reactContext)
+        }
+
+        AsyncFunction("purgeExpiredPreviousX25519Key") {
+            WaylodeRustBridge.purgeExpiredPreviousX25519Key(
+                reactContext,
+                System.currentTimeMillis() / 1000L,
+            )
+        }
+
         AsyncFunction("presentApprovalSheet") { request: Map<String, Any?>, promise: Promise ->
             val activity = appContext.currentActivity as? FragmentActivity
             if (activity == null) {

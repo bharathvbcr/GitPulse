@@ -21,6 +21,35 @@ export const ALLOWED_APPROVAL_DECISIONS = [
 
 export type ApprovalDecisionKind = (typeof ALLOWED_APPROVAL_DECISIONS)[number];
 export type DenyOnlyDecisionKind = "deny" | "deny_and_interrupt";
+export type KeyRotationProofKind = "ed25519" | "p256";
+
+/** Default bounded retention window for the previous X25519 key to decrypt in-flight wake pushes (15 min). */
+export const DEFAULT_X25519_GRACE_WINDOW_SECS = 15 * 60;
+/** Hard upper bound on previous X25519 key retention to preserve forward secrecy. */
+export const MAX_X25519_GRACE_WINDOW_SECS = 15 * 60;
+
+/**
+ * Public-only result of staging a fresh X25519 static keypair inside Keychain/Keystore.
+ * The active X25519 keypair remains untouched until `commitStagedX25519KeyRotation` is called
+ * after desktop co-signing and relay acknowledgement.
+ */
+export interface StagedX25519KeyRotation {
+  readonly request_id: string;
+  readonly device_id: string;
+  readonly new_x25519_pub_b64: string;
+  readonly proof_kind: KeyRotationProofKind;
+  readonly key_rotation_proof_b64: string;
+}
+
+/**
+ * Public-only result of atomically promoting the staged X25519 keypair to active while
+ * retaining the previous X25519 private key in Keychain/Keystore for a bounded grace window.
+ */
+export interface CommittedX25519KeyRotation {
+  readonly active_x25519_pub_b64: string;
+  /** Unix timestamp (seconds) after which the previous X25519 key is expired and zeroized. */
+  readonly previous_key_expires_at: number;
+}
 
 /**
  * Public-only device key material returned by native Keychain/Keystore + Secure Enclave/StrongBox.
@@ -195,6 +224,13 @@ export interface NativeWaylodeCryptoBinding {
   signDenyDecision(request: DenyOnlySignRequest): Promise<SignedApprovalDecision>;
   verifyApprovalDecision(params: VerifyApprovalDecisionParams): Promise<ApprovalDecisionKind>;
   authenticateBiometricStepUp(reason: string): Promise<BiometricStepUpResult>;
+  stageX25519KeyRotation?(requestId: string): Promise<StagedX25519KeyRotation>;
+  commitStagedX25519KeyRotation?(
+    expectedNewX25519PubB64: string,
+    gracePeriodSecs?: number,
+  ): Promise<CommittedX25519KeyRotation>;
+  discardStagedX25519KeyRotation?(): Promise<void>;
+  purgeExpiredPreviousX25519Key?(): Promise<boolean>;
 }
 
 const FORBIDDEN_KEY_FIELD_PATTERNS = [

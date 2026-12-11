@@ -308,6 +308,8 @@ export interface SignedRevocationList {
   identity_sig_b64: string;
 }
 
+export type KeyRotationProofKind = "ed25519" | "p256";
+
 export type ControlPlaneEvent =
   | {
       type: "inbox_snapshot";
@@ -382,6 +384,25 @@ export type ControlPlaneEvent =
   | {
       type: "revocation_list_update";
       list: SignedRevocationList;
+    }
+  | {
+      type: "cert_renew_req";
+      request_id: string;
+      device_id: string;
+      new_x25519_pub_b64: string;
+      proof_kind: KeyRotationProofKind;
+      key_rotation_proof_b64: string;
+    }
+  | {
+      type: "cert_renew_resp";
+      request_id: string;
+      device_id: string;
+      ok: boolean;
+      certificate_b64?: string;
+      issued_at?: number;
+      expires_at?: number;
+      identity_sig_b64?: string;
+      error?: string;
     }
   | {
       type: "ping";

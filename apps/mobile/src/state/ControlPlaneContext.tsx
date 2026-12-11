@@ -1,10 +1,21 @@
-import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   WaylodeCrypto,
   type DevicePublicKeys,
   type NativeApprovalSheetOutcome,
   type NativeSteeringSheetOutcome,
 } from "@waylode/crypto";
+import {
+  CERT_RENEW_WINDOW_SECS,
+  IDLE_CERT_RENEWAL_PROGRESS,
+  daysUntilCertExpiry,
+  isDeviceCertExpired,
+  parseDeviceCertExpiry,
+  rotateKeyAndRenewDeviceCertificate,
+  shouldRenewDeviceCert,
+  type CertRenewalProgress,
+  type CertRenewalStep,
+} from "../client/certRenewal";
 import {
   ControlPlaneClient,
   type ControlPlaneState,
@@ -14,6 +25,18 @@ import {
   createNoiseRelayTransport,
   type PairedRelayHost,
 } from "../client/noiseRelayTransport";
+
+export {
+  CERT_RENEW_WINDOW_SECS,
+  IDLE_CERT_RENEWAL_PROGRESS,
+  daysUntilCertExpiry,
+  isDeviceCertExpired,
+  parseDeviceCertExpiry,
+  rotateKeyAndRenewDeviceCertificate,
+  shouldRenewDeviceCert,
+  type CertRenewalProgress,
+  type CertRenewalStep,
+};
 import {
   type ApprovalTicket,
   type SessionSnapshot,
@@ -34,6 +57,9 @@ export interface ControlPlaneContextValue {
   readonly state: ControlPlaneState;
   readonly deviceKeys: DevicePublicKeys | null;
   readonly client: ControlPlaneClient;
+  readonly certRenewal: CertRenewalProgress;
+  readonly certExpiresAt: number | null;
+  readonly triggerCertRenewal: () => Promise<void>;
   readonly launchNativeApprovalSheet: (
     ticket: ApprovalTicket,
   ) => Promise<NativeApprovalSheetOutcome>;
@@ -71,11 +97,18 @@ export function ControlPlaneProvider({
   assertSecureRelayUrl(relayWsBaseUrl);
 
   const [deviceKeys, setDeviceKeys] = useState<DevicePublicKeys | null>(null);
+  const [activePairedHost, setActivePairedHost] = useState<PairedRelayHost | null>(pairedHost);
+  const [certRenewal, setCertRenewal] = useState<CertRenewalProgress>(IDLE_CERT_RENEWAL_PROGRESS);
   const deviceIdRef = useRef("mobile-pending");
-  const pairedHostRef = useRef<PairedRelayHost | null>(pairedHost);
+  const pairedHostRef = useRef<PairedRelayHost | null>(activePairedHost);
   const hostEpochRef = useRef(0);
+  const renewInFlightRef = useRef(false);
 
-  pairedHostRef.current = pairedHost;
+  useEffect(() => {
+    setActivePairedHost(pairedHost);
+  }, [pairedHost]);
+
+  pairedHostRef.current = activePairedHost;
 
   const relayTransport = useMemo(
     () =>
@@ -186,11 +219,102 @@ export function ControlPlaneProvider({
     };
   }, [client]);
 
+  // Periodic purge of any expired previous X25519 grace key & automatic <7d renewal trigger
+  const triggerCertRenewal = useCallback(async () => {
+    const host = pairedHostRef.current;
+    const deviceId = deviceIdRef.current;
+    if (
+      !host ||
+      !deviceId ||
+      deviceId === "mobile-pending" ||
+      renewInFlightRef.current ||
+      client.getState().connectionState !== "connected" ||
+      !relayTransport.fetchJson
+    ) {
+      return;
+    }
+    if (!shouldRenewDeviceCert(host.deviceCertJson)) {
+      return;
+    }
+    renewInFlightRef.current = true;
+    try {
+      const result = await rotateKeyAndRenewDeviceCertificate({
+        pairedHost: host,
+        deviceId,
+        crypto: WaylodeCrypto,
+        requestCertRenew: (req) => client.requestCertRenew(req),
+        fetchJson: (method, path, body) => relayTransport.fetchJson!(method, path, body),
+        onUpdateHost: (updated) => {
+          pairedHostRef.current = updated;
+          setActivePairedHost(updated);
+        },
+        reconnectTunnel: () => {
+          client.disconnect();
+          client.connect();
+        },
+        onProgress: (progress) => setCertRenewal(progress),
+      });
+      if (result) {
+        const refreshed = await WaylodeCrypto.ensureDeviceKeys().catch(() => null);
+        if (refreshed) {
+          setDeviceKeys(refreshed);
+        }
+      }
+    } catch {
+      // Mid-flight failure leaves active X25519 key, cert, and tunnel intact;
+      // will retry on next foreground resume or connection.
+    } finally {
+      renewInFlightRef.current = false;
+    }
+  }, [client, relayTransport]);
+
+  useEffect(() => {
+    if (state.connectionState === "connected") {
+      void WaylodeCrypto.purgeExpiredPreviousX25519Key().catch(() => {});
+      void triggerCertRenewal();
+    }
+  }, [state.connectionState, activePairedHost?.deviceCertJson, triggerCertRenewal]);
+
+  useEffect(() => {
+    let removeSub: (() => void) | undefined;
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const rn = require("react-native") as {
+        AppState?: {
+          addEventListener?: (
+            type: string,
+            listener: (nextState: string) => void,
+          ) => { remove: () => void };
+        };
+      };
+      const sub = rn.AppState?.addEventListener?.("change", (nextState: string) => {
+        if (nextState === "active") {
+          void WaylodeCrypto.purgeExpiredPreviousX25519Key().catch(() => {});
+          void triggerCertRenewal();
+        }
+      });
+      removeSub = () => sub?.remove();
+    } catch {
+      // AppState unavailable outside native React Native runtime
+    }
+    return () => {
+      removeSub?.();
+    };
+  }, [triggerCertRenewal]);
+
+  const certExpiresAt = useMemo(
+    () => parseDeviceCertExpiry(activePairedHost?.deviceCertJson),
+    [activePairedHost?.deviceCertJson],
+  );
+
   const value = useMemo<ControlPlaneContextValue>(
     () => ({
       state,
       deviceKeys,
       client,
+      certRenewal,
+      certExpiresAt,
+      triggerCertRenewal,
       async launchNativeApprovalSheet(ticket: ApprovalTicket): Promise<NativeApprovalSheetOutcome> {
         const outcome = await WaylodeCrypto.presentApprovalSheet({
           host_id: ticket.host_id,
@@ -248,7 +372,7 @@ export function ControlPlaneProvider({
       dismissBanner: (bannerId) => client.dismissBanner(bannerId),
       resyncNow: () => client.requestInboxSnapshot(),
     }),
-    [state, deviceKeys, client],
+    [state, deviceKeys, client, certRenewal, certExpiresAt, triggerCertRenewal],
   );
 
   return <ControlPlaneContext.Provider value={value}>{children}</ControlPlaneContext.Provider>;

@@ -3,6 +3,7 @@ import {
   assertValidSignedSteeringConfirm,
   type ApprovalDecisionKind,
   type DevicePublicKeys,
+  type KeyRotationProofKind,
   type SignedApprovalDecision,
   type SignedSteeringConfirm,
 } from "@waylode/crypto";
@@ -12,6 +13,7 @@ export {
   assertValidSignedSteeringConfirm,
   type ApprovalDecisionKind,
   type DevicePublicKeys,
+  type KeyRotationProofKind,
   type SignedApprovalDecision,
   type SignedSteeringConfirm,
 };
@@ -280,6 +282,27 @@ export interface WakePushFrame {
   readonly preview_ct_b64?: string;
 }
 
+export interface CertRenewReqEvent {
+  readonly type: "cert_renew_req";
+  readonly request_id: string;
+  readonly device_id: string;
+  readonly new_x25519_pub_b64: string;
+  readonly proof_kind: KeyRotationProofKind;
+  readonly key_rotation_proof_b64: string;
+}
+
+export interface CertRenewRespEvent {
+  readonly type: "cert_renew_resp";
+  readonly request_id: string;
+  readonly device_id: string;
+  readonly ok: boolean;
+  readonly certificate_b64?: string;
+  readonly issued_at?: number;
+  readonly expires_at?: number;
+  readonly identity_sig_b64?: string;
+  readonly error?: string;
+}
+
 /**
  * Matches `src-tauri/crates/waylode-protocol/src/wire.rs` `ControlPlaneEvent` (`tag = "type"`, snake_case, board #18).
  */
@@ -367,6 +390,8 @@ export type ControlPlaneEvent =
       readonly type: "revocation_list_update";
       readonly revocation_list: SignedRevocationList;
     }
+  | CertRenewReqEvent
+  | CertRenewRespEvent
   | { readonly type: "ping"; readonly ts_ms: number }
   | { readonly type: "pong"; readonly ts_ms: number };
 
@@ -378,6 +403,8 @@ export interface BannerAlert {
     | "steering_expired"
     | "cursor_gap"
     | "revoked"
+    | "cert_expired"
+    | "cert_renewing"
     | "pty_locked";
   readonly title: string;
   readonly message: string;

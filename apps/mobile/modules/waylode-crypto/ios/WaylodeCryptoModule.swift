@@ -23,6 +23,10 @@ public final class WaylodeCryptoModule: Module {
     static let approvalP256Tag = "com.gitpulse.mobile.approval.p256.v1"
     static let ed25519KeyAccount = "gitpulse.identity.ed25519.v1"
     static let x25519KeyAccount = "gitpulse.identity.x25519.v1"
+    static let x25519StagedKeyAccount = "gitpulse.identity.x25519.staged.v1"
+    static let x25519PreviousKeyAccount = "gitpulse.identity.x25519.prev.v1"
+    static let x25519PreviousExpiresAtAccount = "gitpulse.identity.x25519.prev_expires_at.v1"
+    static let maxPreviousKeyGraceSecs: Int64 = 15 * 60
     static let pinnedAccountIdentityPubAccount = "gitpulse.account.identity_pub_ed25519.v1"
     static let deviceIdAccount = "gitpulse.device.id.v1"
 
@@ -77,9 +81,17 @@ public final class WaylodeCryptoModule: Module {
             var xSecret = try self.loadSharedKeychainSecret(account: Self.x25519KeyAccount)
             defer { xSecret.resetBytes(in: 0..<xSecret.count) }
 
-            let plaintextBytes = try WaylodeRustBridge.shared.openPreview(
+            var prevSecret = self.loadUnexpiredPreviousX25519Secret(nowSec: Int64(Date().timeIntervalSince1970))
+            defer {
+                if var prev = prevSecret {
+                    prev.resetBytes(in: 0..<prev.count)
+                }
+            }
+
+            let plaintextBytes = try WaylodeRustBridge.shared.openPreviewWithGraceKey(
                 sealedBytes: sealedBytes,
-                recipientX25519Secret: xSecret,
+                activeX25519Secret: xSecret,
+                previousX25519Secret: prevSecret,
                 senderEd25519Pub: senderPub,
                 expectedSenderDeviceId: expectedSenderDeviceId
             )
@@ -290,6 +302,25 @@ public final class WaylodeCryptoModule: Module {
             }
         }
 
+        AsyncFunction("stageX25519KeyRotation") { (requestId: String) throws -> [String: Any] in
+            return try self.stageX25519KeyRotation(requestId: requestId)
+        }
+
+        AsyncFunction("commitStagedX25519KeyRotation") { (expectedNewX25519PubB64: String, gracePeriodSecs: Int64?) throws -> [String: Any] in
+            return try self.commitStagedX25519KeyRotation(
+                expectedNewX25519PubB64: expectedNewX25519PubB64,
+                gracePeriodSecs: gracePeriodSecs ?? Self.maxPreviousKeyGraceSecs
+            )
+        }
+
+        AsyncFunction("discardStagedX25519KeyRotation") { () in
+            self.deleteSharedKeychainSecret(account: Self.x25519StagedKeyAccount)
+        }
+
+        AsyncFunction("purgeExpiredPreviousX25519Key") { () -> Bool in
+            return self.purgeExpiredPreviousX25519Key(nowSec: Int64(Date().timeIntervalSince1970))
+        }
+
         View(WaylodeApprovalSheetView.self) {
             Prop("request") { (view: WaylodeApprovalSheetView, request: [String: Any]) in
                 view.configure(request: request)
@@ -444,6 +475,135 @@ public final class WaylodeCryptoModule: Module {
             ])
         }
         return data
+    }
+
+    private func saveSharedKeychainSecret(account: String, data: Data) throws {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.appGroup,
+            kSecAttrAccount as String: account,
+            kSecAttrAccessGroup as String: Self.appGroup,
+        ]
+        let addQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.appGroup,
+            kSecAttrAccount as String: account,
+            kSecAttrAccessGroup as String: Self.appGroup,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+            kSecValueData as String: data,
+        ]
+        SecItemDelete(query as CFDictionary)
+        let status = SecItemAdd(addQuery as CFDictionary, nil)
+        guard status == errSecSuccess else {
+            throw NSError(domain: "WaylodeCrypto", code: Int(status))
+        }
+    }
+
+    private func deleteSharedKeychainSecret(account: String) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.appGroup,
+            kSecAttrAccount as String: account,
+            kSecAttrAccessGroup as String: Self.appGroup,
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+
+    private func stageX25519KeyRotation(requestId: String) throws -> [String: Any] {
+        guard !requestId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw NSError(domain: "WaylodeCrypto", code: 2010, userInfo: [
+                NSLocalizedDescriptionKey: "requestId must be non-empty",
+            ])
+        }
+        let deviceId = try ensureDeviceId()
+        var activeXSecret = try loadSharedKeychainSecret(account: Self.x25519KeyAccount)
+        defer { activeXSecret.resetBytes(in: 0..<activeXSecret.count) }
+        let oldXPub = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: activeXSecret)
+            .publicKey.rawRepresentation
+
+        let stagedPriv = Curve25519.KeyAgreement.PrivateKey()
+        var stagedRaw = stagedPriv.rawRepresentation
+        defer { stagedRaw.resetBytes(in: 0..<stagedRaw.count) }
+        let newXPub = stagedPriv.publicKey.rawRepresentation
+
+        try saveSharedKeychainSecret(account: Self.x25519StagedKeyAccount, data: stagedRaw)
+
+        var edSecret = try loadSharedKeychainSecret(account: Self.ed25519KeyAccount)
+        defer { edSecret.resetBytes(in: 0..<edSecret.count) }
+        let proofB64 = try WaylodeRustBridge.shared.signKeyRotationProofEd25519(
+            deviceEd25519Seed: edSecret,
+            requestId: requestId,
+            deviceId: deviceId,
+            oldX25519Pub: oldXPub,
+            newX25519Pub: newXPub
+        )
+
+        return [
+            "request_id": requestId,
+            "device_id": deviceId,
+            "new_x25519_pub_b64": newXPub.base64EncodedString(),
+            "proof_kind": "ed25519",
+            "key_rotation_proof_b64": proofB64,
+        ]
+    }
+
+    private func commitStagedX25519KeyRotation(
+        expectedNewX25519PubB64: String,
+        gracePeriodSecs: Int64
+    ) throws -> [String: Any] {
+        var stagedSecret = try loadSharedKeychainSecret(account: Self.x25519StagedKeyAccount)
+        defer { stagedSecret.resetBytes(in: 0..<stagedSecret.count) }
+        let stagedPubB64 = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: stagedSecret)
+            .publicKey.rawRepresentation.base64EncodedString()
+        guard stagedPubB64 == expectedNewX25519PubB64 else {
+            throw NSError(domain: "WaylodeCrypto", code: 2011, userInfo: [
+                NSLocalizedDescriptionKey: "Staged X25519 public key does not match renewed certificate.",
+            ])
+        }
+
+        let boundedGrace = max(1, min(gracePeriodSecs, Self.maxPreviousKeyGraceSecs))
+        let prevExpiresAt = Int64(Date().timeIntervalSince1970) + boundedGrace
+
+        if var currentSecret = try? loadSharedKeychainSecret(account: Self.x25519KeyAccount) {
+            defer { currentSecret.resetBytes(in: 0..<currentSecret.count) }
+            try saveSharedKeychainSecret(account: Self.x25519PreviousKeyAccount, data: currentSecret)
+            try saveSharedKeychainSecret(
+                account: Self.x25519PreviousExpiresAtAccount,
+                data: Data(String(prevExpiresAt).utf8)
+            )
+        }
+
+        try saveSharedKeychainSecret(account: Self.x25519KeyAccount, data: stagedSecret)
+        deleteSharedKeychainSecret(account: Self.x25519StagedKeyAccount)
+
+        return [
+            "active_x25519_pub_b64": stagedPubB64,
+            "previous_key_expires_at": prevExpiresAt,
+        ]
+    }
+
+    private func loadUnexpiredPreviousX25519Secret(nowSec: Int64) -> Data? {
+        if purgeExpiredPreviousX25519Key(nowSec: nowSec) {
+            return nil
+        }
+        return try? loadSharedKeychainSecret(account: Self.x25519PreviousKeyAccount)
+    }
+
+    @discardableResult
+    private func purgeExpiredPreviousX25519Key(nowSec: Int64) -> Bool {
+        guard
+            let expData = try? loadSharedKeychainSecret(account: Self.x25519PreviousExpiresAtAccount),
+            let expStr = String(data: expData, encoding: .utf8),
+            let expiresAt = Int64(expStr)
+        else {
+            return false
+        }
+        if nowSec >= expiresAt {
+            deleteSharedKeychainSecret(account: Self.x25519PreviousKeyAccount)
+            deleteSharedKeychainSecret(account: Self.x25519PreviousExpiresAtAccount)
+            return true
+        }
+        return false
     }
 
     private func ensureDeviceId() throws -> String {

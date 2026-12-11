@@ -28,6 +28,11 @@ object WaylodeRustBridge {
     private const val WRAP_KEY_ALIAS = "com.gitpulse.mobile.identity.wrap.aes256.v1"
     private const val PREFS_NAME = "gitpulse_wrapped_identity_keys"
     private const val GCM_TAG_BITS = 128
+    private const val X25519_ACTIVE_KEY = "x25519_v1"
+    private const val X25519_STAGED_KEY = "x25519_staged_v1"
+    private const val X25519_PREVIOUS_KEY = "x25519_previous_v1"
+    private const val X25519_PREVIOUS_EXPIRES_AT_KEY = "x25519_previous_expires_at_v1"
+    const val MAX_PREVIOUS_KEY_GRACE_SECS = 900L
 
     private val pendingHandshakes = ConcurrentHashMap<String, Long>()
     private val tunnelHandles = ConcurrentHashMap<String, Long>()
@@ -85,6 +90,22 @@ object WaylodeRustBridge {
         expectedSenderDeviceId: String,
     ): ByteArray
 
+    external fun nativeOpenPreviewWithGraceKey(
+        sealedBytes: ByteArray,
+        activeX25519Secret: ByteArray,
+        previousX25519Secret: ByteArray?,
+        senderEd25519Pub: ByteArray,
+        expectedSenderDeviceId: String,
+    ): ByteArray
+
+    external fun nativeSignKeyRotationProofEd25519(
+        deviceEd25519Seed: ByteArray,
+        requestId: String,
+        deviceId: String,
+        oldX25519Pub: ByteArray,
+        newX25519Pub: ByteArray,
+    ): String
+
     external fun nativeSignRelayRequest(
         deviceId: String,
         ed25519Seed: ByteArray,
@@ -119,19 +140,145 @@ object WaylodeRustBridge {
         senderEd25519Pub: ByteArray,
         expectedSenderDeviceId: String,
     ): String {
-        val secret = unwrapIdentitySecret(context, "x25519_v1")
+        val secret = unwrapIdentitySecret(context, X25519_ACTIVE_KEY)
             ?: throw IllegalStateException("X25519 identity key not initialized")
+        val nowSec = System.currentTimeMillis() / 1000L
+        val previousSecret = loadUnexpiredPreviousX25519Secret(context, nowSec)
         return try {
-            val plaintext = nativeOpenPreview(
+            val plaintext = nativeOpenPreviewWithGraceKey(
                 sealedBytes,
                 secret,
+                previousSecret,
                 senderEd25519Pub,
                 expectedSenderDeviceId,
             )
             String(plaintext, Charsets.UTF_8)
         } finally {
             Arrays.fill(secret, 0.toByte())
+            if (previousSecret != null) {
+                Arrays.fill(previousSecret, 0.toByte())
+            }
         }
+    }
+
+    fun stageX25519KeyRotation(
+        context: Context,
+        deviceId: String,
+        requestId: String,
+    ): Map<String, Any> {
+        require(requestId.trim().isNotEmpty()) { "requestId must be non-empty" }
+        val activeSecret = unwrapIdentitySecret(context, X25519_ACTIVE_KEY)
+            ?: throw IllegalStateException("X25519 identity key not initialized")
+        val oldXPub = try {
+            nativeDeriveX25519Public(activeSecret)
+        } finally {
+            Arrays.fill(activeSecret, 0.toByte())
+        }
+
+        val stagedSecret = ByteArray(32)
+        java.security.SecureRandom().nextBytes(stagedSecret)
+        val newXPub = try {
+            wrapIdentitySecret(context, X25519_STAGED_KEY, stagedSecret)
+            nativeDeriveX25519Public(stagedSecret)
+        } finally {
+            Arrays.fill(stagedSecret, 0.toByte())
+        }
+
+        val edSecret = unwrapIdentitySecret(context, "ed25519_v1")
+            ?: throw IllegalStateException("Ed25519 identity key not initialized")
+        val proofB64 = try {
+            nativeSignKeyRotationProofEd25519(
+                edSecret,
+                requestId,
+                deviceId,
+                oldXPub,
+                newXPub,
+            )
+        } finally {
+            Arrays.fill(edSecret, 0.toByte())
+        }
+
+        return mapOf(
+            "request_id" to requestId,
+            "device_id" to deviceId,
+            "new_x25519_pub_b64" to Base64.encodeToString(newXPub, Base64.NO_WRAP),
+            "proof_kind" to "ed25519",
+            "key_rotation_proof_b64" to proofB64,
+        )
+    }
+
+    fun commitStagedX25519KeyRotation(
+        context: Context,
+        expectedNewX25519PubB64: String,
+        gracePeriodSecs: Long,
+    ): Map<String, Any> {
+        val stagedSecret = unwrapIdentitySecret(context, X25519_STAGED_KEY)
+            ?: throw IllegalStateException("No staged X25519 key available to commit")
+        try {
+            val stagedPubB64 = Base64.encodeToString(
+                nativeDeriveX25519Public(stagedSecret),
+                Base64.NO_WRAP,
+            )
+            require(stagedPubB64 == expectedNewX25519PubB64) {
+                "Staged X25519 public key does not match renewed certificate."
+            }
+
+            val boundedGrace = gracePeriodSecs.coerceIn(1L, MAX_PREVIOUS_KEY_GRACE_SECS)
+            val prevExpiresAt = (System.currentTimeMillis() / 1000L) + boundedGrace
+
+            val currentSecret = unwrapIdentitySecret(context, X25519_ACTIVE_KEY)
+            if (currentSecret != null) {
+                try {
+                    wrapIdentitySecret(context, X25519_PREVIOUS_KEY, currentSecret)
+                    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    prefs.edit().putLong(X25519_PREVIOUS_EXPIRES_AT_KEY, prevExpiresAt).apply()
+                } finally {
+                    Arrays.fill(currentSecret, 0.toByte())
+                }
+            }
+
+            wrapIdentitySecret(context, X25519_ACTIVE_KEY, stagedSecret)
+            deleteWrappedIdentitySecret(context, X25519_STAGED_KEY)
+
+            return mapOf(
+                "active_x25519_pub_b64" to stagedPubB64,
+                "previous_key_expires_at" to prevExpiresAt,
+            )
+        } finally {
+            Arrays.fill(stagedSecret, 0.toByte())
+        }
+    }
+
+    fun discardStagedX25519KeyRotation(context: Context) {
+        deleteWrappedIdentitySecret(context, X25519_STAGED_KEY)
+    }
+
+    fun purgeExpiredPreviousX25519Key(context: Context, nowSec: Long): Boolean {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (!prefs.contains(X25519_PREVIOUS_EXPIRES_AT_KEY)) {
+            return false
+        }
+        val expiresAt = prefs.getLong(X25519_PREVIOUS_EXPIRES_AT_KEY, 0L)
+        if (nowSec >= expiresAt) {
+            prefs.edit()
+                .remove(X25519_PREVIOUS_KEY)
+                .remove(X25519_PREVIOUS_EXPIRES_AT_KEY)
+                .apply()
+            return true
+        }
+        return false
+    }
+
+    private fun loadUnexpiredPreviousX25519Secret(context: Context, nowSec: Long): ByteArray? {
+        if (purgeExpiredPreviousX25519Key(context, nowSec)) {
+            return null
+        }
+        return unwrapIdentitySecret(context, X25519_PREVIOUS_KEY)
+    }
+
+    private fun deleteWrappedIdentitySecret(context: Context, keyName: String) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().remove(keyName).apply()
     }
 
     fun signRelayRequestWithStoredKey(

@@ -27,8 +27,16 @@ const FILTERS: ReadonlyArray<{ id: InboxFilter; label: string }> = [
 
 export default function UnifiedInboxScreen() {
   const router = useRouter();
-  const { state, dismissBanner, resyncNow } = useControlPlane();
+  const { state, deviceKeys, certRenewal, dismissBanner, resyncNow } = useControlPlane();
   const [filter, setFilter] = useState<InboxFilter>("all");
+
+  const showRotationBanner =
+    certRenewal.status === "staging_key" ||
+    certRenewal.status === "cosigning_host" ||
+    certRenewal.status === "registering_relay" ||
+    certRenewal.status === "reconnecting";
+  const rotationProgressPct =
+    certRenewal.stepIndex === 1 ? "33%" : certRenewal.stepIndex === 2 ? "66%" : "100%";
 
   const filteredSessions = useMemo<readonly SessionSnapshot[]>(() => {
     if (filter === "all" || filter === "gaps") return state.sessions;
@@ -69,28 +77,73 @@ export default function UnifiedInboxScreen() {
         </View>
       </View>
 
-      {/* Banners (not_applied late decisions, steering_expired, cursor_gap, revoked) */}
-      {state.banners.map((banner) => (
-        <View
-          key={banner.id}
-          style={[
-            styles.banner,
-            banner.severity === "error"
-              ? styles.bannerError
-              : banner.severity === "warning"
-                ? styles.bannerWarn
-                : styles.bannerInfo,
-          ]}
-        >
-          <View style={styles.bannerHeader}>
-            <Text style={styles.bannerTitle}>{banner.title}</Text>
-            <Pressable onPress={() => dismissBanner(banner.id)}>
-              <Text style={styles.dismiss}>Dismiss</Text>
-            </Pressable>
+      {/* X25519 Key Rotation & Certificate Renewal Progress Banner (Stitch Design) */}
+      {showRotationBanner && (
+        <View style={styles.rotationCard}>
+          <View style={styles.rotationHeader}>
+            <Text style={styles.rotationTitle}>Rotating Device Keys &amp; Certificate</Text>
+            <View style={styles.hardwarePill}>
+              <Text style={styles.hardwarePillText}>
+                {deviceKeys?.hardware_backed ? "Hardware P-256" : "TEE Fallback"}
+              </Text>
+            </View>
           </View>
-          <Text style={styles.bannerMsg}>{banner.message}</Text>
+          <Text style={styles.rotationBody}>
+            {certRenewal.daysRemaining !== null
+              ? `Device certificate expires in ${certRenewal.daysRemaining}d. `
+              : ""}
+            Generating a new X25519 static key in Secure Enclave and renewing for 30 days. Wake
+            previews stay active during rollover.
+          </Text>
+          <View style={styles.progressTrack}>
+            <View style={[styles.progressFill, { width: rotationProgressPct }]} />
+          </View>
+          <Text style={styles.rotationStep}>
+            Step {certRenewal.stepIndex}/{certRenewal.totalSteps} • {certRenewal.stepLabel}
+          </Text>
         </View>
-      ))}
+      )}
+
+      {/* Expired Certificate Re-pair Callout */}
+      {state.connectionState === "cert_expired" && (
+        <View style={[styles.banner, styles.bannerError]}>
+          <View style={styles.bannerHeader}>
+            <Text style={styles.bannerTitle}>Device Certificate Expired</Text>
+          </View>
+          <Text style={styles.bannerMsg}>
+            This device&apos;s 30-day certificate has expired and automatic reconnection has stopped.
+            Scan a fresh desktop QR code to restore remote control.
+          </Text>
+          <Pressable style={styles.repairBtn} onPress={() => router.push("/pair")}>
+            <Text style={styles.repairBtnText}>Re-pair Device</Text>
+          </Pressable>
+        </View>
+      )}
+
+      {/* Banners (not_applied late decisions, steering_expired, cursor_gap, revoked) */}
+      {state.banners
+        .filter((banner) => !(state.connectionState === "cert_expired" && banner.kind === "cert_expired"))
+        .map((banner) => (
+          <View
+            key={banner.id}
+            style={[
+              styles.banner,
+              banner.severity === "error"
+                ? styles.bannerError
+                : banner.severity === "warning"
+                  ? styles.bannerWarn
+                  : styles.bannerInfo,
+            ]}
+          >
+            <View style={styles.bannerHeader}>
+              <Text style={styles.bannerTitle}>{banner.title}</Text>
+              <Pressable onPress={() => dismissBanner(banner.id)}>
+                <Text style={styles.dismiss}>Dismiss</Text>
+              </Pressable>
+            </View>
+            <Text style={styles.bannerMsg}>{banner.message}</Text>
+          </View>
+        ))}
 
       {/* Pending Approvals Queue */}
       {state.openTickets.length > 0 && (
@@ -251,6 +304,81 @@ const styles = StyleSheet.create({
   bannerTitle: { color: colors.text, fontWeight: "800", fontSize: 13 },
   dismiss: { color: colors.textMuted, fontSize: 12 },
   bannerMsg: { color: colors.text, fontSize: 12, lineHeight: 17 },
+  rotationCard: {
+    backgroundColor: colors.surface,
+    borderColor: colors.accent,
+    borderWidth: 1,
+    borderRadius: radii.lg,
+    padding: spacing.md,
+    marginBottom: spacing.md,
+  },
+  rotationHeader: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    gap: spacing.sm,
+    marginBottom: spacing.xs,
+  },
+  rotationTitle: {
+    flex: 1,
+    color: colors.text,
+    fontWeight: "700",
+    fontSize: 14,
+  },
+  hardwarePill: {
+    backgroundColor: colors.bg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radii.pill,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: 2,
+  },
+  hardwarePillText: {
+    color: colors.textMuted,
+    fontFamily: "Courier",
+    fontSize: 11,
+    fontWeight: "600",
+  },
+  rotationBody: {
+    color: colors.textMuted,
+    fontSize: 13,
+    lineHeight: 18,
+    marginBottom: spacing.sm,
+  },
+  progressTrack: {
+    height: 6,
+    width: "100%",
+    backgroundColor: colors.bg,
+    borderRadius: radii.pill,
+    borderWidth: 1,
+    borderColor: colors.border,
+    overflow: "hidden",
+    marginBottom: 6,
+  },
+  progressFill: {
+    height: "100%",
+    backgroundColor: colors.accent,
+    borderRadius: radii.pill,
+  },
+  rotationStep: {
+    color: colors.accent,
+    fontFamily: "Courier",
+    fontSize: 11,
+    fontWeight: "600",
+  },
+  repairBtn: {
+    marginTop: spacing.sm,
+    alignSelf: "flex-start",
+    backgroundColor: colors.accent,
+    borderRadius: radii.sm,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.xs + 2,
+  },
+  repairBtnText: {
+    color: colors.bg,
+    fontSize: 12,
+    fontWeight: "800",
+  },
   section: { marginTop: spacing.md },
   sectionTitle: {
     fontSize: 12,

@@ -1432,3 +1432,243 @@ fn kat_cross_language_vector_files_match_byte_for_byte() {
     .unwrap();
     assert_eq!(re_signed, signed_steer);
 }
+
+#[test]
+fn kat_cert_renew_proof_and_x25519_key_rotation_verification() {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+    use waylode_protocol::crypto::{
+        cert_renew_signing_bytes, key_rotation_proof_signing_bytes, open_preview_with_grace_key,
+        sign_cert_renew_proof, sign_key_rotation_proof_ed25519,
+        sign_key_rotation_proof_p256_software, verify_cert_renew_proof, verify_key_rotation_proof,
+        DOMAIN_CERT_RENEW, DOMAIN_KEY_ROTATION_PROOF,
+    };
+    use waylode_protocol::wire::KeyRotationProofKind;
+
+    let id_pub = ed25519_public_from_secret(&IDENTITY_SEED);
+    let mobile_ed_pub = ed25519_public_from_secret(&MOBILE_ED_SEED);
+    let old_x_pub = x25519_public_from_secret(&MOBILE_X_SECRET);
+    let mobile_p256_pub = p256_compressed_pub(&MOBILE_P256_SECRET);
+
+    let new_x_secret = [0x99u8; 32];
+    let new_x_pub = x25519_public_from_secret(&new_x_secret);
+    let new_x_pub_b64 = STANDARD.encode(new_x_pub);
+
+    let existing_cert = issue_device_certificate(
+        &IDENTITY_SEED,
+        "dev_mob_1",
+        DeviceKind::Mobile,
+        "iPhone 16 Pro",
+        &mobile_ed_pub,
+        &old_x_pub,
+        Some(&mobile_p256_pub),
+        NOW - 24 * 86_400,
+        NOW + 6 * 86_400,
+    )
+    .unwrap();
+
+    // 1. Key-rotation proof signing bytes domain separation & validation.
+    let rot_bytes =
+        key_rotation_proof_signing_bytes("req-rot-1", "dev_mob_1", &old_x_pub, &new_x_pub).unwrap();
+    assert!(rot_bytes.starts_with(DOMAIN_KEY_ROTATION_PROOF));
+
+    // Reusing the same X25519 public key MUST fail closed.
+    assert!(matches!(
+        key_rotation_proof_signing_bytes("req-rot-1", "dev_mob_1", &old_x_pub, &old_x_pub),
+        Err(ProtocolError::InvalidInput(_))
+    ));
+    // All-zero new X25519 public key MUST fail closed.
+    assert!(matches!(
+        key_rotation_proof_signing_bytes("req-rot-1", "dev_mob_1", &old_x_pub, &[0u8; 32]),
+        Err(ProtocolError::InvalidInput(_))
+    ));
+
+    // 2. Ed25519 key-rotation proof round-trip & tamper rejection.
+    let ed_proof = sign_key_rotation_proof_ed25519(
+        &MOBILE_ED_SEED,
+        "req-rot-1",
+        "dev_mob_1",
+        &old_x_pub,
+        &new_x_pub,
+    )
+    .unwrap();
+    let verified_ed_pub = verify_key_rotation_proof(
+        &existing_cert,
+        "req-rot-1",
+        &new_x_pub_b64,
+        KeyRotationProofKind::Ed25519,
+        &ed_proof,
+    )
+    .unwrap();
+    assert_eq!(verified_ed_pub, new_x_pub);
+
+    // Wrong request_id fails closed with BadSignature.
+    assert!(matches!(
+        verify_key_rotation_proof(
+            &existing_cert,
+            "req-rot-wrong",
+            &new_x_pub_b64,
+            KeyRotationProofKind::Ed25519,
+            &ed_proof,
+        ),
+        Err(ProtocolError::BadSignature(_))
+    ));
+
+    // 3. Hardware P-256 key-rotation proof round-trip & tamper rejection.
+    let p256_proof = sign_key_rotation_proof_p256_software(
+        &MOBILE_P256_SECRET,
+        "req-rot-2",
+        "dev_mob_1",
+        &old_x_pub,
+        &new_x_pub,
+    )
+    .unwrap();
+    let verified_p256_pub = verify_key_rotation_proof(
+        &existing_cert,
+        "req-rot-2",
+        &new_x_pub_b64,
+        KeyRotationProofKind::P256,
+        &p256_proof,
+    )
+    .unwrap();
+    assert_eq!(verified_p256_pub, new_x_pub);
+
+    // Submitting P-256 proof under Ed25519 kind fails closed.
+    assert!(verify_key_rotation_proof(
+        &existing_cert,
+        "req-rot-2",
+        &new_x_pub_b64,
+        KeyRotationProofKind::Ed25519,
+        &p256_proof,
+    )
+    .is_err());
+
+    // 4. CertRenewSigningBytes + Account IdentityKey co-signature proof.
+    let renewed_cert = issue_device_certificate(
+        &IDENTITY_SEED,
+        "dev_mob_1",
+        DeviceKind::Mobile,
+        "iPhone 16 Pro",
+        &mobile_ed_pub,
+        &new_x_pub,
+        Some(&mobile_p256_pub),
+        NOW,
+        NOW + MAX_CERT_TTL_SECS,
+    )
+    .unwrap();
+    let cert_json = serde_json::to_vec(&renewed_cert).unwrap();
+    let renew_bytes =
+        cert_renew_signing_bytes("dev_mob_1", &cert_json, NOW, NOW + MAX_CERT_TTL_SECS).unwrap();
+    assert!(renew_bytes.starts_with(DOMAIN_CERT_RENEW));
+
+    let id_sig = sign_cert_renew_proof(
+        &IDENTITY_SEED,
+        "dev_mob_1",
+        &cert_json,
+        NOW,
+        NOW + MAX_CERT_TTL_SECS,
+    )
+    .unwrap();
+    verify_cert_renew_proof(
+        &id_pub,
+        "dev_mob_1",
+        &cert_json,
+        NOW,
+        NOW + MAX_CERT_TTL_SECS,
+        &id_sig,
+    )
+    .unwrap();
+    assert!(matches!(
+        verify_cert_renew_proof(
+            &id_pub,
+            "dev_mob_other",
+            &cert_json,
+            NOW,
+            NOW + MAX_CERT_TTL_SECS,
+            &id_sig,
+        ),
+        Err(ProtocolError::BadSignature(_))
+    ));
+
+    // 5. Wire round-trip for CertRenewReq and CertRenewResp.
+    let req = ControlPlaneEvent::CertRenewReq {
+        request_id: "req-rot-2".to_string(),
+        device_id: "dev_mob_1".to_string(),
+        new_x25519_pub_b64: new_x_pub_b64,
+        proof_kind: KeyRotationProofKind::P256,
+        key_rotation_proof_b64: p256_proof,
+    };
+    let req_json = serde_json::to_string(&req).unwrap();
+    assert!(req_json.contains("\"type\":\"cert_renew_req\""));
+    assert_eq!(
+        serde_json::from_str::<ControlPlaneEvent>(&req_json).unwrap(),
+        req
+    );
+
+    let resp = ControlPlaneEvent::CertRenewResp {
+        request_id: "req-rot-2".to_string(),
+        device_id: "dev_mob_1".to_string(),
+        ok: true,
+        certificate_b64: Some(STANDARD.encode(&cert_json)),
+        issued_at: Some(NOW),
+        expires_at: Some(NOW + MAX_CERT_TTL_SECS),
+        identity_sig_b64: Some(id_sig),
+        error: None,
+    };
+    let resp_json = serde_json::to_string(&resp).unwrap();
+    assert!(resp_json.contains("\"type\":\"cert_renew_resp\""));
+    assert_eq!(
+        serde_json::from_str::<ControlPlaneEvent>(&resp_json).unwrap(),
+        resp
+    );
+
+    // 6. Dual-key `open_preview_with_grace_key`: in-flight push sealed to previous X25519 key
+    // decrypts during grace window and fails closed once previous key is purged (None).
+    let host_ed_pub = ed25519_public_from_secret(&HOST_ED_SEED);
+    let in_flight_ct = seal_preview_with_ephemeral(
+        "dev_host_01",
+        &HOST_ED_SEED,
+        &old_x_pub,
+        &[0x44u8; 32],
+        br#"{"ticket_id":"t1","title":"Approval"}"#,
+    )
+    .unwrap();
+    let opened_during_grace = open_preview_with_grace_key(
+        &in_flight_ct,
+        &new_x_secret,
+        Some(&MOBILE_X_SECRET),
+        &host_ed_pub,
+        "dev_host_01",
+    )
+    .unwrap();
+    assert_eq!(
+        &*opened_during_grace,
+        br#"{"ticket_id":"t1","title":"Approval"}"#
+    );
+
+    // After grace window expires (previous key purged), in-flight old-key preview fails closed.
+    assert!(matches!(
+        open_preview_with_grace_key(
+            &in_flight_ct,
+            &new_x_secret,
+            None,
+            &host_ed_pub,
+            "dev_host_01",
+        ),
+        Err(ProtocolError::Aead(_))
+    ));
+
+    // New previews sealed to rotated X25519 key decrypt directly with the active key.
+    let new_ct = seal_preview_with_ephemeral(
+        "dev_host_01",
+        &HOST_ED_SEED,
+        &new_x_pub,
+        &[0x55u8; 32],
+        br#"{"ticket_id":"t2","title":"Rotated"}"#,
+    )
+    .unwrap();
+    let opened_new =
+        open_preview_with_grace_key(&new_ct, &new_x_secret, None, &host_ed_pub, "dev_host_01")
+            .unwrap();
+    assert_eq!(&*opened_new, br#"{"ticket_id":"t2","title":"Rotated"}"#);
+}

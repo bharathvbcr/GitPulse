@@ -445,6 +445,48 @@ impl HostNoiseManager {
         Ok(frames)
     }
 
+    /// Encrypts a [`ControlPlaneEvent`] into a single `GPTF` v1 [`OuterFrame`]
+    /// addressed exclusively to `peer_id` (used for targeted RPC responses such as
+    /// [`ControlPlaneEvent::CertRenewResp`]).
+    pub fn send_to_peer(
+        &mut self,
+        peer_id: &str,
+        class: FrameClass,
+        ttl_sec: u32,
+        event: &ControlPlaneEvent,
+    ) -> Result<OuterFrame, ProtocolError> {
+        let plaintext =
+            serde_json::to_vec(event).map_err(|e| ProtocolError::Json(e.to_string()))?;
+        let stream_id = self.stream_id();
+        let session = self
+            .sessions
+            .get_mut(peer_id)
+            .ok_or_else(|| ProtocolError::Noise(format!("no Noise session for '{peer_id}'")))?;
+        let wire_ct = session.encrypt(&plaintext)?;
+        let max_wire = match class {
+            FrameClass::Pty => MAX_PTY_FRAME_BYTES,
+            FrameClass::Control | FrameClass::Approval => MAX_CONTROL_FRAME_BYTES,
+        };
+        if wire_ct.len() > max_wire {
+            return Err(ProtocolError::TooLarge(format!(
+                "encrypted frame {} bytes exceeds {max_wire}",
+                wire_ct.len()
+            )));
+        }
+        let seq = session.send_seq();
+        Ok(OuterFrame {
+            v: GPTF_VERSION,
+            frame_id: format!("{stream_id}:{seq}"),
+            stream_id,
+            seq,
+            from_device: self.host_device_id.clone(),
+            to_devices: vec![peer_id.to_string()],
+            ttl_sec,
+            class,
+            ciphertext_b64: base64::engine::general_purpose::STANDARD.encode(&wire_ct),
+        })
+    }
+
     /// Decrypts an inbound `GPTF` v1 [`OuterFrame`] from `frame.from_device`
     /// via `TunnelSession::decrypt` (1024-bit sliding replay window + Poly1305 AEAD).
     pub fn open_from_mobile(

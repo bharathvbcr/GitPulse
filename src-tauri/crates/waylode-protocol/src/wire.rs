@@ -657,6 +657,47 @@ pub enum ControlPlaneEvent {
         /// Signed revocation list.
         list: SignedRevocationList,
     },
+    /// Request a co-signed `DeviceCertificate` v2 renewal (`< 7 days` remaining) with X25519
+    /// static key rotation over the Noise `IK` tunnel.
+    CertRenewReq {
+        /// Client-generated correlation identifier.
+        request_id: String,
+        /// Target device identifier (must match the authenticated tunnel peer).
+        device_id: String,
+        /// Standard base64-encoded 32-byte newly staged static X25519 public key.
+        new_x25519_pub_b64: String,
+        /// Signing key algorithm used to produce `key_rotation_proof_b64` (`"ed25519"` or `"p256"`).
+        proof_kind: KeyRotationProofKind,
+        /// Standard base64-encoded signature over `key_rotation_proof_signing_bytes` proving
+        /// possession of the existing device signing key and binding `new_x25519_pub_b64`.
+        key_rotation_proof_b64: String,
+    },
+    /// Response to [`ControlPlaneEvent::CertRenewReq`] carrying the co-signed certificate bound
+    /// to the rotated X25519 public key and `POST /v1/devices/me/cert-renew` proof, or a
+    /// fail-closed refusal reason.
+    CertRenewResp {
+        /// Echoed correlation identifier.
+        request_id: String,
+        /// Target device identifier.
+        device_id: String,
+        /// True when the host verified SRL freshness, key-rotation proof, and co-signed the renewed certificate.
+        ok: bool,
+        /// Standard base64-encoded JSON bytes of the renewed `DeviceCertificate` v2.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        certificate_b64: Option<String>,
+        /// Unix epoch seconds (`created_at`) matching the renewed certificate & proof.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        issued_at: Option<i64>,
+        /// Unix epoch seconds (`expires_at`) matching the renewed certificate & proof.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at: Option<i64>,
+        /// IdentityKey Ed25519 signature over `cert_renew_signing_bytes`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        identity_sig_b64: Option<String>,
+        /// Optional refusal reason when `ok == false`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
     /// Application-level keepalive ping.
     Ping {
         /// Monotonic ping nonce/timestamp in ms.
@@ -667,4 +708,14 @@ pub enum ControlPlaneEvent {
         /// Echoed ping timestamp in ms.
         ts_ms: i64,
     },
+}
+
+/// Device signing key type used to prove possession during X25519 key rotation on certificate renewal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyRotationProofKind {
+    /// Signature produced by the device's enrolled Ed25519 identity key.
+    Ed25519,
+    /// ASN.1 DER ECDSA signature produced by the device's enrolled hardware P-256 key.
+    P256,
 }
