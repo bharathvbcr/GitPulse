@@ -386,6 +386,8 @@ pub(crate) fn reach_desktop_agent_deliver(
     branch: Option<String>,
     prompt: Option<String>,
     task_id: Option<String>,
+    caller_session_id: Option<String>,
+    caller_token: Option<String>,
 ) -> Option<Result<Value, String>> {
     #[cfg(target_os = "macos")]
     {
@@ -401,13 +403,24 @@ pub(crate) fn reach_desktop_agent_deliver(
             branch,
             prompt,
             task_id,
+            caller_session_id,
+            caller_token,
         };
         Some(owner.agent_deliver(&req, Duration::from_millis(3_200)))
     }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (
-            repo_root, peer_id, msg_id, spawn, provider, branch, prompt, task_id,
+            repo_root,
+            peer_id,
+            msg_id,
+            spawn,
+            provider,
+            branch,
+            prompt,
+            task_id,
+            caller_session_id,
+            caller_token,
         );
         None
     }
@@ -429,13 +442,18 @@ pub(crate) fn dispatch_kickoff_spawn(
     task_id: &str,
     msg_id: &str,
     permission_mode: Option<&str>,
+    caller_session_id: &str,
+    caller_token: &str,
 ) -> Result<KickoffSpawnOutcome, String> {
     let target_repo = crate::engine::git_cli::find_git_root(Path::new(worktree_path))
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| worktree_path.to_string());
+    // When `permission_mode` is omitted, send `"kickoff"` (no mode suffix) so
+    // the desktop owner inherits the verified caller's mode capped at `"ask"`
+    // rather than escalating to `"edit"`.
     let encoded_peer = match permission_mode.map(str::trim).filter(|s| !s.is_empty()) {
         Some(pm) => format!("kickoff:{pm}"),
-        None => "kickoff:edit".to_string(),
+        None => "kickoff".to_string(),
     };
     match reach_desktop_agent_deliver(
         &target_repo,
@@ -446,6 +464,8 @@ pub(crate) fn dispatch_kickoff_spawn(
         Some(branch.to_string()),
         Some(prompt.to_string()),
         Some(task_id.to_string()),
+        Some(caller_session_id.to_string()),
+        Some(caller_token.to_string()),
     ) {
         Some(Ok(reply)) => Ok(KickoffSpawnOutcome {
             delivery_outcome: reply["delivery_outcome"]
@@ -503,6 +523,8 @@ pub(crate) fn reach_desktop_teardown(
         caller_session_id.map(str::to_string),
         None,
         target_id.map(str::to_string),
+        None,
+        None,
     )
 }
 
@@ -1359,6 +1381,8 @@ pub(super) fn deliver_existing_bus_message_to_target(
             root_repo,
             &target.peer_id,
             &msg_id,
+            None,
+            None,
             None,
             None,
             None,

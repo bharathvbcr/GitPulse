@@ -4937,6 +4937,9 @@ pub(crate) fn spawn_at_with_isolation(
     state
         .orchestration
         .set_session_isolation_posture(&session_id, posture);
+    state
+        .orchestration
+        .set_session_permission_mode(&session_id, hints.mode.as_deref());
 
     let request = SpawnRequest {
         session_id: session_id.clone(),

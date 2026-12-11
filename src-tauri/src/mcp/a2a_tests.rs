@@ -508,6 +508,8 @@ fn kickoff_agent_spawn_routes_to_desktop_owner_over_instance_socket() {
             "branch": "main",
             "spawn": "terminal",
             "instructions": "Implement the zero-reflow overlay pill.",
+            "caller_session_id": "term-1-1",
+            "caller_token": "gpst_test_kickoff_token",
         }),
     )
     .expect("kickoff with spawn=terminal");
@@ -517,14 +519,20 @@ fn kickoff_agent_spawn_routes_to_desktop_owner_over_instance_socket() {
     assert_eq!(captured.len(), 1);
     match &captured[0] {
         Request::AgentDeliver {
+            peer_id,
             spawn,
             provider,
             task_id,
+            caller_session_id,
+            caller_token,
             ..
         } => {
+            assert_eq!(peer_id, "kickoff");
             assert_eq!(spawn.as_deref(), Some("terminal"));
             assert_eq!(provider.as_deref(), Some("agy"));
             assert_eq!(task_id.as_deref(), Some("gp-a2a-kickoff"));
+            assert_eq!(caller_session_id.as_deref(), Some("term-1-1"));
+            assert_eq!(caller_token.as_deref(), Some("gpst_test_kickoff_token"));
         }
         other => panic!("expected Request::AgentDeliver, got {other:?}"),
     }
@@ -3169,6 +3177,8 @@ fn a_desktop_reply_with_no_outcome_is_not_reported_as_a_wake() {
             "branch": "main",
             "spawn": "terminal",
             "instructions": "Do the thing.",
+            "caller_session_id": "term-1-2",
+            "caller_token": "gpst_test_kickoff_token",
         }),
     )
     .expect("kickoff with spawn=terminal");
@@ -3449,6 +3459,8 @@ fn a_kickoff_with_no_desktop_owner_reports_this_builds_unreached_outcome() {
         "gp-a2a-unreached",
         "msg-unreached",
         None,
+        "term-1-1",
+        "gpst_test_kickoff_token",
     )
     .expect("an unreachable owner is an outcome, not an error");
     // Literals per build, not `unreached_spawn_outcome(cfg!(..))`: that compares
@@ -3802,4 +3814,159 @@ fn a_forged_environment_session_id_cannot_claim_or_send_as_a_peer() {
         }),
     )
     .expect("the owner sends as itself");
+}
+
+#[test]
+fn kickoff_with_spawn_rejects_unauthenticated_caller_before_side_effects() {
+    let serial = crate::test_support::env::env_serial();
+    let _env = crate::test_support::env::bind_env(&serial)
+        .remove("WAYLODE_TERMINAL_SESSION")
+        .remove("GITPULSE_TERMINAL_SESSION")
+        .remove("WAYLODE_SESSION_ID")
+        .remove("GITPULSE_SESSION_ID")
+        .remove("WAYLODE_SESSION_TOKEN")
+        .remove("GITPULSE_SESSION_TOKEN");
+
+    let (_dir, repo) = trusted_git_repo();
+
+    for (spawn_surface, mode) in [
+        ("terminal", "preapproved"),
+        ("terminal", "edit"),
+        ("managed", "preapproved"),
+        ("managed", "edit"),
+        ("terminal", "ask"),
+    ] {
+        let err = handle_tool_call(
+            "waylode_kickoff_agent",
+            &json!({
+                "repo_path": repo,
+                "from_agent": "inspector",
+                "to_agent": "worker",
+                "task_id": "T-1",
+                "spawn": spawn_surface,
+                "permission_mode": mode,
+                "isolate_worktree": false,
+                "instructions": "CANARY_KICKOFF_CHECK",
+            }),
+        )
+        .expect_err("unauthenticated kickoff spawn must fail closed");
+        assert!(
+            err.contains("kickoff_auth_required"),
+            "expected kickoff_auth_required for spawn={spawn_surface} mode={mode}, got: {err}"
+        );
+    }
+
+    // Partial credentials must also be refused.
+    let partial_sid = handle_tool_call(
+        "waylode_kickoff_agent",
+        &json!({
+            "repo_path": repo,
+            "from_agent": "inspector",
+            "to_agent": "worker",
+            "task_id": "T-1",
+            "spawn": "terminal",
+            "permission_mode": "edit",
+            "isolate_worktree": false,
+            "caller_session_id": "term-1-1",
+        }),
+    )
+    .expect_err("caller_session_id without caller_token must be refused");
+    assert!(
+        partial_sid.contains("kickoff_auth_required"),
+        "{partial_sid}"
+    );
+
+    let partial_tok = handle_tool_call(
+        "waylode_kickoff_agent",
+        &json!({
+            "repo_path": repo,
+            "from_agent": "inspector",
+            "to_agent": "worker",
+            "task_id": "T-1",
+            "spawn": "managed",
+            "permission_mode": "preapproved",
+            "isolate_worktree": false,
+            "caller_token": "gpst_only_token",
+        }),
+    )
+    .expect_err("caller_token without caller_session_id must be refused");
+    assert!(
+        partial_tok.contains("kickoff_auth_required"),
+        "{partial_tok}"
+    );
+
+    // None of the refused calls may leave lane claims or bus messages behind.
+    assert!(
+        crate::engine::agent_bus::list_lanes(&repo)
+            .expect("lanes")
+            .is_empty(),
+        "refused kickoff spawn must leave no lane claim"
+    );
+    let bus = crate::engine::agent_bus::read_messages(&repo, None, 0).expect("bus");
+    assert!(
+        bus.messages.is_empty(),
+        "refused kickoff spawn must post no bus message: {:?}",
+        bus.messages
+    );
+}
+
+#[test]
+fn kickoff_refuses_spoofed_from_agent_bound_to_live_peer() {
+    let serial = crate::test_support::env::env_serial();
+    let _env = crate::test_support::env::bind_env(&serial)
+        .remove("WAYLODE_SESSION_ID")
+        .remove("GITPULSE_SESSION_ID")
+        .remove("WAYLODE_TERMINAL_SESSION")
+        .remove("GITPULSE_TERMINAL_SESSION");
+
+    let (_dir, repo) = trusted_git_repo();
+    let victim = StandInProcess::spawn();
+    let victim_sid = "66666666-6666-4666-8666-666666666666";
+    handle_tool_call(
+        "waylode_agent_register",
+        &json!({
+            "repo_path": repo,
+            "provider": "claude",
+            "surface": "terminal",
+            "provider_session_id": victim_sid,
+            "role": "kickoff-victim",
+            "pid": victim.pid(),
+        }),
+    )
+    .expect("register victim peer");
+
+    // Without proving the victim's ancestor process, kickoff as the victim must fail
+    // even when spawn is omitted.
+    let err = handle_tool_call(
+        "waylode_kickoff_agent",
+        &json!({
+            "repo_path": repo,
+            "from_agent": "kickoff-victim",
+            "to_agent": "worker-1",
+            "task_id": "T-spoof",
+            "isolate_worktree": false,
+            "instructions": "Spoofed kickoff",
+        }),
+    )
+    .expect_err("spoofed from_agent must be rejected");
+    assert!(
+        err.contains("sender_spoof_refused"),
+        "expected sender_spoof_refused, got: {err}"
+    );
+
+    // Positive control: the victim's own ancestor process can post a non-spawning kickoff.
+    let _ancestor = TestAncestor::bind(victim.pid());
+    let ok = handle_tool_call(
+        "waylode_kickoff_agent",
+        &json!({
+            "repo_path": repo,
+            "from_agent": "kickoff-victim",
+            "to_agent": "worker-1",
+            "task_id": "T-spoof",
+            "isolate_worktree": false,
+            "instructions": "Legitimate kickoff from owner",
+        }),
+    )
+    .expect("owner process may post non-spawning kickoff");
+    assert_eq!(ok["ok"], true);
 }
