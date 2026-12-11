@@ -30,7 +30,15 @@ export type HostWorkbenchMethod =
   | "outbox.get"
   | "outbox.list"
   | "outbox.deliver"
-  | "outbox.cancel";
+  | "outbox.cancel"
+  | "routines.list"
+  | "routines.put"
+  | "routines.delete"
+  | "routines.run_now"
+  | "routines.status"
+  | "routines.service.install"
+  | "routines.service.start"
+  | "routines.service.stop";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);

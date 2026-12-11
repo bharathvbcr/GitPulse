@@ -6,9 +6,14 @@ use super::protocol::LegacyPtydSummary;
 use super::protocol::{
     clamp_timeout_ms, CodeintelImpactParams, CodeintelSearchParams, DaemonCapabilities,
     HandshakeParams, HandshakeResult, HostPressureSummary, PingResult, PtydAvailability,
-    PtydSessionsResult, RepoParams, RpcError, RpcRequest, RpcResponse, ToolAvailability,
-    WorktreesResult, PROTOCOL_VERSION, SUPPORTED_METHODS,
+    PtydSessionsResult, RepoParams, RoutinesDeleteParams, RoutinesListParams, RoutinesListResult,
+    RoutinesPutParams, RoutinesRunNowParams, RoutinesStatusParams, RoutinesStatusResult, RpcError,
+    RpcRequest, RpcResponse, ToolAvailability, WorktreesResult, PROTOCOL_VERSION,
+    SUPPORTED_METHODS,
 };
+use super::routines_store::{now_unix_secs, RoutineUpsert, RoutinesStore};
+use super::scheduler::execute_routine_now;
+use super::service::inspect_service_status;
 use super::DaemonConfig;
 use crate::codeintel::{self, NameQueryOptions, WalkBounds};
 use crate::engine::git_cli::validate_repo;
@@ -61,6 +66,11 @@ pub(crate) fn dispatch_request(
         "codeintel.search" => handle_codeintel_search(req.params, config),
         "codeintel.impact" => handle_codeintel_impact(req.params, config, timeout),
         "ptyd.list_sessions" => handle_ptyd_list_sessions(config, timeout),
+        "routines.list" => handle_routines_list(req.params, config),
+        "routines.put" => handle_routines_put(req.params, config),
+        "routines.delete" => handle_routines_delete(req.params, config),
+        "routines.run_now" => handle_routines_run_now(req.params, config),
+        "routines.status" => handle_routines_status(req.params, config),
         other => Err(RpcError::method_not_found(other)),
     };
 
@@ -424,6 +434,146 @@ fn handle_ptyd_list_sessions(
         sessions: Vec::new(),
         legacy_hosts: Vec::new(),
         note: Some("waylode-ptyd Unix socket host is not used on this platform".to_string()),
+    };
+    serde_json::to_value(reply).map_err(|e| RpcError::internal(e.to_string()))
+}
+
+fn open_routines_store(config: &DaemonConfig) -> Result<(PathBuf, RoutinesStore), RpcError> {
+    let profile_dir = config.effective_profile_dir().map_err(RpcError::internal)?;
+    let store = RoutinesStore::open_in_profile(&profile_dir).map_err(RpcError::internal)?;
+    Ok((profile_dir, store))
+}
+
+fn handle_routines_list(params: Value, config: &DaemonConfig) -> Result<Value, RpcError> {
+    let req: RoutinesListParams = parse_params(params, true)?;
+    let canonical = resolve_trusted_repo(req.repo_path.as_deref(), config.default_repo.as_deref())?;
+    let repo_str = canonical.to_string_lossy().into_owned();
+    let (_profile_dir, store) = open_routines_store(config)?;
+
+    let routines = store
+        .list_routines(Some(&repo_str))
+        .map_err(RpcError::internal)?;
+    let runs = if req.include_runs {
+        store
+            .list_runs(Some(&repo_str), req.run_limit)
+            .map_err(RpcError::internal)?
+    } else {
+        Vec::new()
+    };
+
+    let reply = RoutinesListResult {
+        repo_path: repo_str,
+        routines,
+        runs,
+    };
+    serde_json::to_value(reply).map_err(|e| RpcError::internal(e.to_string()))
+}
+
+fn handle_routines_put(params: Value, config: &DaemonConfig) -> Result<Value, RpcError> {
+    let req: RoutinesPutParams = parse_required_params(params)?;
+    let canonical = resolve_trusted_repo(req.repo_path.as_deref(), config.default_repo.as_deref())?;
+    let repo_str = canonical.to_string_lossy().into_owned();
+    let (_profile_dir, store) = open_routines_store(config)?;
+
+    let upsert = RoutineUpsert {
+        id: req.id,
+        name: req.name,
+        repo_path: repo_str,
+        schedule_kind: req.schedule_kind,
+        cron_expr: req.cron_expr,
+        github_filter: req.github_filter,
+        prompt: req.prompt,
+        provider: req.provider,
+        worktree: req.worktree,
+        enabled: req.enabled,
+    };
+    let saved = store
+        .put_routine(&upsert, now_unix_secs())
+        .map_err(RpcError::invalid_params)?;
+    serde_json::to_value(saved).map_err(|e| RpcError::internal(e.to_string()))
+}
+
+fn handle_routines_delete(params: Value, config: &DaemonConfig) -> Result<Value, RpcError> {
+    let req: RoutinesDeleteParams = parse_required_params(params)?;
+    let canonical = resolve_trusted_repo(req.repo_path.as_deref(), config.default_repo.as_deref())?;
+    let repo_str = canonical.to_string_lossy().into_owned();
+    let (_profile_dir, store) = open_routines_store(config)?;
+
+    let Some(existing) = store.get_routine(&req.id).map_err(RpcError::internal)? else {
+        return Ok(json!({ "ok": true, "deleted": false, "id": req.id }));
+    };
+    // Re-verify the stored routine's repository trust before mutating.
+    let stored_canon =
+        resolve_trusted_repo(Some(&existing.repo_path), config.default_repo.as_deref())?;
+    if stored_canon.to_string_lossy() != repo_str {
+        return Err(RpcError::invalid_params(format!(
+            "routine '{}' belongs to a different repository",
+            req.id
+        )));
+    }
+    let deleted = store.delete_routine(&req.id).map_err(RpcError::internal)?;
+    Ok(json!({ "ok": true, "deleted": deleted, "id": req.id }))
+}
+
+fn handle_routines_run_now(params: Value, config: &DaemonConfig) -> Result<Value, RpcError> {
+    let req: RoutinesRunNowParams = parse_required_params(params)?;
+    let canonical = resolve_trusted_repo(req.repo_path.as_deref(), config.default_repo.as_deref())?;
+    let repo_str = canonical.to_string_lossy().into_owned();
+    let (profile_dir, store) = open_routines_store(config)?;
+
+    let Some(routine) = store.get_routine(&req.id).map_err(RpcError::internal)? else {
+        return Err(RpcError::invalid_params(format!(
+            "routine '{}' not found",
+            req.id
+        )));
+    };
+    let stored_canon =
+        resolve_trusted_repo(Some(&routine.repo_path), config.default_repo.as_deref())?;
+    if stored_canon.to_string_lossy() != repo_str {
+        return Err(RpcError::invalid_params(format!(
+            "routine '{}' belongs to a different repository",
+            req.id
+        )));
+    }
+    let run = execute_routine_now(
+        &profile_dir,
+        &routine,
+        config.default_repo.as_deref(),
+        "manual",
+    )
+    .map_err(RpcError::internal)?;
+    serde_json::to_value(run).map_err(|e| RpcError::internal(e.to_string()))
+}
+
+fn handle_routines_status(params: Value, config: &DaemonConfig) -> Result<Value, RpcError> {
+    let req: RoutinesStatusParams = parse_params(params, true)?;
+    let canonical = resolve_trusted_repo(req.repo_path.as_deref(), config.default_repo.as_deref())?;
+    let repo_str = canonical.to_string_lossy().into_owned();
+    let (profile_dir, store) = open_routines_store(config)?;
+
+    let routines = store
+        .list_routines(Some(&repo_str))
+        .map_err(RpcError::internal)?;
+    let enabled_count = routines.iter().filter(|r| r.enabled).count();
+    let next_wake_at = routines
+        .iter()
+        .filter(|r| r.enabled)
+        .filter_map(|r| r.next_run_at)
+        .min();
+    let active_runs = store.active_run_count().map_err(RpcError::internal)?;
+    let recent_runs = store
+        .list_runs(Some(&repo_str), req.run_limit.or(Some(20)))
+        .map_err(RpcError::internal)?;
+    let service = inspect_service_status(&profile_dir);
+
+    let reply = RoutinesStatusResult {
+        repo_path: repo_str,
+        service,
+        routine_count: routines.len(),
+        enabled_count,
+        active_runs,
+        next_wake_at,
+        recent_runs,
     };
     serde_json::to_value(reply).map_err(|e| RpcError::internal(e.to_string()))
 }

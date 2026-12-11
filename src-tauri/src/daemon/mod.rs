@@ -5,20 +5,27 @@
 //! worktrees, and `waylode-ptyd` terminal sessions over strict SSH using only
 //! the single `waylode` binary.
 
+pub mod cron;
 pub mod handlers;
 pub mod protocol;
+pub mod routines_store;
+pub mod scheduler;
+pub mod service;
 
 #[cfg(test)]
 mod tests;
 
 pub use handlers::{collect_capabilities, resolve_trusted_repo};
 pub use protocol::{
-    CodeintelImpactParams, CodeintelSearchParams, DaemonCapabilities, HandshakeParams,
-    HandshakeResult, HostPressureSummary, LegacyPtydSummary, PingResult, PtydAvailability,
-    PtydSessionsResult, RepoParams, RpcError, RpcRequest, RpcResponse, ToolAvailability,
-    WorktreesResult, DEFAULT_TIMEOUT_MS, MAX_FRAME_BYTES, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS,
-    PROTOCOL_VERSION, SUPPORTED_METHODS,
+    CodeintelImpactParams, CodeintelSearchParams, DaemonCapabilities, GitHubTriggerFilter,
+    HandshakeParams, HandshakeResult, HostPressureSummary, LegacyPtydSummary, PingResult,
+    PtydAvailability, PtydSessionsResult, RepoParams, RoutineRecord, RoutineRunRecord,
+    RoutineServiceStatus, RoutinesDeleteParams, RoutinesListParams, RoutinesListResult,
+    RoutinesPutParams, RoutinesRunNowParams, RoutinesStatusParams, RoutinesStatusResult, RpcError,
+    RpcRequest, RpcResponse, ToolAvailability, WorktreesResult, DEFAULT_TIMEOUT_MS,
+    MAX_FRAME_BYTES, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS, PROTOCOL_VERSION, SUPPORTED_METHODS,
 };
+pub use scheduler::{run_tick_once, serve_scheduler, SchedulerConfig, TickReport};
 
 use crate::ndjson::{read_frame, FrameError};
 use serde_json::Value;
@@ -33,6 +40,8 @@ pub struct DaemonConfig {
     pub default_repo: Option<PathBuf>,
     /// Optional `waylode-ptyd` host directory override (primarily for tests).
     pub ptyd_dir: Option<PathBuf>,
+    /// Optional profile directory override holding `routines.sqlite` and `workbench.sqlite`.
+    pub profile_dir: Option<PathBuf>,
     /// Maximum frame size in bytes (defaults to [`MAX_FRAME_BYTES`]).
     pub max_frame_bytes: usize,
 }
@@ -42,8 +51,17 @@ impl DaemonConfig {
         Self {
             default_repo,
             ptyd_dir: None,
+            profile_dir: None,
             max_frame_bytes: MAX_FRAME_BYTES,
         }
+    }
+
+    pub fn effective_profile_dir(&self) -> Result<PathBuf, String> {
+        if let Some(dir) = &self.profile_dir {
+            return Ok(dir.clone());
+        }
+        crate::tool_config::default_config_dir()
+            .ok_or_else(|| "Waylode profile directory is unavailable".to_string())
     }
 }
 
