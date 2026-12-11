@@ -7,6 +7,7 @@
   import Tooltip from "./Tooltip.svelte";
   import { diagnostics, formatDiagnosticFailure } from "../diagnostics/diagnostics";
   import { createPaneCrashReporter } from "../diagnostics/paneCrash";
+  import { cancelPrompt } from "../stores/modalStore";
   import { repoStore } from "../stores/repoStore";
   import { INTERNAL_ERROR_COPY } from "../ui/copy/describeFailure";
   import { isProgrammingError } from "../ui/formatError";
@@ -26,6 +27,12 @@
     repo: target?.repoPath ?? $repoStore.currentPath,
     file: null,
   }));
+
+  function handlePromptCrash(error: unknown) {
+    paneCrashes.report("popout-prompt", error);
+    // Unblock callers awaiting askConfirm/askText/askChoice if PromptModal crashes mid-prompt.
+    queueMicrotask(() => cancelPrompt());
+  }
 
   onMount(() => {
     const repoPath = target?.repoPath;
@@ -87,7 +94,7 @@
     <Tooltip />
   </svelte:boundary>
   <div data-waylode-protected="true" class="contents">
-    <svelte:boundary failed={overlayFailed} onerror={(error) => paneCrashes.report("popout-prompt", error)}>
+    <svelte:boundary failed={overlayFailed} onerror={handlePromptCrash}>
       <PromptModal />
     </svelte:boundary>
   </div>

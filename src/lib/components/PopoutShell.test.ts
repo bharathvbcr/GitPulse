@@ -119,11 +119,23 @@ describe("PopoutShell overlays", () => {
     expect(targetBlock).toContain("<PromptModal />");
     expect(targetBlock).toContain('data-waylode-protected="true"');
 
-    // Tooltip and PromptModal each sit inside a <svelte:boundary> with onerror reporting.
+    // Tooltip and PromptModal each sit inside a <svelte:boundary> wired to crash reporting.
     const boundaries = targetBlock.match(/<svelte:boundary\b[^>]*>[\s\S]*?<\/svelte:boundary>/g) ?? [];
     expect(boundaries.length).toBeGreaterThanOrEqual(2);
-    expect(boundaries.some((b) => b.includes("<Tooltip />") && b.includes("onerror="))).toBe(true);
-    expect(boundaries.some((b) => b.includes("<PromptModal />") && b.includes("onerror="))).toBe(true);
+    expect(
+      boundaries.some(
+        (b) =>
+          b.includes("<Tooltip />") &&
+          b.includes('paneCrashes.report("popout-overlays", error)'),
+      ),
+    ).toBe(true);
+    expect(
+      boundaries.some(
+        (b) => b.includes("<PromptModal />") && b.includes("onerror={handlePromptCrash}"),
+      ),
+    ).toBe(true);
+    expect(source).toContain('paneCrashes.report("popout-prompt", error)');
+    expect(source).toContain("cancelPrompt()");
 
     // PromptModal lives inside the protected wrapper.
     const protectedIdx = targetBlock.indexOf('data-waylode-protected="true"');

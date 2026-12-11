@@ -115,7 +115,7 @@
 -->
 <div
   class="fixed bottom-4 right-4 flex flex-col gap-2 max-w-sm w-full pointer-events-none select-none"
-  style="z-index: {LAYERS.MODAL};"
+  style="z-index: {LAYERS.TOAST};"
   role="region"
   aria-label="Notifications"
 >
