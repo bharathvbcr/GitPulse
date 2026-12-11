@@ -436,6 +436,9 @@ export const CONTRACTS = Object.freeze([
   { label: "mcp-inspector", rustPath: rust("mcp", "inspector.rs"), tsPath: ts("insights", "searchInspector.ts"), structs: ["McpInspectorSnapshot"] },
   // The live spend HUD and its breakers: a renamed cap would read as no limit.
   { label: "spend", rustPath: rust("insights", "spend.rs"), tsPath: ts("insights", "spendHud.ts"), structs: ["SpendBreakerConfig", "SpendSummary"] },
+  // Local-first stacked PR plans and declarative automation rule sets.
+  { label: "stacked-pr", rustPath: rust("engine", "stacked_pr.rs"), tsPath: ts("git", "stackedPr.ts"), structs: ["BranchStackPlan", "StackBranchEntry", "ForceLeasePushStep", "StackRetargetAction"] },
+  { label: "automations", rustPath: rust("hooks", "ops", "automations.rs"), tsPath: ts("ops", "automations.ts"), structs: ["LoadedRuleSet", "AutomationRule", "AutomationAction"] },
 ]);
 
 /**

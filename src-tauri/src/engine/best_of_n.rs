@@ -161,6 +161,37 @@ impl DiffMetrics {
     }
 }
 
+/// DevMap blast-radius telemetry collected for a race candidate.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CandidateBlastRadius {
+    pub impacted_symbols: u32,
+    pub impacted_files: u32,
+    pub affected_tests: u32,
+    /// Mirrors DevMap's `walk_incomplete` honesty signal.
+    pub walk_incomplete: bool,
+}
+
+/// Relative weights used to score a candidate's CI verification, DevMap blast
+/// radius, diff focus, and walk completeness.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RaceScoringWeights {
+    pub test_pass_weight: f64,
+    pub blast_radius_weight: f64,
+    pub diff_focus_weight: f64,
+    pub completeness_penalty: f64,
+}
+
+impl Default for RaceScoringWeights {
+    fn default() -> Self {
+        Self {
+            test_pass_weight: 60.0,
+            blast_radius_weight: 25.0,
+            diff_focus_weight: 15.0,
+            completeness_penalty: 5.0,
+        }
+    }
+}
+
 /// Collected verification and cost signals for a candidate lane.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct CandidateMetrics {
@@ -168,6 +199,8 @@ pub struct CandidateMetrics {
     pub diff: DiffMetrics,
     pub duration_ms: u64,
     pub cost_usd: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blast_radius: Option<CandidateBlastRadius>,
 }
 
 /// Deterministic verification score computed from [`CandidateMetrics`].
@@ -179,36 +212,78 @@ pub struct CandidateScore {
 }
 
 /// Deterministically scores a candidate from its CI verdict, diff size,
-/// duration, and USD cost.
+/// duration, USD cost, and optional DevMap blast radius using
+/// [`RaceScoringWeights::default`].
+pub fn score_candidate(metrics: &CandidateMetrics) -> CandidateScore {
+    score_candidate_with_weights(metrics, &RaceScoringWeights::default())
+}
+
+/// Deterministically scores a candidate from its CI verdict, diff size,
+/// duration, USD cost, and optional DevMap blast radius using explicit
+/// [`RaceScoringWeights`].
 ///
 /// Tiering:
 /// - `ci.all_passed == true`: base +1000.0 (always outranks failed/unverified)
 /// - `ci == None` (unverified): base +200.0
 /// - `ci.all_passed == false`: base +0.0 minus 100.0 per failed step
 /// - Tie-breakers (bounded penalties so they never overturn CI status):
-///   - diff churn penalty: `min(diff.total_churn() as f64 * 0.05, 100.0)`
+///   - diff churn penalty: `min(diff.total_churn() as f64 * 0.05 * (diff_focus_weight / 15.0), 100.0)`
 ///   - cost penalty: `min(cost_usd * 20.0, 50.0)`
 ///   - duration penalty: `min((duration_ms as f64 / 60_000.0) * 2.0, 25.0)`
-pub fn score_candidate(metrics: &CandidateMetrics) -> CandidateScore {
+///   - blast radius penalty (when `blast_radius` is `Some`): bounded at 50.0,
+///     combining impacted symbols/files weighted by `blast_radius_weight` plus
+///     `completeness_penalty` when `walk_incomplete` is true.
+pub fn score_candidate_with_weights(
+    metrics: &CandidateMetrics,
+    weights: &RaceScoringWeights,
+) -> CandidateScore {
     let (base, ci_passed, verdict_label) = match &metrics.ci {
         Some(ci) if ci.all_passed => (1000.0, Some(true), "ci_passed"),
         Some(ci) => (-(ci.failed as f64 * 100.0), Some(false), "ci_failed"),
         None => (200.0, None, "ci_pending"),
     };
-    let churn_penalty = (metrics.diff.total_churn() as f64 * 0.05).min(100.0);
+    let diff_scale = (weights.diff_focus_weight.max(0.0)) / 15.0;
+    let churn_penalty = (metrics.diff.total_churn() as f64 * 0.05 * diff_scale).min(100.0);
     let cost_penalty = (metrics.cost_usd.max(0.0) * 20.0).min(50.0);
     let duration_penalty = ((metrics.duration_ms as f64 / 60_000.0) * 2.0).min(25.0);
-    let raw = base - churn_penalty - cost_penalty - duration_penalty;
+    let blast_penalty = match &metrics.blast_radius {
+        Some(blast) => {
+            let blast_load =
+                f64::from(blast.impacted_symbols) + (f64::from(blast.impacted_files) * 2.0);
+            let load_penalty =
+                weights.blast_radius_weight.max(0.0) * (1.0 - (1.0 / (1.0 + blast_load / 20.0)));
+            let incomplete_penalty = if blast.walk_incomplete {
+                weights.completeness_penalty.max(0.0)
+            } else {
+                0.0
+            };
+            (load_penalty + incomplete_penalty).min(50.0)
+        }
+        None => 0.0,
+    };
+    let raw = base - churn_penalty - cost_penalty - duration_penalty - blast_penalty;
     // Round to 3 decimals for deterministic display and comparison.
     let composite_score = (raw * 1000.0).round() / 1000.0;
 
-    let rationale = format!(
-        "{verdict_label}; files={}, churn={}, duration_ms={}, cost_usd={:.4}",
-        metrics.diff.files_changed,
-        metrics.diff.total_churn(),
-        metrics.duration_ms,
-        metrics.cost_usd
-    );
+    let rationale = match &metrics.blast_radius {
+        Some(blast) => format!(
+            "{verdict_label}; files={}, churn={}, duration_ms={}, cost_usd={:.4}, blast_symbols={}, blast_files={}, walk_incomplete={}",
+            metrics.diff.files_changed,
+            metrics.diff.total_churn(),
+            metrics.duration_ms,
+            metrics.cost_usd,
+            blast.impacted_symbols,
+            blast.impacted_files,
+            blast.walk_incomplete
+        ),
+        None => format!(
+            "{verdict_label}; files={}, churn={}, duration_ms={}, cost_usd={:.4}",
+            metrics.diff.files_changed,
+            metrics.diff.total_churn(),
+            metrics.duration_ms,
+            metrics.cost_usd
+        ),
+    };
 
     CandidateScore {
         composite_score,
@@ -716,6 +791,32 @@ impl BestOfNCoordinator {
         Ok(build_comparison_matrix(race))
     }
 
+    /// Records DevMap blast-radius telemetry for a candidate lane, recomputes
+    /// its deterministic score, and returns the refreshed [`ComparisonMatrix`].
+    pub fn record_candidate_blast_radius(
+        &self,
+        race_id: &str,
+        candidate_id: &str,
+        blast_radius: CandidateBlastRadius,
+    ) -> Result<ComparisonMatrix, CommandError> {
+        let mut guard = self
+            .races
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let race = guard
+            .get_mut(race_id)
+            .ok_or_else(|| CommandError::plain(format!("Unknown Best-of-N race '{race_id}'.")))?;
+        let cand = race
+            .candidates
+            .iter_mut()
+            .find(|c| c.id == candidate_id)
+            .ok_or_else(|| CommandError::plain(format!("Unknown candidate '{candidate_id}'.")))?;
+
+        cand.metrics.blast_radius = Some(blast_radius);
+        cand.score = score_candidate(&cand.metrics);
+        Ok(build_comparison_matrix(race))
+    }
+
     /// Produces a deterministic comparison matrix ranking every candidate lane.
     pub fn comparison_matrix(&self, race_id: &str) -> Result<ComparisonMatrix, CommandError> {
         let race = self.get_race(race_id)?;
@@ -937,7 +1038,7 @@ fn build_comparison_matrix(race: &BestOfNRace) -> ComparisonMatrix {
         title: race.title.clone(),
         prompt: race.prompt.clone(),
         recommended_winner_id,
-        tie_break_rule: "ci_passed > unverified > ci_failed; then lower diff churn, lower USD cost, faster duration".to_string(),
+        tie_break_rule: "ci_passed > unverified > ci_failed; then lower diff churn, tighter blast radius, lower USD cost, faster duration".to_string(),
         rows,
     }
 }
@@ -1142,6 +1243,7 @@ mod tests {
             },
             duration_ms: 5_000,
             cost_usd: 0.05,
+            blast_radius: None,
         });
         let pass_bloated = score_candidate(&CandidateMetrics {
             ci: Some(CiVerdictSummary::from_report(&ci_report(4, 0, 60_000))),
@@ -1152,6 +1254,7 @@ mod tests {
             },
             duration_ms: 60_000,
             cost_usd: 0.80,
+            blast_radius: None,
         });
         let fail_cheap = score_candidate(&CandidateMetrics {
             ci: Some(CiVerdictSummary::from_report(&ci_report(3, 1, 1_000))),
@@ -1162,9 +1265,99 @@ mod tests {
             },
             duration_ms: 1_000,
             cost_usd: 0.01,
+            blast_radius: None,
         });
         assert!(pass_clean.composite_score > pass_bloated.composite_score);
         assert!(pass_bloated.composite_score > fail_cheap.composite_score);
+    }
+
+    #[test]
+    fn blast_radius_and_scoring_weights_break_ties_without_overturning_ci_verdict() {
+        let base_ci = Some(CiVerdictSummary::from_report(&ci_report(6, 0, 2_000)));
+        let base_diff = DiffMetrics {
+            files_changed: 2,
+            insertions: 20,
+            deletions: 10,
+        };
+        let tight = score_candidate(&CandidateMetrics {
+            ci: base_ci.clone(),
+            diff: base_diff.clone(),
+            duration_ms: 2_000,
+            cost_usd: 0.05,
+            blast_radius: Some(CandidateBlastRadius {
+                impacted_symbols: 2,
+                impacted_files: 1,
+                affected_tests: 3,
+                walk_incomplete: false,
+            }),
+        });
+        let wide = score_candidate(&CandidateMetrics {
+            ci: base_ci.clone(),
+            diff: base_diff.clone(),
+            duration_ms: 2_000,
+            cost_usd: 0.05,
+            blast_radius: Some(CandidateBlastRadius {
+                impacted_symbols: 40,
+                impacted_files: 12,
+                affected_tests: 10,
+                walk_incomplete: false,
+            }),
+        });
+        let wide_incomplete = score_candidate(&CandidateMetrics {
+            ci: base_ci,
+            diff: base_diff.clone(),
+            duration_ms: 2_000,
+            cost_usd: 0.05,
+            blast_radius: Some(CandidateBlastRadius {
+                impacted_symbols: 40,
+                impacted_files: 12,
+                affected_tests: 10,
+                walk_incomplete: true,
+            }),
+        });
+        let failed_tight = score_candidate(&CandidateMetrics {
+            ci: Some(CiVerdictSummary::from_report(&ci_report(5, 1, 1_000))),
+            diff: base_diff,
+            duration_ms: 1_000,
+            cost_usd: 0.01,
+            blast_radius: Some(CandidateBlastRadius {
+                impacted_symbols: 1,
+                impacted_files: 1,
+                affected_tests: 1,
+                walk_incomplete: false,
+            }),
+        });
+        assert!(tight.composite_score > wide.composite_score);
+        assert!(wide.composite_score > wide_incomplete.composite_score);
+        assert!(wide_incomplete.composite_score > failed_tight.composite_score);
+        assert!(tight.rationale.contains("blast_symbols=2"));
+
+        // Explicit custom RaceScoringWeights amplify blast-radius penalty cleanly.
+        let custom_weights = RaceScoringWeights {
+            blast_radius_weight: 45.0,
+            completeness_penalty: 10.0,
+            ..RaceScoringWeights::default()
+        };
+        let wide_custom = score_candidate_with_weights(
+            &CandidateMetrics {
+                ci: Some(CiVerdictSummary::from_report(&ci_report(6, 0, 2_000))),
+                diff: DiffMetrics {
+                    files_changed: 2,
+                    insertions: 20,
+                    deletions: 10,
+                },
+                duration_ms: 2_000,
+                cost_usd: 0.05,
+                blast_radius: Some(CandidateBlastRadius {
+                    impacted_symbols: 40,
+                    impacted_files: 12,
+                    affected_tests: 10,
+                    walk_incomplete: false,
+                }),
+            },
+            &custom_weights,
+        );
+        assert!(wide_custom.composite_score < wide.composite_score);
     }
 
     #[test]

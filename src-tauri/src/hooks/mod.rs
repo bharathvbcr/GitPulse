@@ -62,6 +62,7 @@ mod heavy_commands;
 pub mod lease_env;
 #[cfg(unix)]
 pub mod lease_wrapper;
+pub mod ops;
 pub mod permission_bridge;
 
 /// Whether `program args` is a build that takes a build slot: the one reading

@@ -1891,3 +1891,109 @@ fn approval_state_write_does_not_follow_a_planted_temp_symlink_and_is_private() 
     assert_eq!(mode(dir.path()), 0o700);
     assert!(!tmp.exists(), "the temp name is gone after the rename");
 }
+
+#[test]
+fn edition_contract_generated_capabilities_cover_all_schema_entries_and_gates() {
+    use super::config::{
+        evaluate_capability_gate, is_primary_offline, RelayCapability, EXIT_CODE_FREE_OR_DISABLED,
+    };
+
+    let schema_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../specs/003-primary-and-labs-editions/contracts/edition-boundary.schema.json");
+    let raw = std::fs::read_to_string(&schema_path).expect("read edition-boundary.schema.json");
+    let schema: serde_json::Value = serde_json::from_str(&raw).expect("parse schema JSON");
+    let wire_tiers = schema["examples"][0]["wire_tiers"]
+        .as_array()
+        .expect("examples[0].wire_tiers");
+
+    let mut schema_caps = Vec::new();
+    for tier in wire_tiers {
+        let tier_id = tier["tier_id"].as_str().expect("tier_id");
+        let edition = tier["edition"].as_str().expect("edition");
+        let e2ee: Vec<&str> = tier["unreviewed_e2ee_capabilities"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str())
+            .collect();
+        for cap_val in tier["capabilities"].as_array().expect("capabilities") {
+            let cap_str = cap_val.as_str().expect("capability string");
+            schema_caps.push(cap_str.to_string());
+            let cap = RelayCapability::from_str_id(cap_str)
+                .unwrap_or_else(|| panic!("missing generated RelayCapability for '{cap_str}'"));
+            assert_eq!(cap.as_str(), cap_str);
+            assert_eq!(cap.minimum_tier().as_str(), tier_id);
+            assert_eq!(cap.minimum_tier().edition(), edition);
+            assert_eq!(cap.requires_crypto_audit_gate(), e2ee.contains(&cap_str));
+        }
+    }
+    assert_eq!(RelayCapability::ALL.len(), schema_caps.len());
+    assert!(
+        RelayCapability::ALL.len() >= 15,
+        "must cover at least the 15 contract capabilities"
+    );
+
+    // Primary offline mode must refuse every capability with exit code 4 before socket/Keychain.
+    let now = now_secs();
+    let offline = RemoteControlConfig::default();
+    assert!(is_primary_offline(&offline));
+    for &cap in RelayCapability::ALL {
+        let err = evaluate_capability_gate(&offline, cap, None, now)
+            .expect_err("offline primary must refuse relay capability");
+        assert_eq!(err.exit_code(), EXIT_CODE_FREE_OR_DISABLED);
+        assert_eq!(err.exit_code(), 4);
+    }
+
+    // Signed-in Enterprise with allow_unreviewed_crypto=false refuses E2EE caps with exit code 4,
+    // and allows non-E2EE caps (including the 5 previously ungated contract capabilities).
+    let ent_no_e2ee = RemoteControlConfig {
+        tier: Tier::Enterprise,
+        remote_control_enabled: true,
+        signed_in: true,
+        allow_unreviewed_crypto: false,
+        ..Default::default()
+    };
+    assert!(!is_primary_offline(&ent_no_e2ee));
+    for &cap in RelayCapability::ALL {
+        let res = evaluate_capability_gate(&ent_no_e2ee, cap, None, now);
+        if cap.requires_crypto_audit_gate() {
+            let err = res.expect_err("E2EE capability must fail closed without audit flag");
+            assert_eq!(err.exit_code(), EXIT_CODE_FREE_OR_DISABLED);
+            assert!(matches!(err, RelayGateError::CryptoAuditGateActive(_)));
+        } else {
+            let eff = res.expect("non-E2EE capability allowed on Enterprise");
+            assert!(eff.allows_capability(cap));
+        }
+    }
+
+    // With allow_unreviewed_crypto=true on Enterprise, all capabilities pass.
+    let ent_full = RemoteControlConfig {
+        allow_unreviewed_crypto: true,
+        ..ent_no_e2ee
+    };
+    for &cap in RelayCapability::ALL {
+        let eff = evaluate_capability_gate(&ent_full, cap, None, now)
+            .expect("Enterprise with crypto ack allows every capability");
+        assert!(eff.allows_capability(cap));
+    }
+
+    // Verify tier boundaries for the 5 newly gated contract capabilities.
+    let pro_cfg = RemoteControlConfig {
+        tier: Tier::Pro,
+        remote_control_enabled: true,
+        signed_in: true,
+        allow_unreviewed_crypto: true,
+        ..Default::default()
+    };
+    for team_or_ent in [
+        RelayCapability::UnlimitedPrivatePrGates,
+        RelayCapability::TeamSpendRollups,
+        RelayCapability::SiemSoc2AuditExport,
+        RelayCapability::OidcScim,
+        RelayCapability::Mdm,
+    ] {
+        let err = evaluate_capability_gate(&pro_cfg, team_or_ent, None, now)
+            .expect_err("Pro tier must not allow Team/Enterprise capability");
+        assert_eq!(err.exit_code(), EXIT_CODE_FREE_OR_DISABLED);
+    }
+}

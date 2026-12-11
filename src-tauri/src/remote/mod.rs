@@ -5,6 +5,7 @@
 //! steering verification, and canonical JSON hashing delegate strictly to the
 //! single audited `waylode-protocol` crate (Opus R1/M4/#31).
 
+pub mod capabilities_gen;
 pub mod codex_app_server;
 pub mod config;
 pub mod manvi_tickets;

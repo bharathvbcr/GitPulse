@@ -364,6 +364,34 @@ const NO_TS_MIRROR = new Map<string, string>([
     "RateWaitReason",
     "rides in workbench RateLimitWait, used only by rate_governor.rs and queue_driver.rs helpers (dead code outside tests); no command or event returns it",
   ],
+  [
+    "AutomationTrigger",
+    "internally tagged enum in hooks/ops/automations.rs declarative automations.json schema; UI renders trigger summary rather than branching on unit variants",
+  ],
+  [
+    "AutomationEvent",
+    "internal runtime event enum in hooks/ops/automations.rs trigger matcher; never sent over Tauri IPC",
+  ],
+  [
+    "GateBlockReason",
+    "internal refusal reason enum in hooks/ops/automations.rs approval/Manvi/load-governor gate; surfaced as formatted reason string",
+  ],
+  [
+    "AutomationDecision",
+    "internal evaluation outcome enum in hooks/ops/automations.rs; never deserialized by the desktop frontend",
+  ],
+  [
+    "PreReviewSeverity",
+    "workbench/pre_review.rs pre-review finding severity persisted inside workbench/review.rs metadata; no Tauri command returns it directly to the Primary frontend yet",
+  ],
+  [
+    "PreReviewCategory",
+    "workbench/pre_review.rs pre-review finding category persisted inside workbench/review.rs metadata; no Tauri command returns it directly to the Primary frontend yet",
+  ],
+  [
+    "PreReviewRecommendation",
+    "workbench/pre_review.rs pre-review verdict recommendation persisted inside workbench/review.rs metadata; no Tauri command returns it directly to the Primary frontend yet",
+  ],
 ]);
 
 /** serde's rename_all, for the rules this repo uses. */

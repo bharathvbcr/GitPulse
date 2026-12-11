@@ -1146,6 +1146,8 @@ pub fn run() {
             desktop::awake::commands::cmd_awake_hotspot_secret_save,
             desktop::awake::commands::cmd_awake_hotspot_secret_delete,
             desktop::awake::commands::cmd_awake_running_apps,
+            cmd_compute_branch_stack,
+            cmd_automations_list,
         ])
         .build(context())
         .expect("error while building Waylode")
