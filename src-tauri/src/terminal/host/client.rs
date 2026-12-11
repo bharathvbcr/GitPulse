@@ -359,6 +359,9 @@ struct Proxy {
     run_id: Option<String>,
     /// A view in this app shows it.
     viewed: bool,
+    /// Active atomic transfer lease (`popout_id`) reserving this session for a
+    /// handoff target. Rejects any non-lease `attach` while set.
+    transfer_lease: Option<String>,
     /// Its start has not been recorded yet; an exit that arrives first waits.
     starting: bool,
     deferred_exit: Option<WireEnded>,
@@ -387,6 +390,7 @@ impl Proxy {
             observer,
             run_id,
             viewed,
+            transfer_lease: None,
             starting,
             deferred_exit: None,
             failing: Arc::default(),
@@ -1175,9 +1179,49 @@ impl HostClient {
         )
     }
 
+    /// Detaches `session` and binds a transfer lease (`popout_id`) atomically on
+    /// the proxy so non-lease `attach` calls cannot steal the session mid-handoff.
+    pub fn prepare_transfer(&self, session: &str, popout_id: &str) -> Result<bool, String> {
+        {
+            let mut proxies = lock(&self.inner.proxies);
+            let proxy = proxies
+                .get_mut(session)
+                .ok_or_else(|| format!("Terminal session '{session}' has ended"))?;
+            if let Some(ref existing) = proxy.transfer_lease {
+                if existing != popout_id {
+                    return Err(
+                        "This terminal is already being transferred to another window.".into(),
+                    );
+                }
+            }
+            proxy.viewed = false;
+            proxy.transfer_lease = Some(popout_id.to_owned());
+        }
+        let detached = self.call(
+            Request::Detach {
+                session: session.to_owned(),
+            },
+            CALL_DEADLINE,
+        );
+        if detached.is_err() || matches!(detached, Ok(false)) {
+            self.clear_transfer_lease(session, popout_id);
+        }
+        detached
+    }
+
+    /// Clears a transfer lease if it still belongs to `popout_id` (e.g. on lease expiry).
+    pub fn clear_transfer_lease(&self, session: &str, popout_id: &str) {
+        if let Some(proxy) = lock(&self.inner.proxies).get_mut(session) {
+            if proxy.transfer_lease.as_deref() == Some(popout_id) {
+                proxy.transfer_lease = None;
+            }
+        }
+    }
+
     pub fn detach_all(&self) -> Result<usize, String> {
         for proxy in lock(&self.inner.proxies).values_mut() {
             proxy.viewed = false;
+            proxy.transfer_lease = None;
         }
         if !self.inner.is_live_or_socket_present() {
             return Ok(0);
@@ -1194,8 +1238,22 @@ impl HostClient {
         cols: u16,
         output: OutputSink,
     ) -> Result<TerminalSpawned, String> {
+        self.attach_with_lease(session, rows, cols, output, None)
+    }
+
+    /// Hands a detached session to `output`, validating an optional transfer
+    /// lease (`popout_id`). Any non-lease attach is rejected while a transfer
+    /// lease is active.
+    pub fn attach_with_lease(
+        &self,
+        session: &str,
+        rows: u16,
+        cols: u16,
+        output: OutputSink,
+        lease_id: Option<&str>,
+    ) -> Result<TerminalSpawned, String> {
         let conn = self.conn()?;
-        let slot = {
+        let (slot, claimed_lease) = {
             let mut proxies = lock(&self.inner.proxies);
             let proxy = proxies
                 .get_mut(session)
@@ -1203,8 +1261,14 @@ impl HostClient {
             if proxy.viewed {
                 return Err("This terminal is already shown in a tab.".into());
             }
+            if let Some(ref active_lease) = proxy.transfer_lease {
+                if lease_id != Some(active_lease.as_str()) {
+                    return Err("This terminal is being transferred to another window.".into());
+                }
+            }
+            let claimed = proxy.transfer_lease.take();
             proxy.viewed = true;
-            proxy.output.clone()
+            (proxy.output.clone(), claimed)
         };
         let previous = slot.current();
         slot.replace(output);
@@ -1226,6 +1290,9 @@ impl HostClient {
             slot.replace(previous);
             if let Some(proxy) = lock(&self.inner.proxies).get_mut(session) {
                 proxy.viewed = false;
+                if claimed_lease.is_some() {
+                    proxy.transfer_lease = claimed_lease;
+                }
             }
             self.inner
                 .orchestration

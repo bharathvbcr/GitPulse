@@ -285,7 +285,7 @@
     Trash2,
     WrapText,
   } from "@lucide/svelte";
-  import { openPopoutWindow } from "../windowing/popout";
+  import { openBrokeredPopoutWindow } from "../windowing/popout";
   import LazyMount from "./LazyMount.svelte";
   import FindField from "./FindField.svelte";
   import { pageSearchScope, registerPageSearch } from "../search/pageSearch.svelte";
@@ -439,8 +439,16 @@
    * remounted per view switch, so a changed preference is picked up the next
    * time a diff is opened.
    */
+  let {
+    initialViewMode,
+    popoutMode = false,
+  }: {
+    initialViewMode?: "unified" | "split";
+    popoutMode?: boolean;
+  } = $props();
+
   const diffDefaults = get(interfaceStore);
-  let viewMode = $state<"unified" | "split">(diffDefaults.diffLayout);
+  let viewMode = $state<"unified" | "split">(untrack(() => initialViewMode ?? diffDefaults.diffLayout));
   /**
    * The file list travels with the diff.
    *
@@ -2774,17 +2782,34 @@
             Split
           </button>
         </div>
-        <button
-          type="button"
-          class="gp-icon-btn text-textMuted"
-          data-size="sm"
-          data-testid="diff-popout-btn"
-          title="Pop out DiffViewer into a separate window"
-          aria-label="Pop out DiffViewer"
-          onclick={() => void openPopoutWindow("diff", $currentRepoPath)}
-        >
-          <PictureInPicture2 size={13} />
-        </button>
+        {#if !popoutMode}
+          <button
+            type="button"
+            class="gp-icon-btn text-textMuted"
+            data-size="sm"
+            data-testid="diff-popout-btn"
+            title="Pop out DiffViewer into a separate window"
+            aria-label="Pop out DiffViewer"
+            onclick={() => {
+              const state = $repoStore;
+              const repo = $currentRepoPath ?? state.currentPath;
+              if (!repo) return;
+              void openBrokeredPopoutWindow({
+                kind: "diff",
+                repo_path: repo,
+                selection_kind: state.selectionKind,
+                file_path: state.selectedFilePath,
+                is_staged: state.selectedIsStaged,
+                commit_id: state.selectedCommitId,
+                compare_base: state.selectedCompareBase,
+                view_mode: viewMode,
+                follow_main: true,
+              });
+            }}
+          >
+            <PictureInPicture2 size={13} />
+          </button>
+        {/if}
       {/if}
     </div>
   </div>

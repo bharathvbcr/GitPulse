@@ -122,6 +122,11 @@ export interface TerminalTab {
    */
   attachSessionId?: string;
   /**
+   * Opaque `popout_id` lease for an atomic PTY transfer (`cmd_terminal_transfer_claim`),
+   * paired with `attachSessionId` when opening a detached or re-docked terminal tab.
+   */
+  transferPopoutId?: string;
+  /**
    * Parent backend PTY session ID when this tab is an Option A child session
    * spawned via `gitpulse_terminal_spawn` / `gitpulse-hook term spawn`.
    */
@@ -206,7 +211,7 @@ export interface TaskLaunch {
   runId: string;
   title: string;
   resume?: ResumeLaunch;
-  attach?: { sessionId: string };
+  attach?: { sessionId: string; transferPopoutId?: string };
   /**
    * Checkout-relative directory the work ran in, when that is below the
    * checkout's root. A resumed Claude Code conversation is kept under the
@@ -575,6 +580,9 @@ export function openTab(state: TabState, launcher: TabKind, launch?: string | Ta
     if (task.resume || !task.attach.sessionId) return state;
     const launchLabel = cleanTabName(task.title, 120) || undefined;
     tab.attachSessionId = task.attach.sessionId;
+    if (task.attach.transferPopoutId) {
+      tab.transferPopoutId = task.attach.transferPopoutId;
+    }
     if (launchLabel) {
       tab.name = launchLabel;
       tab.launchName = launchLabel;

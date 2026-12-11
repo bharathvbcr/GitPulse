@@ -498,6 +498,7 @@
     taskRunId,
     resume,
     attachSessionId,
+    transferPopoutId,
     active,
     onscreen = false,
     warming = false,
@@ -549,6 +550,7 @@
     resume?: ResumeLaunch;
     /** Take over this still-running session (left by a reloaded page) instead of starting one. */
     attachSessionId?: string;
+    transferPopoutId?: string;
     initialPermissionMode?: PermissionMode | null;
     parentSessionId?: string | null;
     childAlias?: string | null;
@@ -2092,6 +2094,17 @@
             spawnResume = decided.resume;
           }
           if (attachTo) {
+            if (transferPopoutId) {
+              return withOutput((onOutput) =>
+                invoke<TerminalSpawned>("cmd_terminal_transfer_claim", {
+                  popoutId: transferPopoutId,
+                  sessionId: attachTo,
+                  rows,
+                  cols,
+                  onOutput,
+                }),
+              );
+            }
             return withOutput((onOutput) => invoke<TerminalSpawned>("cmd_terminal_attach", { sessionId: attachTo, rows, cols, onOutput }));
           }
           if (taskRunId) return withOutput((onOutput) => invoke<TerminalSpawned>("cmd_workbench_launch_terminal", {
@@ -2718,6 +2731,11 @@
 
   export function backendSessionId(): string | null {
     return nativeSessionId || null;
+  }
+
+  /** Releases local ownership after `cmd_terminal_transfer_prepare` without killing/detaching the PTY. */
+  export function releaseForTransfer(): void {
+    lifecycle?.releaseForTransfer();
   }
 
   let repinning = false;

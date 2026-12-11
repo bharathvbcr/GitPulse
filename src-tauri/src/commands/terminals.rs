@@ -239,15 +239,20 @@ pub async fn cmd_terminal_sessions(
 }
 
 /// Shows a session a reloaded page left running in a new tab, from now on on
-/// `on_output`. Refused for a session a tab still holds.
+/// `on_output`. Refused for a session a tab still holds or while an atomic
+/// popout transfer lease is active.
 #[tauri::command(async)]
 pub async fn cmd_terminal_attach(
     state: State<'_, crate::terminal::TerminalSessions>,
+    broker: State<'_, crate::popout::PopoutBroker>,
     session_id: String,
     rows: u16,
     cols: u16,
     on_output: crate::terminal::OutputChannel,
 ) -> Result<crate::terminal::TerminalSpawned, String> {
+    if broker.has_active_lease(&session_id) {
+        return Err("This terminal is being transferred to another window.".into());
+    }
     crate::terminal::control_async(&state, "terminal_attach", move |state| {
         crate::terminal::attach_session(
             state,
@@ -258,6 +263,149 @@ pub async fn cmd_terminal_attach(
         )
     })
     .await
+}
+
+/// Atomically prepares a PTY transfer between windows: reserves a 5-second
+/// transfer lease in `PopoutBroker`, detaches the session (`proxy.viewed = false`),
+/// emits `waylode://terminal-handoff-released` to `source_window_label`,
+/// optionally notifies `target_window_label` (e.g. `"main"` on Re-dock), and
+/// schedules automatic lease-expiry rollback via `waylode://terminal-handoff-reverted`.
+#[tauri::command(async)]
+#[allow(clippy::too_many_arguments)]
+pub async fn cmd_terminal_transfer_prepare(
+    app: AppHandle,
+    state: State<'_, crate::terminal::TerminalSessions>,
+    broker: State<'_, crate::popout::PopoutBroker>,
+    session_id: String,
+    popout_id: String,
+    source_window_label: String,
+    target_window_label: Option<String>,
+    repo_path: String,
+    launcher: String,
+    title: Option<String>,
+) -> Result<bool, String> {
+    use tauri::Emitter as _;
+
+    let broker_inner = broker.inner().clone();
+    let lease = broker_inner.prepare_transfer_lease(crate::popout::TransferLeaseRequest {
+        popout_id: popout_id.clone(),
+        session_id: session_id.clone(),
+        source_window_label: source_window_label.clone(),
+        repo_path: repo_path.clone(),
+        launcher: launcher.clone(),
+        title: title.clone(),
+    })?;
+
+    let detach_session_id = session_id.clone();
+    let detach_popout_id = popout_id.clone();
+    let detached = crate::terminal::control_async(&state, "terminal_transfer_prepare", move |s| {
+        crate::terminal::prepare_transfer_session(s, &detach_session_id, &detach_popout_id)
+    })
+    .await;
+
+    match detached {
+        Ok(true) => {}
+        Ok(false) => {
+            broker_inner.cancel_transfer_lease(&popout_id);
+            return Err(format!(
+                "Terminal session '{session_id}' has already ended."
+            ));
+        }
+        Err(err) => {
+            broker_inner.cancel_transfer_lease(&popout_id);
+            return Err(err);
+        }
+    }
+
+    // Schedule 5-second lease-expiry recovery so an unopened or crashed popout
+    // never strands the detached PTY.
+    let expiry_app = app.clone();
+    let expiry_broker = broker_inner.clone();
+    let expiry_sessions = state.inner().clone();
+    let expiry_popout_id = lease.popout_id.clone();
+    let expiry_ttl = broker_inner.lease_ttl();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(expiry_ttl).await;
+        if let Some(expired) =
+            expiry_broker.expire_lease_if_due(&expiry_popout_id, std::time::Instant::now())
+        {
+            crate::terminal::clear_transfer_lease(
+                &expiry_sessions,
+                &expired.session_id,
+                &expired.popout_id,
+            );
+            let _ = expiry_app.emit_to(
+                &expired.source_window_label,
+                "waylode://terminal-handoff-reverted",
+                crate::popout::TerminalHandoffRevertedEvent {
+                    session_id: expired.session_id,
+                    popout_id: expired.popout_id,
+                    repo_path: expired.repo_path,
+                    launcher: expired.launcher,
+                    title: expired.title,
+                    reason: "lease_expired".into(),
+                },
+            );
+        }
+    });
+
+    let _ = app.emit_to(
+        &source_window_label,
+        "waylode://terminal-handoff-released",
+        crate::popout::TerminalHandoffReleasedEvent {
+            session_id: session_id.clone(),
+            popout_id: popout_id.clone(),
+        },
+    );
+
+    if let Some(target_label) = target_window_label.filter(|s| !s.trim().is_empty()) {
+        let _ = app.emit_to(
+            &target_label,
+            "waylode://terminal-handoff-incoming",
+            crate::popout::TerminalHandoffIncomingEvent {
+                session_id,
+                popout_id,
+                repo_path,
+                launcher,
+                title,
+            },
+        );
+    }
+
+    Ok(true)
+}
+
+/// Validates an active transfer lease for `(popout_id, session_id)`, attaches
+/// the target window's output channel to the PTY, and consumes the lease.
+#[tauri::command(async)]
+pub async fn cmd_terminal_transfer_claim(
+    state: State<'_, crate::terminal::TerminalSessions>,
+    broker: State<'_, crate::popout::PopoutBroker>,
+    popout_id: String,
+    session_id: String,
+    rows: u16,
+    cols: u16,
+    on_output: crate::terminal::OutputChannel,
+) -> Result<crate::terminal::TerminalSpawned, String> {
+    let broker_inner = broker.inner().clone();
+    broker_inner.validate_transfer_lease(&popout_id, &session_id)?;
+
+    let attach_session_id = session_id.clone();
+    let attach_popout_id = popout_id.clone();
+    let spawned = crate::terminal::control_async(&state, "terminal_transfer_claim", move |s| {
+        crate::terminal::attach_transfer_session(
+            s,
+            &attach_session_id,
+            &attach_popout_id,
+            rows,
+            cols,
+            crate::terminal::OutputSink::channel(on_output),
+        )
+    })
+    .await?;
+
+    let _ = broker_inner.consume_transfer_lease(&popout_id, &session_id);
+    Ok(spawned)
 }
 
 /// Feeds keystrokes into a live session's PTY, in the order the calls arrive.

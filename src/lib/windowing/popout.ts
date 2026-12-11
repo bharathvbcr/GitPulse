@@ -1,3 +1,4 @@
+import { invoke } from "../ipc/invoke";
 import { isTauri } from "../platform";
 
 export type PopoutKind = "diff" | "terminal";
@@ -5,13 +6,39 @@ export type PopoutKind = "diff" | "terminal";
 export interface PopoutTarget {
   kind: PopoutKind;
   repoPath: string | null;
+  /** Opaque UUID issued by `PopoutBroker` (`cmd_popout_register`), when present. */
+  id?: string;
 }
+
+export interface DiffPopoutDescriptor {
+  kind: "diff";
+  repo_path: string;
+  selection_kind: string;
+  file_path: string | null;
+  is_staged: boolean;
+  commit_id: string | null;
+  compare_base: string | null;
+  view_mode: "unified" | "split";
+  follow_main: boolean;
+}
+
+export interface TerminalPopoutDescriptor {
+  kind: "terminal";
+  repo_path: string;
+  session_id: string;
+  launcher: string;
+  title: string | null;
+  source_window_label: string;
+}
+
+export type PopoutDescriptor = DiffPopoutDescriptor | TerminalPopoutDescriptor;
 
 export interface PopoutOpenResult {
   opened: boolean;
   mode: "tauri" | "browser" | "unavailable";
   label: string;
   url: string;
+  popoutId?: string;
   reason?: string;
 }
 
@@ -24,7 +51,9 @@ export function parsePopoutQuery(search: string): PopoutTarget | null {
   if (rawKind !== "diff" && rawKind !== "terminal") return null;
   const rawRepo = params.get("repo");
   const repoPath = rawRepo && rawRepo.trim() ? rawRepo.trim() : null;
-  return { kind: rawKind, repoPath };
+  const rawId = params.get("id");
+  const id = rawId && rawId.trim() ? rawId.trim() : undefined;
+  return id ? { kind: rawKind, repoPath, id } : { kind: rawKind, repoPath };
 }
 
 export function buildPopoutUrl(kind: PopoutKind, repoPath: string | null, baseHref?: string): string {
@@ -35,11 +64,33 @@ export function buildPopoutUrl(kind: PopoutKind, repoPath: string | null, baseHr
       : "http://localhost/");
   const url = new URL(origin);
   url.searchParams.set("popout", kind);
+  url.searchParams.delete("id");
   if (repoPath && repoPath.trim()) {
     url.searchParams.set("repo", repoPath.trim());
   } else {
     url.searchParams.delete("repo");
   }
+  return url.toString();
+}
+
+/**
+ * Builds a compact brokered popout URL containing only `?popout=diff|terminal&id=<popout_id>`,
+ * avoiding URL length and query-encoding limits on complex diff or terminal metadata.
+ */
+export function buildBrokeredPopoutUrl(
+  kind: PopoutKind,
+  popoutId: string,
+  baseHref?: string,
+): string {
+  const origin =
+    baseHref ??
+    (typeof window !== "undefined" && window.location?.href
+      ? window.location.href
+      : "http://localhost/");
+  const url = new URL(origin);
+  url.search = "";
+  url.searchParams.set("popout", kind);
+  url.searchParams.set("id", popoutId.trim());
   return url.toString();
 }
 
@@ -50,6 +101,38 @@ export function popoutWindowTitle(kind: PopoutKind, repoPath: string | null): st
   return leaf ? `${base} — ${leaf}` : base;
 }
 
+export async function registerPopoutDescriptor(descriptor: PopoutDescriptor): Promise<string> {
+  return invoke<string>("cmd_popout_register", { descriptor });
+}
+
+export async function claimPopoutDescriptor(popoutId: string): Promise<PopoutDescriptor | null> {
+  return invoke<PopoutDescriptor | null>("cmd_popout_claim", { popoutId });
+}
+
+export interface PrepareTerminalTransferInput {
+  sessionId: string;
+  popoutId: string;
+  sourceWindowLabel: string;
+  targetWindowLabel?: string | null;
+  repoPath: string;
+  launcher: string;
+  title: string | null;
+}
+
+export async function prepareTerminalTransfer(
+  input: PrepareTerminalTransferInput,
+): Promise<boolean> {
+  return invoke<boolean>("cmd_terminal_transfer_prepare", {
+    sessionId: input.sessionId,
+    popoutId: input.popoutId,
+    sourceWindowLabel: input.sourceWindowLabel,
+    targetWindowLabel: input.targetWindowLabel ?? null,
+    repoPath: input.repoPath,
+    launcher: input.launcher,
+    title: input.title,
+  });
+}
+
 export interface PopoutWindowDeps {
   tauri?: boolean;
   createWebviewWindow?: (
@@ -58,6 +141,8 @@ export interface PopoutWindowDeps {
   ) => Promise<void> | void;
   openBrowserWindow?: (url: string, label: string) => unknown;
   baseHref?: string;
+  /** Optional brokered popout ID; when set, URL uses `?popout=<kind>&id=<popoutId>`. */
+  popoutId?: string;
 }
 
 export async function openPopoutWindow(
@@ -67,7 +152,9 @@ export async function openPopoutWindow(
 ): Promise<PopoutOpenResult> {
   popoutCounter += 1;
   const label = `waylode-popout-${kind}-${popoutCounter}`;
-  const url = buildPopoutUrl(kind, repoPath, deps.baseHref);
+  const url = deps.popoutId
+    ? buildBrokeredPopoutUrl(kind, deps.popoutId, deps.baseHref)
+    : buildPopoutUrl(kind, repoPath, deps.baseHref);
   const title = popoutWindowTitle(kind, repoPath);
   const inTauri = deps.tauri ?? isTauri();
 
@@ -93,13 +180,20 @@ export async function openPopoutWindow(
           void win.once("tauri://error", (err) => reject(err));
         });
       }
-      return { opened: true, mode: "tauri", label, url };
+      return {
+        opened: true,
+        mode: "tauri",
+        label,
+        url,
+        ...(deps.popoutId ? { popoutId: deps.popoutId } : {}),
+      };
     } catch (err) {
       return {
         opened: false,
         mode: "tauri",
         label,
         url,
+        ...(deps.popoutId ? { popoutId: deps.popoutId } : {}),
         reason: err instanceof Error ? err.message : String(err),
       };
     }
@@ -115,13 +209,20 @@ export async function openPopoutWindow(
     try {
       const opened = openBrowser(url, label);
       if (opened !== null) {
-        return { opened: true, mode: "browser", label, url };
+        return {
+          opened: true,
+          mode: "browser",
+          label,
+          url,
+          ...(deps.popoutId ? { popoutId: deps.popoutId } : {}),
+        };
       }
       return {
         opened: false,
         mode: "browser",
         label,
         url,
+        ...(deps.popoutId ? { popoutId: deps.popoutId } : {}),
         reason: "Browser blocked the popout window.",
       };
     } catch (err) {
@@ -130,6 +231,7 @@ export async function openPopoutWindow(
         mode: "browser",
         label,
         url,
+        ...(deps.popoutId ? { popoutId: deps.popoutId } : {}),
         reason: err instanceof Error ? err.message : String(err),
       };
     }
@@ -140,6 +242,29 @@ export async function openPopoutWindow(
     mode: "unavailable",
     label,
     url,
+    ...(deps.popoutId ? { popoutId: deps.popoutId } : {}),
     reason: "Windowing is unavailable in this environment.",
   };
+}
+
+/**
+ * Registers a typed popout descriptor with the Rust `PopoutBroker` and opens
+ * the detached window with `?popout=diff|terminal&id=<popout_id>`.
+ */
+export async function openBrokeredPopoutWindow(
+  descriptor: PopoutDescriptor,
+  deps: Omit<PopoutWindowDeps, "popoutId"> & {
+    register?: (descriptor: PopoutDescriptor) => Promise<string>;
+  } = {},
+): Promise<PopoutOpenResult> {
+  const inTauri = deps.tauri ?? isTauri();
+  if (!inTauri) {
+    return openPopoutWindow(descriptor.kind, descriptor.repo_path, deps);
+  }
+  const register = deps.register ?? registerPopoutDescriptor;
+  const popoutId = await register(descriptor);
+  return openPopoutWindow(descriptor.kind, descriptor.repo_path, {
+    ...deps,
+    popoutId,
+  });
 }

@@ -79,6 +79,7 @@ pub mod ndjson;
 pub mod ops;
 pub mod output;
 mod pools;
+pub mod popout;
 // Linux only: the group-of-one rule it exercises is applied there only, and it
 // reads /etc/passwd and /etc/group. Its oracle's own tests run on every unix.
 #[cfg(all(test, unix))]
@@ -376,6 +377,7 @@ pub fn run() {
             // opens the migrated `terminal-sessions.v1.jsonl` rather than
             // caching an empty ledger from before migration.
             app.manage(crate::terminal::TerminalSessions::from_settings());
+            app.manage(crate::popout::PopoutBroker::default());
             // This launch owns the app now: read how the last one ended, then
             // mark this one as running (cleared by `teardown::run`).
             logging::crash::begin_session();
@@ -936,6 +938,10 @@ pub fn run() {
             cmd_terminal_transcript,
             cmd_terminal_attach,
             cmd_terminal_detach,
+            cmd_terminal_transfer_prepare,
+            cmd_terminal_transfer_claim,
+            cmd_popout_register,
+            cmd_popout_claim,
             cmd_terminal_run,
             cmd_terminal_console_context,
             cmd_terminal_policy_preview,

@@ -4330,6 +4330,80 @@ pub fn attach_session(
     }
 }
 
+/// Detaches `session_id` and records an exclusive transfer lease on the host
+/// proxy so non-lease `attach_session` calls cannot steal it mid-handoff.
+pub fn prepare_transfer_session(
+    state: &TerminalSessions,
+    session_id: &str,
+    popout_id: &str,
+) -> Result<bool, String> {
+    #[cfg(unix)]
+    {
+        let detached = state.host.prepare_transfer(session_id, popout_id)?;
+        state.session_ledger().record_lifecycle(
+            "transfer_prepare",
+            serde_json::json!({
+                "session_id": session_id,
+                "popout_id": popout_id,
+                "was_live": detached,
+            }),
+        );
+        Ok(detached)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = popout_id;
+        engine_detach_session(&state.engine, session_id)
+    }
+}
+
+/// Clears a transfer lease on the host proxy (e.g. when a 5-second lease expires).
+pub fn clear_transfer_lease(state: &TerminalSessions, session_id: &str, popout_id: &str) {
+    #[cfg(unix)]
+    {
+        state.host.clear_transfer_lease(session_id, popout_id);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (state, session_id, popout_id);
+    }
+}
+
+/// Claims a transferred session using its matching `popout_id` lease and attaches `output`.
+pub fn attach_transfer_session(
+    state: &TerminalSessions,
+    session_id: &str,
+    popout_id: &str,
+    rows: u16,
+    cols: u16,
+    output: OutputSink,
+) -> Result<TerminalSpawned, String> {
+    #[cfg(unix)]
+    {
+        let out = state
+            .host
+            .attach_with_lease(session_id, rows, cols, output, Some(popout_id));
+        if out.is_ok() {
+            state.orchestration.resize(session_id, rows, cols);
+        }
+        state.session_ledger().record_lifecycle(
+            "transfer_claim",
+            serde_json::json!({
+                "session_id": session_id,
+                "popout_id": popout_id,
+                "ok": out.is_ok(),
+                "error": out.as_ref().err(),
+            }),
+        );
+        out
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = popout_id;
+        engine_attach_session(&state.engine, session_id, rows, cols, output)
+    }
+}
+
 pub(in crate::terminal) fn engine_attach_session(
     engine: &Engine,
     session_id: &str,
