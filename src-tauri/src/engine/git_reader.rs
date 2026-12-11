@@ -1592,9 +1592,12 @@ impl GitReader {
         )?;
         let files = parse_ls_files_entries(&stdout);
         if files.len() > MAX_REPO_FILES {
-            return Err(format!(
-                "File explorer unavailable: this repository contains more than {MAX_REPO_FILES} files"
-            ).into());
+            return Err(CommandError::typed(
+                crate::ipc_error::IpcErrorKind::RepoFileLimitExceeded,
+                format!(
+                    "File explorer unavailable: this repository contains more than {MAX_REPO_FILES} files"
+                ),
+            ));
         }
         Ok(files)
     }

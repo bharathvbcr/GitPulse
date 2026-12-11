@@ -1,5 +1,5 @@
 import { get, type Readable } from "svelte/store";
-import { invoke } from "../ipc/invoke";
+import { invoke, ipcErrorKind } from "../ipc/invoke";
 import { currentHeadTip } from "../stores/headTip";
 import { currentRepoPath, repoStore } from "../stores/repoStore";
 import type { FolderFileListing } from "./explorerFolder";
@@ -153,23 +153,15 @@ export interface RepoFileSearchResult {
   total_files: number;
   matched_count: number;
   truncated: boolean;
-  truncation_reason?: string | null;
+  truncation_reason?: string;
   cancelled: boolean;
   top_extensions: ExtensionCount[];
-  error?: string | null;
+  error?: string;
 }
 
 /** True when `error` is the backend's `MAX_REPO_FILES` refusal from `cmd_list_repo_files`. */
 export function isOverRepoFileLimitError(error: unknown): boolean {
-  const message =
-    typeof error === "string"
-      ? error
-      : error instanceof Error
-        ? error.message
-        : typeof error === "object" && error !== null && "message" in error
-          ? String((error as { message: unknown }).message)
-          : String(error ?? "");
-  return /more than \d+ files/i.test(message) || /file explorer unavailable/i.test(message);
+  return ipcErrorKind(error) === "repo_file_limit_exceeded";
 }
 
 const lazyRepos = new Set<string>();
@@ -258,7 +250,7 @@ export function searchRepoFiles(
 
 /** Cancels an in-flight `cmd_search_repo_files` query through the shared registry. */
 export function cancelRepoFileSearch(token: string): Promise<void> {
-  return invoke<void>("cmd_codeintel_cancel", { token }).catch(() => undefined);
+  return invoke<void>("cmd_codeintel_cancel", { cancelToken: token }).catch(() => undefined);
 }
 
 /** Lists files inside a non-git folder through the bounded read-only backend command. */

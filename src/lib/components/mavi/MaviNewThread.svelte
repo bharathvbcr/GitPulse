@@ -205,16 +205,13 @@
   let repoFiles = $state<readonly string[]>([]);
   let repoFilesLoading = $state(false);
   let loadedRepoFor = "";
-  let lazyFilesMode = $state(false);
+  let lazyModeVersion = $state(0);
   let activeMentionSearchToken: string | null = null;
 
   function ensureRepoFiles() {
     const repo = $currentRepoPath;
     if (!repo) return;
-    if (isLazyRepo(repo)) {
-      lazyFilesMode = true;
-      return;
-    }
+    if (isLazyRepo(repo)) return;
     if (loadedRepoFor === repo && repoFiles.length > 0) return;
     if (repoFilesLoading && loadedRepoFor === repo) return;
     loadedRepoFor = repo;
@@ -227,14 +224,14 @@
         if (loadedRepoFor === repo) {
           if (isOverRepoFileLimitError(err)) {
             markLazyRepo(repo);
-            lazyFilesMode = true;
+            lazyModeVersion += 1;
           } else {
             repoFiles = [];
           }
         }
       })
       .finally(() => {
-        if (loadedRepoFor === repo && !lazyFilesMode) repoFilesLoading = false;
+        if (loadedRepoFor === repo && !isLazyRepo(repo)) repoFilesLoading = false;
       });
   }
 
@@ -279,11 +276,11 @@
 
   let activeTrigger = $derived(triggerSuppressed ? null : rawTrigger);
   $effect(() => {
+    void lazyModeVersion;
     const repo = $currentRepoPath;
     if (!activeTrigger) return;
     if (activeTrigger.kind === "@") {
-      if (repo && (lazyFilesMode || isLazyRepo(repo))) {
-        lazyFilesMode = true;
+      if (repo && isLazyRepo(repo)) {
         const mentionQuery = activeTrigger.query;
         repoFilesLoading = true;
         const token = nextRepoFileSearchToken("mavi-new-thread");

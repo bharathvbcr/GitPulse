@@ -596,6 +596,12 @@
     onSendSelectionToAgent(formatAgentSelectionRef(), sendCheckout || undefined);
   }
 
+  function activeTextLines(): readonly string[] {
+    if (draftContent !== null) return draftContent.split("\n");
+    if (isEditing) return editDraft.split("\n");
+    return rawLines;
+  }
+
   /** Sends the selected lines themselves: a fenced block, cut at the bound with the cut stated. */
   function sendSelectionContent() {
     if (!onSendSelectionToAgent || !filePath) return;
@@ -603,11 +609,12 @@
       toastStore.error("Select lines first: click a line number, shift-click to extend.");
       return;
     }
+    const sourceLines = activeTextLines();
     const composed = composeSelectionContent({
       path: filePath,
       checkoutName: displayName(sendCheckout || filePath),
       startLine: selectionRange.lo,
-      lines: rawLines.slice(selectionRange.lo - 1, selectionRange.hi),
+      lines: sourceLines.slice(selectionRange.lo - 1, selectionRange.hi),
       // The lines are a draft, not the file, only while it differs from what was read. The draft
       // is the shared one when the host supplies it: another view of this file may be the one
       // typing, and this viewer's own buffer only follows it.
@@ -896,8 +903,9 @@
     if (!target) return;
     // A reference can name a line past the end of the file it was written
     // about; clamp rather than refuse, so the file still opens near the mark.
-    const line = Math.min(target.line, lineCount);
-    const col = clampColumnForLine(line, target.column);
+    const effectiveLineCount = untrack(() => activeTextLines().length);
+    const line = Math.min(target.line, Math.max(1, effectiveLineCount));
+    const col = untrack(() => clampColumnForLine(line, target.column));
     untrack(() => {
       selectedLine = line;
       selectedLineEnd = null;
@@ -917,8 +925,9 @@
     if (!target || lineCount === 0 || target.seq === appliedRevealSeq) return;
     appliedRevealSeq = target.seq;
     if (!target.line || target.line <= 0) return;
-    const line = Math.min(target.line, lineCount);
-    const col = clampColumnForLine(line, target.column);
+    const effectiveLineCount = untrack(() => activeTextLines().length);
+    const line = Math.min(target.line, Math.max(1, effectiveLineCount));
+    const col = untrack(() => clampColumnForLine(line, target.column));
     untrack(() => {
       selectedLine = line;
       selectedLineEnd = null;

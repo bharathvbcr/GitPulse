@@ -100,7 +100,10 @@ describe("palette search lifecycle", () => {
       searchFiles,
       cancelFileSearch,
     };
-    deps.files.mockRejectedValueOnce(Error("Repository has more than 200000 files; file explorer unavailable"));
+    const { IpcError } = await import("../ipc/invoke");
+    deps.files.mockRejectedValueOnce(
+      new IpcError("repo_file_limit_exceeded", "File explorer unavailable: this repository contains more than 200000 files"),
+    );
     const publish = vi.fn();
     const stop = scheduleSearch({ ...request, mode: "files", text: "match" }, publish, deps);
     await vi.runAllTimersAsync();

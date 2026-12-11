@@ -4,7 +4,10 @@ import { fileURLToPath } from "node:url";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { writable } from "svelte/store";
 
-vi.mock("../ipc/invoke", () => ({ invoke: vi.fn() }));
+vi.mock("../ipc/invoke", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../ipc/invoke")>();
+  return { ...actual, invoke: vi.fn() };
+});
 
 import { invoke } from "../ipc/invoke";
 import { filesUnder } from "../stores/sourceScan";
@@ -167,10 +170,15 @@ describe("listFolderFiles", () => {
 });
 
 describe("lazy repository helpers and backend search", () => {
-  it("recognizes over-limit errors and tracks lazy repositories", () => {
+  it("recognizes over-limit errors and tracks lazy repositories", async () => {
+    const { IpcError } = await import("../ipc/invoke");
     clearLazyRepo();
-    expect(isOverRepoFileLimitError("Repository has more than 200000 files; file explorer unavailable")).toBe(true);
-    expect(isOverRepoFileLimitError(new Error("More than 200000 files"))).toBe(true);
+    expect(
+      isOverRepoFileLimitError(
+        new IpcError("repo_file_limit_exceeded", "File explorer unavailable: this repository contains more than 200000 files"),
+      ),
+    ).toBe(true);
+    expect(isOverRepoFileLimitError(new Error("More than 200000 files"))).toBe(false);
     expect(isOverRepoFileLimitError("Permission denied")).toBe(false);
 
     expect(isLazyRepo("/mono")).toBe(false);
@@ -222,6 +230,6 @@ describe("lazy repository helpers and backend search", () => {
     });
 
     cancelRepoFileSearch(token);
-    expect(invokeMock).toHaveBeenCalledWith("cmd_codeintel_cancel", { token });
+    expect(invokeMock).toHaveBeenCalledWith("cmd_codeintel_cancel", { cancelToken: token });
   });
 });

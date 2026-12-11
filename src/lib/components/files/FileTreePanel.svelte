@@ -1780,7 +1780,9 @@
       <span
         class="text-micro tabular-nums font-mono {filterTruncated ? 'text-warn' : 'text-textMuted'}"
         title={filterTruncated
-          ? `At least ${shownFileCount} of ${totalFileCount} files match — showing partial results`
+          ? lazyMode && lazySearchTruncationReason
+            ? `At least ${shownFileCount} of ${totalFileCount} files match — ${lazySearchTruncationReason}`
+            : `At least ${shownFileCount} of ${totalFileCount} files match — the filter stopped at its time budget, so this is a partial count`
           : `${shownFileCount} of ${totalFileCount} files shown`}
       >
         {#if filterTruncated}≥{/if}{shownFileCount}{#if isFiltering}<span

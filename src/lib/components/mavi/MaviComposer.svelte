@@ -129,7 +129,7 @@
   let repoFiles = $state<readonly string[]>([]);
   let filesLoading = $state(false);
   let loadedRepoPath = "";
-  let lazyFilesMode = $state(false);
+  let lazyModeVersion = $state(0);
   let activeMentionSearchToken: string | null = null;
   let modelsRequested = false;
 
@@ -203,19 +203,38 @@
     if (!rawTrigger) dismissedKey = null;
   });
 
+  function ensureRepoFiles(path: string) {
+    if (loadedRepoPath === path) return;
+    loadedRepoPath = path;
+    filesLoading = true;
+    void listRepoFiles(path)
+      .then((files) => {
+        if (repoPath === path) repoFiles = files;
+      })
+      .catch((err: unknown) => {
+        if (repoPath === path && isOverRepoFileLimitError(err)) {
+          markLazyRepo(path);
+          lazyModeVersion += 1;
+        }
+        /* keep whatever listing is already held */
+      })
+      .finally(() => {
+        if (repoPath === path && !isLazyRepo(path)) filesLoading = false;
+      });
+  }
+
   $effect(() => {
+    void lazyModeVersion;
     const path = repoPath;
     const triggerKind = activeTrigger?.kind;
     const mentionQuery = triggerKind === "@" ? activeTrigger.query : "";
     if (path !== loadedRepoPath) {
       loadedRepoPath = "";
-      lazyFilesMode = Boolean(path && isLazyRepo(path));
       repoFiles = path ? (peekRepoListing(path) ?? []) : [];
     }
     if (triggerKind !== "@" || !path) return;
 
-    if (lazyFilesMode || isLazyRepo(path)) {
-      lazyFilesMode = true;
+    if (isLazyRepo(path)) {
       filesLoading = true;
       const token = nextRepoFileSearchToken("mavi-composer");
       if (activeMentionSearchToken) void cancelRepoFileSearch(activeMentionSearchToken);
@@ -250,24 +269,7 @@
       };
     }
 
-    if (loadedRepoPath !== path) {
-      loadedRepoPath = path;
-      filesLoading = true;
-      void listRepoFiles(path)
-        .then((files) => {
-          if (repoPath === path) repoFiles = files;
-        })
-        .catch((err: unknown) => {
-          if (repoPath === path && isOverRepoFileLimitError(err)) {
-            markLazyRepo(path);
-            lazyFilesMode = true;
-          }
-          /* keep whatever listing is already held */
-        })
-        .finally(() => {
-          if (repoPath === path && !lazyFilesMode) filesLoading = false;
-        });
-    }
+    ensureRepoFiles(path);
   });
 
   $effect(() => {
