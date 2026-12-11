@@ -463,8 +463,6 @@ struct BbPrRaw {
     #[serde(default)]
     author: Option<BbAuthor>,
     #[serde(default)]
-    description: String,
-    #[serde(default)]
     draft: bool,
 }
 
