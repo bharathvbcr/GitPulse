@@ -49,6 +49,7 @@
   import { repoWindowTitle, syncWindowChrome } from "./lib/desktop/windowChrome";
   import Logo from "./lib/components/Logo.svelte";
   import HarnessBadge from "./lib/components/HarnessBadge.svelte";
+  import LiveSpendHud from "./lib/components/LiveSpendHud.svelte";
   import Sidebar from "./lib/components/Sidebar.svelte";
   import RepoPaneRecovery from "./lib/components/RepoPaneRecovery.svelte";
   import {
@@ -1812,6 +1813,9 @@
     <!-- Host-wide chips, last so the Diagnostics badge sits at the window corner. -->
     <div class="gp-titlebar-actions flex items-center gap-2 shrink-0 pl-2 h-full" data-waylode-slot="titlebar:right">
       <LazyMount load={loadSlotHost} name="Title-bar slots" props={{ slot: "titlebar:right" }} />
+      {#if !manviInStatusBar}
+        <LiveSpendHud variant="statusbar" repoPath={$currentRepoPath} />
+      {/if}
       {#if !elementHidden("manvi", $featureStore.disabled)}
         {#if $interfaceStore.showHarnessBadges && !manviInStatusBar}
           <HarnessBadge variant="compact" />

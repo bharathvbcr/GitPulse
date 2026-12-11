@@ -611,7 +611,11 @@ impl BestOfNCoordinator {
             .find(|c| c.id == candidate_id)
             .ok_or_else(|| CommandError::plain(format!("Unknown candidate '{candidate_id}'.")))?;
         cand.metrics.duration_ms = duration_ms;
-        cand.metrics.cost_usd = cost_usd.max(0.0);
+        cand.metrics.cost_usd = if cost_usd.is_finite() {
+            cost_usd.max(0.0)
+        } else {
+            0.0
+        };
         cand.metrics.diff = diff;
         cand.error = error.clone();
         cand.status = if error.is_some() {
@@ -1015,6 +1019,38 @@ pub async fn cmd_best_of_n_start(
     .await
 }
 
+/// Wave-3 IPC helper: records a candidate's execution outcome (duration, USD
+/// spend, optional error) and refreshes its diff metrics against `base_oid`.
+#[cfg(feature = "gui")]
+#[tauri::command(async)]
+pub async fn cmd_best_of_n_record_run(
+    repo_path: String,
+    race_id: String,
+    candidate_id: String,
+    duration_ms: u64,
+    cost_usd: f64,
+    error: Option<String>,
+) -> Result<BestOfNRaceView, IpcError> {
+    crate::commands::off_thread(move || {
+        let race = shared_coordinator().get_race(&race_id)?;
+        let expected_repo = validate_repo(&repo_path)?;
+        if Path::new(&race.repo_path) != expected_repo.as_path() {
+            return Err(CommandError::plain(
+                "Race does not belong to the requested repository.",
+            ));
+        }
+        let updated = shared_coordinator().record_candidate_run(
+            &race_id,
+            &candidate_id,
+            duration_ms,
+            cost_usd,
+            error,
+        )?;
+        Ok(updated.to_view())
+    })
+    .await
+}
+
 /// Wave-3 IPC helper: promotes the selected winning candidate into the race's
 /// base branch and retires all losing worktrees.
 #[cfg(feature = "gui")]
@@ -1311,5 +1347,50 @@ mod tests {
         assert!(coordinator
             .create_race(&root.to_string_lossy(), "Title", "Prompt", &dup, None)
             .is_err());
+    }
+
+    #[test]
+    fn record_candidate_run_populates_view_spend_and_clamps_invalid_cost() {
+        let (_dir, root) = init_repo();
+        let coordinator = BestOfNCoordinator::new();
+        let specs = [
+            BestOfNCandidateSpec {
+                label: "Claude".into(),
+                provider: "claude".into(),
+                model: Some("sonnet".into()),
+            },
+            BestOfNCandidateSpec {
+                label: "Codex".into(),
+                provider: "codex".into(),
+                model: None,
+            },
+        ];
+        let race = coordinator
+            .create_race(
+                &root.to_string_lossy(),
+                "Spend test",
+                "Fix it",
+                &specs,
+                None,
+            )
+            .expect("create race");
+
+        let updated = coordinator
+            .record_candidate_run(&race.id, "cand-1", 1_250, 0.0042, None)
+            .expect("record cand-1");
+        let view = updated.to_view();
+        let c1 = view.candidates.iter().find(|c| c.id == "cand-1").unwrap();
+        assert_eq!(c1.status, "completed");
+        assert_eq!(c1.duration_ms, 1_250);
+        assert!((c1.cost_usd - 0.0042).abs() < 1e-9);
+
+        let updated = coordinator
+            .record_candidate_run(&race.id, "cand-2", 900, f64::NAN, Some("boom".into()))
+            .expect("record cand-2");
+        let view = updated.to_view();
+        let c2 = view.candidates.iter().find(|c| c.id == "cand-2").unwrap();
+        assert_eq!(c2.status, "failed");
+        assert_eq!(c2.cost_usd, 0.0);
+        assert_eq!(view.status, "ready_for_selection");
     }
 }

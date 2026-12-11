@@ -35,6 +35,19 @@ describe("thread records in storage", () => {
     expect(readThreadRecords(storage).map((r) => r.key)).toEqual(["new", "old"]);
   });
 
+  it("persists positive costUsd and drops invalid or non-positive spend", () => {
+    const storage = new MemoryStorage();
+    writeThreadRecords(storage, [
+      record("kept", { costUsd: 0.0042 }),
+      record("zero", { costUsd: 0 }),
+      record("neg", { costUsd: -1 }),
+    ]);
+    const loaded = readThreadRecords(storage);
+    expect(loaded.find((r) => r.key === "kept")?.costUsd).toBeCloseTo(0.0042, 6);
+    expect(loaded.find((r) => r.key === "zero")?.costUsd).toBeUndefined();
+    expect(loaded.find((r) => r.key === "neg")?.costUsd).toBeUndefined();
+  });
+
   it("drops unusable records and fields rather than repairing them", () => {
     const storage = new MemoryStorage();
     storage.setItem(

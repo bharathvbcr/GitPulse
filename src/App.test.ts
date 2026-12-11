@@ -520,6 +520,7 @@ describe("the two header rows", () => {
     const row = source.slice(source.indexOf('class="gp-titlebar-actions'), source.indexOf("</header>"));
     expect(row).toContain('<HarnessBadge variant="compact" />');
     expect(row).not.toContain('<HarnessBadge />');
+    expect(row).toContain('<LiveSpendHud variant="statusbar" repoPath={$currentRepoPath} />');
     // One signal: the status bar says whether it is on screen, the surface says whether it is visible.
     expect(source).toContain('bind:shown={statusBarShown}');
     expect(source).toMatch(
