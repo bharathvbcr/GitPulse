@@ -1997,8 +1997,9 @@ fn mdm_policy_overrides_remote_config_and_org_pubkey_in_primary() {
     let env_sk = ed25519_dalek::SigningKey::from_bytes(&[0x55u8; 32]);
     let env_hex = waylode_protocol::canonical::hex_encode(env_sk.verifying_key().as_bytes());
 
-    let prev = std::env::var(WAYLODE_ORG_PUBKEY_HEX_ENV).ok();
-    std::env::set_var(WAYLODE_ORG_PUBKEY_HEX_ENV, &env_hex);
+    let serial = crate::test_support::env::env_serial();
+    let _env =
+        crate::test_support::env::bind_env(&serial).set(WAYLODE_ORG_PUBKEY_HEX_ENV, &env_hex);
     let _mdm = set_test_managed_relay_policy(Ok(Some(ManagedRelayPolicy {
         relay_url: Some("https://byoc.corp.internal".to_string()),
         org_pubkey_hex: Some(mdm_hex),
@@ -2016,11 +2017,6 @@ fn mdm_policy_overrides_remote_config_and_org_pubkey_in_primary() {
     };
     let eff = evaluate_relay_gate(&cfg, Some(&effective_vk), now_secs()).expect("MDM pinned gate");
     assert_eq!(eff.relay_url, "wss://byoc.corp.internal");
-
-    match prev {
-        Some(v) => std::env::set_var(WAYLODE_ORG_PUBKEY_HEX_ENV, v),
-        None => std::env::remove_var(WAYLODE_ORG_PUBKEY_HEX_ENV),
-    }
 }
 
 #[test]
@@ -2032,7 +2028,7 @@ fn tunnel_completes_custom_ca_mtls_through_http_connect_proxy() {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -2162,161 +2158,131 @@ fn tunnel_completes_custom_ca_mtls_through_http_connect_proxy() {
 
     let mtls_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let mtls_addr = mtls_listener.local_addr().unwrap();
-    let shutdown = Arc::new(AtomicBool::new(false));
     let mtls_hits = Arc::new(AtomicUsize::new(0));
-    let srv_shutdown = shutdown.clone();
     let srv_hits = mtls_hits.clone();
-    mtls_listener.set_nonblocking(true).unwrap();
     let srv_thread = std::thread::spawn(move || {
-        while !srv_shutdown.load(Ordering::Relaxed) {
-            match mtls_listener.accept() {
-                Ok((tcp, _)) => {
-                    let tls = server_tls.clone();
-                    let hits = srv_hits.clone();
-                    std::thread::spawn(move || {
-                        let _ = tcp.set_nonblocking(false);
-                        let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
-                        let Ok(conn) = rustls::ServerConnection::new(tls) else {
-                            return;
-                        };
-                        let mut stream = rustls::StreamOwned::new(conn, tcp);
-                        let mut req_buf = [0u8; 4096];
-                        let Ok(n) = stream.read(&mut req_buf) else {
-                            return;
-                        };
-                        if n == 0 || stream.conn.peer_certificates().is_none_or(|c| c.is_empty()) {
-                            return;
-                        }
-                        hits.fetch_add(1, Ordering::SeqCst);
-                        let req_str = String::from_utf8_lossy(&req_buf[..n]);
-                        let ws_key = req_str
-                            .lines()
-                            .find_map(|l| {
-                                let (k, v) = l.split_once(':')?;
-                                k.eq_ignore_ascii_case("sec-websocket-key")
-                                    .then(|| v.trim().to_string())
-                            })
-                            .unwrap_or_default();
-                        let mut msg = ws_key.into_bytes();
-                        msg.extend_from_slice(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
-                        let bit_len = (msg.len() as u64) * 8;
-                        msg.push(0x80);
-                        while (msg.len() % 64) != 56 {
-                            msg.push(0);
-                        }
-                        msg.extend_from_slice(&bit_len.to_be_bytes());
-                        let mut h: [u32; 5] =
-                            [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
-                        for chunk in msg.chunks_exact(64) {
-                            let mut w = [0u32; 80];
-                            for i in 0..16 {
-                                w[i] = u32::from_be_bytes([
-                                    chunk[4 * i],
-                                    chunk[4 * i + 1],
-                                    chunk[4 * i + 2],
-                                    chunk[4 * i + 3],
-                                ]);
-                            }
-                            for i in 16..80 {
-                                w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-                            }
-                            let [mut a, mut b, mut c, mut d, mut e] = h;
-                            for (i, &wi) in w.iter().enumerate() {
-                                let (f, k) = match i {
-                                    0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
-                                    20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
-                                    40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
-                                    _ => (b ^ c ^ d, 0xCA62C1D6u32),
-                                };
-                                let temp = a
-                                    .rotate_left(5)
-                                    .wrapping_add(f)
-                                    .wrapping_add(e)
-                                    .wrapping_add(k)
-                                    .wrapping_add(wi);
-                                e = d;
-                                d = c;
-                                c = b.rotate_left(30);
-                                b = a;
-                                a = temp;
-                            }
-                            h[0] = h[0].wrapping_add(a);
-                            h[1] = h[1].wrapping_add(b);
-                            h[2] = h[2].wrapping_add(c);
-                            h[3] = h[3].wrapping_add(d);
-                            h[4] = h[4].wrapping_add(e);
-                        }
-                        let mut digest = [0u8; 20];
-                        for (i, word) in h.iter().enumerate() {
-                            digest[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
-                        }
-                        let accept = base64::engine::general_purpose::STANDARD.encode(digest);
-                        let resp = format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n");
-                        let _ = stream.write_all(resp.as_bytes());
-                        let _ = stream.flush();
-                        std::thread::sleep(Duration::from_millis(50));
-                    });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(5))
-                }
-                Err(_) => break,
+        if let Ok((tcp, _)) = mtls_listener.accept() {
+            let tls = server_tls;
+            let hits = srv_hits;
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+            let Ok(conn) = rustls::ServerConnection::new(tls) else {
+                return;
+            };
+            let mut stream = rustls::StreamOwned::new(conn, tcp);
+            let mut req_buf = [0u8; 4096];
+            let Ok(n) = stream.read(&mut req_buf) else {
+                return;
+            };
+            if n == 0 || stream.conn.peer_certificates().is_none_or(|c| c.is_empty()) {
+                return;
             }
+            hits.fetch_add(1, Ordering::SeqCst);
+            let req_str = String::from_utf8_lossy(&req_buf[..n]);
+            let ws_key = req_str
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| v.trim().to_string())
+                })
+                .unwrap_or_default();
+            let mut msg = ws_key.into_bytes();
+            msg.extend_from_slice(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+            let bit_len = (msg.len() as u64) * 8;
+            msg.push(0x80);
+            while (msg.len() % 64) != 56 {
+                msg.push(0);
+            }
+            msg.extend_from_slice(&bit_len.to_be_bytes());
+            let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+            for chunk in msg.chunks_exact(64) {
+                let mut w = [0u32; 80];
+                for i in 0..16 {
+                    w[i] = u32::from_be_bytes([
+                        chunk[4 * i],
+                        chunk[4 * i + 1],
+                        chunk[4 * i + 2],
+                        chunk[4 * i + 3],
+                    ]);
+                }
+                for i in 16..80 {
+                    w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+                }
+                let [mut a, mut b, mut c, mut d, mut e] = h;
+                for (i, &wi) in w.iter().enumerate() {
+                    let (f, k) = match i {
+                        0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
+                        20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
+                        40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
+                        _ => (b ^ c ^ d, 0xCA62C1D6u32),
+                    };
+                    let temp = a
+                        .rotate_left(5)
+                        .wrapping_add(f)
+                        .wrapping_add(e)
+                        .wrapping_add(k)
+                        .wrapping_add(wi);
+                    e = d;
+                    d = c;
+                    c = b.rotate_left(30);
+                    b = a;
+                    a = temp;
+                }
+                h[0] = h[0].wrapping_add(a);
+                h[1] = h[1].wrapping_add(b);
+                h[2] = h[2].wrapping_add(c);
+                h[3] = h[3].wrapping_add(d);
+                h[4] = h[4].wrapping_add(e);
+            }
+            let mut digest = [0u8; 20];
+            for (i, word) in h.iter().enumerate() {
+                digest[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
+            }
+            let accept = base64::engine::general_purpose::STANDARD.encode(digest);
+            let resp = format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n");
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+            let mut drain = [0u8; 64];
+            let _ = stream.read(&mut drain);
         }
     });
 
     let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let proxy_addr = proxy_listener.local_addr().unwrap();
     let proxy_hits = Arc::new(AtomicUsize::new(0));
-    let proxy_shutdown = shutdown.clone();
     let p_hits = proxy_hits.clone();
-    proxy_listener.set_nonblocking(true).unwrap();
     let proxy_thread = std::thread::spawn(move || {
-        while !proxy_shutdown.load(Ordering::Relaxed) {
-            match proxy_listener.accept() {
-                Ok((mut client, _)) => {
-                    let hits = p_hits.clone();
-                    std::thread::spawn(move || {
-                        let _ = client.set_nonblocking(false);
-                        let mut reader = BufReader::new(client.try_clone().unwrap());
-                        let mut first_line = String::new();
-                        if reader.read_line(&mut first_line).is_err()
-                            || !first_line.starts_with("CONNECT byoc-relay.test:8443 ")
-                        {
-                            let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n");
-                            return;
-                        }
-                        loop {
-                            let mut hdr = String::new();
-                            if reader.read_line(&mut hdr).is_err()
-                                || hdr == "\r\n"
-                                || hdr.is_empty()
-                            {
-                                break;
-                            }
-                        }
-                        let Ok(mut upstream) = std::net::TcpStream::connect(mtls_addr) else {
-                            return;
-                        };
-                        hits.fetch_add(1, Ordering::SeqCst);
-                        let _ = client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
-                        let _ = client.flush();
-                        let mut c2u_in = client.try_clone().unwrap();
-                        let mut c2u_out = upstream.try_clone().unwrap();
-                        let t1 = std::thread::spawn(move || {
-                            let _ = std::io::copy(&mut c2u_in, &mut c2u_out);
-                            let _ = c2u_out.shutdown(std::net::Shutdown::Write);
-                        });
-                        let _ = std::io::copy(&mut upstream, &mut client);
-                        let _ = client.shutdown(std::net::Shutdown::Write);
-                        let _ = t1.join();
-                    });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(5))
-                }
-                Err(_) => break,
+        if let Ok((mut client, _)) = proxy_listener.accept() {
+            let hits = p_hits;
+            let mut reader = BufReader::new(client.try_clone().unwrap());
+            let mut first_line = String::new();
+            if reader.read_line(&mut first_line).is_err()
+                || !first_line.starts_with("CONNECT byoc-relay.test:8443 ")
+            {
+                let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n");
+                return;
             }
+            loop {
+                let mut hdr = String::new();
+                if reader.read_line(&mut hdr).is_err() || hdr == "\r\n" || hdr.is_empty() {
+                    break;
+                }
+            }
+            let Ok(mut upstream) = std::net::TcpStream::connect(mtls_addr) else {
+                return;
+            };
+            hits.fetch_add(1, Ordering::SeqCst);
+            let _ = client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
+            let _ = client.flush();
+            let mut c2u_in = client.try_clone().unwrap();
+            let mut c2u_out = upstream.try_clone().unwrap();
+            let t1 = std::thread::spawn(move || {
+                let _ = std::io::copy(&mut c2u_in, &mut c2u_out);
+                let _ = c2u_out.shutdown(std::net::Shutdown::Write);
+            });
+            let _ = std::io::copy(&mut upstream, &mut client);
+            let _ = client.shutdown(std::net::Shutdown::Write);
+            let _ = t1.join();
         }
     });
 
@@ -2350,7 +2316,6 @@ fn tunnel_completes_custom_ca_mtls_through_http_connect_proxy() {
         assert_eq!(resp.status().as_u16(), 101);
     });
 
-    shutdown.store(true, Ordering::Relaxed);
     let _ = srv_thread.join();
     let _ = proxy_thread.join();
     assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
