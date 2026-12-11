@@ -254,6 +254,12 @@
           configured: false, firebaserc_error: null, firebasejson_error: null, cli: { present: false, reason: "not installed" },
           projects: [], projects_truncated: false, default_alias: null, has_apphosting_config: false,
         }),
+        cmd_markdown_render: (a) => ({
+          html: `<p>${String(a?.text ?? "").replace(/[<>&]/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;" }[c]))}</p>`,
+          headings: [],
+          frontmatter: [],
+          omittedBytes: 0,
+        }),
       };
       const opened = [];
       const eventHandlers = {};

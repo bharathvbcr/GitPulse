@@ -201,6 +201,12 @@
               ? { process: "agy", busy: false, cwd: BETA, repo_dir: ".claude/worktrees/beta" }
               : { process: null, busy: null, cwd: null, repo_dir: null }
         ),
+        cmd_markdown_render: (args) => ({
+          html: `<p>${String(args?.text ?? "").replace(/[<>&]/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;" }[c]))}</p>`,
+          headings: [],
+          frontmatter: [],
+          omittedBytes: 0,
+        }),
       };
       // ?mavi=1: three Mavi threads, so the window's Mavi rows can be seen.
       // For looking only: the checks below describe the plane without them
