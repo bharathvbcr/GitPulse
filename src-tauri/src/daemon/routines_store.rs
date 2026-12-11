@@ -33,6 +33,19 @@ pub struct RoutineUpsert {
     pub enabled: bool,
 }
 
+/// Terminal state recorded when a routine run finishes.
+#[derive(Debug, Clone, Copy)]
+pub struct RoutineRunFinish<'a> {
+    pub run_id: &'a str,
+    pub routine_id: &'a str,
+    pub status: &'a str,
+    pub workbench_task_id: Option<&'a str>,
+    pub workbench_run_id: Option<&'a str>,
+    pub summary: Option<&'a str>,
+    pub error_message: Option<&'a str>,
+    pub finished_at: i64,
+}
+
 /// Persistent SQLite-backed store for routines and synced run logs.
 pub struct RoutinesStore {
     conn: Connection,
@@ -429,17 +442,7 @@ impl RoutinesStore {
     }
 
     /// Updates a run log entry with its terminal status and syncs the parent routine.
-    pub fn record_run_finish(
-        &self,
-        run_id: &str,
-        routine_id: &str,
-        status: &str,
-        workbench_task_id: Option<&str>,
-        workbench_run_id: Option<&str>,
-        summary: Option<&str>,
-        error_message: Option<&str>,
-        finished_at: i64,
-    ) -> Result<(), String> {
+    pub fn record_run_finish(&self, finish: &RoutineRunFinish<'_>) -> Result<(), String> {
         with_busy_retry(|| {
             self.conn
                 .execute(
@@ -452,24 +455,34 @@ impl RoutinesStore {
                          finished_at = ?7
                      WHERE id = ?1",
                     params![
-                        run_id,
-                        status,
-                        workbench_task_id,
-                        workbench_run_id,
-                        summary,
-                        error_message,
-                        finished_at,
+                        finish.run_id,
+                        finish.status,
+                        finish.workbench_task_id,
+                        finish.workbench_run_id,
+                        finish.summary,
+                        finish.error_message,
+                        finish.finished_at,
                     ],
                 )
-                .map_err(|e| format!("finish routine run '{run_id}': {e}"))?;
+                .map_err(|e| format!("finish routine run '{}': {e}", finish.run_id))?;
             self.conn
                 .execute(
                     "UPDATE routines
                      SET last_status = ?2, last_error = ?3, updated_at = ?4
                      WHERE id = ?1",
-                    params![routine_id, status, error_message, finished_at],
+                    params![
+                        finish.routine_id,
+                        finish.status,
+                        finish.error_message,
+                        finish.finished_at
+                    ],
                 )
-                .map_err(|e| format!("update routine terminal status '{routine_id}': {e}"))?;
+                .map_err(|e| {
+                    format!(
+                        "update routine terminal status '{}': {e}",
+                        finish.routine_id
+                    )
+                })?;
             Ok(())
         })
     }

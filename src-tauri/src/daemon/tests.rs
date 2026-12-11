@@ -506,7 +506,7 @@ fn headless_scheduler_tick_records_attempt_and_attention_inbox_notice_and_enforc
     assert_eq!(report.runs[0].status, "succeeded");
 
     // 3. Reopening workbench.sqlite as the desktop app immediately sees the run & AttentionInbox notice.
-    let wb = dc_store::Store::open_existing(&profile_dir.join("workbench.sqlite")).unwrap();
+    let wb = dc_store::Store::open_existing(profile_dir.join("workbench.sqlite")).unwrap();
     let attn_raw = wb
         .workbench_request("attention.list", r#"{"filter":"unread","limit":20}"#)
         .unwrap();

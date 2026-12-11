@@ -17,7 +17,7 @@
 
 use super::handlers::resolve_trusted_repo;
 use super::protocol::{RoutineRecord, RoutineRunRecord};
-use super::routines_store::{now_unix_secs, RoutinesStore};
+use super::routines_store::{now_unix_secs, RoutineRunFinish, RoutinesStore};
 use crate::daemon_lock::{self, Acquire};
 use crate::engine::git_cli::{git_captured, resolve_git_common_dir, resolve_git_dir};
 use crate::sysload::{self, OsSensor, Sensor};
@@ -269,16 +269,16 @@ pub(crate) fn execute_routine_with_store(
     if pressure == sysload::Level::Critical {
         let msg = "Deferred routine run: host CPU/memory pressure is critical.".to_string();
         let finished = now_unix_secs();
-        routines_store.record_run_finish(
-            &run_id,
-            &routine.id,
-            "skipped",
-            None,
-            None,
-            Some(&msg),
-            Some(&msg),
-            finished,
-        )?;
+        routines_store.record_run_finish(&RoutineRunFinish {
+            run_id: &run_id,
+            routine_id: &routine.id,
+            status: "skipped",
+            workbench_task_id: None,
+            workbench_run_id: None,
+            summary: Some(&msg),
+            error_message: Some(&msg),
+            finished_at: finished,
+        })?;
         run_record.status = "skipped".to_string();
         run_record.summary = Some(msg.clone());
         run_record.error_message = Some(msg);
@@ -290,16 +290,16 @@ pub(crate) fn execute_routine_with_store(
     if let Err(err) = governed_concurrency_limit(None, governor, &routine.provider) {
         let msg = format!("Deferred by RateGovernor: {}", err.message);
         let finished = now_unix_secs();
-        routines_store.record_run_finish(
-            &run_id,
-            &routine.id,
-            "skipped",
-            None,
-            None,
-            Some(&msg),
-            Some(&msg),
-            finished,
-        )?;
+        routines_store.record_run_finish(&RoutineRunFinish {
+            run_id: &run_id,
+            routine_id: &routine.id,
+            status: "skipped",
+            workbench_task_id: None,
+            workbench_run_id: None,
+            summary: Some(&msg),
+            error_message: Some(&msg),
+            finished_at: finished,
+        })?;
         run_record.status = "skipped".to_string();
         run_record.summary = Some(msg.clone());
         run_record.error_message = Some(msg);
@@ -311,16 +311,16 @@ pub(crate) fn execute_routine_with_store(
         Err(wait) => {
             let msg = format!("Deferred by RateGovernor: {wait}");
             let finished = now_unix_secs();
-            routines_store.record_run_finish(
-                &run_id,
-                &routine.id,
-                "skipped",
-                None,
-                None,
-                Some(&msg),
-                Some(&msg),
-                finished,
-            )?;
+            routines_store.record_run_finish(&RoutineRunFinish {
+                run_id: &run_id,
+                routine_id: &routine.id,
+                status: "skipped",
+                workbench_task_id: None,
+                workbench_run_id: None,
+                summary: Some(&msg),
+                error_message: Some(&msg),
+                finished_at: finished,
+            })?;
             run_record.status = "skipped".to_string();
             run_record.summary = Some(msg.clone());
             run_record.error_message = Some(msg);
@@ -342,16 +342,16 @@ pub(crate) fn execute_routine_with_store(
             &auth_notice,
         )
         .unwrap_or((None, None));
-        routines_store.record_run_finish(
-            &run_id,
-            &routine.id,
-            "auth_required",
-            task_id.as_deref(),
-            wb_run_id.as_deref(),
-            Some(&auth_notice),
-            Some(&auth_notice),
-            finished,
-        )?;
+        routines_store.record_run_finish(&RoutineRunFinish {
+            run_id: &run_id,
+            routine_id: &routine.id,
+            status: "auth_required",
+            workbench_task_id: task_id.as_deref(),
+            workbench_run_id: wb_run_id.as_deref(),
+            summary: Some(&auth_notice),
+            error_message: Some(&auth_notice),
+            finished_at: finished,
+        })?;
         run_record.status = "auth_required".to_string();
         run_record.workbench_task_id = task_id;
         run_record.workbench_run_id = wb_run_id;
@@ -384,16 +384,16 @@ pub(crate) fn execute_routine_with_store(
         Ok((task_id, wb_run_id)) => {
             governor.record_success(&routine.provider);
             let finished = now_unix_secs();
-            routines_store.record_run_finish(
-                &run_id,
-                &routine.id,
-                "succeeded",
-                task_id.as_deref(),
-                wb_run_id.as_deref(),
-                Some(&summary),
-                None,
-                finished,
-            )?;
+            routines_store.record_run_finish(&RoutineRunFinish {
+                run_id: &run_id,
+                routine_id: &routine.id,
+                status: "succeeded",
+                workbench_task_id: task_id.as_deref(),
+                workbench_run_id: wb_run_id.as_deref(),
+                summary: Some(&summary),
+                error_message: None,
+                finished_at: finished,
+            })?;
             run_record.status = "succeeded".to_string();
             run_record.workbench_task_id = task_id;
             run_record.workbench_run_id = wb_run_id;
@@ -408,16 +408,16 @@ pub(crate) fn execute_routine_with_store(
                 "failed"
             };
             let finished = now_unix_secs();
-            routines_store.record_run_finish(
-                &run_id,
-                &routine.id,
+            routines_store.record_run_finish(&RoutineRunFinish {
+                run_id: &run_id,
+                routine_id: &routine.id,
                 status,
-                None,
-                None,
-                None,
-                Some(&err),
-                finished,
-            )?;
+                workbench_task_id: None,
+                workbench_run_id: None,
+                summary: None,
+                error_message: Some(&err),
+                finished_at: finished,
+            })?;
             run_record.status = status.to_string();
             run_record.error_message = Some(err);
             run_record.finished_at = Some(finished);

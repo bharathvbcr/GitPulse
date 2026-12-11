@@ -12,7 +12,10 @@ use super::protocol::RoutineServiceStatus;
 use super::scheduler::ROUTINE_DAEMON_LOCK_FILE;
 use crate::daemon_lock;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::path::PathBuf;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::time::Duration;
 
 /// macOS `launchd` LaunchAgent label.
@@ -229,14 +232,14 @@ pub fn install_service(profile_dir: &Path) -> Result<RoutineServiceStatus, Strin
             &macos_gui_domain(),
             run_launchctl,
         )?;
-        return Ok(inspect_service_status(profile_dir));
+        Ok(inspect_service_status(profile_dir))
     }
 
     #[cfg(target_os = "linux")]
     {
         let dir = linux_systemd_dir()?;
         install_systemd_at(&dir, exe_str, Some(profile_dir), run_systemctl)?;
-        return Ok(inspect_service_status(profile_dir));
+        Ok(inspect_service_status(profile_dir))
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -263,14 +266,14 @@ pub fn start_service(profile_dir: &Path) -> Result<RoutineServiceStatus, String>
             run_launchctl(&["bootstrap", &domain, &plist_s])?;
         }
         let _ = run_launchctl(&["kickstart", "-k", &target]);
-        return Ok(inspect_service_status(profile_dir));
+        Ok(inspect_service_status(profile_dir))
     }
 
     #[cfg(target_os = "linux")]
     {
         run_systemctl(&["--user", "start", SYSTEMD_SERVICE_NAME])?;
         let _ = run_systemctl(&["--user", "start", SYSTEMD_TIMER_NAME]);
-        return Ok(inspect_service_status(profile_dir));
+        Ok(inspect_service_status(profile_dir))
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -286,14 +289,14 @@ pub fn stop_service(profile_dir: &Path) -> Result<RoutineServiceStatus, String> 
         let domain = macos_gui_domain();
         let target = format!("{domain}/{LAUNCHD_LABEL}");
         let _ = run_launchctl(&["bootout", &target]);
-        return Ok(inspect_service_status(profile_dir));
+        Ok(inspect_service_status(profile_dir))
     }
 
     #[cfg(target_os = "linux")]
     {
         let _ = run_systemctl(&["--user", "stop", SYSTEMD_TIMER_NAME]);
         let _ = run_systemctl(&["--user", "stop", SYSTEMD_SERVICE_NAME]);
-        return Ok(inspect_service_status(profile_dir));
+        Ok(inspect_service_status(profile_dir))
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
