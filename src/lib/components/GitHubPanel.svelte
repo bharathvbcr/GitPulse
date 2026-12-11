@@ -114,6 +114,7 @@
   import type { GitHubRunsReport } from "../github/types";
   import LazyMount from "./LazyMount.svelte";
   import { discoverForgeRemote, forgeKindLabel, type ForgeRepoRef } from "../forge/client";
+  import { describeGlabSetup, isGitLabForge } from "../forge/gitlabSetup";
 
   const loadForgeImportModal = () => import("./forge/ForgeImportModal.svelte");
   let forgeModalOpen = $state(false);
@@ -141,6 +142,12 @@
   const [sendSelection, receiveSelection] = crossfade(liquidSelection());
 
   let ctx = $state<GitHubContext | null>(null);
+  const isGitLab = $derived(isGitLabForge(discoveredForge, ctx));
+  const forgeLabel = $derived(isGitLab ? "GitLab" : "GitHub");
+  const prNounSingular = $derived(isGitLab ? "merge request" : "pull request");
+  const prNounPlural = $derived(isGitLab ? "merge requests" : "pull requests");
+  const prNumberPrefix = $derived(isGitLab ? "!" : "#");
+  const glabSetup = $derived(isGitLab && ctx?.error ? describeGlabSetup(ctx, discoveredForge) : null);
 
   /**
    * Runs from the live poll, superseding the ones the full context carried.
@@ -934,13 +941,23 @@
             type="button"
             class="text-meta text-textMuted font-mono truncate hover:text-accent"
             onclick={() => ctx && openExternal(ctx.html_url)}
-            title="Open {ctx.owner}/{ctx.repo} on GitHub"
+            title="Open {ctx.owner}/{ctx.repo} on {forgeLabel}"
           >
             {ctx.owner}/{ctx.repo}
           </button>
         {:else}
           <span class="text-meta text-textMuted font-mono truncate">{ctx.owner}/{ctx.repo}</span>
         {/if}
+      {/if}
+      {#if isGitLab}
+        <span
+          class="gp-chip font-mono"
+          data-tone={ctx?.cli_present === false ? "warn" : "neutral"}
+          data-testid="gitlab-cli-status"
+          title={ctx?.cli_present === false ? "glab CLI is not installed" : `Connected via glab CLI (${ctx?.host || discoveredForge?.host || "gitlab.com"})`}
+        >
+          GitLab · {ctx?.host || discoveredForge?.host || "gitlab.com"} · {ctx?.cli_present === false ? "glab missing" : "glab"}
+        </span>
       {/if}
       <!-- How old what is on screen is. A listing carrying no timestamp reads
            as current however long it has been sitting there. -->
@@ -952,7 +969,7 @@
       {/if}
     {/snippet}
     {#snippet actions()}
-      {#if prCreateUrl}
+      {#if prCreateUrl && !isGitLab}
         <button
           type="button"
           class="gp-btn"
@@ -966,8 +983,12 @@
         </button>
       {/if}
       {#if ctx?.html_url}
-        <button type="button" class="gp-btn" onclick={() => ctx && openExternal(`${ctx.html_url}/actions`)}>
-          Actions
+        <button
+          type="button"
+          class="gp-btn"
+          onclick={() => ctx && openExternal(isGitLab ? `${ctx.html_url}/-/pipelines` : `${ctx.html_url}/actions`)}
+        >
+          {isGitLab ? "Pipelines" : "Actions"}
         </button>
       {/if}
       <button type="button" class="gp-btn" onclick={runCiLocally} disabled={ciRunning}>
@@ -1000,7 +1021,7 @@
     {/snippet}
   </PageHeader>
   <PageBody>
-  {#if discoveredForge && discoveredForge.kind !== "git_hub"}
+  {#if discoveredForge && discoveredForge.kind !== "git_hub" && discoveredForge.kind !== "git_lab"}
     <div class="gp-notice flex items-center justify-between gap-2" data-tone="accent" data-testid="non-github-forge-banner">
       <span class="text-meta">
         Detected {forgeKindLabel(discoveredForge.kind)} remote <code class="font-mono">{discoveredForge.full_path}</code> on <code class="font-mono">{discoveredForge.host}</code>.
@@ -1126,18 +1147,44 @@
       </div>
     </div>
   {:else if ctx?.error}
-    <div class="gp-notice" data-tone="unknown" role="status">
-      <div class="min-w-0 flex-1">
-        <div>Couldn't read the remote.</div>
-        <div>{ctx.error}</div>
+    {#if glabSetup}
+      <div class="gp-notice flex-col! items-stretch! gap-2.5" data-tone="warn" role="status" data-testid="gitlab-cli-setup">
+        <div class="flex items-start justify-between gap-3">
+          <div class="min-w-0 flex-1 space-y-1">
+            <div class="font-medium text-textPrimary">{glabSetup.title}</div>
+            <div class="text-meta text-textMuted">{glabSetup.summary}</div>
+            {#if glabSetup.installHint}
+              <div class="text-meta text-textMuted">{glabSetup.installHint}</div>
+            {/if}
+          </div>
+          <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={loadAll} disabled={loading || workflowsLoading}>
+            Try again
+          </button>
+        </div>
+        <div class="flex items-center justify-between gap-2 rounded-lg border border-edge bg-background/80 px-2.5 py-1.5 font-mono text-meta text-textPrimary">
+          <code class="truncate" data-testid="gitlab-auth-command">{glabSetup.loginCommand}</code>
+          <span class="shrink-0 text-micro text-textMuted">{glabSetup.host}</span>
+        </div>
         {#if ctx.html_url}
-          <div class="mt-2">
-            <button class="text-accent underline" onclick={() => ctx && openExternal(ctx.html_url)}>{ctx.html_url}</button>
+          <div>
+            <button type="button" class="text-accent underline text-meta" onclick={() => ctx && openExternal(ctx.html_url)}>{ctx.html_url}</button>
           </div>
         {/if}
       </div>
-      <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={loadAll} disabled={loading || workflowsLoading}>Try again</button>
-    </div>
+    {:else}
+      <div class="gp-notice" data-tone="unknown" role="status">
+        <div class="min-w-0 flex-1">
+          <div>Couldn't read the remote.</div>
+          <div>{ctx.error}</div>
+          {#if ctx.html_url}
+            <div class="mt-2">
+              <button class="text-accent underline" onclick={() => ctx && openExternal(ctx.html_url)}>{ctx.html_url}</button>
+            </div>
+          {/if}
+        </div>
+        <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={loadAll} disabled={loading || workflowsLoading}>Try again</button>
+      </div>
+    {/if}
   {:else if ctx}
     <!-- The snippet below runs after the branch is left behind in the type
          checker's eyes, so it reads the context through this binding. -->
@@ -1171,7 +1218,7 @@
       <div class="@4xl:col-span-2 space-y-5 min-w-0">
         <section>
           <div class="flex items-center justify-between gap-3 mb-2">
-            <h3 class="gp-label">Open pull requests</h3>
+            <h3 class="gp-label">Open {prNounPlural}</h3>
             <div class="flex items-center gap-2">
               {#if prFilterOn}
                 <span class="text-meta text-textMuted font-mono">
@@ -1184,7 +1231,7 @@
                 data-size="sm"
                 aria-expanded={creatingPr}
                 onclick={() => (creatingPr = !creatingPr)}
-              ><Plus size={12} /> New pull request</button>
+              ><Plus size={12} /> New {prNounSingular}</button>
             </div>
           </div>
           {#if creatingPr && $repoStore.currentPath}
@@ -1193,18 +1240,19 @@
               slug="{ctx.owner}/{ctx.repo}"
               headBranch={currentBranch}
               defaultBase={$repoStore.defaultBranch ?? "main"}
+              {isGitLab}
               onCreated={(message) => { creatingPr = false; void reloadThenNotice(message); }}
               onCancel={() => (creatingPr = false)}
             />
           {/if}
           {#if ctx.prs_error && ctx.pull_requests.length === 0}
             <div class="gp-notice" data-tone="unknown" role="status">
-              Pull request listing unavailable: {ctx.prs_error}
+              {isGitLab ? "Merge" : "Pull"} request listing unavailable: {ctx.prs_error}
             </div>
           {:else if ctx.pull_requests.length === 0 && !ctx.prs_truncated}
-            <EmptyState icon={GitPullRequest} title="No open pull requests" compact />
+            <EmptyState icon={GitPullRequest} title="No open {prNounPlural}" compact />
           {:else if ctx.pull_requests.length === 0}
-            <EmptyState icon={GitPullRequest} title="No open pull requests shown" compact />
+            <EmptyState icon={GitPullRequest} title="No open {prNounPlural} shown" compact />
           {:else}
             <!-- Median rather than mean: one PR left open for a year should not
                  become the headline number for the queue. Drafts are excluded
@@ -1282,7 +1330,7 @@
                     <div class="min-w-0">
                       <div class="flex items-center gap-2 text-textPrimary font-medium flex-wrap">
                         <GitPullRequest size={14} class="text-accent shrink-0" />
-                        <span class="truncate">#{pr.number} {pr.title}</span>
+                        <span class="truncate">{prNumberPrefix}{pr.number} {pr.title}</span>
                         <FreshnessBadge freshness={prHeadFreshness($freshnessStore.byRevision, pr)} />
                         {#if pr.is_draft}
                           <span class="gp-chip" data-tone="neutral">draft</span>
@@ -1338,8 +1386,8 @@
                         type="button"
                         onclick={() => openExternal(pr.url)}
                         class="gp-icon-btn"
-                        title="Open on GitHub"
-                        aria-label={`Open PR #${pr.number} on GitHub`}
+                        title="Open on {forgeLabel}"
+                        aria-label={`Open ${isGitLab ? "MR" : "PR"} ${prNumberPrefix}${pr.number} on ${forgeLabel}`}
                       >
                         <ExternalLink size={14} />
                       </button>
@@ -1426,8 +1474,8 @@
                       type="button"
                       onclick={() => openExternal(issue.url)}
                       class="gp-icon-btn shrink-0"
-                      title="Open on GitHub"
-                      aria-label={`Open issue #${issue.number} on GitHub`}
+                      title="Open on {forgeLabel}"
+                      aria-label={`Open issue #${issue.number} on ${forgeLabel}`}
                     >
                       <ExternalLink size={14} />
                     </button>
@@ -1447,6 +1495,7 @@
       <!-- The CI rail: what can be dispatched, what it produced, and what was
            shipped. Workflows and their runs used to sit a grid row apart. -->
       <div class="space-y-5 min-w-0">
+        {#if !isGitLab || (workflows && workflows.workflows.length > 0) || workflows?.error}
         <section>
           <h3 class="gp-label mb-2">Workflows</h3>
           {#if workflows?.error}
@@ -1518,6 +1567,7 @@
             {/if}
           {/if}
         </section>
+        {/if}
 
         <!-- Deploys sit in the CI rail beside the workflows and releases that
              produce them, rather than in a section of their own: a Firebase
@@ -1536,7 +1586,7 @@
 
         <section>
           <div class="flex items-center justify-between gap-2 mb-2">
-            <h3 class="gp-label">Workflow runs</h3>
+            <h3 class="gp-label">{isGitLab ? "Pipelines" : "Workflow runs"}</h3>
             {#if $repoStore.currentBranch && runs.length > 0}
               <button
                 type="button"
@@ -1604,7 +1654,7 @@
               Run listing unavailable: {ctx.runs_error}
             </div>
           {:else if runs.length === 0}
-            <EmptyState icon={Play} title="No recent Actions runs" compact />
+            <EmptyState icon={Play} title={isGitLab ? "No recent pipelines" : "No recent Actions runs"} compact />
           {:else if visibleRuns.length === 0}
             <EmptyState
               icon={Play}
@@ -1640,8 +1690,8 @@
                         onclick={() => void cancelRun(run)}
                         disabled={busyRunAction !== null || triggering}
                         class="gp-icon-btn" data-tone="danger"
-                        title={busyRunAction === `cancel:${run.id}` ? "Canceling…" : "Cancel run"}
-                        aria-label={busyRunAction === `cancel:${run.id}` ? `Canceling run ${run.title || run.name}` : `Cancel run ${run.title || run.name}`}
+                        title={busyRunAction === `cancel:${run.id}` ? "Canceling…" : isGitLab ? "Cancel pipeline" : "Cancel run"}
+                        aria-label={busyRunAction === `cancel:${run.id}` ? `Canceling ${isGitLab ? "pipeline" : "run"} ${run.title || run.name}` : `Cancel ${isGitLab ? "pipeline" : "run"} ${run.title || run.name}`}
                       >
                         <Square size={13} />
                       </button>
@@ -1651,8 +1701,8 @@
                         onclick={() => void rerunRun(run)}
                         disabled={busyRunAction !== null || triggering}
                         class="gp-icon-btn hover:text-accent disabled:opacity-40 disabled:cursor-not-allowed"
-                        title={busyRunAction === `rerun:${run.id}` ? "Re-running…" : "Re-run workflow"}
-                        aria-label={busyRunAction === `rerun:${run.id}` ? `Re-running run ${run.title || run.name}` : `Re-run workflow ${run.title || run.name}`}
+                        title={busyRunAction === `rerun:${run.id}` ? "Re-running…" : isGitLab ? "Re-run pipeline" : "Re-run workflow"}
+                        aria-label={busyRunAction === `rerun:${run.id}` ? `Re-running ${isGitLab ? "pipeline" : "run"} ${run.title || run.name}` : `${isGitLab ? "Re-run pipeline" : "Re-run workflow"} ${run.title || run.name}`}
                       >
                         <RotateCcw size={13} />
                       </button>
@@ -1661,8 +1711,8 @@
                       type="button"
                       onclick={() => openExternal(run.url)}
                       class="gp-icon-btn"
-                      title="Open workflow run"
-                      aria-label={`Open workflow run ${run.title || run.name}`}
+                      title={isGitLab ? "Open pipeline on GitLab" : "Open workflow run"}
+                      aria-label={`Open ${isGitLab ? "pipeline" : "workflow run"} ${run.title || run.name}`}
                     >
                       <ExternalLink size={14} />
                     </button>

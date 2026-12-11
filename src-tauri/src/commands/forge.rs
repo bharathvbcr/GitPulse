@@ -1,38 +1,54 @@
 //! GitHub, Firebase and local CI commands.
 
 use super::*;
+use crate::github::forge::{discover_forge_remote, glab, ForgeKind, ForgeRepoRef};
 use crate::ipc_error::CommandError;
+
+fn discover_gitlab_remote(repo_path: &str) -> Option<ForgeRepoRef> {
+    match discover_forge_remote(repo_path) {
+        Ok(Some(repo)) if repo.kind == ForgeKind::GitLab => Some(repo),
+        _ => None,
+    }
+}
 
 #[tauri::command(async)]
 pub async fn cmd_github_context(repo_path: String) -> GitHubContext {
-    // `load_github_context` shells out to `gh` (up to 45s per call), so it
-    // must not occupy an async worker thread. A pool failure surfaces the
-    // same degraded context a missing CLI would.
-    off_thread(move || Ok::<_, String>(load_github_context(&repo_path)).map_err(CommandError::from))
-        .await
-        .map_err(|e| e.message)
-        .unwrap_or_else(|e| GitHubContext {
-            available: false,
-            cli_present: false,
-            host: String::new(),
-            owner: String::new(),
-            repo: String::new(),
-            html_url: String::new(),
-            pull_requests: Vec::new(),
-            prs_truncated: false,
-            prs_error: None,
-            workflow_runs: Vec::new(),
-            runs_error: None,
-            runs_truncated: false,
-            error: Some(e),
-            issues: Vec::new(),
-            issues_error: None,
-            issues_truncated: false,
-            releases: Vec::new(),
-            releases_error: None,
-            releases_truncated: false,
-            warnings: Vec::new(),
-        })
+    // `load_github_context` / `glab::load_gitlab_context` shell out to `gh` or
+    // `glab` (up to 45s per call), so they must not occupy an async worker
+    // thread. A pool failure surfaces the same degraded context a missing CLI
+    // would.
+    off_thread(move || {
+        let ctx = if let Some(gitlab) = discover_gitlab_remote(&repo_path) {
+            glab::load_gitlab_context(&repo_path, &gitlab)
+        } else {
+            load_github_context(&repo_path)
+        };
+        Ok::<_, String>(ctx).map_err(CommandError::from)
+    })
+    .await
+    .map_err(|e| e.message)
+    .unwrap_or_else(|e| GitHubContext {
+        available: false,
+        cli_present: false,
+        host: String::new(),
+        owner: String::new(),
+        repo: String::new(),
+        html_url: String::new(),
+        pull_requests: Vec::new(),
+        prs_truncated: false,
+        prs_error: None,
+        workflow_runs: Vec::new(),
+        runs_error: None,
+        runs_truncated: false,
+        error: Some(e),
+        issues: Vec::new(),
+        issues_error: None,
+        issues_truncated: false,
+        releases: Vec::new(),
+        releases_error: None,
+        releases_truncated: false,
+        warnings: Vec::new(),
+    })
 }
 
 /// The workflow-run listing alone, for the live delivery poll.
@@ -44,7 +60,12 @@ pub async fn cmd_github_context(repo_path: String) -> GitHubContext {
 #[tauri::command(async)]
 pub async fn cmd_github_runs(repo_path: String) -> crate::github::GitHubRunsReport {
     off_thread(move || {
-        Ok::<_, String>(load_workflow_runs_report(&repo_path)).map_err(CommandError::from)
+        let report = if let Some(gitlab) = discover_gitlab_remote(&repo_path) {
+            glab::load_gitlab_runs_report(&repo_path, &gitlab)
+        } else {
+            load_workflow_runs_report(&repo_path)
+        };
+        Ok::<_, String>(report).map_err(CommandError::from)
     })
     .await
     .map_err(|e| e.message)
@@ -116,6 +137,13 @@ pub async fn cmd_github_create_issue(
         // builder (program name included) and consumed by both the gate and
         // the executor, so the judged line can never drift from the run one.
         validate_issue_payload(&title, &body, &labels)?;
+        if let Some(gitlab) = discover_gitlab_remote(&repo_path) {
+            let argv_owned = glab::issue_create_argv(&gitlab, &title, &body, &labels);
+            let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
+            let policy = guard(&repo_path, &refs)?;
+            let output = glab::create_issue(&repo_path, &gitlab, &title, &body, &labels)?;
+            return Ok(Guarded { policy, output });
+        }
         let remote = discover_github_remote(&repo_path)?
             .ok_or_else(|| "No GitHub remote configured".to_string())?;
         let argv_owned = issue_create_argv(&remote, &title, IssueBody::Inline(&body), &labels);
@@ -137,6 +165,13 @@ pub async fn cmd_github_checkout_pr(
         // an invalid request never produces a judged-but-unexecutable line.
         // One remote discovery feeds both the gate and the executor: the
         // `--repo` the gate approved is exactly the one gh is pinned to.
+        if let Some(gitlab) = discover_gitlab_remote(&repo_path) {
+            let argv_owned = glab::mr_checkout_argv(&gitlab, number)?;
+            let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
+            let policy = guard(&repo_path, &refs)?;
+            let output = glab::checkout_merge_request(&repo_path, &gitlab, number)?;
+            return Ok(Guarded { policy, output });
+        }
         let remote = discover_github_remote(&repo_path)?
             .ok_or_else(|| "No GitHub remote configured".to_string())?;
         let argv_owned = pr_checkout_argv(&remote, number)?;
@@ -187,7 +222,14 @@ pub async fn cmd_github_pr_view(
     repo_path: String,
     number: u64,
 ) -> Result<crate::github::PullRequestDetail, IpcError> {
-    off_thread(move || crate::github::view_pull_request(&repo_path, number)).await
+    off_thread(move || {
+        if let Some(gitlab) = discover_gitlab_remote(&repo_path) {
+            glab::view_merge_request(&repo_path, &gitlab, number)
+        } else {
+            crate::github::view_pull_request(&repo_path, number)
+        }
+    })
+    .await
 }
 
 #[tauri::command(async)]
@@ -195,24 +237,53 @@ pub async fn cmd_github_pr_diff(
     repo_path: String,
     number: u64,
 ) -> Result<crate::github::PullRequestDiff, IpcError> {
-    off_thread(move || crate::github::fetch_pull_request_diff(&repo_path, number)).await
+    off_thread(move || {
+        if let Some(gitlab) = discover_gitlab_remote(&repo_path) {
+            glab::fetch_merge_request_diff(&repo_path, &gitlab, number)
+        } else {
+            crate::github::fetch_pull_request_diff(&repo_path, number)
+        }
+    })
+    .await
 }
 
-/// Creates, reviews or merges a pull request through gh. Each is published
-/// on GitHub, so the frontend confirms first. The argv is built once, judged,
-/// and that same argv is what runs.
+/// Creates, reviews or merges a pull request (or GitLab merge request) through
+/// `gh` or `glab`. Each is published on the forge, so the frontend confirms
+/// first. The argv is built once, judged, and that same argv is what runs.
 #[tauri::command(async)]
 pub async fn cmd_github_pr_action(
     repo_path: String,
     action: crate::github::PrAction,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
-        let remote = discover_github_remote(&repo_path)?
-            .ok_or_else(|| "No GitHub remote configured".to_string())?;
         let head = match action {
             crate::github::PrAction::Create { .. } => GitReader::current_branch(&repo_path)?,
             _ => None,
         };
+        if let Some(gitlab) = discover_gitlab_remote(&repo_path) {
+            let argvs = glab::mr_action_argvs(&gitlab, &action, head.as_deref())?;
+            let fold = VerdictFold::default();
+            for argv in &argvs {
+                let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+                fold.record(guard(&repo_path, &refs)?);
+            }
+            let mut outputs = Vec::new();
+            for argv in &argvs {
+                let out = glab::run_glab_argv(&repo_path, argv)?;
+                if !out.is_empty() {
+                    outputs.push(out);
+                }
+            }
+            let policy = fold
+                .finish()
+                .ok_or_else(|| CommandError::plain("Merge request action judged no command."))?;
+            return Ok(Guarded {
+                policy,
+                output: outputs.join("\n"),
+            });
+        }
+        let remote = discover_github_remote(&repo_path)?
+            .ok_or_else(|| "No GitHub remote configured".to_string())?;
         let argv = crate::github::pr_action_argv(&remote, &action, head.as_deref())?;
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
@@ -229,17 +300,21 @@ pub async fn cmd_github_pr_action(
 #[tauri::command(async)]
 pub async fn cmd_github_workflows(repo_path: String) -> crate::github::actions::WorkflowsReport {
     off_thread(move || {
-        Ok::<_, String>(crate::github::actions::load_workflows_report(&repo_path))
-            .map_err(CommandError::from)
+        let report = if let Some(gitlab) = discover_gitlab_remote(&repo_path) {
+            glab::load_gitlab_workflows_report(&gitlab)
+        } else {
+            crate::github::actions::load_workflows_report(&repo_path)
+        };
+        Ok::<_, String>(report).map_err(CommandError::from)
     })
     .await
     .map_err(|e| e.message)
     .unwrap_or_else(|e| crate::github::actions::WorkflowsReport::unavailable(false, Some(e)))
 }
 
-/// Dispatches a workflow (`gh workflow run <selector> --ref <ref>`), after
-/// the command gate has judged the exact line. The selector is the workflow's
-/// file path from the listing; only dispatchable workflows succeed upstream.
+/// Dispatches a workflow (`gh workflow run <selector> --ref <ref>` or
+/// `glab ci run --branch <ref>`), after the command gate has judged the exact
+/// line.
 #[tauri::command(async)]
 pub async fn cmd_github_trigger_workflow(
     repo_path: String,
@@ -247,6 +322,13 @@ pub async fn cmd_github_trigger_workflow(
     git_ref: String,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
+        if let Some(gitlab) = discover_gitlab_remote(&repo_path) {
+            let argv_owned = glab::ci_run_argv(&gitlab, &git_ref)?;
+            let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
+            let policy = guard(&repo_path, &refs)?;
+            let output = glab::trigger_pipeline(&repo_path, &gitlab, &git_ref)?;
+            return Ok(Guarded { policy, output });
+        }
         let remote = discover_github_remote(&repo_path)?
             .ok_or_else(|| "No GitHub remote configured".to_string())?;
         let argv_owned =
@@ -260,13 +342,21 @@ pub async fn cmd_github_trigger_workflow(
     .await
 }
 
-/// Re-runs a workflow run (`gh run rerun <id>`), gated like every action.
+/// Re-runs a workflow run (`gh run rerun <id>` or `glab ci retry <id>`), gated
+/// like every action.
 #[tauri::command(async)]
 pub async fn cmd_github_rerun_run(
     repo_path: String,
     run_id: u64,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
+        if let Some(gitlab) = discover_gitlab_remote(&repo_path) {
+            let argv_owned = glab::ci_retry_argv(&gitlab, run_id)?;
+            let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
+            let policy = guard(&repo_path, &refs)?;
+            let output = glab::retry_pipeline(&repo_path, &gitlab, run_id)?;
+            return Ok(Guarded { policy, output });
+        }
         let remote = discover_github_remote(&repo_path)?
             .ok_or_else(|| "No GitHub remote configured".to_string())?;
         let argv_owned = crate::github::actions::rerun_run_argv(&remote, run_id)?;
@@ -278,13 +368,21 @@ pub async fn cmd_github_rerun_run(
     .await
 }
 
-/// Cancels an in-flight workflow run (`gh run cancel <id>`), gated.
+/// Cancels an in-flight workflow run (`gh run cancel <id>` or
+/// `glab ci cancel pipeline <id>`), gated.
 #[tauri::command(async)]
 pub async fn cmd_github_cancel_run(
     repo_path: String,
     run_id: u64,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
+        if let Some(gitlab) = discover_gitlab_remote(&repo_path) {
+            let argv_owned = glab::ci_cancel_argv(&gitlab, run_id)?;
+            let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
+            let policy = guard(&repo_path, &refs)?;
+            let output = glab::cancel_pipeline(&repo_path, &gitlab, run_id)?;
+            return Ok(Guarded { policy, output });
+        }
         let remote = discover_github_remote(&repo_path)?
             .ok_or_else(|| "No GitHub remote configured".to_string())?;
         let argv_owned = crate::github::actions::cancel_run_argv(&remote, run_id)?;

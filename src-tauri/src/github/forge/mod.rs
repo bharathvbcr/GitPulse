@@ -6,6 +6,7 @@
 
 pub mod bitbucket;
 pub mod gitlab;
+pub mod glab;
 pub mod keychain;
 pub mod trackers;
 
@@ -99,6 +100,10 @@ pub struct ForgePullRequest {
     pub created_at: String,
     pub updated_at: String,
     pub author: String,
+    #[serde(default)]
+    pub review_decision: String,
+    #[serde(default)]
+    pub first_review_at: String,
 }
 
 impl From<ForgePullRequest> for PullRequestInfo {
@@ -114,8 +119,8 @@ impl From<ForgePullRequest> for PullRequestInfo {
             ci_status: pr.ci_status,
             created_at: pr.created_at,
             updated_at: pr.updated_at,
-            review_decision: String::new(),
-            first_review_at: String::new(),
+            review_decision: pr.review_decision,
+            first_review_at: pr.first_review_at,
             is_cross_repository: false,
             head_owner: pr.author,
         }
@@ -362,22 +367,143 @@ pub fn pick_forge_remote(
     origin.or(first)
 }
 
-/// Reads configured self-hosted GitLab hosts from `WAYLODE_GITLAB_HOSTS` (comma-separated).
+/// Maximum bytes read from `glab`'s local `config.yml` when discovering self-hosted GitLab hosts.
+const MAX_GLAB_CONFIG_BYTES: u64 = 256 * 1024;
+
+/// Extracts configured GitLab hostnames from the `hosts:` mapping of a `glab` `config.yml`.
+///
+/// Only valid forge hostnames (no scheme, path, control chars, or leading `-`) are returned.
+pub fn parse_glab_config_hosts(contents: &str) -> Vec<String> {
+    let mut hosts = Vec::new();
+    let mut in_hosts_section = false;
+    let mut host_indent: Option<usize> = None;
+
+    for raw_line in contents.lines() {
+        let stripped_comment = raw_line.split('#').next().unwrap_or("");
+        if stripped_comment.trim().is_empty() {
+            continue;
+        }
+        let indent = stripped_comment
+            .bytes()
+            .take_while(|b| *b == b' ' || *b == b'\t')
+            .count();
+        let trimmed = stripped_comment.trim();
+
+        if !in_hosts_section {
+            if indent == 0 && trimmed == "hosts:" {
+                in_hosts_section = true;
+            }
+            continue;
+        }
+
+        if indent == 0 {
+            break;
+        }
+
+        let expected_indent = *host_indent.get_or_insert(indent);
+        if indent != expected_indent {
+            continue;
+        }
+
+        if let Some(key) = trimmed.strip_suffix(':') {
+            let unquoted = key
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .trim()
+                .to_ascii_lowercase();
+            if is_valid_forge_host(&unquoted) && !hosts.contains(&unquoted) {
+                hosts.push(unquoted);
+            }
+        }
+    }
+
+    hosts
+}
+
+/// Candidate paths for `glab`'s local `config.yml`.
+fn glab_config_paths() -> Vec<std::path::PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(dir) = std::env::var_os("GLAB_CONFIG_DIR").filter(|v| !v.is_empty()) {
+        paths.push(std::path::PathBuf::from(dir).join("config.yml"));
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        paths.push(
+            std::path::PathBuf::from(xdg)
+                .join("glab-cli")
+                .join("config.yml"),
+        );
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        paths.push(
+            std::path::PathBuf::from(home)
+                .join(".config")
+                .join("glab-cli")
+                .join("config.yml"),
+        );
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+        paths.push(
+            std::path::PathBuf::from(appdata)
+                .join("glab-cli")
+                .join("config.yml"),
+        );
+    }
+    paths
+}
+
+/// Reads self-hosted GitLab hostnames configured in `glab`'s local config file.
+pub fn glab_config_gitlab_hosts() -> Vec<String> {
+    let mut hosts = Vec::new();
+    for path in glab_config_paths() {
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > MAX_GLAB_CONFIG_BYTES {
+            continue;
+        }
+        let Ok(contents) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        for host in parse_glab_config_hosts(&contents) {
+            if !hosts.contains(&host) {
+                hosts.push(host);
+            }
+        }
+    }
+    hosts
+}
+
+/// Reads configured self-hosted GitLab hosts from `WAYLODE_GITLAB_HOSTS` (comma-separated)
+/// and from `glab`'s local `config.yml`.
 pub fn configured_self_hosted_gitlab_hosts() -> Vec<String> {
-    std::env::var("WAYLODE_GITLAB_HOSTS")
+    let mut hosts: Vec<String> = std::env::var("WAYLODE_GITLAB_HOSTS")
         .unwrap_or_default()
         .split(',')
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty() && is_valid_forge_host(s))
-        .collect()
+        .collect();
+    for host in glab_config_gitlab_hosts() {
+        if !hosts.contains(&host) {
+            hosts.push(host);
+        }
+    }
+    hosts
+}
+
+/// Discovers the repository's primary configured Git forge remote together with its git remote name.
+pub fn discover_named_forge_remote(
+    repo_path: &str,
+) -> Result<Option<NamedForgeRemote>, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    let stdout = git_text(&repo, &["remote", "-v"])?;
+    let extra_hosts = configured_self_hosted_gitlab_hosts();
+    Ok(pick_forge_remote(&stdout, &extra_hosts))
 }
 
 /// Discovers the repository's configured Git forge remote (GitHub, GitLab, or Bitbucket).
 pub fn discover_forge_remote(repo_path: &str) -> Result<Option<ForgeRepoRef>, CommandError> {
-    let repo = validate_repo(repo_path)?;
-    let stdout = git_text(&repo, &["remote", "-v"])?;
-    let extra_hosts = configured_self_hosted_gitlab_hosts();
-    Ok(pick_forge_remote(&stdout, &extra_hosts).map(|named| named.repo))
+    Ok(discover_named_forge_remote(repo_path)?.map(|named| named.repo))
 }
 
 /// Loads unified context for a non-GitHub forge (`GitLab` or `Bitbucket`) using [`ForgeProvider`].
@@ -764,5 +890,31 @@ origin\thttps://github.com/attacker/fake.git (push)
         assert!(validate_https_api_base("https://localhost/api/v4").is_err());
         assert!(validate_https_api_base("https://[::1]/api/v4").is_err());
         assert!(validate_https_api_base("https://user:pass@gitlab.com/api/v4").is_err());
+    }
+
+    #[test]
+    fn parses_self_hosted_gitlab_hosts_from_glab_config() {
+        let yaml = r#"
+git_protocol: ssh
+hosts:
+  gitlab.com:
+    token: glpat-redacted
+    api_host: gitlab.com
+  "git.corp.example":
+    token: glpat-corp
+    api_protocol: https
+  'code.internal.org':
+    token: glpat-internal
+  -bad-host.example:
+    token: ignored
+  not a host:
+    token: ignored
+editor: vim
+"#;
+        let hosts = parse_glab_config_hosts(yaml);
+        assert_eq!(
+            hosts,
+            vec!["gitlab.com", "git.corp.example", "code.internal.org"]
+        );
     }
 }
