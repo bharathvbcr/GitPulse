@@ -412,7 +412,6 @@ export function ledgerEventToCommandEntry(event: LedgerEvent): DockAgentCommandE
   }
   const command =
     (typeof detail.command === "string" && detail.command.trim()) ||
-    (typeof event.summary === "string" && event.summary.trim()) ||
     "";
   if (!command) return null;
   const gv =
@@ -429,10 +428,12 @@ export function ledgerEventToCommandEntry(event: LedgerEvent): DockAgentCommandE
       : typeof detail.duration_ms === "number" && Number.isFinite(detail.duration_ms)
         ? Math.floor(detail.duration_ms)
         : null;
+  const parsedTs = Date.parse(event.ts_utc);
+  const tsMs = Number.isFinite(parsedTs) ? parsedTs : 0;
   return {
     id: `ledger-${event.id}`,
     command,
-    tsMs: event.ts_ms,
+    tsMs,
     gateDecision: gv && typeof gv.decision === "string" ? gv.decision : null,
     gateChecked: gv && typeof gv.checked === "boolean" ? gv.checked : null,
     gateNotice: gv && typeof gv.notice === "string" ? gv.notice : null,

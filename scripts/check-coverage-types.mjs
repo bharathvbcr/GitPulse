@@ -13,8 +13,8 @@
  *   (c) a shared field whose normalized wire type or backend-required
  *       presence no longer agrees.
  *
- * SCOPE: see CONTRACTS below for exactly what is checked — 178 contracts over
- * 460 structs, spanning both wire surfaces: command returns and event payloads.
+ * SCOPE: see CONTRACTS below for exactly what is checked — 179 contracts over
+ * 462 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -389,6 +389,7 @@ export const CONTRACTS = Object.freeze([
   { label: "browser-local-servers", rustPath: rust("browser", "local_servers.rs"), tsPath: ts("browser", "browserSession.ts"), structs: ["LocalServerDiscovery", "LocalServerInfo", "RunScriptInfo"] },
   { label: "terminal-agent-events", rustPath: TERMINAL_RUST_SOURCE, tsPath: ts("terminal", "agentEvents.ts"), structs: ["TerminalAgentMetaPayload", "TerminalAgentTouchedFilePayload"] },
   { label: "terminal-orchestrate-events", rustPath: rust("terminal", "orchestrate.rs"), tsPath: ts("terminal", "agentEvents.ts"), structs: ["TerminalChildSpawnedPayload", "TerminalChildClosedPayload", "TerminalOpenFileRequestPayload"] },
+  { label: "terminal-supervision-events", rustPath: rust("terminal", "supervision.rs"), tsPath: ts("terminal", "agentEvents.ts"), structs: ["SupervisionGateVerdict", "SupervisionEvent"] },
   { label: "manvi-steward-settings", rustPath: rust("tool_config.rs"), tsPath: ts("steward", "types.ts"), structs: ["RepoStewardOverride", "EffectiveStewardPolicy", "ManviStewardSettings"] },
   { label: "manvi-steward", rustPath: rust("harness", "steward.rs"), tsPath: ts("steward", "types.ts"), structs: ["StewardCleanItem", "StewardTickRecord", "ManviStewardStatus"] },
   // Idle memory: the Settings row reads the mode and the hibernation status,

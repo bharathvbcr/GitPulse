@@ -53,38 +53,44 @@ export interface TerminalAgentTouchedFilePayload {
   artifact: boolean;
 }
 
-export type TerminalSupervisionEventKind =
+export type SupervisionEventKind =
   | "spawn"
   | "command"
   | "command_result"
   | "exit"
   | "close";
 
-export interface TerminalSupervisionGateVerdict {
+export type TerminalSupervisionEventKind = SupervisionEventKind;
+
+export interface SupervisionGateVerdict {
   decision: string;
   checked: boolean;
-  notice?: string | null;
+  notice?: string;
 }
 
+export type TerminalSupervisionGateVerdict = SupervisionGateVerdict;
+
 /** Emitted by `OrchestrationAuditBroker` on `terminal-supervision-event` and replayed by `cmd_terminal_supervision_replay`. */
-export interface TerminalSupervisionEventPayload {
+export interface SupervisionEvent {
   seq: number;
   ts_ms: number;
-  kind: TerminalSupervisionEventKind;
+  kind: SupervisionEventKind;
   repo_path: string;
   parent_session_id: string;
   child_session_id: string;
   launcher: string;
-  title?: string | null;
-  child_alias?: string | null;
-  cwd?: string | null;
-  command?: string | null;
-  origin?: string | null;
-  gate_verdict?: TerminalSupervisionGateVerdict | null;
-  duration_ms?: number | null;
-  exit_code?: number | null;
+  title?: string;
+  child_alias?: string;
+  cwd?: string;
+  command?: string;
+  origin?: string;
+  gate_verdict?: SupervisionGateVerdict;
+  duration_ms?: number;
+  exit_code?: number;
   outcome: string;
 }
+
+export type TerminalSupervisionEventPayload = SupervisionEvent;
 
 export interface PanelEventHandlers {
   onChildSpawned?: (payload: TerminalChildSpawnedPayload) => void;
@@ -248,33 +254,33 @@ export function validSupervisionEvent(raw: unknown): TerminalSupervisionEventPay
   ) {
     return null;
   }
-  let gateVerdict: TerminalSupervisionGateVerdict | null = null;
+  let gateVerdict: SupervisionGateVerdict | undefined;
   if (r.gate_verdict && typeof r.gate_verdict === "object") {
     const gv = r.gate_verdict as Record<string, unknown>;
     if (typeof gv.decision === "string" && typeof gv.checked === "boolean") {
       gateVerdict = {
         decision: gv.decision,
         checked: gv.checked,
-        notice: typeof gv.notice === "string" && gv.notice.length > 0 ? gv.notice : null,
+        ...(typeof gv.notice === "string" && gv.notice.length > 0 ? { notice: gv.notice } : {}),
       };
     }
   }
   return {
     seq: typeof r.seq === "number" && Number.isFinite(r.seq) && r.seq >= 0 ? Math.floor(r.seq) : 0,
     ts_ms: typeof r.ts_ms === "number" && Number.isFinite(r.ts_ms) && r.ts_ms >= 0 ? Math.floor(r.ts_ms) : 0,
-    kind: r.kind as TerminalSupervisionEventKind,
+    kind: r.kind as SupervisionEventKind,
     repo_path: r.repo_path,
     parent_session_id: r.parent_session_id,
     child_session_id: r.child_session_id,
     launcher: typeof r.launcher === "string" && r.launcher ? r.launcher : "shell",
-    title: typeof r.title === "string" && r.title.length > 0 ? r.title : null,
-    child_alias: typeof r.child_alias === "string" && r.child_alias.length > 0 ? r.child_alias : null,
-    cwd: typeof r.cwd === "string" && r.cwd.length > 0 ? r.cwd : null,
-    command: typeof r.command === "string" && r.command.length > 0 ? r.command : null,
-    origin: typeof r.origin === "string" && r.origin.length > 0 ? r.origin : null,
-    gate_verdict: gateVerdict,
-    duration_ms: typeof r.duration_ms === "number" && Number.isFinite(r.duration_ms) ? Math.floor(r.duration_ms) : null,
-    exit_code: typeof r.exit_code === "number" && Number.isInteger(r.exit_code) ? r.exit_code : null,
+    ...(typeof r.title === "string" && r.title.length > 0 ? { title: r.title } : {}),
+    ...(typeof r.child_alias === "string" && r.child_alias.length > 0 ? { child_alias: r.child_alias } : {}),
+    ...(typeof r.cwd === "string" && r.cwd.length > 0 ? { cwd: r.cwd } : {}),
+    ...(typeof r.command === "string" && r.command.length > 0 ? { command: r.command } : {}),
+    ...(typeof r.origin === "string" && r.origin.length > 0 ? { origin: r.origin } : {}),
+    ...(gateVerdict ? { gate_verdict: gateVerdict } : {}),
+    ...(typeof r.duration_ms === "number" && Number.isFinite(r.duration_ms) ? { duration_ms: Math.floor(r.duration_ms) } : {}),
+    ...(typeof r.exit_code === "number" && Number.isInteger(r.exit_code) ? { exit_code: r.exit_code } : {}),
     outcome: typeof r.outcome === "string" && r.outcome ? r.outcome : "ok",
   };
 }

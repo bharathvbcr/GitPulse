@@ -177,16 +177,14 @@
     type TerminalSupervisionEventPayload,
   } from "../terminal/agentEvents";
   import type { AgentOscStatus } from "../terminal/commandBlocks";
+  import { gatePostureBadge, isolationReducedBadge, oscAttentionLabel, oscStatusBadge } from "../terminal/dockAgents";
   import {
-    gatePostureBadge,
-    isolationReducedBadge,
     ledgerEventToCommandEntry,
     mergeCommandEntries,
-    oscAttentionLabel,
-    oscStatusBadge,
     supervisionEventToCommandEntry,
     type DockAgentCommandEntry,
   } from "../terminal/dockAgents";
+  import { interruptDetachedSession, killDetachedSession } from "../terminal/supervisionControl";
   import type { LedgerEvent } from "../ledger/types";
   import type { EffectiveIsolation } from "../isolation/types";
   import { getCollisionRisk } from "../insights/client";
@@ -1942,10 +1940,21 @@
 
   async function interruptSupervisedChild(row: DockAgentRow) {
     if (!isTauri()) return;
+    const matchingTab = tabState.tabs.find(
+      (tab) =>
+        tab.id === row.id ||
+        (row.backendSessionId &&
+          (backendSessionIdByTabId[tab.id] === row.backendSessionId ||
+            tab.attachSessionId === row.backendSessionId)),
+    );
+    if (matchingTab && sessions[matchingTab.id]) {
+      sessions[matchingTab.id]?.sendRawInput("\x03");
+      return;
+    }
     const backendId = row.backendSessionId ?? backendSessionIdByTabId[row.id];
     if (!backendId) return;
     try {
-      await invoke("cmd_terminal_write", { sessionId: backendId, data: "\x03" });
+      await interruptDetachedSession(backendId);
     } catch (error) {
       toastStore.error(`Could not interrupt ${row.title}: ${String(error)}`);
     }
@@ -1965,19 +1974,23 @@
     }
     const backendId = row.backendSessionId ?? (row.id.startsWith("supervision:") ? row.id.slice("supervision:".length) : null);
     if (!backendId) return;
+    if (isTauri() && !row.ended) {
+      try {
+        await killDetachedSession(backendId, "tab_close");
+      } catch (error) {
+        const message = String(error);
+        if (!/not found|no such|unknown session|already/i.test(message)) {
+          toastStore.error(`Could not stop ${row.title}: ${message}`);
+          return;
+        }
+      }
+    }
     const prev = supervisionBySessionId[backendId];
     if (prev) {
       supervisionBySessionId = {
         ...supervisionBySessionId,
         [backendId]: { ...prev, dismissed: true },
       };
-    }
-    if (isTauri() && !row.ended) {
-      try {
-        await invoke("cmd_terminal_kill", { sessionId: backendId, origin: "tab_close" });
-      } catch {
-        /* already exited */
-      }
     }
   }
 

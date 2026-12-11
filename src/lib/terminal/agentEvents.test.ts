@@ -323,7 +323,7 @@ describe("terminal-supervision-event routing", () => {
       parent_session_id: "term-parent",
       child_session_id: "term-child",
       command: "cargo test",
-      gate_verdict: { decision: "allow", checked: true, notice: null },
+      gate_verdict: { decision: "allow", checked: true },
       duration_ms: 420,
       exit_code: 0,
     });
