@@ -10,6 +10,7 @@ import {
   flattenCoverageTree,
 } from "./explorer";
 import type { CoverageArtifact, CoverageFamilyStatus, FileCoverageSummary, CoverageReport } from "./types";
+import { wallClockBudget } from "../testing/wallClock";
 
 const artifact = (skipped: boolean): CoverageArtifact =>
   ({ path: "coverage/lcov.info", format: "lcov", family: "javascript", skipped, totals: { lines_found: 0, lines_hit: 0, percentage: 0 } });
@@ -282,6 +283,6 @@ describe("coverage exploration", () => {
     const rows = flattenCoverageTree(many, "coverage", "branches", new Set(["packages", "packages/pkg-0"]));
     const elapsed = performance.now() - start;
     expect(rows.length).toBeGreaterThan(20);
-    expect(elapsed).toBeLessThan(250);
+    expect(elapsed).toBeLessThan(wallClockBudget(250));
   });
 });
