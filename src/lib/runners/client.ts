@@ -102,6 +102,26 @@ export interface ReviewedFile {
   new_mode: string;
 }
 
+export interface RunnerSecretFinding {
+  path: string;
+  line: number | null;
+  reason: string;
+}
+
+export interface RunnerQuarantineEntry {
+  id: string;
+  lane: string;
+  quarantine_ref: string;
+  tip_oid: string;
+}
+
+export interface RunnerQuarantineAcceptOutcome {
+  branch: string;
+  before_oid: string | null;
+  after_oid: string;
+  created: boolean;
+}
+
 export interface SnapshotReview {
   id: string;
   lane: string;
@@ -111,6 +131,11 @@ export interface SnapshotReview {
   files: ReviewedFile[];
   files_total: number;
   files_truncated: boolean;
+  diff: string;
+  diff_truncated: boolean;
+  secrets: RunnerSecretFinding[];
+  secrets_scan_incomplete: string | null;
+  diverged: boolean;
 }
 
 export interface CloudVmView {
@@ -464,6 +489,30 @@ export function stopRunnerSession(sessionId: string): Promise<StopOutcome> {
 
 export function bringBackRunnerSession(sessionId: string): Promise<SnapshotReview> {
   return invoke<SnapshotReview>("cmd_runner_bring_back", { sessionId });
+}
+
+export function listRunnerQuarantine(repoPath: string): Promise<RunnerQuarantineEntry[]> {
+  return invoke<RunnerQuarantineEntry[]>("cmd_runner_quarantine_list", { repoPath });
+}
+
+export function reviewRunnerQuarantine(repoPath: string, id: string): Promise<SnapshotReview> {
+  return invoke<SnapshotReview>("cmd_runner_quarantine_review", { repoPath, id });
+}
+
+export function acceptRunnerQuarantine(
+  repoPath: string,
+  id: string,
+  branch: string,
+): Promise<RunnerQuarantineAcceptOutcome> {
+  return invoke<RunnerQuarantineAcceptOutcome>("cmd_runner_quarantine_accept", {
+    repoPath,
+    id,
+    branch,
+  });
+}
+
+export function rejectRunnerQuarantine(repoPath: string, id: string): Promise<void> {
+  return invoke<void>("cmd_runner_quarantine_reject", { repoPath, id });
 }
 
 export function cleanupRunnerSession(sessionId: string): Promise<void> {

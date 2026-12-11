@@ -865,6 +865,20 @@
   </div>
 
   {#if lastBringBack}
-    <BringBackReview review={lastBringBack} />
+    <BringBackReview
+      review={lastBringBack}
+      repoPath={$currentRepoPath}
+      onAccepted={(outcome) => {
+        notice = `${outcome.created ? "Created" : "Updated"} branch ${outcome.branch} at ${outcome.after_oid.slice(0, 10)}.`;
+        lastBringBack = null;
+      }}
+      onDiscarded={() => {
+        notice = "Discarded runner quarantine review.";
+        lastBringBack = null;
+      }}
+      onClose={() => {
+        lastBringBack = null;
+      }}
+    />
   {/if}
 </section>
