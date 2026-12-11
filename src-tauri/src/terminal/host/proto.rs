@@ -36,6 +36,15 @@ pub const MAX_HEADER_BYTES: usize = 512 * 1024;
 /// worth of keystrokes (`MAX_PTY_INPUT_BYTES`), whichever is larger.
 pub const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
 
+/// Connection role in `waylode-ptyd`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientRole {
+    #[default]
+    Controller,
+    Observer,
+}
+
 /// App → host. Every request gets exactly one reply.
 ///
 /// `Spawn` is large (its request carries the isolation spec), but a request is
@@ -46,10 +55,32 @@ pub const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
 #[serde(tag = "op", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)]
 pub enum Request {
-    /// Frozen. Answered with [`Hello`].
+    /// Frozen. Answered with [`Hello`]. Introduces a [`ClientRole::Controller`]
+    /// when accompanied by a valid controller capability `token` (otherwise
+    /// assigned [`ClientRole::Observer`]).
     Hello {
         protocol: u32,
         build: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
+    },
+    /// Multi-client peer handshake with an explicit [`ClientRole`] and optional
+    /// capability `token`. Answered with [`Hello`]. Connections without a valid
+    /// controller token are assigned [`ClientRole::Observer`].
+    HelloPeer {
+        protocol: u32,
+        build: String,
+        #[serde(default)]
+        role: ClientRole,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
+    },
+    /// Switches the current connection's role (`Controller` <-> `Observer`).
+    /// Elevating to `Controller` requires a valid controller capability `token`.
+    SetRole {
+        role: ClientRole,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
     },
     /// Frozen. A host with no sessions exits; one with sessions stays and
     /// says how many. Answered with [`Retired`].
@@ -475,6 +506,7 @@ mod tests {
             request: Request::Hello {
                 protocol: 1,
                 build: "1.2.3".into(),
+                token: None,
             },
         })
         .unwrap();

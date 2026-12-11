@@ -547,7 +547,7 @@ pub fn answer_forwarded(app: &AppHandle, request: instance::Request) {
         // An agent's `gitpulse_browser_open`. The window opens the repository
         // and its dock's browser tab (`browseRequests.ts`); the request was
         // validated (absolute repository, loopback URL) before it got here.
-        instance::Request::Browse { repo, url } => {
+        instance::Request::Browse { repo, url, .. } => {
             if should_queue_for_main(&handle) {
                 handle
                     .state::<DesktopState>()
@@ -2475,6 +2475,7 @@ mod tests {
                 branch: None,
                 prompt: None,
                 task_id: None,
+                caller_token: None,
             };
             let ans = serve_agent_deliver(app.handle(), &req).expect("serve_agent_deliver");
             assert_eq!(
@@ -2803,6 +2804,7 @@ mod tests {
             branch: None,
             prompt: None,
             task_id: None,
+            caller_token: None,
         };
         let ans = serve_agent_deliver(app.handle(), &req).expect("serve_agent_deliver");
         assert_eq!(ans["delivery_outcome"], "awaiting_banner_confirm", "{ans}");

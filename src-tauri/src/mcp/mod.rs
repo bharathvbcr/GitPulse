@@ -34,6 +34,7 @@
 //! allowlist in `no_advertised_tool_offers_an_ungated_mutation`.
 
 pub mod a2a;
+pub mod access;
 #[cfg(test)]
 mod adversarial_deferral_tests;
 #[cfg(test)]
@@ -8905,9 +8906,15 @@ pub fn accept(req: JsonRpcRequest, era: &mut Era) -> Accepted {
     })
 }
 
-/// Execute an accepted request. This is the half that reads git and SQLite, so
-/// the transport runs it under a deadline and a panic guard.
+/// Execute an accepted request with the default permissive access policy.
 pub fn run(ready: Ready) -> JsonRpcResponse {
+    run_with_policy(ready, &access::McpAccessPolicy::permissive_default())
+}
+
+/// Execute an accepted request under an immutable launch-time [`access::McpAccessPolicy`].
+/// This is the half that reads git and SQLite, so the transport runs it under a
+/// deadline and a panic guard.
+pub fn run_with_policy(ready: Ready, policy: &access::McpAccessPolicy) -> JsonRpcResponse {
     let Ready {
         id,
         modern,
@@ -8927,7 +8934,7 @@ pub fn run(ready: Ready) -> JsonRpcResponse {
         // legacy clients use it as a liveness check. Answering it in the legacy
         // era only keeps those working without inventing a modern method.
         "ping" if !modern => ok(id, json!({})),
-        "tools/list" => match paged("tools", tools(), "tools", TOOLS_TTL_MS) {
+        "tools/list" => match paged("tools", policy.filter_tools(tools()), "tools", TOOLS_TTL_MS) {
             Ok(result) => ok(id, result),
             Err(error) => invalid_params(id, error.message()),
         },
@@ -9007,7 +9014,11 @@ pub fn run(ready: Ready) -> JsonRpcResponse {
                 .get("repo_path")
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            match handle_tool_call(name, &arguments) {
+            let call_result = match policy.authorize_tool_call(name, &arguments) {
+                Ok(()) => handle_tool_call(name, &arguments),
+                Err(denied) => Err(denied),
+            };
+            match call_result {
                 Ok(payload) => {
                     let flags = inspector::extract_payload_flags(&payload);
                     let room = budget::tool_budget(&id);
@@ -11131,7 +11142,7 @@ mod tests {
                 "{receipt:?}"
             );
             match received.recv_timeout(std::time::Duration::from_secs(5)) {
-                Ok(Request::Browse { repo, url }) => {
+                Ok(Request::Browse { repo, url, .. }) => {
                     assert_eq!(url, "http://localhost:5173/app");
                     assert_eq!(
                         Some(repo.as_str()),

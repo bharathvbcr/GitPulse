@@ -173,6 +173,10 @@ const NO_TS_MIRROR = new Map<string, string>([
     "terminal::host::proto wire type: gitpulse-ptyd to the app over the terminal host socket; both ends are Rust, and the frontend sees only the Tauri events and channel bytes the app makes of it",
   ],
   [
+    "ClientRole",
+    "terminal::host::proto wire type: connection role (controller or observer) negotiated between Rust clients and waylode-ptyd over the terminal host socket; both ends are Rust, and it never crosses the Tauri IPC boundary",
+  ],
+  [
     "Place",
     "part of a terminal host spawn request (app to gitpulse-ptyd); the frontend spawns with repoPath/startDir or a task run id and never sees it",
   ],

@@ -1472,6 +1472,26 @@ impl OrchestrationRegistry {
         self.changed.notify_all();
     }
 
+    /// Constant-time check that `token` matches a currently live (non-ended)
+    /// orchestrated terminal session's minted `gpst_` capability token.
+    pub fn verify_any_live_session_token(&self, token: &str) -> bool {
+        let Ok(candidate) = hash_token(token) else {
+            return false;
+        };
+        let inner = self.lock();
+        let mut matched = false;
+        for record in inner.sessions.values() {
+            if !record.ended {
+                if let Some(expected) = record.token_hash.as_ref() {
+                    if ct_eq_32(&candidate, expected) {
+                        matched = true;
+                    }
+                }
+            }
+        }
+        matched
+    }
+
     /// Returns the [`ListingMeta`] stored for `session_id` so UI session
     /// listings reflect granted parentage and aliases.
     pub(crate) fn listing_meta(&self, session_id: &str) -> Option<ListingMeta> {

@@ -116,6 +116,22 @@ fn idle_poll_interval() -> Duration {
         .unwrap_or(DEFAULT_IDLE_POLL)
 }
 
+fn launch_access_policy() -> Arc<mcp::access::McpAccessPolicy> {
+    static POLICY: std::sync::OnceLock<Arc<mcp::access::McpAccessPolicy>> =
+        std::sync::OnceLock::new();
+    Arc::clone(POLICY.get_or_init(|| {
+        let policy = match mcp::access::McpAccessPolicy::from_env() {
+            Ok(policy) => policy,
+            Err(error) => {
+                log::error!(target: "mcp", "invalid MCP access policy configuration: {error}");
+                eprintln!("waylode-mcp: {error}");
+                std::process::exit(2);
+            }
+        };
+        Arc::new(policy)
+    }))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BinaryIdentity {
     path: std::path::PathBuf,
@@ -607,11 +623,14 @@ fn dispatch_with(
     let worker_answered = Arc::clone(&answered);
     let worker_in_flight = Arc::clone(&in_flight);
     let worker_wire = Arc::clone(&wire);
+    let policy = launch_access_policy();
     let spawned = spawn(Box::new(move || {
         // Without this a panic anywhere under a tool call takes the whole
         // process with it, and the client sees a dead server rather than a
         // failed call. `install_panic_hook` only logs; it does not unwind.
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mcp::run(ready)));
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            mcp::run_with_policy(ready, &policy)
+        }));
         let response = match outcome {
             Ok(response) => response,
             Err(_) => panicked,

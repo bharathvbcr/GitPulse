@@ -1707,11 +1707,16 @@ impl Inner {
                 )));
             }
         }
+        let controller_token = super::auth::read_token_file(&super::auth::controller_token_path(
+            &self.config.dir,
+            PROTOCOL,
+        ));
         let hello = conn
             .call(
                 Request::Hello {
                     protocol: PROTOCOL,
                     build: crate::updates::CURRENT_VERSION.to_owned(),
+                    token: controller_token.as_ref().map(|t| t.as_str().to_owned()),
                 },
                 &[],
                 CALL_DEADLINE,
@@ -2493,6 +2498,7 @@ impl Inner {
                     Request::Hello {
                         protocol: current,
                         build: crate::updates::CURRENT_VERSION.to_owned(),
+                        token: None,
                     },
                 )
                 .and_then(|value| serde_json::from_value::<Hello>(value).map_err(|e| e.to_string()))
@@ -2555,6 +2561,7 @@ impl Inner {
                 Request::Hello {
                     protocol,
                     build: crate::updates::CURRENT_VERSION.to_owned(),
+                    token: None,
                 },
             )
             .and_then(|value| serde_json::from_value::<Hello>(value).map_err(|e| e.to_string()))
@@ -2824,6 +2831,7 @@ mod sweep_tests {
             Request::Hello {
                 protocol: PROTOCOL,
                 build: String::new(),
+                token: None,
             },
             &[],
             Duration::from_millis(300),

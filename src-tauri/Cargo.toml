@@ -603,6 +603,10 @@ name = "adv_m3_pty_stress"
 required-features = ["gui"]
 
 [[test]]
+name = "capability_boundary_enforcement"
+required-features = ["gui"]
+
+[[test]]
 name = "desktop_integration"
 required-features = ["gui"]
 

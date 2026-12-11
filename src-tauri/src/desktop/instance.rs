@@ -162,6 +162,9 @@ pub enum Request {
         repo: String,
         /// A loopback `http`/`https` URL (`browser::policy`).
         url: String,
+        /// Minted `gpst_` desktop IPC or live session capability token.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_token: Option<String>,
     },
     /// A `gitpulse-mcp` process asking for the git facets of
     /// `gitpulse_insights` (`worktrees`, `changes`, `collisions`) of `repo`,
@@ -224,6 +227,9 @@ pub enum Request {
         prompt: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         task_id: Option<String>,
+        /// Minted `gpst_` desktop IPC or live session capability token.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_token: Option<String>,
     },
     /// Asks the app owner to snapshot `refs/heads`, `refs/tags`, and
     /// `git stash create` under `refs/gitpulse/ops/<n>` before a gated agent
@@ -358,7 +364,7 @@ impl Request {
                 }
                 Ok(())
             }
-            Request::Browse { repo, url } => {
+            Request::Browse { repo, url, .. } => {
                 if repo.is_empty()
                     || repo.len() > MAX_PATH_BYTES
                     || repo.contains('\0')
@@ -460,6 +466,7 @@ impl Request {
                 branch,
                 prompt,
                 task_id,
+                ..
             } => {
                 if id.is_empty() || id.len() > MAX_NATIVE_ID || id.chars().any(char::is_control) {
                     return Err("deliver request id is empty, too long or not printable".into());
@@ -669,11 +676,36 @@ impl Ack {
     }
 }
 
+/// Filename of the `0600` desktop IPC capability token minted by [`Primary::start`].
+const IPC_TOKEN_FILE: &str = "desktop-ipc.token";
+
+/// Reads the desktop owner's minted IPC capability token from `dir`, if present.
+pub fn read_ipc_token(dir: &Path) -> Option<String> {
+    crate::terminal::host::auth::read_token_file(&dir.join(IPC_TOKEN_FILE))
+        .map(|t| t.as_str().to_owned())
+}
+
+/// Resolves the caller's capability token for `Request::Browse` / `Request::AgentDeliver`:
+/// prefers a live minted PTY session token (`WAYLODE_SESSION_TOKEN` / `GITPULSE_SESSION_TOKEN`)
+/// and falls back to the desktop owner's `0600` `desktop-ipc.token` file in `dir`.
+pub fn caller_ipc_token(dir: &Path) -> Option<String> {
+    if let Some(tok) =
+        crate::env_compat::var_compat("WAYLODE_SESSION_TOKEN", "GITPULSE_SESSION_TOKEN")
+    {
+        let trimmed = tok.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    read_ipc_token(dir)
+}
+
 /// Where the lock and the mailbox live for a profile directory.
 #[derive(Debug, Clone)]
 pub struct Paths {
     pub lock: PathBuf,
     pub socket: PathBuf,
+    pub ipc_token: PathBuf,
 }
 
 impl Paths {
@@ -681,6 +713,7 @@ impl Paths {
         Self {
             lock: dir.join(LOCK_FILE),
             socket: dir.join(SOCKET_FILE),
+            ipc_token: dir.join(IPC_TOKEN_FILE),
         }
     }
 
@@ -1255,6 +1288,9 @@ pub type AwakeStatusSink = Arc<dyn Fn() -> Result<serde_json::Value, String> + S
 pub type AwakeSessionSink =
     Arc<dyn Fn(&Request) -> Result<serde_json::Value, String> + Send + Sync>;
 
+/// Optional live session token verifier accepted alongside the owner's minted IPC token.
+pub type SessionTokenVerifier = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 type Sink = Arc<dyn Fn(Request) + Send + Sync>;
 
 #[derive(Default)]
@@ -1285,6 +1321,11 @@ struct Shared {
     checkpointing: AtomicUsize,
     inbox: Mutex<Inbox>,
     own_uid: u32,
+    /// SHA-256 digest of the owner's minted `gpst_` desktop IPC capability token.
+    /// Plaintext token is never kept in memory.
+    ipc_token_digest: Option<[u8; 32]>,
+    /// Optional verifier for live minted PTY session tokens (`WAYLODE_SESSION_TOKEN`).
+    session_token_verifier: Mutex<Option<SessionTokenVerifier>>,
     /// Times the accept loop's wait returned. An idle mailbox adds none.
     accept_wakes: AtomicU64,
     /// Set when the accept loop has ended.
@@ -1294,7 +1335,7 @@ struct Shared {
 }
 
 impl Shared {
-    fn new(own_uid: u32) -> Self {
+    fn new(own_uid: u32, ipc_token_digest: Option<[u8; 32]>) -> Self {
         Self {
             closing: AtomicBool::new(false),
             active: AtomicUsize::new(0),
@@ -1314,10 +1355,29 @@ impl Shared {
             checkpointing: AtomicUsize::new(0),
             inbox: Mutex::new(Inbox::default()),
             own_uid,
+            ipc_token_digest,
+            session_token_verifier: Mutex::new(None),
             accept_wakes: AtomicU64::new(0),
             accept_exited: AtomicBool::new(false),
             handler_threads: AtomicUsize::new(0),
         }
+    }
+
+    fn verify_caller_token(&self, candidate: Option<&str>) -> bool {
+        let Some(token) = candidate else {
+            return false;
+        };
+        if let Some(expected) = self.ipc_token_digest.as_ref() {
+            if crate::terminal::host::auth::verify_token_digest(Some(token), expected) {
+                return true;
+            }
+        }
+        let verifier = self
+            .session_token_verifier
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        verifier.is_some_and(|check| check(token))
     }
 }
 
@@ -1346,10 +1406,27 @@ impl Primary {
             .set_len(0)
             .and_then(|()| write!(lock, "{}", std::process::id()))
             .and_then(|()| lock.flush());
+        let ipc_token_digest = match crate::terminal::host::auth::mint_capability_token() {
+            Ok(token) => {
+                if let Err(error) =
+                    crate::terminal::host::auth::write_token_file(&paths.ipc_token, &token)
+                {
+                    log::warn!(target: "desktop", "could not write desktop IPC token file: {error}");
+                    None
+                } else {
+                    crate::terminal::host::auth::hash_capability_token(&token)
+                }
+            }
+            Err(error) => {
+                log::warn!(target: "desktop", "could not mint desktop IPC capability token: {error}");
+                None
+            }
+        };
         let shared = Arc::new(Shared::new(
             // SAFETY: `getuid` reads this process's real user id and cannot
             // fail — the same id the hook bridge compares peers against.
             unsafe { libc::getuid() },
+            ipc_token_digest,
         ));
         let mut primary = Self {
             _lock: lock,
@@ -1504,6 +1581,16 @@ impl Primary {
             .unwrap_or_else(PoisonError::into_inner) = Some(sink);
     }
 
+    /// Attaches an optional live session token verifier accepted alongside the
+    /// owner's minted IPC capability token.
+    pub fn attach_session_token_verifier(&self, verifier: SessionTokenVerifier) {
+        *self
+            .shared
+            .session_token_verifier
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(verifier);
+    }
+
     /// Stops answering and takes the mailbox down, keeping the lock. A launch
     /// from here on waits for the lock instead, which the kernel releases when
     /// this process is gone — so a relaunch during a slow quit becomes the next
@@ -1520,6 +1607,7 @@ impl Primary {
             .map(|meta| (meta.dev(), meta.ino()));
         if ours.is_some() && ours == self.socket_identity {
             let _ = std::fs::remove_file(&self.paths.socket);
+            let _ = std::fs::remove_file(&self.paths.ipc_token);
         }
     }
 }
@@ -1917,7 +2005,23 @@ fn answer(stream: &mut UnixStream, shared: &Shared) -> Result<(), Ended> {
             Ended::after_ask(stream, "the terminal orchestration", false, started, reason)
         });
     }
-    if let Request::AgentDeliver { id, .. } = &request {
+    if let Request::AgentDeliver {
+        id, caller_token, ..
+    } = &request
+    {
+        if !shared.verify_caller_token(caller_token.as_deref()) {
+            let reason =
+                "PERMISSION_DENIED: AgentDeliver requires a valid desktop IPC capability token"
+                    .to_string();
+            crate::terminal::host::auth::audit_denied(
+                "desktop-ipc",
+                &format!("uid={uid:?}"),
+                "AgentDeliver",
+                "missing or invalid capability token",
+            );
+            write_frame(stream, &Ack::refused(reason.clone()))?;
+            return Err(Ended::Refused(reason));
+        }
         return answer_agent_deliver(stream, shared, id, &request).map_err(|reason| {
             Ended::after_ask(stream, "the agent delivery", false, started, reason)
         });
@@ -1940,6 +2044,20 @@ fn answer(stream: &mut UnixStream, shared: &Shared) -> Result<(), Ended> {
         return answer_awake_session(stream, shared, id, &request).map_err(|reason| {
             Ended::after_ask(stream, "the awake session request", false, started, reason)
         });
+    }
+    if let Request::Browse { caller_token, .. } = &request {
+        if !shared.verify_caller_token(caller_token.as_deref()) {
+            let reason = "PERMISSION_DENIED: Browse requires a valid desktop IPC capability token"
+                .to_string();
+            crate::terminal::host::auth::audit_denied(
+                "desktop-ipc",
+                &format!("uid={uid:?}"),
+                "Browse",
+                "missing or invalid capability token",
+            );
+            write_frame(stream, &Ack::refused(reason.clone()))?;
+            return Err(Ended::Refused(reason));
+        }
     }
     let verdict = admit(shared, request);
     let ack = match &verdict {

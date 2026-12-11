@@ -124,6 +124,7 @@ fn requests_are_bounded_before_anything_acts_on_them() {
         Request::Browse {
             repo: "/r".into(),
             url: "http://localhost:5173/".into(),
+            caller_token: None,
         },
         Request::AgentSessionMeta {
             terminal_id: "term-123-1".into(),
@@ -179,18 +180,22 @@ fn requests_are_bounded_before_anything_acts_on_them() {
         Request::Browse {
             repo: "relative/repo".into(),
             url: "http://localhost:5173/".into(),
+            caller_token: None,
         },
         Request::Browse {
             repo: "/a\0b".into(),
             url: "http://localhost:5173/".into(),
+            caller_token: None,
         },
         Request::Browse {
             repo: "/r".into(),
             url: "https://example.com/".into(),
+            caller_token: None,
         },
         Request::Browse {
             repo: "/r".into(),
             url: "file:///etc/passwd".into(),
+            caller_token: None,
         },
         Request::Browse {
             repo: "/r".into(),
@@ -198,6 +203,7 @@ fn requests_are_bounded_before_anything_acts_on_them() {
                 "http://localhost/{}",
                 "x".repeat(crate::browser::MAX_URL_CHARS)
             ),
+            caller_token: None,
         },
         Request::AgentSessionMeta {
             terminal_id: String::new(),
@@ -269,15 +275,16 @@ fn a_browse_request_reaches_the_owner_and_an_older_owner_refuses_it() {
     let requests = recorder(&owner);
     crate::browser::ask_app_to_browse(dir.path(), "/repo", "http://localhost:5173/")
         .expect("the owner takes a browse request");
-    assert_eq!(
-        requests
-            .recv_timeout(Duration::from_secs(5))
-            .expect("delivered"),
-        Request::Browse {
-            repo: "/repo".into(),
-            url: "http://localhost:5173/".into(),
+    match requests
+        .recv_timeout(Duration::from_secs(5))
+        .expect("delivered")
+    {
+        Request::Browse { repo, url, .. } => {
+            assert_eq!(repo, "/repo");
+            assert_eq!(url, "http://localhost:5173/");
         }
-    );
+        other => panic!("expected Request::Browse, got {other:?}"),
+    }
     let refused = crate::browser::ask_app_to_browse(dir.path(), "/repo", "https://example.com/")
         .expect_err("a remote URL is refused before it is sent");
     assert!(refused.contains("loopback"), "{refused}");
@@ -2693,6 +2700,7 @@ fn agent_deliver_echoes_request_id_and_caps_concurrent_handlers_at_four() {
     let owner = primary(dir.path());
     let socket = Paths::in_dir(&dir.path().canonicalize().unwrap()).socket;
 
+    let token = read_ipc_token(dir.path()).expect("owner minted desktop IPC token");
     let req = |id: &str| Request::AgentDeliver {
         id: id.into(),
         repo: "/repo/wt".into(),
@@ -2703,7 +2711,46 @@ fn agent_deliver_echoes_request_id_and_caps_concurrent_handlers_at_four() {
         branch: None,
         prompt: None,
         task_id: None,
+        caller_token: Some(token.clone()),
     };
+
+    // Missing or forged capability token is rejected with PERMISSION_DENIED even for same UID.
+    let unauth_req = Request::AgentDeliver {
+        id: "d-unauth".into(),
+        repo: "/repo/wt".into(),
+        peer_id: "peer-agy-1".into(),
+        msg_id: "msg-1".into(),
+        spawn: None,
+        provider: None,
+        branch: None,
+        prompt: None,
+        task_id: None,
+        caller_token: None,
+    };
+    let denied = Secondary::connect(&socket)
+        .ok()
+        .expect("reach owner")
+        .agent_deliver(&unauth_req, Duration::from_secs(5))
+        .expect_err("unauthenticated AgentDeliver must be refused");
+    assert!(
+        denied.starts_with("PERMISSION_DENIED:"),
+        "expected PERMISSION_DENIED, got: {denied}"
+    );
+
+    let unauth_browse = Request::Browse {
+        repo: "/repo/wt".into(),
+        url: "http://localhost:5173/".into(),
+        caller_token: Some("gpst_forged_token".into()),
+    };
+    let browse_denied = Secondary::connect(&socket)
+        .ok()
+        .expect("reach owner")
+        .forward(&unauth_browse)
+        .expect_err("forged Browse token must be refused");
+    assert!(
+        browse_denied.starts_with("PERMISSION_DENIED:"),
+        "expected PERMISSION_DENIED, got: {browse_denied}"
+    );
 
     // Unattached owner refuses cleanly.
     let unattached = Secondary::connect(&socket)

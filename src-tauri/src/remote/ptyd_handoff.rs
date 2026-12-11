@@ -296,11 +296,17 @@ pub fn connect_and_hello_once(
         .set_write_timeout(Some(timeout))
         .map_err(|e| format!("set write timeout: {e}"))?;
 
+    let controller_token = socket_path.parent().and_then(|dir| {
+        crate::terminal::host::auth::read_token_file(
+            &crate::terminal::host::auth::controller_token_path(dir, PROTOCOL),
+        )
+    });
     let envelope = Envelope {
         id: 1,
         request: Request::Hello {
             protocol: PROTOCOL,
             build: build_version.to_string(),
+            token: controller_token.as_ref().map(|t| t.as_str().to_owned()),
         },
     };
     proto::write_frame(&mut stream, &envelope, &[])

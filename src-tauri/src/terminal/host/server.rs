@@ -12,7 +12,7 @@
 //! stopped reading for [`WRITE_DEADLINE`] — the next is welcome.
 
 use super::proto::{
-    self, Envelope, Hello, HostFrame, Request, Retired, WireEnded, WireNotice, PROTOCOL,
+    self, ClientRole, Envelope, Hello, HostFrame, Request, Retired, WireEnded, WireNotice, PROTOCOL,
 };
 use super::receipts::Receipts;
 use super::transcripts::{ArmError, Limits, Transcripts};
@@ -114,22 +114,53 @@ pub mod exit_code {
     pub const OCCUPIED: i32 = 3;
 }
 
-/// The one app connection.
+/// Server-side privilege level for a connected `waylode-ptyd` peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnPrivilege {
+    Observer,
+    Controller,
+}
+
+static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
+
+/// A connected `waylode-ptyd` peer.
 struct Conn {
+    id: u64,
     writer: Mutex<UnixStream>,
     /// Kept to shut the connection down from any thread, which ends its read
     /// loop as well.
     control: UnixStream,
     closed: AtomicBool,
+    privilege: Mutex<ConnPrivilege>,
 }
 
 impl Conn {
     fn new(stream: &UnixStream) -> std::io::Result<Self> {
         Ok(Self {
+            id: NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed),
             writer: Mutex::new(stream.try_clone()?),
             control: stream.try_clone()?,
             closed: AtomicBool::new(false),
+            privilege: Mutex::new(ConnPrivilege::Observer),
         })
+    }
+
+    fn privilege(&self) -> ConnPrivilege {
+        *self
+            .privilege
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set_privilege(&self, privilege: ConnPrivilege) {
+        *self
+            .privilege
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = privilege;
+    }
+
+    fn caller_label(&self) -> String {
+        format!("ptyd-peer-{}({:?})", self.id, self.privilege())
     }
 
     fn send(&self, header: &HostFrame, payload: &[u8]) -> Result<(), String> {
@@ -392,9 +423,16 @@ struct Host {
     /// Set by the signal hook before it stops every session, so their exits
     /// say the system stopped them ([`HOST_SIGNALLED`]).
     signalled: Arc<AtomicBool>,
+    /// SHA-256 digest of the daemon's minted controller capability token.
+    /// The plaintext token is never retained in memory.
+    controller_token_digest: [u8; 32],
 }
 
 impl Host {
+    fn verify_controller_token(&self, token: Option<&str>) -> bool {
+        super::auth::verify_token_digest(token, &self.controller_token_digest)
+    }
+
     fn session_count(&self) -> usize {
         self.engine.lock_sessions().len()
     }
@@ -403,9 +441,18 @@ impl Host {
         link_sink(self.link.clone())
     }
 
-    fn control(&self, request: Request) -> Result<serde_json::Value, String> {
+    fn control(&self, conn: &Arc<Conn>, request: Request) -> Result<serde_json::Value, String> {
+        let privilege = conn.privilege();
         match request {
             Request::Spawn { request } => {
+                if privilege != ConnPrivilege::Controller {
+                    return Err(super::auth::audit_denied(
+                        "waylode-ptyd",
+                        &conn.caller_label(),
+                        "spawn",
+                        "controller capability token required to spawn terminal sessions",
+                    ));
+                }
                 let session = request.session_id.clone();
                 // Refused before a receipt is written: a duplicate must not
                 // touch the live session's file.
@@ -490,8 +537,28 @@ impl Host {
                 cols,
                 self.sink(),
             )),
-            Request::Kill { session } => json(engine::kill_session(&self.engine, &session)?),
-            Request::StopAll => json(engine::shutdown_sessions(&self.engine)?),
+            Request::Kill { session } => {
+                if privilege != ConnPrivilege::Controller {
+                    return Err(super::auth::audit_denied(
+                        "waylode-ptyd",
+                        &conn.caller_label(),
+                        "kill",
+                        "controller capability token required to kill terminal sessions",
+                    ));
+                }
+                json(engine::kill_session(&self.engine, &session)?)
+            }
+            Request::StopAll => {
+                if privilege != ConnPrivilege::Controller {
+                    return Err(super::auth::audit_denied(
+                        "waylode-ptyd",
+                        &conn.caller_label(),
+                        "stop_all",
+                        "controller capability token required to stop terminal sessions",
+                    ));
+                }
+                json(engine::shutdown_sessions(&self.engine)?)
+            }
             Request::List => json(engine::list_sessions(&self.engine)?),
             Request::Context { session } => json(engine::session_context(&self.engine, &session)?),
             Request::Foreground { session } => json(crate::terminal::engine_foreground_fast(
@@ -518,6 +585,14 @@ impl Host {
                 json(engine::session_telemetry(&self.engine, &session))
             }
             Request::SetAgentMeta { session, meta } => {
+                if privilege != ConnPrivilege::Controller {
+                    return Err(super::auth::audit_denied(
+                        "waylode-ptyd",
+                        &conn.caller_label(),
+                        "set_agent_meta",
+                        "controller capability token required to mutate agent metadata",
+                    ));
+                }
                 self.engine.record_agent_meta_local(&session, meta);
                 json(())
             }
@@ -525,6 +600,14 @@ impl Host {
             Request::Wakeups { session } => json(engine::reader_wakeups(&self.engine, &session)),
             Request::Size { session } => json(engine::pty_size(&self.engine, &session)?),
             Request::Hold { session } => {
+                if privilege != ConnPrivilege::Controller {
+                    return Err(super::auth::audit_denied(
+                        "waylode-ptyd",
+                        &conn.caller_label(),
+                        "hold",
+                        "controller capability token required to hold a PTY master",
+                    ));
+                }
                 let hold = engine::hold_master(&self.engine, &session)?;
                 if let Some(earlier) = self
                     .holds
@@ -548,6 +631,8 @@ impl Host {
                 json(())
             }
             Request::Hello { .. }
+            | Request::HelloPeer { .. }
+            | Request::SetRole { .. }
             | Request::Retire
             | Request::Write { .. }
             | Request::Resize { .. }
@@ -563,14 +648,64 @@ impl Host {
     /// close waiting out its hangup grace never holds up typing.
     fn dispatch(self: &Arc<Self>, conn: &Arc<Conn>, id: u64, request: Request, payload: Vec<u8>) {
         match request {
-            Request::Hello { .. } | Request::Retire => conn.reply(
+            Request::Hello { .. } | Request::HelloPeer { .. } | Request::Retire => conn.reply(
                 id,
                 Err("this connection has already introduced itself".into()),
             ),
+            Request::SetRole { role, token } => match role {
+                ClientRole::Observer => {
+                    conn.set_privilege(ConnPrivilege::Observer);
+                    let mut state = self
+                        .link
+                        .state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if state.current.as_ref().is_some_and(|c| Arc::ptr_eq(c, conn)) {
+                        state.current = None;
+                        self.link.changed.notify_all();
+                    }
+                    drop(state);
+                    conn.reply(id, json(ClientRole::Observer));
+                }
+                ClientRole::Controller => {
+                    if !self.verify_controller_token(token.as_deref()) {
+                        let err = super::auth::audit_denied(
+                            "waylode-ptyd",
+                            &conn.caller_label(),
+                            "set_role(controller)",
+                            "valid controller capability token required",
+                        );
+                        conn.reply(id, Err(err));
+                        return;
+                    }
+                    let mut state = self.link.wait_for_departing();
+                    if state
+                        .current
+                        .as_ref()
+                        .is_some_and(|c| !Arc::ptr_eq(c, conn))
+                    {
+                        drop(state);
+                        conn.reply(
+                            id,
+                            Err("Another Waylode window is connected to this terminal host.".into()),
+                        );
+                        return;
+                    }
+                    conn.set_privilege(ConnPrivilege::Controller);
+                    state.current = Some(conn.clone());
+                    self.link.changed.notify_all();
+                    drop(state);
+                    conn.reply(id, json(ClientRole::Controller));
+                }
+            },
             // Inline: a counter update under a short lock. Answered, so an
             // acknowledgement the window refuses is refused to the view, as
             // in-process.
             Request::Ack { session, bytes } => {
+                if conn.privilege() != ConnPrivilege::Controller {
+                    conn.reply(id, Ok(serde_json::Value::Null));
+                    return;
+                }
                 conn.reply(
                     id,
                     engine::acknowledge_output(&self.engine, &session, bytes)
@@ -578,19 +713,51 @@ impl Host {
                 );
             }
             Request::Background { sessions } => {
-                engine::set_background_sessions(&self.engine, &sessions);
+                if conn.privilege() == ConnPrivilege::Controller {
+                    engine::set_background_sessions(&self.engine, &sessions);
+                }
                 conn.reply(id, json(()));
             }
             Request::Limit { limit } => {
+                if conn.privilege() != ConnPrivilege::Controller {
+                    let err = super::auth::audit_denied(
+                        "waylode-ptyd",
+                        &conn.caller_label(),
+                        "limit",
+                        "controller capability token required to change session limit",
+                    );
+                    conn.reply(id, Err(err));
+                    return;
+                }
                 self.engine.set_session_limit(limit);
                 conn.reply(id, json(self.engine.session_limit()));
             }
             Request::Stall { ms } => {
+                if conn.privilege() != ConnPrivilege::Controller {
+                    let err = super::auth::audit_denied(
+                        "waylode-ptyd",
+                        &conn.caller_label(),
+                        "stall",
+                        "controller capability token required to configure output stall timeout",
+                    );
+                    conn.reply(id, Err(err));
+                    return;
+                }
                 self.engine
                     .set_output_stall_timeout(Duration::from_millis(ms));
                 conn.reply(id, json(()));
             }
             Request::Write { session } => {
+                if conn.privilege() != ConnPrivilege::Controller {
+                    let err = super::auth::audit_denied(
+                        "waylode-ptyd",
+                        &conn.caller_label(),
+                        "write",
+                        "controller capability token required to write to a terminal session",
+                    );
+                    conn.reply(id, Err(err));
+                    return;
+                }
                 let lane = match self.engine.input_lane(&session) {
                     Ok(lane) => lane,
                     Err(error) => return conn.reply(id, Err(error)),
@@ -610,6 +777,16 @@ impl Host {
                 rows,
                 cols,
             } => {
+                if conn.privilege() != ConnPrivilege::Controller {
+                    let err = super::auth::audit_denied(
+                        "waylode-ptyd",
+                        &conn.caller_label(),
+                        "resize",
+                        "controller capability token required to resize a terminal session",
+                    );
+                    conn.reply(id, Err(err));
+                    return;
+                }
                 let lane = match self.engine.geometry_lane(&session) {
                     Ok(lane) => lane,
                     Err(error) => return conn.reply(id, Err(error)),
@@ -628,7 +805,7 @@ impl Host {
                 let operation = operation_label(&request);
                 let (host, reply_to) = (self.clone(), conn.clone());
                 let queued = self.engine.control.spawn(operation, move || {
-                    let result = host.control(request);
+                    let result = host.control(&reply_to, request);
                     let outcome = result.as_ref().map(|_| ()).map_err(Clone::clone);
                     reply_to.reply(id, result);
                     outcome
@@ -770,43 +947,25 @@ fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStre
         return false;
     };
     match request {
-        Request::Hello { protocol, build } => {
-            let mut state = host.link.wait_for_departing();
-            if host.retire.load(Ordering::Acquire) {
-                drop(state);
-                conn.reply(id, Err(RETIRING.into()));
-                return false;
-            }
-            if state.disconnecting || state.current.is_some() {
-                drop(state);
-                conn.reply(
-                    id,
-                    Err("Another Waylode window is connected to this terminal host.".into()),
-                );
-                return false;
-            }
-            conn.reply(
-                id,
-                json(Hello {
-                    protocol: PROTOCOL,
-                    build: crate::updates::CURRENT_VERSION.to_owned(),
-                    pid: std::process::id(),
-                    sessions: host.session_count(),
-                }),
-            );
-            if protocol != PROTOCOL {
-                log::warn!(target: "terminal_host", "an app speaking protocol {protocol} (build {build}) was turned away; this host speaks {PROTOCOL}");
-                return false;
-            }
-            if build != crate::updates::CURRENT_VERSION {
-                log::info!(target: "terminal_host", "app build {build} connected to host build {}", crate::updates::CURRENT_VERSION);
-            }
-            state.current = Some(conn.clone());
-            host.link.visits.fetch_add(1, Ordering::Release);
-            host.link.changed.notify_all();
-            drop(state);
-            true
-        }
+        Request::Hello {
+            protocol,
+            build,
+            token,
+        } => finish_hello(
+            host,
+            conn,
+            id,
+            protocol,
+            build,
+            ClientRole::Controller,
+            token.as_deref(),
+        ),
+        Request::HelloPeer {
+            protocol,
+            build,
+            role,
+            token,
+        } => finish_hello(host, conn, id, protocol, build, role, token.as_deref()),
         Request::Retire => {
             // Decided under the link lock, which a hello also takes before it
             // admits an app: either the app is connected and the retire is
@@ -830,6 +989,67 @@ fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStre
             false
         }
     }
+}
+
+fn finish_hello(
+    host: &Arc<Host>,
+    conn: &Arc<Conn>,
+    id: u64,
+    protocol: u32,
+    build: String,
+    requested_role: ClientRole,
+    token: Option<&str>,
+) -> bool {
+    let mut state = host.link.wait_for_departing();
+    if host.retire.load(Ordering::Acquire) {
+        drop(state);
+        conn.reply(id, Err(RETIRING.into()));
+        return false;
+    }
+    let grant_controller =
+        requested_role == ClientRole::Controller && host.verify_controller_token(token);
+    if requested_role == ClientRole::Controller && !grant_controller {
+        let _ = super::auth::audit_denied(
+            "waylode-ptyd",
+            &conn.caller_label(),
+            "hello(controller)",
+            "missing or invalid controller capability token; assigning Observer role",
+        );
+    }
+    if grant_controller && (state.disconnecting || state.current.is_some()) {
+        drop(state);
+        conn.reply(
+            id,
+            Err("Another Waylode window is connected to this terminal host.".into()),
+        );
+        return false;
+    }
+    conn.reply(
+        id,
+        json(Hello {
+            protocol: PROTOCOL,
+            build: crate::updates::CURRENT_VERSION.to_owned(),
+            pid: std::process::id(),
+            sessions: host.session_count(),
+        }),
+    );
+    if protocol != PROTOCOL {
+        log::warn!(target: "terminal_host", "an app speaking protocol {protocol} (build {build}) was turned away; this host speaks {PROTOCOL}");
+        return false;
+    }
+    if build != crate::updates::CURRENT_VERSION {
+        log::info!(target: "terminal_host", "app build {build} connected to host build {}", crate::updates::CURRENT_VERSION);
+    }
+    if grant_controller {
+        conn.set_privilege(ConnPrivilege::Controller);
+        state.current = Some(conn.clone());
+    } else {
+        conn.set_privilege(ConnPrivilege::Observer);
+    }
+    host.link.visits.fetch_add(1, Ordering::Release);
+    host.link.changed.notify_all();
+    drop(state);
+    true
 }
 
 fn prepare(stream: &UnixStream) -> std::io::Result<()> {
@@ -906,9 +1126,31 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
         log::warn!(target: "terminal_host", "{recovered} session(s) outlived by an earlier host were recorded as ended with it");
     }
     let socket = config.dir.join(super::socket_name(PROTOCOL));
+    let controller_token_file = super::auth::controller_token_path(&config.dir, PROTOCOL);
+    let controller_token_digest = {
+        let token = match super::auth::mint_capability_token() {
+            Ok(token) => token,
+            Err(error) => {
+                eprintln!("waylode-ptyd: {error}");
+                return exit_code::FAILED;
+            }
+        };
+        if let Err(error) = super::auth::write_token_file(&controller_token_file, &token) {
+            eprintln!("waylode-ptyd: {error}");
+            return exit_code::FAILED;
+        }
+        match super::auth::hash_capability_token(&token) {
+            Some(digest) => digest,
+            None => {
+                eprintln!("waylode-ptyd: minted controller token failed validation");
+                return exit_code::FAILED;
+            }
+        }
+    };
     let listener = match crate::local_socket::bind_private(&socket, "terminal host socket") {
         Ok(listener) => listener,
         Err(error) => {
+            let _ = std::fs::remove_file(&controller_token_file);
             eprintln!("waylode-ptyd: {error}");
             return exit_code::FAILED;
         }
@@ -916,6 +1158,7 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
     let wake = match crate::local_socket::Wake::new() {
         Ok(wake) => wake,
         Err(error) => {
+            let _ = std::fs::remove_file(&controller_token_file);
             eprintln!("waylode-ptyd: {error}");
             return exit_code::FAILED;
         }
@@ -929,6 +1172,7 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
         retire: AtomicBool::new(false),
         wake,
         signalled: Arc::new(AtomicBool::new(false)),
+        controller_token_digest,
     });
     if install_shutdown_hook {
         let host = host.clone();
@@ -1023,6 +1267,7 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
     // host decided to go must keep it, and nothing but this host binds it
     // while the lock is held.
     let _ = std::fs::remove_file(&socket);
+    let _ = std::fs::remove_file(&controller_token_file);
     code
 }
 
@@ -1179,11 +1424,15 @@ mod tests {
         std::thread::sleep(Duration::from_millis(1500));
         {
             let mut stream = UnixStream::connect(&socket).unwrap();
+            let token = super::super::auth::read_token_file(
+                &super::super::auth::controller_token_path(dir.path(), super::PROTOCOL),
+            );
             let hello = Envelope {
                 id: 1,
                 request: Request::Hello {
                     protocol: super::PROTOCOL,
                     build: crate::updates::CURRENT_VERSION.to_owned(),
+                    token: token.as_ref().map(|t| t.as_str().to_owned()),
                 },
             };
             write_frame(&mut stream, &hello, &[]).unwrap();
@@ -1399,6 +1648,7 @@ mod tests {
             request: Request::Hello {
                 protocol: super::PROTOCOL,
                 build: crate::updates::CURRENT_VERSION.to_owned(),
+                token: None,
             },
         };
         // A host that has already gone is the failure the callers assert on.
