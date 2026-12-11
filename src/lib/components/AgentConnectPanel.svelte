@@ -82,7 +82,7 @@
     if (!plan) return;
     const windows = typeof navigator !== "undefined" && /Win/i.test(navigator.platform);
     copyNote = (await copyText(buildSetupPrompt(plan, windows)))
-      ? "Copied. Paste it into Claude Code, Codex, Cursor, or Antigravity."
+      ? "Copied. Paste it into Claude Code, Codex, Cursor, VS Code, Windsurf, Zed, JetBrains, Cline / Roo, or Antigravity."
       : "Couldn't copy. Try again.";
   }
 
@@ -112,9 +112,10 @@
   </div>
 
   <p class="text-textMuted text-micro leading-snug">
-    Lets Claude Code, Codex, Cursor, and Antigravity start Waylode's MCP server. Links the bundled
-    binaries into <span class="font-mono">~/.local/bin</span> and registers the server with each
-    agent's own command or config. Previewed first; nothing is written until you confirm.
+    Lets Claude Code, Codex, Cursor, VS Code, Windsurf, Zed, JetBrains, Cline / Roo, and Antigravity
+    start Waylode's MCP server. Links the bundled binaries into <span class="font-mono">~/.local/bin</span>,
+    registers the server with each host's CLI or config, and installs managed router skills where
+    supported. Previewed first; nothing is written until you confirm.
   </p>
 
   {#if error}
@@ -127,7 +128,7 @@
     <p class="text-textMuted text-micro leading-snug" data-testid="connect-summary">{connectSummary(plan)}</p>
     {#if plan.agents_found.length === 0 && plan.available}
       <p class="text-textMuted text-micro leading-snug" data-testid="connect-no-agents">
-        No Claude Code, Codex, Cursor, or Antigravity config was found on this machine. Copy the setup prompt and give it to your agent instead.
+        No supported agent or IDE config (Claude Code, Codex, Cursor, VS Code, Windsurf, Zed, JetBrains, Cline / Roo, or Antigravity) was found on this machine. Copy the setup prompt and give it to your agent instead.
       </p>
     {/if}
     {#if plan.actions.length > 0}

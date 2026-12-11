@@ -302,14 +302,16 @@ fn server_document(name: &str) -> Result<Value, ReadError> {
             "stackLeaseFormatVersion": devmap_query::STACK_FORMAT_VERSION,
             "protocolVersion": super::PROTOCOL_VERSION,
             "legacyVersions": super::LEGACY_VERSIONS,
+            "profile": super::active_profile().as_str(),
+            "availableProfiles": super::ToolProfile::ALL.iter().map(|p| p.as_str()).collect::<Vec<_>>(),
             // Derived from the tool annotations, so it cannot claim "read-only"
             // while a tool writes. It said `true` after the task-board tools
             // began writing the GitPulse task profile.
-            "readOnly": super::tools().iter().all(|tool| tool["annotations"]["readOnlyHint"] == true),
+            "readOnly": super::full_tools().iter().all(|tool| tool["annotations"]["readOnlyHint"] == true),
             // True whenever any advertised mutating tool writes to Git refs,
             // index, or worktrees (excluding lane-bus/overlay metadata tools
             // such as claim, release, send_message, and overlay_sync).
-            "gitWrites": super::tools().iter().any(|tool| {
+            "gitWrites": super::full_tools().iter().any(|tool| {
                 tool["annotations"]["readOnlyHint"] != true
                     && tool["name"].as_str().is_some_and(|n| {
                         matches!(
@@ -327,12 +329,12 @@ fn server_document(name: &str) -> Result<Value, ReadError> {
                         )
                     })
             }),
-            "writes": super::tools().iter()
+            "writes": super::full_tools().iter()
                 .filter(|tool| tool["annotations"]["readOnlyHint"] != true)
                 .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
                 .collect::<Vec<_>>(),
             "capabilities": super::capabilities(),
-            "tools": super::tools(),
+            "tools": super::full_tools(),
             "resources": list(),
             "resourceTemplates": templates(),
             "prompts": super::prompts::list(),

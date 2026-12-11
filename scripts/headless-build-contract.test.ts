@@ -235,3 +235,21 @@ describe("the headless gates cover what the manifest and workflow claim", () => 
     expect(ci).toMatch(/name: Headless Tests\s+if: \$\{\{ !cancelled\(\) && runner\.os == 'Linux' \}\}\s+run: bun run check:headless-tests/);
   });
 });
+
+describe("standalone waylode-worktree CLI stays headless", () => {
+  const worktreeCargo = readFileSync(path.join(REPO_ROOT, "crates", "waylode-worktree", "Cargo.toml"), "utf8");
+
+  it("depends on waylode with default-features = false and never enables gui", () => {
+    const waylodeDep = /^\s*waylode\s*=\s*\{([^}]+)\}/m.exec(worktreeCargo)?.[1] ?? "";
+    expect(waylodeDep, "waylode dependency must exist in crates/waylode-worktree/Cargo.toml").toBeTruthy();
+    expect(waylodeDep).toMatch(/default-features\s*=\s*false/);
+    expect(waylodeDep).not.toMatch(/features\s*=\s*\[[^\]]*"gui"/);
+    expect(worktreeCargo).not.toMatch(/^\s*default\s*=\s*\[[^\]]*"gui"/m);
+  });
+
+  it("carries no Tauri, wry, or tao GUI patch blocks", () => {
+    expect(worktreeCargo).not.toContain('tauri-apps/tauri');
+    expect(worktreeCargo).not.toMatch(/^\s*(?:tauri|wry|tao|muda|libappindicator-sys)\s*=/m);
+  });
+});
+

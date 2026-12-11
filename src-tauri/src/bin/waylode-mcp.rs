@@ -1117,10 +1117,17 @@ Stdout carries only the answer; warnings go to stderr. A terminal tool
 self-contained call (exec with keep_open=false, open_file) is useful there.
 
 OPTIONS:
+    --profile <name> Filter tools/list to a named profile: core, worktree,
+                     review, or full (default: full; overrides
+                     WAYLODE_MCP_PROFILE)
     -h, --help       Print this message
     -V, --version    Print the version
 
 ENVIRONMENT:
+    WAYLODE_MCP_PROFILE               Tool profile for tools/list: core,
+                                      worktree, review, or full (default: full;
+                                      waylode://server/manifest always carries
+                                      the full catalog).
     WAYLODE_MCP_CALL_TIMEOUT_MS       Per-request deadline in ms (default 60000,
                                       at most 600000; zero or junk = default),
                                       and the default --timeout-ms of call/read
@@ -1238,6 +1245,32 @@ fn utf8_arguments(
 /// after the process is set up as the server would be: logging, descriptor
 /// headroom and the signal handlers that take a tool's `git` children down
 /// with it when the caller's own timeout kills this process.
+/// Extracts a leading `--profile <name>` or `--profile=<name>` flag before
+/// dispatching to serve or a one-shot command.
+fn strip_profile_flag(args: &[String]) -> Result<(Option<mcp::ToolProfile>, Vec<String>), String> {
+    let Some(first) = args.first().map(String::as_str) else {
+        return Ok((None, Vec::new()));
+    };
+    if first == "--profile" {
+        let Some(raw) = args.get(1) else {
+            return Err(
+                "`--profile` requires a profile name: core, worktree, review, or full".into(),
+            );
+        };
+        let profile = mcp::ToolProfile::parse(raw).ok_or_else(|| {
+            format!("unknown profile {raw:?}; expected one of: core, worktree, review, full")
+        })?;
+        return Ok((Some(profile), args[2..].to_vec()));
+    }
+    if let Some(raw) = first.strip_prefix("--profile=") {
+        let profile = mcp::ToolProfile::parse(raw).ok_or_else(|| {
+            format!("unknown profile {raw:?}; expected one of: core, worktree, review, full")
+        })?;
+        return Ok((Some(profile), args[1..].to_vec()));
+    }
+    Ok((None, args.to_vec()))
+}
+
 fn answer_command_line() -> Option<Vec<String>> {
     use std::io::Write;
     // Not `std::env::args()`, which panics on a non-Unicode argument (a Latin-1 directory
@@ -1252,7 +1285,17 @@ fn answer_command_line() -> Option<Vec<String>> {
             std::process::exit(2);
         }
     };
-    let text = match invocation(&args) {
+    let (profile, rest) = match strip_profile_flag(&args) {
+        Ok(parsed) => parsed,
+        Err(why) => {
+            eprintln!("waylode-mcp: {why} (see --help)");
+            std::process::exit(2);
+        }
+    };
+    if let Some(profile) = profile {
+        mcp::set_cli_profile(Some(profile));
+    }
+    let text = match invocation(&rest) {
         Invocation::Serve => return None,
         Invocation::Command(args) => return Some(args),
         Invocation::Help => usage(waylode_lib::agent_env::running_under_current().is_some()),
@@ -2639,6 +2682,25 @@ mod cli_tests {
             Invocation::Unknown("serve".into())
         );
         assert_eq!(invocation(&[]), Invocation::Serve);
+    }
+
+    #[test]
+    fn strip_profile_flag_accepts_named_profiles_and_rejects_unknown() {
+        let (p, rest) = strip_profile_flag(&args(&["--profile", "core"])).unwrap();
+        assert_eq!(p, Some(mcp::ToolProfile::Core));
+        assert!(rest.is_empty());
+
+        let (p, rest) = strip_profile_flag(&args(&["--profile=review", "tools"])).unwrap();
+        assert_eq!(p, Some(mcp::ToolProfile::Review));
+        assert_eq!(rest, args(&["tools"]));
+
+        let (p, rest) = strip_profile_flag(&args(&["tools"])).unwrap();
+        assert_eq!(p, None);
+        assert_eq!(rest, args(&["tools"]));
+
+        assert!(strip_profile_flag(&args(&["--profile"])).is_err());
+        assert!(strip_profile_flag(&args(&["--profile", "bogus"])).is_err());
+        assert!(strip_profile_flag(&args(&["--profile=bogus"])).is_err());
     }
 
     #[test]

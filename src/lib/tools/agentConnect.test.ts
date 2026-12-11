@@ -202,6 +202,31 @@ describe("plan wording", () => {
     expect(text).toContain("claude mcp add x");
     expect(text).not.toContain("Link hook");
   });
+
+  it("includes install_skills actions in pending connect state and confirmation text", () => {
+    const skillAction = action({
+      id: "skills:vscode",
+      kind: "install_skills",
+      agent: "vscode",
+      title: "Install Waylode router skill for VS Code",
+      target: "/Users/me/.vscode/skills/waylode-router/SKILL.md",
+      state: "todo",
+    });
+    const skillPlan = plan({ actions: [skillAction] });
+    expect(canConnect(skillPlan)).toBe(true);
+    expect(connectSummary(skillPlan)).toContain("1 change to make");
+    const confirm = connectConfirmText(skillPlan);
+    expect(confirm).toContain("Install Waylode router skill for VS Code");
+    expect(confirm).toContain("/Users/me/.vscode/skills/waylode-router/SKILL.md");
+    expect(confirm).toContain(".waylode-managed");
+  });
+
+  it("lists expanded IDE hosts in the setup prompt", () => {
+    const text = buildSetupPrompt(plan());
+    for (const host of ["VS Code", "Windsurf", "Zed", "JetBrains", "Cline / Roo"]) {
+      expect(text).toContain(host);
+    }
+  });
 });
 
 describe("connect UI wiring", () => {

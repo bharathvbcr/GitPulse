@@ -15,6 +15,7 @@ mod adv_w3l2_tests;
 mod adv_w4b_tests;
 mod agent_connect;
 pub mod agent_env;
+mod agent_hosts;
 mod agent_mailbox;
 pub mod ai;
 pub mod alerts;

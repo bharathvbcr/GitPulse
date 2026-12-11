@@ -221,3 +221,60 @@ fn an_unknown_alias_is_a_protocol_error_that_names_what_was_sent() {
     let message = got["error"]["message"].as_str().unwrap_or_default();
     assert!(message.contains("gitpulse_no_such_tool"), "{message}");
 }
+
+#[test]
+fn core_profile_filters_tools_list_while_manifest_keeps_full_catalog() {
+    let serial = crate::test_support::env::env_serial();
+    let _guard = crate::test_support::env::bind_env(&serial)
+        .remove(EXPOSE_LEGACY_ENV)
+        .remove(LEGACY_EXPOSE_LEGACY_ENV)
+        .remove(NO_DEVMAP_ENV)
+        .remove(LEGACY_NO_DEVMAP_ENV)
+        .set(PROFILE_ENV, "core");
+
+    let core_names = listed();
+    assert!(
+        core_names.len() < 30,
+        "core profile should be lean, got {}",
+        core_names.len()
+    );
+    assert!(core_names.contains(&"waylode_insights".to_string()));
+    assert!(core_names.contains(&"waylode_collision_risk".to_string()));
+    assert!(!core_names.contains(&"waylode_terminal_spawn".to_string()));
+    assert!(!core_names.contains(&"waylode_awake_session".to_string()));
+
+    let manifest_contents = resources::read("waylode://server/manifest").expect("manifest reads");
+    let manifest: Value =
+        serde_json::from_str(manifest_contents[0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(manifest["profile"], "core");
+    let manifest_tools = manifest["tools"].as_array().unwrap();
+    assert_eq!(
+        manifest_tools.len(),
+        74 + devmap_parity::TOOL_NAMES.len(),
+        "waylode://server/manifest must keep full catalog for discovery"
+    );
+}
+
+#[test]
+fn worktree_and_review_profiles_are_strict_subsets_of_full() {
+    let serial = crate::test_support::env::env_serial();
+    let _guard = crate::test_support::env::bind_env(&serial)
+        .remove(EXPOSE_LEGACY_ENV)
+        .remove(LEGACY_EXPOSE_LEGACY_ENV)
+        .remove(NO_DEVMAP_ENV)
+        .remove(LEGACY_NO_DEVMAP_ENV)
+        .remove(PROFILE_ENV)
+        .remove(LEGACY_PROFILE_ENV);
+
+    let full_count = tools_for_profile(ToolProfile::Full).len();
+    let core_count = tools_for_profile(ToolProfile::Core).len();
+    let worktree = tools_for_profile(ToolProfile::Worktree);
+    let review = tools_for_profile(ToolProfile::Review);
+
+    assert!(core_count < worktree.len() && worktree.len() < full_count);
+    assert!(core_count < review.len() && review.len() < full_count);
+    assert!(worktree
+        .iter()
+        .any(|t| t["name"] == "waylode_worktree_create"));
+    assert!(review.iter().any(|t| t["name"] == "waylode_ledger_events"));
+}

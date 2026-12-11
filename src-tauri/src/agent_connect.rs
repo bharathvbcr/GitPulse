@@ -22,8 +22,10 @@
 //! through the repository-trust guard. Every child is bounded with
 //! [`process::run_bounded_capped`], as the tool installer's probes are.
 
+use crate::agent_hosts::{host_by_key, HostConfigFormat, HostDescriptor, HOSTS};
 use crate::devmap::{host_cli_program, probe_host_clis_with, IntegrationHost};
 use crate::engine::process;
+use crate::mcp::ToolProfile;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -34,6 +36,13 @@ pub const SERVER_NAME: &str = "waylode";
 /// Legacy server name from earlier GitPulse installs, detected and cleaned on connect.
 pub const LEGACY_SERVER_NAME: &str = "gitpulse";
 
+/// Compact router skill directory name installed into IDE hosts' managed skills directory.
+pub const ROUTER_SKILL_NAME: &str = "waylode-router";
+const ROUTER_SKILL_BODY: &str =
+    include_str!("../../plugins/waylode/skills/waylode-router/SKILL.md");
+const ROUTER_PRODUCER_MARKER_BODY: &str =
+    "managed_by=waylode\nschema=agent-plugins-1.0.0\nskill=waylode-router\n";
+
 const CLI_DEADLINE: Duration = Duration::from_secs(30);
 const CLI_OUTPUT_CAP: usize = 64 * 1024;
 const MESSAGE_CAP: usize = 600;
@@ -43,6 +52,7 @@ const MESSAGE_CAP: usize = 600;
 pub enum ConnectActionKind {
     Link,
     Register,
+    InstallSkills,
 }
 
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,18 +180,16 @@ pub struct ConnectEnv<'a> {
 
 type Agent = IntegrationHost;
 
-const AGENTS: [Agent; 4] = [
-    IntegrationHost::Claude,
-    IntegrationHost::Codex,
-    IntegrationHost::Antigravity,
-    IntegrationHost::Cursor,
-];
-
 trait AgentCliExt {
     fn key(self) -> &'static str;
     fn get_args_for(self, server_name: &str) -> Vec<String>;
     fn add_args(self, command: &str) -> Vec<String>;
-    fn add_args_with_env(self, command: &str, suppress_devmap: bool) -> Vec<String>;
+    fn add_args_with_env(
+        self,
+        command: &str,
+        suppress_devmap: bool,
+        profile: Option<ToolProfile>,
+    ) -> Vec<String>;
     fn remove_args_for(self, server_name: &str, scope: Option<&str>) -> Vec<String>;
     fn remove_line_for(self, server_name: &str, scope: Option<&str>) -> String;
     fn remove_line(self, scope: Option<&str>) -> String;
@@ -210,33 +218,35 @@ impl AgentCliExt for IntegrationHost {
     /// Claude is registered at user scope so it applies in every project;
     /// Codex and Antigravity register at user config without a scope flag.
     fn add_args(self, command: &str) -> Vec<String> {
-        self.add_args_with_env(command, false)
+        self.add_args_with_env(command, false, None)
     }
-    fn add_args_with_env(self, command: &str, suppress_devmap: bool) -> Vec<String> {
+    fn add_args_with_env(
+        self,
+        command: &str,
+        suppress_devmap: bool,
+        profile: Option<ToolProfile>,
+    ) -> Vec<String> {
         let mut args: Vec<String> = vec!["mcp".into(), "add".into()];
         if matches!(self, IntegrationHost::Claude) {
             args.extend(["--scope".into(), "user".into()]);
         }
         args.push(SERVER_NAME.into());
-        if suppress_devmap {
-            match self {
-                IntegrationHost::Claude => {
-                    args.extend(["-e".into(), "WAYLODE_MCP_NO_DEVMAP=1".into()]);
-                }
-                IntegrationHost::Codex => {
-                    args.extend(["--env".into(), "WAYLODE_MCP_NO_DEVMAP=1".into()]);
-                }
-                IntegrationHost::Cursor => {
-                    // Cursor has no CLI `mcp add`; its `~/.cursor/mcp.json` entry
-                    // uses `"env": { "WAYLODE_MCP_NO_DEVMAP": "1" }`. Keeping this
-                    // non-empty ensures any caller inspecting Cursor's command
-                    // descriptor sees the deduplication env var.
-                    args.extend(["--env".into(), "WAYLODE_MCP_NO_DEVMAP=1".into()]);
-                }
-                // No confirmed `agy mcp add` env flag: Antigravity's JSON
-                // configs get the variable from the dedup pass and the JSON
-                // writer instead (`inspect_antigravity_mcp`, `apply_register`).
-                IntegrationHost::Antigravity => {}
+        let env_flag = match self {
+            IntegrationHost::Claude => Some("-e"),
+            IntegrationHost::Codex | IntegrationHost::Cursor => Some("--env"),
+            // No confirmed `agy mcp add` env flag: Antigravity's JSON
+            // configs get env variables from the dedup pass and JSON writer.
+            IntegrationHost::Antigravity => None,
+        };
+        if let Some(flag) = env_flag {
+            if let Some(profile) = profile.filter(|p| *p != ToolProfile::Full) {
+                args.extend([
+                    flag.into(),
+                    format!("{}={}", crate::mcp::PROFILE_ENV, profile.as_str()),
+                ]);
+            }
+            if suppress_devmap {
+                args.extend([flag.into(), "WAYLODE_MCP_NO_DEVMAP=1".into()]);
             }
         }
         args.extend(["--".into(), command.into()]);
@@ -694,21 +704,36 @@ fn json_server_has_no_devmap_env(server: &serde_json::Value) -> bool {
         == Some("1")
 }
 
-fn read_mcp_json_root(path: &Path) -> Result<Option<serde_json::Value>, String> {
+fn json_server_has_profile_env(server: &serde_json::Value, profile: ToolProfile) -> bool {
+    if profile == ToolProfile::Full {
+        return true;
+    }
+    server
+        .get("env")
+        .and_then(|e| e.as_object())
+        .and_then(|e| e.get(crate::mcp::PROFILE_ENV))
+        .and_then(|v| v.as_str())
+        == Some(profile.as_str())
+}
+
+fn read_mcp_json_root_for(
+    path: &Path,
+    container_key: &str,
+) -> Result<Option<serde_json::Value>, String> {
     match std::fs::read_to_string(path) {
         Ok(raw) => {
             if raw.trim().is_empty() {
-                return Ok(Some(serde_json::json!({ "mcpServers": {} })));
+                return Ok(Some(serde_json::json!({ container_key: {} })));
             }
             let val: serde_json::Value = serde_json::from_str(&raw)
                 .map_err(|e| format!("{} is not valid JSON: {e}", path.display()))?;
             if !val.is_object() {
                 return Err(format!("{} must be a JSON object", path.display()));
             }
-            if let Some(servers) = val.get("mcpServers") {
+            if let Some(servers) = val.get(container_key) {
                 if !servers.is_object() {
                     return Err(format!(
-                        "{}: `mcpServers` must be a JSON object",
+                        "{}: `{container_key}` must be a JSON object",
                         path.display()
                     ));
                 }
@@ -720,6 +745,10 @@ fn read_mcp_json_root(path: &Path) -> Result<Option<serde_json::Value>, String> 
     }
 }
 
+fn read_mcp_json_root(path: &Path) -> Result<Option<serde_json::Value>, String> {
+    read_mcp_json_root_for(path, "mcpServers")
+}
+
 /// Writes through [`write_json_atomic`], so a symlinked parent is refused like
 /// every other MCP config this module writes.
 fn write_mcp_json_root(path: &Path, root: &serde_json::Value) -> Result<(), String> {
@@ -729,22 +758,35 @@ fn write_mcp_json_root(path: &Path, root: &serde_json::Value) -> Result<(), Stri
     write_json_atomic(path, obj)
 }
 
-/// The `mcpServers` object of an MCP JSON config, or `None` when the file is
-/// missing, unreadable or malformed (the register path reports those).
-fn json_file_servers(path: &Path) -> Option<serde_json::Map<String, serde_json::Value>> {
-    read_mcp_json_root(path)
+/// The named server container object of an MCP JSON config, or `None` when the
+/// file is missing, unreadable or malformed (the register path reports those).
+fn json_file_servers_in(
+    path: &Path,
+    container_key: &str,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    read_mcp_json_root_for(path, container_key)
         .ok()
         .flatten()
-        .and_then(|root| root.get("mcpServers").and_then(|s| s.as_object()).cloned())
+        .and_then(|root| root.get(container_key).and_then(|s| s.as_object()).cloned())
+}
+
+fn json_file_servers(path: &Path) -> Option<serde_json::Map<String, serde_json::Value>> {
+    json_file_servers_in(path, "mcpServers")
+}
+
+/// Whether standalone devmap mcp is co-installed for a JSON-configured host:
+/// a local devmap binary, or a devmap server in its MCP config file.
+fn json_host_has_devmap(env: &ConnectEnv, config_path: &Path, container_key: &str) -> bool {
+    has_local_devmap_binary(env)
+        || json_file_servers_in(config_path, container_key)
+            .as_ref()
+            .is_some_and(json_servers_have_devmap)
 }
 
 /// Whether standalone devmap mcp is co-installed for Cursor: a local devmap
 /// binary, or a devmap server in `~/.cursor/mcp.json`.
 fn cursor_has_devmap(env: &ConnectEnv, cursor_mcp: &Path) -> bool {
-    has_local_devmap_binary(env)
-        || json_file_servers(cursor_mcp)
-            .as_ref()
-            .is_some_and(json_servers_have_devmap)
+    json_host_has_devmap(env, cursor_mcp, "mcpServers")
 }
 
 /// Antigravity's MCP configs that can carry a `waylode` server: the global
@@ -1008,8 +1050,9 @@ fn is_legacy_mcp_command(command: &str) -> bool {
     )
 }
 
-fn inspect_mcp_servers_json(
+fn inspect_mcp_servers_json_in(
     path: &Path,
+    container_key: &str,
     server_name: &str,
     expected_command: &str,
 ) -> Registration {
@@ -1038,12 +1081,12 @@ fn inspect_mcp_servers_json(
     else {
         return Registration::Unknown(format!("{} is not a JSON object", path.display()));
     };
-    let Some(servers_val) = root.get("mcpServers") else {
+    let Some(servers_val) = root.get(container_key) else {
         return Registration::Absent;
     };
     let Some(servers) = servers_val.as_object() else {
         return Registration::Unknown(format!(
-            "{} has a non-object `mcpServers` field",
+            "{} has a non-object `{container_key}` field",
             path.display()
         ));
     };
@@ -1064,6 +1107,14 @@ fn inspect_mcp_servers_json(
             scope: None,
         }
     }
+}
+
+fn inspect_mcp_servers_json(
+    path: &Path,
+    server_name: &str,
+    expected_command: &str,
+) -> Registration {
+    inspect_mcp_servers_json_in(path, "mcpServers", server_name, expected_command)
 }
 
 fn ensure_non_symlink_parent(path: &Path) -> Result<(), String> {
@@ -1138,32 +1189,34 @@ fn write_json_atomic(
     })
 }
 
-/// Writes `server_name` → `command` into an MCP JSON config. With `no_devmap`
-/// the entry also gets `WAYLODE_MCP_NO_DEVMAP=1`, merged into the env the
-/// existing entry had, because standalone devmap mcp is co-installed and
-/// Waylode's own devmap_* tools would duplicate it.
-fn upsert_mcp_server_in_json(
+/// Writes `server_name` → `command` into an MCP JSON config under
+/// `container_key` (`mcpServers`, `servers`, or `context_servers`). Merges
+/// `WAYLODE_MCP_PROFILE` (when non-`full`) and `WAYLODE_MCP_NO_DEVMAP=1`
+/// (when `no_devmap` is set) into any existing `env` map.
+fn upsert_mcp_server_in_json_for(
     path: &Path,
+    container_key: &str,
     server_name: &str,
     command: &str,
     include_stdio_type: bool,
     no_devmap: bool,
+    profile: Option<ToolProfile>,
 ) -> Result<(), String> {
     let mut root = read_json_object_for_write(path)?;
-    let servers = match root.get_mut("mcpServers") {
+    let servers = match root.get_mut(container_key) {
         Some(serde_json::Value::Object(map)) => map,
         Some(_) => {
             return Err(format!(
-                "{} has a non-object `mcpServers` field",
+                "{} has a non-object `{container_key}` field",
                 path.display()
             ));
         }
         None => {
             root.insert(
-                "mcpServers".into(),
+                container_key.into(),
                 serde_json::Value::Object(serde_json::Map::new()),
             );
-            root.get_mut("mcpServers")
+            root.get_mut(container_key)
                 .and_then(|v| v.as_object_mut())
                 .expect("inserted object")
         }
@@ -1178,29 +1231,255 @@ fn upsert_mcp_server_in_json(
             "command": command
         })
     };
+    let profile_val = profile
+        .filter(|p| *p != ToolProfile::Full)
+        .map(ToolProfile::as_str);
+    let mut env_vars = servers
+        .get(server_name)
+        .and_then(|e| e.get("env"))
+        .and_then(|e| e.as_object())
+        .cloned()
+        .unwrap_or_default();
+    if let Some(p) = profile_val {
+        env_vars.insert(crate::mcp::PROFILE_ENV.into(), serde_json::json!(p));
+    }
     if no_devmap {
-        let mut env_vars = servers
-            .get(server_name)
-            .and_then(|e| e.get("env"))
-            .and_then(|e| e.as_object())
-            .cloned()
-            .unwrap_or_default();
         env_vars.insert("WAYLODE_MCP_NO_DEVMAP".into(), serde_json::json!("1"));
+    }
+    if !env_vars.is_empty() {
         entry["env"] = serde_json::Value::Object(env_vars);
     }
     servers.insert(server_name.to_string(), entry);
     write_json_atomic(path, &root)
 }
 
-fn remove_mcp_server_from_json(path: &Path, server_name: &str) -> Result<(), String> {
+fn upsert_mcp_server_in_json(
+    path: &Path,
+    server_name: &str,
+    command: &str,
+    include_stdio_type: bool,
+    no_devmap: bool,
+    profile: Option<ToolProfile>,
+) -> Result<(), String> {
+    upsert_mcp_server_in_json_for(
+        path,
+        "mcpServers",
+        server_name,
+        command,
+        include_stdio_type,
+        no_devmap,
+        profile,
+    )
+}
+
+fn remove_mcp_server_from_json_in(
+    path: &Path,
+    container_key: &str,
+    server_name: &str,
+) -> Result<(), String> {
     let mut root = read_json_object_for_write(path)?;
-    let Some(servers) = root.get_mut("mcpServers").and_then(|v| v.as_object_mut()) else {
+    let Some(servers) = root.get_mut(container_key).and_then(|v| v.as_object_mut()) else {
         return Ok(());
     };
     if servers.remove(server_name).is_none() {
         return Ok(());
     }
     write_json_atomic(path, &root)
+}
+
+fn remove_mcp_server_from_json(path: &Path, server_name: &str) -> Result<(), String> {
+    remove_mcp_server_from_json_in(path, "mcpServers", server_name)
+}
+
+fn write_text_atomic(path: &Path, content: &str) -> Result<(), String> {
+    ensure_non_symlink_parent(path)?;
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!(
+                "refusing to overwrite non-regular entry at {}",
+                path.display()
+            ));
+        }
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("SKILL.md");
+    let tmp = parent.join(format!(".{file_name}.waylode-tmp-{}", std::process::id()));
+    std::fs::write(&tmp, content.as_bytes())
+        .map_err(|e| format!("could not write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("could not replace {}: {e}", path.display())
+    })
+}
+
+fn has_symlink_ancestor(path: &Path) -> Result<Option<PathBuf>, String> {
+    let mut cursor = path.parent();
+    while let Some(dir) = cursor.filter(|p| !p.as_os_str().is_empty()) {
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Ok(Some(dir.to_path_buf()));
+                }
+                if !meta.is_dir() {
+                    return Err(format!("{} is not a directory", dir.display()));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("could not inspect {}: {e}", dir.display())),
+        }
+        cursor = dir.parent();
+    }
+    Ok(None)
+}
+
+/// Inspects `<skills_dir>/waylode-router` without modifying disk.
+///
+/// Directories lacking `.waylode-managed` or containing symlinks are reported
+/// [`ConnectActionState::Blocked`] so user-authored skills are never overwritten.
+fn inspect_router_skill(host: &HostDescriptor, skills_dir: &Path) -> ConnectAction {
+    let target_dir = skills_dir.join(ROUTER_SKILL_NAME);
+    let marker_path = target_dir.join(crate::workbench::agy_plugin::PRODUCER_MARKER);
+    let skill_path = target_dir.join("SKILL.md");
+
+    let (state, detail) = match has_symlink_ancestor(&target_dir) {
+        Err(why) => (ConnectActionState::Blocked, format!("Left alone: {why}")),
+        Ok(Some(link)) => (
+            ConnectActionState::Blocked,
+            format!(
+                "Left alone: refusing to write under symlinked directory {}.",
+                link.display()
+            ),
+        ),
+        Ok(None) => match std::fs::symlink_metadata(&target_dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
+                ConnectActionState::Todo,
+                format!(
+                    "Installs the compact `{ROUTER_SKILL_NAME}` router skill (< 4 KB) into {} with `{}`.",
+                    target_dir.display(),
+                    crate::workbench::agy_plugin::PRODUCER_MARKER
+                ),
+            ),
+            Err(e) => (
+                ConnectActionState::Blocked,
+                format!("Could not inspect {}: {e}", target_dir.display()),
+            ),
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    (
+                        ConnectActionState::Blocked,
+                        format!(
+                            "Left alone: {} is a symlink or non-directory.",
+                            target_dir.display()
+                        ),
+                    )
+                } else {
+                    let marker_ok = std::fs::symlink_metadata(&marker_path)
+                        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file());
+                    if !marker_ok {
+                        (
+                            ConnectActionState::Blocked,
+                            format!(
+                                "Left alone: {} exists without `{}`; Waylode never overwrites unmanaged skill directories.",
+                                target_dir.display(),
+                                crate::workbench::agy_plugin::PRODUCER_MARKER
+                            ),
+                        )
+                    } else {
+                        match std::fs::symlink_metadata(&skill_path) {
+                            Ok(m) if m.file_type().is_symlink() || !m.is_file() => (
+                                ConnectActionState::Blocked,
+                                format!("Left alone: {} is a symlink or non-regular file.", skill_path.display()),
+                            ),
+                            Ok(_) => match std::fs::read_to_string(&skill_path) {
+                                Ok(existing) if existing == ROUTER_SKILL_BODY => (
+                                    ConnectActionState::Done,
+                                    format!(
+                                        "Managed `{ROUTER_SKILL_NAME}` skill is up to date in {}.",
+                                        target_dir.display()
+                                    ),
+                                ),
+                                Ok(_) => (
+                                    ConnectActionState::Todo,
+                                    format!(
+                                        "Updates managed `{ROUTER_SKILL_NAME}` skill in {}.",
+                                        target_dir.display()
+                                    ),
+                                ),
+                                Err(e) => (
+                                    ConnectActionState::Blocked,
+                                    format!("Could not read {}: {e}", skill_path.display()),
+                                ),
+                            },
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
+                                ConnectActionState::Todo,
+                                format!(
+                                    "Installs missing `{ROUTER_SKILL_NAME}` SKILL.md into {}.",
+                                    target_dir.display()
+                                ),
+                            ),
+                            Err(e) => (
+                                ConnectActionState::Blocked,
+                                format!("Could not inspect {}: {e}", skill_path.display()),
+                            ),
+                        }
+                    }
+                }
+            }
+        },
+    };
+
+    ConnectAction {
+        id: format!("skills:{}", host.key),
+        kind: ConnectActionKind::InstallSkills,
+        agent: Some(host.key.to_string()),
+        title: format!("Install router skill for {}", host.label),
+        target: skill_path.to_string_lossy().into_owned(),
+        state,
+        detail,
+        commands: Vec::new(),
+    }
+}
+
+fn apply_install_skills(env: &ConnectEnv, action: &ConnectAction) -> Result<(), String> {
+    let key = action.agent.as_deref().unwrap_or_default();
+    let host = host_by_key(key).ok_or_else(|| format!("unknown host {key}"))?;
+    let skills_dir = host
+        .skills_dir(&env.home)
+        .ok_or_else(|| format!("{} has no managed skills directory", host.label))?;
+    let target_dir = skills_dir.join(ROUTER_SKILL_NAME);
+    let marker_path = target_dir.join(crate::workbench::agy_plugin::PRODUCER_MARKER);
+    let skill_path = target_dir.join("SKILL.md");
+
+    ensure_non_symlink_parent(&target_dir)?;
+    match std::fs::symlink_metadata(&target_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir(&target_dir)
+                .map_err(|err| format!("could not create {}: {err}", target_dir.display()))?;
+        }
+        Err(e) => return Err(format!("could not inspect {}: {e}", target_dir.display())),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "refusing to write into non-directory or symlink {}",
+                    target_dir.display()
+                ));
+            }
+            let marker_ok = std::fs::symlink_metadata(&marker_path)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file());
+            if !marker_ok {
+                return Err(format!(
+                    "refusing to overwrite unmanaged skill directory {} (missing {})",
+                    target_dir.display(),
+                    crate::workbench::agy_plugin::PRODUCER_MARKER
+                ));
+            }
+        }
+    }
+    write_text_atomic(&marker_path, ROUTER_PRODUCER_MARKER_BODY)?;
+    write_text_atomic(&skill_path, ROUTER_SKILL_BODY)
 }
 
 /// Parses one row of `agy mcp list` (`NAME  TYPE  STATUS  COMMAND/URL`).
@@ -1663,22 +1942,29 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
     if let Ok(mcp) = &env.mcp {
         let command = mcp.to_string_lossy().into_owned();
         let cli_statuses = probe_host_clis_with(env.find_tool);
-        let mut devmap_checks: Vec<(Agent, String, Option<Vec<serde_json::Value>>)> = Vec::new();
-        for agent in AGENTS {
-            match agent {
-                IntegrationHost::Claude | IntegrationHost::Codex => {
+        let mut devmap_checks: Vec<(Agent, String, Option<Vec<serde_json::Value>>, ToolProfile)> =
+            Vec::new();
+        for host in HOSTS {
+            match host.integration_host {
+                Some(agent @ (IntegrationHost::Claude | IntegrationHost::Codex)) => {
                     plan.agent_commands.push(AgentCommand {
-                        agent: agent.key().to_string(),
-                        label: agent.label().to_string(),
-                        add: shell_words(agent.cli_program(), &agent.add_args(&command)),
+                        agent: host.key.to_string(),
+                        label: host.label.to_string(),
+                        add: shell_words(
+                            agent.cli_program(),
+                            &agent.add_args_with_env(&command, false, Some(host.default_profile)),
+                        ),
                         verify: format!("{} mcp list", agent.cli_program()),
                     });
                     let Some(program) = host_cli_program(&cli_statuses, agent).map(str::to_string)
                     else {
                         continue;
                     };
-                    plan.agents_found.push(agent.key().to_string());
-                    let add_line = shell_words(agent.cli_program(), &agent.add_args(&command));
+                    plan.agents_found.push(host.key.to_string());
+                    let add_line = shell_words(
+                        agent.cli_program(),
+                        &agent.add_args_with_env(&command, false, Some(host.default_profile)),
+                    );
                     let registered =
                         registration_for(agent, SERVER_NAME, &program, env.runner, &command);
                     // The plugin list is read once: it answers both whether a plugin
@@ -1695,8 +1981,13 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                         },
                         _ => PluginServer::None,
                     };
-                    devmap_checks.push((agent, program.clone(), claude_plugins));
-                    let label = agent.label();
+                    devmap_checks.push((
+                        agent,
+                        program.clone(),
+                        claude_plugins,
+                        host.default_profile,
+                    ));
+                    let label = host.label;
                     let (state, mut detail, commands) = match (registered, plugin) {
                         (Registration::Unknown(why), _) => (
                             ConnectActionState::Blocked,
@@ -1812,10 +2103,10 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                         detail.push_str(CLAUDE_PROFILE_NOTE);
                     }
                     plan.actions.push(ConnectAction {
-                        id: format!("register:{}", agent.key()),
+                        id: format!("register:{}", host.key),
                         kind: ConnectActionKind::Register,
-                        agent: Some(agent.key().to_string()),
-                        title: format!("Register with {}", agent.label()),
+                        agent: Some(host.key.to_string()),
+                        title: format!("Register with {}", host.label),
                         target: add_line,
                         state,
                         detail,
@@ -1827,12 +2118,12 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                         Registration::Current { scope } => {
                             let remove_cmd = agent.remove_line_for(LEGACY_SERVER_NAME, scope);
                             plan.actions.push(ConnectAction {
-                                id: format!("cleanup-legacy:{}", agent.key()),
+                                id: format!("cleanup-legacy:{}", host.key),
                                 kind: ConnectActionKind::Register,
-                                agent: Some(agent.key().to_string()),
+                                agent: Some(host.key.to_string()),
                                 title: format!(
                                     "Remove legacy '{LEGACY_SERVER_NAME}' server from {}",
-                                    agent.label()
+                                    host.label
                                 ),
                                 target: remove_cmd,
                                 state: ConnectActionState::Todo,
@@ -1850,12 +2141,12 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                             let remove_cmd = agent.remove_line_for(LEGACY_SERVER_NAME, scope);
                             if is_legacy_mcp_command(&found) {
                                 plan.actions.push(ConnectAction {
-                                    id: format!("cleanup-legacy:{}", agent.key()),
+                                    id: format!("cleanup-legacy:{}", host.key),
                                     kind: ConnectActionKind::Register,
-                                    agent: Some(agent.key().to_string()),
+                                    agent: Some(host.key.to_string()),
                                     title: format!(
                                         "Remove legacy '{LEGACY_SERVER_NAME}' server from {}",
-                                        agent.label()
+                                        host.label
                                     ),
                                     target: remove_cmd,
                                     state: ConnectActionState::Todo,
@@ -1867,12 +2158,12 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                                 });
                             } else {
                                 plan.actions.push(ConnectAction {
-                                    id: format!("cleanup-legacy:{}", agent.key()),
+                                    id: format!("cleanup-legacy:{}", host.key),
                                     kind: ConnectActionKind::Register,
-                                    agent: Some(agent.key().to_string()),
+                                    agent: Some(host.key.to_string()),
                                     title: format!(
                                         "Remove legacy '{LEGACY_SERVER_NAME}' server from {}",
-                                        agent.label()
+                                        host.label
                                     ),
                                     target: remove_cmd.clone(),
                                     state: ConnectActionState::Blocked,
@@ -1887,11 +2178,11 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                         Registration::Absent | Registration::Unknown(_) => {}
                     }
                 }
-                IntegrationHost::Antigravity => {
+                Some(agent @ IntegrationHost::Antigravity) => {
                     let add_line = shell_words(agent.cli_program(), &agent.add_args(&command));
                     plan.agent_commands.push(AgentCommand {
-                        agent: agent.key().to_string(),
-                        label: agent.label().to_string(),
+                        agent: host.key.to_string(),
+                        label: host.label.to_string(),
                         add: add_line.clone(),
                         verify: format!("{} mcp list", agent.cli_program()),
                     });
@@ -1914,7 +2205,7 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                     if !agy_present {
                         continue;
                     }
-                    plan.agents_found.push(agent.key().to_string());
+                    plan.agents_found.push(host.key.to_string());
                     let cfg_dir = match gemini_config {
                         Ok(dir) => dir,
                         Err(why) => {
@@ -2107,19 +2398,19 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                         Registration::Absent | Registration::Unknown(_) => {}
                     }
                 }
-                IntegrationHost::Cursor => {
+                Some(agent @ IntegrationHost::Cursor) => {
                     plan.agent_commands.push(AgentCommand {
-                        agent: "cursor".into(),
-                        label: "Cursor".into(),
+                        agent: host.key.to_string(),
+                        label: host.label.to_string(),
                         add: devmap_integrate_shell_line("cursor", &command, true),
                         verify: devmap_integrate_shell_line("cursor", &command, false),
                     });
                     let cursor_program = host_cli_program(&cli_statuses, agent);
                     let cursor_dir = env.home.join(".cursor");
-                    if cursor_program.is_none() && !cursor_dir.is_dir() {
+                    if cursor_program.is_none() && !host.is_detected_on_disk(&env.home) {
                         continue;
                     }
-                    plan.agents_found.push("cursor".into());
+                    plan.agents_found.push(host.key.to_string());
                     let cursor_mcp_path = cursor_dir.join("mcp.json");
                     let (plugin, legacy_plugin_action) = cursor_local_plugin_state(&cursor_dir);
                     let registered =
@@ -2127,11 +2418,16 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                     // Co-installed standalone devmap mcp: the entry carries
                     // WAYLODE_MCP_NO_DEVMAP=1 so Cursor sees one set of devmap_* tools.
                     let cursor_no_devmap = cursor_has_devmap(env, &cursor_mcp_path);
-                    let cursor_env_missing = cursor_no_devmap
-                        && !json_file_servers(&cursor_mcp_path)
+                    let existing_entry =
+                        json_file_servers(&cursor_mcp_path).and_then(|mut s| s.remove(SERVER_NAME));
+                    let cursor_devmap_missing = cursor_no_devmap
+                        && !existing_entry
                             .as_ref()
-                            .and_then(|s| s.get(SERVER_NAME))
                             .is_some_and(json_server_has_no_devmap_env);
+                    let cursor_profile_missing = !existing_entry
+                        .as_ref()
+                        .is_some_and(|e| json_server_has_profile_env(e, host.default_profile));
+                    let plugin_provided = matches!(plugin, PluginServer::Provided(_));
                     let (state, detail, commands) = match (registered, plugin) {
                         (Registration::Unknown(why), _) => (
                             ConnectActionState::Blocked,
@@ -2164,24 +2460,34 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                             ConnectActionState::Todo,
                             if cursor_no_devmap {
                                 format!(
-                                    "Registers `{SERVER_NAME}` in {} with WAYLODE_MCP_NO_DEVMAP=1 \
-                                     because co-installed devmap mcp was detected.",
-                                    cursor_mcp_path.display()
+                                    "Registers `{SERVER_NAME}` in {} with WAYLODE_MCP_PROFILE={} \
+                                     and WAYLODE_MCP_NO_DEVMAP=1 because co-installed devmap mcp was detected.",
+                                    cursor_mcp_path.display(),
+                                    host.default_profile.as_str()
                                 )
                             } else {
-                                format!("Registers `{SERVER_NAME}` in {}.", cursor_mcp_path.display())
+                                format!(
+                                    "Registers `{SERVER_NAME}` in {} with WAYLODE_MCP_PROFILE={}.",
+                                    cursor_mcp_path.display(),
+                                    host.default_profile.as_str()
+                                )
                             },
                             Vec::new(),
                         ),
-                        (Registration::Current { .. }, PluginServer::None) if cursor_env_missing => (
-                            ConnectActionState::Todo,
-                            format!(
-                                "Sets WAYLODE_MCP_NO_DEVMAP=1 on `{SERVER_NAME}` in {} because \
-                                 co-installed devmap mcp was detected.",
-                                cursor_mcp_path.display()
-                            ),
-                            Vec::new(),
-                        ),
+                        (Registration::Current { .. }, PluginServer::None)
+                            if cursor_devmap_missing || cursor_profile_missing =>
+                        {
+                            (
+                                ConnectActionState::Todo,
+                                format!(
+                                    "Updates `{SERVER_NAME}` env in {} (profile={}, no_devmap={}).",
+                                    cursor_mcp_path.display(),
+                                    host.default_profile.as_str(),
+                                    cursor_no_devmap
+                                ),
+                                Vec::new(),
+                            )
+                        }
                         (Registration::Current { .. }, PluginServer::None) => (
                             ConnectActionState::Done,
                             "Already registered with Cursor.".into(),
@@ -2210,6 +2516,11 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                         detail,
                         commands,
                     });
+                    if !plugin_provided {
+                        if let Some(skills_dir) = host.skills_dir(&env.home) {
+                            plan.actions.push(inspect_router_skill(host, &skills_dir));
+                        }
+                    }
                     if let Some(leg_action) = legacy_plugin_action {
                         plan.actions.push(leg_action);
                     }
@@ -2269,16 +2580,22 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                         Registration::Absent | Registration::Unknown(_) => {}
                     }
                 }
+                None => {
+                    plan_declarative_json_host(env, host, &command, &mut plan);
+                }
             }
         }
-        for (agent, program, claude_plugins) in devmap_checks {
+        for (agent, program, claude_plugins, profile) in devmap_checks {
             if !has_coinstalled_devmap(env, agent, &program, claude_plugins.as_deref()) {
                 continue;
             }
-            let plain_add = shell_words(agent.cli_program(), &agent.add_args(&command));
+            let plain_add = shell_words(
+                agent.cli_program(),
+                &agent.add_args_with_env(&command, false, Some(profile)),
+            );
             let env_add = shell_words(
                 agent.cli_program(),
-                &agent.add_args_with_env(&command, true),
+                &agent.add_args_with_env(&command, true, Some(profile)),
             );
             if let Some(cmd_entry) = plan
                 .agent_commands
@@ -2318,6 +2635,191 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
     }
     plan.reason = plan.reason.trim().to_string();
     plan
+}
+
+/// Read-only plan builder for declarative JSON-configured IDE hosts
+/// (VS Code, Windsurf, Zed, JetBrains, Cline/Roo).
+fn plan_declarative_json_host(
+    env: &ConnectEnv,
+    host: &HostDescriptor,
+    command: &str,
+    plan: &mut ConnectPlan,
+) {
+    let Some(rel_path) = host.config_rel_path else {
+        return;
+    };
+    let Some(container_key) = host.server_container_key() else {
+        return;
+    };
+    let profile_note = host
+        .profile_env_value()
+        .map(|p| format!(" with WAYLODE_MCP_PROFILE={p}"))
+        .unwrap_or_default();
+    plan.agent_commands.push(AgentCommand {
+        agent: host.key.to_string(),
+        label: host.label.to_string(),
+        add: format!(
+            "Add `{SERVER_NAME}` ({command}) under `{container_key}` in ~/{rel_path}{profile_note}"
+        ),
+        verify: format!("Inspect `{container_key}.{SERVER_NAME}` in ~/{rel_path}"),
+    });
+    let cli_found = host
+        .probe
+        .cli_program
+        .and_then(|cli| (env.find_tool)(cli))
+        .is_some();
+    if !cli_found && !host.is_detected_on_disk(&env.home) {
+        return;
+    }
+    plan.agents_found.push(host.key.to_string());
+    let config_path = env.home.join(rel_path);
+    let registered = inspect_mcp_servers_json_in(&config_path, container_key, SERVER_NAME, command);
+    let no_devmap = json_host_has_devmap(env, &config_path, container_key);
+    let existing_entry =
+        json_file_servers_in(&config_path, container_key).and_then(|mut s| s.remove(SERVER_NAME));
+    let devmap_missing = no_devmap
+        && !existing_entry
+            .as_ref()
+            .is_some_and(json_server_has_no_devmap_env);
+    let profile_missing = !existing_entry
+        .as_ref()
+        .is_some_and(|e| json_server_has_profile_env(e, host.default_profile));
+
+    let (state, detail, commands) = match registered {
+        Registration::Unknown(why) => (
+            ConnectActionState::Blocked,
+            format!("Could not check {}'s MCP config: {why}", host.label),
+            Vec::new(),
+        ),
+        Registration::Absent => {
+            let env_summary = match (host.profile_env_value(), no_devmap) {
+                (Some(p), true) => format!(
+                    " with WAYLODE_MCP_PROFILE={p} and WAYLODE_MCP_NO_DEVMAP=1 because co-installed devmap mcp was detected"
+                ),
+                (Some(p), false) => format!(" with WAYLODE_MCP_PROFILE={p}"),
+                (None, true) => {
+                    " with WAYLODE_MCP_NO_DEVMAP=1 because co-installed devmap mcp was detected"
+                        .to_string()
+                }
+                (None, false) => String::new(),
+            };
+            (
+                ConnectActionState::Todo,
+                format!(
+                    "Registers `{SERVER_NAME}` under `{container_key}` in {}{env_summary}.",
+                    config_path.display()
+                ),
+                Vec::new(),
+            )
+        }
+        Registration::Current { .. } if devmap_missing || profile_missing => (
+            ConnectActionState::Todo,
+            format!(
+                "Updates `{SERVER_NAME}` env in {} (profile={}, no_devmap={}).",
+                config_path.display(),
+                host.default_profile.as_str(),
+                no_devmap
+            ),
+            Vec::new(),
+        ),
+        Registration::Current { .. } => (
+            ConnectActionState::Done,
+            format!(
+                "Already registered with {} (profile={}).",
+                host.label,
+                host.default_profile.as_str()
+            ),
+            Vec::new(),
+        ),
+        Registration::Different { command: found, .. } => (
+            ConnectActionState::Blocked,
+            format!(
+                "Left alone: `{SERVER_NAME}` is already registered in {} as `{found}`.",
+                config_path.display()
+            ),
+            vec![format!(
+                "Update `{container_key}.{SERVER_NAME}` in {} to `{command}`",
+                config_path.display()
+            )],
+        ),
+    };
+
+    plan.actions.push(ConnectAction {
+        id: format!("register:{}", host.key),
+        kind: ConnectActionKind::Register,
+        agent: Some(host.key.to_string()),
+        title: format!("Register with {}", host.label),
+        target: config_path.to_string_lossy().into_owned(),
+        state,
+        detail,
+        commands,
+    });
+
+    if let Some(skills_dir) = host.skills_dir(&env.home) {
+        plan.actions.push(inspect_router_skill(host, &skills_dir));
+    }
+
+    match inspect_mcp_servers_json_in(&config_path, container_key, LEGACY_SERVER_NAME, command) {
+        Registration::Current { .. } => {
+            plan.actions.push(ConnectAction {
+                id: format!("cleanup-legacy:{}", host.key),
+                kind: ConnectActionKind::Register,
+                agent: Some(host.key.to_string()),
+                title: format!(
+                    "Remove legacy '{LEGACY_SERVER_NAME}' server from {}",
+                    host.label
+                ),
+                target: config_path.to_string_lossy().into_owned(),
+                state: ConnectActionState::Todo,
+                detail: format!(
+                    "Removes the legacy `{LEGACY_SERVER_NAME}` entry from {}.",
+                    config_path.display()
+                ),
+                commands: Vec::new(),
+            });
+        }
+        Registration::Different { command: found, .. } => {
+            if is_legacy_mcp_command(&found) {
+                plan.actions.push(ConnectAction {
+                    id: format!("cleanup-legacy:{}", host.key),
+                    kind: ConnectActionKind::Register,
+                    agent: Some(host.key.to_string()),
+                    title: format!(
+                        "Remove legacy '{LEGACY_SERVER_NAME}' server from {}",
+                        host.label
+                    ),
+                    target: config_path.to_string_lossy().into_owned(),
+                    state: ConnectActionState::Todo,
+                    detail: format!(
+                        "Removes the legacy `{LEGACY_SERVER_NAME}` entry (`{found}`) from {}.",
+                        config_path.display()
+                    ),
+                    commands: Vec::new(),
+                });
+            } else {
+                plan.actions.push(ConnectAction {
+                    id: format!("cleanup-legacy:{}", host.key),
+                    kind: ConnectActionKind::Register,
+                    agent: Some(host.key.to_string()),
+                    title: format!(
+                        "Remove legacy '{LEGACY_SERVER_NAME}' server from {}",
+                        host.label
+                    ),
+                    target: config_path.to_string_lossy().into_owned(),
+                    state: ConnectActionState::Blocked,
+                    detail: format!(
+                        "Left alone: {} has a `{LEGACY_SERVER_NAME}` entry running `{found}`.",
+                        config_path.display()
+                    ),
+                    commands: vec![format!(
+                        "Remove `{LEGACY_SERVER_NAME}` from {}",
+                        config_path.display()
+                    )],
+                });
+            }
+        }
+        Registration::Absent | Registration::Unknown(_) => {}
+    }
 }
 
 /// Windows NTFS link installer: creates a hard link, falling back to a plain
@@ -2435,6 +2937,7 @@ pub fn apply(env: &ConnectEnv) -> ConnectOutcome {
                             apply_register(env, action)
                         }
                     }
+                    ConnectActionKind::InstallSkills => apply_install_skills(env, action),
                 };
                 match outcome {
                     Ok(()) => ActionResult {
@@ -2460,12 +2963,9 @@ pub fn apply(env: &ConnectEnv) -> ConnectOutcome {
 
 fn apply_cleanup_legacy(env: &ConnectEnv, action: &ConnectAction) -> Result<(), String> {
     let key = action.agent.as_deref().unwrap_or_default();
-    let agent = AGENTS
-        .into_iter()
-        .find(|a| a.key() == key)
-        .ok_or_else(|| format!("unknown agent {key}"))?;
-    match agent {
-        IntegrationHost::Antigravity => {
+    let host = host_by_key(key).ok_or_else(|| format!("unknown agent {key}"))?;
+    match host.integration_host {
+        Some(agent @ IntegrationHost::Antigravity) => {
             if action.id == "cleanup-legacy:antigravity-plugin" {
                 let cfg = crate::workbench::agy_plugin::resolve_antigravity_config_dir(
                     Some(&env.home),
@@ -2483,7 +2983,7 @@ fn apply_cleanup_legacy(env: &ConnectEnv, action: &ConnectAction) -> Result<(), 
                 return if run.success {
                     Ok(())
                 } else {
-                    Err(format!("{} refused: {}", agent.label(), run.output.trim()))
+                    Err(format!("{} refused: {}", host.label, run.output.trim()))
                 };
             }
             let cfg = crate::workbench::agy_plugin::resolve_antigravity_config_dir(
@@ -2492,7 +2992,7 @@ fn apply_cleanup_legacy(env: &ConnectEnv, action: &ConnectAction) -> Result<(), 
             )?;
             remove_mcp_server_from_json(&cfg.join("mcp_config.json"), LEGACY_SERVER_NAME)
         }
-        IntegrationHost::Cursor => {
+        Some(IntegrationHost::Cursor) => {
             if action.id == "cleanup-legacy:cursor-plugin" {
                 let legacy_dir = env.home.join(".cursor/plugins/local/gitpulse");
                 crate::workbench::agy_plugin::cleanup_legacy_plugin_dir(&legacy_dir)?;
@@ -2500,10 +3000,10 @@ fn apply_cleanup_legacy(env: &ConnectEnv, action: &ConnectAction) -> Result<(), 
             }
             remove_mcp_server_from_json(&env.home.join(".cursor/mcp.json"), LEGACY_SERVER_NAME)
         }
-        IntegrationHost::Claude | IntegrationHost::Codex => {
+        Some(agent @ (IntegrationHost::Claude | IntegrationHost::Codex)) => {
             let program = crate::devmap::probe_host_cli_with(agent, env.find_tool)
                 .program
-                .ok_or_else(|| format!("{} is no longer installed", agent.label()))?;
+                .ok_or_else(|| format!("{} is no longer installed", host.label))?;
             let command = env
                 .mcp
                 .as_ref()
@@ -2525,29 +3025,35 @@ fn apply_cleanup_legacy(env: &ConnectEnv, action: &ConnectAction) -> Result<(), 
             if run.success {
                 Ok(())
             } else {
-                Err(format!("{} refused: {}", agent.label(), run.output.trim()))
+                Err(format!("{} refused: {}", host.label, run.output.trim()))
             }
+        }
+        None => {
+            let config_path = host
+                .config_path(&env.home)
+                .ok_or_else(|| format!("{} has no JSON config path", host.label))?;
+            let container_key = host
+                .server_container_key()
+                .ok_or_else(|| format!("{} has no JSON container key", host.label))?;
+            remove_mcp_server_from_json_in(&config_path, container_key, LEGACY_SERVER_NAME)
         }
     }
 }
 
 fn apply_register(env: &ConnectEnv, action: &ConnectAction) -> Result<(), String> {
     let key = action.agent.as_deref().unwrap_or_default();
-    let agent = AGENTS
-        .into_iter()
-        .find(|a| a.key() == key)
-        .ok_or_else(|| format!("unknown agent {key}"))?;
+    let host = host_by_key(key).ok_or_else(|| format!("unknown agent {key}"))?;
     let mcp = env.mcp.as_ref().map_err(Clone::clone)?;
     let mcp_str = mcp.to_string_lossy().into_owned();
-    match agent {
-        IntegrationHost::Antigravity => {
+    match (host.integration_host, host.config_format) {
+        (Some(agent @ IntegrationHost::Antigravity), _) => {
             if let Some(program) = crate::devmap::probe_host_cli_with(agent, env.find_tool).program
             {
                 let run = env.runner.run(&program, &agent.add_args(&mcp_str))?;
                 return if run.success {
                     Ok(())
                 } else {
-                    Err(format!("{} refused: {}", agent.label(), run.output.trim()))
+                    Err(format!("{} refused: {}", host.label, run.output.trim()))
                 };
             }
             let cfg = crate::workbench::agy_plugin::resolve_antigravity_config_dir(
@@ -2560,28 +3066,64 @@ fn apply_register(env: &ConnectEnv, action: &ConnectAction) -> Result<(), String
             let no_devmap = json_file_servers(&mcp_config)
                 .as_ref()
                 .is_some_and(json_servers_have_devmap);
-            upsert_mcp_server_in_json(&mcp_config, SERVER_NAME, &mcp_str, false, no_devmap)
+            upsert_mcp_server_in_json(
+                &mcp_config,
+                SERVER_NAME,
+                &mcp_str,
+                false,
+                no_devmap,
+                Some(host.default_profile),
+            )
         }
-        IntegrationHost::Cursor => {
+        (Some(IntegrationHost::Cursor), _) => {
             let cursor_mcp = env.home.join(".cursor/mcp.json");
             let no_devmap = cursor_has_devmap(env, &cursor_mcp);
-            upsert_mcp_server_in_json(&cursor_mcp, SERVER_NAME, &mcp_str, true, no_devmap)
+            upsert_mcp_server_in_json(
+                &cursor_mcp,
+                SERVER_NAME,
+                &mcp_str,
+                true,
+                no_devmap,
+                Some(host.default_profile),
+            )
         }
-        IntegrationHost::Claude | IntegrationHost::Codex => {
+        (
+            Some(agent @ (IntegrationHost::Claude | IntegrationHost::Codex)),
+            HostConfigFormat::Cli,
+        ) => {
             let program = crate::devmap::probe_host_cli_with(agent, env.find_tool)
                 .program
-                .ok_or_else(|| format!("{} is no longer installed", agent.label()))?;
+                .ok_or_else(|| format!("{} is no longer installed", host.label))?;
             let suppress_devmap = has_coinstalled_devmap(env, agent, &program, None);
             let run = env.runner.run(
                 &program,
-                &agent.add_args_with_env(&mcp_str, suppress_devmap),
+                &agent.add_args_with_env(&mcp_str, suppress_devmap, Some(host.default_profile)),
             )?;
             if run.success {
                 Ok(())
             } else {
-                Err(format!("{} refused: {}", agent.label(), run.output.trim()))
+                Err(format!("{} refused: {}", host.label, run.output.trim()))
             }
         }
+        (_, HostConfigFormat::JsonFile) => {
+            let config_path = host
+                .config_path(&env.home)
+                .ok_or_else(|| format!("{} has no JSON config path", host.label))?;
+            let container_key = host
+                .server_container_key()
+                .ok_or_else(|| format!("{} has no JSON container key", host.label))?;
+            let no_devmap = json_host_has_devmap(env, &config_path, container_key);
+            upsert_mcp_server_in_json_for(
+                &config_path,
+                container_key,
+                SERVER_NAME,
+                &mcp_str,
+                host.include_stdio_type,
+                no_devmap,
+                Some(host.default_profile),
+            )
+        }
+        (_, HostConfigFormat::Cli) => Err(format!("unsupported CLI host {}", host.key)),
     }
 }
 
@@ -2673,18 +3215,35 @@ mod cursor_antigravity_tests {
 
     #[test]
     fn cursor_add_args_with_env_sets_suppress_devmap_flag() {
-        let with_env = IntegrationHost::Cursor.add_args_with_env("/bin/waylode-mcp", true);
+        let with_env = IntegrationHost::Cursor.add_args_with_env(
+            "/bin/waylode-mcp",
+            true,
+            Some(ToolProfile::Core),
+        );
         assert!(
             with_env
                 .windows(2)
                 .any(|w| w == ["--env", "WAYLODE_MCP_NO_DEVMAP=1"]),
             "{with_env:?}"
         );
-        let without_env = IntegrationHost::Cursor.add_args_with_env("/bin/waylode-mcp", false);
+        assert!(
+            with_env
+                .windows(2)
+                .any(|w| w == ["--env", "WAYLODE_MCP_PROFILE=core"]),
+            "{with_env:?}"
+        );
+        let without_env =
+            IntegrationHost::Cursor.add_args_with_env("/bin/waylode-mcp", false, None);
         assert!(
             !without_env
                 .iter()
                 .any(|a| a.contains("WAYLODE_MCP_NO_DEVMAP")),
+            "{without_env:?}"
+        );
+        assert!(
+            !without_env
+                .iter()
+                .any(|a| a.contains("WAYLODE_MCP_PROFILE")),
             "{without_env:?}"
         );
     }

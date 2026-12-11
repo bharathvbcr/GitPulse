@@ -1,5 +1,6 @@
 /**
- * Connect an installed agent (Claude Code, Codex, Antigravity, Cursor) to Waylode's MCP server.
+ * Connect an installed agent or IDE host (Claude Code, Codex, Antigravity,
+ * Cursor, VS Code, Windsurf, Zed, JetBrains, Cline / Roo) to Waylode's MCP server.
  *
  * The backend builds a plan with no side effects and applies it only after the
  * user confirmed the one shown. This module is the IPC seam, the wording of
@@ -9,7 +10,7 @@
 import { invoke } from "../ipc/invoke";
 import { buildDevcouncilInstallCommand } from "./devcouncilInstall";
 
-export type ConnectActionKind = "link" | "register";
+export type ConnectActionKind = "link" | "register" | "install_skills";
 export type ConnectActionState = "todo" | "done" | "blocked";
 
 export interface ConnectAction {
@@ -89,7 +90,7 @@ export function connectConfirmText(plan: ConnectPlan): string {
   }
   lines.push(
     "",
-    "Links go in ~/.local/bin; agents are registered through their own CLI or host config. Nothing else is touched.",
+    "Links go in ~/.local/bin; agents are registered through their own CLI or host config, and managed router skills are written with a .waylode-managed marker. Nothing else is touched.",
   );
   return lines.join("\n");
 }
@@ -138,7 +139,7 @@ export function buildSetupPrompt(plan: ConnectPlan, windows = false): string {
   );
   if (plan.hook_path) lines.push(`   ln -s ${sh(plan.hook_path)} ~/.local/bin/waylode-hook`);
   lines.push(
-    "2. Register the server with each agent host I have installed (Claude Code, Codex, Antigravity, Cursor), using the host's own command when available (do not overwrite existing configs). Check first, and register only what is missing:",
+    "2. Register the server with each agent or IDE host I have installed (Claude Code, Codex, Antigravity, Cursor, VS Code, Windsurf, Zed, JetBrains, Cline / Roo), using the host's own command or config when available (do not overwrite existing configs). Check first, and register only what is missing:",
     "   - Claude Code: run `claude plugin list --json`. If an enabled plugin lists a waylode (or legacy gitpulse) server under mcpServers (Waylode's plugin), skip Claude Code: the plugin already provides the server, and a second registration would duplicate every tool.",
     "   - Antigravity: run `agy plugin list --json` (or check `~/.gemini/config/plugins/waylode/plugin.json` and `~/.gemini/config/mcp_config.json`). When Waylode syncs its Antigravity plugin bundle, it already provides `waylode` + A2A hooks.",
     "   - Cursor: check `~/.cursor/plugins/local/waylode/.cursor-plugin/plugin.json` or `~/.cursor/mcp.json` for a `waylode` entry.",

@@ -96,6 +96,7 @@ Use these unified Waylode plugin skills (`plugins/waylode/skills/`, installed as
 - Multi-branch merge train & failset bisect: [plugins/waylode/skills/merge-train/SKILL.md](plugins/waylode/skills/merge-train/SKILL.md)
 - Pull request merging: [plugins/waylode/skills/merge-prs/SKILL.md](plugins/waylode/skills/merge-prs/SKILL.md)
 - Session drain & repository wrap-up: [plugins/waylode/skills/wrap-up/SKILL.md](plugins/waylode/skills/wrap-up/SKILL.md)
+- Compact IDE skill router: [plugins/waylode/skills/waylode-router/SKILL.md](plugins/waylode/skills/waylode-router/SKILL.md)
 
 Cursor loads the unified plugin from `plugins/waylode/.cursor-plugin/plugin.json` and DevMap rules from `.cursor/rules/devmap.mdc` (generated locally by `devmap integrate cursor`).
 Do not add DevMap's whole-file ownership marker to this mixed, maintained guide.

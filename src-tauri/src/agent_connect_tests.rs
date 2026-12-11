@@ -867,10 +867,21 @@ fn build_plan_uses_shared_host_preflight_seam_once() {
         Some(format!("/fake/bin/{name}"))
     };
     let plan = build_plan(&env(&fx, &runner, &find));
-    assert_eq!(*probes.borrow(), vec!["claude", "cursor", "codex", "agy"]);
+    assert_eq!(
+        *probes.borrow(),
+        vec!["claude", "cursor", "codex", "agy", "code", "windsurf", "zed"]
+    );
     assert_eq!(
         plan.agents_found,
-        vec!["claude", "codex", "antigravity", "cursor"]
+        vec![
+            "claude",
+            "codex",
+            "antigravity",
+            "cursor",
+            "vscode",
+            "windsurf",
+            "zed",
+        ]
     );
     assert_eq!(
         plan.agent_commands
@@ -894,6 +905,11 @@ fn build_plan_uses_shared_host_preflight_seam_once() {
                 IntegrationHost::Cursor.as_str(),
                 IntegrationHost::Cursor.label()
             ),
+            ("vscode", "VS Code"),
+            ("windsurf", "Windsurf"),
+            ("zed", "Zed"),
+            ("jetbrains", "JetBrains"),
+            ("cline", "Cline / Roo"),
             ("opencode", "OpenCode"),
         ]
     );
@@ -1351,4 +1367,214 @@ fn foreign_dangling_symlink_is_blocked_and_apply_link_rechecks_target() {
         std::fs::read_link(&stale_waylode).unwrap(),
         fx.bundle.join("waylode-hook")
     );
+}
+
+#[test]
+fn declarative_json_hosts_plan_apply_and_verify_with_core_profile_and_router_skill() {
+    let cases = [
+        (
+            "vscode",
+            ".vscode",
+            ".vscode/mcp.json",
+            "servers",
+            ".vscode/skills",
+        ),
+        (
+            "windsurf",
+            ".codeium/windsurf",
+            ".codeium/windsurf/mcp_config.json",
+            "mcpServers",
+            ".codeium/windsurf/skills",
+        ),
+        (
+            "zed",
+            ".config/zed",
+            ".config/zed/settings.json",
+            "context_servers",
+            ".config/zed/skills",
+        ),
+        (
+            "jetbrains",
+            ".config/jetbrains",
+            ".config/jetbrains/mcp.json",
+            "mcpServers",
+            ".config/jetbrains/skills",
+        ),
+        (
+            "cline",
+            ".cline",
+            ".cline/mcp_settings.json",
+            "mcpServers",
+            ".cline/skills",
+        ),
+    ];
+
+    for (host_key, probe_dir, config_rel, container_key, skills_rel) in cases {
+        let fx = fixture();
+        std::fs::create_dir_all(fx.home.join(probe_dir)).unwrap();
+        // Seed an existing devmap entry and a legacy gitpulse entry to verify
+        // WAYLODE_MCP_NO_DEVMAP=1 deduplication and legacy cleanup.
+        let config_path = fx.home.join(config_rel);
+        std::fs::write(
+            &config_path,
+            serde_json::json!({
+                container_key: {
+                    "devmap": { "command": "/usr/local/bin/devmap" },
+                    "gitpulse": { "command": "/old/gitpulse-mcp" }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let runner = FakeRunner::new(vec![]);
+        let none = |_name: &str| None;
+        let plan = build_plan(&env(&fx, &runner, &none));
+        assert!(
+            plan.agents_found.contains(&host_key.to_string()),
+            "{host_key} should be detected in {:?}",
+            plan.agents_found
+        );
+        let reg_id = format!("register:{host_key}");
+        let skill_id = format!("skills:{host_key}");
+        assert_eq!(
+            action(&plan, &reg_id).state,
+            ConnectActionState::Todo,
+            "{host_key} register should be Todo"
+        );
+        let skill_action = action(&plan, &skill_id);
+        assert_eq!(skill_action.kind, ConnectActionKind::InstallSkills);
+        assert_eq!(
+            skill_action.state,
+            ConnectActionState::Todo,
+            "{host_key} skill should be Todo"
+        );
+        // Planning must not write the skill directory.
+        assert!(
+            !fx.home.join(skills_rel).join("waylode-router").exists(),
+            "{host_key} build_plan must not write skill files"
+        );
+
+        let out = apply(&env(&fx, &runner, &none));
+        assert!(
+            out.results.iter().all(|r| r.ok),
+            "{host_key} apply failed: {:?}",
+            out.results
+        );
+        assert_eq!(
+            action(&out.plan, &reg_id).state,
+            ConnectActionState::Done,
+            "{host_key} register should be Done after apply"
+        );
+        assert_eq!(
+            action(&out.plan, &skill_id).state,
+            ConnectActionState::Done,
+            "{host_key} skill should be Done after apply"
+        );
+
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        let server = &saved[container_key]["waylode"];
+        assert_eq!(
+            server["command"],
+            fx.bundle.join("waylode-mcp").to_string_lossy().as_ref(),
+            "{host_key} command mismatch"
+        );
+        assert_eq!(
+            server["env"]["WAYLODE_MCP_PROFILE"], "core",
+            "{host_key} should set WAYLODE_MCP_PROFILE=core"
+        );
+        assert_eq!(
+            server["env"]["WAYLODE_MCP_NO_DEVMAP"], "1",
+            "{host_key} should set WAYLODE_MCP_NO_DEVMAP=1 when devmap is coinstalled"
+        );
+        assert!(
+            saved[container_key].get("gitpulse").is_none(),
+            "{host_key} should remove legacy gitpulse entry"
+        );
+        assert_eq!(
+            saved[container_key]["devmap"]["command"], "/usr/local/bin/devmap",
+            "{host_key} should preserve unrelated devmap entry"
+        );
+
+        let skill_dir = fx.home.join(skills_rel).join("waylode-router");
+        let skill_md = std::fs::read_to_string(skill_dir.join("SKILL.md")).unwrap();
+        assert!(
+            skill_md.len() < 4096,
+            "{host_key} router skill must stay < 4 KB"
+        );
+        assert!(skill_md.contains("name: waylode-router"));
+        assert!(
+            skill_dir
+                .join(crate::workbench::agy_plugin::PRODUCER_MARKER)
+                .is_file(),
+            "{host_key} must write .waylode-managed marker"
+        );
+    }
+}
+
+#[test]
+fn unmanaged_router_skill_directory_and_malformed_json_are_blocked_and_untouched() {
+    let fx = fixture();
+    let vscode_dir = fx.home.join(".vscode");
+    let skill_dir = vscode_dir.join("skills/waylode-router");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    // Unmanaged skill directory without .waylode-managed marker.
+    std::fs::write(skill_dir.join("SKILL.md"), "custom user skill").unwrap();
+    // Malformed JSON config.
+    let cfg = vscode_dir.join("mcp.json");
+    std::fs::write(&cfg, "{ not valid json").unwrap();
+
+    let runner = FakeRunner::new(vec![]);
+    let none = |_name: &str| None;
+    let plan = build_plan(&env(&fx, &runner, &none));
+    assert_eq!(
+        action(&plan, "register:vscode").state,
+        ConnectActionState::Blocked
+    );
+    assert_eq!(
+        action(&plan, "skills:vscode").state,
+        ConnectActionState::Blocked
+    );
+
+    let _out = apply(&env(&fx, &runner, &none));
+    assert_eq!(
+        std::fs::read_to_string(skill_dir.join("SKILL.md")).unwrap(),
+        "custom user skill"
+    );
+    assert_eq!(std::fs::read_to_string(&cfg).unwrap(), "{ not valid json");
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_host_config_and_skill_dir_are_refused() {
+    let fx = fixture();
+    let zed_dir = fx.home.join(".config/zed");
+    std::fs::create_dir_all(zed_dir.join("skills")).unwrap();
+    let real_cfg = fx.home.join("real-zed-settings.json");
+    std::fs::write(&real_cfg, r#"{"context_servers":{}}"#).unwrap();
+    std::os::unix::fs::symlink(&real_cfg, zed_dir.join("settings.json")).unwrap();
+
+    let real_skill = fx.home.join("real-skill-dir");
+    std::fs::create_dir_all(&real_skill).unwrap();
+    std::os::unix::fs::symlink(&real_skill, zed_dir.join("skills/waylode-router")).unwrap();
+
+    let runner = FakeRunner::new(vec![]);
+    let none = |_name: &str| None;
+    let plan = build_plan(&env(&fx, &runner, &none));
+    assert_eq!(
+        action(&plan, "register:zed").state,
+        ConnectActionState::Blocked
+    );
+    assert_eq!(
+        action(&plan, "skills:zed").state,
+        ConnectActionState::Blocked
+    );
+
+    let _out = apply(&env(&fx, &runner, &none));
+    assert_eq!(
+        std::fs::read_to_string(&real_cfg).unwrap(),
+        r#"{"context_servers":{}}"#
+    );
+    assert!(!real_skill.join("SKILL.md").exists());
 }

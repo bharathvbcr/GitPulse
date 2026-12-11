@@ -135,6 +135,133 @@ pub const NO_DEVMAP_ENV: &str = "WAYLODE_MCP_NO_DEVMAP";
 /// Legacy spelling for [`NO_DEVMAP_ENV`].
 pub const LEGACY_NO_DEVMAP_ENV: &str = "GITPULSE_MCP_NO_DEVMAP";
 
+/// Environment variable selecting the active [`ToolProfile`] for `tools/list`.
+pub const PROFILE_ENV: &str = "WAYLODE_MCP_PROFILE";
+/// Legacy spelling for [`PROFILE_ENV`].
+pub const LEGACY_PROFILE_ENV: &str = "GITPULSE_MCP_PROFILE";
+
+/// Named MCP tool profiles controlling which tools `tools/list` advertises.
+///
+/// Context-constrained IDE hosts default to [`ToolProfile::Core`]; invocations
+/// with neither `--profile` nor `WAYLODE_MCP_PROFILE` default to
+/// [`ToolProfile::Full`] for backward compatibility.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolProfile {
+    Core,
+    Worktree,
+    Review,
+    Full,
+}
+
+impl ToolProfile {
+    pub const ALL: [Self; 4] = [Self::Core, Self::Worktree, Self::Review, Self::Full];
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "core" => Some(Self::Core),
+            "worktree" => Some(Self::Worktree),
+            "review" => Some(Self::Review),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Core => "core",
+            Self::Worktree => "worktree",
+            Self::Review => "review",
+            Self::Full => "full",
+        }
+    }
+
+    /// Whether a canonical tool name belongs to this profile.
+    pub fn includes(self, tool_name: &str) -> bool {
+        match self {
+            Self::Full => true,
+            Self::Core => matches!(
+                tool_name,
+                "waylode_insights"
+                    | "waylode_sessions"
+                    | "waylode_status"
+                    | "waylode_active_changes"
+                    | "waylode_collision_risk"
+                    | "waylode_merge_conflicts"
+                    | "waylode_change_context"
+                    | "waylode_host_load"
+                    | "waylode_worktree_radar"
+                    | "waylode_worktree_claim"
+                    | "waylode_worktree_release"
+                    | "waylode_codeintel_search"
+                    | "waylode_codeintel_impact"
+                    | "waylode_codeintel_dependencies"
+                    | "waylode_codeintel_trace"
+                    | "waylode_provenance"
+                    | "waylode_landed"
+                    | "devmap_status"
+                    | "devmap_search"
+                    | "devmap_impact"
+                    | "devmap_explore"
+                    | "devmap_affected_tests"
+            ),
+            Self::Worktree => {
+                let family = tool_name.split_once('_');
+                Self::Core.includes(tool_name)
+                    || matches!(
+                        family,
+                        Some(("waylode", rest))
+                            if rest.starts_with("worktree_")
+                                || rest.starts_with("stack_")
+                                || rest.starts_with("agent_")
+                    )
+                    || matches!(
+                        tool_name,
+                        "waylode_land_proposals"
+                            | "waylode_turn_checkpoints"
+                            | "waylode_checkpoint_restore"
+                            | "waylode_claim_transfer"
+                            | "waylode_campaign_audit"
+                    )
+            }
+            Self::Review => {
+                let family = tool_name.split_once('_');
+                Self::Core.includes(tool_name)
+                    || matches!(family, Some(("waylode", rest)) if rest.starts_with("codeintel_"))
+                    || matches!(family, Some(("devmap", _)))
+                    || matches!(
+                        tool_name,
+                        "waylode_ledger_events"
+                            | "waylode_turn_checkpoints"
+                            | "waylode_campaign_audit"
+                    )
+            }
+        }
+    }
+}
+
+static CLI_PROFILE_OVERRIDE: std::sync::RwLock<Option<ToolProfile>> = std::sync::RwLock::new(None);
+
+/// Sets or clears the process-level `--profile <name>` override from `waylode-mcp`.
+pub fn set_cli_profile(profile: Option<ToolProfile>) {
+    if let Ok(mut slot) = CLI_PROFILE_OVERRIDE.write() {
+        *slot = profile;
+    }
+}
+
+/// Active MCP tool profile from `--profile` or `WAYLODE_MCP_PROFILE`, defaulting
+/// to [`ToolProfile::Full`] when unset.
+pub fn active_profile() -> ToolProfile {
+    if let Ok(slot) = CLI_PROFILE_OVERRIDE.read() {
+        if let Some(profile) = *slot {
+            return profile;
+        }
+    }
+    crate::env_compat::var_compat(PROFILE_ENV, LEGACY_PROFILE_ENV)
+        .as_deref()
+        .and_then(ToolProfile::parse)
+        .unwrap_or(ToolProfile::Full)
+}
+
 pub(crate) fn expose_legacy_aliases() -> bool {
     crate::env_compat::is_truthy_compat(EXPOSE_LEGACY_ENV, LEGACY_EXPOSE_LEGACY_ENV)
 }
@@ -2873,14 +3000,30 @@ fn collision_risk_output() -> Value {
 /// — measured at 68 µs per call, which is most of the cost of rejecting a bad
 /// argument. It is immutable and compiled in, so there is nothing to invalidate.
 pub fn tools() -> Vec<Value> {
+    tools_for_profile(active_profile())
+}
+
+/// The full catalog respecting `WAYLODE_MCP_NO_DEVMAP` and
+/// `WAYLODE_MCP_EXPOSE_LEGACY`, independent of `WAYLODE_MCP_PROFILE`, so
+/// `waylode://server/manifest` remains available for complete tool discovery.
+pub fn full_tools() -> Vec<Value> {
+    tools_for_profile(ToolProfile::Full)
+}
+
+/// Tools filtered to `profile`, respecting `WAYLODE_MCP_NO_DEVMAP` and
+/// `WAYLODE_MCP_EXPOSE_LEGACY`.
+pub fn tools_for_profile(profile: ToolProfile) -> Vec<Value> {
     let hide_devmap = suppress_devmap_tools();
     let base: Vec<Value> = catalog()
         .iter()
         .filter(|entry| {
-            !hide_devmap
-                || !entry["name"]
-                    .as_str()
-                    .is_some_and(|n| devmap_parity::TOOL_NAMES.contains(&n))
+            let Some(name) = entry["name"].as_str() else {
+                return false;
+            };
+            if !profile.includes(name) {
+                return false;
+            }
+            !hide_devmap || !devmap_parity::TOOL_NAMES.contains(&name)
         })
         .cloned()
         .collect();
