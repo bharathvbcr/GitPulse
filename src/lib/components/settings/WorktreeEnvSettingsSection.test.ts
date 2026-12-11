@@ -20,9 +20,7 @@ const worktreesPanelSource = readFileSync(
 
 describe("WorktreeEnvSettingsSection", () => {
   it("renders cleanly when no repository is open", () => {
-    const { body } = render(WorktreeEnvSettingsSection, {
-      props: { visible: true },
-    });
+    const { body } = render(WorktreeEnvSettingsSection);
     expect(body).toContain('data-testid="worktree-env-settings"');
     expect(body).toContain("Open a repository to configure its worktree lifecycle scripts");
   });
@@ -33,11 +31,11 @@ describe("WorktreeEnvSettingsSection", () => {
     expect(sectionSource).toContain('id: "include", label: "Files to Copy"');
     expect(sectionSource).toContain('id: "ports", label: "Ports & Import"');
 
-    // OS override selector covers Default + macOS / Linux / Windows
+    // OS override selector covers Default + macOS / Linux / Windows via platformCopy
     expect(sectionSource).toContain('id: "default", label: "Default"');
-    expect(sectionSource).toContain('id: "macos", label: "macOS"');
-    expect(sectionSource).toContain('id: "linux", label: "Linux"');
-    expect(sectionSource).toContain('id: "windows", label: "Windows"');
+    expect(sectionSource).toContain('id: "macos", label: osDisplayName("macos")');
+    expect(sectionSource).toContain('id: "linux", label: osDisplayName("linux")');
+    expect(sectionSource).toContain('id: "windows", label: osDisplayName("windows")');
 
     // Dual-layer save + exact-file approval
     expect(sectionSource).toContain('"cmd_save_worktree_hooks"');

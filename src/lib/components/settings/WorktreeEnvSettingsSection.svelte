@@ -15,8 +15,9 @@
     Trash2,
   } from "@lucide/svelte";
   import { invoke } from "../../ipc/invoke";
-  import { repoStore } from "../../stores/repoStore";
+  import { currentRepoPath } from "../../stores/repoStore";
   import { describeError } from "../../ui/copy/describeFailure";
+  import { osDisplayName } from "../../ui/platformCopy";
   import type {
     HookPhaseOverrides,
     WorktreeHooksConfig,
@@ -39,9 +40,9 @@
 
   const OS_SCOPES: readonly { id: OsScope; label: string }[] = [
     { id: "default", label: "Default" },
-    { id: "macos", label: "macOS" },
-    { id: "linux", label: "Linux" },
-    { id: "windows", label: "Windows" },
+    { id: "macos", label: osDisplayName("macos") },
+    { id: "linux", label: osDisplayName("linux") },
+    { id: "windows", label: osDisplayName("windows") },
   ];
 
   const PHASES: readonly { id: HookPhase; label: string; hint: string }[] = [
@@ -137,7 +138,6 @@
   let errorMessage = $state<string | null>(null);
   let draftNotice = $state<string | null>(null);
 
-  const repoPath = $derived($repoStore.currentPath);
   const activeDraft = $derived(layer === "shared" ? sharedDraft : localDraft);
 
   function phaseCommands(cfg: WorktreeHooksConfig, scope: OsScope, phase: HookPhase): string {
@@ -225,14 +225,14 @@
         invoke<WorktreeHooksPreview | null>("cmd_preview_worktree_hooks", { repoPath: repo }),
         invoke<WorktreeIncludeDocument>("cmd_read_worktree_include", { repoPath: repo }),
       ]);
-      if ($repoStore.currentPath !== repo) return;
+      if ($currentRepoPath !== repo) return;
       preview = hooksResult;
       sharedDraft = cloneConfig(hooksResult?.config);
       localDraft = cloneConfig(hooksResult?.local_config);
       includeDoc = includeResult;
       includeDraft = includeResult.content;
     } catch (err: unknown) {
-      if ($repoStore.currentPath === repo) {
+      if ($currentRepoPath === repo) {
         errorMessage = describeError(err, "worktree environment");
       }
     } finally {
@@ -241,7 +241,7 @@
   }
 
   $effect(() => {
-    const repo = repoPath;
+    const repo = $currentRepoPath;
     if (!repo) {
       preview = null;
       sharedDraft = emptyConfig();
@@ -258,7 +258,7 @@
   });
 
   async function saveHooks() {
-    const repo = repoPath;
+    const repo = $currentRepoPath;
     if (!repo) return;
     saving = true;
     statusMessage = null;
@@ -294,7 +294,7 @@
   }
 
   async function approveSharedHooks() {
-    const repo = repoPath;
+    const repo = $currentRepoPath;
     if (!repo || !preview || !preview.file) return;
     approving = true;
     statusMessage = null;
@@ -314,7 +314,7 @@
   }
 
   async function saveInclude() {
-    const repo = repoPath;
+    const repo = $currentRepoPath;
     if (!repo) return;
     savingInclude = true;
     statusMessage = null;
@@ -349,7 +349,7 @@
   }
 
   async function detectScripts() {
-    const repo = repoPath;
+    const repo = $currentRepoPath;
     if (!repo) return;
     importing = true;
     errorMessage = null;
@@ -367,7 +367,7 @@
   }
 
   async function importConductor() {
-    const repo = repoPath;
+    const repo = $currentRepoPath;
     if (!repo) return;
     importing = true;
     errorMessage = null;
@@ -386,7 +386,7 @@
 </script>
 
 <section class="gp-card p-4 flex flex-col gap-4" data-testid="worktree-env-settings">
-  {#if !repoPath}
+  {#if !$currentRepoPath}
     <div class="gp-notice" data-tone="neutral">
       Open a repository to configure its worktree lifecycle scripts, Run actions, `.worktreeinclude`, and local overrides.
     </div>
@@ -412,7 +412,7 @@
         class="gp-btn inline-flex items-center gap-1"
         data-size="sm"
         disabled={loading}
-        onclick={() => repoPath && void loadAll(repoPath)}
+        onclick={() => $currentRepoPath && void loadAll($currentRepoPath)}
       >
         <RefreshCw size={11} class={loading ? "animate-spin" : ""} />
         Refresh
