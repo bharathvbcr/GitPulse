@@ -95,10 +95,10 @@ describe("FileTreePanel source contracts", () => {
     expect(ringRule).toContain("box-shadow: var(--ring-focus)");
     // The ring goes to controls you operate, never to a text box you type in.
     expect(ringRule).not.toMatch(/(^|[\s,])input:focus-visible/);
-    const textRuleStart = css.indexOf("input:not([type=\"checkbox\"]");
-    expect(textRuleStart).toBeGreaterThan(-1);
-    const textRule = css.slice(textRuleStart, css.indexOf("}", textRuleStart) + 1);
-    expect(textRule).not.toContain("box-shadow");
+    // Bare text inputs are no longer globally stripped with `outline: none`
+    // (WCAG Failure F78), and no global text-input rule adds a box-shadow ring.
+    expect(css).not.toMatch(/input:not\([^)]*\):focus-visible,\s*textarea:focus-visible\s*\{\s*outline:\s*none;/);
+    expect(css).not.toMatch(/input:not\([^)]*\):focus-visible[\s\S]*?\{[^}]*box-shadow/);
     const forcedAt = css.indexOf("@media (forced-colors: active)");
     expect(forcedAt).toBeGreaterThan(-1);
     const forced = css.slice(forcedAt, css.indexOf("}", css.indexOf("{", css.indexOf("{", forcedAt) + 1)) + 1);
