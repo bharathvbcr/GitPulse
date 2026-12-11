@@ -55,6 +55,10 @@ const CACHE_MAX_REPOS: usize = 8;
 /// hundreds of MiB; caching eight such maps would turn ordinary repo switching
 /// into process-wide memory exhaustion.
 const CACHE_MAX_ENTRIES_PER_REPO: usize = 250_000;
+/// Maximum age of a cached coverage scan before lookup expires it.
+const CACHE_ENTRY_TTL: Duration = Duration::from_secs(10 * 60);
+/// Aggregate byte budget across all entries retained in `COVERAGE_CACHE`.
+const CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 /// Hard ceiling on hit-map entries recorded across one scan.
 ///
@@ -390,6 +394,8 @@ struct CoverageCacheEntry {
     fingerprint: Vec<(String, u64, u64, u64)>,
     report: std::sync::Arc<CoverageReport>,
     hit_maps: std::sync::Arc<FileHitMaps>,
+    inserted_at: std::time::Instant,
+    estimated_bytes: usize,
 }
 
 static COVERAGE_CACHE: std::sync::OnceLock<
@@ -398,6 +404,87 @@ static COVERAGE_CACHE: std::sync::OnceLock<
 
 /// Monotonic insertion counter for FIFO eviction order.
 static CACHE_TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Estimates the heap footprint of a cached coverage entry for byte-budget
+/// eviction. Deliberately conservative on BTreeMap node overhead.
+fn estimate_cache_entry_bytes(
+    fingerprint: &[(String, u64, u64, u64)],
+    report: &CoverageReport,
+    hit_maps: &FileHitMaps,
+) -> usize {
+    let fingerprint_bytes: usize = fingerprint
+        .iter()
+        .map(|(rel, ..)| rel.len() + std::mem::size_of::<(String, u64, u64, u64)>())
+        .sum();
+    let report_files_bytes: usize = report
+        .files
+        .iter()
+        .map(|f| f.path.len() + f.language.len() + std::mem::size_of::<FileCoverageSummary>())
+        .sum();
+    let hit_maps_bytes: usize = hit_maps
+        .iter()
+        .map(|(path, map)| {
+            path.len()
+                + std::mem::size_of::<(String, HitMap)>()
+                + map.len() * (std::mem::size_of::<usize>() + std::mem::size_of::<u64>() + 16)
+        })
+        .sum();
+    std::mem::size_of::<CoverageCacheEntry>()
+        + std::mem::size_of::<CoverageReport>()
+        + fingerprint_bytes
+        + report_files_bytes
+        + hit_maps_bytes
+}
+
+fn evict_cache_to_budget(
+    guard: &mut std::collections::HashMap<CacheKey, (CoverageCacheEntry, u64)>,
+    max_repos: usize,
+    max_bytes: usize,
+) {
+    let mut total_bytes: usize = guard.values().map(|(entry, _)| entry.estimated_bytes).sum();
+    let mut evictions = 0usize;
+    let max_evictions = guard.len().saturating_add(max_repos * 2).max(16);
+    while guard.len() > max_repos || (total_bytes > max_bytes && !guard.is_empty()) {
+        #[cfg(test)]
+        if EVICTION_FROZEN.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+        let oldest = guard
+            .iter()
+            .min_by_key(|(_, (_, t))| *t)
+            .map(|(k, _)| k.clone());
+        match oldest {
+            Some(k) => {
+                if let Some((removed, _)) = guard.remove(&k) {
+                    total_bytes = total_bytes.saturating_sub(removed.estimated_bytes);
+                }
+                evictions += 1;
+            }
+            None => break,
+        }
+        if evictions > max_evictions {
+            break; // paranoia: never loop forever
+        }
+    }
+}
+
+/// Evicts cached coverage scan reports and shrinks the backing table capacity
+/// when idle.
+///
+/// Non-blocking (`OnceLock::get` + `try_lock`) so an uninitialized cache is
+/// never allocated and an active scan is never stalled.
+pub fn trim_idle() -> usize {
+    let Some(cache) = COVERAGE_CACHE.get() else {
+        return 0;
+    };
+    let Ok(mut guard) = cache.try_lock() else {
+        return 0;
+    };
+    let evicted = guard.len();
+    guard.clear();
+    guard.shrink_to_fit();
+    evicted
+}
 
 fn limits_tag(limits: &ScanLimits) -> u64 {
     // Stable across processes for identical limit values; only used to
@@ -634,20 +721,28 @@ impl CoverageScanner {
         // this same mutex is re-acquired to publish the result, and holding a
         // std Mutex across that path deadlocks against itself.
         let cache_hit = {
-            let guard = cache
+            let mut guard = cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match guard.get(&key) {
-                Some((entry, _tick))
-                    if fingerprint_complete
-                        && entry.fingerprint == fingerprint
-                        && !fingerprint.is_empty() =>
-                {
-                    // The report is cloned (its suggestions are refreshed
-                    // below); the hit maps are shared, never copied.
-                    Some((entry.report.as_ref().clone(), Arc::clone(&entry.hit_maps)))
+            let expired = guard
+                .get(&key)
+                .is_some_and(|(entry, _)| entry.inserted_at.elapsed() >= CACHE_ENTRY_TTL);
+            if expired {
+                guard.remove(&key);
+                None
+            } else {
+                match guard.get(&key) {
+                    Some((entry, _tick))
+                        if fingerprint_complete
+                            && entry.fingerprint == fingerprint
+                            && !fingerprint.is_empty() =>
+                    {
+                        // The report is cloned (its suggestions are refreshed
+                        // below); the hit maps are shared, never copied.
+                        Some((entry.report.as_ref().clone(), Arc::clone(&entry.hit_maps)))
+                    }
+                    _ => None,
                 }
-                _ => None,
             }
         };
         if let Some((mut report, maps)) = cache_hit {
@@ -935,7 +1030,11 @@ impl CoverageScanner {
         // as partial as this one without the time that explains it.
         let merged = Arc::new(merged);
         let merged_entries: usize = merged.values().map(BTreeMap::len).sum();
-        if deadline_cut || merged_entries > CACHE_MAX_ENTRIES_PER_REPO {
+        let estimated_bytes = estimate_cache_entry_bytes(&fingerprint, &report, &merged);
+        if deadline_cut
+            || merged_entries > CACHE_MAX_ENTRIES_PER_REPO
+            || estimated_bytes > CACHE_MAX_BYTES
+        {
             return Ok((report, merged));
         }
 
@@ -950,31 +1049,13 @@ impl CoverageScanner {
                     fingerprint,
                     report: Arc::new(report.clone()),
                     hit_maps: Arc::clone(&merged),
+                    inserted_at: std::time::Instant::now(),
+                    estimated_bytes,
                 },
                 tick,
             ),
         );
-        let mut evictions = 0usize;
-        while guard.len() > CACHE_MAX_REPOS {
-            #[cfg(test)]
-            if EVICTION_FROZEN.load(std::sync::atomic::Ordering::SeqCst) {
-                break;
-            }
-            let oldest = guard
-                .iter()
-                .min_by_key(|(_, (_, t))| *t)
-                .map(|(k, _)| k.clone());
-            match oldest {
-                Some(k) => {
-                    guard.remove(&k);
-                    evictions += 1;
-                }
-                None => break,
-            }
-            if evictions > CACHE_MAX_REPOS * 2 {
-                break; // paranoia: never loop forever
-            }
-        }
+        evict_cache_to_budget(&mut guard, CACHE_MAX_REPOS, CACHE_MAX_BYTES);
 
         Ok((report, merged))
     }
@@ -8921,5 +9002,126 @@ mod mapping_tests {
             "{:?}",
             report.limit_notices
         );
+    }
+
+    #[test]
+    fn coverage_cache_expires_stale_entries_on_lookup() {
+        let _sequence = CACHE_SEQUENCE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _frozen = FreezeEvictionGuard::new();
+        let repo = rust_repo_with_lcov(2);
+        let path = repo.path().to_str().unwrap();
+        let canonical = repo.path().canonicalize().unwrap();
+        let key = CacheKey {
+            repo: canonical,
+            limits_tag: limits_tag(&ScanLimits::default()),
+        };
+
+        SCAN_PARSE_COUNT.with(|c| c.set(0));
+        let (_, first_maps) =
+            CoverageScanner::scan_with_limits(path, ScanLimits::default()).unwrap();
+        let after_first = SCAN_PARSE_COUNT.with(|c| c.get());
+        assert!(after_first > 0);
+
+        // Warm hit before TTL expires reuses the cached Arc without re-parsing.
+        let (_, second_maps) =
+            CoverageScanner::scan_with_limits(path, ScanLimits::default()).unwrap();
+        assert!(Arc::ptr_eq(&first_maps, &second_maps));
+        assert_eq!(SCAN_PARSE_COUNT.with(|c| c.get()), after_first);
+
+        // Backdate inserted_at past CACHE_ENTRY_TTL so the next lookup expires it.
+        {
+            let cache = COVERAGE_CACHE.get().expect("cache initialized");
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            let (entry, _) = guard.get_mut(&key).expect("entry present");
+            entry.inserted_at =
+                std::time::Instant::now() - CACHE_ENTRY_TTL - Duration::from_secs(1);
+        }
+
+        let (_, third_maps) =
+            CoverageScanner::scan_with_limits(path, ScanLimits::default()).unwrap();
+        assert!(!Arc::ptr_eq(&first_maps, &third_maps));
+        assert!(
+            SCAN_PARSE_COUNT.with(|c| c.get()) > after_first,
+            "expired entry must trigger a fresh parse"
+        );
+    }
+
+    #[test]
+    fn coverage_cache_evicts_oldest_entries_when_byte_budget_exceeded() {
+        let _sequence = CACHE_SEQUENCE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let empty_report = Arc::new(CoverageReport {
+            families: Vec::new(),
+            languages: Vec::new(),
+            artifacts: Vec::new(),
+            files: Vec::new(),
+            overall: CoverageTotals::default(),
+            truncated: false,
+            limit_notices: Vec::new(),
+            go_modules: Vec::new(),
+            go_modules_partial: false,
+        });
+        let empty_maps = Arc::new(FileHitMaps::new());
+        let make_entry = |bytes: usize| CoverageCacheEntry {
+            fingerprint: Vec::new(),
+            report: Arc::clone(&empty_report),
+            hit_maps: Arc::clone(&empty_maps),
+            inserted_at: std::time::Instant::now(),
+            estimated_bytes: bytes,
+        };
+
+        let mut map = HashMap::new();
+        let k1 = CacheKey {
+            repo: std::path::PathBuf::from("/tmp/cov-budget-1"),
+            limits_tag: 1,
+        };
+        let k2 = CacheKey {
+            repo: std::path::PathBuf::from("/tmp/cov-budget-2"),
+            limits_tag: 1,
+        };
+        let k3 = CacheKey {
+            repo: std::path::PathBuf::from("/tmp/cov-budget-3"),
+            limits_tag: 1,
+        };
+        map.insert(k1.clone(), (make_entry(600), 1));
+        map.insert(k2.clone(), (make_entry(600), 2));
+        map.insert(k3.clone(), (make_entry(600), 3));
+
+        // Total is 1800 > 1200; oldest (k1) must be evicted while k2 and k3 remain.
+        evict_cache_to_budget(&mut map, 8, 1200);
+        assert!(!map.contains_key(&k1), "oldest entry should be evicted");
+        assert!(map.contains_key(&k2));
+        assert!(map.contains_key(&k3));
+
+        // Respect EVICTION_FROZEN during test windows.
+        {
+            let _frozen = FreezeEvictionGuard::new();
+            evict_cache_to_budget(&mut map, 8, 100);
+            assert_eq!(map.len(), 2, "EVICTION_FROZEN must prevent eviction");
+        }
+    }
+
+    #[test]
+    fn coverage_trim_idle_evicts_cached_entries_and_is_nonblocking() {
+        let _sequence = CACHE_SEQUENCE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let repo = rust_repo_with_lcov(2);
+        let path = repo.path().to_str().unwrap();
+        let _ = CoverageScanner::scan_with_limits(path, ScanLimits::default()).unwrap();
+
+        // While the cache lock is held, trim_idle must return 0 without blocking.
+        {
+            let cache = COVERAGE_CACHE.get().expect("cache initialized");
+            let _held = cache.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(trim_idle(), 0);
+        }
+
+        let evicted = trim_idle();
+        assert!(evicted >= 1, "expected at least one evicted cache entry");
+        assert_eq!(trim_idle(), 0, "second trim_idle should find empty cache");
     }
 }
