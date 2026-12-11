@@ -527,6 +527,14 @@ struct CheckpointFileDelta {
     deleted: bool,
 }
 
+impl Drop for CheckpointFileDelta {
+    fn drop(&mut self) {
+        if let Some(ref mut bytes) = self.bytes {
+            zeroize::Zeroize::zeroize(bytes);
+        }
+    }
+}
+
 /// Encrypted turn checkpoint payload stored in `SnapshotStore` under `turns/<key>/<stamp>.enc`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct TurnCheckpointRecord {
@@ -879,6 +887,10 @@ fn admit_untracked(repo: &Path, cfg: &CaptureConfig) -> Untracked {
     }
 }
 
+/// Aggregate byte cap for tracked file deltas in a single turn checkpoint
+/// (leaving headroom below `snapshot_store::MAX_RECORD_BYTES` for JSON framing).
+const MAX_TRACKED_CAPTURE_BYTES: u64 = 48 * 1024 * 1024;
+
 fn collect_tracked_deltas(repo: &Path) -> Result<Vec<CheckpointFileDelta>, String> {
     let index_exists = run(repo, &["rev-parse", "--git-path", "index"])
         .ok()
@@ -905,6 +917,7 @@ fn collect_tracked_deltas(repo: &Path) -> Result<Vec<CheckpointFileDelta>, Strin
         .filter(|s| !s.is_empty())
         .collect();
     let mut deltas = Vec::new();
+    let mut total_bytes: u64 = 0;
     let mut idx = 0usize;
     while idx + 1 < parts.len() {
         let status = std::str::from_utf8(parts[idx]).unwrap_or("");
@@ -927,16 +940,30 @@ fn collect_tracked_deltas(repo: &Path) -> Result<Vec<CheckpointFileDelta>, Strin
             Ok(meta) if meta.file_type().is_symlink() => {
                 let target = std::fs::read_link(&full)
                     .map_err(|e| format!("cannot read symlink {path}: {e}"))?;
+                let raw = target.to_string_lossy().into_owned().into_bytes();
+                total_bytes = total_bytes.saturating_add(raw.len() as u64);
+                if total_bytes > MAX_TRACKED_CAPTURE_BYTES {
+                    return Err(format!(
+                        "tracked checkpoint changes exceed {MAX_TRACKED_CAPTURE_BYTES} byte limit at {path}"
+                    ));
+                }
                 deltas.push(CheckpointFileDelta {
                     path: path.to_string(),
                     mode: Some("120000".to_string()),
-                    bytes: Some(target.to_string_lossy().into_owned().into_bytes()),
+                    bytes: Some(raw),
                     deleted: false,
                 });
             }
             Ok(meta) if meta.file_type().is_file() => {
-                let bytes = std::fs::read(&full)
-                    .map_err(|e| format!("cannot read tracked file {path}: {e}"))?;
+                let remaining = MAX_TRACKED_CAPTURE_BYTES.saturating_sub(total_bytes);
+                let Some(bytes) = read_regular_bounded(&full, remaining)
+                    .map_err(|e| format!("cannot read tracked file {path}: {e}"))?
+                else {
+                    return Err(format!(
+                        "tracked file {path} exceeds remaining checkpoint size budget ({MAX_TRACKED_CAPTURE_BYTES} bytes)"
+                    ));
+                };
+                total_bytes = total_bytes.saturating_add(bytes.len() as u64);
                 deltas.push(CheckpointFileDelta {
                     path: path.to_string(),
                     mode: Some(file_mode_for_meta(&meta).to_string()),
@@ -1133,6 +1160,11 @@ fn capture_inner(
         );
     }
 
+    let store = crate::engine::snapshot_store::SnapshotStore::open(repo)
+        .map_err(|e| Stop::Fail(e.to_string()))?;
+    crate::engine::snapshot_store::migrate_legacy_snapshot_refs_once(repo)
+        .map_err(|e| Stop::Fail(e.into_message()))?;
+
     let tree = compute_checkpoint_tree_digest(&head, &files);
 
     let own_prefix = format!("{TURN_REF_PREFIX}{}/", line.key);
@@ -1157,9 +1189,6 @@ fn capture_inner(
 
     let label = request.label.map(sanitize_label).unwrap_or_default();
     let session = sanitize_session(request.session_id);
-    let store = crate::engine::snapshot_store::SnapshotStore::open(repo)
-        .map_err(|e| Stop::Fail(e.to_string()))?;
-    let _ = crate::engine::snapshot_store::migrate_legacy_snapshot_refs_once(repo);
 
     // Stamps rise strictly within a key, so ids sort by age even if the clock
     // stepped back, and the create-exclusive write below cannot collide.
@@ -1259,11 +1288,17 @@ fn prune(repo: &Path, key: &str, keep_ref: &str, cfg: &CaptureConfig) -> Result<
         }
     }
     let keep = cfg.max_keep.max(1);
+    let keep_stamp_ms = survivors
+        .iter()
+        .find(|tip| tip.ref_name == keep_ref)
+        .map(|tip| tip.stamp_ms);
     if survivors.len() > keep {
         let excess = survivors.len() - keep;
         for tip in survivors
             .into_iter()
-            .filter(|tip| tip.ref_name != keep_ref)
+            .filter(|tip| {
+                tip.ref_name != keep_ref && keep_stamp_ms.is_none_or(|k_ms| tip.stamp_ms < k_ms)
+            })
             .take(excess)
         {
             if store
@@ -1373,6 +1408,12 @@ fn checkpoint_diff_pairs(
 /// Lists up to `limit` of this worktree's checkpoints, newest first.
 pub fn list_turn_checkpoints(repo_path: &str, limit: usize) -> Result<TurnCheckpointList, String> {
     let repo = validate_repo_git_safe(repo_path).map_err(|e| e.message().to_string())?;
+    if let Err(e) = crate::engine::snapshot_store::migrate_legacy_snapshot_refs_once(&repo) {
+        log::warn!(
+            "legacy snapshot migration sweep failed on checkpoint list: {}",
+            e.message()
+        );
+    }
     let line = resolve_line(&repo)?;
     let prefix = format!("{TURN_REF_PREFIX}{}/", line.key);
     let tips = list_tips(&repo, &prefix)?;
@@ -1697,14 +1738,26 @@ pub fn restore_turn_checkpoint_with_options(
 
     // Apply encrypted checkpoint file deltas into the worktree.
     for delta in &record.files {
-        let dest = crate::engine::git_cli::sandbox_join(&wt_canon, &delta.path)?;
+        let is_symlink_delta = delta.mode.as_deref() == Some("120000");
+        let dest = crate::engine::snapshot_store::validate_restore_destination(
+            &wt_canon,
+            &delta.path,
+            delta.deleted || is_symlink_delta,
+        )?;
         if delta.deleted {
             if dest.exists() || dest.symlink_metadata().is_ok() {
                 let _ = std::fs::remove_file(&dest);
             }
             let _ = run(
                 &wt_canon,
-                &["rm", "--cached", "--ignore-unmatch", "--", &delta.path],
+                &[
+                    "--literal-pathspecs",
+                    "rm",
+                    "--cached",
+                    "--ignore-unmatch",
+                    "--",
+                    &delta.path,
+                ],
             );
             continue;
         }
@@ -1713,7 +1766,7 @@ pub fn restore_turn_checkpoint_with_options(
                 .map_err(|e| format!("failed creating parent dir for {}: {e}", delta.path))?;
         }
         let bytes = delta.bytes.as_deref().unwrap_or(&[]);
-        if delta.mode.as_deref() == Some("120000") {
+        if is_symlink_delta {
             let _ = std::fs::remove_file(&dest);
             #[cfg(unix)]
             {
@@ -1731,9 +1784,14 @@ pub fn restore_turn_checkpoint_with_options(
             std::fs::write(&dest, bytes)
                 .map_err(|e| format!("failed restoring {}: {e}", delta.path))?;
             #[cfg(unix)]
-            if delta.mode.as_deref() == Some("100755") {
+            {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755));
+                let mode = if delta.mode.as_deref() == Some("100755") {
+                    0o755
+                } else {
+                    0o644
+                };
+                let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(mode));
             }
         }
     }

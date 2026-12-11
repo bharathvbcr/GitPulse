@@ -386,6 +386,14 @@ pub struct HandoffWorkEntry {
     pub executable: bool,
 }
 
+impl Drop for HandoffWorkEntry {
+    fn drop(&mut self) {
+        if let Some(ref mut content) = self.content {
+            zeroize::Zeroize::zeroize(content);
+        }
+    }
+}
+
 /// Encrypted payload persisted in `SnapshotStore` under `handoffs/<handoff_id>.enc`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HandoffWorkRecord {
@@ -574,6 +582,11 @@ fn vet_snapshot_files(
         let full = repo.join(&path);
         match std::fs::symlink_metadata(&full) {
             Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "{path} is a symlink; symlinks cannot be included in handoff snapshots"
+                    ));
+                }
                 if meta.is_dir() {
                     return Err(format!("{path} is a directory; name the files in it"));
                 }
@@ -657,7 +670,7 @@ pub fn snapshot_work(
     validate_ref_name(&reference).map_err(|e| e.message().to_string())?;
 
     let store = SnapshotStore::open(repo).map_err(|e| e.to_string())?;
-    let _ = migrate_legacy_snapshot_refs_once(repo);
+    migrate_legacy_snapshot_refs_once(repo).map_err(|e| e.into_message())?;
 
     if store
         .exists(HANDOFF_SNAPSHOT_NS, handoff_id)
@@ -711,6 +724,12 @@ pub fn read_work_snapshot(
     handoff_id: &str,
 ) -> Result<Option<HandoffWorkRecord>, String> {
     validate_handoff_id(handoff_id)?;
+    if let Err(e) = migrate_legacy_snapshot_refs_once(repo) {
+        log::warn!(
+            "legacy snapshot migration sweep failed on handoff read: {}",
+            e.message()
+        );
+    }
     let store = SnapshotStore::open(repo).map_err(|e| e.to_string())?;
     let Some((_, bytes)) = store
         .read(HANDOFF_SNAPSHOT_NS, handoff_id)
@@ -776,7 +795,11 @@ pub fn apply_work_snapshot(
 
     let mut applied = 0usize;
     for entry in &record.files {
-        let target = git_cli::sandbox_join(repo, &entry.path)?;
+        let target = crate::engine::snapshot_store::validate_restore_destination(
+            repo,
+            &entry.path,
+            entry.content.is_none(),
+        )?;
         match &entry.content {
             Some(bytes) => {
                 if let Some(parent) = target.parent() {
@@ -787,10 +810,11 @@ pub fn apply_work_snapshot(
                 std::fs::write(&target, bytes)
                     .map_err(|e| format!("failed to write {}: {e}", entry.path))?;
                 #[cfg(unix)]
-                if entry.executable {
+                {
                     use std::os::unix::fs::PermissionsExt;
+                    let mode = if entry.executable { 0o755 } else { 0o644 };
                     let _ =
-                        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755));
+                        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode));
                 }
             }
             None => {
@@ -821,6 +845,12 @@ pub fn sweep_stale_work_refs(
     max_age_secs: i64,
     keep_open: &std::collections::BTreeSet<String>,
 ) -> Result<Vec<String>, String> {
+    if let Err(e) = migrate_legacy_snapshot_refs_once(repo) {
+        log::warn!(
+            "legacy snapshot migration sweep failed on handoff sweep: {}",
+            e.message()
+        );
+    }
     let store = SnapshotStore::open(repo).map_err(|e| e.to_string())?;
     let ids = store.list(HANDOFF_SNAPSHOT_NS).map_err(|e| e.to_string())?;
     let mut dropped = Vec::new();

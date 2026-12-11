@@ -250,6 +250,13 @@ pub(crate) struct EncryptedStashArchive {
     pub(crate) scan: crate::engine::snapshot_store::SnapshotScanSummary,
 }
 
+impl Drop for EncryptedStashArchive {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.staged_patch);
+        zeroize::Zeroize::zeroize(&mut self.unstaged_patch);
+    }
+}
+
 impl EncryptedStashArchive {
     pub(crate) fn is_empty(&self) -> bool {
         self.staged_patch.is_empty() && self.unstaged_patch.is_empty()
@@ -335,7 +342,57 @@ pub(crate) fn capture_worktree_diff_in(
     if archive.is_empty() {
         return Ok(None);
     }
-    archive.scan = archive.scan_contents();
+    let mut scan = archive.scan_contents();
+    // Binary patches encode file contents in base85 (`GIT binary patch`), which
+    // can hide plaintext secrets from patch-level scanning. When either patch
+    // contains a binary diff, also scan the actual changed file bytes directly.
+    let has_binary = archive
+        .staged_patch
+        .windows(b"GIT binary patch".len())
+        .any(|w| w == b"GIT binary patch")
+        || archive
+            .unstaged_patch
+            .windows(b"GIT binary patch".len())
+            .any(|w| w == b"GIT binary patch");
+    if has_binary {
+        if let Ok(names) =
+            crate::engine::git_cli::git_captured(repo, &["diff", "--name-only", "-z", "HEAD", "--"])
+        {
+            if names.success {
+                let mut tally = crate::leak_scan::Tally::default();
+                for raw_path in names.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+                    let Ok(rel) = std::str::from_utf8(raw_path) else {
+                        continue;
+                    };
+                    let full = repo.join(rel);
+                    if let Ok(meta) = std::fs::symlink_metadata(&full) {
+                        if meta.file_type().is_file() && meta.len() <= 8 * 1024 * 1024 {
+                            if let Ok(bytes) = std::fs::read(&full) {
+                                tally.inputs_scanned += 1;
+                                tally.scan_blob(rel, &bytes);
+                            }
+                        }
+                    }
+                }
+                let bin_scan =
+                    crate::engine::snapshot_store::SnapshotScanSummary::from_tally(&tally);
+                if !bin_scan.is_clean() {
+                    scan.hits_total = scan.hits_total.saturating_add(bin_scan.hits_total);
+                    for r in bin_scan.rules {
+                        if !scan.rules.contains(&r) {
+                            scan.rules.push(r);
+                        }
+                    }
+                    for p in bin_scan.paths {
+                        if !scan.paths.contains(&p) {
+                            scan.paths.push(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    archive.scan = scan;
     Ok(Some(archive))
 }
 

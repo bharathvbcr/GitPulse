@@ -829,6 +829,12 @@ struct ProposalFileRecord {
     bytes: Vec<u8>,
 }
 
+impl Drop for ProposalFileRecord {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.bytes);
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ProposalRecord {
     v: u32,
@@ -888,6 +894,12 @@ fn read_proposal_record_by_ref(
     ref_name: &str,
 ) -> Result<Option<ProposalRecord>, CommandError> {
     let (branch_hash, source_commit_oid) = split_proposal_ref(ref_name)?;
+    if let Err(e) = migrate_legacy_snapshot_refs_once(repo) {
+        log::warn!(
+            "legacy snapshot migration sweep failed on proposal read: {}",
+            e.message()
+        );
+    }
     let store = SnapshotStore::open(repo)?;
     let ns = proposal_store_namespace(branch_hash);
     let Some((_, bytes)) = store.read(&ns, source_commit_oid)? else {
@@ -959,7 +971,7 @@ pub fn create_proposal(
     let scan = scan_named_blobs(scan_blobs.iter().copied());
 
     let store = SnapshotStore::open(repo)?;
-    let _ = migrate_legacy_snapshot_refs_once(repo);
+    migrate_legacy_snapshot_refs_once(repo)?;
     let ns = proposal_store_namespace(&branch_hash);
 
     let zero_oid = absent_oid_for_len(oid_len);
@@ -1076,12 +1088,12 @@ pub fn read_proposal_by_ref(
     };
     let files = record
         .files
-        .into_iter()
+        .iter()
         .map(|f| ProposedFileEntry {
-            path: f.path,
-            mode: f.mode,
-            blob_oid: f.blob_oid,
-            bytes: f.bytes,
+            path: f.path.clone(),
+            mode: f.mode.clone(),
+            blob_oid: f.blob_oid.clone(),
+            bytes: f.bytes.clone(),
         })
         .collect();
     Ok(Some(ProposalPackage {
@@ -1140,6 +1152,12 @@ pub fn list_proposals(
     repo: &Path,
     branch: Option<&str>,
 ) -> Result<Vec<ProposalSummary>, CommandError> {
+    if let Err(e) = migrate_legacy_snapshot_refs_once(repo) {
+        log::warn!(
+            "legacy snapshot migration sweep failed on proposal list: {}",
+            e.message()
+        );
+    }
     Ok(list_proposals_report(repo, branch)?.proposals)
 }
 

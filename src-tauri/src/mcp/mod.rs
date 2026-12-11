@@ -8571,13 +8571,19 @@ fn handle_checkpoint_restore(a: CheckpointRestoreArgs) -> Result<Value, String> 
         format!("refs/gitpulse/turns/{}/{}", listed.key, entry.id)
     };
 
+    if a.confirm_secrets == Some(true) {
+        return Err(
+            "MCP callers cannot self-approve confirm_secrets=true; restore secret-bearing checkpoints via interactive user confirmation in the Waylode desktop UI."
+                .to_string(),
+        );
+    }
     crate::harness::guard_command(wt_path, &["git", "read-tree", "--reset", "-u", &full_ref])?;
     let restored = crate::engine::turn_checkpoint::restore_turn_checkpoint_with_options(
         std::path::Path::new(&a.repo_path),
         std::path::Path::new(wt_path),
         &full_ref,
         a.force.unwrap_or(false),
-        a.confirm_secrets.unwrap_or(false),
+        false,
     )?;
     Ok(json!({
         "ok": true,

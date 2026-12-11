@@ -55,6 +55,7 @@ pub const LEGACY_SNAPSHOT_REF_PREFIXES: [&str; 4] = [
 ];
 
 const MIGRATION_MARKER_FILE: &str = ".legacy_refs_migrated";
+const MIGRATION_PRUNE_PENDING_FILE: &str = ".legacy_prune_pending";
 
 /// Decrypted snapshot record `(40-char hex digest, zeroizing plaintext bytes)`.
 pub type DecryptedRecord = (String, Zeroizing<Vec<u8>>);
@@ -353,6 +354,84 @@ fn validate_namespace(namespace: &str) -> Result<Vec<&str>, StoreError> {
     Ok(parts)
 }
 
+/// Validates that `rel_path` inside `repo_root` cannot escape the repository
+/// via lexical traversal OR via any symlink along its ancestor directories or
+/// destination path. When `allow_replace_symlink` is `false`, an existing
+/// symlink at the final destination is also rejected so `fs::write` can never
+/// follow it outside the repository.
+pub fn validate_restore_destination(
+    repo_root: &Path,
+    rel_path: &str,
+    allow_replace_symlink: bool,
+) -> Result<PathBuf, String> {
+    let dest = crate::engine::git_cli::sandbox_join(repo_root, rel_path)?;
+    let rel = dest
+        .strip_prefix(repo_root)
+        .map_err(|_| format!("restore path {rel_path:?} escapes repository root"))?;
+    let mut cur = repo_root.to_path_buf();
+    let components: Vec<_> = rel.components().collect();
+    for (idx, comp) in components.iter().enumerate() {
+        cur.push(comp);
+        let is_last = idx + 1 == components.len();
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() && (!is_last || !allow_replace_symlink) {
+                    return Err(format!(
+                        "refusing to restore {rel_path:?} through symlink at {}",
+                        cur.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Remaining components do not exist yet and will be created as real dirs/files.
+                break;
+            }
+            Err(e) => {
+                return Err(format!("failed to inspect restore path {rel_path:?}: {e}"));
+            }
+        }
+    }
+    Ok(dest)
+}
+
+#[cfg(unix)]
+fn atomic_replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::rename(src, dst)
+}
+
+#[cfg(windows)]
+fn atomic_replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(source: *const u16, target: *const u16, flags: u32) -> i32;
+    }
+    fn to_wide(p: &Path) -> std::io::Result<Vec<u16>> {
+        let mut wide: Vec<u16> = p.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "path contains NUL byte",
+            ));
+        }
+        wide.push(0);
+        Ok(wide)
+    }
+    let src_w = to_wide(src)?;
+    let dst_w = to_wide(dst)?;
+    // MOVEFILE_REPLACE_EXISTING (0x1) | MOVEFILE_WRITE_THROUGH (0x8) = 9
+    if unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), 9) } == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn atomic_replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::rename(src, dst)
+}
+
 /// Advisory file lock guarding atomic operations within one namespace directory.
 struct NamespaceLock(File);
 
@@ -604,7 +683,7 @@ impl SnapshotStore {
             )));
         }
         let tmp_path = self.write_ciphertext_temp(&dir, &sealed)?;
-        if let Err(e) = fs::rename(&tmp_path, &final_path) {
+        if let Err(e) = atomic_replace_file(&tmp_path, &final_path) {
             let _ = fs::remove_file(&tmp_path);
             return Err(StoreError::Io(format!(
                 "failed to commit encrypted snapshot {namespace}/{id}: {e}"
@@ -649,7 +728,7 @@ impl SnapshotStore {
         }
 
         let tmp_path = self.write_ciphertext_temp(&dir, &sealed)?;
-        if let Err(e) = fs::rename(&tmp_path, &final_path) {
+        if let Err(e) = atomic_replace_file(&tmp_path, &final_path) {
             let _ = fs::remove_file(&tmp_path);
             return Err(StoreError::Io(format!(
                 "failed to commit encrypted snapshot {namespace}/{id}: {e}"
@@ -681,7 +760,7 @@ impl SnapshotStore {
         }
 
         let tmp_path = self.write_ciphertext_temp(&dir, &sealed)?;
-        if let Err(e) = fs::rename(&tmp_path, &final_path) {
+        if let Err(e) = atomic_replace_file(&tmp_path, &final_path) {
             let _ = fs::remove_file(&tmp_path);
             return Err(StoreError::Io(format!(
                 "failed to commit encrypted snapshot {namespace}/{id}: {e}"
@@ -979,7 +1058,9 @@ pub fn migrate_legacy_snapshot_refs(repo: &Path) -> Result<LegacyMigrationReport
         .into());
     }
 
-    // Immediately prune now-unreachable legacy snapshot blobs from `.git/objects`.
+    // Immediately repack & prune now-unreachable legacy snapshot blobs (both
+    // loose and packed) from `.git/objects`.
+    let _ = git_captured(&canon, &["repack", "-a", "-d", "-q"]);
     let prune_run = git_captured(&canon, &["prune", "--expire=now"])?;
     let pruned_objects = prune_run.success;
 
@@ -991,7 +1072,9 @@ pub fn migrate_legacy_snapshot_refs(repo: &Path) -> Result<LegacyMigrationReport
 }
 
 /// Runs [`migrate_legacy_snapshot_refs`] at most once per repository, recording
-/// a marker in the repo's encrypted snapshot store directory.
+/// a marker in the repo's encrypted snapshot store directory only after both
+/// ref deletion and object pruning succeed. If a prior run deleted refs but
+/// failed to prune, retries the repack+prune pass before marking complete.
 pub fn migrate_legacy_snapshot_refs_once(
     repo: &Path,
 ) -> Result<LegacyMigrationReport, CommandError> {
@@ -1004,8 +1087,32 @@ pub fn migrate_legacy_snapshot_refs_once(
             pruned_objects: false,
         });
     }
-    let report = migrate_legacy_snapshot_refs(repo)?;
-    let _ = fs::write(&marker, b"v1\n");
+    let pending = store.repo_dir().join(MIGRATION_PRUNE_PENDING_FILE);
+    let mut report = migrate_legacy_snapshot_refs(repo)?;
+    if !report.deleted_refs.is_empty() && !report.pruned_objects {
+        let _ = fs::write(&pending, b"v1\n");
+        return Err(CommandError::plain(
+            "Legacy snapshot refs were deleted, but pruning unreachable Git objects failed; will retry on next access",
+        ));
+    }
+    if report.deleted_refs.is_empty() && pending.is_file() {
+        let repo_str = repo
+            .to_str()
+            .ok_or_else(|| CommandError::plain("repository path is not valid UTF-8"))?;
+        let canon = validate_repo_git_safe(repo_str)?;
+        let _ = git_captured(&canon, &["repack", "-a", "-d", "-q"]);
+        let prune_run = git_captured(&canon, &["prune", "--expire=now"])?;
+        if !prune_run.success {
+            return Err(CommandError::plain(format!(
+                "Retry pruning unreachable legacy snapshot objects failed: {}",
+                String::from_utf8_lossy(&prune_run.stderr).trim()
+            )));
+        }
+        report.pruned_objects = true;
+    }
+    let _ = fs::remove_file(&pending);
+    fs::write(&marker, b"v1\n")
+        .map_err(|e| CommandError::plain(format!("failed writing migration marker: {e}")))?;
     Ok(report)
 }
 
@@ -1324,7 +1431,17 @@ pub fn read_commit_blob_map(
 ) -> HashMap<String, (String, Vec<u8>)> {
     let mut out = HashMap::new();
     for path in paths {
-        let Ok(ls) = git_captured(repo, &["ls-tree", "-z", commit_oid, "--", path]) else {
+        let Ok(ls) = git_captured(
+            repo,
+            &[
+                "--literal-pathspecs",
+                "ls-tree",
+                "-z",
+                commit_oid,
+                "--",
+                path,
+            ],
+        ) else {
             continue;
         };
         if !ls.success || ls.stdout.is_empty() {

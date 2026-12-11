@@ -5357,6 +5357,13 @@ struct OpSnapshotPayload {
     scan: crate::engine::snapshot_store::SnapshotScanSummary,
 }
 
+impl Drop for OpSnapshotPayload {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.staged_patch);
+        zeroize::Zeroize::zeroize(&mut self.unstaged_patch);
+    }
+}
+
 #[derive(Debug, Clone)]
 struct LiveRefRow {
     refname: String,
@@ -5558,6 +5565,11 @@ fn prune_op_snapshots_locked(
             }
             if keep_seq == Some(seq) && max_ops > 0 {
                 continue;
+            }
+            if let Some(k) = keep_seq {
+                if seq > k {
+                    continue;
+                }
             }
             if store.delete(OP_STORE_NAMESPACE, &seq.to_string())? {
                 removed += 1;
@@ -6281,7 +6293,7 @@ impl GitWriter {
             .unwrap_or_default();
 
         let store = crate::engine::snapshot_store::SnapshotStore::open(&repo)?;
-        let _ = crate::engine::snapshot_store::migrate_legacy_snapshot_refs_once(&repo);
+        crate::engine::snapshot_store::migrate_legacy_snapshot_refs_once(&repo)?;
         let existing_tips = list_op_ref_tips(&repo)?;
         let mut next_seq = existing_tips
             .last()
@@ -6427,6 +6439,12 @@ impl GitWriter {
         limit: usize,
     ) -> Result<OpSnapshotList, CommandError> {
         let repo = validate_repo(repo_path)?;
+        if let Err(e) = crate::engine::snapshot_store::migrate_legacy_snapshot_refs_once(&repo) {
+            log::warn!(
+                "legacy snapshot migration sweep failed on op list: {}",
+                e.message()
+            );
+        }
         let live_refs = read_heads_and_tags(&repo)?;
         let live_map: HashMap<String, String> =
             live_refs.into_iter().map(|r| (r.refname, r.oid)).collect();
@@ -6441,12 +6459,12 @@ impl GitWriter {
             };
             let refs = payload
                 .refs
-                .into_iter()
+                .iter()
                 .map(|r| {
                     let current_oid = live_map.get(&r.refname).cloned();
                     OpRefEntry {
-                        refname: r.refname,
-                        oid: r.oid,
+                        refname: r.refname.clone(),
+                        oid: r.oid.clone(),
                         current_oid,
                     }
                 })
@@ -6456,10 +6474,10 @@ impl GitWriter {
                 op_ref,
                 snapshot_oid,
                 created_at: payload.created_at,
-                command: payload.command,
-                head_ref: payload.head_ref,
-                head_oid: payload.head_oid,
-                stash_oid: payload.stash_oid,
+                command: payload.command.clone(),
+                head_ref: payload.head_ref.clone(),
+                head_oid: payload.head_oid.clone(),
+                stash_oid: payload.stash_oid.clone(),
                 refs,
             });
         }
@@ -6489,10 +6507,10 @@ impl GitWriter {
             .collect();
         let expected_refs = payload
             .refs
-            .into_iter()
+            .iter()
             .map(|r| OpUndoExpectation {
                 expected_oid: live_refs.get(&r.refname).cloned(),
-                refname: r.refname,
+                refname: r.refname.clone(),
             })
             .collect();
         Ok(OpUndoPlan {
@@ -6609,10 +6627,15 @@ impl GitWriter {
                 scan: payload.scan.clone(),
             };
             let live_scan = archive.scan_contents();
-            if !live_scan.is_clean() && !plan.confirm_secrets {
+            let effective_scan = if !live_scan.is_clean() {
+                live_scan
+            } else {
+                payload.scan.clone()
+            };
+            if !effective_scan.is_clean() && !plan.confirm_secrets {
                 return Err(crate::engine::snapshot_store::format_secret_block_error(
                     &format!("op snapshot {} undo", plan.seq),
-                    &live_scan,
+                    &effective_scan,
                 )
                 .into());
             }
