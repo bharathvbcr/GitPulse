@@ -1,8 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { installWindowStatePersistence, type WindowStateStorage } from "./windowState";
+import {
+  CASCADE_STEP_PX,
+  installWindowStatePersistence,
+  windowStateStorageKey,
+  type WindowStateStorage,
+} from "./windowState";
 
 /** The Tauri window API, as one object the test can drive and inspect. */
 const win = {
+  label: "main",
   setSize: vi.fn(async () => {}),
   setPosition: vi.fn(async () => {}),
   maximize: vi.fn(async () => {}),
@@ -52,7 +58,10 @@ const SAVED = JSON.stringify({ x: 100, y: 120, width: 1280, height: 850, maximiz
 
 beforeEach(() => {
   vi.useFakeTimers();
-  for (const fn of Object.values(win)) fn.mockClear();
+  win.label = "main";
+  for (const fn of Object.values(win)) {
+    if (typeof fn === "function") fn.mockClear();
+  }
   unlistenResize.mockClear();
   unlistenMove.mockClear();
   availableMonitors.mockClear();
@@ -170,5 +179,88 @@ describe("installWindowStatePersistence", () => {
     const dispose = await installWindowStatePersistence(true, memoryStorage({ [KEY]: SAVED }));
     expect(() => dispose()).not.toThrow();
     expect(win.setSize).not.toHaveBeenCalled();
+  });
+
+  it("keeps first-time popout initial size instead of inheriting main window bounds", async () => {
+    win.label = "waylode-popout-diff-1";
+    const storage = memoryStorage({ [KEY]: SAVED });
+    const dispose = await installWindowStatePersistence(true, storage, 400, { kind: "diff" });
+
+    expect(win.setSize).not.toHaveBeenCalled();
+    expect(win.setPosition).not.toHaveBeenCalled();
+    expect(storage.data.get(KEY)).toBe(SAVED);
+    dispose();
+  });
+
+  it("persists diff and terminal popout moves to their own keys without touching main", async () => {
+    win.label = "waylode-popout-terminal-1";
+    win.outerSize.mockResolvedValueOnce({ width: 960, height: 620 });
+    win.outerPosition.mockResolvedValueOnce({ x: 320, y: 200 });
+    const storage = memoryStorage({ [KEY]: SAVED });
+    const terminalKey = windowStateStorageKey("terminal");
+
+    const dispose = await installWindowStatePersistence(true, storage, 50, { kind: "terminal" });
+    (win.onMoved.mock.calls[0]![0] as () => void)();
+    await vi.advanceTimersByTimeAsync(60);
+
+    expect(storage.data.get(KEY)).toBe(SAVED);
+    expect(JSON.parse(storage.data.get(terminalKey)!)).toEqual({
+      x: 320,
+      y: 200,
+      width: 960,
+      height: 620,
+      maximized: false,
+    });
+    dispose();
+  });
+
+  it("cascades repeated popouts based on the window label counter", async () => {
+    win.label = "waylode-popout-diff-3";
+    const diffKey = windowStateStorageKey("diff");
+    const savedDiff = JSON.stringify({ x: 200, y: 150, width: 1180, height: 820, maximized: false });
+    const storage = memoryStorage({ [KEY]: SAVED, [diffKey]: savedDiff });
+
+    const dispose = await installWindowStatePersistence(true, storage, 400, { kind: "diff" });
+
+    expect(win.setSize).toHaveBeenCalledWith(expect.objectContaining({ width: 1180, height: 820 }));
+    expect(win.setPosition).toHaveBeenCalledWith(
+      expect.objectContaining({
+        x: 200 + 2 * CASCADE_STEP_PX,
+        y: 150 + 2 * CASCADE_STEP_PX,
+      }),
+    );
+    dispose();
+  });
+
+  it("clamps a cascaded popout back onto an active monitor when offset pushes it off-screen", async () => {
+    win.label = "waylode-popout-terminal-1";
+    const terminalKey = windowStateStorageKey("terminal");
+    const nearEdge = JSON.stringify({ x: 1820, y: 980, width: 960, height: 620, maximized: false });
+    const storage = memoryStorage({ [terminalKey]: nearEdge });
+
+    const dispose = await installWindowStatePersistence(true, storage, 400, {
+      kind: "terminal",
+      cascadeIndex: 10,
+    });
+
+    const position = (win.setPosition.mock.calls as unknown as [{ x: number; y: number }][])[0]?.[0] as {
+      x: number;
+      y: number;
+    };
+    expect(position.x).toBeGreaterThanOrEqual(0);
+    expect(position.y).toBeGreaterThanOrEqual(0);
+    expect(position.x + 960).toBeLessThanOrEqual(1920);
+    expect(position.y + 620).toBeLessThanOrEqual(1080);
+    dispose();
+  });
+
+  it("never cascades the main window even if cascadeIndex is supplied", async () => {
+    const dispose = await installWindowStatePersistence(true, memoryStorage({ [KEY]: SAVED }), 400, {
+      kind: "main",
+      cascadeIndex: 4,
+    });
+
+    expect(win.setPosition).toHaveBeenCalledWith(expect.objectContaining({ x: 100, y: 120 }));
+    dispose();
   });
 });

@@ -209,7 +209,8 @@
   import { applyTabWidth } from "./lib/ui/codeDisplay";
   import { applyReduceMotion } from "./lib/motion/motionPreference";
   import { installTransparencyPreference } from "./lib/ui/transparencyPreference";
-  import { installWindowStatePersistence } from "./lib/desktop/windowState";
+  import { installWindowStatePersistence, type WindowKind } from "./lib/desktop/windowState";
+  import { parsePopoutQuery } from "./lib/windowing/popout";
   import { askChoice, askConfirm, isPromptOpen } from "./lib/stores/modalStore";
   import { sessionByNativeId, terminalSessions } from "./lib/terminal/sessionRegistry";
   import { focusTerminalSession } from "./lib/terminal/sessionFocus";
@@ -242,8 +243,10 @@
   import { flushPendingWrites } from "./lib/async/deferredWrite";
   import { isSettingsSectionId, type SettingsSectionId } from "./lib/ui/settingsSections";
 
-  const isPopoutMode =
-    typeof window !== "undefined" && /[?&]popout=(diff|terminal)\b/.test(window.location.search);
+  const popoutTarget =
+    typeof window !== "undefined" ? parsePopoutQuery(window.location.search) : null;
+  const isPopoutMode = popoutTarget !== null;
+  const windowKind: WindowKind = popoutTarget?.kind ?? "main";
 
   let isRebaseModalOpen = $state(false);
   let isCloneModalOpen = $state(false);
@@ -1202,7 +1205,9 @@
     // Window geometry is remembered like everything else about a session.
     // Detached from runBootSequence: a slow monitor enumeration must not delay
     // the workspace restoring, and a refusal here is never fatal.
-    void installWindowStatePersistence(isTauri()).then(
+    void installWindowStatePersistence(isTauri(), undefined, undefined, {
+      kind: windowKind,
+    }).then(
       (dispose) => track(dispose),
       (error) => diagnostics.warn("boot:window-state", error),
     );
