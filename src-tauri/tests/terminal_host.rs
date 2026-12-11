@@ -705,3 +705,164 @@ fn a_missing_host_binary_fails_closed_instead_of_running_in_process() {
         "failed host launch must record a trouble message"
     );
 }
+
+/// Protocol 8 acceptance: sustained 64 KiB output bursts on session A must not
+/// cause head-of-line delay on `Request::Write` round-trips for session B on
+/// the separate control socket.
+#[test]
+fn control_write_stays_low_latency_during_sustained_output_flood() {
+    let dir = host_dir();
+    let repo = repo();
+    let app = App::new(dir.path());
+    let _stop = Stop(app.state.clone());
+
+    // Session A floods sustained 64 KiB blocks for ~2 seconds.
+    let flooder = app.shell(
+        repo.path(),
+        "dd if=/dev/zero bs=65536 count=256 2>/dev/null | tr '\\0' 'A'; printf 'FLOOD_DONE\\n'; read x",
+    );
+    // Session B is an interactive echo loop.
+    let interactive = app.shell(repo.path(), "printf 'READY_B\\n'; cat");
+    assert!(
+        wait_for(Duration::from_secs(10), || {
+            app.text(&interactive).contains("READY_B")
+        }),
+        "interactive session never became ready"
+    );
+    // Wait until session A is actively streaming output.
+    assert!(
+        wait_for(Duration::from_secs(10), || {
+            app.text(&flooder).len() >= 16 * 1024
+        }),
+        "flooder never started streaming"
+    );
+
+    // Measure Request::Write round-trip latencies on session B while A floods.
+    let mut worst_write = Duration::ZERO;
+    for i in 0..20 {
+        let marker = format!("PING_{i}\n");
+        let start = Instant::now();
+        write_to_session(&app.state, &interactive, &marker).unwrap();
+        worst_write = worst_write.max(start.elapsed());
+    }
+    assert!(
+        worst_write < Duration::from_millis(500),
+        "control socket write stalled for {worst_write:?} during output flood"
+    );
+    assert!(
+        wait_for(Duration::from_secs(10), || {
+            app.text(&interactive).contains("PING_19")
+        }),
+        "interactive session echo did not arrive"
+    );
+}
+
+/// Protocol 8 acceptance: a blocked `OutputSink` on session A must not stall
+/// output delivery for session B because delivery workers are sharded by
+/// session ID.
+#[test]
+fn blocked_sink_in_one_session_does_not_stall_output_in_another() {
+    let dir = host_dir();
+    let repo = repo();
+    let app = App::new(dir.path());
+    let _stop = Stop(app.state.clone());
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let release_for_sink = release.clone();
+    let blocking_sink = OutputSink::channel(tauri::ipc::Channel::new(move |body| {
+        if matches!(body, tauri::ipc::InvokeResponseBody::Raw(_)) {
+            let _ = entered_tx.send(());
+            let (lock, cvar) = &*release_for_sink;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = cvar.wait(released).unwrap();
+            }
+        }
+        Ok(())
+    }));
+
+    // Session A uses the blocking sink; its first output frame parks its shard.
+    let _blocked = spawn_session(
+        app.app.handle(),
+        &app.state,
+        repo.path().to_str().unwrap(),
+        24,
+        80,
+        Some("/bin/sh".into()),
+        Some(vec!["-c".into(), "printf 'BLOCK_ME\\n'; read x".into()]),
+        None,
+        blocking_sink,
+    )
+    .unwrap();
+    entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("blocking sink was never entered");
+
+    // Session B runs on a different delivery shard and must deliver promptly
+    // while session A's sink is still blocked.
+    let fast = app.shell(repo.path(), "printf 'FAST_B_OK\\n'; read x");
+    let start = Instant::now();
+    let arrived = wait_for(Duration::from_secs(5), || {
+        app.text(&fast).contains("FAST_B_OK")
+    });
+    let elapsed = start.elapsed();
+
+    // Unblock session A before asserting so teardown is always clean.
+    {
+        let (lock, cvar) = &*release;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+
+    assert!(
+        arrived,
+        "session B output stalled while session A's sink was blocked"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "session B output took too long ({elapsed:?}) while session A was blocked"
+    );
+}
+
+/// Protocol 8 acceptance: `Attach` must deliver every replayed frame to the
+/// session's sink before the control reply resolves (`barrier_seq` ordering).
+#[test]
+fn attach_replays_all_buffered_output_before_control_reply_resolves() {
+    let dir = host_dir();
+    let repo = repo();
+
+    let first = App::new(dir.path());
+    let id = first.shell(repo.path(), "printf 'REPLAY_HEAD\\nREPLAY_TAIL\\n'; read x");
+    assert!(
+        wait_for(Duration::from_secs(10), || {
+            first.text(&id).contains("REPLAY_TAIL")
+        }),
+        "initial output never arrived"
+    );
+    // Disconnect the first app while leaving the host and session alive.
+    waylode_lib::teardown::close_terminals(&first.state);
+    drop(first);
+
+    // A second app connects and attaches with a direct recording sink so we
+    // can assert synchronously at the instant `attach_session` returns.
+    let next = App::new(dir.path());
+    let _stop = Stop(next.state.clone());
+    let replayed = Arc::new(Mutex::new(Vec::new()));
+    let replayed_for_sink = replayed.clone();
+    let sink = OutputSink::channel(tauri::ipc::Channel::new(move |body| {
+        if let tauri::ipc::InvokeResponseBody::Raw(bytes) = body {
+            replayed_for_sink.lock().unwrap().extend_from_slice(&bytes);
+        }
+        Ok(())
+    }));
+    attach_session(&next.state, &id, 24, 80, sink).unwrap();
+
+    // Immediately after `attach_session` returns (no polling/sleep!), every
+    // replayed frame up to `barrier_seq` must already be in `replayed`.
+    let text = String::from_utf8_lossy(&replayed.lock().unwrap()).into_owned();
+    assert!(
+        text.contains("REPLAY_HEAD") && text.contains("REPLAY_TAIL"),
+        "attach returned before replay frames were delivered: {text:?}"
+    );
+}

@@ -50,20 +50,55 @@ itself dying. Only moving the masters out of the app can.
 
 ## Protocol
 
-A unix-domain `SOCK_STREAM` socket, one frame at a time in each direction (currently
-`PROTOCOL = 5` in `src-tauri/src/terminal/host/proto.rs`):
+Two paired unix-domain `SOCK_STREAM` sockets per connected app — a **control socket**
+and a **data socket** — carrying one frame at a time in each direction (currently
+`PROTOCOL = 8` in `src-tauri/src/terminal/host/proto.rs`):
 
 * **Protocol versions:** `3` added `Transcript` ([Saved transcripts](#saved-transcripts));
   `4` added child-orchestration lineage (`Telemetry`, `SetAgentMeta`,
-  `OrchestrationSnapshot`, `TranscriptTail::total_bytes`); **`5`** added the
+  `OrchestrationSnapshot`, `TranscriptTail::total_bytes`); `5` added the
   `screen` notice channel (agent permission dialogs read off rendered terminal
   output via `note_prompt_notice`, alongside hooked `permission_prompt` reports)
-  and the prompt fields on `Telemetry`. `ListeningPorts` also scopes agent CLI
-  exclusions at `SHELL_PROCESS_NAMES` (`src-tauri/src/terminal/port_probe.rs`)
-  so dev servers started through an agent's shell remain visible. A protocol-4
-  host left running across an update (`compat_v4.rs`) cannot report `screen`
-  prompts, so it is treated as another protocol's host (list/read/stop-only,
-  retired when idle).
+  and the prompt fields on `Telemetry`. `6` added `SpawnRequest::isolation`.
+  **`8`** splits control and data traffic onto two sockets bound during the
+  handshake via a host-issued single-use token (`Request::OpenData` →
+  `OpenDataReply { token }` on the control socket, followed by
+  `Request::AttachData { token }` on the data socket), adds per-session
+  Deficit Round-Robin (DRR, 16 KiB quantum) fair scheduling with a low-priority
+  background tier on the server's data writer, adds monotonic per-session
+  sequence numbers (`seq`) on data frames (`Output`, `End`, `Loss`) paired with
+  `AttachReply { spawned, barrier_seq }` on `Attach` and `AttachTracked` replies,
+  and replaces the client's single delivery thread with a bounded sharded pool
+  (`DELIVERY_SHARDS = 8`) backed by an `RwLock` over `Inner.proxies`.
+  `ListeningPorts` also scopes agent CLI exclusions at `SHELL_PROCESS_NAMES`
+  (`src-tauri/src/terminal/port_probe.rs`) so dev servers started through an
+  agent's shell remain visible. Hosts speaking protocols `4`, `5`, `6`, or `7`
+  left running across an update (`legacy::COMPAT_PROTOCOLS`) remain compatible
+  through the frozen v4 dialect (list/read/stop-only, retired when idle).
+* **Split control & data sockets:**
+  * **Control socket:** all app → host `Request` frames (`hello`, `open_data`,
+    `retire`, `spawn`, `write`, `resize`, `ack`, `detach`, `detach_all`,
+    `attach`, `attach_tracked`, `kill`, `stop_all`, `list`, `context`,
+    `listening_ports`, `background`, `limit`, `stall`, `receipts`, `forget`,
+    `transcript`, `telemetry`, `set_agent_meta`, `orchestration_snapshot`,
+    and the test-only `wakeups`, `size`, `hold`, `release`) and host → app
+    `reply`, `notice`, `scan_drops`, and `exit` frames. Because bulk PTY output
+    no longer shares this socket, keystrokes, resizes, acks, and attaches never
+    suffer head-of-line delay behind output bursts.
+  * **Data socket:** bound to the active app connection by presenting the
+    single-use token from `open_data` in `attach_data`, preserving one-app-at-a-time
+    ownership. Carries host → app `output`, `end`, and `loss` frames with
+    per-session monotonic `seq` numbers, scheduled across sessions via 16 KiB
+    Deficit Round-Robin for visible sessions and a low-priority tier for
+    background sessions.
+  * **Paired teardown:** if either socket closes or hits `WRITE_DEADLINE` (5 s),
+    the host closes the paired socket and detaches all views cleanly.
+  * **Per-session barrier ordering & sharded delivery:** on `attach` and
+    `attach_tracked`, the host returns `AttachReply { spawned, barrier_seq }`
+    recording the highest data-socket `seq` enqueued for that session during
+    replay. The client's `Connection::call_in_order` waits only until that
+    session's delivery worker shard reaches `barrier_seq` — never blocking on
+    other sessions' output or slow sinks.
 * A frame is a 4-byte big-endian header length, that many bytes of JSON (the
   typed header, at most 512 KiB — a spawn request carries argv and environment,
   each bounded at 128 KiB by `validate_pty_options`), a 4-byte big-endian
@@ -79,22 +114,18 @@ A unix-domain `SOCK_STREAM` socket, one frame at a time in each direction (curre
   refused to the view exactly as in-process. The cost is the "second
   flow-control layer" the card warned of: an acknowledgement is a round trip
   (`cmd_terminal_ack` runs it on the control pool, not on an async-runtime
-  worker). Requests: `hello`, `retire`,
-  `spawn`, `write`, `resize`, `ack`, `detach`, `detach_all`, `attach`,
-  `attach_tracked`, `kill`, `stop_all`, `list`, `context`, `listening_ports`,
-  `background`, `limit`, `stall`, `receipts`, `forget`, `transcript` (protocol 3),
-  `telemetry`, `set_agent_meta`, `orchestration_snapshot` (protocol 4+),
-  and the test-only `wakeups`, `size`, `hold`, `release`.
+  worker).
 * The app keeps each session's input and geometry lanes in front of the host,
   as in-process: a session's keystrokes go one at a time in order, a full
   queue is refused at once, and a call dropped before its turn is skipped
   rather than sent. The host queues what arrives on its own lanes for the
   session, so a close waiting out its hangup grace never holds up typing.
-* Host → app events: `output` (raw bytes for a session's current view),
-  `end` (the session's last byte has been sent), `loss` (output a live view
-  will never see), `notice` (an alert the reader's scanner raised, its
-  `event` and `channel` read back against their closed vocabularies),
-  `scan_drops`, and `exit` (the authoritative exit payload).
+* Host → app events: `output` (raw bytes for a session's current view, with
+  `seq`), `end` (the session's last byte has been sent, with `seq`), `loss`
+  (output a live view will never see, with `seq`), `notice` (an alert the
+  reader's scanner raised, its `event` and `channel` read back against their
+  closed vocabularies), `scan_drops`, and `exit` (the authoritative exit
+  payload).
 * `hello` and `retire`, and the reply to each, are the only frames whose
   layout is frozen across versions: `{"id":…,"op":"hello","protocol":N,"build":"…"}`
   answered with `{"protocol":N,"build":"…","pid":…,"sessions":…}`, and

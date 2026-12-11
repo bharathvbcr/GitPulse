@@ -12,7 +12,8 @@
 //! stopped reading for [`WRITE_DEADLINE`] — the next is welcome.
 
 use super::proto::{
-    self, Envelope, Hello, HostFrame, Request, Retired, WireEnded, WireNotice, PROTOCOL,
+    self, AttachReply, Envelope, Hello, HostFrame, OpenDataReply, Request, Retired, WireEnded,
+    WireNotice, PROTOCOL,
 };
 use super::receipts::Receipts;
 use super::transcripts::{ArmError, Limits, Transcripts};
@@ -21,8 +22,8 @@ use crate::terminal::{
     TranscriptRead,
 };
 use serde::Serialize;
-use std::collections::HashMap;
-use std::io::BufReader;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{BufReader, Read};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -114,34 +115,377 @@ pub mod exit_code {
     pub const OCCUPIED: i32 = 3;
 }
 
-/// The one app connection.
+/// Per-session Deficit Round-Robin quantum on the data socket: small enough
+/// that interactive echo in one visible tab overtakes 64 KiB output bursts in
+/// another visible tab within a single chunk.
+const DRR_QUANTUM: usize = 16 * 1024;
+
+#[derive(Default)]
+struct SessionQueue {
+    frames: VecDeque<(HostFrame, Vec<u8>)>,
+    deficit: usize,
+}
+
+#[derive(Default)]
+struct DataQueueState {
+    /// Monotonic per-session sequence counter (first frame is 1).
+    next_seq: HashMap<String, u64>,
+    /// Per-session strict FIFO queues for sessions with pending data frames.
+    sessions: HashMap<String, SessionQueue>,
+    /// Active visible sessions in round-robin order (high-priority tier).
+    visible_ring: VecDeque<String>,
+    /// Active background sessions in round-robin order (low-priority tier,
+    /// served only when `visible_ring` is empty).
+    background_ring: VecDeque<String>,
+    /// Session IDs currently marked background by `Request::Background`.
+    background: HashSet<String>,
+    closed: bool,
+}
+
+/// Fair-scheduled outgoing queue for the paired data socket.
+#[derive(Default)]
+struct DataQueue {
+    state: Mutex<DataQueueState>,
+    ready: Condvar,
+}
+
+impl DataQueue {
+    fn enqueue_with_seq(
+        &self,
+        session: &str,
+        make_frame: impl FnOnce(u64) -> HostFrame,
+        payload: Vec<u8>,
+    ) -> Result<u64, String> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.closed {
+            return Err("the app's connection is closed".into());
+        }
+        let seq = {
+            let entry = state.next_seq.entry(session.to_owned()).or_insert(0);
+            *entry += 1;
+            *entry
+        };
+        let frame = make_frame(seq);
+        let is_background = state.background.contains(session);
+        let was_empty = state
+            .sessions
+            .get(session)
+            .is_none_or(|q| q.frames.is_empty());
+        state
+            .sessions
+            .entry(session.to_owned())
+            .or_default()
+            .frames
+            .push_back((frame, payload));
+        if was_empty {
+            if is_background {
+                state.background_ring.push_back(session.to_owned());
+            } else {
+                state.visible_ring.push_back(session.to_owned());
+            }
+        }
+        self.ready.notify_one();
+        Ok(seq)
+    }
+
+    fn enqueue_output(&self, session: &str, bytes: &[u8]) -> Result<u64, String> {
+        self.enqueue_with_seq(
+            session,
+            |seq| HostFrame::Output {
+                session: session.to_owned(),
+                seq,
+            },
+            bytes.to_vec(),
+        )
+    }
+
+    fn enqueue_end(&self, session: &str) -> Result<u64, String> {
+        self.enqueue_with_seq(
+            session,
+            |seq| HostFrame::End {
+                session: session.to_owned(),
+                seq,
+            },
+            Vec::new(),
+        )
+    }
+
+    fn enqueue_loss(&self, loss: TerminalLossPayload) -> Result<u64, String> {
+        let session = loss.id.clone();
+        self.enqueue_with_seq(&session, |seq| HostFrame::Loss { loss, seq }, Vec::new())
+    }
+
+    fn current_seq(&self, session: &str) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .next_seq
+            .get(session)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn set_background(&self, sessions: &[String]) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let new_bg: HashSet<String> = sessions.iter().cloned().collect();
+        let mut new_visible = VecDeque::new();
+        let mut new_background = VecDeque::new();
+        let mut seen = HashSet::new();
+        let old_visible = std::mem::take(&mut state.visible_ring);
+        let old_background = std::mem::take(&mut state.background_ring);
+        for id in old_visible.into_iter().chain(old_background) {
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            if state
+                .sessions
+                .get(&id)
+                .is_some_and(|q| !q.frames.is_empty())
+            {
+                if new_bg.contains(&id) {
+                    new_background.push_back(id);
+                } else {
+                    new_visible.push_back(id);
+                }
+            }
+        }
+        state.background = new_bg;
+        state.visible_ring = new_visible;
+        state.background_ring = new_background;
+        self.ready.notify_one();
+    }
+
+    fn pop(&self) -> Option<(HostFrame, Vec<u8>)> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if state.closed {
+                return None;
+            }
+            if let Some(item) = Self::pop_from_ring(&mut state, true)
+                .or_else(|| Self::pop_from_ring(&mut state, false))
+            {
+                return Some(item);
+            }
+            state = self
+                .ready
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn pop_from_ring(state: &mut DataQueueState, visible: bool) -> Option<(HostFrame, Vec<u8>)> {
+        loop {
+            let session_id = if visible {
+                state.visible_ring.pop_front()?
+            } else {
+                state.background_ring.pop_front()?
+            };
+            let only_in_ring = if visible {
+                state.visible_ring.is_empty()
+            } else {
+                state.background_ring.is_empty()
+            };
+            let Some(queue) = state.sessions.get_mut(&session_id) else {
+                continue;
+            };
+            let Some((_, front_payload)) = queue.frames.front() else {
+                state.sessions.remove(&session_id);
+                continue;
+            };
+            let cost = front_payload.len().max(1);
+            queue.deficit = queue.deficit.saturating_add(DRR_QUANTUM);
+            if only_in_ring && queue.deficit < cost {
+                // Sole active session in this tier: avoid redundant rounds.
+                queue.deficit = cost;
+            }
+            if queue.deficit >= cost {
+                let item = queue.frames.pop_front()?;
+                queue.deficit -= cost;
+                if queue.frames.is_empty() {
+                    state.sessions.remove(&session_id);
+                } else if visible {
+                    state.visible_ring.push_back(session_id);
+                } else {
+                    state.background_ring.push_back(session_id);
+                }
+                return Some(item);
+            }
+            // Keep accumulated deficit and yield to the next session in this ring.
+            if visible {
+                state.visible_ring.push_back(session_id);
+            } else {
+                state.background_ring.push_back(session_id);
+            }
+        }
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.closed = true;
+        state.sessions.clear();
+        state.visible_ring.clear();
+        state.background_ring.clear();
+        self.ready.notify_all();
+    }
+}
+
+fn generate_data_token() -> String {
+    let mut raw = [0u8; 16];
+    if getrandom::fill(&mut raw).is_err() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        raw.copy_from_slice(&nanos.to_le_bytes());
+    }
+    let mut hex = String::with_capacity(32);
+    for byte in raw {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// The one app connection: a control socket for RPCs and lifecycle events, and
+/// a paired data socket (bound via single-use token) for fair-scheduled output.
 struct Conn {
-    writer: Mutex<UnixStream>,
-    /// Kept to shut the connection down from any thread, which ends its read
-    /// loop as well.
-    control: UnixStream,
+    control_writer: Mutex<UnixStream>,
+    /// Kept to shut the control connection down from any thread, which ends
+    /// its read loop as well.
+    control_stream: UnixStream,
+    /// Single-use token issued by `Request::OpenData` and consumed by
+    /// `Request::AttachData` on the paired data socket.
+    data_token: Mutex<Option<String>>,
+    data_bound: AtomicBool,
+    /// Kept to shut the paired data socket down whenever the connection closes.
+    data_stream: Mutex<Option<UnixStream>>,
+    data_queue: Arc<DataQueue>,
     closed: AtomicBool,
 }
 
 impl Conn {
     fn new(stream: &UnixStream) -> std::io::Result<Self> {
         Ok(Self {
-            writer: Mutex::new(stream.try_clone()?),
-            control: stream.try_clone()?,
+            control_writer: Mutex::new(stream.try_clone()?),
+            control_stream: stream.try_clone()?,
+            data_token: Mutex::default(),
+            data_bound: AtomicBool::new(false),
+            data_stream: Mutex::default(),
+            data_queue: Arc::default(),
             closed: AtomicBool::new(false),
         })
     }
 
-    fn send(&self, header: &HostFrame, payload: &[u8]) -> Result<(), String> {
+    fn send_control(&self, header: &HostFrame, payload: &[u8]) -> Result<(), String> {
         if self.closed.load(Ordering::Acquire) {
             return Err("the app's connection is closed".into());
         }
-        let mut writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut writer = self
+            .control_writer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         proto::write_frame(&mut *writer, header, payload).map_err(|error| {
             drop(writer);
             self.close();
             format!("the app's connection failed: {error}")
         })
+    }
+
+    fn send_data_output(&self, session: &str, bytes: &[u8]) -> Result<(), String> {
+        self.data_queue.enqueue_output(session, bytes).map(|_| ())
+    }
+
+    fn send_data_end(&self, session: &str) -> Result<(), String> {
+        self.data_queue.enqueue_end(session).map(|_| ())
+    }
+
+    fn send_data_loss(&self, loss: TerminalLossPayload) -> Result<(), String> {
+        self.data_queue.enqueue_loss(loss).map(|_| ())
+    }
+
+    fn current_seq(&self, session: &str) -> u64 {
+        self.data_queue.current_seq(session)
+    }
+
+    fn set_background(&self, sessions: &[String]) {
+        self.data_queue.set_background(sessions);
+    }
+
+    fn issue_data_token(&self) -> Result<String, String> {
+        if self.is_closed() {
+            return Err("the app's connection is closed".into());
+        }
+        if self.data_bound.load(Ordering::Acquire) {
+            return Err("a data socket is already bound to this connection".into());
+        }
+        let token = generate_data_token();
+        *self
+            .data_token
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(token.clone());
+        Ok(token)
+    }
+
+    fn bind_data_stream(&self, token: &str, stream: &UnixStream) -> Result<(), String> {
+        if self.is_closed() {
+            return Err("the app's connection is closed".into());
+        }
+        {
+            let mut expected = self
+                .data_token
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let valid = expected
+                .as_deref()
+                .is_some_and(|exp| constant_time_eq(exp.as_bytes(), token.as_bytes()));
+            if !valid {
+                return Err("invalid or expired data connection token".into());
+            }
+            *expected = None;
+        }
+        let cloned = stream
+            .try_clone()
+            .map_err(|e| format!("could not clone data stream: {e}"))?;
+        *self
+            .data_stream
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(cloned);
+        self.data_bound.store(true, Ordering::Release);
+        if self.is_closed() {
+            if let Some(data) = self
+                .data_stream
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+            {
+                let _ = data.shutdown(std::net::Shutdown::Both);
+            }
+            return Err("the app's connection is closed".into());
+        }
+        Ok(())
+    }
+
+    fn run_data_writer(self: Arc<Self>, mut writer: UnixStream) {
+        while let Some((frame, payload)) = self.data_queue.pop() {
+            if self.is_closed() {
+                break;
+            }
+            if let Err(error) = proto::write_frame(&mut writer, &frame, &payload) {
+                log::warn!(target: "terminal_host", "the app's data socket write failed: {error}");
+                self.close();
+                break;
+            }
+        }
     }
 
     fn reply(&self, id: u64, result: Result<serde_json::Value, String>) {
@@ -157,14 +501,23 @@ impl Conn {
                 error: Some(error),
             },
         };
-        if let Err(error) = self.send(&frame, &[]) {
+        if let Err(error) = self.send_control(&frame, &[]) {
             log::debug!(target: "terminal_host", "a reply was not delivered: {error}");
         }
     }
 
     fn close(&self) {
         if !self.closed.swap(true, Ordering::AcqRel) {
-            let _ = self.control.shutdown(std::net::Shutdown::Both);
+            let _ = self.control_stream.shutdown(std::net::Shutdown::Both);
+            if let Some(data) = self
+                .data_stream
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+            {
+                let _ = data.shutdown(std::net::Shutdown::Both);
+            }
+            self.data_queue.close();
         }
     }
 
@@ -244,10 +597,34 @@ impl Link {
         state.current.is_none() && !state.disconnecting && state.introducing == 0
     }
 
-    fn send(&self, header: &HostFrame, payload: &[u8]) -> Result<(), String> {
+    fn send_control(&self, header: &HostFrame, payload: &[u8]) -> Result<(), String> {
         self.current()
             .ok_or_else(|| "no Waylode app is connected".to_string())?
-            .send(header, payload)
+            .send_control(header, payload)
+    }
+
+    fn send_data_output(&self, session: &str, bytes: &[u8]) -> Result<(), String> {
+        self.current()
+            .ok_or_else(|| "no Waylode app is connected".to_string())?
+            .send_data_output(session, bytes)
+    }
+
+    fn send_data_end(&self, session: &str) -> Result<(), String> {
+        self.current()
+            .ok_or_else(|| "no Waylode app is connected".to_string())?
+            .send_data_end(session)
+    }
+
+    fn send_data_loss(&self, loss: TerminalLossPayload) -> Result<(), String> {
+        self.current()
+            .ok_or_else(|| "no Waylode app is connected".to_string())?
+            .send_data_loss(loss)
+    }
+
+    fn current_seq(&self, session: &str) -> u64 {
+        self.current()
+            .map(|conn| conn.current_seq(session))
+            .unwrap_or(0)
     }
 
     /// Waits out a connection that is already disconnecting or whose peer has
@@ -260,7 +637,8 @@ impl Link {
             let Some(prev) = state.current.as_ref() else {
                 return state;
             };
-            if prev.is_closed() || crate::local_socket::peer_hung_up_silently(&prev.control) {
+            if prev.is_closed() || crate::local_socket::peer_hung_up_silently(&prev.control_stream)
+            {
                 prev.close();
                 break;
             }
@@ -297,18 +675,8 @@ impl Link {
 /// request no view there was shown (`HostClient`'s `output`).
 fn link_sink(link: Arc<Link>) -> OutputSink {
     OutputSink::from_fn(move |session, data| match data {
-        Some(bytes) => link.send(
-            &HostFrame::Output {
-                session: session.to_owned(),
-            },
-            bytes,
-        ),
-        None => link.send(
-            &HostFrame::End {
-                session: session.to_owned(),
-            },
-            &[],
-        ),
+        Some(bytes) => link.send_data_output(session, bytes),
+        None => link.send_data_end(session),
     })
     .relayed_to_views()
 }
@@ -339,16 +707,18 @@ struct HostEvents {
 
 impl SessionEvents for HostEvents {
     fn loss(&self, loss: TerminalLossPayload) {
-        let _ = self.link.send(&HostFrame::Loss { loss }, &[]);
+        let _ = self.link.send_data_loss(loss);
     }
 
     fn notice(&self, notice: crate::alerts::Notice) {
         let notice = WireNotice::from_notice(&notice);
-        let _ = self.link.send(&HostFrame::Notice { notice }, &[]);
+        let _ = self.link.send_control(&HostFrame::Notice { notice }, &[]);
     }
 
     fn scan_drops(&self, dropped: u64) {
-        let _ = self.link.send(&HostFrame::ScanDrops { dropped }, &[]);
+        let _ = self
+            .link
+            .send_control(&HostFrame::ScanDrops { dropped }, &[]);
     }
 
     fn exit(&self, ended: SessionEnded) {
@@ -366,7 +736,11 @@ impl SessionEvents for HostEvents {
         if let Err(error) = self.receipts.exited(&ended) {
             log::error!(target: "terminal_host", "a session's exit could not be recorded: {error}");
         }
-        if let Err(error) = self.link.send(&HostFrame::Exit { ended }, &[]) {
+        let barrier_seq = self.link.current_seq(&ended.payload.id);
+        if let Err(error) = self
+            .link
+            .send_control(&HostFrame::Exit { ended, barrier_seq }, &[])
+        {
             log::info!(target: "terminal_host", "a session ended with no app to tell; its receipt is kept: {error}");
         }
     }
@@ -403,7 +777,7 @@ impl Host {
         link_sink(self.link.clone())
     }
 
-    fn control(&self, request: Request) -> Result<serde_json::Value, String> {
+    fn control(&self, conn: &Arc<Conn>, request: Request) -> Result<serde_json::Value, String> {
         match request {
             Request::Spawn { request } => {
                 let session = request.session_id.clone();
@@ -476,20 +850,27 @@ impl Host {
                 session,
                 rows,
                 cols,
-            } => json(engine::attach_session(
-                &self.engine,
-                &session,
-                rows,
-                cols,
-                self.sink(),
-            )?),
-            Request::AttachTracked { run_id, rows, cols } => json(engine::attach_tracked_session(
-                &self.engine,
-                &run_id,
-                rows,
-                cols,
-                self.sink(),
-            )),
+            } => {
+                let spawned =
+                    engine::attach_session(&self.engine, &session, rows, cols, self.sink())?;
+                let barrier_seq = conn.current_seq(&spawned.id);
+                json(AttachReply {
+                    spawned,
+                    barrier_seq,
+                })
+            }
+            Request::AttachTracked { run_id, rows, cols } => {
+                let attached =
+                    engine::attach_tracked_session(&self.engine, &run_id, rows, cols, self.sink())
+                        .map(|spawned| {
+                            let barrier_seq = conn.current_seq(&spawned.id);
+                            AttachReply {
+                                spawned,
+                                barrier_seq,
+                            }
+                        });
+                json(attached)
+            }
             Request::Kill { session } => json(engine::kill_session(&self.engine, &session)?),
             Request::StopAll => json(engine::shutdown_sessions(&self.engine)?),
             Request::List => json(engine::list_sessions(&self.engine)?),
@@ -549,6 +930,8 @@ impl Host {
             }
             Request::Hello { .. }
             | Request::Retire
+            | Request::OpenData
+            | Request::AttachData { .. }
             | Request::Write { .. }
             | Request::Resize { .. }
             | Request::Ack { .. }
@@ -567,6 +950,15 @@ impl Host {
                 id,
                 Err("this connection has already introduced itself".into()),
             ),
+            Request::OpenData => conn.reply(
+                id,
+                conn.issue_data_token()
+                    .and_then(|token| json(OpenDataReply { token })),
+            ),
+            Request::AttachData { .. } => conn.reply(
+                id,
+                Err("attach_data is only valid as the first frame of a data socket".into()),
+            ),
             // Inline: a counter update under a short lock. Answered, so an
             // acknowledgement the window refuses is refused to the view, as
             // in-process.
@@ -579,6 +971,7 @@ impl Host {
             }
             Request::Background { sessions } => {
                 engine::set_background_sessions(&self.engine, &sessions);
+                conn.set_background(&sessions);
                 conn.reply(id, json(()));
             }
             Request::Limit { limit } => {
@@ -628,7 +1021,7 @@ impl Host {
                 let operation = operation_label(&request);
                 let (host, reply_to) = (self.clone(), conn.clone());
                 let queued = self.engine.control.spawn(operation, move || {
-                    let result = host.control(request);
+                    let result = host.control(&reply_to, request);
                     let outcome = result.as_ref().map(|_| ()).map_err(Clone::clone);
                     reply_to.reply(id, result);
                     outcome
@@ -706,6 +1099,13 @@ fn json(value: impl Serialize) -> Result<serde_json::Value, String> {
     serde_json::to_value(value).map_err(|e| e.to_string())
 }
 
+/// What an accepted socket became after its first frame.
+enum Introduced {
+    Rejected,
+    Control(Arc<Conn>),
+    Data(Arc<Conn>),
+}
+
 /// Serves one connection until it ends.
 fn serve_connection(host: Arc<Host>, stream: UnixStream, introducing: Introducing) {
     if let Err(error) = prepare(&stream) {
@@ -722,33 +1122,55 @@ fn serve_connection(host: Arc<Host>, stream: UnixStream, introducing: Introducin
     let mut reader = BufReader::new(stream);
     let introduced = introduce(&host, &conn, &mut reader);
     drop(introducing);
-    if !introduced {
-        conn.close();
-        return;
-    }
-    struct ActiveConn<'a>(&'a Host, &'a Arc<Conn>);
-    impl Drop for ActiveConn<'_> {
-        fn drop(&mut self) {
-            self.0.disconnected(self.1);
+    match introduced {
+        Introduced::Rejected => {
+            conn.close();
         }
-    }
-    let _active = ActiveConn(&host, &conn);
-    loop {
-        let frame = match proto::read_frame(&mut reader) {
-            Ok(Some(frame)) => frame,
-            Ok(None) => break,
-            Err(error) => {
-                log::warn!(target: "terminal_host", "the app's connection ended: {error}");
-                break;
+        Introduced::Data(active) => {
+            // Monitor the data socket for peer close (EOF/error) or unexpected
+            // client traffic. Closing the data socket tears down the paired
+            // control socket so `ActiveConn::drop` runs full `disconnected`
+            // cleanup and detaches all sessions cleanly.
+            let mut buf = [0u8; 64];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        log::warn!(target: "terminal_host", "unexpected client data on data socket; closing paired connection");
+                        break;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
             }
-        };
-        match proto::decode::<Envelope>(&frame.0) {
-            Ok(envelope) => host.dispatch(&conn, envelope.id, envelope.request, frame.1),
-            Err(error) => {
-                // A frame this host cannot read means the two do not speak the
-                // same protocol after all; carrying on would guess.
-                log::warn!(target: "terminal_host", "an unreadable request ended the connection: {error}");
-                break;
+            active.close();
+        }
+        Introduced::Control(conn) => {
+            struct ActiveConn<'a>(&'a Host, &'a Arc<Conn>);
+            impl Drop for ActiveConn<'_> {
+                fn drop(&mut self) {
+                    self.0.disconnected(self.1);
+                }
+            }
+            let _active = ActiveConn(&host, &conn);
+            loop {
+                let frame = match proto::read_frame(&mut reader) {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => break,
+                    Err(error) => {
+                        log::warn!(target: "terminal_host", "the app's connection ended: {error}");
+                        break;
+                    }
+                };
+                match proto::decode::<Envelope>(&frame.0) {
+                    Ok(envelope) => host.dispatch(&conn, envelope.id, envelope.request, frame.1),
+                    Err(error) => {
+                        // A frame this host cannot read means the two do not speak the
+                        // same protocol after all; carrying on would guess.
+                        log::warn!(target: "terminal_host", "an unreadable request ended the connection: {error}");
+                        break;
+                    }
+                }
             }
         }
     }
@@ -758,8 +1180,9 @@ fn serve_connection(host: Arc<Host>, stream: UnixStream, introducing: Introducin
 /// app tells it from a refusal of the app itself, and starts another host.
 pub(super) const RETIRING: &str = "This terminal host is retiring.";
 
-/// The first frame: `hello` (become the connected app) or `retire`.
-fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStream>) -> bool {
+/// The first frame: `hello` (become the connected app), `attach_data` (bind
+/// the paired data socket using a token from `open_data`), or `retire`.
+fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStream>) -> Introduced {
     let _ = reader.get_ref().set_read_timeout(Some(HELLO_DEADLINE));
     let first = proto::read_frame(reader)
         .ok()
@@ -767,7 +1190,7 @@ fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStre
         .and_then(|(header, _)| proto::decode::<Envelope>(&header).ok());
     let _ = reader.get_ref().set_read_timeout(None);
     let Some(Envelope { id, request }) = first else {
-        return false;
+        return Introduced::Rejected;
     };
     match request {
         Request::Hello { protocol, build } => {
@@ -775,7 +1198,7 @@ fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStre
             if host.retire.load(Ordering::Acquire) {
                 drop(state);
                 conn.reply(id, Err(RETIRING.into()));
-                return false;
+                return Introduced::Rejected;
             }
             if state.disconnecting || state.current.is_some() {
                 drop(state);
@@ -783,7 +1206,7 @@ fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStre
                     id,
                     Err("Another Waylode window is connected to this terminal host.".into()),
                 );
-                return false;
+                return Introduced::Rejected;
             }
             conn.reply(
                 id,
@@ -796,7 +1219,7 @@ fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStre
             );
             if protocol != PROTOCOL {
                 log::warn!(target: "terminal_host", "an app speaking protocol {protocol} (build {build}) was turned away; this host speaks {PROTOCOL}");
-                return false;
+                return Introduced::Rejected;
             }
             if build != crate::updates::CURRENT_VERSION {
                 log::info!(target: "terminal_host", "app build {build} connected to host build {}", crate::updates::CURRENT_VERSION);
@@ -805,7 +1228,66 @@ fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStre
             host.link.visits.fetch_add(1, Ordering::Release);
             host.link.changed.notify_all();
             drop(state);
-            true
+            Introduced::Control(conn.clone())
+        }
+        Request::AttachData { token } => {
+            let active = {
+                let state = host
+                    .link
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if host.retire.load(Ordering::Acquire) {
+                    drop(state);
+                    conn.reply(id, Err(RETIRING.into()));
+                    return Introduced::Rejected;
+                }
+                if state.disconnecting {
+                    drop(state);
+                    conn.reply(id, Err("the control connection is closing".into()));
+                    return Introduced::Rejected;
+                }
+                state.current.clone()
+            };
+            let Some(active) = active else {
+                conn.reply(id, Err("no active control connection".into()));
+                return Introduced::Rejected;
+            };
+            if let Err(error) = active.bind_data_stream(&token, reader.get_ref()) {
+                conn.reply(id, Err(error));
+                return Introduced::Rejected;
+            }
+            // Send the AttachData reply BEFORE starting the data writer thread
+            // so the reply is strictly the first frame on the data socket.
+            let reply = HostFrame::Reply {
+                id,
+                ok: Some(serde_json::Value::Null),
+                error: None,
+            };
+            if let Err(error) = conn.send_control(&reply, &[]) {
+                log::warn!(target: "terminal_host", "could not send attach_data reply: {error}");
+                active.close();
+                return Introduced::Rejected;
+            }
+            let writer_stream = match reader.get_ref().try_clone() {
+                Ok(stream) => stream,
+                Err(error) => {
+                    log::warn!(target: "terminal_host", "could not clone data writer stream: {error}");
+                    active.close();
+                    return Introduced::Rejected;
+                }
+            };
+            let writer_conn = active.clone();
+            if let Err(error) = crate::supervisor::spawn_one_of_many(
+                "terminal-host-data-writer",
+                "terminal host data writer",
+                move || writer_conn.run_data_writer(writer_stream),
+            ) {
+                log::warn!(target: "terminal_host", "data writer thread could not start: {error}");
+                active.close();
+                return Introduced::Rejected;
+            }
+            Introduced::Data(active)
         }
         Request::Retire => {
             // Decided under the link lock, which a hello also takes before it
@@ -823,11 +1305,11 @@ fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStre
                 host.wake.notify();
             }
             conn.reply(id, json(Retired { retired, sessions }));
-            false
+            Introduced::Rejected
         }
         _ => {
             conn.reply(id, Err("the first request must be hello".into()));
-            false
+            Introduced::Rejected
         }
     }
 }
@@ -1496,5 +1978,181 @@ mod tests {
         payload.error = Some("PTY reader failed: x".into());
         mark_signalled(&mut payload, true);
         assert_eq!(payload.error.as_deref(), Some("PTY reader failed: x"));
+    }
+
+    #[test]
+    fn data_queue_drr_fairness_and_background_priority() {
+        let queue = super::DataQueue::default();
+        // Visible session A floods four 32 KiB chunks; visible session B sends
+        // three tiny 16-byte interactive echo frames; background session C sends
+        // two frames.
+        let big = vec![b'A'; 32 * 1024];
+        for _ in 0..4 {
+            queue.enqueue_output("sess-a", &big).unwrap();
+        }
+        for i in 0..3u8 {
+            queue.enqueue_output("sess-b", &[b'b', i]).unwrap();
+        }
+        queue.set_background(&["sess-c".to_owned()]);
+        queue.enqueue_output("sess-c", b"bg-1").unwrap();
+        queue.enqueue_output("sess-c", b"bg-2").unwrap();
+
+        assert_eq!(queue.current_seq("sess-a"), 4);
+        assert_eq!(queue.current_seq("sess-b"), 3);
+        assert_eq!(queue.current_seq("sess-c"), 2);
+
+        let mut order: Vec<(String, u64)> = Vec::new();
+        for _ in 0..9 {
+            let (frame, _payload) = queue.pop().expect("expected queued frame");
+            let (sess, seq) = match frame {
+                super::HostFrame::Output { session, seq } => (session, seq),
+                other => panic!("unexpected frame: {other:?}"),
+            };
+            order.push((sess, seq));
+        }
+        assert_eq!(order.len(), 9);
+
+        // Background session C must only drain after all visible frames (A + B).
+        let bg_positions: Vec<usize> = order
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (s, _))| (s == "sess-c").then_some(i))
+            .collect();
+        assert_eq!(
+            bg_positions,
+            vec![7, 8],
+            "background frames must wait while visible queues are non-empty: {order:?}"
+        );
+
+        // Small visible session B frames must finish before all four 32 KiB A
+        // bursts complete (DRR prevents A from monopolizing the data socket).
+        let last_b = order
+            .iter()
+            .rposition(|(s, _)| s == "sess-b")
+            .expect("sess-b present");
+        let last_a = order
+            .iter()
+            .rposition(|(s, _)| s == "sess-a")
+            .expect("sess-a present");
+        assert!(
+            last_b < last_a,
+            "small visible frames should overtake 32 KiB bursts via DRR: {order:?}"
+        );
+
+        // Strict FIFO sequence numbers within each session.
+        for sess in ["sess-a", "sess-b", "sess-c"] {
+            let seqs: Vec<u64> = order
+                .iter()
+                .filter_map(|(s, seq)| (s == sess).then_some(*seq))
+                .collect();
+            let expected: Vec<u64> = (1..=seqs.len() as u64).collect();
+            assert_eq!(seqs, expected, "out-of-order seq for {sess}");
+        }
+    }
+
+    #[test]
+    fn data_socket_rejects_invalid_and_reused_tokens_and_pairs_teardown() {
+        use crate::terminal::host::proto::{write_frame, Envelope, Request};
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+
+        let host = start_host(Duration::from_secs(60), None);
+        let mut ctrl = UnixStream::connect(&host.socket).unwrap();
+        send_hello(&mut ctrl);
+        assert!(read_reply(&mut ctrl).is_some_and(|r| r.get("ok").is_some()));
+
+        // Request a single-use data token on the control socket.
+        write_frame(
+            &mut ctrl,
+            &Envelope {
+                id: 2,
+                request: Request::OpenData,
+            },
+            &[],
+        )
+        .unwrap();
+        let open_reply = read_reply(&mut ctrl).expect("OpenData reply");
+        let token = open_reply
+            .pointer("/ok/token")
+            .and_then(|v| v.as_str())
+            .expect("OpenData token")
+            .to_owned();
+        assert!(!token.is_empty());
+
+        // Wrong token must be rejected.
+        {
+            let mut bad = UnixStream::connect(&host.socket).unwrap();
+            write_frame(
+                &mut bad,
+                &Envelope {
+                    id: 1,
+                    request: Request::AttachData {
+                        token: "wrong-token".into(),
+                    },
+                },
+                &[],
+            )
+            .unwrap();
+            let bad_reply = read_reply(&mut bad).expect("bad token reply");
+            assert!(
+                bad_reply.get("error").is_some(),
+                "wrong token must be refused: {bad_reply:?}"
+            );
+        }
+
+        // Valid token binds the data socket.
+        let mut data = UnixStream::connect(&host.socket).unwrap();
+        write_frame(
+            &mut data,
+            &Envelope {
+                id: 1,
+                request: Request::AttachData {
+                    token: token.clone(),
+                },
+            },
+            &[],
+        )
+        .unwrap();
+        let good_reply = read_reply(&mut data).expect("AttachData reply");
+        assert!(
+            good_reply.get("ok").is_some(),
+            "valid token must bind data socket: {good_reply:?}"
+        );
+
+        // Reusing the same token must be rejected.
+        {
+            let mut dup = UnixStream::connect(&host.socket).unwrap();
+            write_frame(
+                &mut dup,
+                &Envelope {
+                    id: 1,
+                    request: Request::AttachData { token },
+                },
+                &[],
+            )
+            .unwrap();
+            let dup_reply = read_reply(&mut dup).expect("reused token reply");
+            assert!(
+                dup_reply.get("error").is_some(),
+                "reused token must be refused: {dup_reply:?}"
+            );
+        }
+
+        // Dropping the data socket must tear down the paired control socket
+        // cleanly so a new app can take over.
+        drop(data);
+        ctrl.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        assert!(
+            read_reply(&mut ctrl).is_none(),
+            "control socket must close when its paired data socket closes"
+        );
+        drop(ctrl);
+
+        let mut next = UnixStream::connect(&host.socket).unwrap();
+        send_hello(&mut next);
+        assert!(
+            read_reply(&mut next).is_some_and(|r| r.get("ok").is_some()),
+            "a new app must be able to connect after paired socket teardown"
+        );
     }
 }
