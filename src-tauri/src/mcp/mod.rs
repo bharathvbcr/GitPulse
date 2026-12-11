@@ -617,10 +617,6 @@ pub(crate) fn path_spec(description: &'static str) -> Spec {
     Spec::chars(description, 1, MAX_ARG_CHARS as usize)
 }
 
-pub(crate) fn budget_spec() -> Spec {
-    Spec::int("Maximum tokens of results", 1, u64::from(BUDGET_MAX))
-}
-
 /// A task named the way the board names it: its `task_id` or its `item_id`.
 fn task_ref_spec(description: &'static str) -> Spec {
     Spec::chars(description, 1, 128)
@@ -681,15 +677,6 @@ tool_args! {
             1,
             256,
         ),
-    }
-}
-
-tool_args! {
-    /// The code-intelligence tools that answer one budgeted question about a
-    /// repository.
-    struct BudgetArgs {
-        repo_path: String = repo_spec(),
-        budget: Option<u32> = budget_spec(),
     }
 }
 

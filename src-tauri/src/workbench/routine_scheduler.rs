@@ -921,6 +921,14 @@ fn execute_routine_launch(
                 Some("running"),
                 Some(&format!("Launched isolated run {}", outcome.run_id)),
             );
+            log::info!(
+                target: "workbench",
+                "routine {} launched run {} on {} at {}",
+                routine.id,
+                outcome.run_id,
+                outcome.branch,
+                outcome.head_sha
+            );
             report.launched += 1;
             Ok(updated)
         }
