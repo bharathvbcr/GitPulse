@@ -13,18 +13,27 @@
   import { loadProductTour } from "../lazyLoaders";
 
   /** Everything ProductTour takes, passed through as it is. */
-  let props: ComponentProps<typeof ProductTour> = $props();
+  let {
+    autoOpenWithoutRepo = false,
+    ...props
+  }: ComponentProps<typeof ProductTour> & {
+    /** Test-harness opt-in to auto-open on mount even with no repository open. */
+    autoOpenWithoutRepo?: boolean;
+  } = $props();
   // The store the tour reads: the app's, unless a host (the harness) hands one.
   // Justified: read once on purpose; a tour does not change stores while it is
   // mounted, and `$tour` needs a plain store binding, not a reactive one.
   // svelte-ignore state_referenced_locally
   const tour = props.tour ?? productTour;
-  // The saved progress decides whether the tour opens at launch (first run, or
-  // left mid-way). ProductTour used to read it on its own mount, but it now
-  // mounts only once the tour is open, so the gate reads it, at launch. It is
-  // idempotent, so ProductTour's own call stays harmless. Reading it here also
-  // means Settings' replay resumes from the saved step rather than from step 0.
-  onMount(() => tour.initialize());
+  // Do not auto-open the walkthrough over the welcome screen before a
+  // repository is open. Once a repository is open (or when explicitly opened
+  // via the welcome button, Help menu, or Settings), read saved progress.
+  // `initialize()` is idempotent so subsequent repo switches are no-ops.
+  $effect(() => {
+    if (props.repositoryPath || autoOpenWithoutRepo) {
+      tour.initialize();
+    }
+  });
 
   // Help → Guided Walkthrough… and the Command Palette trigger this custom
   // window event so App.svelte never statically imports `productTour` or

@@ -40,9 +40,25 @@ describe("ProductTour scroll edge", () => {
     expect(source).toContain("Open System Settings");
   });
 
-  it("offers direct DevCouncil & Manvi quick install in the Agents & Tools walkthrough step", () => {
-    expect(source).toContain('data-testid="tour-tools-install"');
-    expect(source).toContain("runInstallStack");
-    expect(source).toContain("Install DevCouncil &amp; Manvi");
+  it("delegates DevCouncil & Manvi installation exclusively to SetupWizard", () => {
+    expect(source).toContain('data-testid="tour-tools-status"');
+    expect(source).toContain("onclick={onTools}>Set up optional tools</button>");
+    expect(source).not.toContain("runInstallStack");
+    expect(source).not.toContain("runInstall(");
+    expect(source).not.toContain("cancelInstall");
+    expect(source).toContain("{#if $tour.open && !$wizardState.open}");
+  });
+
+  it("gates ProductTour auto-open on an open repository and exposes a welcome walkthrough button", () => {
+    const gate = readFileSync(new URL("./ProductTourGate.svelte", import.meta.url), "utf8");
+    const app = readFileSync(new URL("../../../App.svelte", import.meta.url), "utf8");
+    const appearance = readFileSync(new URL("../AppearanceSettings.svelte", import.meta.url), "utf8");
+
+    expect(gate).not.toContain("onMount(() => tour.initialize())");
+    expect(gate).toContain("props.repositoryPath");
+    expect(app).toContain("Guided walkthrough");
+    expect(app).toContain('$activeTourLayerOwner === "first-run-card"');
+    expect(appearance).toContain("Replay the nine-step tour.");
+    expect(appearance).not.toContain("six-step tour");
   });
 });

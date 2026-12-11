@@ -11,10 +11,11 @@ repository trust revocation, and capabilities Waylode does not request in one pl
 
 ## 9-step interactive walkthrough
 
-The guided walkthrough opens automatically the first time Waylode runs in a webview profile
-(and introduces itself to existing profiles without saved tour progress). You can replay or
-resume it at any time from:
+The guided walkthrough does not block the welcome screen before a repository is open; it opens
+automatically once you open your first repository in a fresh profile. You can also launch, replay,
+or resume it at any time from:
 
+- **Guided walkthrough** on the welcome screen
 - **Help → Guided Walkthrough…** (native menu bar)
 - **Settings → Appearance → Guided walkthrough → Replay Tour**
 
