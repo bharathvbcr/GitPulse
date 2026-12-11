@@ -326,18 +326,14 @@ pub fn translate_codex_notification(notif: &CodexNotification) -> TranslatedCode
                 out.lines.push(synthetic_codex_rate_limit(params));
             }
         }
-        "account/rateLimits/updated" => {
-            if is_codex_rate_limit_exhausted(params) {
-                out.lines.push(synthetic_codex_rate_limit(params));
-            }
+        "account/rateLimits/updated" if is_codex_rate_limit_exhausted(params) => {
+            out.lines.push(synthetic_codex_rate_limit(params));
         }
         "rateLimit" | "rate_limit" | "codex/event/rate_limit" => {
             out.lines.push(synthetic_codex_rate_limit(params));
         }
-        "error" => {
-            if is_codex_rate_limit_payload(params) {
-                out.lines.push(synthetic_codex_rate_limit(params));
-            }
+        "error" if is_codex_rate_limit_payload(params) => {
+            out.lines.push(synthetic_codex_rate_limit(params));
         }
         _ => {}
     }
@@ -373,7 +369,14 @@ fn is_codex_rate_limit_payload(params: &Value) -> bool {
         {
             return true;
         }
-        for key in ["code", "type", "codexErrorInfo", "codex_error_info", "reason", "message"] {
+        for key in [
+            "code",
+            "type",
+            "codexErrorInfo",
+            "codex_error_info",
+            "reason",
+            "message",
+        ] {
             if let Some(val) = candidate.get(key) {
                 if let Some(s) = val.as_str() {
                     if is_rate_limit_text(s) {
@@ -1310,7 +1313,9 @@ mod tests {
                 }
             }),
         };
-        assert!(translate_codex_notification(&healthy_notif).lines.is_empty());
+        assert!(translate_codex_notification(&healthy_notif)
+            .lines
+            .is_empty());
 
         // Non-rate-limit failed turn must only emit result.
         let normal_fail = CodexNotification {

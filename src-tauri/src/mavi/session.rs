@@ -1210,17 +1210,19 @@ impl Session {
             core.auto_resume = enabled;
             let mut updated = None;
             if core.phase == MaviPhase::Cooldown {
+                let mut next_deadline = None;
                 if let Some(cd) = core.cooldown.as_mut() {
                     let armed = enabled && !cd.exhausted;
                     cd.auto_resume = armed;
                     if armed {
                         let remaining_ms = cd.reset_at_ms.saturating_sub(now_ms());
-                        core.cooldown_deadline =
+                        next_deadline =
                             Some(std::time::Instant::now() + Duration::from_millis(remaining_ms));
-                    } else {
-                        core.cooldown_deadline = None;
                     }
                     updated = Some(cd.clone());
+                }
+                if updated.is_some() {
+                    core.cooldown_deadline = next_deadline;
                 }
             }
             (self.summary_of(&core), updated)
@@ -1455,9 +1457,8 @@ impl Session {
         loop {
             let cooldown_wait = {
                 let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
-                core.cooldown_deadline.map(|dl| {
-                    dl.saturating_duration_since(std::time::Instant::now())
-                })
+                core.cooldown_deadline
+                    .map(|dl| dl.saturating_duration_since(std::time::Instant::now()))
             };
             let batch_wait =
                 window_opened.map_or(COALESCE, |at| COALESCE.saturating_sub(at.elapsed()));
@@ -3816,9 +3817,15 @@ done
             .iter()
             .filter(|e| e.line.contains("\"mavi_user\""))
             .collect();
-        assert_eq!(user_entries.len(), 1, "auto-resume must not duplicate mavi_user");
+        assert_eq!(
+            user_entries.len(),
+            1,
+            "auto-resume must not duplicate mavi_user"
+        );
         assert!(
-            entries.iter().any(|e| e.line.contains("\"mavi_cooldown_resumed\"")),
+            entries
+                .iter()
+                .any(|e| e.line.contains("\"mavi_cooldown_resumed\"")),
             "expected mavi_cooldown_resumed entry"
         );
 
@@ -3829,7 +3836,9 @@ done
             || {
                 let s = session.summary();
                 s.phase == MaviPhase::Cooldown
-                    && s.cooldown.as_ref().is_some_and(|cd| cd.exhausted && !cd.auto_resume)
+                    && s.cooldown
+                        .as_ref()
+                        .is_some_and(|cd| cd.exhausted && !cd.auto_resume)
             }
         ));
 

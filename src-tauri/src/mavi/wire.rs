@@ -136,10 +136,7 @@ pub(crate) fn parse_rfc3339_ms(input: &str) -> Option<u64> {
     let mut rest = &s[19..];
     let mut millis: i64 = 0;
     if let Some(after_dot) = rest.strip_prefix('.') {
-        let digits_len = after_dot
-            .bytes()
-            .take_while(|b| b.is_ascii_digit())
-            .count();
+        let digits_len = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
         if digits_len == 0 {
             return None;
         }
@@ -2273,8 +2270,7 @@ mod tests {
             }
         );
 
-        let codex_synthetic =
-            r#"{"type":"mavi_rate_limit","backend":"codex","reset_at_ms":1800000500000,"retry_after_ms":300000}"#;
+        let codex_synthetic = r#"{"type":"mavi_rate_limit","backend":"codex","reset_at_ms":1800000500000,"retry_after_ms":300000}"#;
         assert_eq!(
             classify(codex_synthetic).0,
             Signal::RateLimited {
