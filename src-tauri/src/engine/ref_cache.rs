@@ -201,6 +201,14 @@ impl RefStamp {
     /// directory, such as `refs/heads` or `logs/refs/stash`), in both the
     /// worktree's own git directory and the common one.
     fn read(repo: &Path, namespaces: &[&str]) -> Option<Self> {
+        Self::read_excluding(repo, namespaces, &[])
+    }
+
+    fn read_excluding(
+        repo: &Path,
+        namespaces: &[&str],
+        excluded_prefixes: &[&str],
+    ) -> Option<Self> {
         let (private, common) = crate::repository_trust::git_directories(repo).ok()?;
         let mut walk = Walk::default();
         for file in [
@@ -217,6 +225,14 @@ impl RefStamp {
             walk.leaf(path)?;
         }
         let mut roots = vec![common.join("reftable"), common.join("refs").join("replace")];
+        let mut excluded_dirs: Vec<PathBuf> = Vec::new();
+        for prefix in excluded_prefixes {
+            let relative = prefix.trim_end_matches('/');
+            excluded_dirs.push(common.join(relative));
+            if private != common {
+                excluded_dirs.push(private.join(relative));
+            }
+        }
         for namespace in namespaces {
             let relative = namespace.trim_end_matches('/');
             roots.push(common.join(relative));
@@ -240,6 +256,10 @@ impl RefStamp {
                         let dir = entry.ok()?.path();
                         walk.leaf(dir.join("HEAD"))?;
                         roots.push(dir.join("refs"));
+                        for prefix in excluded_prefixes {
+                            let relative = prefix.trim_end_matches('/');
+                            excluded_dirs.push(dir.join(relative));
+                        }
                     }
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -249,7 +269,7 @@ impl RefStamp {
             }
         }
         for root in roots {
-            walk.tree(root)?;
+            walk.tree_excluding(root, &excluded_dirs)?;
         }
         walk.entries.sort_by(|a, b| a.0.cmp(&b.0));
         walk.entries.dedup_by(|a, b| a.0 == b.0);
@@ -315,6 +335,17 @@ pub(crate) fn stamp(repo: &Path, namespaces: &[&str]) -> Option<Stamp> {
     RefStamp::read(repo, namespaces).map(Stamp::new)
 }
 
+/// [`Stamp`] of `namespaces`, skipping any subdirectories matching `excluded_prefixes`
+/// (paths relative to the git directory, such as `refs/waylode/pr`) so huge excluded
+/// namespaces cannot trip [`MAX_STAMP_ENTRIES`].
+pub(crate) fn stamp_excluding(
+    repo: &Path,
+    namespaces: &[&str],
+    excluded_prefixes: &[&str],
+) -> Option<Stamp> {
+    RefStamp::read_excluding(repo, namespaces, excluded_prefixes).map(Stamp::new)
+}
+
 impl Stamp {
     /// A hash of the state this stamp describes, for a caller that carries it
     /// to a later ask, or `None` while a write inside the same timestamp tick
@@ -365,10 +396,14 @@ impl Walk {
     /// Every entry under `root`, which may itself be a file (`refs/stash`).
     /// A symlink anywhere below it ends the walk: what it points at is not
     /// stamped, so nothing read through it can be cached.
-    fn tree(&mut self, root: PathBuf) -> Option<()> {
+    fn tree_excluding(&mut self, root: PathBuf, excluded_dirs: &[PathBuf]) -> Option<()> {
         let mut pending = vec![root];
         let mut first = true;
         while let Some(path) = pending.pop() {
+            if excluded_dirs.iter().any(|excluded| excluded == &path) {
+                first = false;
+                continue;
+            }
             let meta = match std::fs::symlink_metadata(&path) {
                 Ok(meta) => meta,
                 Err(error) if first && error.kind() == std::io::ErrorKind::NotFound => {
@@ -385,7 +420,11 @@ impl Walk {
             self.note(path.clone(), &meta)?;
             if meta.is_dir() {
                 for entry in std::fs::read_dir(&path).ok()? {
-                    pending.push(entry.ok()?.path());
+                    let child = entry.ok()?.path();
+                    if excluded_dirs.iter().any(|excluded| excluded == &child) {
+                        continue;
+                    }
+                    pending.push(child);
                     if pending.len() + self.entries.len() > MAX_STAMP_ENTRIES {
                         return None;
                     }
@@ -454,6 +493,23 @@ pub(crate) fn git_text(
     args: &[&str],
 ) -> Result<String, CommandError> {
     through(repo, namespaces, args, || {
+        git_cli::git_text_shared(repo, args).map(|text| (text, true))
+    })
+}
+
+/// [`git_text`] whose stamp skips `excluded_prefixes` (paths relative to the git directory).
+///
+/// Only callers whose git command itself excludes those refs (such as `probe_hidden_history`
+/// passing `--exclude=refs/waylode/pr/*`) should use this so excluded mirror namespaces with
+/// thousands of loose refs cannot trip [`MAX_STAMP_ENTRIES`].
+pub(crate) fn git_text_excluding(
+    repo: &Path,
+    namespaces: &[&str],
+    excluded_prefixes: &[&str],
+    args: &[&str],
+) -> Result<String, CommandError> {
+    let stamp = stamp_excluding(repo, namespaces, excluded_prefixes);
+    through_stamped(repo, args, stamp.as_ref(), || {
         git_cli::git_text_shared(repo, args).map(|text| (text, true))
     })
 }

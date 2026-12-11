@@ -2457,6 +2457,15 @@ tool_args! {
 }
 
 tool_args! {
+    struct PrClustersArgs {
+        repo_path: String = repo_spec(),
+        remote: Option<String> = Spec::bytes("Optional Git remote name whose mirrored refs/waylode/pr/<remote>/* refs should be clustered", 1, 128),
+        base_ref: Option<String> = path_spec("Optional base branch or commit to compute merge-bases against (defaults to remote HEAD / main / master / HEAD)"),
+        cache_only: Option<bool> = Spec::flag("When true, read only existing cached rows from pr_patch_index.v1.sqlite without computing new patch-ids"),
+    }
+}
+
+tool_args! {
     struct LandedArgs {
         repo_path: String = repo_spec(),
         commit: String = path_spec("Commit (SHA or any revision) to ask about"),
@@ -5081,6 +5090,34 @@ fn build_tools() -> Vec<Value> {
             }),
         ),
         tool(
+            "waylode_pr_clusters",
+            "Offline PR duplicate clusters",
+            "Inspect exact and near-duplicate pull request clusters from locally mirrored refs/waylode/pr/<remote>/* heads using the persistent SQLite WAL patch-ID cache (pr_patch_index.v1.sqlite). 100% local-first and read-only: performs zero network or remote write operations, and every planned deduplication action is dry-run and requires explicit human approval.",
+            PrClustersArgs::properties(),
+            &PrClustersArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "remote": { "type": "string" },
+                    "base_ref": { "type": "string" },
+                    "base_oid": { "type": "string" },
+                    "ref_prefix": { "type": "string" },
+                    "dry_run": { "type": "boolean" },
+                    "requires_human_approval": { "type": "boolean" },
+                    "remote_writes_performed": { "type": "boolean" },
+                    "exact_clusters": { "type": "array" },
+                    "near_clusters": { "type": "array" },
+                    "planned_actions": { "type": "array" },
+                    "freshness": { "type": "object" }
+                },
+                "required": [
+                    "remote", "base_ref", "base_oid", "ref_prefix", "dry_run",
+                    "requires_human_approval", "remote_writes_performed",
+                    "exact_clusters", "near_clusters", "planned_actions", "freshness"
+                ]
+            }),
+        ),
+        tool(
             "waylode_provenance",
             "Commit provenance",
             "Read Git-native verification notes and confidence decay for a commit. `distance` is how many commits the base has that the commit lacks (`rev-list --count <commit>..<base>`), so it is 0 for a commit AHEAD of the base as well as for the base tip: it says how far the base moved, not whether the commit is on it. Read `landed_on_base` / `on_base` (reachable from the base), `ahead`, `behind`, `merge_base` and `base_oid` for that; each is null with `base_relation_reason` when it could not be measured (unresolvable base, shallow clone), never false. `verified` is true only when a verification note is attached AND records a pass of the whole suite: a note recording a failure, a pass of the affected tests only (`passed-affected`) or an unrecognised verdict is `verified: false`, with the note still in `verification` (read `verification.verdict` for what it found). `confidence` is how much a recorded pass still counts (it decays with `distance`) and is null whenever `verified` is false, so a failed or unverified commit is never confident however fresh. A verification is keyed to the commit's sha and does not survive a rewrite: a rebased, amended or squashed commit is a new commit with no verification, even when `waylode_landed` finds its work on the base.",
@@ -5200,7 +5237,7 @@ fn discover_result(modern: bool) -> Value {
             json!({
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": capabilities(),
-                "instructions": "Waylode control plane (86 canonical tools by default: 74 waylode_* + 12 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
+                "instructions": "Waylode control plane (87 canonical tools by default: 75 waylode_* + 12 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_pr_clusters, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
             }),
         ),
         DISCOVER_TTL_MS,
@@ -7319,6 +7356,20 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 a.at.as_deref(),
                 a.depth
             )))
+        }
+        "waylode_pr_clusters" => {
+            let a: PrClustersArgs = parse(name, arguments)?;
+            crate::engine::git_cli::validate_repo_git_safe(&a.repo_path)
+                .map_err(CommandError::into_message)?;
+            let refresh_index = !a.cache_only.unwrap_or(false);
+            let report = crate::engine::pr_patch_index::cluster_mirrored_prs(
+                &a.repo_path,
+                a.remote.as_deref(),
+                a.base_ref.as_deref(),
+                refresh_index,
+            )
+            .map_err(CommandError::into_message)?;
+            Ok(json!(report))
         }
         "waylode_provenance" => {
             let a: ProvenanceArgs = parse(name, arguments)?;
@@ -15679,6 +15730,7 @@ mod tests {
             ("waylode_codeintel_dead_symbols", BudgetArgs),
             ("waylode_codeintel_suspects", SuspectsArgs),
             ("waylode_codeintel_blast", CodeintelBlastArgs),
+            ("waylode_pr_clusters", PrClustersArgs),
             ("waylode_provenance", ProvenanceArgs),
             ("waylode_landed", LandedArgs),
             ("waylode_awake_status", AwakeStatusArgs),
@@ -15833,6 +15885,7 @@ mod tests {
                 ("waylode_codeintel_dead_symbols", BudgetArgs),
                 ("waylode_codeintel_suspects", SuspectsArgs),
                 ("waylode_codeintel_blast", CodeintelBlastArgs),
+                ("waylode_pr_clusters", PrClustersArgs),
                 ("waylode_provenance", ProvenanceArgs),
                 ("waylode_landed", LandedArgs),
                 ("waylode_awake_status", AwakeStatusArgs),

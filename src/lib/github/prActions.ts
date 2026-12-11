@@ -1,4 +1,5 @@
 import type { PrAction, PullRequestDetail } from "./types";
+import type { ForgeKind } from "../forge/client";
 import { shortHash } from "../format";
 import { invoke } from "../ipc/invoke";
 import { invalidateGitHubContext } from "../ipc/githubContext";
@@ -81,6 +82,111 @@ export async function checkoutPullRequestInPlace(
   });
   harnessStore.recordVerdict(result.policy, repoPath);
   return result;
+}
+
+export interface PrRefSyncReport {
+  remote: string;
+  forge_kind: ForgeKind;
+  ref_prefix: string;
+  refspec: string;
+  mirrored_ref_count: number;
+  fetch_head_modified: boolean;
+  remote_tracking_modified: boolean;
+}
+
+export type PrIndexStorageBackend = "sqlite_wal" | "memory";
+export type PrClusterKind = "exact" | "near";
+
+export interface PrClusterMember {
+  pr_number: number;
+  head_oid: string;
+  merge_base_oid: string;
+  commit_count: number;
+  touched_file_count: number;
+}
+
+export interface PrExactCluster {
+  canonical_patch_id: string;
+  canonical_pr_number: number;
+  members: PrClusterMember[];
+}
+
+export interface PrNearCluster {
+  cluster_id: string;
+  canonical_pr_number: number;
+  shared_commit_patch_id_count: number;
+  shared_touched_path_hash_count: number;
+  similarity_score: number;
+  members: PrClusterMember[];
+}
+
+export interface PrDryRunAction {
+  keep_pr_number: number;
+  candidate_close_pr_number: number;
+  cluster_kind: PrClusterKind;
+  reason: string;
+  approval_required: boolean;
+  executed: boolean;
+}
+
+export interface PrIndexFreshness {
+  storage_backend: PrIndexStorageBackend;
+  cache_file_name: string;
+  total_mirrored_prs: number;
+  indexed_prs: number;
+  cache_hits: number;
+  cache_misses: number;
+  skipped_prs: number;
+  stale_prs: number;
+  newest_indexed_at: number | null;
+  oldest_indexed_at: number | null;
+}
+
+export interface PrClusterReport {
+  remote: string;
+  base_ref: string;
+  base_oid: string;
+  ref_prefix: string;
+  dry_run: boolean;
+  requires_human_approval: boolean;
+  remote_writes_performed: boolean;
+  exact_clusters: PrExactCluster[];
+  near_clusters: PrNearCluster[];
+  planned_actions: PrDryRunAction[];
+  freshness: PrIndexFreshness;
+}
+
+/**
+ * Mirrors pull/merge request heads into `refs/waylode/pr/<remote>/*` without
+ * touching `FETCH_HEAD` or `refs/remotes/*`. Records the gate verdict once.
+ */
+export async function syncPrRefMirror(
+  repoPath: string,
+  options?: { remote?: string; forgeKind?: ForgeKind },
+): Promise<Guarded<PrRefSyncReport>> {
+  const result = await invoke<Guarded<PrRefSyncReport>>("cmd_pr_mirror_sync", {
+    repoPath,
+    remote: options?.remote ?? null,
+    forgeKind: options?.forgeKind ?? null,
+  });
+  harnessStore.recordVerdict(result.policy, repoPath);
+  return result;
+}
+
+/**
+ * Queries offline exact and near-duplicate PR clusters, dry-run deduplication
+ * actions, and SQLite WAL index freshness for mirrored pull request refs.
+ */
+export async function loadPrPatchClusters(
+  repoPath: string,
+  options?: { remote?: string; baseRef?: string; refreshIndex?: boolean },
+): Promise<PrClusterReport> {
+  return invoke<PrClusterReport>("cmd_pr_patch_clusters", {
+    repoPath,
+    remote: options?.remote ?? null,
+    baseRef: options?.baseRef ?? null,
+    refreshIndex: options?.refreshIndex ?? true,
+  });
 }
 
 export { withVerdict };

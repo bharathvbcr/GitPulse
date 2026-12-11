@@ -53,6 +53,17 @@ impl ForgeKind {
             Self::GitHub | Self::Bitbucket => "Pull Request",
         }
     }
+
+    /// Wildcard source refspec glob for mirroring pull/merge request heads from this forge.
+    ///
+    /// Returns `None` for forges without a standard wildcard PR ref namespace (Bitbucket).
+    pub fn pr_ref_source_glob(self) -> Option<&'static str> {
+        match self {
+            Self::GitHub => Some("refs/pull/*/head"),
+            Self::GitLab => Some("refs/merge-requests/*/head"),
+            Self::Bitbucket => None,
+        }
+    }
 }
 
 /// Parsed repository identity across GitHub, GitLab (including nested subgroups), and Bitbucket.
@@ -374,10 +385,42 @@ pub fn configured_self_hosted_gitlab_hosts() -> Vec<String> {
 
 /// Discovers the repository's configured Git forge remote (GitHub, GitLab, or Bitbucket).
 pub fn discover_forge_remote(repo_path: &str) -> Result<Option<ForgeRepoRef>, CommandError> {
+    Ok(discover_named_forge_remote(repo_path, None)?.map(|named| named.repo))
+}
+
+/// Discovers a named forge remote (GitHub, GitLab, or Bitbucket) from `git remote -v`.
+///
+/// When `remote_override` is `Some(name)`, only that remote is considered; otherwise
+/// `origin` is preferred over the first classified remote.
+pub fn discover_named_forge_remote(
+    repo_path: &str,
+    remote_override: Option<&str>,
+) -> Result<Option<NamedForgeRemote>, CommandError> {
     let repo = validate_repo(repo_path)?;
     let stdout = git_text(&repo, &["remote", "-v"])?;
     let extra_hosts = configured_self_hosted_gitlab_hosts();
-    Ok(pick_forge_remote(&stdout, &extra_hosts).map(|named| named.repo))
+    if let Some(wanted) = remote_override.map(str::trim).filter(|s| !s.is_empty()) {
+        for line in stdout.lines() {
+            let mut parts = line.split_whitespace();
+            let Some(name) = parts.next() else {
+                continue;
+            };
+            let Some(url) = parts.next() else {
+                continue;
+            };
+            if name != wanted || matches!(parts.next(), Some("(push)")) {
+                continue;
+            }
+            if let Some(repo_ref) = classify_remote_url(url, &extra_hosts) {
+                return Ok(Some(NamedForgeRemote {
+                    remote_name: name.to_string(),
+                    repo: repo_ref,
+                }));
+            }
+        }
+        return Ok(None);
+    }
+    Ok(pick_forge_remote(&stdout, &extra_hosts))
 }
 
 /// Loads unified context for a non-GitHub forge (`GitLab` or `Bitbucket`) using [`ForgeProvider`].

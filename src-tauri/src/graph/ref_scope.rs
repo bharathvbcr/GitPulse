@@ -121,10 +121,23 @@ pub fn is_named_ref(refname: &str) -> bool {
     })
 }
 
+/// Dedicated local namespace for Waylode's mirrored pull request heads.
+///
+/// Excluded from `RefScope::Named` (already outside `NAMED_REF_PATTERNS`) and
+/// excluded from `probe_hidden_history` warnings so batch PR mirroring never
+/// pollutes default graph lanes or triggers false hidden-history breadcrumbs.
+pub const PR_MIRROR_REF_PREFIX: &str = "refs/waylode/pr/";
+
+/// True when `refname` lives under Waylode's dedicated PR ref mirror namespace.
+pub fn is_pr_mirror_ref(refname: &str) -> bool {
+    refname.starts_with(PR_MIRROR_REF_PREFIX)
+}
+
 /// Top-level namespace of a ref outside the named set — `refs/cmux/x/y` ⇒
-/// `refs/cmux`. `None` for named refs and for anything not under `refs/`.
+/// `refs/cmux`. `None` for named refs, Waylode's PR mirror refs, and anything
+/// not under `refs/`.
 fn hidden_namespace_of(refname: &str) -> Option<&str> {
-    if is_named_ref(refname) {
+    if is_named_ref(refname) || is_pr_mirror_ref(refname) {
         return None;
     }
     let rest = refname.strip_prefix("refs/")?;

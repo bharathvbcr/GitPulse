@@ -23,6 +23,7 @@ mod merge_tree_adversarial_tests;
 mod merge_tree_tests;
 pub mod object_quarantine;
 pub mod portless;
+pub mod pr_patch_index;
 pub mod process;
 pub mod provenance;
 pub mod ref_cache;
@@ -48,6 +49,10 @@ pub use agent_bus::{
 };
 pub use cow_clone::{reflink_copy_dir, reflink_ignored_caches, ReflinkResult};
 pub use portless::{detect_worktree_routes, hash_port, read_portless_routes, WorktreeRouteInfo};
+pub use pr_patch_index::{
+    PrClusterKind, PrClusterMember, PrClusterReport, PrDryRunAction, PrExactCluster,
+    PrIndexFreshness, PrIndexStorageBackend, PrNearCluster, PrRefSyncReport,
+};
 pub use worktree_hooks::{
     approve_worktree_hooks, preview_worktree_hooks, run_repo_hooks, HookExecutionResult,
     HookOutcome, WorktreeHooksConfig, WorktreeHooksPreview,
