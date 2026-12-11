@@ -142,6 +142,7 @@ pub struct CloudVmView {
     pub size: Option<String>,
     pub hourly_cost_cents: u64,
     pub hourly_cost_usd: String,
+    pub reserved_cents: u64,
     pub idle_destroy_after_s: u64,
     pub live_sessions: usize,
     pub not_brought_back: usize,
@@ -155,6 +156,7 @@ pub struct ProvisionBudgetView {
     pub monthly_cap_cents: u64,
     pub current_spend_cents: u64,
     pub remaining_cents: u64,
+    pub period_ym: String,
     pub vms: Vec<CloudVmView>,
 }
 

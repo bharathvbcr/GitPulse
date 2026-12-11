@@ -86,6 +86,47 @@ impl Registration {
     }
 }
 
+/// Default maximum VM lifetime (24 hours), matching `gitpulse-cloud` (`ops/provision.go`).
+pub const DEFAULT_MAX_LIFETIME_S: u64 = 24 * 3600;
+/// Maximum allowed VM lifetime (30 days), matching `gitpulse-cloud`.
+pub const MAX_LIFETIME_CAP_S: u64 = 30 * 24 * 3600;
+
+/// Derives the UTC billing month (`YYYY-MM`) from a Unix millisecond timestamp.
+pub fn utc_period_ym_from_ms(ms: i64) -> String {
+    let clamped = u64::try_from(ms).unwrap_or(0);
+    let iso = crate::ledger::ids::iso8601_utc(clamped);
+    iso.get(0..7).unwrap_or("1970-01").to_string()
+}
+
+/// Rounds `max_lifetime_s` up to whole billable hours (at least 1 hour).
+pub fn lifetime_hours_ceil(max_lifetime_s: u64) -> u64 {
+    if max_lifetime_s == 0 {
+        return 1;
+    }
+    max_lifetime_s.div_ceil(3600)
+}
+
+/// Calculates the full worst-case upfront reservation in cents for a VM launch:
+/// `hourly_cost_cents * ceil(max_lifetime_s / 3600)`.
+pub fn calculate_reserved_cents(hourly_cost_cents: u64, max_lifetime_s: u64) -> u64 {
+    hourly_cost_cents.saturating_mul(lifetime_hours_ceil(max_lifetime_s))
+}
+
+/// Calculates unused reserved cents to refund when tearing down a VM within the
+/// same UTC billing month. Elapsed runtime is rounded up to whole billable
+/// hours (minimum 1 hour).
+pub fn calculate_teardown_refund_cents(
+    reserved_cents: u64,
+    hourly_cost_cents: u64,
+    created_at_ms: i64,
+    now_ms: i64,
+) -> u64 {
+    let elapsed_ms = u64::try_from(now_ms.saturating_sub(created_at_ms)).unwrap_or(0);
+    let actual_hours = elapsed_ms.div_ceil(3_600_000).max(1);
+    let actual_cents = hourly_cost_cents.saturating_mul(actual_hours);
+    reserved_cents.saturating_sub(actual_cents)
+}
+
 /// Explicit monthly Cloud VM budget cap stored in `runners.json` (no secrets).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BudgetCapConfig {
@@ -93,6 +134,37 @@ pub struct BudgetCapConfig {
     pub current_spend_cents: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hard_stop: Option<bool>,
+    /// Active UTC billing month (`YYYY-MM`). Spend resets automatically when this changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub period_ym: Option<String>,
+}
+
+impl BudgetCapConfig {
+    /// Returns `current_spend_cents` for `current_period_ym`, treating spend
+    /// from any earlier recorded UTC month as `0`.
+    pub fn effective_spend_cents(&self, current_period_ym: &str) -> u64 {
+        match self.period_ym.as_deref() {
+            Some(saved) if saved != current_period_ym => 0,
+            _ => self.current_spend_cents,
+        }
+    }
+
+    /// Resets `current_spend_cents` to `0` if the UTC calendar month changed,
+    /// and stamps `period_ym` to `current_period_ym`. Returns `true` if modified.
+    pub fn rollover_if_needed(&mut self, current_period_ym: &str) -> bool {
+        match self.period_ym.as_deref() {
+            Some(saved) if saved == current_period_ym => false,
+            Some(_) => {
+                self.current_spend_cents = 0;
+                self.period_ym = Some(current_period_ym.to_string());
+                true
+            }
+            None => {
+                self.period_ym = Some(current_period_ym.to_string());
+                true
+            }
+        }
+    }
 }
 
 /// Request to provision a Cloud VM via a configured [`Provisioner`].
@@ -105,6 +177,8 @@ pub struct ProvisionRequest {
     pub region: String,
     pub idle_destroy_after_s: u64,
     pub estimated_hourly_cents: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_lifetime_s: Option<u64>,
 }
 
 /// Result returned by a [`Provisioner`] when a VM is ready.
@@ -134,29 +208,41 @@ pub fn validate_provision_request(req: &ProvisionRequest) -> Result<(), String> 
     if req.idle_destroy_after_s == 0 {
         return Err("Cloud VM idle auto-destroy TTL must be greater than zero.".to_string());
     }
+    if let Some(max_life) = req.max_lifetime_s {
+        if max_life == 0 || max_life > MAX_LIFETIME_CAP_S {
+            return Err(
+                "Cloud VM maximum lifetime must be between 1 second and 30 days.".to_string(),
+            );
+        }
+    }
     Ok(())
 }
 
-/// Enforces an explicit non-zero monthly budget cap before any Cloud VM is provisioned.
+/// Enforces an explicit non-zero monthly budget cap before any Cloud VM is
+/// provisioned, reserving the full `max_lifetime_s` cost upfront and returning
+/// the reserved cents.
 pub fn validate_budget_before_provision(
     cap: Option<&BudgetCapConfig>,
     estimated_hourly_cents: u64,
-) -> Result<(), String> {
+    max_lifetime_s: u64,
+    current_period_ym: &str,
+) -> Result<u64, String> {
     let Some(cap) = cap.filter(|c| c.monthly_cap_cents > 0) else {
         return Err(
             "Set an explicit monthly budget cap before provisioning a Cloud VM.".to_string(),
         );
     };
-    let projected = cap
-        .current_spend_cents
-        .saturating_add(estimated_hourly_cents);
+    let hours = lifetime_hours_ceil(max_lifetime_s);
+    let reserved_cents = calculate_reserved_cents(estimated_hourly_cents, max_lifetime_s);
+    let effective_spend = cap.effective_spend_cents(current_period_ym);
+    let projected = effective_spend.saturating_add(reserved_cents);
     if projected > cap.monthly_cap_cents {
         return Err(format!(
-            "Monthly Cloud VM budget cap exceeded: projected {} cents > cap {} cents.",
-            projected, cap.monthly_cap_cents
+            "Monthly Cloud VM budget cap exceeded: reserving {} cents ({}h max lifetime) brings projected spend to {} cents > cap {} cents.",
+            reserved_cents, hours, projected, cap.monthly_cap_cents
         ));
     }
-    Ok(())
+    Ok(reserved_cents)
 }
 
 /// How a teardown ended.
@@ -704,24 +790,53 @@ mod tests {
 
     #[test]
     fn budget_cap_is_mandatory_before_first_provision_and_blocks_overspend() {
-        let missing = validate_budget_before_provision(None, 50).unwrap_err();
+        let missing = validate_budget_before_provision(None, 50, 3600, "2026-11").unwrap_err();
         assert!(missing.contains("budget cap"), "{missing}");
 
         let zero_cap = BudgetCapConfig {
             monthly_cap_cents: 0,
             current_spend_cents: 0,
             hard_stop: Some(true),
+            period_ym: Some("2026-11".into()),
         };
-        assert!(validate_budget_before_provision(Some(&zero_cap), 50).is_err());
+        assert!(validate_budget_before_provision(Some(&zero_cap), 50, 3600, "2026-11").is_err());
 
         let tight_cap = BudgetCapConfig {
             monthly_cap_cents: 100,
             current_spend_cents: 80,
             hard_stop: Some(true),
+            period_ym: Some("2026-11".into()),
         };
-        assert!(validate_budget_before_provision(Some(&tight_cap), 20).is_ok());
-        let over = validate_budget_before_provision(Some(&tight_cap), 21).unwrap_err();
+        assert_eq!(
+            validate_budget_before_provision(Some(&tight_cap), 20, 3600, "2026-11").unwrap(),
+            20
+        );
+        let over =
+            validate_budget_before_provision(Some(&tight_cap), 21, 3600, "2026-11").unwrap_err();
         assert!(over.contains("exceeded"), "{over}");
+
+        // Full-lifetime reservation: $0.10/hr for 10h = 100 cents.
+        let fresh_cap = BudgetCapConfig {
+            monthly_cap_cents: 100,
+            current_spend_cents: 0,
+            hard_stop: Some(true),
+            period_ym: Some("2026-11".into()),
+        };
+        assert_eq!(
+            validate_budget_before_provision(Some(&fresh_cap), 10, 10 * 3600, "2026-11").unwrap(),
+            100
+        );
+        // Partial hour rounds up: 10h + 1s => 11h => 110 cents > 100 cap.
+        let partial_over =
+            validate_budget_before_provision(Some(&fresh_cap), 10, 10 * 3600 + 1, "2026-11")
+                .unwrap_err();
+        assert!(partial_over.contains("exceeded"), "{partial_over}");
+
+        // Month rollover ignores prior month's spend.
+        assert_eq!(
+            validate_budget_before_provision(Some(&tight_cap), 10, 10 * 3600, "2026-12").unwrap(),
+            100
+        );
     }
 
     #[test]
@@ -734,6 +849,7 @@ mod tests {
             region: "us-east".into(),
             idle_destroy_after_s: 3600,
             estimated_hourly_cents: 12,
+            max_lifetime_s: None,
         };
         assert!(validate_provision_request(&req).is_ok());
         let p = UnconfiguredProvisioner;
@@ -822,6 +938,7 @@ mod tests {
             region: "us-east".into(),
             idle_destroy_after_s: 3600,
             estimated_hourly_cents: 25,
+            max_lifetime_s: Some(3600),
         };
 
         // 1. Without budget cap refuses provision
@@ -893,6 +1010,104 @@ mod tests {
         let done = svc.teardown_vm(&vm.id, true).unwrap();
         assert_eq!(done.result, "destroyed");
         assert!(svc.provision_budget_status().unwrap().vms.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn full_lifetime_reservation_teardown_refund_and_utc_month_rollover() {
+        use crate::runner::error::Code;
+        use crate::runner::registry;
+        use crate::runner::service::{Deps, RunnerService};
+        use crate::runner::ssh::SshEnv;
+        use std::sync::atomic::{AtomicI64, Ordering};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("runners.json");
+        let provisioner = Arc::new(MockProvisioner {
+            pinned_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample".into(),
+            teardown_fail: std::sync::Mutex::new(None),
+        });
+        // 2026-11-15T00:00:00Z
+        let clock_ms = Arc::new(AtomicI64::new(1_794_700_800_000));
+        let clock_ref = Arc::clone(&clock_ms);
+        let svc = RunnerService::new(Deps {
+            state_path: Some(state_path.clone()),
+            ssh: SshEnv {
+                ssh: std::path::PathBuf::from("/usr/bin/false"),
+                config_file: None,
+                known_hosts_file: None,
+                control_dir: None,
+            },
+            multiplexing_note: None,
+            confirm: Arc::new(|_, _| true),
+            clock: Arc::new(move || clock_ref.load(Ordering::SeqCst)),
+            max_bundle_bytes: 1024 * 1024,
+            provisioner: Some(provisioner),
+            tokens: Arc::new(crate::runner::mac_signin::NoTokens),
+        });
+
+        // Cap = 99 cents: $0.10/hr * 10h = 100 cents must fail with BudgetExceeded.
+        svc.set_provision_budget(99).unwrap();
+        let req = ProvisionRequest {
+            alias: "gp-res-1".into(),
+            label: "Reserved VM".into(),
+            kind: "ephemeral_cloud".into(),
+            size: "small".into(),
+            region: "us-east".into(),
+            idle_destroy_after_s: 3600,
+            estimated_hourly_cents: 10,
+            max_lifetime_s: Some(10 * 3600),
+        };
+        let err = svc.provision_vm(req.clone()).unwrap_err();
+        assert_eq!(err.code(), Some(Code::BudgetExceeded));
+
+        // Cap = 100 cents: $0.10/hr * 10h = 100 cents succeeds and reserves 100 cents.
+        svc.set_provision_budget(100).unwrap();
+        let vm = svc.provision_vm(req.clone()).unwrap();
+        let status = svc.provision_budget_status().unwrap();
+        assert_eq!(status.current_spend_cents, 100);
+        assert_eq!(status.remaining_cents, 0);
+        assert_eq!(status.period_ym, "2026-11");
+        assert_eq!(status.vms[0].reserved_cents, 100);
+
+        // Advance 2 hours within the same UTC month and tear down -> 80 cents refunded.
+        clock_ms.fetch_add(2 * 3_600_000, Ordering::SeqCst);
+        let td = svc.teardown_vm(&vm.id, true).unwrap();
+        assert!(td.detail.contains("Refunded $0.80"), "{}", td.detail);
+        let after_refund = svc.provision_budget_status().unwrap();
+        assert_eq!(after_refund.current_spend_cents, 20);
+        assert_eq!(after_refund.remaining_cents, 80);
+
+        // Launch another VM in 2026-11 (8h * 10c = 80c -> total spend 100c),
+        // then cross UTC month boundary to 2026-12-01T00:00:00Z.
+        let mut req2 = req;
+        req2.alias = "gp-res-2".into();
+        req2.max_lifetime_s = Some(8 * 3600);
+        let vm2 = svc.provision_vm(req2).unwrap();
+        assert_eq!(
+            svc.provision_budget_status().unwrap().current_spend_cents,
+            100
+        );
+
+        // 2026-12-01T01:00:00Z (new UTC month)
+        clock_ms.store(1_796_086_800_000, Ordering::SeqCst);
+        let rolled = svc.provision_budget_status().unwrap();
+        assert_eq!(rolled.period_ym, "2026-12");
+        assert_eq!(rolled.current_spend_cents, 0);
+        assert_eq!(rolled.remaining_cents, 100);
+        let persisted = registry::load(Some(&state_path)).unwrap();
+        let persisted_budget = persisted.provision_budget.unwrap();
+        assert_eq!(persisted_budget.period_ym.as_deref(), Some("2026-12"));
+        assert_eq!(persisted_budget.current_spend_cents, 0);
+
+        // Tearing down the 2026-11 VM in 2026-12 must NOT refund into 2026-12.
+        let td2 = svc.teardown_vm(&vm2.id, true).unwrap();
+        assert!(!td2.detail.contains("Refunded"), "{}", td2.detail);
+        assert_eq!(
+            svc.provision_budget_status().unwrap().current_spend_cents,
+            0
+        );
     }
 
     #[test]

@@ -86,6 +86,46 @@ pub fn refuse_mode(permission_mode: Option<&str>) -> Result<(), RunnerRefusal> {
     }
 }
 
+/// Default per-session turn limit injected into remote agent launches when
+/// spend breakers are armed.
+pub const DEFAULT_REMOTE_MAX_TURNS: u32 = 50;
+
+/// Explicit per-session budget and turn limits injected into remote agent CLI
+/// invocations (`start.sh`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SessionCap {
+    /// Per-session USD cap passed to Claude Code via `--max-budget-usd`.
+    pub max_budget_usd: Option<f64>,
+    /// Per-session turn limit passed to Claude Code (`--max-turns`) and Codex
+    /// (`-c max_turns=<n>`).
+    pub max_turns: Option<u32>,
+}
+
+/// Builds explicit CLI budget and turn cap flags for a remote agent launcher.
+pub fn session_cap_flags(launcher: &str, cap: &SessionCap) -> Vec<String> {
+    let mut flags = Vec::new();
+    match launcher {
+        "claude" => {
+            if let Some(usd) = cap.max_budget_usd.filter(|v| v.is_finite() && *v > 0.0) {
+                flags.push("--max-budget-usd".to_string());
+                flags.push(format!("{usd:.2}"));
+            }
+            if let Some(turns) = cap.max_turns.filter(|t| *t > 0) {
+                flags.push("--max-turns".to_string());
+                flags.push(turns.to_string());
+            }
+        }
+        "codex" => {
+            if let Some(turns) = cap.max_turns.filter(|t| *t > 0) {
+                flags.push("-c".to_string());
+                flags.push(format!("max_turns={turns}"));
+            }
+        }
+        _ => {}
+    }
+    flags
+}
+
 /// The agent's flags for a remote session: policy flags first, then the
 /// person's model default, all before the prompt.
 pub fn agent_flags(
@@ -95,6 +135,19 @@ pub fn agent_flags(
     repo: &Path,
     model: Option<&ModelChoice>,
 ) -> Result<Vec<String>, RunnerRefusal> {
+    agent_flags_with_cap(launcher, permission_mode, acknowledged, repo, model, None)
+}
+
+/// The agent's flags for a remote session including optional per-session budget
+/// and turn caps.
+pub fn agent_flags_with_cap(
+    launcher: &str,
+    permission_mode: Option<&str>,
+    acknowledged: bool,
+    repo: &Path,
+    model: Option<&ModelChoice>,
+    cap: Option<&SessionCap>,
+) -> Result<Vec<String>, RunnerRefusal> {
     validate_launcher(launcher)?;
     refuse_mode(permission_mode)?;
     let options = LaunchOptions {
@@ -103,7 +156,7 @@ pub fn agent_flags(
         model,
         hook: None,
     };
-    let flags = interactive_args(
+    let mut flags = interactive_args(
         Some(launcher),
         permission_mode,
         acknowledged,
@@ -114,8 +167,12 @@ pub fn agent_flags(
         false,
         None,
     )
-    .map_err(|message| refusal(Code::InvalidConfig, message))?;
-    Ok(flags.unwrap_or_default())
+    .map_err(|message| refusal(Code::InvalidConfig, message))?
+    .unwrap_or_default();
+    if let Some(cap) = cap {
+        flags.extend(session_cap_flags(launcher, cap));
+    }
+    Ok(flags)
 }
 
 /// How long `start.sh` waits for the Mac's sign-in before it gives up. Longer
@@ -396,6 +453,54 @@ mod tests {
             codex,
             ["--sandbox", "read-only", "--ask-for-approval", "on-request"]
         );
+    }
+
+    #[test]
+    fn session_cap_flags_are_injected_for_claude_and_codex_before_prompt_separator() {
+        let repo = Path::new("/Users/a/repo");
+        let cap = SessionCap {
+            max_budget_usd: Some(5.0),
+            max_turns: Some(DEFAULT_REMOTE_MAX_TURNS),
+        };
+        let claude_flags =
+            agent_flags_with_cap("claude", Some("edit"), false, repo, None, Some(&cap)).unwrap();
+        assert_eq!(
+            claude_flags,
+            [
+                "--permission-mode",
+                "acceptEdits",
+                "--max-budget-usd",
+                "5.00",
+                "--max-turns",
+                "50",
+            ]
+        );
+        let script =
+            start_script(&tools(), SID, "claude", &claude_flags, true, SignIn::Host).unwrap();
+        let exec = script.lines().find(|l| l.starts_with("exec ")).unwrap();
+        assert!(exec.contains("'--max-budget-usd' '5.00'"), "{exec}");
+        assert!(exec.contains("'--max-turns' '50'"), "{exec}");
+
+        let codex_flags =
+            agent_flags_with_cap("codex", Some("ask"), false, repo, None, Some(&cap)).unwrap();
+        assert_eq!(
+            codex_flags,
+            [
+                "--sandbox",
+                "read-only",
+                "--ask-for-approval",
+                "on-request",
+                "-c",
+                "max_turns=50",
+            ]
+        );
+        let codex_script =
+            start_script(&tools(), SID, "codex", &codex_flags, true, SignIn::Host).unwrap();
+        let codex_exec = codex_script
+            .lines()
+            .find(|l| l.starts_with("exec "))
+            .unwrap();
+        assert!(codex_exec.contains("'-c' 'max_turns=50'"), "{codex_exec}");
     }
 
     #[test]

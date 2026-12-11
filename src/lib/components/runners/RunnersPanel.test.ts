@@ -46,4 +46,19 @@ describe("RunnersPanel", () => {
     expect(source).toContain("parseHourlyEstimateCents(vmHourlyCents)");
     expect(source).not.toContain("vmHourlyCents.trim()");
   });
+
+  it("renders hourly rate without duplicate /hr, shows reserved spend with billing period and teardown refund copy, and exposes lifetime selector", () => {
+    expect(source).not.toContain("{vm.hourly_cost_usd}/hr");
+    expect(source).toContain("{vm.hourly_cost_usd}");
+    expect(source).toContain("Reserved monthly spend");
+    expect(source).toContain("{budget.period_ym}");
+    expect(source).toContain("Unused hours refund automatically on teardown");
+    expect(source).toContain('data-testid="vm-max-lifetime-select"');
+    expect(source).toContain('data-testid="vm-lifetime-warning"');
+
+    const { body } = render(RunnersPanel, { props: { active: false } });
+    expect(body).toContain('data-testid="vm-max-lifetime-select"');
+    expect(body).toContain('data-testid="vm-lifetime-warning"');
+    expect(body).toContain("reserves the full 24h default lifetime upfront");
+  });
 });

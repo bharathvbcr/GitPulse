@@ -92,6 +92,7 @@ impl Fx {
                     monthly_cap_cents,
                     current_spend_cents: spent,
                     hard_stop: Some(true),
+                    period_ym: None,
                 }),
             },
         )
@@ -151,6 +152,7 @@ fn req() -> ProvisionRequest {
         region: "us-east-1".into(),
         idle_destroy_after_s: 3600,
         estimated_hourly_cents: 2,
+        max_lifetime_s: None,
     }
 }
 
@@ -626,8 +628,13 @@ fn provision_and_teardown_through_the_service() {
     let record = file.runners[0].provisioner.clone().unwrap();
     assert_eq!(record.kind, KIND);
     assert_eq!(record.resource_id, format!("us-east-1/{INSTANCE}"));
-    assert_eq!(file.provision_budget.unwrap().current_spend_cents, 12);
+    // Default 24h max_lifetime_s at 2c/hr reserves 48c on top of 10c existing spend = 58c.
+    assert_eq!(record.reserved_cents, Some(48));
+    assert_eq!(file.provision_budget.unwrap().current_spend_cents, 58);
     assert_eq!(svc.teardown_vm(&vm.id, true).unwrap().result, "destroyed");
+    // Immediate teardown bills 1h (2c) and refunds 46c -> 12c remaining spend.
+    let after = registry::load(Some(&fx.state)).unwrap();
+    assert_eq!(after.provision_budget.unwrap().current_spend_cents, 12);
     let sent = fx.requests();
     assert_eq!(sent.last().unwrap()["op"], "teardown");
 }

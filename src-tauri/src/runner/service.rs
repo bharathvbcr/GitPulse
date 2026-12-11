@@ -1274,10 +1274,28 @@ impl RunnerService {
         format!("${:.2}/hr", (cents as f64) / 100.0)
     }
 
-    fn budget_view(file: &RunnersFile) -> ProvisionBudgetView {
+    fn current_period_ym(&self) -> String {
+        provision::utc_period_ym_from_ms(self.now_ms())
+    }
+
+    fn effective_max_lifetime_s(&self, req: &provision::ProvisionRequest) -> u64 {
+        if let Some(secs) = req.max_lifetime_s {
+            return secs;
+        }
+        if let Ok(dir) = self.cloud_vms_config_dir() {
+            if let Ok(Some(cfg)) = provision::load_cloud_vms_config_in_dir(&dir) {
+                if let Some(secs) = cfg.max_lifetime_s {
+                    return secs;
+                }
+            }
+        }
+        provision::DEFAULT_MAX_LIFETIME_S
+    }
+
+    fn budget_view(file: &RunnersFile, current_period_ym: &str) -> ProvisionBudgetView {
         let cap = file.provision_budget.as_ref();
         let monthly_cap_cents = cap.map_or(0, |c| c.monthly_cap_cents);
-        let current_spend_cents = cap.map_or(0, |c| c.current_spend_cents);
+        let current_spend_cents = cap.map_or(0, |c| c.effective_spend_cents(current_period_ym));
         let remaining_cents = monthly_cap_cents.saturating_sub(current_spend_cents);
         let cap_set = monthly_cap_cents > 0;
         let vms = file
@@ -1288,6 +1306,7 @@ impl RunnerService {
                 let rec = r.provisioner.as_ref()?;
                 let act = Self::activity_of(r);
                 let hourly_cost_cents = rec.hourly_cost_cents.unwrap_or(0);
+                let reserved_cents = rec.reserved_cents.unwrap_or(hourly_cost_cents);
                 Some(CloudVmView {
                     id: r.id.clone(),
                     alias: r.alias.clone(),
@@ -1298,6 +1317,7 @@ impl RunnerService {
                     size: rec.size.clone(),
                     hourly_cost_cents,
                     hourly_cost_usd: Self::format_hourly_usd(hourly_cost_cents),
+                    reserved_cents,
                     idle_destroy_after_s: rec.idle_destroy_after_s,
                     live_sessions: act.live_sessions,
                     not_brought_back: act.not_brought_back,
@@ -1310,15 +1330,31 @@ impl RunnerService {
             monthly_cap_cents,
             current_spend_cents,
             remaining_cents,
+            period_ym: current_period_ym.to_string(),
             vms,
         }
     }
 
-    /// Reads the Cloud VM monthly budget status and provisioned VM list.
+    /// Reads the Cloud VM monthly budget status and provisioned VM list,
+    /// rolling over `current_spend_cents` if the UTC billing month changed.
     pub fn provision_budget_status(&self) -> Result<ProvisionBudgetView, RunnerError> {
         self.gate_cloud_vms()?;
+        let period_ym = self.current_period_ym();
         let file = self.load()?;
-        Ok(Self::budget_view(&file))
+        let needs_rollover = file
+            .provision_budget
+            .as_ref()
+            .is_some_and(|b| b.period_ym.as_deref() != Some(period_ym.as_str()));
+        if needs_rollover {
+            let view = self.update(|f| {
+                if let Some(budget) = f.provision_budget.as_mut() {
+                    budget.rollover_if_needed(&period_ym);
+                }
+                Ok(Self::budget_view(f, &period_ym))
+            })?;
+            return Ok(view);
+        }
+        Ok(Self::budget_view(&file, &period_ym))
     }
 
     fn cloud_vms_config_dir(&self) -> Result<PathBuf, RunnerError> {
@@ -1359,15 +1395,17 @@ impl RunnerService {
         let saved = provision::save_cloud_vms_config_in_dir(&dir, &input)
             .map_err(|msg| refuse(Code::InvalidConfig, msg))?;
         let cap = saved.monthly_budget_cap_cents;
+        let period_ym = self.current_period_ym();
         self.update(|file| {
             let current_spend_cents = file
                 .provision_budget
                 .as_ref()
-                .map_or(0, |b| b.current_spend_cents);
+                .map_or(0, |b| b.effective_spend_cents(&period_ym));
             file.provision_budget = Some(provision::BudgetCapConfig {
                 monthly_cap_cents: cap,
                 current_spend_cents,
                 hard_stop: Some(true),
+                period_ym: Some(period_ym.clone()),
             });
             Ok(())
         })?;
@@ -1387,17 +1425,19 @@ impl RunnerService {
             )
             .into());
         }
+        let period_ym = self.current_period_ym();
         let view = self.update(|file| {
             let current_spend_cents = file
                 .provision_budget
                 .as_ref()
-                .map_or(0, |b| b.current_spend_cents);
+                .map_or(0, |b| b.effective_spend_cents(&period_ym));
             file.provision_budget = Some(provision::BudgetCapConfig {
                 monthly_cap_cents,
                 current_spend_cents,
                 hard_stop: Some(true),
+                period_ym: Some(period_ym.clone()),
             });
-            Ok(Self::budget_view(file))
+            Ok(Self::budget_view(file, &period_ym))
         })?;
         Ok(view)
     }
@@ -1424,6 +1464,8 @@ impl RunnerService {
             .provisioner()
             .hourly_cents(&req)
             .map_err(|msg| refuse(Code::InvalidConfig, msg))?;
+        let effective_max_lifetime_s = self.effective_max_lifetime_s(&req);
+        let pre_period_ym = self.current_period_ym();
         {
             let file = self.load()?;
             if file.runners.iter().any(|r| r.alias == req.alias) {
@@ -1443,6 +1485,8 @@ impl RunnerService {
             if let Err(msg) = provision::validate_budget_before_provision(
                 file.provision_budget.as_ref(),
                 hourly_cents,
+                effective_max_lifetime_s,
+                &pre_period_ym,
             ) {
                 let code = if file
                     .provision_budget
@@ -1492,6 +1536,11 @@ impl RunnerService {
         };
 
         let now = self.now_ms();
+        let period_ym = provision::utc_period_ym_from_ms(now);
+        let reserved_cents = provision::calculate_reserved_cents(
+            outcome.hourly_cost_cents,
+            effective_max_lifetime_s,
+        );
         let runner = Runner {
             id: id.clone(),
             alias: outcome.registration.alias.clone(),
@@ -1513,6 +1562,7 @@ impl RunnerService {
                 created_at: now,
                 idle_destroy_after_s: req.idle_destroy_after_s,
                 hourly_cost_cents: Some(outcome.hourly_cost_cents),
+                reserved_cents: Some(reserved_cents),
                 region: Some(req.region.trim().to_string()),
                 size: Some(req.size.trim().to_string()),
             }),
@@ -1537,9 +1587,14 @@ impl RunnerService {
                     "There are too many runners; remove or teardown one first.",
                 ));
             }
+            if let Some(budget) = file.provision_budget.as_mut() {
+                budget.rollover_if_needed(&period_ym);
+            }
             if let Err(msg) = provision::validate_budget_before_provision(
                 file.provision_budget.as_ref(),
                 outcome.hourly_cost_cents,
+                effective_max_lifetime_s,
+                &period_ym,
             ) {
                 let code = if file
                     .provision_budget
@@ -1553,9 +1608,8 @@ impl RunnerService {
                 return Err(refuse(code, msg));
             }
             if let Some(budget) = file.provision_budget.as_mut() {
-                budget.current_spend_cents = budget
-                    .current_spend_cents
-                    .saturating_add(outcome.hourly_cost_cents);
+                budget.current_spend_cents =
+                    budget.current_spend_cents.saturating_add(reserved_cents);
             }
             file.runners.push(runner);
             Ok(())
@@ -1626,12 +1680,39 @@ impl RunnerService {
             }
         };
 
-        let (known_hosts_to_clean, ssh_config_to_clean) = self.update(|file| {
+        let now_ms = self.now_ms();
+        let current_period_ym = provision::utc_period_ym_from_ms(now_ms);
+        let created_period_ym = provision::utc_period_ym_from_ms(record.created_at);
+        let (known_hosts_to_clean, ssh_config_to_clean, refunded_cents) = self.update(|file| {
             let Some(pos) = file.runners.iter().position(|r| r.id == runner_id) else {
                 return Err(refuse(Code::UnknownRunner, "No runner has that id."));
             };
             let removed = file.runners.remove(pos);
-            Ok((removed.ssh.known_hosts_file, removed.ssh.config_file))
+            let mut refunded_cents = 0u64;
+            if let Some(budget) = file.provision_budget.as_mut() {
+                budget.rollover_if_needed(&current_period_ym);
+                // Only refund unused reserved hours within the same UTC billing month;
+                // never credit a prior month's reservation into a new month.
+                if created_period_ym == current_period_ym {
+                    if let (Some(reserved), Some(hourly)) =
+                        (record.reserved_cents, record.hourly_cost_cents)
+                    {
+                        refunded_cents = provision::calculate_teardown_refund_cents(
+                            reserved,
+                            hourly,
+                            record.created_at,
+                            now_ms,
+                        );
+                        budget.current_spend_cents =
+                            budget.current_spend_cents.saturating_sub(refunded_cents);
+                    }
+                }
+            }
+            Ok((
+                removed.ssh.known_hosts_file,
+                removed.ssh.config_file,
+                refunded_cents,
+            ))
         })?;
         self.forget_approvals(runner_id);
         if let Some(path) = known_hosts_to_clean {
@@ -1641,11 +1722,21 @@ impl RunnerService {
             self.remove_owned_ssh_config(&path);
         }
 
+        let detail = if refunded_cents > 0 {
+            format!(
+                "Cloud VM {} is {result}. Refunded ${:.2} unused reservation to monthly budget.",
+                plain(&runner.label, 80),
+                (refunded_cents as f64) / 100.0
+            )
+        } else {
+            format!("Cloud VM {} is {result}.", plain(&runner.label, 80))
+        };
+
         Ok(TeardownOutcome {
             runner_id: runner.id,
             resource_id: record.resource_id,
             result: result.to_string(),
-            detail: format!("Cloud VM {} is {result}.", plain(&runner.label, 80)),
+            detail,
         })
     }
 
@@ -2935,14 +3026,7 @@ impl RunnerService {
         }
         self.gate(false)?;
         launch::validate_launcher(request.launcher)?;
-        let defaults = crate::tool_config::agent_defaults();
-        let flags = launch::agent_flags(
-            request.launcher,
-            request.permission_mode,
-            request.acknowledged,
-            Path::new(request.repo_path),
-            defaults.model_for(request.launcher),
-        )?;
+        launch::refuse_mode(request.permission_mode)?;
         let prompt = request.prompt.map(str::trim).filter(|p| !p.is_empty());
         if let Some(prompt) = prompt {
             if prompt.len() > MAX_PROMPT_BYTES || prompt.contains('\0') {
@@ -2954,6 +3038,55 @@ impl RunnerService {
             }
         }
         let repo = validate_repo(request.repo_path)?;
+        // Check local solo AI spend breakers before opening any connection and
+        // derive per-session CLI cap flags for `start.sh`.
+        let spend_config_dir = self
+            .deps()
+            .state_path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .or_else(crate::insights::spend::effective_config_dir);
+        let breakers =
+            crate::insights::spend::load_breaker_config_in_dir(spend_config_dir.as_deref());
+        let session_cap = if breakers.enabled {
+            if breakers.daily_cap_usd.is_some() {
+                if let Ok(summary) = crate::insights::spend::spend_summary_in_dir(
+                    &repo.to_string_lossy(),
+                    spend_config_dir.as_deref(),
+                    None,
+                    None,
+                ) {
+                    if summary.breaker_status.daily_tripped {
+                        return Err(refuse(
+                            Code::BudgetExceeded,
+                            summary.breaker_status.reason.unwrap_or_else(|| {
+                                "Daily AI spend cap reached; remote session launch blocked."
+                                    .to_string()
+                            }),
+                        )
+                        .into());
+                    }
+                }
+            }
+            Some(launch::SessionCap {
+                max_budget_usd: breakers
+                    .session_cap_usd
+                    .filter(|v| v.is_finite() && *v > 0.0),
+                max_turns: Some(launch::DEFAULT_REMOTE_MAX_TURNS),
+            })
+        } else {
+            None
+        };
+        let defaults = crate::tool_config::agent_defaults();
+        let flags = launch::agent_flags_with_cap(
+            request.launcher,
+            request.permission_mode,
+            request.acknowledged,
+            Path::new(request.repo_path),
+            defaults.model_for(request.launcher),
+            session_cap.as_ref(),
+        )?;
         let file = self.load()?;
         let runner = Self::runner_in(&file, request.runner_id)?.clone();
         let tools = Self::ready_tools(&runner, request.launcher)?;
