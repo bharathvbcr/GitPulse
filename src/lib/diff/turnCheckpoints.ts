@@ -35,6 +35,7 @@ export interface TurnCheckpointSummary {
   additions: number;
   deletions: number;
   stats_complete: boolean;
+  touched_files?: string[];
   omissions: Omissions;
 }
 
