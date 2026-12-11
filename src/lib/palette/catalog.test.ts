@@ -2,14 +2,14 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { get } from "svelte/store";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { repoStore, type RepoState } from "../stores/repoStore";
 import { VIEW_REGISTRY } from "../views/viewRegistry";
 import { buildCommands, helpCommands, repoUnavailable, worktreeUnavailable } from "./catalog";
 import { PALETTE_MODES, rankItems } from "./model";
 import { interfaceStore } from "../stores/interfaceStore";
 import { themeStore } from "../stores/themeStore";
-import { completePrompt, cancelPrompt, promptState } from "../stores/modalStore";
+import { completePrompt, cancelPrompt, promptState, registerPromptHost } from "../stores/modalStore";
 import { openSetupWizard } from "../tools/onboardingStore";
 import { promptQuickCommit } from "../commit/quickCommit";
 import { LAUNCHERS } from "../terminal/tabs";
@@ -27,7 +27,9 @@ const TARGET = { tabId: "tab-1", path: "/repo" };
 // published state by hand, so the answer is read from it.
 const inFront = () => vi.spyOn(repoStore, "targetIsActive").mockImplementation(target => Boolean(target) && get(repoStore).currentPath === target?.path && get(repoStore).activeTabId === target?.tabId);
 const ready = () => snapshot({ activeTabId: "tab-1", currentPath: "/repo", currentBranch: "main", isLoading: false, isBare: false, operation: { operation: null, probeFailed: false } });
-afterEach(() => { cancelPrompt(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+let unregisterHost: (() => void) | null = null;
+beforeEach(() => { unregisterHost = registerPromptHost(); });
+afterEach(() => { cancelPrompt(); unregisterHost?.(); unregisterHost = null; vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 describe("command catalog and context", () => {
   it("gives every view and every section a working command from the shared registry", async () => {

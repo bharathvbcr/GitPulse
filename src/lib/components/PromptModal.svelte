@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from "svelte";
+  import { onMount, tick } from "svelte";
   import { fade, scale } from "svelte/transition";
   import { backdropFade, backdropFadeOut, cardScale } from "../ui/transitions";
   import { trapFocus } from "../ui/focusTrap";
@@ -10,7 +10,10 @@
     completePrompt,
     promptError,
     promptState,
+    registerPromptHost,
   } from "../stores/modalStore";
+
+  onMount(() => registerPromptHost());
 
   let inputEl: HTMLInputElement | undefined = $state();
   let confirmEl: HTMLButtonElement | undefined = $state();

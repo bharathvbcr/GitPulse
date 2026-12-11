@@ -1,9 +1,9 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { blockedWhilePrompting } from "./menuState";
-import { askConfirm, askText, cancelPrompt, isPromptOpen } from "../stores/modalStore";
+import { askConfirm, askText, cancelPrompt, isPromptOpen, registerPromptHost } from "../stores/modalStore";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const NATIVE_ACTIONS = readFileSync(join(HERE, "nativeActions.ts"), "utf8");
@@ -18,7 +18,15 @@ function idsByHandler(): Map<string, string[]> {
 }
 
 describe("attack 4: native menu ids while a prompt is open", () => {
-  afterEach(() => cancelPrompt());
+  let unregisterHost: (() => void) | null = null;
+  beforeEach(() => {
+    unregisterHost = registerPromptHost();
+  });
+  afterEach(() => {
+    cancelPrompt();
+    unregisterHost?.();
+    unregisterHost = null;
+  });
 
   it("HOLDS: every id whose handler switches, opens or closes a tab is held", () => {
     const handlers = idsByHandler();

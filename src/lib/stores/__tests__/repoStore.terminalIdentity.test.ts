@@ -6,12 +6,12 @@
  * runtime reported, so the guard and the strip could disagree about which
  * repository a shell was in.
  */
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { get, writable } from "svelte/store";
 import { createRepoStore, type InvokeFn } from "../repoStore";
 import { memoryStorage } from "../../repos/persist";
 import { terminalSessions } from "../../terminal/sessionRegistry";
-import { cancelPrompt, promptState } from "../modalStore";
+import { cancelPrompt, promptState, registerPromptHost } from "../modalStore";
 
 const invoke: InvokeFn = async (cmd, args) => {
   const path = String(args?.repoPath ?? "");
@@ -52,8 +52,14 @@ function makeStore(caseInsensitive: boolean) {
 }
 
 let release: (() => void) | null = null;
+let unregisterHost: (() => void) | null = null;
+beforeEach(() => {
+  unregisterHost = registerPromptHost();
+});
 afterEach(() => {
   cancelPrompt();
+  unregisterHost?.();
+  unregisterHost = null;
   release?.();
   release = null;
 });

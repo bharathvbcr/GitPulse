@@ -38,12 +38,13 @@ describe("Waylode DOM moddability and protected contracts", () => {
 
   it("places PromptModal inside a sibling [data-waylode-protected='true'] boundary, never inside a moddable ancestor", () => {
     const app = read("src/App.svelte");
-    const protectedBlock = app.slice(
-      app.indexOf('<div data-waylode-protected="true"'),
-      app.indexOf("<Splash />"),
+    const overlayHost = read("src/lib/components/WindowOverlayHost.svelte");
+    const protectedBlock = overlayHost.slice(
+      overlayHost.indexOf('<div data-waylode-protected="true"'),
     );
     expect(protectedBlock).toContain("<PromptModal />");
     expect(protectedBlock).not.toContain('data-waylode-moddable="true"');
+    expect(app).toContain("<WindowOverlayHost");
   });
 
   // The port once deleted this plumbing as dead code; it was put back because
@@ -118,16 +119,16 @@ describe("recovery doors are outside what a mod can style", () => {
 
   it("mounts the dialogs in App.svelte after the header and inside no moddable element", () => {
     const app = read("src/App.svelte");
-    const protectedAt = app.indexOf('<div data-waylode-protected="true"');
-    expect(protectedAt).toBeGreaterThan(-1);
-    for (const mount of ["<SettingsModal", "<ShortcutsModal"]) {
+    const overlayHostAt = app.indexOf("<WindowOverlayHost");
+    expect(overlayHostAt).toBeGreaterThan(-1);
+    for (const mount of ["<SettingsModal", "<ShortcutsModal", "<WindowOverlayHost"]) {
       const at = app.indexOf(mount);
       if (at === -1) continue;
       // Not between a moddable opening tag and its region's end: a moddable
       // element in App.svelte is the header, the workspace main, and the surfaces.
       const before = app.slice(0, at);
       const lastModdable = before.lastIndexOf('data-waylode-moddable="true"');
-      const closers = (before.slice(lastModdable).match(/<\/(header|main)>/g) ?? []).length;
+      const closers = (before.slice(lastModdable).match(/<\/(header|main|div)>/g) ?? []).length;
       expect(closers, mount + " must come after its preceding moddable region closes").toBeGreaterThan(0);
     }
   });

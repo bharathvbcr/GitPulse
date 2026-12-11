@@ -3,13 +3,13 @@
  * trusting a waiting checkout without moving the reader (trustTab), and
  * knowing why an open would be refused before asking (openRefusal).
  */
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { get, writable } from "svelte/store";
 import { IpcError } from "../../ipc/invoke";
 import { createRepoStore, type InvokeFn } from "../repoStore";
 import { memoryStorage, savePersistedWorkspace, WORKSPACE_VERSION, type StorageLike } from "../../repos/persist";
 import { MAX_OPEN_TABS } from "../../repos/tabModel";
-import { cancelPrompt, completePrompt, promptState } from "../modalStore";
+import { cancelPrompt, completePrompt, promptState, registerPromptHost } from "../modalStore";
 
 function makeStore(trusted: Set<string>, storage: StorageLike = memoryStorage()) {
   const invoke: InvokeFn = async (cmd, args) => {
@@ -49,7 +49,15 @@ function makeStore(trusted: Set<string>, storage: StorageLike = memoryStorage())
   });
 }
 
-afterEach(() => cancelPrompt());
+let unregisterHost: (() => void) | null = null;
+beforeEach(() => {
+  unregisterHost = registerPromptHost();
+});
+afterEach(() => {
+  cancelPrompt();
+  unregisterHost?.();
+  unregisterHost = null;
+});
 
 describe("trustTab", () => {
   it("trusts and loads a waiting checkout without bringing it on screen", async () => {

@@ -1,4 +1,4 @@
-import { describe, expect, it, vi, afterEach } from "vitest";
+import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import { get, writable } from "svelte/store";
 import { IpcError } from "../../ipc/invoke";
 import { createRepoStore, repositoryTrustRefused, STATS_DRAIN_MAX_BATCHES, STATS_PUBLISH_EVERY, pathsTrustedForBackground, type BranchInfo, type InvokeFn } from "../repoStore";
@@ -11,7 +11,17 @@ import type { FilterState } from "../filterStore";
 import { interfaceStore } from "../interfaceStore";
 import { diagnostics } from "../../diagnostics/diagnostics";
 import { INTERNAL_ERROR_COPY } from "../../ui/copy/describeFailure";
-import { promptState, completePrompt, cancelPrompt } from "../modalStore";
+import { promptState, completePrompt, cancelPrompt, registerPromptHost } from "../modalStore";
+
+let unregisterPromptHost: (() => void) | null = null;
+beforeEach(() => {
+  unregisterPromptHost = registerPromptHost();
+});
+afterEach(() => {
+  cancelPrompt();
+  unregisterPromptHost?.();
+  unregisterPromptHost = null;
+});
 import { autoInit } from "../../codeintel/autoInit";
 import * as workspaceSync from "../../codeintel/workspaceSync";
 import { withDeferralRetry } from "../../ipc/invoke";

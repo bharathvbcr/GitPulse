@@ -1,11 +1,19 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import PromptModal from "./PromptModal.svelte";
 import { get } from "svelte/store";
-import { askChoice, askConfirm, askText, cancelPrompt, completePrompt, promptError, promptState, ALTERNATE_ANSWER } from "../stores/modalStore";
+import { askChoice, askConfirm, askText, cancelPrompt, completePrompt, promptError, promptState, registerPromptHost, ALTERNATE_ANSWER } from "../stores/modalStore";
+
+let unregisterHost: (() => void) | null = null;
+
+beforeEach(() => {
+  unregisterHost = registerPromptHost();
+});
 
 afterEach(() => {
   cancelPrompt();
+  unregisterHost?.();
+  unregisterHost = null;
 });
 
 describe("PromptModal", () => {

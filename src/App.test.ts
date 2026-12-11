@@ -212,7 +212,7 @@ describe("App overlay wiring", () => {
     const imported = importedBindings(script);
     const missing = usedComponents(template).filter((name) => !imported.has(name));
     expect(missing).toEqual([]);
-    expect(imported.has("PromptModal")).toBe(true);
+    expect(imported.has("WindowOverlayHost")).toBe(true);
   });
 
   it("no longer strips the commit-search bar across every view", () => {
@@ -260,15 +260,21 @@ describe("App overlay wiring", () => {
   });
 
   it("keeps PromptModal and DiagnosticsModal in separate crash boundaries", () => {
-    const promptIdx = source.indexOf("<PromptModal");
+    const overlayHost = readFileSync(
+      new URL("./lib/components/WindowOverlayHost.svelte", import.meta.url),
+      "utf8",
+    );
+    const promptHostIdx = source.indexOf("<WindowOverlayHost");
     // Diagnostics is deferred to its first open, so it reaches the tree
     // through LazyMount — the boundary isolation this case is about is
     // unchanged by that, and must stay unchanged by it.
     const diagIdx = source.indexOf("load={loadDiagnosticsModal}");
-    expect(promptIdx).toBeGreaterThan(-1);
+    expect(promptHostIdx).toBeGreaterThan(-1);
     expect(diagIdx).toBeGreaterThan(-1);
+    expect(overlayHost).toContain("<PromptModal />");
+    expect(overlayHost).toContain("</svelte:boundary>");
     const between =
-      promptIdx < diagIdx ? source.slice(promptIdx, diagIdx) : source.slice(diagIdx, promptIdx);
+      promptHostIdx < diagIdx ? source.slice(promptHostIdx, diagIdx) : source.slice(diagIdx, promptHostIdx);
     expect(between).toContain("</svelte:boundary>");
   });
 
