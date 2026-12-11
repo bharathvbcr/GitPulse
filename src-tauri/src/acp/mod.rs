@@ -459,6 +459,7 @@ impl AcpClient {
             path_var.as_deref(),
             home.as_deref(),
         );
+        crate::sysload::lease::apply_agent_lease_env(&mut cmd);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

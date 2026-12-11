@@ -60,18 +60,16 @@ pub mod advisory_once;
 pub mod deliver;
 mod heavy_commands;
 pub mod lease_env;
-#[cfg(unix)]
 pub mod lease_wrapper;
 pub mod permission_bridge;
 
 /// Whether `program args` is a build that takes a build slot: the one reading
-/// of the heavy table (`heavy_commands::leased`) the lease wrapper acts on and
-/// Health counts unleased builds by.
-#[cfg(unix)]
+/// of the polyglot build-tool classifier (`lease_wrapper::is_leased_command`)
+/// that both the lease wrapper and Health unleased-build counting share.
 pub(crate) fn build_is_leased(program: &str, args: &[String]) -> bool {
-    heavy_commands::leased(program, args)
+    lease_wrapper::is_leased_command(program, args)
 }
-mod load_gate;
+pub(crate) mod load_gate;
 pub(crate) mod notify_drops;
 mod notify_input;
 mod notify_outcome;
@@ -5408,7 +5406,6 @@ fn run_session_brief_with(
         let _ = upsert_hook_peers_fanout(&trusted_root, input, "idle");
     }
     let load_line = load_gate::brief_line_live();
-    #[cfg(unix)]
     let load_line = {
         let route = lease_wrapper::route_session(
             &input.session_id,

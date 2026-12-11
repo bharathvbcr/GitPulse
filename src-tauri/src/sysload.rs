@@ -44,6 +44,7 @@ mod exec_probe;
 mod governor;
 pub mod isolation;
 pub mod lease;
+pub mod lease_broker;
 mod probe;
 pub(crate) mod procscan;
 mod profile;

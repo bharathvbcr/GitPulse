@@ -181,32 +181,35 @@ fn start_host_load_sampler<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     }
 }
 
-/// Makes the `cargo` and `go` links an agent's PATH starts with
+/// Starts the in-process local IPC build-lease coordinator for the life of the
+/// desktop app. When another Waylode process (such as `wayloded`) already owns
+/// the socket/pipe, this logs a debug notice and returns cleanly; clients talk
+/// to whichever coordinator is listening.
+#[cfg(feature = "gui")]
+fn start_lease_broker() {
+    let Some(config) = tool_config::default_config_dir() else {
+        log::warn!(target: "leases", "no per-user config directory; build lease broker not started");
+        return;
+    };
+    match sysload::lease_broker::start(&config) {
+        Ok(handle) => std::mem::forget(handle),
+        Err(error) => {
+            log::warn!(target: "leases", "build lease broker not started: {error}");
+        }
+    }
+}
+
+/// Makes the build-tool links/shims an agent's PATH starts with
 /// (`sysload::lease::bin_dir`), pointing at the `waylode-hook` beside this
 /// executable. A failure is logged and shown by Health ("not gated"); the
 /// builds then run unleased, never blocked.
 #[cfg(feature = "gui")]
-#[cfg(unix)]
 fn install_lease_links() {
     let Some(config) = tool_config::default_config_dir() else {
         log::warn!(target: "leases", "no per-user config directory; build leases have no links");
         return;
     };
-    let hook = std::env::current_exe().ok().and_then(|exe| {
-        let dir = exe.parent()?;
-        let primary = dir.join("waylode-hook");
-        if primary.exists() {
-            Some(primary)
-        } else {
-            let legacy = dir.join("gitpulse-hook");
-            if legacy.exists() {
-                Some(legacy)
-            } else {
-                Some(primary)
-            }
-        }
-    });
-    let Some(hook) = hook else {
+    let Some(hook) = sysload::lease::resolve_hook_binary() else {
         log::warn!(target: "leases", "cannot locate waylode-hook; build leases have no links");
         return;
     };
@@ -536,6 +539,7 @@ pub fn run() {
             // that). A second GitPulse beside this one loses the snapshot's
             // writer election and reads instead.
             start_host_load_sampler(app.handle());
+            start_lease_broker();
             // The status item and the banner for a build the relief
             // supervisor paused. Native and read-only: it works when the web
             // view is gone, and the supervisor itself is not started here.
@@ -563,7 +567,6 @@ pub fn run() {
             // Off the setup path: making the links runs the hook beside this
             // executable to ask whether it is a lease wrapper, bounded at two
             // seconds a probe, which startup must not wait for.
-            #[cfg(unix)]
             if let Err(error) =
                 supervisor::spawn_once("lease-links", "build lease links", install_lease_links)
             {

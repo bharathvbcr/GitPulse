@@ -504,6 +504,20 @@ fn main() {
                     waylode_lib::procguard::exit(1);
                 }
             };
+            let _lease_broker = if relay_cfg.once {
+                None
+            } else {
+                match waylode_lib::sysload::lease_broker::start(&config_dir) {
+                    Ok(handle) => Some(handle),
+                    Err(error) => {
+                        log::warn!(
+                            target: "wayloded",
+                            "build lease broker not started: {error}"
+                        );
+                        None
+                    }
+                }
+            };
             let code = waylode_lib::remote::run_relay_mode(&config_dir, relay_cfg.once, None);
             waylode_lib::procguard::exit(code);
         }
@@ -513,14 +527,14 @@ fn main() {
             // writers on one ledger duplicate transcript rows, and an old
             // daemon left over from before an upgrade writes with the old
             // build's cursors.
-            let _daemon = match waylode_lib::daemon_lock::default_dir() {
+            let (daemon_dir, _daemon) = match waylode_lib::daemon_lock::default_dir() {
                 None => {
                     log::error!(target: "wayloded", "application config directory unavailable; cannot take the daemon lock");
                     waylode_lib::procguard::exit(1);
                 }
                 Some(dir) => {
                     match waylode_lib::daemon_lock::acquire(&dir, env!("CARGO_PKG_VERSION")) {
-                        waylode_lib::daemon_lock::Acquire::Held(lock) => lock,
+                        waylode_lib::daemon_lock::Acquire::Held(lock) => (dir, lock),
                         waylode_lib::daemon_lock::Acquire::Occupied(owner) => {
                             log::error!(
                                 target: "wayloded",
@@ -534,6 +548,20 @@ fn main() {
                             log::error!(target: "wayloded", "the daemon lock could not be taken, so nothing runs: {reason}");
                             waylode_lib::procguard::exit(1);
                         }
+                    }
+                }
+            };
+            let _lease_broker = if config.once {
+                None
+            } else {
+                match waylode_lib::sysload::lease_broker::start(&daemon_dir) {
+                    Ok(handle) => Some(handle),
+                    Err(error) => {
+                        log::warn!(
+                            target: "wayloded",
+                            "build lease broker not started: {error}"
+                        );
+                        None
                     }
                 }
             };

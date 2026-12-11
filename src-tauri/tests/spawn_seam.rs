@@ -159,6 +159,14 @@ const ALLOWED: &[(&str, &str)] = &[
         "the canonical SSH seam: scrubs GITPULSE_* env vars and hands every \
          Command to process::run_bounded_capped with strict timeouts and output caps",
     ),
+    (
+        "src/hooks/lease_wrapper.rs",
+        "the `waylode-hook` build-lease wrapper: runs the agent's real build tool \
+         (cargo/go/npm/etc.) with inherited stdio while holding the local IPC lease \
+         connection open, forwarding termination signals and exit codes faithfully. \
+         Spawned under `procguard::LockedSpawn::spawn_locked`; a timeout or output \
+         cap would abort long-running builds",
+    ),
 ];
 
 #[test]
@@ -658,6 +666,16 @@ const OUTSIDE_THE_SEAM: &[(&str, &str, usize, Outside, &str)] = &[
         "the terminal session's shell: `portable-pty` builds the process and its attribute \
          list, so no job is attached; console clients end with the pseudoconsole, and a \
          descendant that left that console survives a crash of the owner",
+    ),
+    (
+        "src/hooks/lease_wrapper.rs",
+        ".spawn_locked(",
+        1,
+        Outside::Passthrough,
+        "the `waylode-hook` build-lease wrapper: standalone passthrough binary that runs \
+         the agent's real build tool with inherited stdio while holding the IPC lease \
+         stream open, forwarding termination signals through `procguard::signal` and \
+         waiting for exit",
     ),
 ];
 

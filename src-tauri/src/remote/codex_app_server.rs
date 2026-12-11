@@ -335,6 +335,7 @@ impl CodexAppServerClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        crate::sysload::lease::apply_agent_lease_env(&mut cmd);
 
         // Started through procguard, like every long-lived child: trust
         // admission, its own process group, and the quit sweep.

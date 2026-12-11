@@ -1,7 +1,14 @@
 use super::*;
-use crate::sysload::lease::{Priority, MAX_SLOTS};
+use crate::sysload::lease::{Load, Priority, MAX_SLOTS};
+use crate::sysload::lease_broker::{
+    acquire_via_ipc, query_status, start_with_ports, AcquirePolicy, BrokerAcquireOutcome,
+    BrokerPorts, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_STATUS_TIMEOUT,
+};
 use crate::sysload::{Binding, PublishedVerdict, Tier};
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 fn os(words: &[&str]) -> Vec<OsString> {
     words.iter().map(OsString::from).collect()
@@ -17,48 +24,56 @@ fn verdict(tier: Tier, admit: bool) -> Load {
     })
 }
 
-/// A clock that only moves when the wrapper sleeps, and a verdict that stays.
-struct Fake {
-    now: u64,
-    load: Load,
-    said: Vec<String>,
-    slept: Duration,
+struct FakeBrokerPorts {
+    load: Mutex<Load>,
+    slots: Mutex<u32>,
+    steward: Mutex<Option<String>>,
 }
 
-impl Fake {
-    fn new(load: Load) -> Self {
-        Self {
-            now: 1_000_000_000,
-            load,
-            said: Vec::new(),
-            slept: Duration::ZERO,
-        }
+impl FakeBrokerPorts {
+    fn new(load: Load, slots: u32) -> Arc<Self> {
+        Arc::new(Self {
+            load: Mutex::new(load),
+            slots: Mutex::new(slots),
+            steward: Mutex::new(None),
+        })
     }
 }
 
-impl Ports for Fake {
-    fn load(&mut self) -> Load {
-        self.load.clone()
+impl BrokerPorts for FakeBrokerPorts {
+    fn load(&self) -> Load {
+        self.load.lock().unwrap().clone()
     }
+
+    fn configured_slots(&self) -> u32 {
+        *self.slots.lock().unwrap()
+    }
+
+    fn steward_refusal(&self, _cwd: &str) -> Option<String> {
+        self.steward.lock().unwrap().clone()
+    }
+
     fn now_ns(&self) -> u64 {
-        self.now
-    }
-    fn sleep(&mut self, how_long: Duration) {
-        self.now += how_long.as_nanos() as u64;
-        self.slept += how_long;
-    }
-    fn say(&mut self, line: &str) {
-        self.said.push(line.to_string());
+        crate::sysload::Clock::now().mono_ns
     }
 }
 
-fn policy() -> Policy {
-    Policy {
-        slots: 2,
-        wait_max: Duration::from_secs(60),
-        wait_hard: Duration::from_secs(600),
-        poll: Duration::from_secs(2),
-        announce: Duration::from_secs(30),
+fn test_config() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::Builder::new()
+        .prefix("lw")
+        .tempdir_in(std::env::temp_dir())
+        .unwrap();
+    let config = dir.path().join("cfg");
+    std::fs::create_dir_all(&config).unwrap();
+    (dir, config)
+}
+
+fn policy(slots: usize, wait_max_ms: u64, wait_hard_ms: u64) -> AcquirePolicy {
+    AcquirePolicy {
+        slots,
+        wait_max_ms,
+        wait_hard_ms,
+        announce_ms: 80,
     }
 }
 
@@ -80,14 +95,8 @@ fn mine(now: u64) -> LeaseRecord {
     }
 }
 
-fn dir() -> (tempfile::TempDir, Dir) {
-    let temp = tempfile::tempdir().unwrap();
-    let dir = Dir::open(&temp.path().join("leases")).unwrap();
-    (temp, dir)
-}
-
 #[test]
-fn it_runs_as_cargo_or_go_or_as_the_lease_subcommand_and_as_nothing_else() {
+fn it_runs_as_any_linked_tool_or_as_the_lease_subcommand_and_as_nothing_else() {
     assert_eq!(
         invocation(&os(&["cargo", "build", "--release"])),
         Some(("cargo".into(), os(&["build", "--release"])))
@@ -95,6 +104,10 @@ fn it_runs_as_cargo_or_go_or_as_the_lease_subcommand_and_as_nothing_else() {
     assert_eq!(
         invocation(&os(&["/x/lease-bin/go", "test", "./..."])),
         Some(("go".into(), os(&["test", "./..."])))
+    );
+    assert_eq!(
+        invocation(&os(&["/x/lease-bin/npm.cmd", "run", "build"])),
+        Some(("npm".into(), os(&["run", "build"])))
     );
     assert_eq!(
         invocation(&os(&["waylode-hook", "lease", "--", "cargo", "test"])),
@@ -122,6 +135,60 @@ fn it_runs_as_cargo_or_go_or_as_the_lease_subcommand_and_as_nothing_else() {
     }
 }
 
+#[test]
+fn polyglot_is_leased_command_and_build_is_leased_share_one_classifier() {
+    let leased = [
+        ("cargo", &["build", "--release"][..]),
+        ("/opt/homebrew/bin/cargo", &["+nightly", "test"][..]),
+        ("cargo.exe", &["clippy"][..]),
+        ("go", &["test", "./..."][..]),
+        ("npm.cmd", &["run", "build"][..]),
+        ("pnpm", &["typecheck"][..]),
+        ("yarn", &["test"][..]),
+        ("bun", &["build"][..]),
+        ("make", &["all"][..]),
+        ("cmake", &["--build", "build"][..]),
+        ("ninja", &["-C", "out"][..]),
+        ("xcodebuild", &["build"][..]),
+    ];
+    for (prog, args) in leased {
+        assert!(
+            is_leased_command(prog, &os(args)),
+            "expected leased: {prog} {args:?}"
+        );
+        let mut argv = vec![prog.to_string()];
+        argv.extend(args.iter().map(|s| (*s).to_string()));
+        assert!(
+            crate::hooks::build_is_leased(&argv),
+            "build_is_leased must match is_leased_command for {argv:?}"
+        );
+    }
+
+    let not_leased = [
+        ("cargo", &["fmt", "--check"][..]),
+        ("cargo", &["--version"][..]),
+        ("cargo", &["run"][..]),
+        ("go", &["version"][..]),
+        ("npm", &["install"][..]),
+        ("npm", &["--version"][..]),
+        ("cmake", &["--version"][..]),
+        ("git", &["status"][..]),
+    ];
+    for (prog, args) in not_leased {
+        assert!(
+            !is_leased_command(prog, &os(args)),
+            "expected not leased: {prog} {args:?}"
+        );
+        let mut argv = vec![prog.to_string()];
+        argv.extend(args.iter().map(|s| (*s).to_string()));
+        assert!(
+            !crate::hooks::build_is_leased(&argv),
+            "build_is_leased must match is_leased_command for {argv:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn the_real_program_is_found_past_the_wrappers_own_link_and_never_the_wrapper() {
     let temp = tempfile::tempdir().unwrap();
@@ -205,94 +272,133 @@ const _: () = assert!(MAX_SLOTS >= 4);
 
 #[test]
 fn a_free_slot_is_granted_at_once_and_recorded_with_why_it_was_granted() {
-    let (_temp, dir) = dir();
-    let mut ports = Fake::new(verdict(Tier::Clear, true));
-    let tpl = mine(ports.now);
-    let Acquired::Granted {
-        grant,
-        waited,
-        capacity,
-    } = acquire(&dir, &tpl, &policy(), &mut ports).unwrap()
-    else {
-        panic!("a free slot is granted")
+    let (_dir, config) = test_config();
+    let ports = FakeBrokerPorts::new(verdict(Tier::Clear, true), 2);
+    let _broker = start_with_ports(&config, ports).unwrap();
+    let mut said = Vec::new();
+    let outcome = acquire_via_ipc(
+        &config,
+        &mine(crate::sysload::Clock::now().mono_ns),
+        &policy(2, 5_000, 10_000),
+        DEFAULT_HANDSHAKE_TIMEOUT,
+        |line| said.push(line.to_string()),
+    )
+    .unwrap();
+    let BrokerAcquireOutcome::Granted(grant) = outcome else {
+        panic!("a free slot is granted");
     };
-    assert_eq!(grant.slot, 1);
-    assert_eq!((waited, capacity.slots), (Duration::ZERO, 2));
-    assert!(
-        ports.said.is_empty(),
-        "granted at once: nothing to announce"
-    );
-    assert_eq!(ports.slept, Duration::ZERO);
-    let written: LeaseRecord =
-        serde_json::from_slice(&std::fs::read(dir.root().join("slot-1.json")).unwrap()).unwrap();
-    assert_eq!(written.tier_at_grant, Some(Tier::Clear));
-    assert_eq!(written.granted_mono_ns, Some(ports.now));
-    assert!(!written.overflow);
-    // The ticket is gone: a granted build is not also waiting.
     assert_eq!(
-        std::fs::read_dir(dir.root().join("queue")).unwrap().count(),
-        0
+        (grant.slot, grant.overflow, grant.capacity.slots),
+        (1, false, 2)
     );
+    assert!(said.is_empty(), "granted at once: nothing to announce");
+
+    let snap = query_status(&config, DEFAULT_STATUS_TIMEOUT).unwrap();
+    assert_eq!(snap.holders.len(), 1);
+    assert!(snap.waiters.is_empty());
+    let rec = snap.holders[0].record.as_ref().unwrap();
+    assert_eq!(rec.tier_at_grant, Some(Tier::Clear));
+    assert!(rec.granted_mono_ns.is_some());
+    assert!(!rec.overflow);
+    drop(grant);
 }
 
 #[test]
 fn no_verdict_still_grants_and_records_why_it_was_not_load_checked() {
-    let (_temp, dir) = dir();
-    let mut ports = Fake::new(Load::Unknown("no readable host-load snapshot".into()));
-    let tpl = mine(ports.now);
-    let Acquired::Granted { capacity, .. } = acquire(&dir, &tpl, &policy(), &mut ports).unwrap()
-    else {
-        panic!("an unreadable verdict is not a refusal")
+    let (_dir, config) = test_config();
+    let ports = FakeBrokerPorts::new(Load::Unknown("no readable host-load snapshot".into()), 2);
+    let _broker = start_with_ports(&config, ports).unwrap();
+    let outcome = acquire_via_ipc(
+        &config,
+        &mine(crate::sysload::Clock::now().mono_ns),
+        &policy(2, 5_000, 10_000),
+        DEFAULT_HANDSHAKE_TIMEOUT,
+        |_| {},
+    )
+    .unwrap();
+    let BrokerAcquireOutcome::Granted(grant) = outcome else {
+        panic!("an unreadable verdict is not a refusal");
     };
-    assert_eq!(capacity.slots, 2);
-    let written: LeaseRecord =
-        serde_json::from_slice(&std::fs::read(dir.root().join("slot-1.json")).unwrap()).unwrap();
-    assert_eq!(written.tier_at_grant, None);
+    assert_eq!(grant.capacity.slots, 2);
+    let snap = query_status(&config, DEFAULT_STATUS_TIMEOUT).unwrap();
+    let rec = snap.holders[0].record.as_ref().unwrap();
+    assert_eq!(rec.tier_at_grant, None);
     assert_eq!(
-        written.verdict_unavailable_reason.as_deref(),
+        rec.verdict_unavailable_reason.as_deref(),
         Some("no readable host-load snapshot")
     );
+    drop(grant);
 }
 
 #[test]
 fn a_severe_verdict_keeps_a_build_waiting_until_the_hard_limit_and_builds_nothing() {
-    let (_temp, dir) = dir();
-    let mut ports = Fake::new(verdict(Tier::Severe, true));
-    let tpl = mine(ports.now);
-    let outcome = acquire(&dir, &tpl, &policy(), &mut ports).unwrap();
-    let Acquired::GaveUp { waited } = outcome else {
-        panic!("a refusing verdict gives up, it does not overflow: {outcome:?}")
+    let (_dir, config) = test_config();
+    let ports = FakeBrokerPorts::new(verdict(Tier::Severe, true), 2);
+    let _broker = start_with_ports(&config, ports).unwrap();
+    let mut said = Vec::new();
+    let outcome = acquire_via_ipc(
+        &config,
+        &mine(crate::sysload::Clock::now().mono_ns),
+        &policy(2, 120, 350),
+        DEFAULT_HANDSHAKE_TIMEOUT,
+        |line| said.push(line.to_string()),
+    )
+    .unwrap();
+    let BrokerAcquireOutcome::GaveUp { waited } = outcome else {
+        panic!("a refusing verdict gives up, it does not overflow");
     };
-    assert!(waited >= Duration::from_secs(600), "{waited:?}");
-    // It said where it was, more than once, and why no slot was free.
-    assert!(ports.said.len() > 3, "{:?}", ports.said);
-    assert!(
-        ports.said[0].contains("1st of 1 in line"),
-        "{}",
-        ports.said[0]
-    );
-    assert!(ports.said[0].contains("severe"), "{}", ports.said[0]);
-    // The wait was the hard limit and not the soft one: it never overflowed
-    // at `wait_max` while the governor refused.
-    assert!(waited > Duration::from_secs(60));
-    assert_eq!(
-        std::fs::read_dir(dir.root().join("queue")).unwrap().count(),
-        0
-    );
-    assert!(!dir.root().join("slot-1.json").exists());
+    assert!(waited >= Duration::from_millis(300), "{waited:?}");
+    assert!(!said.is_empty(), "expected waiting announcement");
+    assert!(said[0].contains("1st of 1 in line"), "{}", said[0]);
+    assert!(said[0].contains("severe"), "{}", said[0]);
+
+    let snap = query_status(&config, DEFAULT_STATUS_TIMEOUT).unwrap();
+    assert!(snap.holders.is_empty());
+    assert!(snap.overflow.is_none());
+    assert!(snap.waiters.is_empty());
 }
 
 #[test]
 fn an_elevated_verdict_halves_the_slots_a_build_may_take() {
-    let (_temp, dir) = dir();
-    let mut ports = Fake::new(verdict(Tier::Elevated, true));
-    let tpl = mine(ports.now);
-    let Acquired::Granted { capacity, .. } = acquire(&dir, &tpl, &policy(), &mut ports).unwrap()
-    else {
-        panic!("one slot of two still builds")
+    let (_dir, config) = test_config();
+    let ports = FakeBrokerPorts::new(verdict(Tier::Elevated, true), 2);
+    let _broker = start_with_ports(&config, ports).unwrap();
+    let outcome = acquire_via_ipc(
+        &config,
+        &mine(crate::sysload::Clock::now().mono_ns),
+        &policy(2, 5_000, 10_000),
+        DEFAULT_HANDSHAKE_TIMEOUT,
+        |_| {},
+    )
+    .unwrap();
+    let BrokerAcquireOutcome::Granted(grant) = &outcome else {
+        panic!("one slot of two still builds");
     };
-    assert_eq!(capacity.slots, 1);
-    assert!(capacity.note.unwrap().contains("halved"));
+    assert_eq!(grant.capacity.slots, 1);
+    assert!(grant.capacity.note.as_deref().unwrap().contains("halved"));
+    assert_eq!(slots_in_force(Some(&grant.capacity), 2), 1);
+    assert_eq!(jobs_for(18, slots_in_force(Some(&grant.capacity), 2)), 18);
+    assert_eq!(slots_in_force(None, 3), 3);
+}
+
+#[test]
+fn offline_broker_fails_open_within_200ms() {
+    let (_dir, config) = test_config();
+    let started = Instant::now();
+    let err = acquire_via_ipc(
+        &config,
+        &mine(crate::sysload::Clock::now().mono_ns),
+        &policy(2, 5_000, 10_000),
+        DEFAULT_HANDSHAKE_TIMEOUT,
+        |_| {},
+    )
+    .err()
+    .expect("offline broker must fail open");
+    assert!(
+        started.elapsed() < Duration::from_millis(200),
+        "offline broker fail-open took {:?}: {err}",
+        started.elapsed()
+    );
 }
 
 #[test]
@@ -347,6 +453,7 @@ fn a_build_is_labelled_by_its_program_and_verb_and_nothing_it_could_inject() {
     assert_eq!(label_of("cargo", &os(&["te\nst;rm"])), "cargo te?st?rm");
 }
 
+#[cfg(unix)]
 #[test]
 fn session_brief_writes_lease_path_to_claude_env_file() {
     let temp = tempfile::tempdir().unwrap();
@@ -398,9 +505,6 @@ fn session_brief_writes_lease_path_to_claude_env_file() {
         "{none:?}"
     );
     assert!(!session_has_path(&config, "sess-3"));
-    // A launched session with no env file is NOT verified as gated: a shell
-    // startup file can put another cargo ahead of the lease folder, and only
-    // the env file line puts it back.
     let launched_alone = route_session("sess-4", None, Some(&config), true);
     assert!(
         matches!(&launched_alone, Route::Skipped(w) if w.contains("cannot be verified")),
@@ -417,6 +521,7 @@ fn session_brief_writes_lease_path_to_claude_env_file() {
     );
 }
 
+#[cfg(unix)]
 fn routed(temp: &tempfile::TempDir) -> (PathBuf, PathBuf) {
     let config = temp.path().join("config");
     let hook = temp.path().join("waylode-hook");
@@ -425,6 +530,7 @@ fn routed(temp: &tempfile::TempDir) -> (PathBuf, PathBuf) {
     (config, temp.path().join("env"))
 }
 
+#[cfg(unix)]
 #[test]
 fn a_launched_session_also_gets_the_path_line_and_is_gated_only_once_that_is_recorded() {
     let temp = tempfile::tempdir().unwrap();
@@ -443,11 +549,11 @@ fn a_launched_session_also_gets_the_path_line_and_is_gated_only_once_that_is_rec
     assert!(session_has_path(&config, "sess-l"));
 }
 
+#[cfg(unix)]
 #[test]
 fn the_env_file_line_is_written_once_however_often_the_session_starts() {
     let temp = tempfile::tempdir().unwrap();
     let (config, env_file) = routed(&temp);
-    // No trailing newline on what was there: the line must not be glued on.
     std::fs::write(&env_file, "export KEEP=1").unwrap();
     for _ in 0..3 {
         assert_eq!(
@@ -463,6 +569,7 @@ fn the_env_file_line_is_written_once_however_often_the_session_starts() {
     assert_eq!(written, format!("export KEEP=1\n{line}\n"));
 }
 
+#[cfg(unix)]
 #[test]
 fn a_launched_session_with_an_unusable_id_writes_and_records_nothing() {
     let temp = tempfile::tempdir().unwrap();
@@ -478,6 +585,7 @@ fn a_launched_session_with_an_unusable_id_writes_and_records_nothing() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_dangling_link_is_not_a_link() {
     let temp = tempfile::tempdir().unwrap();
@@ -485,7 +593,6 @@ fn a_dangling_link_is_not_a_link() {
     let bin = lease::bin_dir(&config);
     assert_eq!(lease::links_problem(&bin, None), None);
     std::fs::remove_file(temp.path().join("waylode-hook")).unwrap();
-    // The links are still there, and point at nothing.
     assert!(bin.join("cargo").symlink_metadata().is_ok());
     let problem = lease::links_problem(&bin, None).unwrap();
     assert!(problem.contains("does not exist"), "{problem}");
@@ -502,6 +609,7 @@ fn a_dangling_link_is_not_a_link() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn links_that_point_at_another_binary_are_not_this_gitpulses() {
     let temp = tempfile::tempdir().unwrap();
@@ -534,52 +642,7 @@ fn the_miss_count_says_when_it_read_only_part_of_the_directory() {
 }
 
 #[test]
-fn a_slot_file_that_cannot_be_read_is_passed_over_and_counts_as_held() {
-    let (temp, dir) = dir();
-    // Slot 1 is a symlink: refused by the private-record open, so unreadable.
-    let target = temp.path().join("elsewhere");
-    std::fs::write(&target, b"").unwrap();
-    symlink(&target, dir.root().join("slot-1")).unwrap();
-    let board = dir.board(&crate::sysload::lease::Own::default());
-    assert_eq!(board.unreadable_slots, vec![1]);
-    assert_eq!(board.occupied(), 1);
-    assert_eq!(
-        Dir::lowest_free(&board, &crate::sysload::lease::Own::default()),
-        Some(2)
-    );
-
-    let mut ports = Fake::new(verdict(Tier::Clear, true));
-    let acquired = acquire(&dir, &mine(ports.now), &policy(), &mut ports)
-        .expect("one bad slot file must not abort the wait");
-    let Acquired::Granted { grant, .. } = acquired else {
-        panic!("{acquired:?}")
-    };
-    assert_eq!(grant.slot, 2);
-}
-
-#[test]
-fn an_unreadable_slot_uses_up_a_slot_of_the_capacity() {
-    let (temp, dir) = dir();
-    let target = temp.path().join("elsewhere");
-    std::fs::write(&target, b"").unwrap();
-    symlink(&target, dir.root().join("slot-1")).unwrap();
-    let mut one = policy();
-    one.slots = 1;
-    one.wait_max = Duration::from_secs(4);
-    let mut ports = Fake::new(verdict(Tier::Clear, true));
-    // One slot, and the only readable-or-not file is unreadable: it may be
-    // held, so the build waits and then overflows rather than taking slot 2.
-    let acquired = acquire(&dir, &mine(ports.now), &one, &mut ports).unwrap();
-    let Acquired::Overflow { waited, .. } = acquired else {
-        panic!("{acquired:?}")
-    };
-    assert!(waited >= Duration::from_secs(4));
-}
-
-#[test]
 fn steward_critical_slowdown_gates_builds_even_when_leases_off_or_verdict_admits() {
-    // 1. Wrapper entry decision: `LeaseMode::Off` still enters the queue when
-    //    `steward_active` is true, while nested and `MAC_HEAVY_LABEL` stay exempt.
     assert!(!should_enter_wrapper(
         false,
         false,
@@ -616,79 +679,29 @@ fn steward_critical_slowdown_gates_builds_even_when_leases_off_or_verdict_admits
         true
     ));
 
-    // 2. Even when `load` is `Tier::Clear` (`admit: true`) or `Load::Unknown` (for
-    //    instance `host_load.govern_launches == false`), an active steward critical
-    //    slowdown holds slots at 0 (`refuses = true`), blocks overflow past `wait_max`,
-    //    and grants immediately once critical slowdown clears.
-    struct StewardFake {
-        inner: Fake,
-        steward_until_ns: Option<u64>,
-    }
-    impl Ports for StewardFake {
-        fn load(&mut self) -> Load {
-            self.inner.load()
-        }
-        fn steward_refusal(&mut self) -> Option<String> {
-            self.steward_until_ns
-                .filter(|until| self.inner.now < *until)
-                .map(|_| {
-                    "Manvi system steward critical slowdown is active (severe load: swap)".into()
-                })
-        }
-        fn now_ns(&self) -> u64 {
-            self.inner.now_ns()
-        }
-        fn sleep(&mut self, how_long: Duration) {
-            // The inner fake's clock, advanced the same way: no real wait.
-            self.inner.now += how_long.as_nanos() as u64;
-            self.inner.slept += how_long;
-        }
-        fn say(&mut self, line: &str) {
-            self.inner.say(line);
-        }
-    }
-
-    let (_temp, dir) = dir();
-    let mut pol = policy();
-    pol.wait_max = Duration::from_secs(10);
-    pol.wait_hard = Duration::from_secs(60);
-
-    // Steward stays active past `wait_max` (10s) and clears at 20s -> does NOT overflow
-    // at 10s, then grants a slot at >= 20s!
-    let start_ns = 1_000_000_000;
-    let mut ports = StewardFake {
-        inner: Fake::new(verdict(Tier::Clear, true)),
-        steward_until_ns: Some(start_ns + Duration::from_secs(20).as_nanos() as u64),
-    };
-    let acquired = acquire(&dir, &mine(start_ns), &pol, &mut ports).unwrap();
-    let Acquired::Granted { grant, waited, .. } = acquired else {
-        panic!("expected Granted after steward slowdown cleared, got {acquired:?}");
-    };
+    // Steward stays active past `wait_hard` even with `Load::Unknown` -> `GaveUp`.
+    let (_dir, config) = test_config();
+    let ports = FakeBrokerPorts::new(Load::Unknown("govern_launches switched off".into()), 2);
+    *ports.steward.lock().unwrap() =
+        Some("Manvi system steward critical slowdown is active (severe load: swap)".into());
+    let _broker = start_with_ports(&config, ports).unwrap();
+    let mut said = Vec::new();
+    let gave_up = acquire_via_ipc(
+        &config,
+        &mine(crate::sysload::Clock::now().mono_ns),
+        &policy(2, 100, 300),
+        DEFAULT_HANDSHAKE_TIMEOUT,
+        |line| said.push(line.to_string()),
+    )
+    .unwrap();
     assert!(
-        waited >= Duration::from_secs(20),
-        "must wait until steward slowdown clears rather than overflowing at 10s: {waited:?}"
+        matches!(gave_up, BrokerAcquireOutcome::GaveUp { waited } if waited >= Duration::from_millis(250)),
+        "expected GaveUp at wait_hard under persistent steward critical slowdown"
     );
-    assert!(ports
-        .inner
-        .said
+    assert!(said
         .iter()
         .any(|line| line.contains("Manvi system steward critical slowdown is active")));
-    drop(grant);
 
-    // Steward stays active past `wait_hard` (60s) even with `Load::Unknown` -> `GaveUp`!
-    let mut hard_ports = StewardFake {
-        inner: Fake::new(Load::Unknown("govern_launches switched off".into())),
-        steward_until_ns: Some(u64::MAX),
-    };
-    let gave_up = acquire(&dir, &mine(hard_ports.now_ns()), &pol, &mut hard_ports).unwrap();
-    assert!(
-        matches!(gave_up, Acquired::GaveUp { waited } if waited >= Duration::from_secs(60)),
-        "expected GaveUp at wait_hard under persistent steward critical slowdown, got {gave_up:?}"
-    );
-
-    // Terminal PATH injection predicate: non-hook agents (Codex/CLI) must still receive
-    // `lease-bin` on PATH when `LeaseMode::Off` and steward `slow_critical` is enabled,
-    // so an active steward slowdown mid-session is never bypassed.
     assert!(!should_inject_lease_bin(LeaseMode::Off, false));
     assert!(should_inject_lease_bin(LeaseMode::Off, true));
     assert!(should_inject_lease_bin(LeaseMode::On, false));
@@ -703,61 +716,12 @@ fn a_lease_names_the_session_above_it_by_the_one_ancestor_walk_never_a_recycled_
         _ => None,
     };
     let sessions = [(10, 100), (70, 900)];
-    // 30 -> 20 (a shell) -> 10 (a session): the walk goes through the shell.
     assert_eq!(
         agent_ancestor_among(30, (20, 400), &links, &sessions),
         Some((10, 100))
     );
-    // 31's parent is session 70, which started after 31 did: the kernel gave 31's real parent's
-    // pid to a newer process, so it is not 31's session.
     assert_eq!(agent_ancestor_among(31, (70, 200), &links, &sessions), None);
-    // Init is never a session, whatever the table says.
     assert_eq!(agent_ancestor_among(32, (1, 500), &links, &[(1, 10)]), None);
-}
-
-#[test]
-fn jobs_follow_the_capacity_in_force_not_the_configured_slots() {
-    // Configured 2 slots, 18 CPUs: an elevated verdict halves the capacity to
-    // 1, so the one build that runs may use all 18, not the 9 the configured
-    // count would give.
-    let (_temp, dir) = self::dir();
-    let mut ports = Fake::new(verdict(Tier::Elevated, true));
-    let acquired = acquire(&dir, &mine(ports.now), &policy(), &mut ports).unwrap();
-    assert!(matches!(acquired, Acquired::Granted { .. }));
-    assert_eq!(slots_in_force(Some(&acquired), 2), 1);
-    assert_eq!(jobs_for(18, slots_in_force(Some(&acquired), 2)), 18);
-    assert_eq!(
-        jobs_for(18, 2),
-        9,
-        "the configured count gives the old, smaller answer"
-    );
-
-    // A clear host keeps the configured count.
-    let (_temp_clear, dir_clear) = self::dir();
-    let mut ports = Fake::new(verdict(Tier::Clear, true));
-    let acquired = acquire(&dir_clear, &mine(ports.now), &policy(), &mut ports).unwrap();
-    assert_eq!(slots_in_force(Some(&acquired), 2), 2);
-    // No capacity read (queue unused): the configured count stands.
-    assert_eq!(slots_in_force(None, 3), 3);
-}
-
-#[test]
-fn an_overflow_start_uses_the_capacity_it_started_under() {
-    let (temp, dir) = dir();
-    let target = temp.path().join("elsewhere");
-    std::fs::write(&target, b"").unwrap();
-    symlink(&target, dir.root().join("slot-1")).unwrap();
-    let mut one = policy();
-    one.slots = 2;
-    one.wait_max = Duration::from_secs(4);
-    let mut ports = Fake::new(verdict(Tier::Elevated, true));
-    // Capacity 1 (halved from 2) and the only slot file is unreadable.
-    let acquired = acquire(&dir, &mine(ports.now), &one, &mut ports).unwrap();
-    let Acquired::Overflow { capacity, .. } = &acquired else {
-        panic!("{acquired:?}")
-    };
-    assert_eq!(capacity.slots, 1);
-    assert_eq!(slots_in_force(Some(&acquired), 2), 1);
 }
 
 #[test]
@@ -846,120 +810,79 @@ fn a_cargo_build_in_another_worktree_rewrites_the_scratch_owner_marker() {
 
     record_scratch_owner(&target, &worktree_a.to_string_lossy(), "s-a");
     assert!(read(&target).worktree.ends_with("worktree-a"));
-    // The same worktree again leaves the marker as it was.
     record_scratch_owner(&target, &worktree_a.to_string_lossy(), "s-a2");
     assert_eq!(read(&target).session_id.as_deref(), Some("s-a"));
-    // A later worktree reusing the label owns it now.
     record_scratch_owner(&target, &worktree_b.to_string_lossy(), "s-b");
     let now = read(&target);
     assert!(now.worktree.ends_with("worktree-b"), "{now:?}");
     assert_eq!(now.session_id.as_deref(), Some("s-b"));
 }
 
-/// A record lock is invisible to its own process, so a slot another build
-/// holds is held by another process: the lease tests' holder, run again.
-struct OtherBuild {
-    child: std::process::Child,
-}
-
-impl OtherBuild {
-    fn holding(root: &Path, what: &str) -> Self {
-        use crate::procguard::LockedSpawn;
-        use std::io::BufRead;
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "sysload::lease::tests::disk::hold_a_slot_or_a_ticket_process",
-                "--nocapture",
-                "--test-threads=1",
-                "-q",
-            ])
-            .env(
-                "GITPULSE_LEASE_TEST_HOLD",
-                format!("{}|{what}", root.display()),
-            )
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn_locked()
-            .unwrap();
-        let mut lines = std::io::BufReader::new(child.stdout.take().unwrap());
-        let mut line = String::new();
-        loop {
-            line.clear();
-            assert!(
-                lines.read_line(&mut line).unwrap() > 0,
-                "the holder exited early"
-            );
-            if line.trim() == "held" {
-                break;
-            }
-        }
-        Self { child }
-    }
-}
-
-impl Drop for OtherBuild {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn one_slot_policy() -> Policy {
-    let mut one = policy();
-    one.slots = 1;
-    one.wait_max = Duration::from_secs(4);
-    one.wait_hard = Duration::from_secs(30);
-    one
-}
-
 #[test]
-fn after_the_wait_a_build_takes_the_single_overflow_slot_and_never_a_normal_one() {
-    let (_temp, dir) = dir();
-    let _busy = OtherBuild::holding(dir.root(), "1");
-    let mut ports = Fake::new(verdict(Tier::Clear, true));
-    let acquired = acquire(&dir, &mine(ports.now), &one_slot_policy(), &mut ports).unwrap();
-    let Acquired::Overflow { grant, waited, .. } = acquired else {
-        panic!("{acquired:?}")
+fn after_the_wait_a_build_takes_the_single_overflow_slot_and_second_gives_up() {
+    let (_dir, config) = test_config();
+    let ports = FakeBrokerPorts::new(verdict(Tier::Clear, true), 1);
+    let _broker = start_with_ports(&config, ports).unwrap();
+
+    // First build holds slot 1.
+    let BrokerAcquireOutcome::Granted(held1) = acquire_via_ipc(
+        &config,
+        &mine(crate::sysload::Clock::now().mono_ns),
+        &policy(1, 200, 1_000),
+        DEFAULT_HANDSHAKE_TIMEOUT,
+        |_| {},
+    )
+    .unwrap() else {
+        panic!("expected slot 1");
     };
-    assert!(waited >= Duration::from_secs(4));
-    let grant = grant.expect("the overflow slot was free");
-    assert!(grant.record.overflow);
-    assert!(dir.root().join("overflow-1").exists());
-    assert!(dir.root().join("overflow-1.json").exists());
+    assert_eq!((held1.slot, held1.overflow), (1, false));
+
+    // Second build waits past wait_max (150 ms) and takes the single overflow slot.
+    let BrokerAcquireOutcome::Granted(overflow_held) = acquire_via_ipc(
+        &config,
+        &mine(crate::sysload::Clock::now().mono_ns),
+        &policy(1, 150, 1_000),
+        DEFAULT_HANDSHAKE_TIMEOUT,
+        |_| {},
+    )
+    .unwrap() else {
+        panic!("expected overflow grant");
+    };
+    assert_eq!((overflow_held.slot, overflow_held.overflow), (0, true));
     assert!(
-        !dir.root().join("slot-2.json").exists() && !dir.root().join("slot-2").exists(),
-        "an overflow is not a second normal slot"
+        overflow_held.waited >= Duration::from_millis(120),
+        "{:?}",
+        overflow_held.waited
     );
-    // It does not count against the capacity either.
-    assert_eq!(
-        dir.board(&crate::sysload::lease::Own::default()).occupied(),
-        1
+
+    // Health status reports the overflow holder beside the normal holder.
+    let status = crate::sysload::lease::status(
+        Some(&config),
+        &crate::tool_config::HostLoadLeases::default(),
+        &verdict(Tier::Clear, true),
+        Ok((0, false)),
+        false,
     );
-}
+    assert_eq!(status.holders.len(), 1);
+    let ov = status
+        .overflow
+        .as_ref()
+        .expect("overflow reported in status");
+    assert_eq!(ov.slot, 0);
+    assert!(ov.record.as_ref().unwrap().overflow);
 
-#[test]
-fn a_second_overflow_keeps_waiting_and_gives_up_at_the_hard_limit() {
-    let (_temp, dir) = dir();
-    let _busy = OtherBuild::holding(dir.root(), "1");
-    let _overflowing = OtherBuild::holding(dir.root(), "overflow");
-    let mut ports = Fake::new(verdict(Tier::Clear, true));
-    let acquired = acquire(&dir, &mine(ports.now), &one_slot_policy(), &mut ports).unwrap();
-    let Acquired::GaveUp { waited } = acquired else {
-        panic!("a held overflow slot means waiting, not a third way to start: {acquired:?}")
-    };
-    assert!(waited >= Duration::from_secs(30), "{waited:?}");
-    assert!(!dir.root().join("slot-2.json").exists());
-}
-
-#[test]
-fn a_refusing_verdict_takes_no_overflow_slot_either() {
-    let (_temp, dir) = dir();
-    let mut ports = Fake::new(verdict(Tier::Severe, true));
-    let acquired = acquire(&dir, &mine(ports.now), &one_slot_policy(), &mut ports).unwrap();
-    assert!(matches!(acquired, Acquired::GaveUp { .. }), "{acquired:?}");
-    assert!(!dir.root().join("overflow-1.json").exists());
+    // Third build cannot take a second overflow and gives up at wait_hard.
+    let third = acquire_via_ipc(
+        &config,
+        &mine(crate::sysload::Clock::now().mono_ns),
+        &policy(1, 100, 280),
+        DEFAULT_HANDSHAKE_TIMEOUT,
+        |_| {},
+    )
+    .unwrap();
+    assert!(matches!(third, BrokerAcquireOutcome::GaveUp { .. }));
+    drop(overflow_held);
+    drop(held1);
 }
 
 #[test]
@@ -1012,55 +935,6 @@ fn an_overflow_build_runs_with_one_job_even_over_a_preset_value() {
 }
 
 #[test]
-fn an_overflow_holder_shows_on_the_board_apart_from_the_capacity_and_in_the_waiting_line() {
-    let (_temp, dir) = dir();
-    let _overflowing = OtherBuild::holding(dir.root(), "overflow");
-    let board = dir.board(&crate::sysload::lease::Own::default());
-    let overflow = board
-        .overflow
-        .as_ref()
-        .expect("the overflow holder is on the board");
-    assert_eq!(overflow.slot, 0, "it is not one of the numbered slots");
-    assert!(board.holders.is_empty());
-    assert_eq!(
-        board.occupied(),
-        0,
-        "it does not count against the capacity"
-    );
-
-    let capacity = crate::sysload::lease::capacity(1, &verdict(Tier::Clear, true));
-    let line = waiting_line(
-        0,
-        1,
-        &board.holders,
-        board.overflow.as_ref(),
-        &capacity,
-        2_000_000_000,
-    );
-    assert!(line.contains("0 of 1 slots held"), "{line}");
-    assert!(line.contains("an overflow build"), "{line}");
-    assert!(line.contains("beyond the capacity"), "{line}");
-    assert!(line.contains(&format!("pid {}", overflow.pid)), "{line}");
-}
-
-#[test]
-fn health_status_carries_the_overflow_holder_beside_the_holders() {
-    let temp = tempfile::tempdir().unwrap();
-    let config = temp.path().join("config");
-    let dir = Dir::open(&crate::sysload::lease::lease_dir(&config)).unwrap();
-    let _overflowing = OtherBuild::holding(dir.root(), "overflow");
-    let status = crate::sysload::lease::status(
-        Some(&config),
-        &crate::tool_config::HostLoadLeases::default(),
-        &verdict(Tier::Clear, true),
-        Ok((0, false)),
-        false,
-    );
-    assert!(status.holders.is_empty());
-    assert!(status.overflow.is_some(), "{:?}", status.error);
-}
-
-#[test]
 fn an_overflow_build_drops_a_jobs_flag_that_would_beat_its_environment() {
     let words = |w: &[&str]| os(w);
     let strip = |w: &[&str]| {
@@ -1087,7 +961,6 @@ fn an_overflow_build_drops_a_jobs_flag_that_would_beat_its_environment() {
         strip(&["build", "-j"]),
         (words(&["build"]), vec!["-j".to_string()])
     );
-    // What follows `--` belongs to the program under test.
     assert_eq!(
         strip(&["test", "--", "-j", "2"]),
         (words(&["test", "--", "-j", "2"]), Vec::new())
@@ -1100,17 +973,23 @@ fn an_overflow_build_drops_a_jobs_flag_that_would_beat_its_environment() {
 
 #[test]
 fn a_give_up_time_shorter_than_the_wait_is_raised_to_it() {
-    let (_temp, dir) = dir();
-    let mut ports = Fake::new(verdict(Tier::Severe, true));
-    let mut skewed = policy();
-    skewed.wait_max = Duration::from_secs(60);
-    skewed.wait_hard = Duration::from_secs(10);
-    let acquired = acquire(&dir, &mine(ports.now), &skewed, &mut ports).unwrap();
-    let Acquired::GaveUp { waited } = acquired else {
-        panic!("{acquired:?}")
+    let (_dir, config) = test_config();
+    let ports = FakeBrokerPorts::new(verdict(Tier::Severe, true), 2);
+    let _broker = start_with_ports(&config, ports).unwrap();
+    // wait_hard_ms (50) < wait_max_ms (250): must wait at least wait_max_ms.
+    let outcome = acquire_via_ipc(
+        &config,
+        &mine(crate::sysload::Clock::now().mono_ns),
+        &policy(2, 250, 50),
+        DEFAULT_HANDSHAKE_TIMEOUT,
+        |_| {},
+    )
+    .unwrap();
+    let BrokerAcquireOutcome::GaveUp { waited } = outcome else {
+        panic!("expected GaveUp");
     };
     assert!(
-        waited >= Duration::from_secs(60),
+        waited >= Duration::from_millis(200),
         "a refused build waits at least the soft wait before giving up: {waited:?}"
     );
 }

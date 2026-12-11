@@ -112,7 +112,7 @@ const MAX_TEXT: usize = 1_500;
 
 /// What the verdict side of the world says, read once per heavy command.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) enum Availability {
+pub(crate) enum Availability {
     /// The app's held verdict, from a snapshot a reader may act on.
     Verdict {
         verdict: PublishedVerdict,
@@ -187,9 +187,9 @@ pub(super) struct LeaseFacts {
     pub wait_hard_s: u64,
 }
 
-#[cfg(unix)]
 fn live_lease_facts(input: &HookInput, availability: &Availability) -> LeaseFacts {
-    use crate::sysload::lease::{self, capacity, Dir, Load, Own};
+    use crate::sysload::lease::{capacity, Load};
+    use crate::sysload::lease_broker;
     let settings = crate::tool_config::host_load_leases();
     let config = crate::tool_config::default_config_dir();
     let on = settings.mode == crate::tool_config::LeaseMode::On;
@@ -197,7 +197,7 @@ fn live_lease_facts(input: &HookInput, availability: &Availability) -> LeaseFact
         return LeaseFacts::default();
     }
     // Gated means verified: the session-start hook wrote the PATH line to
-    // CLAUDE_ENV_FILE and recorded that it did. GITPULSE_LEASE_BIN alone says
+    // CLAUDE_ENV_FILE and recorded that it did. WAYLODE_LEASE_BIN alone says
     // only how the process was started, and a shell startup file can still put
     // another cargo ahead of the lease folder.
     let gated = config
@@ -220,12 +220,13 @@ fn live_lease_facts(input: &HookInput, availability: &Availability) -> LeaseFact
         if cap.refuses {
             return None;
         }
-        let dir = Dir::open(&lease::lease_dir(config.as_deref()?)).ok()?;
-        let board = dir.board(&Own::default());
-        if !board.unreadable.is_empty() || board.occupied() < cap.slots as usize {
+        let snap =
+            lease_broker::query_status(config.as_deref()?, lease_broker::DEFAULT_STATUS_TIMEOUT)
+                .ok()?;
+        if snap.holders.len() < cap.slots as usize {
             return None;
         }
-        let who: Vec<String> = board
+        let who: Vec<String> = snap
             .holders
             .iter()
             .take(4)
@@ -244,11 +245,6 @@ fn live_lease_facts(input: &HookInput, availability: &Availability) -> LeaseFact
         wait_max_s: settings.wait_max_s,
         wait_hard_s: settings.wait_hard_s,
     }
-}
-
-#[cfg(not(unix))]
-fn live_lease_facts(_input: &HookInput, _availability: &Availability) -> LeaseFacts {
-    LeaseFacts::default()
 }
 
 /// The lines about a leased build: once per session that it is not gated, and
@@ -486,17 +482,21 @@ fn relief_live() -> ReliefOutcome {
 }
 
 /// The app's held verdict as a reader may act on it, read from the published
+/// snapshot in `dir`.
+pub(crate) fn availability_in(dir: &Path) -> Availability {
+    let path = dir.join(crate::sysload::SNAPSHOT_FILE_NAME);
+    let (report, snapshot) = crate::sysload::report(&path, crate::sysload::Clock::now());
+    availability_of(&report, snapshot.as_ref())
+}
+
+/// The app's held verdict as a reader may act on it, read from the published
 /// snapshot: what the command gate and the lease wrapper both ask.
-pub(super) fn availability_live() -> Availability {
+pub(crate) fn availability_live() -> Availability {
     match crate::tool_config::default_config_dir() {
         None => {
             Availability::Unavailable("there is no per-user config directory (HOME unset)".into())
         }
-        Some(dir) => {
-            let path = dir.join(crate::sysload::SNAPSHOT_FILE_NAME);
-            let (report, snapshot) = crate::sysload::report(&path, crate::sysload::Clock::now());
-            availability_of(&report, snapshot.as_ref())
-        }
+        Some(dir) => availability_in(&dir),
     }
 }
 
