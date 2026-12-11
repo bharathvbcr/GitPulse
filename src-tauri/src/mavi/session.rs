@@ -148,13 +148,21 @@ struct PendingModeSwitch {
     tx: SummaryReply,
 }
 
+struct PendingRateLimit {
+    provider: String,
+    turn_key: u64,
+    resets_at_ms: Option<u64>,
+    retry_after_secs: Option<u64>,
+    message: Option<String>,
+}
+
 struct LineOutcome {
     entry: MaviEntry,
     mode_entry: Option<MaviEntry>,
     dirty: bool,
     turn_ended: Option<(Option<Fingerprint>, u32)>,
     mode_reply: Option<(SummaryReply, Result<MaviSummary, String>)>,
-    rate_limit: Option<(String, u64, Option<u64>, Option<u64>, Option<String>)>,
+    rate_limit: Option<PendingRateLimit>,
 }
 
 struct Core {
@@ -1305,8 +1313,13 @@ impl Session {
                         batch.push(mode_entry);
                     }
                     status_dirty |= outcome.dirty;
-                    if let Some((provider, turn_key, resets_at_ms, retry_after_secs, message)) =
-                        outcome.rate_limit
+                    if let Some(PendingRateLimit {
+                        provider,
+                        turn_key,
+                        resets_at_ms,
+                        retry_after_secs,
+                        message,
+                    }) = outcome.rate_limit
                     {
                         let weak = Arc::downgrade(&self);
                         let sched =
@@ -1625,13 +1638,13 @@ impl Session {
                     let resolved_provider = provider
                         .clone()
                         .unwrap_or_else(|| self.provider_name().to_owned());
-                    rate_limit = Some((
-                        resolved_provider,
-                        u64::from(core.turns),
-                        *resets_at_ms,
-                        *retry_after_secs,
-                        message.clone(),
-                    ));
+                    rate_limit = Some(PendingRateLimit {
+                        provider: resolved_provider,
+                        turn_key: u64::from(core.turns),
+                        resets_at_ms: *resets_at_ms,
+                        retry_after_secs: *retry_after_secs,
+                        message: message.clone(),
+                    });
                     dirty = true;
                 }
             }

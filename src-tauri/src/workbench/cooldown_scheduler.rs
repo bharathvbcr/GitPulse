@@ -108,7 +108,6 @@ pub struct ScheduleRequest {
 
 struct ScheduledEntry {
     snapshot: CooldownSnapshot,
-    turn_key: u64,
     generation: u64,
     on_resume: Option<ResumeCallback>,
 }
@@ -286,7 +285,6 @@ impl CooldownScheduler {
                 req.id.clone(),
                 ScheduledEntry {
                     snapshot: snapshot.clone(),
-                    turn_key: req.turn_key,
                     generation,
                     on_resume: req.on_resume,
                 },

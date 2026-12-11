@@ -331,10 +331,10 @@ pub fn translate_codex_notification(notif: &CodexNotification) -> TranslatedCode
         | "codex/event/error"
         | "rateLimit/updated"
         | "account/rateLimits/updated"
-        | "codex/event/rate_limit" => {
-            if is_codex_rate_limit_method(&notif.method, params) {
-                out.lines.push(build_codex_rate_limit_line(params));
-            }
+        | "codex/event/rate_limit"
+            if is_codex_rate_limit_method(&notif.method, params) =>
+        {
+            out.lines.push(build_codex_rate_limit_line(params));
         }
         _ => {}
     }

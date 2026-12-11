@@ -4106,7 +4106,15 @@ mod hook_launch_tests {
             super::resume("agy", super::AGY_CONTINUE_SENTINEL, repo).unwrap(),
             vec!["--continue", "--add-dir", "/tmp/repo"]
         );
-        assert!(super::resume("codex", SID, repo).is_err());
+        assert_eq!(
+            super::resume("codex", SID, repo).unwrap(),
+            vec!["resume", SID]
+        );
+        assert_eq!(
+            super::resume("codex", super::CODEX_CONTINUE_SENTINEL, repo).unwrap(),
+            vec!["resume", "--last"]
+        );
+        assert!(super::resume("codex", "not-a-uuid", repo).is_err());
         assert!(super::resume("grok", SID, repo).is_err());
         assert!(super::resume("", SID, repo).is_err());
         assert!(super::resume("claude", "not-a-uuid", repo).is_err());

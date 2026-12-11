@@ -142,12 +142,13 @@ impl<R: tauri::Runtime> SessionEvents for AppEvents<R> {
             },
         );
         let scheduler = crate::workbench::cooldown_scheduler::CooldownScheduler::shared();
+        let cooldown_id = format!("terminal:{}", ended.payload.id);
         if ended.ended_by_gitpulse {
-            scheduler.cancel(&ended.payload.id);
-        } else if let Some(cooldown) = scheduler.get(&ended.payload.id) {
+            scheduler.cancel(&cooldown_id);
+        } else if let Some(cooldown) = scheduler.get(&cooldown_id) {
             if self
                 .session_ledger
-                .mark_rate_limited(&ended.payload.id, cooldown.detail.as_deref())
+                .mark_rate_limited(&ended.payload.id, cooldown.message.as_deref())
             {
                 ledger_changed = true;
             }
