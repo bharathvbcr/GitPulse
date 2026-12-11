@@ -22,6 +22,12 @@ export interface ResourceBudgets {
   gpu_hide_grace_ms: number;
   /** Repositories whose commit-graph rows stay in memory. */
   graph_cache_repositories: number;
+  /** Live Mavi agent threads allowed at once. */
+  mavi_max_live?: number;
+  /** Total Mavi threads (live or ended) retained in memory. */
+  mavi_max_kept?: number;
+  /** Maximum replay-ring bytes per live Mavi thread. */
+  mavi_ring_max_bytes?: number;
 }
 
 /**

@@ -1298,12 +1298,21 @@ impl Scanner {
                     found = self.tree_of[i];
                     break;
                 }
-                if let Some(tree) = self.facts[i]
+                let tree_key = self.facts[i]
                     .ident
                     .launch
                     .as_ref()
                     .and_then(LaunchKey::tree)
-                {
+                    .or_else(|| {
+                        crate::agent_supervisor::registered_session_for_pid(self.facts[i].pid).map(
+                            |info| {
+                                info.run_id
+                                    .map(|id| format!("run:{id}"))
+                                    .unwrap_or_else(|| format!("session:{}", info.session_id))
+                            },
+                        )
+                    });
+                if let Some(tree) = tree_key {
                     let next = names.len() as u32;
                     let id = *names.entry(tree.clone()).or_insert_with(|| {
                         self.tree_names.push(tree);
@@ -1360,7 +1369,10 @@ impl Scanner {
         let mut sessions = Vec::new();
         for i in 0..self.facts.len() {
             let f = &self.facts[i];
-            let Some(kind) = f.ident.kind else { continue };
+            let registered = crate::agent_supervisor::registered_session_for_pid(f.pid);
+            let Some(kind) = f.ident.kind.or_else(|| registered.as_ref().map(|r| r.kind)) else {
+                continue;
+            };
             if f.uid != me_uid {
                 continue;
             }
@@ -1370,12 +1382,13 @@ impl Scanner {
             // `Antigravity Helper` is the same IDE session. A Claude or `agy`
             // CLI started in a shell somewhere under another session is a
             // session of its own.
-            let wrapped = self
-                .parent_of(i)
-                .is_some_and(|p| self.facts[p].ident.kind == Some(kind))
-                || (kind == AgentKind::Antigravity
-                    && f.ident.ide_hosted
-                    && self.has_ide_antigravity_ancestor(i, me_uid));
+            let wrapped = registered.is_none()
+                && (self
+                    .parent_of(i)
+                    .is_some_and(|p| self.facts[p].ident.kind == Some(kind))
+                    || (kind == AgentKind::Antigravity
+                        && f.ident.ide_hosted
+                        && self.has_ide_antigravity_ancestor(i, me_uid)));
             if !wrapped {
                 sessions.push(i);
             }
@@ -1629,7 +1642,12 @@ impl Scanner {
             sessions_at.iter().map(|&i| self.facts[i].pid).collect();
         for (n, &i) in sessions_at.iter().enumerate() {
             let f = &self.facts[i];
-            let kind = f.ident.kind.unwrap_or(AgentKind::Claude);
+            let registered = crate::agent_supervisor::registered_session_for_pid(f.pid);
+            let kind = f
+                .ident
+                .kind
+                .or_else(|| registered.as_ref().map(|r| r.kind))
+                .unwrap_or(AgentKind::Claude);
             let tree = self.tree_of[i].map(|t| self.tree_names[t as usize].clone());
             let count: &mut SessionCount = match kind {
                 AgentKind::Claude => &mut claude,
@@ -1657,7 +1675,12 @@ impl Scanner {
                     .source
                     .cwd(f.pid)
                     .map(|p| p.to_string_lossy().into_owned()),
-                run_id: f.ident.launch.as_ref().and_then(|k| k.run_id.clone()),
+                run_id: f
+                    .ident
+                    .launch
+                    .as_ref()
+                    .and_then(|k| k.run_id.clone())
+                    .or_else(|| registered.as_ref().and_then(|r| r.run_id.clone())),
                 tree,
                 parent_pid: nearest_agent_ancestor(
                     f.pid,
@@ -1677,7 +1700,12 @@ impl Scanner {
                 members: sum.readable + sum.unreadable,
                 unreadable_members: sum.unreadable,
                 ide_hosted: f.ident.ide_hosted,
-                terminal_session_id: f.ident.launch.as_ref().and_then(|k| k.session_id.clone()),
+                terminal_session_id: f
+                    .ident
+                    .launch
+                    .as_ref()
+                    .and_then(|k| k.session_id.clone())
+                    .or_else(|| registered.as_ref().map(|r| r.session_id.clone())),
             });
         }
         sessions.sort_by_key(|s| s.pid);
@@ -2199,7 +2227,12 @@ impl Scanner {
         let mut at_of: HashMap<u32, usize> = HashMap::new();
         for (n, &root_i) in self.sessions_at.iter().enumerate() {
             let root = &self.facts[root_i];
-            let Some(kind) = root.ident.kind else {
+            let registered = crate::agent_supervisor::registered_session_for_pid(root.pid);
+            let Some(kind) = root
+                .ident
+                .kind
+                .or_else(|| registered.as_ref().map(|r| r.kind))
+            else {
                 continue;
             };
             if kind == AgentKind::Manvi || root.uid != me_uid {
@@ -2214,8 +2247,14 @@ impl Scanner {
                     .ident
                     .launch
                     .as_ref()
-                    .and_then(|k| k.session_id.clone()),
-                run_id: root.ident.launch.as_ref().and_then(|k| k.run_id.clone()),
+                    .and_then(|k| k.session_id.clone())
+                    .or_else(|| registered.as_ref().map(|r| r.session_id.clone())),
+                run_id: root
+                    .ident
+                    .launch
+                    .as_ref()
+                    .and_then(|k| k.run_id.clone())
+                    .or_else(|| registered.as_ref().and_then(|r| r.run_id.clone())),
                 members: Vec::new(),
             });
         }
@@ -7753,6 +7792,81 @@ pub(crate) mod tests {
         assert_eq!(view.other.observed, 1, "{view:?}");
         assert_eq!(view.sessions.len(), 1, "{view:?}");
         assert_eq!(view.sessions[0].pid, 60496);
+    }
+
+    #[test]
+    fn registered_custom_acp_binary_is_attributed_as_waylode_launched() {
+        let pid = 61991;
+        let session_id = "mavi-acp-procscan-test".to_string();
+        crate::agent_supervisor::register_active_session(
+            session_id.clone(),
+            pid,
+            crate::agent_supervisor::AgentBackendKind::Acp,
+            "/work/byo-repo",
+            None,
+            None,
+        );
+
+        let facts = vec![
+            ProcFacts {
+                pid: 1,
+                ppid: 0,
+                uid: ME,
+                start_us: 1,
+                ident: Arc::new(Identity::new("launchd".into(), None, Vec::new(), None)),
+                footprint: Reading::Value(10),
+                written: Reading::Value(0),
+                cpu_ns: Reading::Value(0),
+            },
+            ProcFacts {
+                pid,
+                ppid: 1,
+                uid: ME,
+                start_us: 500,
+                ident: Arc::new(Identity::new(
+                    "my-custom-byo-acp".into(),
+                    Some("/opt/bin/my-custom-byo-acp".into()),
+                    args(&["/opt/bin/my-custom-byo-acp", "--stdio"]),
+                    None,
+                )),
+                footprint: Reading::Value(256 * 1024 * 1024),
+                written: Reading::Value(0),
+                cpu_ns: Reading::Value(0),
+            },
+        ];
+
+        let mut scan = Scanner::new(Box::new(Fixture {
+            facts: Arc::new(Mutex::new(facts)),
+            cwds: HashMap::new(),
+            fds: HashMap::new(),
+            fail: None,
+        }));
+        let c = ctx(1_000);
+        let view = scan.scan(&c);
+        let table = scan.relief_table(c.me_pid);
+        crate::agent_supervisor::unregister_active_session(&session_id, false);
+
+        let session = view
+            .sessions
+            .iter()
+            .find(|s| s.pid == pid)
+            .expect("custom BYO ACP binary must appear in scanned sessions");
+        assert_eq!(
+            session.tree.as_deref(),
+            Some("session:mavi-acp-procscan-test"),
+            "registered BYO ACP must be attributed to its launched tree"
+        );
+
+        let relief_session = table
+            .sessions
+            .iter()
+            .find(|s| s.root.pid == pid)
+            .expect("custom BYO ACP binary must appear in relief_table");
+        assert!(relief_session.launched);
+        assert_eq!(
+            relief_session.terminal_session_id.as_deref(),
+            Some(session_id.as_str())
+        );
     }
 
     #[test]

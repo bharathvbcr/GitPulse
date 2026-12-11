@@ -14,7 +14,7 @@
 //!      (never `updatedInput` or `updatedPermissions`, Opus P0-4).
 //!   3. Waylode never mutates Codex's trust store.
 
-use crate::procguard::{self, Registration};
+use crate::procguard::Registration;
 use crate::remote::pty_gate::sha256_hex;
 use crate::supervisor;
 use serde::{Deserialize, Serialize};
@@ -123,6 +123,9 @@ pub struct CodexLaunchConfig {
     pub approval_policy: CodexApprovalPolicy,
     pub sandbox_mode: CodexSandboxMode,
     pub rpc_timeout: Duration,
+    /// Pre-admitted launch grant from `agent_supervisor` (when spawned via Mavi).
+    /// When `None`, [`CodexAppServerClient::spawn`] asks `agent_supervisor` directly.
+    pub launch_grant: Option<crate::agent_supervisor::PreparedLaunch>,
 }
 
 impl CodexLaunchConfig {
@@ -134,6 +137,7 @@ impl CodexLaunchConfig {
             approval_policy: CodexApprovalPolicy::OnRequest,
             sandbox_mode: CodexSandboxMode::WorkspaceWrite,
             rpc_timeout: Duration::from_secs(15),
+            launch_grant: None,
         }
     }
 }
@@ -164,6 +168,7 @@ pub struct CodexNotification {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CodexError {
     SpawnFailed(String),
+    HostPressure(String),
     Io(String),
     RpcTimeout(String),
     RpcError { code: i64, message: String },
@@ -176,6 +181,7 @@ impl std::fmt::Display for CodexError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             CodexError::SpawnFailed(m) => write!(f, "failed to spawn codex app-server: {m}"),
+            CodexError::HostPressure(m) => write!(f, "{m}"),
             CodexError::Io(m) => write!(f, "codex app-server stdio error: {m}"),
             CodexError::RpcTimeout(m) => write!(f, "codex app-server RPC timeout: {m}"),
             CodexError::RpcError { code, message } => {
@@ -329,6 +335,24 @@ impl CodexAppServerClient {
     /// Spawns `codex app-server` (or configured mock binary) with piped stdio
     /// and starts the background NDJSON JSON-RPC reader task.
     pub fn spawn(config: CodexLaunchConfig) -> Result<Self, CodexError> {
+        let prepared = match config.launch_grant.clone() {
+            Some(grant) => grant,
+            None => {
+                let mut req = crate::agent_supervisor::LocalLaunchRequest::new(
+                    crate::sysload::Site::AgentSpawn,
+                    &config.cwd,
+                    crate::agent_supervisor::AgentBackendKind::Codex,
+                );
+                req.check_trust = config.cwd.ancestors().any(|p| p.join(".git").exists());
+                crate::agent_supervisor::prepare_local_launch(req).map_err(|err| {
+                    if err.kind() == crate::ipc_error::IpcErrorKind::HostPressure {
+                        CodexError::HostPressure(err.into_message())
+                    } else {
+                        CodexError::SpawnFailed(err.into_message())
+                    }
+                })?
+            }
+        };
         let mut cmd = Command::new(&config.program);
         cmd.args(&config.args)
             .current_dir(&config.cwd)
@@ -336,14 +360,18 @@ impl CodexAppServerClient {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
 
-        // Started through procguard, like every long-lived child: trust
-        // admission, its own process group, and the quit sweep.
-        let (mut child, registration) = procguard::spawn(
-            &mut cmd,
-            "codex app-server",
-            crate::procguard::Ownership::Owned,
-        )
-        .map_err(|e| CodexError::SpawnFailed(format!("{}: {e}", config.program.display())))?;
+        // Started through the shared agent supervisor: trust admission,
+        // host-load admission, session attribution, build-lease PATH wrapping,
+        // its own process group, and the quit sweep.
+        let (mut child, registration) =
+            crate::agent_supervisor::spawn_command(&mut cmd, &prepared, "codex app-server")
+                .map_err(|e| {
+                    CodexError::SpawnFailed(format!(
+                        "{}: {}",
+                        config.program.display(),
+                        e.into_message()
+                    ))
+                })?;
         let Some(stdin) = child.stdin.take() else {
             reap(&mut child, &registration);
             return Err(CodexError::SpawnFailed("child stdin unavailable".into()));
@@ -456,6 +484,15 @@ impl CodexAppServerClient {
             approvals_rx: tokio::sync::Mutex::new(approvals_rx),
             notifications_rx: tokio::sync::Mutex::new(notifications_rx),
         })
+    }
+
+    /// Returns the OS process ID of the running `codex app-server` child, if still live.
+    pub fn pid(&self) -> Option<u32> {
+        self.child
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|(child, _)| child.id())
     }
 
     pub fn approval_policy(&self) -> CodexApprovalPolicy {

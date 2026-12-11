@@ -90,6 +90,12 @@ pub struct ResourceBudgets {
     pub gpu_hide_grace_ms: u64,
     /// Repositories whose commit-graph rows stay in memory.
     pub graph_cache_repositories: u32,
+    /// Live Mavi agent threads allowed at once.
+    pub mavi_max_live: u32,
+    /// Total Mavi threads (live or ended) retained in memory.
+    pub mavi_max_kept: u32,
+    /// Maximum replay-ring bytes per live Mavi thread.
+    pub mavi_ring_max_bytes: u64,
 }
 
 impl ProfileTier {
@@ -99,17 +105,26 @@ impl ProfileTier {
                 gpu_contexts: 2,
                 gpu_hide_grace_ms: 15_000,
                 graph_cache_repositories: 2,
+                mavi_max_live: 4,
+                mavi_max_kept: 12,
+                mavi_ring_max_bytes: 4 * 1024 * 1024,
             },
             Self::Standard => ResourceBudgets {
                 gpu_contexts: 4,
                 gpu_hide_grace_ms: 60_000,
                 graph_cache_repositories: 4,
+                mavi_max_live: 8,
+                mavi_max_kept: 24,
+                mavi_ring_max_bytes: 12 * 1024 * 1024,
             },
             // What GitPulse did before it had a profile.
             Self::Roomy => ResourceBudgets {
                 gpu_contexts: 8,
                 gpu_hide_grace_ms: 5 * 60_000,
                 graph_cache_repositories: 6,
+                mavi_max_live: 12,
+                mavi_max_kept: 48,
+                mavi_ring_max_bytes: 24 * 1024 * 1024,
             },
         }
     }
@@ -290,6 +305,9 @@ mod tests {
         assert_eq!(roomy.gpu_contexts, 8);
         assert_eq!(roomy.gpu_hide_grace_ms, 300_000);
         assert_eq!(roomy.graph_cache_repositories, 6);
+        assert_eq!(roomy.mavi_max_live, 12);
+        assert_eq!(roomy.mavi_max_kept, 48);
+        assert_eq!(roomy.mavi_ring_max_bytes, 24 * 1024 * 1024);
     }
 
     #[test]
@@ -306,6 +324,12 @@ mod tests {
         assert!(
             c.graph_cache_repositories < s.graph_cache_repositories
                 && s.graph_cache_repositories < r.graph_cache_repositories
+        );
+        assert!(c.mavi_max_live < s.mavi_max_live && s.mavi_max_live < r.mavi_max_live);
+        assert!(c.mavi_max_kept < s.mavi_max_kept && s.mavi_max_kept < r.mavi_max_kept);
+        assert!(
+            c.mavi_ring_max_bytes < s.mavi_ring_max_bytes
+                && s.mavi_ring_max_bytes < r.mavi_ring_max_bytes
         );
     }
 

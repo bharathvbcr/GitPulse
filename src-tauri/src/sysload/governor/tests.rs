@@ -101,7 +101,10 @@ fn replay(counters: &[(u64, u64)], level: Level, written: u64, read: u64) -> Inp
 #[test]
 fn the_never_gated_verbs_have_no_site() {
     let names: Vec<&str> = Site::ALL.iter().map(|s| s.name()).collect();
-    assert_eq!(names, ["checkout_probe", "ensure_room", "pty_spawn"]);
+    assert_eq!(
+        names,
+        ["checkout_probe", "ensure_room", "pty_spawn", "agent_spawn"]
+    );
     for verb in [
         "stop",
         "kill",
@@ -946,10 +949,11 @@ fn the_session_override_is_one_launch_each_site_passing_once_within_a_minute() {
     assert!(governor.take_session_override(Site::CheckoutProbe, "/a", t));
     assert!(governor.take_session_override(Site::EnsureRoom, "/a", t + SECOND));
     assert!(governor.take_session_override(Site::PtySpawn, "/a", t + 2 * SECOND));
+    assert!(governor.take_session_override(Site::AgentSpawn, "/a", t + 3 * SECOND));
     // One launch asks each site once: a second ask is another launch.
     for site in Site::ALL {
         assert!(
-            !governor.take_session_override(site, "/a", t + 3 * SECOND),
+            !governor.take_session_override(site, "/a", t + 4 * SECOND),
             "{site:?} passed twice"
         );
     }

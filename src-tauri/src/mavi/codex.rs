@@ -536,299 +536,282 @@ pub(crate) enum BackendControl {
     Stop,
 }
 
-/// Spawns a background driver thread running a `CodexAppServerClient` session
-/// and feeding translated Mavi `Msg` events back to `Session::process`.
+/// Spawns a background async task on the shared Tokio runtime running a
+/// `CodexAppServerClient` session and feeding translated Mavi `Msg` events
+/// back to `Session::process_async`.
 pub(crate) fn spawn_codex_driver(
+    session_id: String,
     config: CodexLaunchConfig,
     model: Option<String>,
     resume_thread_id: Option<String>,
-    msg_tx: std::sync::mpsc::Sender<super::session::Msg>,
+    msg_tx: tokio::sync::mpsc::UnboundedSender<super::session::Msg>,
     mut ctrl_rx: tokio::sync::mpsc::UnboundedReceiver<BackendControl>,
 ) -> Result<(), String> {
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
-    crate::supervisor::spawn_one_of_many("mavi-codex", "mavi", move || {
-        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        else {
-            let _ = ready_tx.send(Err("failed to build async runtime".into()));
-            let _ = msg_tx.send(super::session::Msg::Exit((
-                "failed to build async runtime".into(),
-                false,
-            )));
-            return;
+    crate::rt::spawn(async move {
+        let client = match CodexAppServerClient::spawn(config) {
+            Ok(c) => {
+                if let Some(pid) = c.pid().and_then(|p| i32::try_from(p).ok()) {
+                    crate::agent_supervisor::update_active_session_pid(&session_id, pid);
+                }
+                let _ = ready_tx.send(Ok(()));
+                Arc::new(c)
+            }
+            Err(err) => {
+                let msg = format!("Could not start Codex app-server: {err}");
+                let _ = ready_tx.send(Err(msg.clone()));
+                let _ = msg_tx.send(super::session::Msg::Exit((msg, false)));
+                return;
+            }
         };
-        rt.block_on(async move {
-            let client = match CodexAppServerClient::spawn(config) {
-                Ok(c) => {
-                    let _ = ready_tx.send(Ok(()));
-                    Arc::new(c)
-                }
-                Err(err) => {
-                    let msg = format!("Could not start Codex app-server: {err}");
-                    let _ = ready_tx.send(Err(msg.clone()));
-                    let _ = msg_tx.send(super::session::Msg::Exit((msg, false)));
-                    return;
-                }
-            };
-            if let Err(err) = client.initialize().await {
+        if let Err(err) = client.initialize().await {
+            let _ = msg_tx.send(super::session::Msg::Stderr(err.to_string()));
+            client.shutdown().await;
+            let _ = msg_tx.send(super::session::Msg::Exit((err.to_string(), false)));
+            return;
+        }
+        let thread_res = match resume_thread_id.as_deref() {
+            Some(id) => client.thread_resume(id).await,
+            None => client.thread_start_with_options(model.as_deref()).await,
+        };
+        let thread_id = match thread_res {
+            Ok(id) => id,
+            Err(err) => {
                 let _ = msg_tx.send(super::session::Msg::Stderr(err.to_string()));
                 client.shutdown().await;
                 let _ = msg_tx.send(super::session::Msg::Exit((err.to_string(), false)));
                 return;
             }
-            let thread_res = match resume_thread_id.as_deref() {
-                Some(id) => client.thread_resume(id).await,
-                None => client.thread_start_with_options(model.as_deref()).await,
-            };
-            let thread_id = match thread_res {
-                Ok(id) => id,
-                Err(err) => {
-                    let _ = msg_tx.send(super::session::Msg::Stderr(err.to_string()));
-                    client.shutdown().await;
-                    let _ = msg_tx.send(super::session::Msg::Exit((err.to_string(), false)));
-                    return;
-                }
-            };
-            let _ = msg_tx.send(super::session::Msg::Line(
-                json!({
-                    "type": "system",
-                    "subtype": "init",
-                    "session_id": thread_id,
-                    "backend": "codex",
-                    "model": model,
-                })
-                .to_string(),
-            ));
+        };
+        let _ = msg_tx.send(super::session::Msg::Line(
+            json!({
+                "type": "system",
+                "subtype": "init",
+                "session_id": thread_id,
+                "backend": "codex",
+                "model": model,
+            })
+            .to_string(),
+        ));
 
-            let active_turn_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-            let notif_client = Arc::clone(&client);
-            let notif_tx = msg_tx.clone();
-            let notif_turn = Arc::clone(&active_turn_id);
-            let notif_task = tokio::spawn(async move {
-                while let Some(notif) = notif_client.next_notification().await {
-                    let translated = translate_codex_notification(&notif);
-                    if let Some(tid) = translated.started_turn_id {
-                        *notif_turn.lock().unwrap_or_else(|p| p.into_inner()) = Some(tid);
-                    }
-                    if notif.method == "turn/completed" {
-                        *notif_turn.lock().unwrap_or_else(|p| p.into_inner()) = None;
-                    }
-                    for line in translated.lines {
-                        if notif_tx.send(super::session::Msg::Line(line)).is_err() {
-                            return;
-                        }
-                    }
+        let active_turn_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let notif_client = Arc::clone(&client);
+        let notif_tx = msg_tx.clone();
+        let notif_turn = Arc::clone(&active_turn_id);
+        let notif_task = tokio::spawn(async move {
+            while let Some(notif) = notif_client.next_notification().await {
+                let translated = translate_codex_notification(&notif);
+                if let Some(tid) = translated.started_turn_id {
+                    *notif_turn.lock().unwrap_or_else(|p| p.into_inner()) = Some(tid);
                 }
-            });
-
-            let appr_client = Arc::clone(&client);
-            let appr_tx = msg_tx.clone();
-            let appr_task = tokio::spawn(async move {
-                while let Some(req) = appr_client.next_approval_request().await {
-                    let line = translate_codex_approval(&req);
-                    if appr_tx.send(super::session::Msg::Line(line)).is_err() {
+                if notif.method == "turn/completed" {
+                    *notif_turn.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                }
+                for line in translated.lines {
+                    if notif_tx.send(super::session::Msg::Line(line)).is_err() {
                         return;
                     }
                 }
-            });
+            }
+        });
 
-            let mut stopped = false;
-            while let Some(cmd) = ctrl_rx.recv().await {
-                match cmd {
-                    BackendControl::SendTurn { text } => {
-                        match client.turn_start(&thread_id, &text, None).await {
-                            Ok(tid) => {
-                                *active_turn_id.lock().unwrap_or_else(|p| p.into_inner()) =
-                                    Some(tid);
-                            }
-                            Err(err) => {
-                                let _ = msg_tx.send(super::session::Msg::Stderr(err.to_string()));
-                                let _ = msg_tx.send(super::session::Msg::Line(
-                                    json!({
-                                        "type": "result",
-                                        "subtype": "failed",
-                                        "is_error": true,
-                                        "backend": "codex"
-                                    })
-                                    .to_string(),
-                                ));
-                            }
+        let appr_client = Arc::clone(&client);
+        let appr_tx = msg_tx.clone();
+        let appr_task = tokio::spawn(async move {
+            while let Some(req) = appr_client.next_approval_request().await {
+                let line = translate_codex_approval(&req);
+                if appr_tx.send(super::session::Msg::Line(line)).is_err() {
+                    return;
+                }
+            }
+        });
+
+        let mut stopped = false;
+        while let Some(cmd) = ctrl_rx.recv().await {
+            match cmd {
+                BackendControl::SendTurn { text } => {
+                    match client.turn_start(&thread_id, &text, None).await {
+                        Ok(tid) => {
+                            *active_turn_id.lock().unwrap_or_else(|p| p.into_inner()) = Some(tid);
+                        }
+                        Err(err) => {
+                            let _ = msg_tx.send(super::session::Msg::Stderr(err.to_string()));
+                            let _ = msg_tx.send(super::session::Msg::Line(
+                                json!({
+                                    "type": "result",
+                                    "subtype": "failed",
+                                    "is_error": true,
+                                    "backend": "codex"
+                                })
+                                .to_string(),
+                            ));
                         }
                     }
-                    BackendControl::Answer {
-                        request_id,
-                        decision,
-                    } => {
-                        if let Err(err) = client
-                            .resolve_approval(&request_id, codex_decision_from_mavi(decision))
-                            .await
-                        {
+                }
+                BackendControl::Answer {
+                    request_id,
+                    decision,
+                } => {
+                    if let Err(err) = client
+                        .resolve_approval(&request_id, codex_decision_from_mavi(decision))
+                        .await
+                    {
+                        let _ = msg_tx.send(super::session::Msg::Stderr(err.to_string()));
+                    }
+                }
+                BackendControl::Interrupt => {
+                    let turn_id = active_turn_id
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone()
+                        .unwrap_or_default();
+                    if !turn_id.is_empty() {
+                        if let Err(err) = client.turn_interrupt(&thread_id, &turn_id).await {
                             let _ = msg_tx.send(super::session::Msg::Stderr(err.to_string()));
                         }
                     }
-                    BackendControl::Interrupt => {
-                        let turn_id = active_turn_id
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .clone()
-                            .unwrap_or_default();
-                        if !turn_id.is_empty() {
-                            if let Err(err) = client.turn_interrupt(&thread_id, &turn_id).await {
-                                let _ = msg_tx.send(super::session::Msg::Stderr(err.to_string()));
-                            }
-                        }
-                    }
-                    BackendControl::Stop => {
-                        stopped = true;
-                        break;
-                    }
+                }
+                BackendControl::Stop => {
+                    stopped = true;
+                    break;
                 }
             }
+        }
 
-            notif_task.abort();
-            appr_task.abort();
-            client.shutdown().await;
-            let _ = msg_tx.send(super::session::Msg::Exit((
-                if stopped { "stopped" } else { "ended" }.to_string(),
-                stopped,
-            )));
-        });
-    })
-    .map_err(|e| e.to_string())?;
+        notif_task.abort();
+        appr_task.abort();
+        client.shutdown().await;
+        let _ = msg_tx.send(super::session::Msg::Exit((
+            if stopped { "stopped" } else { "ended" }.to_string(),
+            stopped,
+        )));
+    });
     ready_rx
         .recv()
         .map_err(|_| "Codex driver exited before reporting startup status.".to_string())?
 }
 
-/// Spawns a background driver thread running an [`AcpClient`] session and
-/// feeding translated Mavi `Msg` events back to `Session::process`.
+/// Spawns a background async task on the shared Tokio runtime running an
+/// [`AcpClient`] session and feeding translated Mavi `Msg` events back to
+/// `Session::process_async`.
 pub(crate) fn spawn_acp_driver(
+    session_id: String,
     config: AcpLaunchConfig,
     cwd: String,
     model: Option<String>,
-    msg_tx: std::sync::mpsc::Sender<super::session::Msg>,
+    msg_tx: tokio::sync::mpsc::UnboundedSender<super::session::Msg>,
     mut ctrl_rx: tokio::sync::mpsc::UnboundedReceiver<BackendControl>,
 ) -> Result<(), String> {
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
-    crate::supervisor::spawn_one_of_many("mavi-acp", "mavi", move || {
-        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        else {
-            let _ = ready_tx.send(Err("failed to build async runtime".into()));
-            let _ = msg_tx.send(super::session::Msg::Exit((
-                "failed to build async runtime".into(),
-                false,
-            )));
-            return;
+    crate::rt::spawn(async move {
+        let client = match AcpClient::spawn(config, None) {
+            Ok(c) => {
+                if let Some(pid) = c.pid().and_then(|p| i32::try_from(p).ok()) {
+                    crate::agent_supervisor::update_active_session_pid(&session_id, pid);
+                }
+                let _ = ready_tx.send(Ok(()));
+                Arc::new(c)
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                let _ = ready_tx.send(Err(msg.clone()));
+                let _ = msg_tx.send(super::session::Msg::Stderr(msg.clone()));
+                let _ = msg_tx.send(super::session::Msg::Exit((msg, false)));
+                return;
+            }
         };
-        rt.block_on(async move {
-            let client = match AcpClient::spawn(config, None) {
-                Ok(c) => {
-                    let _ = ready_tx.send(Ok(()));
-                    Arc::new(c)
-                }
-                Err(err) => {
-                    let msg = err.to_string();
-                    let _ = ready_tx.send(Err(msg.clone()));
-                    let _ = msg_tx.send(super::session::Msg::Stderr(msg.clone()));
-                    let _ = msg_tx.send(super::session::Msg::Exit((msg, false)));
-                    return;
-                }
-            };
-            if let Err(err) = client.initialize().await {
+        if let Err(err) = client.initialize().await {
+            let _ = msg_tx.send(super::session::Msg::Stderr(err.to_string()));
+            client.shutdown().await;
+            let _ = msg_tx.send(super::session::Msg::Exit((err.to_string(), false)));
+            return;
+        }
+        let sess = match client.new_session(cwd, Vec::new()).await {
+            Ok(s) => s,
+            Err(err) => {
                 let _ = msg_tx.send(super::session::Msg::Stderr(err.to_string()));
                 client.shutdown().await;
                 let _ = msg_tx.send(super::session::Msg::Exit((err.to_string(), false)));
                 return;
             }
-            let sess = match client.new_session(cwd, Vec::new()).await {
-                Ok(s) => s,
-                Err(err) => {
-                    let _ = msg_tx.send(super::session::Msg::Stderr(err.to_string()));
-                    client.shutdown().await;
-                    let _ = msg_tx.send(super::session::Msg::Exit((err.to_string(), false)));
-                    return;
-                }
-            };
-            let session_id = sess.session_id;
-            let _ = msg_tx.send(super::session::Msg::Line(
-                json!({
-                    "type": "system",
-                    "subtype": "init",
-                    "session_id": session_id,
-                    "backend": "acp",
-                    "model": model,
-                })
-                .to_string(),
-            ));
+        };
+        let session_id = sess.session_id;
+        let _ = msg_tx.send(super::session::Msg::Line(
+            json!({
+                "type": "system",
+                "subtype": "init",
+                "session_id": session_id,
+                "backend": "acp",
+                "model": model,
+            })
+            .to_string(),
+        ));
 
-            let ev_client = Arc::clone(&client);
-            let ev_tx = msg_tx.clone();
-            let ev_task = tokio::spawn(async move {
-                while let Some(ev) = ev_client.next_event().await {
-                    let is_closed = matches!(ev, AcpEvent::Closed);
-                    let translated = translate_acp_event(&ev);
-                    for line in translated.lines {
-                        if ev_tx.send(super::session::Msg::Line(line)).is_err() {
-                            return;
-                        }
-                    }
-                    if is_closed {
-                        break;
+        let ev_client = Arc::clone(&client);
+        let ev_tx = msg_tx.clone();
+        let ev_task = tokio::spawn(async move {
+            while let Some(ev) = ev_client.next_event().await {
+                let is_closed = matches!(ev, AcpEvent::Closed);
+                let translated = translate_acp_event(&ev);
+                for line in translated.lines {
+                    if ev_tx.send(super::session::Msg::Line(line)).is_err() {
+                        return;
                     }
                 }
-            });
+                if is_closed {
+                    break;
+                }
+            }
+        });
 
-            let mut stopped = false;
-            while let Some(cmd) = ctrl_rx.recv().await {
-                match cmd {
-                    BackendControl::SendTurn { text } => {
-                        let c = Arc::clone(&client);
-                        let sid = session_id.clone();
-                        let tx = msg_tx.clone();
-                        tokio::spawn(async move {
-                            let line = match c.prompt(sid, vec![ContentBlock::text(text)]).await {
-                                Ok(res) => {
-                                    let is_error = !matches!(res.stop_reason, StopReason::EndTurn);
-                                    let subtype = match res.stop_reason {
-                                        StopReason::EndTurn => "success",
-                                        StopReason::Cancelled => "interrupted",
-                                        _ => "failed",
-                                    };
-                                    let mut obj = json!({
-                                        "type": "result",
-                                        "subtype": subtype,
-                                        "is_error": is_error,
-                                        "backend": "acp",
-                                    });
-                                    if let Some(cost) = res.total_cost_usd {
-                                        obj["total_cost_usd"] = json!(cost);
-                                    }
-                                    obj.to_string()
+        let mut stopped = false;
+        while let Some(cmd) = ctrl_rx.recv().await {
+            match cmd {
+                BackendControl::SendTurn { text } => {
+                    let c = Arc::clone(&client);
+                    let sid = session_id.clone();
+                    let tx = msg_tx.clone();
+                    tokio::spawn(async move {
+                        let line = match c.prompt(sid, vec![ContentBlock::text(text)]).await {
+                            Ok(res) => {
+                                let is_error = !matches!(res.stop_reason, StopReason::EndTurn);
+                                let subtype = match res.stop_reason {
+                                    StopReason::EndTurn => "success",
+                                    StopReason::Cancelled => "interrupted",
+                                    _ => "failed",
+                                };
+                                let mut obj = json!({
+                                    "type": "result",
+                                    "subtype": subtype,
+                                    "is_error": is_error,
+                                    "backend": "acp",
+                                });
+                                if let Some(cost) = res.total_cost_usd {
+                                    obj["total_cost_usd"] = json!(cost);
                                 }
-                                Err(err) => {
-                                    let _ = tx.send(super::session::Msg::Stderr(err.to_string()));
-                                    json!({
-                                        "type": "result",
-                                        "subtype": "failed",
-                                        "is_error": true,
-                                        "backend": "acp",
-                                    })
-                                    .to_string()
-                                }
-                            };
-                            let _ = tx.send(super::session::Msg::Line(line));
-                        });
-                    }
-                    BackendControl::Answer {
-                        request_id,
-                        decision,
-                    } => {
-                        let acp_dec = match decision {
-                            super::wire::Decision::Allow => {
-                                let allow_opt = client
+                                obj.to_string()
+                            }
+                            Err(err) => {
+                                let _ = tx.send(super::session::Msg::Stderr(err.to_string()));
+                                json!({
+                                    "type": "result",
+                                    "subtype": "failed",
+                                    "is_error": true,
+                                    "backend": "acp",
+                                })
+                                .to_string()
+                            }
+                        };
+                        let _ = tx.send(super::session::Msg::Line(line));
+                    });
+                }
+                BackendControl::Answer {
+                    request_id,
+                    decision,
+                } => {
+                    let acp_dec = match decision {
+                        super::wire::Decision::Allow => {
+                            let allow_opt = client
                                     .open_permissions()
                                     .into_iter()
                                     .find(|p| p.request_id == request_id)
@@ -844,36 +827,36 @@ pub(crate) fn spawn_acp_driver(
                                             })
                                             .map(|o| o.option_id)
                                     });
-                                match allow_opt {
-                                    Some(option_id) => AcpPermissionDecision::SelectOption { option_id },
-                                    None => AcpPermissionDecision::Cancel,
+                            match allow_opt {
+                                Some(option_id) => {
+                                    AcpPermissionDecision::SelectOption { option_id }
                                 }
+                                None => AcpPermissionDecision::Cancel,
                             }
-                            super::wire::Decision::Deny => AcpPermissionDecision::Deny,
-                        };
-                        if let Err(err) = client.resolve_permission(&request_id, acp_dec).await {
-                            let _ = msg_tx.send(super::session::Msg::Stderr(err.to_string()));
                         }
-                    }
-                    BackendControl::Interrupt => {
-                        let _ = client.cancel(&session_id).await;
-                    }
-                    BackendControl::Stop => {
-                        stopped = true;
-                        break;
+                        super::wire::Decision::Deny => AcpPermissionDecision::Deny,
+                    };
+                    if let Err(err) = client.resolve_permission(&request_id, acp_dec).await {
+                        let _ = msg_tx.send(super::session::Msg::Stderr(err.to_string()));
                     }
                 }
+                BackendControl::Interrupt => {
+                    let _ = client.cancel(&session_id).await;
+                }
+                BackendControl::Stop => {
+                    stopped = true;
+                    break;
+                }
             }
+        }
 
-            ev_task.abort();
-            client.shutdown().await;
-            let _ = msg_tx.send(super::session::Msg::Exit((
-                if stopped { "stopped" } else { "ended" }.to_string(),
-                stopped,
-            )));
-        });
-    })
-    .map_err(|e| e.to_string())?;
+        ev_task.abort();
+        client.shutdown().await;
+        let _ = msg_tx.send(super::session::Msg::Exit((
+            if stopped { "stopped" } else { "ended" }.to_string(),
+            stopped,
+        )));
+    });
     ready_rx
         .recv()
         .map_err(|_| "ACP driver exited before reporting startup status.".to_string())?

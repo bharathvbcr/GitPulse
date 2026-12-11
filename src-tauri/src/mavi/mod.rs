@@ -49,10 +49,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::State;
 
-/// The most threads alive at once.
-const MAX_LIVE: usize = 12;
-/// The most sessions (live or ended) the host remembers.
-const MAX_KEPT: usize = 48;
+// Live/kept thread limits and replay-ring byte budgets are scaled from
+// `sysload::profile::ResourceBudgets` via `agent_supervisor::mavi_budgets()`.
 
 /// The arguments that put Claude Code in Mavi's structured mode.
 ///
@@ -377,10 +375,27 @@ fn start(
     } else {
         None
     };
-    let (target, claude_command) = match (&request.repo_path, &request.host) {
+    let id = format!(
+        "mavi-{}-{}",
+        session::now_ms(),
+        state.counter.fetch_add(1, Ordering::Relaxed)
+    );
+    let backend_kind = match request.backend {
+        MaviBackend::Claude => crate::agent_supervisor::AgentBackendKind::Claude,
+        MaviBackend::Codex => crate::agent_supervisor::AgentBackendKind::Codex,
+        MaviBackend::Acp => crate::agent_supervisor::AgentBackendKind::Acp,
+    };
+    let (target, claude_command, prepared_local) = match (&request.repo_path, &request.host) {
         (Some(repo), None) => {
             let root = worktree_root(repo)?;
-            crate::repository_trust::require(&root)?;
+            let prepared = crate::agent_supervisor::prepare_local_launch(
+                crate::agent_supervisor::LocalLaunchRequest::new(
+                    crate::sysload::Site::AgentSpawn,
+                    &root,
+                    backend_kind,
+                )
+                .with_session_id(id.clone()),
+            )?;
             // Trust is judged on the canonical spelling; the agent and its
             // reports use the ordinary one (no `\\?\` prefix on Windows),
             // so that is the root its paths are matched against.
@@ -396,7 +411,7 @@ fn start(
             } else {
                 None
             };
-            (MaviTarget::Local { root: root_text }, cmd)
+            (MaviTarget::Local { root: root_text }, cmd, Some(prepared))
         }
         (None, Some(host)) => {
             let args = claude_command_args.as_ref().ok_or_else(|| {
@@ -425,6 +440,7 @@ fn start(
                     dir,
                 },
                 Some(command),
+                None,
             )
         }
         _ => {
@@ -433,6 +449,10 @@ fn start(
             ))
         }
     };
+    let budgets = crate::agent_supervisor::mavi_budgets();
+    let max_live = (budgets.mavi_max_live as usize).max(1);
+    let max_kept = (budgets.mavi_max_kept as usize).max(max_live);
+    let ring_max_bytes = budgets.mavi_ring_max_bytes as usize;
     let resume_id = request
         .resume
         .as_deref()
@@ -486,9 +506,9 @@ fn start(
                 ));
             }
         }
-        if sessions.values().filter(|s| s.is_live()).count() + starting.len() >= MAX_LIVE {
+        if sessions.values().filter(|s| s.is_live()).count() + starting.len() >= max_live {
             return Err(CommandError::plain(format!(
-                "{MAX_LIVE} Mavi threads are already running. Stop one first."
+                "{max_live} Mavi threads are already running. Stop one first."
             )));
         }
         for key in &keys {
@@ -499,11 +519,6 @@ fn start(
             keys,
         }
     };
-    let id = format!(
-        "mavi-{}-{}",
-        session::now_ms(),
-        state.counter.fetch_add(1, Ordering::Relaxed)
-    );
     let mode = request.mode.trim().to_owned();
     let model = request.model.clone().filter(|m| !m.trim().is_empty());
     if let Some(m) = model.as_deref() {
@@ -541,7 +556,7 @@ fn start(
                     })
                 }
             };
-            Session::spawn_with_reconnect(
+            Session::spawn_with_options(
                 id.clone(),
                 target,
                 mode,
@@ -550,6 +565,8 @@ fn start(
                 emit,
                 history,
                 reconnect,
+                ring_max_bytes,
+                prepared_local.as_ref(),
             )?
         }
         MaviBackend::Codex => {
@@ -564,7 +581,17 @@ fn start(
             cfg.program = PathBuf::from(program);
             cfg.approval_policy = approval_policy;
             cfg.sandbox_mode = sandbox_mode;
-            Session::spawn_codex(id.clone(), target, mode, model, cfg, emit, resume_id)?
+            cfg.launch_grant = prepared_local;
+            Session::spawn_codex(
+                id.clone(),
+                target,
+                mode,
+                model,
+                cfg,
+                emit,
+                resume_id,
+                ring_max_bytes,
+            )?
         }
         MaviBackend::Acp => {
             let launcher_id = request
@@ -590,22 +617,33 @@ fn start(
             let mut cfg = crate::acp::AcpLaunchConfig::new(profile.binary, &cwd);
             cfg.args = profile.args;
             cfg.env = profile.env;
-            Session::spawn_acp(id.clone(), target, mode, model, cfg, cwd, emit)?
+            cfg.launch_grant = prepared_local;
+            Session::spawn_acp(
+                id.clone(),
+                target,
+                mode,
+                model,
+                cfg,
+                cwd,
+                emit,
+                ring_max_bytes,
+            )?
         }
     };
     let summary = session.summary();
     let mut sessions = state.sessions.lock().unwrap_or_else(|p| p.into_inner());
     sessions.insert(id, session);
-    // Forget the oldest ended threads past the bound.
-    if sessions.len() > MAX_KEPT {
+    // Forget the oldest ended threads past the profile-scaled bound.
+    if sessions.len() > max_kept {
         let mut ended: Vec<(u64, String)> = sessions
             .values()
             .filter(|s| !s.is_live())
             .map(|s| (s.started_at_ms, s.id.clone()))
             .collect();
         ended.sort();
-        for (_, old) in ended.into_iter().take(sessions.len() - MAX_KEPT) {
+        for (_, old) in ended.into_iter().take(sessions.len() - max_kept) {
             sessions.remove(&old);
+            crate::agent_supervisor::forget_session_hooks(&old);
         }
     }
     Ok(summary)

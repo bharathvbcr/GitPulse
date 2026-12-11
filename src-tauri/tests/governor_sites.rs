@@ -88,16 +88,33 @@ fn call_sites(needles: &[&str]) -> Vec<String> {
 
 #[test]
 fn admit_is_asked_only_where_a_launch_starts() {
-    let sites = call_sites(&["sysload::admit(", "admit_launch("]);
+    // Raw `sysload::admit` has a single production caller: the shared broker.
+    assert_eq!(
+        call_sites(&["sysload::admit("]),
+        ["src/agent_supervisor.rs:admit_launch"],
+        "sysload::admit must only be called inside agent_supervisor::admit_launch"
+    );
+
+    // Every local agent surface asks admission only through the shared broker.
+    let sites = call_sites(&["admit_launch(", "prepare_local_launch("]);
     assert_eq!(
         sites,
         [
+            // Direct ACP client launches (when not pre-admitted by Mavi).
+            "src/acp/mod.rs:spawn",
+            // The shared broker's admission and preparation entry points.
+            "src/agent_supervisor.rs:admit_launch",
+            "src/agent_supervisor.rs:prepare_local_launch",
+            // Local Mavi threads (Claude, Codex, ACP).
+            "src/mavi/mod.rs:start",
+            // Direct Codex app-server launches (when not pre-admitted by Mavi).
+            "src/remote/codex_app_server.rs:spawn",
             // The PTY of an agent CLI: the app's side of every spawn, whichever
             // backend holds the PTY, because the governor's "Admit anyway"
             // override lives in the app (docs/TERMINAL_HOST.md, row 9).
             "src/terminal/mod.rs:spawn_at_with_isolation",
-            // The helper, and its two launch steps: before the checkout
-            // probes, and before the capacity check and worktree build.
+            // The workbench helper and its two launch steps: before checkout
+            // probes, and before capacity check and worktree build.
             "src/workbench/terminal_launch.rs:admit_launch",
             "src/workbench/terminal_launch.rs:ensure_room",
             "src/workbench/terminal_launch.rs:prepare_in",
@@ -121,7 +138,7 @@ fn shed_is_read_only_by_the_spawn_gate() {
 
 #[test]
 fn the_never_gated_verbs_hold_no_admit_call() {
-    for site in call_sites(&["sysload::admit(", "admit_launch("]) {
+    for site in call_sites(&["sysload::admit(", "admit_launch(", "prepare_local_launch("]) {
         let function = site.rsplit(':').next().unwrap();
         for verb in [
             "stop",

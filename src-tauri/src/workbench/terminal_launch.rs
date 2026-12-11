@@ -654,9 +654,9 @@ pub(super) fn admit_launch(
     site: crate::sysload::Site,
     repo_path: &str,
 ) -> Result<(), WorkbenchError> {
-    crate::sysload::admit(site, repo_path)
+    crate::agent_supervisor::admit_launch(site, repo_path)
         .map(|_| ())
-        .map_err(|refused| WorkbenchError::new(crate::sysload::REFUSAL_CODE, refused.message()))
+        .map_err(|err| WorkbenchError::new(crate::sysload::REFUSAL_CODE, err.into_message()))
 }
 
 fn prepare_in(

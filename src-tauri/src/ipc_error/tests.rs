@@ -112,6 +112,37 @@ fn produced(kind: IpcErrorKind) -> IpcError {
             );
             run_command(|| Err::<(), _>(refused)).expect_err("the body failed")
         }
+        IpcErrorKind::HostPressure => {
+            let report = crate::sysload::GovernorReport {
+                verdict: crate::sysload::GovernorVerdict {
+                    admit: false,
+                    reason: crate::sysload::Reason::Pressure,
+                    binding: Some(crate::sysload::Binding::MemoryPressure),
+                    tier: crate::sysload::Tier::Severe,
+                    sensor: crate::sysload::SensorState::Fresh,
+                    age_ms: Some(0),
+                    shed: crate::sysload::Shed {
+                        background: true,
+                        reactive: true,
+                        cause: Some(crate::sysload::Binding::MemoryPressure),
+                    },
+                    message: "memory pressure critical".into(),
+                    warnings: Vec::new(),
+                },
+                exec_latency: None,
+                disk_fill: None,
+                refusing_for_s: None,
+                notice: false,
+                largest_foreign: None,
+                override_remaining_s: None,
+                advisory: None,
+            };
+            let refused =
+                crate::sysload::admit_on(crate::sysload::Site::AgentSpawn, &report).unwrap_err();
+            let err = crate::agent_supervisor::host_pressure_error(&refused);
+            assert_eq!(err.message(), message, "the committed message");
+            run_command(|| Err::<(), _>(err)).expect_err("the body failed")
+        }
         _ => written_as(kind, message),
     }
 }
@@ -148,7 +179,8 @@ fn the_kind_list_is_the_whole_enum() {
             | IpcErrorKind::AiEndpointUnconfirmed
             | IpcErrorKind::ReadCancelled
             | IpcErrorKind::SecretScanBlocked
-            | IpcErrorKind::EditorNotFound => {}
+            | IpcErrorKind::EditorNotFound
+            | IpcErrorKind::HostPressure => {}
         }
     }
     let mut names: Vec<String> = IpcErrorKind::ALL.into_iter().map(kind_name).collect();
