@@ -74,31 +74,12 @@ const MAX_EXPANDED_ARGS: usize = 65_536;
 /// whose target file is already Blake3-verified in `DirectManifest::deps`.
 const COMPILE_ONLY_OUT_DIR_SENTINEL: &str = "$GITPULSE_COMPILE_ONLY_OUT_DIR";
 
-/// Sentinel recorded in `DirectManifest::env_deps["CARGO_MANIFEST_DIR"]` ONLY when
-/// every proc-macro extern is on [`PURE_AST_PROC_MACRO_ALLOWLIST`] and a lexical token
-/// scan proves the crate's `.rs` files contain zero `CARGO_MANIFEST_DIR` literals and
-/// zero non-`OUT_DIR` `include*!` macros (`F14` / `OQ4`).
+/// Sentinel recorded in `DirectManifest::env_deps["CARGO_MANIFEST_DIR"]` when
+/// no proc-macro extern or `.d` dep-info artifact is in [`IMPURE_MACRO_FACADE_DENYLIST`],
+/// Stage 2 `.d` dep-info contains no unverified path reads inside `CARGO_MANIFEST_DIR`,
+/// and a lexical token scan proves the crate's `.rs` files contain zero
+/// `CARGO_MANIFEST_DIR` literals and zero non-`OUT_DIR` `include*!` macros (`F14` / `OQ4`).
 const COMPILE_ONLY_MANIFEST_DIR_SENTINEL: &str = "$GITPULSE_COMPILE_ONLY_MANIFEST_DIR";
-
-/// Strict allowlist of pure-AST proc-macro crates proven not to read files relative to
-/// `std::env::var("CARGO_MANIFEST_DIR")` behind `rustc`'s `.d` dep-info tracker.
-const PURE_AST_PROC_MACRO_ALLOWLIST: &[&str] = &[
-    "serde_derive",
-    "thiserror_impl",
-    "tokio_macros",
-    "async_trait",
-    "clap_derive",
-    "tracing_attributes",
-    "strum_macros",
-    "paste",
-    "bytemuck_derive",
-    "zerocopy_derive",
-    "derive_more",
-    "derive_more_impl",
-    "num_derive",
-    "pin_project_internal",
-    "futures_macro",
-];
 
 /// Facade crates whose re-exported proc-macros read filesystem state relative to
 /// `CARGO_MANIFEST_DIR` (e.g., `.sqlx/`, `tauri.conf.json`, embedded asset trees)
@@ -193,6 +174,8 @@ struct RecordedArtifact {
     file_name: String,
     blob_blake3: String,
     size_bytes: u64,
+    #[serde(default)]
+    executable: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -966,28 +949,24 @@ fn resolve_bare_extern_candidates(crate_name: &str, dep_search_dirs: &[PathBuf])
     matches
 }
 
-fn is_allowed_pure_proc_macro(crate_name: &str, path: &Path) -> bool {
+fn is_not_denylisted_proc_macro(crate_name: &str, path: &Path) -> bool {
     let norm = crate_name.replace('-', "_");
     if IMPURE_MACRO_FACADE_DENYLIST.contains(&norm.as_str()) {
         return false;
     }
-    if !PURE_AST_PROC_MACRO_ALLOWLIST.contains(&norm.as_str()) {
-        return false;
-    }
     if let Some(stem) = extract_crate_stem_from_artifact(path) {
-        if IMPURE_MACRO_FACADE_DENYLIST.contains(&stem.as_str())
-            || !PURE_AST_PROC_MACRO_ALLOWLIST.contains(&stem.as_str())
-        {
+        if IMPURE_MACRO_FACADE_DENYLIST.contains(&stem.as_str()) {
             return false;
         }
     }
     true
 }
 
-/// True ONLY when every proc-macro dynamic library (`--extern` or bare `--extern`) is on
-/// [`PURE_AST_PROC_MACRO_ALLOWLIST`] and no known impure macro facade (`sqlx`, `tauri`,
-/// `include_dir`, `rust_embed`, ...) is linked.
-fn has_only_pure_ast_proc_macros(inv: &CacheableInvocation) -> bool {
+/// True when no `--extern` or bare `--extern` crate or proc-macro dynamic library
+/// belongs to [`IMPURE_MACRO_FACADE_DENYLIST`]. Non-denylisted proc-macros default to
+/// normalized `CARGO_MANIFEST_DIR` keying and remain protected by Stage 2 `.d` dep-info
+/// and `# env-dep:` verification.
+fn has_no_denylisted_proc_macros(inv: &CacheableInvocation) -> bool {
     for (raw_name, path) in &inv.extern_files {
         let crate_name = normalize_extern_crate_name(raw_name).replace('-', "_");
         if IMPURE_MACRO_FACADE_DENYLIST.contains(&crate_name.as_str()) {
@@ -999,7 +978,7 @@ fn has_only_pure_ast_proc_macros(inv: &CacheableInvocation) -> bool {
             }
         }
         let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
-        if is_proc_macro_dylib_ext(ext) && !is_allowed_pure_proc_macro(&crate_name, path) {
+        if is_proc_macro_dylib_ext(ext) && !is_not_denylisted_proc_macro(&crate_name, path) {
             return false;
         }
     }
@@ -1020,7 +999,7 @@ fn has_only_pure_ast_proc_macros(inv: &CacheableInvocation) -> bool {
         }
         for cand in &candidates {
             let ext = cand.extension().and_then(|s| s.to_str()).unwrap_or("");
-            if is_proc_macro_dylib_ext(ext) && !is_allowed_pure_proc_macro(&crate_name, cand) {
+            if is_proc_macro_dylib_ext(ext) && !is_not_denylisted_proc_macro(&crate_name, cand) {
                 return false;
             }
         }
@@ -1151,6 +1130,7 @@ fn classify_rustc_args(raw_args: &[String], cwd: &Path) -> Classification {
     if args.is_empty() {
         return Classification::Probe;
     }
+    let mut is_test = false;
     for arg in args {
         if arg == "-vV"
             || arg == "-V"
@@ -1160,8 +1140,11 @@ fn classify_rustc_args(raw_args: &[String], cwd: &Path) -> Classification {
         {
             return Classification::Probe;
         }
-        if arg == "--test" || arg == "-" {
+        if arg == "-" {
             return Classification::Passthrough;
+        }
+        if arg == "--test" {
+            is_test = true;
         }
     }
 
@@ -1177,6 +1160,7 @@ fn classify_rustc_args(raw_args: &[String], cwd: &Path) -> Classification {
     let mut normalized_flags: Vec<String> = Vec::new();
     let mut native_libs: Vec<NativeLib> = Vec::new();
     let mut native_search_dirs: Vec<PathBuf> = Vec::new();
+    let mut has_unverified_link_arg_file = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -1331,6 +1315,9 @@ fn classify_rustc_args(raw_args: &[String], cwd: &Path) -> Classification {
             if is_uncacheable_codegen_flag(val) {
                 return Classification::Passthrough;
             }
+            if has_unverified_link_input_flag(val, cwd) {
+                has_unverified_link_arg_file = true;
+            }
             if let Some(ef) = val.strip_prefix("extra-filename=") {
                 extra_filename = ef.to_string();
             }
@@ -1343,6 +1330,9 @@ fn classify_rustc_args(raw_args: &[String], cwd: &Path) -> Classification {
             if !val.is_empty() {
                 if is_uncacheable_codegen_flag(val) {
                     return Classification::Passthrough;
+                }
+                if has_unverified_link_input_flag(val, cwd) {
+                    has_unverified_link_arg_file = true;
                 }
                 if let Some(ef) = val.strip_prefix("extra-filename=") {
                     extra_filename = ef.to_string();
@@ -1395,9 +1385,8 @@ fn classify_rustc_args(raw_args: &[String], cwd: &Path) -> Classification {
     let Some(crate_name) = crate_name else {
         return Classification::Passthrough;
     };
-    if crate_name == "build_script_build" {
-        return Classification::Passthrough;
-    }
+    let is_build_script = crate_name == "build_script_build";
+    let is_hermetic_exe = is_build_script || is_test;
     let Some(out_dir) = out_dir else {
         return Classification::Passthrough;
     };
@@ -1405,15 +1394,31 @@ fn classify_rustc_args(raw_args: &[String], cwd: &Path) -> Classification {
         return Classification::Passthrough;
     };
 
-    if crate_types.is_empty() {
-        return Classification::Passthrough;
-    }
-    for ct in &crate_types {
-        if !matches!(
-            ct.as_str(),
-            "lib" | "rlib" | "proc-macro" | "dylib" | "cdylib" | "staticlib"
-        ) {
+    if is_hermetic_exe {
+        // Hermetic `build_script_build` and `--test` compilations require verifiable
+        // `.d` dep-info and verifiable link inputs (no untracked file paths in `-C link-arg`).
+        if !emits.iter().any(|e| e == "dep-info") || has_unverified_link_arg_file {
             return Classification::Passthrough;
+        }
+        for ct in &crate_types {
+            if !matches!(
+                ct.as_str(),
+                "bin" | "lib" | "rlib" | "proc-macro" | "dylib" | "cdylib" | "staticlib"
+            ) {
+                return Classification::Passthrough;
+            }
+        }
+    } else {
+        if crate_types.is_empty() {
+            return Classification::Passthrough;
+        }
+        for ct in &crate_types {
+            if !matches!(
+                ct.as_str(),
+                "lib" | "rlib" | "proc-macro" | "dylib" | "cdylib" | "staticlib"
+            ) {
+                return Classification::Passthrough;
+            }
         }
     }
 
@@ -1447,6 +1452,52 @@ fn is_uncacheable_codegen_flag(val: &str) -> bool {
         || val.starts_with("profile-generate")
         || val.starts_with("profile-use")
         || val.starts_with("instrument-coverage")
+}
+
+/// Returns true when a `-C link-arg=` / `-C link-args=` flag references an untracked
+/// linker input file (object, archive, linker script, response file, etc.) whose contents
+/// are not verified by `.d` dep-info or `-l` native library hashing.
+fn has_unverified_link_input_flag(val: &str, cwd: &Path) -> bool {
+    let raw_args: Vec<&str> = if let Some(arg) = val.strip_prefix("link-arg=") {
+        vec![arg]
+    } else if let Some(args) = val.strip_prefix("link-args=") {
+        args.split_whitespace().collect()
+    } else {
+        return false;
+    };
+    for token in raw_args {
+        let candidate = token
+            .strip_prefix("-Wl,")
+            .unwrap_or(token)
+            .split(',')
+            .next_back()
+            .unwrap_or(token);
+        let path_part = candidate
+            .strip_prefix("-T")
+            .or_else(|| candidate.strip_prefix("--script="))
+            .or_else(|| candidate.strip_prefix("--version-script="))
+            .or_else(|| candidate.strip_prefix("@"))
+            .unwrap_or(candidate);
+        if path_part.is_empty() || path_part.starts_with('-') {
+            continue;
+        }
+        let p = Path::new(path_part);
+        if matches!(
+            p.extension().and_then(|e| e.to_str()),
+            Some("o" | "obj" | "a" | "lib" | "ld" | "lds" | "def" | "res" | "exp" | "map")
+        ) {
+            return true;
+        }
+        let abs = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            cwd.join(p)
+        };
+        if abs.is_file() {
+            return true;
+        }
+    }
+    false
 }
 
 fn normalize_manifest_dir_for_stage1(
@@ -1571,7 +1622,7 @@ fn compute_stage1_direct_key(
         material.extend_from_slice(line.as_bytes());
     }
 
-    let pure_proc_macros = has_only_pure_ast_proc_macros(inv)
+    let normalize_manifest_dir = has_no_denylisted_proc_macros(inv)
         && is_stage1_manifest_dir_safe(&inv.input_rs, cargo_manifest_dir);
 
     // Hash Cargo package/cfg/feature/rustflags environment variables deterministically.
@@ -1593,7 +1644,7 @@ fn compute_stage1_direct_key(
         })
         .collect();
     if let Some(mdir) = cargo_manifest_dir {
-        let keyed_mdir = if pure_proc_macros {
+        let keyed_mdir = if normalize_manifest_dir {
             normalize_manifest_dir_for_stage1(mdir, worktree_root_canon, worktree_root_raw)
         } else {
             mdir.to_string()
@@ -2319,7 +2370,7 @@ fn is_stage1_manifest_dir_safe(input_rs: &Path, cargo_manifest_dir: Option<&str>
     true
 }
 
-fn dep_info_proc_macros_all_pure(dep_files: &[String]) -> bool {
+fn dep_info_has_no_denylisted_proc_macros(dep_files: &[String]) -> bool {
     for raw in dep_files {
         let p = Path::new(raw);
         let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
@@ -2329,8 +2380,34 @@ fn dep_info_proc_macros_all_pure(dep_files: &[String]) -> bool {
         let Some(stem) = extract_crate_stem_from_artifact(p) else {
             return false;
         };
-        if !is_allowed_pure_proc_macro(&stem, p) {
+        if !is_not_denylisted_proc_macro(&stem, p) {
             return false;
+        }
+    }
+    true
+}
+
+/// Ensures Stage 2 `.d` dep-info contains no unverified `ExternalAbs` path reads inside
+/// `cargo_manifest_dir` (which would verify against the original worktree rather than
+/// the consuming worktree if `CARGO_MANIFEST_DIR` were normalized).
+fn is_dep_info_manifest_dir_verifiable(
+    deps: &[RecordedDepFile],
+    cargo_manifest_dir: &str,
+    worktree_root_canon: Option<&Path>,
+) -> bool {
+    let mpath = Path::new(cargo_manifest_dir);
+    let mcanon = fs::canonicalize(mpath).unwrap_or_else(|_| mpath.to_path_buf());
+    for dep in deps {
+        if let DepPathScope::ExternalAbs(abs) = &dep.scope {
+            let ap = Path::new(abs);
+            if ap.starts_with(&mcanon) || ap.starts_with(mpath) {
+                return false;
+            }
+            if let Some(wt) = worktree_root_canon {
+                if ap.starts_with(wt) {
+                    return false;
+                }
+            }
         }
     }
     true
@@ -2602,6 +2679,7 @@ fn collect_emitted_artifacts(
     stderr_bytes: &[u8],
 ) -> Result<CollectedOutputs, String> {
     let expected_dep = format!("{crate_name}{extra_filename}.d");
+    let exact_plain = format!("{crate_name}{extra_filename}");
     let prefix_plain = format!("{crate_name}{extra_filename}.");
     let prefix_lib = format!("lib{crate_name}{extra_filename}.");
     let canon_out_dir = fs::canonicalize(out_dir).ok();
@@ -2656,7 +2734,9 @@ fn collect_emitted_artifacts(
             dep_file = Some((fname.to_string(), path));
             continue;
         }
-        if (fname.starts_with(&prefix_plain) || fname.starts_with(&prefix_lib))
+        if (fname == exact_plain
+            || fname.starts_with(&prefix_plain)
+            || fname.starts_with(&prefix_lib))
             && !fname.ends_with(".d")
         {
             let meta = entry.metadata().map_err(|e| e.to_string())?;
@@ -2974,7 +3054,22 @@ fn try_restore_cached_outputs(
         }
         let dst = current_out_dir.join(&art.file_name);
         match stage_verified_blob(&bp, &dst, &art.blob_blake3, art.size_bytes) {
-            Ok(st) => staged.push(st),
+            Ok(st) => {
+                #[cfg(unix)]
+                if art.executable {
+                    use std::os::unix::fs::PermissionsExt;
+                    if let Ok(meta) = fs::metadata(&st.tmp) {
+                        let mode = meta.permissions().mode();
+                        if (mode & 0o111) == 0 {
+                            let _ = fs::set_permissions(
+                                &st.tmp,
+                                fs::Permissions::from_mode(mode | 0o755),
+                            );
+                        }
+                    }
+                }
+                staged.push(st);
+            }
             Err(e) => {
                 discard(&staged);
                 return Err(e);
@@ -3131,12 +3226,14 @@ fn store_successful_compile(
         );
     }
 
-    let pure_proc_macros =
-        has_only_pure_ast_proc_macros(inv) && dep_info_proc_macros_all_pure(&parsed.files);
+    let proc_macros_ok =
+        has_no_denylisted_proc_macros(inv) && dep_info_has_no_denylisted_proc_macros(&parsed.files);
     if let Some(mdir) = cargo_manifest_dir {
-        if !pure_proc_macros {
-            // Impure or unknown proc-macros may read `CARGO_MANIFEST_DIR` without emitting
-            // `# env-dep:CARGO_MANIFEST_DIR` in `.d`; pin the raw directory in Stage 2 too.
+        let dep_info_verifiable =
+            is_dep_info_manifest_dir_verifiable(&deps, mdir, worktree_root_canon);
+        if !proc_macros_ok || !dep_info_verifiable {
+            // Denylisted impure proc-macros or unverified path reads in `.d` dep-info
+            // must pin the raw `CARGO_MANIFEST_DIR` in Stage 2 so stale artifacts are never served.
             parsed
                 .env_deps
                 .insert("CARGO_MANIFEST_DIR".to_string(), Some(mdir.to_string()));
@@ -3154,6 +3251,15 @@ fn store_successful_compile(
     let mut recorded_artifacts = Vec::with_capacity(emitted.len());
     let mut new_blob_bytes = 0u64;
     for (file_name, path) in emitted {
+        #[cfg(unix)]
+        let executable = {
+            use std::os::unix::fs::PermissionsExt;
+            fs::metadata(&path)
+                .map(|m| (m.permissions().mode() & 0o111) != 0)
+                .unwrap_or(false)
+        };
+        #[cfg(not(unix))]
+        let executable = false;
         let (blob_blake3, size_bytes, newly_stored) = store_blob_from(&path, cache_dir)?;
         if newly_stored {
             new_blob_bytes += size_bytes;
@@ -3162,6 +3268,7 @@ fn store_successful_compile(
             file_name,
             blob_blake3,
             size_bytes,
+            executable,
         });
     }
 
@@ -3528,8 +3635,8 @@ mod tests {
 
         let inv_a = mk_inv(&wt_a);
         let inv_b = mk_inv(&wt_b);
-        assert!(has_only_pure_ast_proc_macros(&inv_a));
-        assert!(has_only_pure_ast_proc_macros(&inv_b));
+        assert!(has_no_denylisted_proc_macros(&inv_a));
+        assert!(has_no_denylisted_proc_macros(&inv_b));
 
         let mdir_a = wt_a.join("crates/demo").to_string_lossy().into_owned();
         let mdir_b = wt_b.join("crates/demo").to_string_lossy().into_owned();
@@ -3616,7 +3723,7 @@ mod tests {
     }
 
     #[test]
-    fn impure_or_unknown_proc_macros_isolate_stage1_and_stage2_across_worktrees() {
+    fn impure_denylisted_proc_macros_isolate_while_non_denylisted_normalize_across_worktrees() {
         let tmp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
         let wt_a = root.join("wt-a");
@@ -3630,11 +3737,33 @@ mod tests {
 
         let sqlx_dylib = deps.join("libsqlx_macros-deadbeef.dylib");
         let tauri_rlib = deps.join("libtauri-cafebabe.rlib");
-        let custom_dylib = deps.join("libcustom_embed-11223344.dylib");
+        let rust_embed_dylib = deps.join("librust_embed_impl-55667788.dylib");
+        let custom_dylib = deps.join("libcustom_derive-11223344.dylib");
         fs::write(&sqlx_dylib, b"sqlx-macro").unwrap();
         fs::write(&tauri_rlib, b"tauri-facade").unwrap();
-        fs::write(&custom_dylib, b"custom-macro").unwrap();
+        fs::write(&rust_embed_dylib, b"rust-embed-macro").unwrap();
+        fs::write(&custom_dylib, b"custom-derive-macro").unwrap();
 
+        let mk_inv = |wt: &Path, extern_spec: &str| {
+            let args = vec![
+                "--crate-name".to_string(),
+                "app_lib".to_string(),
+                "--crate-type".to_string(),
+                "rlib".to_string(),
+                "--emit=dep-info,link".to_string(),
+                "--out-dir".to_string(),
+                wt.join("target/debug/deps").to_string_lossy().into_owned(),
+                "--extern".to_string(),
+                extern_spec.to_string(),
+                "src/lib.rs".to_string(),
+            ];
+            match classify_rustc_args(&args, wt) {
+                Classification::Cacheable(c) => *c,
+                other => panic!("expected Cacheable, got {other:?}"),
+            }
+        };
+
+        // Denylisted impure proc-macro facades MUST isolate Stage 1 across worktrees (zero false hits).
         for (label, extern_spec) in [
             (
                 "sqlx_macros",
@@ -3642,33 +3771,15 @@ mod tests {
             ),
             ("tauri_facade", format!("tauri={}", tauri_rlib.display())),
             (
-                "unknown_dylib",
-                format!("custom_embed={}", custom_dylib.display()),
+                "rust_embed_impl",
+                format!("rust_embed_impl={}", rust_embed_dylib.display()),
             ),
         ] {
-            let mk_inv = |wt: &Path| {
-                let args = vec![
-                    "--crate-name".to_string(),
-                    "app_lib".to_string(),
-                    "--crate-type".to_string(),
-                    "rlib".to_string(),
-                    "--emit=dep-info,link".to_string(),
-                    "--out-dir".to_string(),
-                    wt.join("target/debug/deps").to_string_lossy().into_owned(),
-                    "--extern".to_string(),
-                    extern_spec.clone(),
-                    "src/lib.rs".to_string(),
-                ];
-                match classify_rustc_args(&args, wt) {
-                    Classification::Cacheable(c) => *c,
-                    other => panic!("{label}: expected Cacheable, got {other:?}"),
-                }
-            };
-            let inv_a = mk_inv(&wt_a);
-            let inv_b = mk_inv(&wt_b);
+            let inv_a = mk_inv(&wt_a, &extern_spec);
+            let inv_b = mk_inv(&wt_b, &extern_spec);
             assert!(
-                !has_only_pure_ast_proc_macros(&inv_a),
-                "{label}: must NOT be classified as pure-AST proc-macro"
+                !has_no_denylisted_proc_macros(&inv_a),
+                "{label}: must be rejected by IMPURE_MACRO_FACADE_DENYLIST"
             );
 
             let key_a = compute_stage1_direct_key(
@@ -3689,13 +3800,128 @@ mod tests {
             .unwrap();
             assert_ne!(
                 key_a, key_b,
-                "{label}: impure/unknown proc-macro must pin raw CARGO_MANIFEST_DIR in Stage 1"
+                "{label}: denylisted impure proc-macro must pin raw CARGO_MANIFEST_DIR in Stage 1"
             );
         }
 
-        assert!(!dep_info_proc_macros_all_pure(&[custom_dylib
+        assert!(!dep_info_has_no_denylisted_proc_macros(&[sqlx_dylib
             .to_string_lossy()
             .into_owned()]));
+
+        // Non-denylisted proc-macros outside the old 15-crate allowlist MUST share Stage 1 keys
+        // across worktrees by default, and still invalidate when the proc-macro dylib changes.
+        let custom_spec = format!("custom_derive={}", custom_dylib.display());
+        let inv_a = mk_inv(&wt_a, &custom_spec);
+        let inv_b = mk_inv(&wt_b, &custom_spec);
+        assert!(has_no_denylisted_proc_macros(&inv_a));
+        assert!(dep_info_has_no_denylisted_proc_macros(&[custom_dylib
+            .to_string_lossy()
+            .into_owned()]));
+        let key_a = compute_stage1_direct_key(
+            "rustc-vv",
+            &inv_a,
+            Some(&wt_a),
+            Some(&wt_a),
+            Some(wt_a.to_str().unwrap()),
+        )
+        .unwrap();
+        let key_b = compute_stage1_direct_key(
+            "rustc-vv",
+            &inv_b,
+            Some(&wt_b),
+            Some(&wt_b),
+            Some(wt_b.to_str().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(
+            key_a, key_b,
+            "non-denylisted proc-macro should share normalized CARGO_MANIFEST_DIR across worktrees"
+        );
+
+        // Stage 2 rejects normalization if `.d` recorded an ExternalAbs path inside CARGO_MANIFEST_DIR.
+        let unverified_dep = RecordedDepFile {
+            scope: DepPathScope::ExternalAbs(
+                wt_a.join("assets/schema.sql")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            blake3: "deadbeef".to_string(),
+        };
+        assert!(!is_dep_info_manifest_dir_verifiable(
+            &[unverified_dep],
+            wt_a.to_str().unwrap(),
+            Some(&wt_a),
+        ));
+    }
+
+    #[test]
+    fn classify_rustc_args_caches_hermetic_build_script_and_test_compilations() {
+        let cwd = Path::new("/tmp/ws");
+
+        // Hermetic `build_script_build` with `--emit=dep-info,link` is cacheable.
+        match classify_rustc_args(
+            &[
+                "--crate-name".to_string(),
+                "build_script_build".to_string(),
+                "--crate-type".to_string(),
+                "bin".to_string(),
+                "--emit=dep-info,link".to_string(),
+                "-C".to_string(),
+                "extra-filename=-abcd".to_string(),
+                "--out-dir".to_string(),
+                "/tmp/out".to_string(),
+                "build.rs".to_string(),
+            ],
+            cwd,
+        ) {
+            Classification::Cacheable(c) => {
+                assert_eq!(c.crate_name, "build_script_build");
+                assert_eq!(c.extra_filename, "-abcd");
+            }
+            other => panic!("expected hermetic build_script_build to be Cacheable, got {other:?}"),
+        }
+
+        // Hermetic `--test` with `--emit=dep-info,link` (and no `--crate-type`) is cacheable.
+        match classify_rustc_args(
+            &[
+                "--crate-name".to_string(),
+                "my_crate".to_string(),
+                "--test".to_string(),
+                "--emit=dep-info,link".to_string(),
+                "-C".to_string(),
+                "extra-filename=-ef01".to_string(),
+                "--out-dir".to_string(),
+                "/tmp/out".to_string(),
+                "src/lib.rs".to_string(),
+            ],
+            cwd,
+        ) {
+            Classification::Cacheable(c) => {
+                assert_eq!(c.crate_name, "my_crate");
+                assert!(c.normalized_flags.iter().any(|f| f == "--test"));
+            }
+            other => panic!("expected hermetic --test to be Cacheable, got {other:?}"),
+        }
+
+        // Unverified linker input file in `-C link-arg=` keeps `build_script_build` / `--test` passthrough.
+        assert!(matches!(
+            classify_rustc_args(
+                &[
+                    "--crate-name".to_string(),
+                    "build_script_build".to_string(),
+                    "--crate-type".to_string(),
+                    "bin".to_string(),
+                    "--emit=dep-info,link".to_string(),
+                    "-C".to_string(),
+                    "link-arg=-Tcustom.ld".to_string(),
+                    "--out-dir".to_string(),
+                    "/tmp/out".to_string(),
+                    "build.rs".to_string(),
+                ],
+                cwd,
+            ),
+            Classification::Passthrough
+        ));
     }
 
     #[test]
@@ -3766,7 +3992,7 @@ mod tests {
             let inv_a = mk_inv(&wt_a);
             let inv_b = mk_inv(&wt_b);
             assert!(
-                has_only_pure_ast_proc_macros(&inv_a),
+                has_no_denylisted_proc_macros(&inv_a),
                 "{label}: crate has zero proc-macros"
             );
 

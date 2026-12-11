@@ -69,6 +69,10 @@ pub(super) struct Provisioned {
     pub branch: String,
     /// False when a retry found the worktree this attempt already made.
     created: bool,
+    /// Opt-in `waylode-rustc` CAS fallback activated when the anchor `target/`
+    /// was locked by an active build during provisioning.
+    #[allow(dead_code)]
+    pub rustc_fallback: Option<crate::engine::cow_clone::RustcCacheFallback>,
 }
 
 fn refused(message: impl Into<String>) -> WorkbenchError {
@@ -207,6 +211,7 @@ fn provision_with(
             path: path_text.clone(),
             branch: branch.clone(),
             created: false,
+            rustc_fallback: None,
         };
         if accepted || setup_complete(&path) {
             return Ok(found);
@@ -255,11 +260,18 @@ fn provision_with(
         crate::engine::worktree::DevmapMode::Stacked,
     )
     .map_err(|e| refused(e.into_message()))?;
+    let rustc_fallback = created.rustc_fallback.clone().or_else(|| {
+        crate::engine::cow_clone::activate_rustc_fallback_if_locked(
+            Path::new(&path_text),
+            created.cargo_target_locked,
+        )
+    });
     let provisioned = Provisioned {
         source: selected.into(),
         path: path_text,
         branch,
         created: true,
+        rustc_fallback: rustc_fallback.clone(),
     };
     // Caches only save a rebuild; the agent can work without them, so a
     // skipped or failed copy is advice for the launch surfaces, never a
@@ -278,6 +290,15 @@ fn provision_with(
         advised.push(crate::sysload::Advisory::DiskUnknown);
     }
     let advisory = crate::sysload::Advisory::of(advised);
+    if let Some(fallback) = &rustc_fallback {
+        log::info!(
+            target: "workbench",
+            "agent worktree {}: anchor target/ locked; activated waylode-rustc fallback ({}, cache: {})",
+            provisioned.path,
+            fallback.rustc_wrapper,
+            fallback.build_cache_dir
+        );
+    }
     if let Some(cache) = &created.cache_error {
         log::warn!(target: "workbench", "agent worktree {} has no copied build caches: {cache}", provisioned.path);
     }

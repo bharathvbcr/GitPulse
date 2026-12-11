@@ -727,13 +727,14 @@ fn build_caches_build_rs_include_out_dir_and_proc_macro_while_invalidating_runti
         ],
     );
     assert_eq!(build_b["ok"], true);
-    // BOTH `shared_codegen` (build.rs + include!(concat!(env!("OUT_DIR"), ...))) AND
-    // `shared_macro` (proc-macro) must hit Stage 1+2 across worktrees (`delta_hits == 2`),
-    // while ONLY `runtime_outdir` (which embeds `env!("OUT_DIR")` at runtime!) invalidates Stage 2 (`== 1`).
+    // `shared_codegen` (build.rs + include!(concat!(env!("OUT_DIR"), ...))),
+    // `shared_macro` (proc-macro), and both hermetic `build_script_build` binaries
+    // must hit Stage 1+2 across worktrees (`delta_hits == 4`), while ONLY
+    // `runtime_outdir` (which embeds `env!("OUT_DIR")` at runtime!) invalidates Stage 2 (`== 1`).
     assert_eq!(
         build_b["delta_hits"].as_u64(),
-        Some(2),
-        "expected both shared_codegen (OUT_DIR include!) and shared_macro (proc-macro) to hit cache: {build_b}"
+        Some(4),
+        "expected shared_codegen, shared_macro, and both build_script_build binaries to hit cache: {build_b}"
     );
     assert_eq!(
         build_b["delta_stage2_invalidations"].as_u64(),
@@ -961,5 +962,193 @@ fn gitpulse_rustc_expands_response_files_and_claim_cli_isolates_caller_conflicts
         claim_c["claim_conflicts"].as_array().unwrap().len(),
         0,
         "lane-c claimed disjoint file and must not receive unrelated lane-a/lane-b conflicts: {claim_c}"
+    );
+}
+
+#[test]
+fn locked_anchor_target_activates_clean_rustc_fallback_without_dirtying_git_status() {
+    let tmp = tempfile::tempdir().unwrap();
+    let anchor = tmp.path().join("anchor");
+    let wt = tmp.path().join("lane-locked");
+    fs::create_dir_all(anchor.join("target/debug/deps")).unwrap();
+    git(&anchor, &["init", "-q", "-b", "main"]);
+    git(&anchor, &["config", "user.email", "test@gitpulse.local"]);
+    git(&anchor, &["config", "user.name", "GitPulse Test"]);
+    fs::write(anchor.join(".gitignore"), "/target\n").unwrap();
+    fs::write(anchor.join("README.md"), "anchor\n").unwrap();
+    git(&anchor, &["add", "."]);
+    git(&anchor, &["commit", "-q", "-m", "init"]);
+    git(
+        &anchor,
+        &["worktree", "add", "-b", "lane-locked", wt.to_str().unwrap()],
+    );
+
+    let lock_path = anchor.join("target/debug/.cargo-lock");
+    fs::write(&lock_path, "").unwrap();
+    fs::write(anchor.join("target/debug/deps/libdemo-1234.rlib"), b"rlib").unwrap();
+
+    // Hold an exclusive lock on `.cargo-lock` to simulate an active anchor build.
+    let exclusive = fs::File::open(&lock_path).unwrap();
+    exclusive.lock().unwrap();
+    let report = waylode_lib::engine::cow_clone::clone_ignored_caches(
+        &anchor,
+        &wt,
+        &waylode_lib::engine::cow_clone::CacheSelection::default(),
+    )
+    .expect("clone_ignored_caches returns report");
+    exclusive.unlock().unwrap();
+
+    assert!(
+        report.cargo_target_locked,
+        "exclusive lock must set cargo_target_locked: {report:?}"
+    );
+    assert!(!wt.join("target").exists());
+
+    // Activate fallback using the real built `waylode-rustc` binary.
+    let wrapper = rustc_wrapper_bin();
+    let prev = std::env::var_os("WAYLODE_RUSTC_BIN");
+    unsafe { std::env::set_var("WAYLODE_RUSTC_BIN", &wrapper) };
+    let no_fb = waylode_lib::engine::cow_clone::activate_rustc_fallback_if_locked(&wt, false);
+    let fb = waylode_lib::engine::cow_clone::activate_rustc_fallback_if_locked(
+        &wt,
+        report.cargo_target_locked,
+    );
+    match prev {
+        Some(v) => unsafe { std::env::set_var("WAYLODE_RUSTC_BIN", v) },
+        None => unsafe { std::env::remove_var("WAYLODE_RUSTC_BIN") },
+    }
+
+    assert!(no_fb.is_none(), "healthy lane must never activate fallback");
+    let fb = fb.expect("locked anchor must activate waylode-rustc fallback");
+    assert_eq!(fb.rustc_wrapper, wrapper);
+    assert!(
+        fb.build_cache_dir.ends_with("gitpulse/build-cache")
+            || fb.build_cache_dir.ends_with(r"gitpulse\build-cache"),
+        "unexpected cache dir: {}",
+        fb.build_cache_dir
+    );
+    assert!(Path::new(fb.config_path.as_deref().unwrap()).is_file());
+
+    // Fallback config lives inside `<git-dir>`, so `git status` must stay clean.
+    let status = Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(&wt)
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    assert!(
+        status.stdout.is_empty(),
+        "fallback dirtied git status: {}",
+        String::from_utf8_lossy(&status.stdout)
+    );
+}
+
+#[test]
+fn hermetic_test_binary_caches_and_executes_across_worktrees() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let anchor = tmp.path().join("anchor");
+    let wt_b = tmp.path().join("wt-b");
+    fs::create_dir_all(anchor.join("src")).unwrap();
+
+    fs::write(
+        anchor.join("Cargo.toml"),
+        r#"[package]
+name = "hermetic_test_demo"
+version = "0.1.0"
+edition = "2021"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        anchor.join("src/lib.rs"),
+        r#"pub fn add(a: i32, b: i32) -> i32 { a + b }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn adds_numbers() {
+        assert_eq!(add(20, 22), 42);
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(anchor.join(".gitignore"), "/target\n").unwrap();
+
+    git(&anchor, &["init", "-q", "-b", "main"]);
+    git(&anchor, &["config", "user.email", "test@gitpulse.local"]);
+    git(&anchor, &["config", "user.name", "GitPulse Test"]);
+    git(&anchor, &["add", "."]);
+    git(&anchor, &["commit", "-q", "-m", "init"]);
+    git(
+        &anchor,
+        &["worktree", "add", "-b", "lane-test", wt_b.to_str().unwrap()],
+    );
+    approve_in_isolated_home(&anchor, &home);
+
+    let wrapper_str = rustc_wrapper_bin();
+    let anchor_str = anchor.to_str().unwrap();
+    let wt_b_str = wt_b.to_str().unwrap();
+
+    // Prime CAS in anchor by compiling and running tests.
+    let prime = run_cli_json_ok(
+        &home,
+        &[
+            "build",
+            "--repo",
+            anchor_str,
+            "--worktree",
+            anchor_str,
+            "--rustc-wrapper",
+            wrapper_str,
+            "--json",
+            "--",
+            "test",
+            "--offline",
+        ],
+    );
+    assert_eq!(prime["ok"], true, "{prime}");
+    assert!(
+        prime["cache_counters"]["misses"].as_u64().unwrap_or(0) >= 1,
+        "expected prime run to store test binary: {prime}"
+    );
+
+    // Run tests in sibling worktree B with a fresh target/: `--test` binary must hit cache
+    // and execute cleanly with executable permissions preserved.
+    let run_b = run_cli_json_ok(
+        &home,
+        &[
+            "build",
+            "--repo",
+            anchor_str,
+            "--worktree",
+            wt_b_str,
+            "--rustc-wrapper",
+            wrapper_str,
+            "--json",
+            "--",
+            "test",
+            "--offline",
+        ],
+    );
+    assert_eq!(run_b["ok"], true, "{run_b}");
+    assert!(
+        run_b["delta_hits"].as_u64().unwrap_or(0) >= 1,
+        "expected --test binary to hit cache in sibling worktree: {run_b}"
+    );
+    assert_eq!(
+        run_b["cache_counters"]["restore_failures"].as_u64(),
+        Some(0),
+        "{run_b}"
+    );
+    assert!(
+        run_b["stdout"]
+            .as_str()
+            .unwrap_or("")
+            .contains("test tests::adds_numbers ... ok"),
+        "expected cached test binary to execute and pass: {run_b}"
     );
 }

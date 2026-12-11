@@ -162,6 +162,12 @@ pub struct CacheReport {
     /// A Cargo `target` was not cloned because the clone budget was reached:
     /// advice, not a failure, naming the count and the setting.
     pub clone_budget: Option<String>,
+    /// True when cloning the anchor's Cargo `target/` was skipped because an
+    /// active anchor build held an exclusive Cargo lock (`.cargo-lock`,
+    /// `.cargo-build-lock`, or `.cargo-artifact-lock`). Callers use this
+    /// structured signal to activate the opt-in `waylode-rustc` CAS fallback
+    /// without overriding healthy warm CoW clones.
+    pub cargo_target_locked: bool,
 }
 
 impl CacheReport {
@@ -201,6 +207,8 @@ enum CopyStop {
     BelowFloor {
         free: u64,
     },
+    /// The anchor's Cargo `target/` was locked by an active anchor build.
+    CargoTargetLocked(CommandError),
     Failed(CommandError),
 }
 
@@ -227,7 +235,7 @@ impl CopyStop {
                 "free space fell to {free} bytes during the copy, below the floor, so it was not copied"
             )
             .into(),
-            Self::Failed(error) => error,
+            Self::CargoTargetLocked(error) | Self::Failed(error) => error,
         }
     }
 
@@ -1491,6 +1499,7 @@ fn try_linux_ficlone(src: &Path, dst: &Path) -> Result<bool, ()> {
     const FICLONE: libc::c_ulong = 0x40049409;
 
     let src_file = OpenOptions::new().read(true).open(src).map_err(|_| ())?;
+    let perms = src_file.metadata().map_err(|_| ())?.permissions();
     let dst_file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1503,6 +1512,7 @@ fn try_linux_ficlone(src: &Path, dst: &Path) -> Result<bool, ()> {
     // its integer argument and writes no memory of ours.
     let res = unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd()) };
     if res == 0 {
+        let _ = dst_file.set_permissions(perms);
         Ok(true)
     } else {
         let _ = fs::remove_file(dst);
@@ -1564,22 +1574,24 @@ fn count_dir_stats(
 /// uses, so every one that exists is taken: a lock nobody holds costs nothing.
 const CARGO_LOCK_FILES: [&str; 3] = [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"];
 
-/// Takes, without waiting, every `<target>/<profile>/<lock>` of [`CARGO_LOCK_FILES`] the
-/// anchor has — the locks cargo holds for a whole build of that profile — so no
-/// anchor build writes the tree while it is cloned. Released when the files
-/// drop. A profile with no lock file has no build to wait for.
-fn hold_cargo_build_locks(target: &Path) -> Result<Vec<fs::File>, CommandError> {
-    let profiles =
-        fs::read_dir(target).map_err(|e| format!("Cannot read '{}': {e}", target.display()))?;
+/// Takes, without waiting, a shared reader lock on every `<target>/<profile>/<lock>` of
+/// [`CARGO_LOCK_FILES`] the anchor has — the locks cargo holds exclusively for a whole build
+/// of that profile — so concurrent worktree clones proceed in parallel while an active anchor
+/// build still returns `WouldBlock`. Released when the files drop. A profile with no lock file
+/// has no build to wait for.
+fn hold_cargo_build_locks(target: &Path) -> Result<Vec<fs::File>, CopyStop> {
+    let profiles = fs::read_dir(target)
+        .map_err(|e| CopyStop::from(format!("Cannot read '{}': {e}", target.display())))?;
     let mut held = Vec::new();
     for (index, profile) in profiles.enumerate() {
         if index >= MAX_TARGET_PROFILES {
-            return Err(format!(
+            return Err(CopyStop::from(format!(
                 "'{}' holds more than {MAX_TARGET_PROFILES} entries, so its build locks were not all checked",
                 target.display()
-            ).into());
+            )));
         }
-        let profile = profile.map_err(|e| format!("Cannot list '{}': {e}", target.display()))?;
+        let profile = profile
+            .map_err(|e| CopyStop::from(format!("Cannot list '{}': {e}", target.display())))?;
         for lock_name in CARGO_LOCK_FILES {
             let lock_path = profile.path().join(lock_name);
             let file = match fs::File::open(&lock_path) {
@@ -1587,19 +1599,29 @@ fn hold_cargo_build_locks(target: &Path) -> Result<Vec<fs::File>, CommandError> 
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 // A profile entry that is a file, not a directory.
                 Err(_) if !profile.path().is_dir() => continue,
-                Err(e) => return Err(format!("Cannot open '{}': {e}", lock_path.display()).into()),
+                Err(e) => {
+                    return Err(CopyStop::from(format!(
+                        "Cannot open '{}': {e}",
+                        lock_path.display()
+                    )))
+                }
             };
-            match file.try_lock() {
+            match file.try_lock_shared() {
                 Ok(()) => held.push(file),
                 Err(fs::TryLockError::WouldBlock) => {
-                    return Err(format!(
-                        "anchor build in progress ('{}' is locked)",
-                        lock_path.display()
-                    )
-                    .into())
+                    return Err(CopyStop::CargoTargetLocked(
+                        format!(
+                            "anchor build in progress ('{}' is locked)",
+                            lock_path.display()
+                        )
+                        .into(),
+                    ))
                 }
                 Err(fs::TryLockError::Error(e)) => {
-                    return Err(format!("Cannot lock '{}': {e}", lock_path.display()).into())
+                    return Err(CopyStop::from(format!(
+                        "Cannot lock '{}': {e}",
+                        lock_path.display()
+                    )))
                 }
             }
         }
@@ -2244,6 +2266,12 @@ pub fn clone_ignored_caches(
                 }
                 skipped.push(dir_name.clone());
             }
+            Err(CopyStop::CargoTargetLocked(error)) => {
+                report.cargo_target_locked = true;
+                report
+                    .failures
+                    .push(format!("{dir_name}: {}", error.into_message()));
+            }
             Err(stop) => report
                 .failures
                 .push(format!("{dir_name}: {}", stop.into_message())),
@@ -2290,11 +2318,24 @@ fn clone_cargo_target(
                 .to_string(),
         ));
     }
-    let _held = hold_cargo_build_locks(anchor_dir)
-        .map_err(|reason| reason.wrap(|reason| format!("skipped: {reason}")))?;
+    let held = hold_cargo_build_locks(anchor_dir).map_err(|stop| match stop {
+        CopyStop::CargoTargetLocked(reason) => {
+            CopyStop::CargoTargetLocked(reason.wrap(|reason| format!("skipped: {reason}")))
+        }
+        CopyStop::Failed(reason) => {
+            CopyStop::Failed(reason.wrap(|reason| format!("skipped: {reason}")))
+        }
+        other => other,
+    })?;
+    let held = std::cell::RefCell::new(Some(held));
     let mut pairs = vec![(from_target, to_target), (from_root, to_root)];
     pairs.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
-    let rewrite = |staging: &Path| rewrite_build_outputs(staging, &pairs);
+    let rewrite = |staging: &Path| {
+        // Release shared reader locks on the anchor immediately after `clone_tree`
+        // completes; rewriting build outputs and renaming touch only the staging tree.
+        drop(held.borrow_mut().take());
+        rewrite_build_outputs(staging, &pairs)
+    };
     copy_dir_staged(
         anchor_dir,
         worktree_dir,
@@ -2304,6 +2345,127 @@ fn clone_cargo_target(
             finish: Some(&rewrite),
         },
     )
+}
+
+/// Opt-in `waylode-rustc` CAS fallback configuration attached to a newly provisioned
+/// worktree only when `target/` CoW cloning was blocked by an active anchor build
+/// (`CacheReport::cargo_target_locked`) and `waylode-rustc` is installed.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RustcCacheFallback {
+    /// Absolute path to the resolved `waylode-rustc` companion binary.
+    pub rustc_wrapper: String,
+    /// Absolute path to the shared local CAS directory (`<git-common-dir>/gitpulse/build-cache`).
+    pub build_cache_dir: String,
+    /// Absolute path to the provisioned worktree root.
+    pub worktree_root: String,
+    /// Environment variables to configure `cargo` in this lane without modifying tracked files.
+    pub env: std::collections::BTreeMap<String, String>,
+    /// Path to the fallback manifest written in the worktree's private Git directory
+    /// (`<git-dir>/gitpulse-rustc-fallback.json`), keeping `git status` clean.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_path: Option<String>,
+}
+
+/// File name written inside a worktree's private Git directory (`<git-dir>`) when
+/// the `waylode-rustc` fallback is activated, so it never dirties `git status` and
+/// is automatically removed by `git worktree remove`.
+pub const RUSTC_FALLBACK_CONFIG_FILE: &str = "gitpulse-rustc-fallback.json";
+
+/// Locates the companion `waylode-rustc` binary via `WAYLODE_RUSTC_BIN` (or legacy
+/// `GITPULSE_RUSTC_BIN`), beside the running executable, under `~/.local/bin` or
+/// `~/.cargo/bin`, or on `PATH`.
+pub fn locate_waylode_rustc_binary() -> Option<PathBuf> {
+    if let Some(explicit) = crate::env_compat::var_compat("WAYLODE_RUSTC_BIN", "GITPULSE_RUSTC_BIN")
+    {
+        let p = PathBuf::from(explicit.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let exe_name = if cfg!(windows) {
+        "waylode-rustc.exe"
+    } else {
+        "waylode-rustc"
+    };
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join(exe_name);
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+    {
+        for dir in [
+            home.join(".local").join("bin"),
+            home.join(".cargo").join("bin"),
+        ] {
+            let cand = dir.join(exe_name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    let path_var = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    crate::engine::process::find_external_tool_with(
+        "waylode-rustc",
+        path_var.as_deref(),
+        home.as_deref(),
+    )
+    .map(PathBuf::from)
+}
+
+/// Activates the opt-in `waylode-rustc` fallback configuration for `worktree` strictly
+/// when `cargo_target_locked` is true and the `waylode-rustc` companion binary is
+/// installed. Writes `<git-dir>/gitpulse-rustc-fallback.json` (outside the working tree
+/// so `git status` is untouched) pointing to `<git-common-dir>/gitpulse/build-cache`.
+pub fn activate_rustc_fallback_if_locked(
+    worktree: &Path,
+    cargo_target_locked: bool,
+) -> Option<RustcCacheFallback> {
+    if !cargo_target_locked {
+        return None;
+    }
+    let wrapper = locate_waylode_rustc_binary()?;
+    let common_dir = crate::engine::git_cli::resolve_git_common_dir(worktree).ok()?;
+    let cache_dir = common_dir.join("gitpulse").join("build-cache");
+    let wrapper_str = wrapper.to_string_lossy().into_owned();
+    let cache_dir_str = cache_dir.to_string_lossy().into_owned();
+    let worktree_root = worktree
+        .canonicalize()
+        .unwrap_or_else(|_| worktree.to_path_buf())
+        .to_string_lossy()
+        .into_owned();
+
+    let mut env = std::collections::BTreeMap::new();
+    env.insert("RUSTC_WRAPPER".to_string(), wrapper_str.clone());
+    env.insert("WAYLODE_BUILD_CACHE_DIR".to_string(), cache_dir_str.clone());
+    env.insert("WAYLODE_WORKTREE_ROOT".to_string(), worktree_root.clone());
+    env.insert("CARGO_INCREMENTAL".to_string(), "0".to_string());
+
+    let mut fallback = RustcCacheFallback {
+        rustc_wrapper: wrapper_str,
+        build_cache_dir: cache_dir_str,
+        worktree_root,
+        env,
+        config_path: None,
+    };
+
+    if let Ok(git_dir) = crate::engine::git_cli::resolve_git_dir(worktree) {
+        let cfg_path = git_dir.join(RUSTC_FALLBACK_CONFIG_FILE);
+        if let Ok(payload) = serde_json::to_vec_pretty(&fallback) {
+            if fs::write(&cfg_path, payload).is_ok() {
+                fallback.config_path = Some(cfg_path.to_string_lossy().into_owned());
+            }
+        }
+    }
+
+    Some(fallback)
 }
 
 #[cfg(test)]
@@ -4056,6 +4218,142 @@ mod tests {
             fs::read(wt_build_pkg.join("out/native.o")).unwrap(),
             macho_bytes
         );
+    }
+
+    /// Parallel worktree clones on an idle anchor acquire shared reader locks
+    /// on the anchor's Cargo lock files and succeed concurrently without
+    /// `WouldBlock` self-contention.
+    #[test]
+    fn parallel_reflink_ignored_caches_on_idle_anchor_succeed_concurrently() {
+        let (_main, _parent, anchor, _wt0, _script) = anchor_with_cargo_target();
+        let lock_path = anchor.join("target/debug/.cargo-lock");
+        fs::write(&lock_path, "").unwrap();
+
+        // Hold a shared reader lock in-process to simulate a concurrent lane cloning `target/`.
+        let concurrent_reader = File::open(&lock_path).unwrap();
+        concurrent_reader
+            .try_lock_shared()
+            .expect("initial shared lock must succeed");
+
+        // Second shared lock acquisition via `hold_cargo_build_locks` must also succeed.
+        let held_a = hold_cargo_build_locks(&anchor.join("target"))
+            .expect("shared reader lock must not contend with another shared reader");
+        let held_b = hold_cargo_build_locks(&anchor.join("target"))
+            .expect("third concurrent shared reader lock must also succeed");
+        drop(held_a);
+        drop(held_b);
+
+        // Two parallel threads cloning from the same idle anchor into distinct worktrees
+        // both succeed with zero lock contention while `concurrent_reader` holds a shared lock.
+        let wt1_parent = tempdir().unwrap();
+        let wt2_parent = tempdir().unwrap();
+        let wt1 = wt1_parent.path().join("wt1");
+        let wt2 = wt2_parent.path().join("wt2");
+        for (idx, wt) in [(1, &wt1), (2, &wt2)] {
+            let status = std::process::Command::new("git")
+                .args([
+                    "worktree",
+                    "add",
+                    "-b",
+                    &format!("parallel-lane-{idx}"),
+                    wt.to_str().unwrap(),
+                ])
+                .current_dir(&anchor)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git worktree add failed for lane {idx}");
+        }
+
+        let (r1, r2) = std::thread::scope(|scope| {
+            let h1 = scope.spawn(|| {
+                with_emulated_clone(|| {
+                    clone_ignored_caches(&anchor, &wt1, &CacheSelection::default())
+                })
+            });
+            let h2 = scope.spawn(|| {
+                with_emulated_clone(|| {
+                    clone_ignored_caches(&anchor, &wt2, &CacheSelection::default())
+                })
+            });
+            (h1.join().unwrap().unwrap(), h2.join().unwrap().unwrap())
+        });
+        drop(concurrent_reader);
+
+        assert!(!r1.cargo_target_locked, "{r1:?}");
+        assert!(!r2.cargo_target_locked, "{r2:?}");
+        assert!(r1.failures.is_empty(), "{r1:?}");
+        assert!(r2.failures.is_empty(), "{r2:?}");
+        assert!(wt1.join("target/debug/deps/libserde-1a2b.rlib").is_file());
+        assert!(wt2.join("target/debug/deps/libserde-1a2b.rlib").is_file());
+    }
+
+    /// When an exclusive lock is held on the anchor's `target/`, `clone_ignored_caches`
+    /// sets `cargo_target_locked = true` and `activate_rustc_fallback_if_locked` writes
+    /// the fallback config inside the worktree's private Git directory (leaving `git status`
+    /// completely clean) pointing to `<git-common-dir>/gitpulse/build-cache`.
+    #[test]
+    fn exclusive_anchor_lock_sets_cargo_target_locked_and_activates_clean_fallback() {
+        with_emulated_clone(|| {
+            let (_main, _parent, anchor, worktree, _script) = anchor_with_cargo_target();
+            let lock_path = anchor.join("target/debug/.cargo-lock");
+            fs::write(&lock_path, "").unwrap();
+            let exclusive = File::open(&lock_path).unwrap();
+            exclusive.lock().unwrap();
+
+            let report =
+                clone_ignored_caches(&anchor, &worktree, &CacheSelection::default()).unwrap();
+            exclusive.unlock().unwrap();
+
+            assert!(report.cargo_target_locked, "{report:?}");
+            assert!(!worktree.join("target").exists());
+
+            // Point WAYLODE_RUSTC_BIN at a temporary dummy file to exercise activation.
+            let bin_dir = tempdir().unwrap();
+            let fake_rustc = bin_dir.path().join("waylode-rustc");
+            fs::write(&fake_rustc, "#!/bin/sh\n").unwrap();
+            let prev = std::env::var_os("WAYLODE_RUSTC_BIN");
+            // SAFETY: test runs single-threaded for env mutation scope and restores immediately.
+            unsafe { std::env::set_var("WAYLODE_RUSTC_BIN", &fake_rustc) };
+            let fallback_when_unlocked = activate_rustc_fallback_if_locked(&worktree, false);
+            let fallback_when_locked =
+                activate_rustc_fallback_if_locked(&worktree, report.cargo_target_locked);
+            match prev {
+                Some(v) => unsafe { std::env::set_var("WAYLODE_RUSTC_BIN", v) },
+                None => unsafe { std::env::remove_var("WAYLODE_RUSTC_BIN") },
+            }
+
+            assert!(
+                fallback_when_unlocked.is_none(),
+                "healthy CoW clone must never activate waylode-rustc fallback"
+            );
+            let fb = fallback_when_locked.expect("locked target/ must activate fallback");
+            assert_eq!(fb.rustc_wrapper, fake_rustc.to_string_lossy());
+            assert!(
+                fb.build_cache_dir.ends_with("gitpulse/build-cache")
+                    || fb.build_cache_dir.ends_with(r"gitpulse\build-cache"),
+                "{}",
+                fb.build_cache_dir
+            );
+            assert_eq!(
+                fb.env.get("CARGO_INCREMENTAL").map(String::as_str),
+                Some("0")
+            );
+            let cfg_path = fb.config_path.as_deref().expect("config_path written");
+            assert!(Path::new(cfg_path).is_file());
+
+            // Fallback configuration must never dirty `git status`.
+            let status_out = std::process::Command::new("git")
+                .args(["status", "--porcelain"])
+                .current_dir(&worktree)
+                .output()
+                .unwrap();
+            assert!(status_out.status.success());
+            assert!(
+                status_out.stdout.is_empty(),
+                "fallback must not dirty git status: {}",
+                String::from_utf8_lossy(&status_out.stdout)
+            );
+        });
     }
 }
 

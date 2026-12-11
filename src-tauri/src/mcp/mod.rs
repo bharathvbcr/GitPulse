@@ -6275,6 +6275,8 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     "devmap_seeded": devmap_seeded,
                     "devmap_outcome": created.devmap,
                     "cache_error": created.cache_error,
+                    "cargo_target_locked": created.cargo_target_locked,
+                    "rustc_fallback": created.rustc_fallback,
                     "hook_error": created.hook_error,
                     "problem": (!problems.is_empty()).then(|| problems.join("; "))
                 }));
@@ -6321,7 +6323,11 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             });
             // A cache copy that failed is reported, not raised: the devmap and
             // overlay work below already happened and must not be hidden by an Err.
-            let (caches_cloned, cache_error): (Vec<String>, Option<String>) = match cache_res {
+            let (caches_cloned, cache_error, cargo_target_locked): (
+                Vec<String>,
+                Option<String>,
+                bool,
+            ) = match cache_res {
                 Ok(report) => (
                     report
                         .copied
@@ -6334,9 +6340,14 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                         })
                         .collect(),
                     report.error(),
+                    report.cargo_target_locked,
                 ),
-                Err(e) => (Vec::new(), Some(e.into_message())),
+                Err(e) => (Vec::new(), Some(e.into_message()), false),
             };
+            let rustc_fallback = crate::engine::cow_clone::activate_rustc_fallback_if_locked(
+                target,
+                cargo_target_locked,
+            );
             let (devmap_seeded, devmap_mode, devmap_failed) = match devmap_res {
                 Ok(p) => {
                     let mode = if !p.seeded {
@@ -6368,6 +6379,8 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 "worktree_path": a.worktree_path,
                 "caches_cloned": caches_cloned,
                 "cache_error": cache_error,
+                "cargo_target_locked": cargo_target_locked,
+                "rustc_fallback": rustc_fallback,
                 "devmap_seeded": devmap_seeded,
                 "devmap_mode": devmap_mode,
                 "overlay_dirty_files": overlay_dirty,
