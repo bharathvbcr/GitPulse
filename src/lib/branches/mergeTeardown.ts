@@ -64,5 +64,11 @@ export function readMergeTeardownError(cause: unknown): MergeTeardownError | nul
 }
 
 function isHeldReason(value: unknown): value is HeldReason {
-  return value === "checkout_dirty" || value === "checkout_unreadable" || value === "checkout_locked" || value === "commit_hooks";
+  return (
+    value === "checkout_dirty" ||
+    value === "checkout_unreadable" ||
+    value === "checkout_locked" ||
+    value === "commit_hooks" ||
+    value === "semantic_conflict"
+  );
 }

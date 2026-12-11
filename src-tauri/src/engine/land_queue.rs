@@ -115,6 +115,9 @@ pub struct LandRequest {
     /// `refs/gitpulse/green/<target_branch>`; the result's `green_ref_note`
     /// names any cold-scratch fallback.
     pub verify_in_scratch: bool,
+    /// When `true`, allow landing even when hunk-scoped CSR semantic conflict
+    /// preflight detects direct symbol overlaps or 1-hop caller/callee links.
+    pub allow_semantic_conflicts: bool,
     /// Optional cooperative cancellation token checked while queued/waiting.
     pub cancel: Option<Arc<AtomicBool>>,
 }
@@ -137,6 +140,7 @@ impl LandRequest {
             hot_files: Vec::new(),
             branch_wide_ticket: false,
             verify_in_scratch: false,
+            allow_semantic_conflicts: false,
             cancel: None,
         }
     }
@@ -686,6 +690,40 @@ impl LandQueueRegistry {
                     break;
                 }
             };
+
+            // Hunk-scoped semantic conflict preflight before quarantined merge-tree.
+            // Never blocks when the CSR graph is absent or stale; holds conflicting
+            // lanes unless `allow_semantic_conflicts` is explicitly set.
+            if remaining
+                .iter()
+                .any(|&idx| !batch[idx].req.allow_semantic_conflicts)
+            {
+                let held_map = preflight_semantic_conflicts_for_batch(
+                    &repo,
+                    &key.target_branch,
+                    &tip,
+                    &batch,
+                    &remaining,
+                );
+                if !held_map.is_empty() {
+                    remaining.retain(|&idx| {
+                        if let Some((message, path)) = held_map.get(&idx) {
+                            final_outcomes[idx] = Some(Err(LandError::Held {
+                                reason: HeldReason::SemanticConflict,
+                                message: message.clone(),
+                                path: path.clone(),
+                            }));
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    if remaining.is_empty() {
+                        drop(ticket_guard);
+                        break;
+                    }
+                }
+            }
 
             quarantine_runs += 1;
             let attempt = self.run_quarantine_attempt(
@@ -3272,6 +3310,145 @@ fn submit_batch_inner(
     })
 }
 
+/// Hunk-scoped CSR semantic conflict preflight for a batch in [`LandQueueRegistry::execute_batch`].
+///
+/// Compares each remaining lane's committed diff against the indexed base CSR graph
+/// (and against `target_branch`'s current tip if it moved ahead of the indexed base).
+/// Returns a map from batch index -> `(diagnostic_message, optional_file_path)` for
+/// every lane that has a semantic conflict and did not set `allow_semantic_conflicts`.
+/// Never blocks when the DevMap store or CSR sidecar is absent or unreadable.
+fn preflight_semantic_conflicts_for_batch(
+    repo: &Path,
+    target_branch: &str,
+    target_tip: &str,
+    batch: &[Arc<QueueEntry>],
+    remaining: &[usize],
+) -> HashMap<usize, (String, Option<String>)> {
+    let mut held: HashMap<usize, (String, Option<String>)> = HashMap::new();
+    let Ok(store) = crate::codeintel::open_local_indexed_store(repo) else {
+        return held;
+    };
+    let Some(csr_reader) = store.open_latest_csr_sidecar().ok().flatten() else {
+        return held;
+    };
+    let Some(base_head_sha) = store
+        .latest_generation_head_sha()
+        .ok()
+        .flatten()
+        .filter(|s| !s.is_empty())
+    else {
+        return held;
+    };
+
+    let csr_lookup = crate::codeintel::worktree_overlay::CsrDigestLookup::from_reader(&csr_reader);
+    let mut overlays: Vec<crate::engine::agent_bus::OverlayEntry> = Vec::new();
+    let mut key_to_idx: HashMap<String, usize> = HashMap::new();
+
+    for &idx in remaining {
+        let req = &batch[idx].req;
+        let Ok(scan) = crate::codeintel::worktree_overlay::compute_ref_dirty_nodes_readonly(
+            repo,
+            &store,
+            &csr_lookup,
+            &base_head_sha,
+            &req.source_oid,
+        ) else {
+            continue;
+        };
+        if !scan.dirty_nodes.is_empty() {
+            let key = format!("lane:{idx}:{}", req.branch);
+            key_to_idx.insert(key.clone(), idx);
+            overlays.push((
+                key,
+                Some(req.branch.clone()),
+                scan.dirty_nodes,
+                scan.node_symbols,
+            ));
+        }
+    }
+
+    if !target_tip.is_empty() && target_tip != base_head_sha {
+        if let Ok(scan) = crate::codeintel::worktree_overlay::compute_ref_dirty_nodes_readonly(
+            repo,
+            &store,
+            &csr_lookup,
+            &base_head_sha,
+            target_tip,
+        ) {
+            if !scan.dirty_nodes.is_empty() {
+                overlays.push((
+                    format!("target:{target_branch}"),
+                    Some(target_branch.to_string()),
+                    scan.dirty_nodes,
+                    scan.node_symbols,
+                ));
+            }
+        }
+    }
+
+    if overlays.len() < 2 {
+        return held;
+    }
+
+    let conflicts = crate::engine::agent_bus::compute_semantic_conflicts(&overlays, &csr_reader);
+    for c in conflicts {
+        let detail = format_semantic_conflict_detail(&c);
+        let first_path = c
+            .direct_symbols
+            .first()
+            .map(|s| s.file_path.clone())
+            .or_else(|| c.caller_callee_links.first().map(|l| l.caller_file.clone()))
+            .filter(|p| !p.is_empty());
+
+        for (lane_key, other_branch) in [
+            (
+                c.worktree_a.as_str(),
+                c.branch_b.as_deref().unwrap_or(c.worktree_b.as_str()),
+            ),
+            (
+                c.worktree_b.as_str(),
+                c.branch_a.as_deref().unwrap_or(c.worktree_a.as_str()),
+            ),
+        ] {
+            if let Some(&idx) = key_to_idx.get(lane_key) {
+                if !batch[idx].req.allow_semantic_conflicts {
+                    let msg = format!(
+                        "Held by semantic conflict preflight ({}) with {other_branch}: {detail}",
+                        c.relation
+                    );
+                    held.entry(idx).or_insert((msg, first_path.clone()));
+                }
+            }
+        }
+    }
+    held
+}
+
+fn format_semantic_conflict_detail(c: &crate::engine::agent_bus::SemanticLaneConflict) -> String {
+    let mut parts = Vec::new();
+    for sym in c.direct_symbols.iter().take(4) {
+        if sym.file_path.is_empty() {
+            parts.push(sym.qualified_name.clone());
+        } else {
+            parts.push(format!("{} ({})", sym.qualified_name, sym.file_path));
+        }
+    }
+    for link in c.caller_callee_links.iter().take(4) {
+        parts.push(format!(
+            "{} [{}] -> {} [{}]",
+            link.caller_symbol, link.caller_file, link.callee_symbol, link.callee_file
+        ));
+    }
+    if parts.is_empty() {
+        format!(
+            "{} direct overlap(s), {} 1-hop caller/callee link(s)",
+            c.direct_dirty_node_overlap, c.caller_callee_linked_nodes
+        )
+    } else {
+        parts.join("; ")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4517,5 +4694,104 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let err = open_tickets_db(&link).expect_err("symlinked db must be refused");
         assert!(err.to_string().contains("symlink"), "{err:?}");
+    }
+
+    #[test]
+    fn batch_preflight_holds_semantic_conflict_unless_overridden_and_allows_when_csr_absent() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let callee_src = "\
+pub fn helper() -> i32 {
+    1
+}
+";
+        let caller_src = "\
+use crate::callee::helper;
+
+pub fn entry() -> i32 {
+    helper() + 1
+}
+";
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/callee.rs"), callee_src).unwrap();
+        std::fs::write(repo.join("src/caller.rs"), caller_src).unwrap();
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-m", "add rust files"]);
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+
+        let oid_a = make_branch_commit(
+            repo,
+            "lane-callee",
+            "src/callee.rs",
+            &callee_src.replace("1\n}", "10\n}"),
+            &base,
+        );
+        let oid_b = make_branch_commit(
+            repo,
+            "lane-caller",
+            "src/caller.rs",
+            &caller_src.replace("helper() + 1", "helper() + 2"),
+            &base,
+        );
+
+        // 1. Without a CSR index, semantic preflight degrades cleanly and never blocks the batch.
+        let registry_no_csr = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+        let req_a_no_csr = LandRequest::new(repo, "lane-callee", "main", &oid_a);
+        let req_b_no_csr = LandRequest::new(repo, "lane-caller", "main", &oid_b);
+        let outcomes_no_csr = registry_no_csr.submit_batch(vec![req_a_no_csr, req_b_no_csr]);
+        assert!(
+            outcomes_no_csr.iter().all(|o| o.is_ok()),
+            "missing CSR graph must never block batch landing: {outcomes_no_csr:?}"
+        );
+
+        // Reset main back to base and build the CSR index at base.
+        git(repo, &["update-ref", "refs/heads/main", &base]);
+        git(repo, &["reset", "--hard", &base]);
+        let helper_start = callee_src.find("pub fn helper").unwrap();
+        let entry_start = caller_src.find("pub fn entry").unwrap();
+        crate::codeintel::worktree_overlay::tests::write_fixture_devmap_store(
+            repo,
+            &base,
+            &[("src/callee.rs", callee_src), ("src/caller.rs", caller_src)],
+            &[
+                (0, "helper", "helper", helper_start, callee_src.len()),
+                (1, "entry", "entry", entry_start, caller_src.len()),
+            ],
+            &[(1, 0, "entry", "helper")],
+        );
+        crate::test_support::trust_repo(repo);
+        let _ = crate::codeintel::open_repo_csr_graph(repo.to_str().unwrap()).unwrap();
+
+        // 2. With CSR present and allow_semantic_conflicts == false, conflicting lanes are held.
+        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+        let req_a = LandRequest::new(repo, "lane-callee", "main", &oid_a);
+        let req_b = LandRequest::new(repo, "lane-caller", "main", &oid_b);
+        let held_outcomes = registry.submit_batch(vec![req_a, req_b]);
+        assert!(
+            held_outcomes.iter().all(|o| matches!(
+                o,
+                Err(LandError::Held {
+                    reason: HeldReason::SemanticConflict,
+                    ..
+                })
+            )),
+            "conflicting lanes must be held with HeldReason::SemanticConflict: {held_outcomes:?}"
+        );
+        assert_eq!(
+            git(repo, &["rev-parse", "refs/heads/main"]),
+            base,
+            "held batch must not advance target branch"
+        );
+
+        // 3. With allow_semantic_conflicts == true, the override lets the batch land cleanly.
+        let mut req_a_ov = LandRequest::new(repo, "lane-callee", "main", &oid_a);
+        req_a_ov.allow_semantic_conflicts = true;
+        let mut req_b_ov = LandRequest::new(repo, "lane-caller", "main", &oid_b);
+        req_b_ov.allow_semantic_conflicts = true;
+        let override_outcomes = registry.submit_batch(vec![req_a_ov, req_b_ov]);
+        assert!(
+            override_outcomes.iter().all(|o| o.is_ok()),
+            "explicit allow_semantic_conflicts override must permit landing: {override_outcomes:?}"
+        );
     }
 }

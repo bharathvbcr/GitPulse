@@ -776,6 +776,20 @@ pub struct ClaimConflict {
     pub overlapping_symbols: Vec<String>,
 }
 
+pub use crate::codeintel::worktree_overlay::SemanticSymbolRef;
+
+/// Maximum symbol diagnostic entries returned per conflict pair in [`SemanticLaneConflict`].
+pub const MAX_SEMANTIC_DIAGNOSTICS_PER_PAIR: usize = 16;
+
+/// A 1-hop caller/callee link between two dirty CSR symbols across parallel lanes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SemanticSymbolLink {
+    pub caller_file: String,
+    pub caller_symbol: String,
+    pub callee_file: String,
+    pub callee_symbol: String,
+}
+
 /// Cross-worktree semantic graph collision detected via `WorktreeOverlay` `RoaringBitmap`
 /// and 1-hop `CsrGraphReader` caller/callee adjacency.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -788,6 +802,15 @@ pub struct SemanticLaneConflict {
     pub relation: String,
     pub direct_dirty_node_overlap: usize,
     pub caller_callee_linked_nodes: usize,
+    /// Bounded list of directly overlapping symbols touched by both lanes.
+    #[serde(default)]
+    pub direct_symbols: Vec<SemanticSymbolRef>,
+    /// Bounded list of 1-hop caller/callee symbol pairs linking the two lanes.
+    #[serde(default)]
+    pub caller_callee_links: Vec<SemanticSymbolLink>,
+    /// True when either `direct_symbols` or `caller_callee_links` was capped.
+    #[serde(default)]
+    pub diagnostics_truncated: bool,
 }
 
 /// Quarantined 3-way committed merge conflict between two sibling worktrees.
@@ -832,6 +855,13 @@ pub struct ParallelAgentRadarReport {
     pub scan_errors: Vec<RadarScanError>,
 }
 
+pub(crate) type OverlayEntry = (
+    String,
+    Option<String>,
+    RoaringBitmap,
+    HashMap<u32, SemanticSymbolRef>,
+);
+
 /// Per-worktree dirty-node scan results, tallied so a failed scan is never counted as done.
 #[derive(Default)]
 struct OverlayScan {
@@ -839,7 +869,7 @@ struct OverlayScan {
     unscanned: usize,
     truncated: bool,
     errors: Vec<RadarScanError>,
-    overlays: Vec<(String, Option<String>, RoaringBitmap)>,
+    overlays: Vec<OverlayEntry>,
 }
 
 #[cfg(test)]
@@ -879,8 +909,12 @@ fn scan_worktree_overlays_within(
                 out.scanned += 1;
                 out.truncated |= found.truncated;
                 if !found.dirty_nodes.is_empty() {
-                    out.overlays
-                        .push((wt.path.clone(), wt.branch.clone(), found.dirty_nodes));
+                    out.overlays.push((
+                        wt.path.clone(),
+                        wt.branch.clone(),
+                        found.dirty_nodes,
+                        found.node_symbols,
+                    ));
                 }
             }
             Err(err) => {
@@ -6950,15 +6984,30 @@ fn compute_claim_conflicts(lanes: &[AgentLaneClaim]) -> Vec<ClaimConflict> {
     out
 }
 
-fn compute_semantic_conflicts(
-    overlays: &[(String, Option<String>, RoaringBitmap)],
+fn resolve_node_sym(
+    node_id: u32,
+    primary: &HashMap<u32, SemanticSymbolRef>,
+    secondary: &HashMap<u32, SemanticSymbolRef>,
+) -> SemanticSymbolRef {
+    primary
+        .get(&node_id)
+        .or_else(|| secondary.get(&node_id))
+        .cloned()
+        .unwrap_or_else(|| SemanticSymbolRef {
+            file_path: String::new(),
+            qualified_name: format!("node#{node_id}"),
+        })
+}
+
+pub(crate) fn compute_semantic_conflicts(
+    overlays: &[OverlayEntry],
     csr: &devmap_store::CsrGraphReader,
 ) -> Vec<SemanticLaneConflict> {
     let mut conflicts = Vec::new();
     for i in 0..overlays.len() {
         for j in (i + 1)..overlays.len() {
-            let (wt_a, br_a, bits_a) = &overlays[i];
-            let (wt_b, br_b, bits_b) = &overlays[j];
+            let (wt_a, br_a, bits_a, syms_a) = &overlays[i];
+            let (wt_b, br_b, bits_b, syms_b) = &overlays[j];
             if bits_a.is_empty() || bits_b.is_empty() {
                 continue;
             }
@@ -6967,14 +7016,25 @@ fn compute_semantic_conflicts(
 
             let mut direct_overlap = 0usize;
             let mut linked_1hop = 0usize;
+            let mut direct_set: BTreeSet<SemanticSymbolRef> = BTreeSet::new();
+            let mut link_set: BTreeSet<SemanticSymbolLink> = BTreeSet::new();
 
             for &u in &vec_a {
                 if bits_b.contains(u) {
                     direct_overlap += 1;
+                    direct_set.insert(resolve_node_sym(u, syms_a, syms_b));
                 }
                 for &target in csr.outgoing_edges(u) {
                     if target != u && bits_b.contains(target) {
                         linked_1hop += 1;
+                        let caller = resolve_node_sym(u, syms_a, syms_b);
+                        let callee = resolve_node_sym(target, syms_b, syms_a);
+                        link_set.insert(SemanticSymbolLink {
+                            caller_file: caller.file_path,
+                            caller_symbol: caller.qualified_name,
+                            callee_file: callee.file_path,
+                            callee_symbol: callee.qualified_name,
+                        });
                     }
                 }
             }
@@ -6982,6 +7042,14 @@ fn compute_semantic_conflicts(
                 for &target in csr.outgoing_edges(v) {
                     if target != v && bits_a.contains(target) {
                         linked_1hop += 1;
+                        let caller = resolve_node_sym(v, syms_b, syms_a);
+                        let callee = resolve_node_sym(target, syms_a, syms_b);
+                        link_set.insert(SemanticSymbolLink {
+                            caller_file: caller.file_path,
+                            caller_symbol: caller.qualified_name,
+                            callee_file: callee.file_path,
+                            callee_symbol: callee.qualified_name,
+                        });
                     }
                 }
             }
@@ -6992,6 +7060,16 @@ fn compute_semantic_conflicts(
                 } else {
                     "caller_callee_1hop"
                 };
+                let direct_truncated = direct_set.len() > MAX_SEMANTIC_DIAGNOSTICS_PER_PAIR;
+                let links_truncated = link_set.len() > MAX_SEMANTIC_DIAGNOSTICS_PER_PAIR;
+                let direct_symbols: Vec<SemanticSymbolRef> = direct_set
+                    .into_iter()
+                    .take(MAX_SEMANTIC_DIAGNOSTICS_PER_PAIR)
+                    .collect();
+                let caller_callee_links: Vec<SemanticSymbolLink> = link_set
+                    .into_iter()
+                    .take(MAX_SEMANTIC_DIAGNOSTICS_PER_PAIR)
+                    .collect();
                 conflicts.push(SemanticLaneConflict {
                     worktree_a: wt_a.clone(),
                     branch_a: br_a.clone(),
@@ -7000,6 +7078,9 @@ fn compute_semantic_conflicts(
                     relation: relation.to_string(),
                     direct_dirty_node_overlap: direct_overlap,
                     caller_callee_linked_nodes: linked_1hop,
+                    direct_symbols,
+                    caller_callee_links,
+                    diagnostics_truncated: direct_truncated || links_truncated,
                 });
             }
         }
@@ -7251,7 +7332,8 @@ pub fn scan_parallel_agent_radar(
         truncated = true;
     }
 
-    let mut active_paths: HashSet<String> = overlays.iter().map(|(wt, _, _)| wt.clone()).collect();
+    let mut active_paths: HashSet<String> =
+        overlays.iter().map(|(wt, _, _, _)| wt.clone()).collect();
     for lane in &lanes {
         if let Some(ref wt) = lane.worktree_path {
             active_paths.insert(wt.clone());
@@ -7938,6 +8020,7 @@ mod tests {
         let tally = scan_worktree_overlays(&scan_seam, |_| {
             Ok(DirtyNodeScan {
                 dirty_nodes: RoaringBitmap::new(),
+                node_symbols: HashMap::new(),
                 truncated: true,
             })
         });

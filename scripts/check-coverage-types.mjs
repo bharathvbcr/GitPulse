@@ -213,6 +213,8 @@ export const CONTRACTS = Object.freeze([
   // clean, complete answer. `MergeCandidate` (the `verdict` of each pair) is an
   // enum, covered by scripts/enum-variant-contract.test.ts.
   { label: "merge-conflicts", rustPath: rust("insights", "merge_conflicts.rs"), tsPath: ts("insights", "types.ts"), structs: ["MergeConflicts", "PairVerdict"] },
+  { label: "parallel-agent-radar", rustPath: rust("engine", "agent_bus.rs"), tsPath: ts("insights", "types.ts"), structs: ["ClaimConflict", "SemanticSymbolLink", "SemanticLaneConflict", "OdbPairConflict", "RadarScanError", "ParallelAgentRadarReport"] },
+  { label: "semantic-symbol-ref", rustPath: rust("codeintel", "worktree_overlay.rs"), tsPath: ts("insights", "types.ts"), structs: ["SemanticSymbolRef"] },
   // The Fleet grid's two wire surfaces. The metrics row is the one that must
   // not drift: every field is nullable ON PURPOSE — a null value with a null
   // timestamp is "never scanned", and a field that silently became

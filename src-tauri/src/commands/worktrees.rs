@@ -597,28 +597,51 @@ pub async fn cmd_worktree_merge_batch(
     target_branch: Option<String>,
     lanes: Vec<WorktreeMergeBatchLane>,
     remove_worktrees: Option<bool>,
+    allow_semantic_conflicts: Option<bool>,
     workbench: State<'_, crate::workbench::WorkbenchState>,
 ) -> Result<WorktreeMergeBatchResult, IpcError> {
     let workbench = workbench.inner().clone();
     off_thread(move || {
-        worktree_merge_batch_guarded(
+        worktree_merge_batch_guarded_with_override(
             &workbench,
             &repo_path,
             target_branch.as_deref(),
             &lanes,
             remove_worktrees.unwrap_or(false),
+            allow_semantic_conflicts.unwrap_or(false),
             &|repo, argv| guard(repo, argv),
         )
     })
     .await
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn worktree_merge_batch_guarded(
     workbench: &crate::workbench::WorkbenchState,
     repo_path: &str,
     target_branch: Option<&str>,
     lanes: &[WorktreeMergeBatchLane],
     remove_worktrees: bool,
+    judge: WorktreeGate<'_>,
+) -> Result<WorktreeMergeBatchResult, CommandError> {
+    worktree_merge_batch_guarded_with_override(
+        workbench,
+        repo_path,
+        target_branch,
+        lanes,
+        remove_worktrees,
+        false,
+        judge,
+    )
+}
+
+pub(crate) fn worktree_merge_batch_guarded_with_override(
+    workbench: &crate::workbench::WorkbenchState,
+    repo_path: &str,
+    target_branch: Option<&str>,
+    lanes: &[WorktreeMergeBatchLane],
+    remove_worktrees: bool,
+    allow_semantic_conflicts: bool,
     judge: WorktreeGate<'_>,
 ) -> Result<WorktreeMergeBatchResult, CommandError> {
     if lanes.is_empty() {
@@ -748,6 +771,7 @@ pub(crate) fn worktree_merge_batch_guarded(
         req.commit_message = lane.commit_message.clone();
         req.hot_files = lane.hot_files.clone().unwrap_or_default();
         req.verify_in_scratch = lane.verify_in_scratch.unwrap_or(false);
+        req.allow_semantic_conflicts = allow_semantic_conflicts;
         queued_indices.push(idx);
         requests.push(req);
     }
