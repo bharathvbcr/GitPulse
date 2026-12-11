@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::ipc_error::CommandError;
+use tauri::Manager as _;
 
 // ---------------------------------------------------------------------------
 // Terminal: interactive PTY sessions plus bounded one-shot execution.
@@ -20,6 +21,7 @@ use crate::ipc_error::CommandError;
 #[allow(clippy::too_many_arguments)]
 pub async fn cmd_terminal_spawn(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, crate::terminal::TerminalSessions>,
     repo_path: String,
     rows: u16,
@@ -36,6 +38,7 @@ pub async fn cmd_terminal_spawn(
     purpose: Option<String>,
     on_output: crate::terminal::OutputChannel,
 ) -> Result<crate::terminal::TerminalSpawned, IpcError> {
+    let window_label = window.label().to_string();
     let state = state.inner().clone();
     off_thread(move || {
         // Judged first, before anything reads settings or spawns: a purpose
@@ -157,6 +160,9 @@ pub async fn cmd_terminal_spawn(
                 return Err(error);
             }
         };
+        if let Some(desktop) = app.try_state::<crate::desktop::DesktopState>() {
+            desktop.windows.attach_terminal(&window_label, &spawned.id);
+        }
         Ok(spawned)
     })
     .await
@@ -242,13 +248,16 @@ pub async fn cmd_terminal_sessions(
 /// `on_output`. Refused for a session a tab still holds.
 #[tauri::command(async)]
 pub async fn cmd_terminal_attach(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, crate::terminal::TerminalSessions>,
     session_id: String,
     rows: u16,
     cols: u16,
     on_output: crate::terminal::OutputChannel,
 ) -> Result<crate::terminal::TerminalSpawned, String> {
-    crate::terminal::control_async(&state, "terminal_attach", move |state| {
+    let window_label = window.label().to_string();
+    let spawned = crate::terminal::control_async(&state, "terminal_attach", move |state| {
         crate::terminal::attach_session(
             state,
             &session_id,
@@ -257,7 +266,11 @@ pub async fn cmd_terminal_attach(
             crate::terminal::OutputSink::channel(on_output),
         )
     })
-    .await
+    .await?;
+    if let Some(desktop) = app.try_state::<crate::desktop::DesktopState>() {
+        desktop.windows.attach_terminal(&window_label, &spawned.id);
+    }
+    Ok(spawned)
 }
 
 /// Feeds keystrokes into a live session's PTY, in the order the calls arrive.
@@ -432,13 +445,20 @@ pub async fn cmd_terminal_set_split_child_grid(
 /// being closed. Returns whether there was a live session to detach.
 #[tauri::command(async)]
 pub async fn cmd_terminal_detach(
+    app: AppHandle,
+    _window: tauri::WebviewWindow,
     state: State<'_, crate::terminal::TerminalSessions>,
     session_id: String,
 ) -> Result<bool, String> {
-    crate::terminal::control_async(&state, "terminal_detach", move |state| {
-        crate::terminal::detach_session(state, &session_id)
+    let detach_id = session_id.clone();
+    let detached = crate::terminal::control_async(&state, "terminal_detach", move |state| {
+        crate::terminal::detach_session(state, &detach_id)
     })
-    .await
+    .await?;
+    if let Some(desktop) = app.try_state::<crate::desktop::DesktopState>() {
+        desktop.windows.detach_terminal(&session_id);
+    }
+    Ok(detached)
 }
 
 /// Kills a session's shell and frees its slot.
@@ -465,8 +485,13 @@ pub async fn cmd_terminal_kill(
         crate::terminal::kill_session(state, &kill_id, origin)
     })
     .await?;
-    if outcome == crate::terminal::KillOutcome::Killed && ledger.mark_user_closed(&session_id) {
-        ledger.emit_view(&app);
+    if outcome == crate::terminal::KillOutcome::Killed {
+        if let Some(desktop) = app.try_state::<crate::desktop::DesktopState>() {
+            desktop.windows.detach_terminal(&session_id);
+        }
+        if ledger.mark_user_closed(&session_id) {
+            ledger.emit_view(&app);
+        }
     }
     Ok(outcome)
 }

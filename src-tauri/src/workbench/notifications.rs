@@ -104,9 +104,7 @@ pub(crate) fn post_relief(
             error.message
         )
     })?;
-    let window_visible = app.get_webview_window("main").is_some_and(|window| {
-        window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(true)
-    });
+    let window_visible = crate::desktop::any_workspace_window_on_screen(app);
     if !relief_banner_wanted(&preferences, window_visible) {
         return Ok(false);
     }
@@ -676,11 +674,7 @@ fn run(
                 if !enabled {
                     return Ok(());
                 }
-                if !preferences.background
-                    && !app.get_webview_window("main").is_some_and(|window| {
-                        window.is_visible().unwrap_or(false)
-                            && !window.is_minimized().unwrap_or(true)
-                    })
+                if !preferences.background && !crate::desktop::any_workspace_window_on_screen(&app)
                 {
                     return Ok(());
                 }
@@ -813,6 +807,23 @@ impl<R: tauri::Runtime> crate::alerts::Host for SessionHost<R> {
     /// "focused". So an unreported tab counts as unattended and the window's
     /// own focus is read natively.
     fn attended(&self, key: &str) -> bool {
+        if let Some(desktop) = self.app.try_state::<crate::desktop::DesktopState>() {
+            let Some(focused_label) = desktop.windows.focused_window_sees_session(key) else {
+                return false;
+            };
+            #[cfg(not(test))]
+            {
+                return self
+                    .app
+                    .get_webview_window(&focused_label)
+                    .is_some_and(|window| window.is_focused().unwrap_or(false));
+            }
+            #[cfg(test)]
+            {
+                let _ = focused_label;
+                return true;
+            }
+        }
         if !crate::alerts::session_is_visible(key) {
             return false;
         }

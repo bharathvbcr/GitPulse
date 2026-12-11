@@ -60,13 +60,18 @@ export interface PopoutWindowDeps {
   baseHref?: string;
 }
 
+export interface OpenedPopoutWindow {
+  label: string;
+  url: string;
+}
+
 export async function openPopoutWindow(
   kind: PopoutKind,
   repoPath: string | null,
   deps: PopoutWindowDeps = {},
 ): Promise<PopoutOpenResult> {
   popoutCounter += 1;
-  const label = `waylode-popout-${kind}-${popoutCounter}`;
+  const fallbackLabel = `waylode-popout-${kind}-${popoutCounter}`;
   const url = buildPopoutUrl(kind, repoPath, deps.baseHref);
   const title = popoutWindowTitle(kind, repoPath);
   const inTauri = deps.tauri ?? isTauri();
@@ -74,31 +79,30 @@ export async function openPopoutWindow(
   if (inTauri) {
     try {
       if (deps.createWebviewWindow) {
-        await deps.createWebviewWindow(label, {
+        await deps.createWebviewWindow(fallbackLabel, {
           url,
           title,
           width: kind === "diff" ? 1180 : 960,
           height: kind === "diff" ? 820 : 620,
         });
-      } else {
-        const { WebviewWindow } = await import("@tauri-apps/api/webviewWindow");
-        const win = new WebviewWindow(label, {
-          url,
-          title,
-          width: kind === "diff" ? 1180 : 960,
-          height: kind === "diff" ? 820 : 620,
-        });
-        await new Promise<void>((resolve, reject) => {
-          void win.once("tauri://created", () => resolve());
-          void win.once("tauri://error", (err) => reject(err));
-        });
+        return { opened: true, mode: "tauri", label: fallbackLabel, url };
       }
-      return { opened: true, mode: "tauri", label, url };
+      const { invoke } = await import("@tauri-apps/api/core");
+      const opened = await invoke<OpenedPopoutWindow>("cmd_open_popout_window", {
+        kind,
+        repoPath,
+      });
+      return {
+        opened: true,
+        mode: "tauri",
+        label: opened.label,
+        url: opened.url || url,
+      };
     } catch (err) {
       return {
         opened: false,
         mode: "tauri",
-        label,
+        label: fallbackLabel,
         url,
         reason: err instanceof Error ? err.message : String(err),
       };
@@ -113,14 +117,14 @@ export async function openPopoutWindow(
 
   if (openBrowser) {
     try {
-      const opened = openBrowser(url, label);
+      const opened = openBrowser(url, fallbackLabel);
       if (opened !== null) {
-        return { opened: true, mode: "browser", label, url };
+        return { opened: true, mode: "browser", label: fallbackLabel, url };
       }
       return {
         opened: false,
         mode: "browser",
-        label,
+        label: fallbackLabel,
         url,
         reason: "Browser blocked the popout window.",
       };
@@ -128,7 +132,7 @@ export async function openPopoutWindow(
       return {
         opened: false,
         mode: "browser",
-        label,
+        label: fallbackLabel,
         url,
         reason: err instanceof Error ? err.message : String(err),
       };
@@ -138,7 +142,7 @@ export async function openPopoutWindow(
   return {
     opened: false,
     mode: "unavailable",
-    label,
+    label: fallbackLabel,
     url,
     reason: "Windowing is unavailable in this environment.",
   };
