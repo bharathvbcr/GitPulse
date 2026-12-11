@@ -1,10 +1,11 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { tokenClass } from "../files/syntaxHighlight";
+import { TAB_COLOR_INK } from "../repos/tabColors";
 import { ACCENTS } from "./accents";
-import { TEXT_MIN } from "./color/guard";
-import { SHIPPED_BASE_HEX, SHIPPED_CONTRAST, deriveTokens, type TokenKey } from "./color/derive";
-import { contrastRatio, formatHex, inSrgbGamut, oklchToRgb, type Rgb } from "./color/oklch";
+import { NON_TEXT_MIN, TEXT_MIN } from "./color/guard";
+import { ACCENT_TINT_ALPHAS, SHIPPED_BASE_HEX, SHIPPED_CONTRAST, deriveTokens, type TokenKey } from "./color/derive";
+import { contrastRatio, formatHex, inSrgbGamut, oklchToRgb, parseHex, type Rgb } from "./color/oklch";
 
 const css = readFileSync(new URL("../../app.css", import.meta.url), "utf8");
 const lightCss = css.match(/html\.light\s*\{([\s\S]*?)\n\}/)?.[1] ?? "";
@@ -159,6 +160,27 @@ describe("foundation color roles meet the contrast guard in both themes", () => 
       }
     });
 
+    it("keeps muted and faint text at 4.5:1 on 10% and 12% accent-tinted surfaces across all preset accents", () => {
+      const muted = triplet(theme, "c-text-muted");
+      const faint = triplet(theme, "c-text-faint");
+      for (const preset of ACCENTS) {
+        const accent = preset.rgb[theme];
+        for (const surface of surfaces) {
+          for (const alpha of ACCENT_TINT_ALPHAS) {
+            const tinted = over(accent, surface, alpha);
+            expect(
+              contrastRatio(muted, tinted),
+              `${theme} muted on ${preset.id} ${alpha * 100}% over rgb(${surface.join(" ")})`,
+            ).toBeGreaterThanOrEqual(TEXT_MIN);
+            expect(
+              contrastRatio(faint, tinted),
+              `${theme} faint on ${preset.id} ${alpha * 100}% over rgb(${surface.join(" ")})`,
+            ).toBeGreaterThanOrEqual(TEXT_MIN);
+          }
+        }
+      }
+    });
+
     describe("syntax roles", () => {
       // The code background (viewer pane, panels it can sit in) plus the paints
       // that land under code: the added and removed row tints the diff viewer
@@ -232,11 +254,60 @@ describe("foundation color roles meet the contrast guard in both themes", () => 
       );
       expect(result.ok).toBe(true);
       if (!result.ok) return;
-      const names = ["c-text-faint", "c-on-accent", ...ROLES.flatMap((role) => [`c-${role}`, `c-on-${role}`])];
+      const names = ["c-text-muted", "c-text-faint", "c-on-accent", ...ROLES.flatMap((role) => [`c-${role}`, `c-on-${role}`])];
       for (const name of names) {
         // The key is built from a name this test wrote, so a typo fails as undefined.
         expect(triplet(theme, name).join(" "), `--${name}`).toBe(result.tokens[`--${name}` as TokenKey]);
       }
+    });
+  });
+
+  describe("repository badge swatches (TAB_COLOR_INK)", () => {
+    const WHITE: Rgb = [255, 255, 255];
+    const darkSurface = triplet("dark", "c-surface");
+    const darkBg = triplet("dark", "c-bg");
+
+    it("keeps white initials at least 4.5:1 (WCAG AA) on every swatch", () => {
+      for (const [name, hex] of Object.entries(TAB_COLOR_INK)) {
+        const rgb = parseHex(hex);
+        expect(rgb, `${name} (${hex})`).not.toBeNull();
+        expect(contrastRatio(WHITE, rgb!), `${name} (${hex}) vs #ffffff`).toBeGreaterThanOrEqual(TEXT_MIN);
+      }
+    });
+
+    it("keeps non-text folder icon swatches at least 3.0:1 on dark surfaces", () => {
+      for (const [name, hex] of Object.entries(TAB_COLOR_INK)) {
+        const rgb = parseHex(hex);
+        expect(rgb, `${name} (${hex})`).not.toBeNull();
+        expect(contrastRatio(rgb!, darkSurface), `${name} (${hex}) on dark --c-surface`).toBeGreaterThanOrEqual(
+          NON_TEXT_MIN,
+        );
+        expect(contrastRatio(rgb!, darkBg), `${name} (${hex}) on dark --c-bg`).toBeGreaterThanOrEqual(NON_TEXT_MIN);
+      }
+    });
+  });
+
+  describe("component contrast regressions", () => {
+    it("uses opaque text tokens instead of scoped CSS opacity on secondary text spans", () => {
+      const codeGraph = readFileSync(new URL("../components/CodeGraphCanvas.svelte", import.meta.url), "utf8");
+      const conflictEditor = readFileSync(new URL("../components/ConflictEditor.svelte", import.meta.url), "utf8");
+
+      expect(codeGraph).not.toMatch(/\.chip-count\s*\{[^}]*opacity:/);
+      expect(codeGraph).not.toMatch(/\.inspector-key\s*\{[^}]*opacity:/);
+      expect(codeGraph).toMatch(/\.chip-count\s*\{[^}]*color:\s*rgb\(var\(--c-text-faint\)\)/);
+
+      expect(conflictEditor).not.toMatch(/\.unchanged-context\s+summary\s+span\s*\{[^}]*opacity:/);
+      expect(conflictEditor).not.toMatch(/\.custom-resolution\s+summary\s+span\s*\{[^}]*opacity:/);
+      expect(conflictEditor).toMatch(/\.unchanged-context\s+summary\s+span\s*\{[^}]*color:\s*rgb\(var\(--c-text-faint\)\)/);
+    });
+
+    it("highlights changed word diffs with bottom borders rather than 35% background fills", () => {
+      const diffViewer = readFileSync(new URL("../components/DiffViewer.svelte", import.meta.url), "utf8");
+      expect(diffViewer).not.toMatch(/\bbg-(?:ok|danger)\/35\b/);
+      expect(diffViewer).toMatch(/\bgp-diff-word-del\b/);
+      expect(diffViewer).toMatch(/\bgp-diff-word-add\b/);
+      expect(css).toMatch(/\.gp-diff-word-del\s*\{[^}]*border-bottom:\s*2px\s+solid\s+rgb\(var\(--c-danger\)\)/);
+      expect(css).toMatch(/\.gp-diff-word-add\s*\{[^}]*border-bottom:\s*2px\s+solid\s+rgb\(var\(--c-ok\)\)/);
     });
   });
 });
