@@ -34,6 +34,7 @@ pub async fn cmd_terminal_spawn(
     session_id: Option<String>,
     reopen_row_id: Option<String>,
     purpose: Option<String>,
+    budget_envelope: Option<String>,
     on_output: crate::terminal::OutputChannel,
 ) -> Result<crate::terminal::TerminalSpawned, IpcError> {
     let state = state.inner().clone();
@@ -115,6 +116,23 @@ pub async fn cmd_terminal_spawn(
             session_id
         } else {
             resume.map(|r| r.session_id).or(session_id)
+        };
+        // Merge any explicit budget envelope into the spawn environment so
+        // `spawn_at_with_isolation` verifies and injects it into the PTY.
+        let env = match budget_envelope
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(token) => {
+                let mut map = env.unwrap_or_default();
+                map.insert(
+                    crate::terminal::budget_envelope::BUDGET_ENVELOPE_ENV.to_owned(),
+                    token.to_owned(),
+                );
+                Some(map)
+            }
+            None => env,
         };
         // The spawn owner records the session in the ledger; these are the
         // facts only this command knows.

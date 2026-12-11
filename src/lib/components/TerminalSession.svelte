@@ -524,6 +524,7 @@
     splitSlot = null,
     attentionLabel = null,
     initialPermissionMode = null,
+    budgetEnvelope = null,
     parentSessionId = null,
     childAlias = null,
     onGridChange = () => {},
@@ -550,6 +551,7 @@
     /** Take over this still-running session (left by a reloaded page) instead of starting one. */
     attachSessionId?: string;
     initialPermissionMode?: PermissionMode | null;
+    budgetEnvelope?: string | null;
     parentSessionId?: string | null;
     childAlias?: string | null;
     /** The grid or the cell size changed: what a pane next to this one would hold is worth asking again. */
@@ -2112,6 +2114,7 @@
             sessionId: !spawnResume || spawnResume.fork ? hostedId : null,
             reopenRowId,
             purpose: purpose ?? null,
+            budgetEnvelope: budgetEnvelope ?? null,
             onOutput,
           }));
         },

@@ -224,6 +224,8 @@ pub enum Request {
         prompt: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         task_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        budget_envelope: Option<String>,
     },
     /// Asks the app owner to snapshot `refs/heads`, `refs/tags`, and
     /// `git stash create` under `refs/gitpulse/ops/<n>` before a gated agent
@@ -460,7 +462,15 @@ impl Request {
                 branch,
                 prompt,
                 task_id,
+                budget_envelope,
             } => {
+                if let Some(env) = budget_envelope.as_deref() {
+                    if env.is_empty() || env.len() > 4096 || env.chars().any(char::is_control) {
+                        return Err(
+                            "deliver budget_envelope is empty, too long or not printable".into(),
+                        );
+                    }
+                }
                 if id.is_empty() || id.len() > MAX_NATIVE_ID || id.chars().any(char::is_control) {
                     return Err("deliver request id is empty, too long or not printable".into());
                 }

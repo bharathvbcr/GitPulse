@@ -17,6 +17,8 @@ struct LaunchInput {
     id: String,
     #[serde(default)]
     max_continuations: Option<u32>,
+    #[serde(default)]
+    budget_envelope: Option<String>,
 }
 
 /// Managed-run identities are shorter than the general record identifier.
@@ -47,11 +49,11 @@ fn parse(input: &str) -> Result<String, WorkbenchError> {
     Ok(input.id)
 }
 
-fn parse_launch(input: &str) -> Result<(String, Option<u32>), WorkbenchError> {
-    if input.len() > 1024 {
+fn parse_launch(input: &str) -> Result<(String, Option<u32>, Option<String>), WorkbenchError> {
+    if input.len() > 8192 {
         return Err(WorkbenchError::new(
             "invalid_input",
-            "Managed control exceeds 1 KiB.",
+            "Managed control exceeds 8 KiB.",
         ));
     }
     let parsed: LaunchInput = serde_json::from_str(input)
@@ -72,12 +74,26 @@ fn parse_launch(input: &str) -> Result<(String, Option<u32>), WorkbenchError> {
             ))
         }
     };
-    Ok((parsed.id, max_continuations))
+    let budget_envelope = parsed
+        .budget_envelope
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if let Some(ref env) = budget_envelope {
+        crate::terminal::budget_envelope::verify_envelope(env)
+            .map_err(|msg| WorkbenchError::new("budget_refused", msg))?;
+    }
+    Ok((parsed.id, max_continuations, budget_envelope))
 }
 
 /// Parameters sent to `work.runs.managed.prepare`, kept in one function so
 /// `scripts/serve-ops-contract.test.ts` checks them against `ManagedPrepareParams`.
-pub(crate) fn prepare_params(id: &str, max_continuations: Option<u32>) -> Value {
+pub(crate) fn prepare_params(
+    id: &str,
+    max_continuations: Option<u32>,
+    budget_envelope: Option<&str>,
+) -> Value {
     let request_id = format!("managed_launch_{id}");
     let expected_revision = terminal_launch::PREPARED_REVISION;
     let mut params = json!({
@@ -87,6 +103,9 @@ pub(crate) fn prepare_params(id: &str, max_continuations: Option<u32>) -> Value 
     });
     if let Some(n) = max_continuations.filter(|n| *n > 0) {
         params["max_continuations"] = json!(n);
+    }
+    if let Some(env) = budget_envelope.map(str::trim).filter(|s| !s.is_empty()) {
+        params["budget_envelope"] = json!(env);
     }
     params
 }
@@ -119,7 +138,7 @@ struct Prepared {
 pub(super) fn launch(state: &WorkbenchState, input: &str) -> Result<Value, WorkbenchError> {
     // Refused rather than waited for: a managed launch blocks for the
     // provider's whole startup, and the caller can retry.
-    let (id, _) = parse_launch(input)?;
+    let (id, _, _) = parse_launch(input)?;
     let _launch = state.0.managed_launches.try_enter(&id)?;
     launch_with(
         state,
@@ -211,7 +230,7 @@ fn launch_with(
     mut call: impl FnMut(&str, Value) -> Result<Value, WorkbenchError>,
     observe: impl FnOnce(u32) -> Result<String, String>,
 ) -> Result<Value, WorkbenchError> {
-    let (id, max_continuations) = parse_launch(input)?;
+    let (id, max_continuations, explicit_envelope) = parse_launch(input)?;
     let row = saved(state, &id)?;
     if row["item"]["state"] != "prepared" && row["item"]["state"] != "starting" {
         // Retrying a lost result reads the same attempt; it never starts another.
@@ -237,11 +256,21 @@ fn launch_with(
             ),
         ));
     }
+    let effective_envelope = match explicit_envelope {
+        Some(env) => Some(env),
+        None => {
+            let root_task = row["item"]["task_id"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&id);
+            crate::terminal::budget_envelope::mint_root_envelope(root_task).ok()
+        }
+    };
     // Stable for this attempt across UI reloads. The store forbids repeating a
     // consumed claim; only the owning live Manvi session can recover this call.
     let prepared = match call(
         "work.runs.managed.prepare",
-        prepare_params(&id, max_continuations),
+        prepare_params(&id, max_continuations, effective_envelope.as_deref()),
     ) {
         Ok(prepared) => prepared,
         Err(error) => return Err(release_unclaimed(state, &id, error)),

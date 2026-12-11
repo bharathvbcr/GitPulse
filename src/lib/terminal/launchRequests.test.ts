@@ -367,6 +367,48 @@ describe("parseAgentKickoffRequest", () => {
       })?.permissionMode,
     ).toBeUndefined();
   });
+
+  it("preserves valid gpbe_ budget_envelope values and rejects malformed envelopes", () => {
+    const validEnvelope = "gpbe_eyJ2IjoxLCJyb290X3Rhc2tfaWQiOiJ0LTEifQ." + "a".repeat(64);
+    expect(
+      parseAgentKickoffRequest({
+        repo: "/repo",
+        provider: "claude",
+        prompt: "Implement feature",
+        budget_envelope: validEnvelope,
+      })?.budgetEnvelope,
+    ).toBe(validEnvelope);
+
+    expect(
+      parseAgentKickoffRequest({
+        repo: "/repo",
+        provider: "claude",
+        prompt: "Implement feature",
+        budget_envelope: "not-a-gpbe-token",
+      }),
+    ).toBeNull();
+
+    expect(
+      parseAgentKickoffRequest({
+        repo: "/repo",
+        provider: "claude",
+        prompt: "Implement feature",
+        budget_envelope: "gpbe_bad\ntoken",
+      }),
+    ).toBeNull();
+  });
+
+  it("forwards budgetEnvelope through terminalLaunchRequests.request to the panel", async () => {
+    const requests = createTerminalLaunchRequests();
+    const validEnvelope = "gpbe_eyJ2IjoxLCJyb290X3Rhc2tfaWQiOiJ0LTIifQ." + "b".repeat(64);
+    const pending = requests.request("/repo-budget", "claude", "Run task", undefined, {
+      budgetEnvelope: validEnvelope,
+    });
+    const claimed = requests.take("/repo-budget");
+    expect(claimed?.budgetEnvelope).toBe(validEnvelope);
+    claimed?.complete();
+    await expect(pending).resolves.toBeUndefined();
+  });
 });
 
 // A session start runs the repository's own code, which an inert repository

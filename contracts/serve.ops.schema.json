@@ -728,6 +728,10 @@
       "type": "object",
       "required": false,
       "fields": {
+        "budget_envelope": {
+          "type": "string",
+          "required": false
+        },
         "expected_revision": {
           "type": "integer",
           "required": true
@@ -2046,6 +2050,10 @@
         "base": {
           "type": "string",
           "required": true
+        },
+        "budget_envelope": {
+          "type": "string",
+          "required": false
         },
         "head": {
           "type": "string",

@@ -2703,6 +2703,7 @@ fn agent_deliver_echoes_request_id_and_caps_concurrent_handlers_at_four() {
         branch: None,
         prompt: None,
         task_id: None,
+        budget_envelope: None,
     };
 
     // Unattached owner refuses cleanly.

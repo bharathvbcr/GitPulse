@@ -364,6 +364,10 @@ const NO_TS_MIRROR = new Map<string, string>([
     "RateWaitReason",
     "rides in workbench RateLimitWait, used only by rate_governor.rs and queue_driver.rs helpers (dead code outside tests); no command or event returns it",
   ],
+  [
+    "ConsumptionKind",
+    "budget-envelope consumption record kind (terminal/budget_envelope.rs), serialized only to dc-store evidence rows shared between Rust and Manvi; no Tauri command or event carries it and the frontend never reads it",
+  ],
 ]);
 
 /** serde's rename_all, for the rules this repo uses. */

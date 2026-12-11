@@ -42,6 +42,9 @@ pub const LEGACY_SESSION_TOKEN_ENV: &str = "GITPULSE_SESSION_TOKEN";
 /// Prefix on every minted [`SESSION_TOKEN_ENV`] value so capability tokens can
 /// be recognized and scrubbed unconditionally from terminal screen reads.
 pub const SESSION_TOKEN_PREFIX: &str = "gpst_";
+pub use crate::terminal::budget_envelope::{
+    BUDGET_ENVELOPE_ENV, BUDGET_ENVELOPE_PREFIX, LEGACY_BUDGET_ENVELOPE_ENV,
+};
 /// Emitted when an authenticated parent session spawns a scoped child session.
 pub const CHILD_SPAWNED_EVENT: &str = "terminal-child-spawned";
 /// Emitted when an authenticated session asks the UI to open a repository file
@@ -609,10 +612,12 @@ fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
 }
 
 /// Scrubs secrets via [`crate::ledger::redact::text`] and replaces any
-/// `gpst_<64-hex>` capability token with `[REDACTED]`.
+/// `gpst_<64-hex>` session token or `gpbe_<payload>.<sig>` budget envelope
+/// token with `<redacted>`.
 pub(crate) fn scrub_screen_text(raw: &str) -> String {
     let scrubbed = crate::ledger::redact::text(raw);
-    scrub_session_tokens(&scrubbed)
+    let no_session = scrub_session_tokens(&scrubbed);
+    crate::terminal::budget_envelope::scrub_budget_envelopes(&no_session)
 }
 
 const MIN_SCRUB_SESSION_TOKEN_HEX: usize = 16;

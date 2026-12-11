@@ -784,7 +784,8 @@ fn redact_value_at_depth(value: &str, depth: usize) -> String {
 /// that a GitHub token was involved — while the secret itself does not reach
 /// the disk.
 pub fn text(value: &str) -> String {
-    redact_value_at_depth(value, 0)
+    let redacted = redact_value_at_depth(value, 0);
+    crate::terminal::budget_envelope::scrub_budget_envelopes(&redacted)
 }
 
 /// Whether `text` carries anything the secret gate would stop.
