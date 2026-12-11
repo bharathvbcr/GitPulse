@@ -1,7 +1,26 @@
 import { describe, expect, it } from "vitest";
-import { isSettingsSectionId, SETTINGS_SECTION_IDS, SETTINGS_SECTIONS } from "./settingsSections";
+import {
+  isSettingsSectionId,
+  LEGACY_SETTINGS_SECTION_ALIASES,
+  resolveSettingsSection,
+  SETTINGS_SECTION_IDS,
+  SETTINGS_SECTIONS,
+} from "./settingsSections";
 
 describe("isSettingsSectionId", () => {
+  it("exposes the 7 consolidated top-level sections", () => {
+    expect(SETTINGS_SECTION_IDS).toEqual([
+      "appearance",
+      "workspace",
+      "git",
+      "terminal",
+      "agents",
+      "system",
+      "profiles",
+    ]);
+    expect(SETTINGS_SECTIONS).toHaveLength(7);
+  });
+
   it("accepts every catalog id and refuses others", () => {
     for (const id of SETTINGS_SECTION_IDS) {
       expect(isSettingsSectionId(id)).toBe(true);
@@ -9,6 +28,45 @@ describe("isSettingsSectionId", () => {
     expect(isSettingsSectionId("nope")).toBe(false);
     expect(isSettingsSectionId(1)).toBe(false);
     expect(isSettingsSectionId(null)).toBe(false);
+  });
+});
+
+describe("resolveSettingsSection", () => {
+  it("resolves every current section id directly", () => {
+    for (const id of SETTINGS_SECTION_IDS) {
+      expect(resolveSettingsSection(id)).toEqual({ section: id });
+    }
+  });
+
+  it("maps every retired legacy section id to a valid current section and group", () => {
+    const legacyIds = [
+      "layout",
+      "views",
+      "features",
+      "mods",
+      "keybindings",
+      "graph",
+      "diff",
+      "analysis",
+      "hygiene",
+      "permissions",
+      "awake",
+      "updates",
+    ] as const;
+    for (const legacy of legacyIds) {
+      const target = resolveSettingsSection(legacy);
+      expect(target, legacy).not.toBeNull();
+      expect(SETTINGS_SECTION_IDS).toContain(target!.section);
+      expect(target).toEqual(LEGACY_SETTINGS_SECTION_ALIASES[legacy]);
+    }
+  });
+
+  it("returns null for unknown or non-string inputs", () => {
+    expect(resolveSettingsSection("nope")).toBeNull();
+    expect(resolveSettingsSection("")).toBeNull();
+    expect(resolveSettingsSection(1)).toBeNull();
+    expect(resolveSettingsSection(null)).toBeNull();
+    expect(resolveSettingsSection(undefined)).toBeNull();
   });
 });
 

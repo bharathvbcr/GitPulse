@@ -4,8 +4,6 @@
   import { themeStore, type ThemePreference } from "../stores/themeStore";
   import { interfaceStore, type StatusBarWidgetId } from "../stores/interfaceStore";
   import LazyMount from "./LazyMount.svelte";
-  import { REGISTERED_VIEWS } from "../views/viewRegistry";
-  import type { GlobalSurfaceName } from "../features/catalog";
   import {
     backdropFade,
     backdropFadeOut,
@@ -18,31 +16,21 @@
   import { LAYERS } from "../ui/layers";
   import {
     Settings,
-    ShieldCheck,
     Palette,
     PanelsTopLeft,
-    Eye,
-    ToggleRight,
     GitBranch,
-    FileCode,
-    FlaskConical,
     RefreshCw,
     Plug,
-    Lock,
     Copy,
     Check,
     AlertTriangle,
     RotateCcw,
     Search,
-    Keyboard,
     X,
-    Puzzle,
     SquareTerminal,
     Sliders,
-    ArrowUp,
-    ArrowDown,
+    Eye,
     EyeOff,
-    Moon,
   } from "@lucide/svelte";
 
   const loadModsSection = () => import("./settings/ModsSettingsSection.svelte");
@@ -71,7 +59,7 @@
   import { productTour } from "../tools/productTour";
   import {
     SETTINGS_SECTIONS,
-    isSettingsSectionId,
+    resolveSettingsSection,
     type SettingsSectionId,
   } from "../ui/settingsSections";
   import {
@@ -96,7 +84,6 @@
   } from "../desktop/launchAtLogin";
   import { launchAtLoginMechanism, shortcutTextLabel, statusIconLocationName, statusIconSettingLabel } from "../ui/platformCopy";
   import { appleIntelligenceStatus, appleReady, type AppleIntelligenceStatus } from "../ai/appleIntelligence";
-  import { VIEW_NAV } from "../views/viewNav";
   import type { GraphWidthMode } from "../graph/graphLayout";
   import type { RefScope } from "../graph/refScope";
   import type { StatusBarMode } from "../ui/statusBarMode";
@@ -112,6 +99,7 @@
   import SettingSegment from "./SettingSegment.svelte";
   import AppearanceSettings from "./AppearanceSettings.svelte";
   import FeatureSettings from "./FeatureSettings.svelte";
+  import ModulesVisibilitySettings from "./ModulesVisibilitySettings.svelte";
   import PermissionsSettings from "./PermissionsSettings.svelte";
   import ExternalToolsPanel from "./ExternalToolsPanel.svelte";
   import TrustedFoldersSetting from "./TrustedFoldersSetting.svelte";
@@ -171,7 +159,7 @@
     onClose,
   }: {
     isOpen?: boolean;
-    requestedSection?: SettingsSectionId | null;
+    requestedSection?: string | null;
     onClose?: () => void;
   } = $props();
 
@@ -197,22 +185,34 @@
 
   let activeSection = $state<SettingsSectionId>("appearance");
 
+  async function openResolvedSection(section: unknown) {
+    const resolved = resolveSettingsSection(section);
+    if (!resolved) return;
+    query = "";
+    activeSection = resolved.section;
+    if (resolved.group) {
+      await tick();
+      const targetGroup = (groupsBySection.get(resolved.section) ?? []).find(
+        (group) => group.label === resolved.group,
+      );
+      if (targetGroup) jumpToGroup(resolved.section, targetGroup);
+    }
+  }
+
   $effect(() => {
     const onOpenSettings = (event: Event) => {
       const section = (event as CustomEvent<{ section?: unknown }>).detail?.section;
-      if (!isSettingsSectionId(section)) return;
-      query = "";
-      activeSection = section;
+      void openResolvedSection(section);
     };
     window.addEventListener("waylode:open-settings", onOpenSettings);
     return () => window.removeEventListener("waylode:open-settings", onOpenSettings);
   });
 
   $effect(() => {
-    if (isOpen && requestedSection && isSettingsSectionId(requestedSection)) {
+    if (isOpen && requestedSection) {
+      const target = requestedSection;
       untrack(() => {
-        query = "";
-        activeSection = requestedSection;
+        void openResolvedSection(target);
       });
     }
   });
@@ -692,8 +692,6 @@
   let mcpCopied = $state("");
   let mcpCopyTimer: ReturnType<typeof setTimeout> | undefined;
 
-  let hiddenViews = $derived($interfaceStore.hiddenViews);
-
   $effect(() => {
     // Clearing stale manual status whenever the user switches release channels.
     void activeUpdateChannel;
@@ -797,21 +795,12 @@
 
   const SECTION_ICONS: Record<SettingsSectionId, typeof Settings> = {
     appearance: Palette,
-    layout: PanelsTopLeft,
-    views: Eye,
-    features: ToggleRight,
-    mods: Puzzle,
+    workspace: PanelsTopLeft,
+    git: GitBranch,
     terminal: SquareTerminal,
-    profiles: Sliders,
-    graph: GitBranch,
-    diff: FileCode,
-    analysis: FlaskConical,
-    keybindings: Keyboard,
     agents: Plug,
-    permissions: Lock,
-    hygiene: ShieldCheck,
-    awake: Moon,
-    updates: RefreshCw,
+    system: RefreshCw,
+    profiles: Sliders,
   };
 
   const SIDEBAR_SIDE_OPTIONS = [
@@ -819,29 +808,47 @@
     { value: "right" as const, label: "Right", title: "Dock sidebar on the right edge" },
   ];
 
-  const STATUS_WIDGET_LABELS: readonly { id: StatusBarWidgetId; label: string }[] = [
-    { id: "language", label: "Language bar" },
-    { id: "cadence", label: "Commit cadence" },
-    { id: "host_load", label: "Host load meter" },
-    { id: "manvi", label: "Manvi badge" },
-    { id: "palette", label: "Palette button" },
-    { id: "shortcuts", label: "Shortcuts button" },
+  const STATUS_WIDGET_LABELS: readonly {
+    id: StatusBarWidgetId;
+    label: string;
+    ariaLabel: string;
+    description?: string;
+  }[] = [
+    {
+      id: "language",
+      label: "Language mix",
+      ariaLabel: "Show the language mix in the status bar",
+    },
+    {
+      id: "cadence",
+      label: "Commit cadence",
+      ariaLabel: "Show commit cadence in the status bar",
+    },
+    {
+      id: "host_load",
+      label: "Host load meter",
+      ariaLabel: "Show the host load meter in the status bar",
+      description:
+        "Host-load sampling and protections keep running even when the gauge is hidden.",
+    },
+    {
+      id: "manvi",
+      label: "Manvi status",
+      ariaLabel: "Show Manvi status",
+      description:
+        "Policy and local-model status: in the status bar on a repository, in the title bar on Fleet, Agents and Tasks.",
+    },
+    {
+      id: "palette",
+      label: "Palette button",
+      ariaLabel: "Show the command palette button in the status bar",
+    },
+    {
+      id: "shortcuts",
+      label: "Shortcuts button",
+      ariaLabel: "Show the keyboard shortcuts button in the status bar",
+    },
   ];
-
-  const SURFACE_VISIBILITY_OPTIONS: readonly { id: GlobalSurfaceName; label: string }[] = [
-    { id: "fleet", label: "Fleet" },
-    { id: "agents", label: "Agents" },
-    { id: "tasks", label: "Tasks" },
-  ];
-
-  function moveViewOrder(index: number, delta: -1 | 1) {
-    const order = [...$interfaceStore.viewOrder];
-    const target = index + delta;
-    if (target < 0 || target >= order.length) return;
-    const [moved] = order.splice(index, 1);
-    order.splice(target, 0, moved);
-    interfaceStore.setViewOrder(order);
-  }
 
   const GRAPH_WIDTH_OPTIONS: readonly { value: GraphWidthMode; label: string; title: string }[] = [
     { value: "balanced", label: "Balanced", title: "Balanced width keeps commit messages prominent" },
@@ -1146,147 +1153,34 @@
                   onResetTips={resetTips}
                   onReplayTour={replayWalkthrough}
                 />
-              {:else if entry.id === "layout"}
+              {:else if entry.id === "workspace"}
                 <div class="flex flex-col gap-4">
-                  <section
-                    class="gp-card p-4 flex flex-col gap-1"
-                    hidden={!any(["status-icon", "hide-dock", "status-icon-counts", "launch-at-login"])}
-                  >
-                    <h3 class="gp-label mb-1">Background and startup</h3>
-                  <div data-setting="status-icon" hidden={!shown("status-icon")}>
-                    <SettingToggle
-                      label={statusIconSettingLabel($hostPlatform.os)}
-                      description="Show repository status while Waylode is in the background. Closing the window hides it; use Quit to exit."
-                      ariaLabel={`Show ${statusIconLocationName($hostPlatform.os)} status icon`}
-                      checked={$interfaceStore.showStatusIcon}
-                      onchange={(next) => interfaceStore.setShowStatusIcon(next)}
-                    />
-                  </div>
-                  <!-- Both rows act only while the status icon is on, so they sit
-                       under it, indented. -->
-                  <div class="flex flex-col gap-1 pl-4">
-                    <div data-setting="hide-dock" hidden={!shown("hide-dock")}>
-                      <SettingToggle
-                        label="Hide Dock icon while closed"
-                        description="Keep Waylode in the menu bar only after you close the window. Opening Waylode from the status panel restores the Dock."
-                        ariaLabel="Hide Dock icon while the main window is closed"
-                        checked={$interfaceStore.hideDockWhenClosed}
-                        disabled={!$interfaceStore.showStatusIcon}
-                        onchange={(next) => interfaceStore.setHideDockWhenClosed(next)}
-                      />
-                    </div>
-                    <div data-setting="status-icon-counts" hidden={!shown("status-icon-counts")}>
-                      <SettingToggle
-                        label="Show counts beside the icon"
-                        description={`Optional changed and conflict counts next to the ${statusIconLocationName($hostPlatform.os)} glyph. Off by default.`}
-                        ariaLabel={`Show counts beside the ${statusIconLocationName($hostPlatform.os)} status icon`}
-                        checked={$interfaceStore.statusIconCounts}
-                        disabled={!$interfaceStore.showStatusIcon}
-                        onchange={(next) => interfaceStore.setStatusIconCounts(next)}
-                      />
-                    </div>
-                  </div>
-                  <div data-setting="launch-at-login" hidden={!shown("launch-at-login")}>
-                    <SettingToggle
-                      label="Open at login"
-                      description={`Start Waylode when you sign in. Uses ${launchAtLoginMechanism($hostPlatform.os)}; the operating system is the source of truth.`}
-                      ariaLabel="Open Waylode at login"
-                      checked={launchAtLogin.state === "on"}
-                      disabled={launchRow.disabled}
-                      onchange={(next) => void setLaunchAtLogin(next)}
-                    />
-                    {#if launchRow.note}
-                      <p
-                        class="mt-1 text-micro {launchRow.note.tone === 'warn' ? 'text-warn' : 'text-textMuted'}"
-                        role="status"
-                      >
-                        {launchRow.note.text}
-                      </p>
-                    {/if}
-                  </div>
-                  </section>
-
                   <section
                     class="gp-card p-4 flex flex-col gap-4"
                     hidden={!any(["header-labels", "diagnostics-button"])}
                   >
                     <h3 class="gp-label">Header</h3>
-                  <div data-setting="header-labels" hidden={!shown("header-labels")}>
-                    <div class="text-textPrimary text-meta font-medium mb-2">Button labels</div>
-                    <SettingSegment
-                      ariaLabel="Header button labels"
-                      options={HEADER_LABEL_OPTIONS}
-                      value={$interfaceStore.headerLabels}
-                      onselect={(mode) => interfaceStore.setHeaderLabels(mode)}
-                    />
-                    <p class="text-textMuted text-micro mt-1.5">
-                      Automatic shows words on the header's buttons from 1100 px of window width
-                      and icons below it.
-                    </p>
-                  </div>
-
-                  <div data-setting="diagnostics-button" hidden={!shown("diagnostics-button")}>
-                    <div class="text-textPrimary text-meta font-medium mb-2">Diagnostics button</div>
-                    <SettingSegment
-                      ariaLabel="Diagnostics button visibility"
-                      options={DIAGNOSTICS_OPTIONS}
-                      value={$interfaceStore.diagnosticsButton}
-                      onselect={(mode) => interfaceStore.setDiagnosticsButton(mode)}
-                    />
-                  </div>
-                  </section>
-
-                  <section
-                    class="gp-card p-4 flex flex-col gap-1"
-                    hidden={!any(["status-bar", "language-bar", "harness-badges"])}
-                  >
-                    <h3 class="gp-label mb-1">Status bar</h3>
-                  <div data-setting="status-bar" hidden={!shown("status-bar")} class="pb-2">
-                    <div class="text-textPrimary text-meta font-medium mb-2">Detail</div>
-                    <SettingSegment
-                      ariaLabel="Status bar detail"
-                      options={STATUS_BAR_OPTIONS}
-                      value={$interfaceStore.statusBarMode}
-                      onselect={(mode) => interfaceStore.setStatusBarMode(mode)}
-                    />
-                    <p class="text-textMuted text-micro mt-1.5">
-                      A hidden bar still comes back for a parked merge or rebase, unresolved
-                      conflicts, or a stalled file watcher — decluttering never costs you a
-                      warning.
-                    </p>
-                  </div>
-                    <div data-setting="language-bar" hidden={!shown("language-bar")}>
-                      <SettingToggle
-                        label="Language mix"
-                        description="Dominant language in the status bar; click it for the full breakdown."
-                        ariaLabel="Show the language mix in the status bar"
-                        checked={$interfaceStore.showLanguageBar}
-                        onchange={(next) => interfaceStore.setShowLanguageBar(next)}
+                    <div data-setting="header-labels" hidden={!shown("header-labels")}>
+                      <div class="text-textPrimary text-meta font-medium mb-2">Button labels</div>
+                      <SettingSegment
+                        ariaLabel="Header button labels"
+                        options={HEADER_LABEL_OPTIONS}
+                        value={$interfaceStore.headerLabels}
+                        onselect={(mode) => interfaceStore.setHeaderLabels(mode)}
                       />
-                      {#if $interfaceStore.showLanguageBar}
-                        <div class="mt-1 mb-2 pl-4 flex flex-col gap-1.5">
-                          <div class="text-textPrimary text-meta font-medium">Code percentage basis</div>
-                          <SettingSegment
-                            ariaLabel="Code percentage calculation options"
-                            options={CODE_PERCENTAGE_OPTIONS}
-                            value={$interfaceStore.codePercentageMode}
-                            onselect={(mode) => interfaceStore.setCodePercentageMode(mode)}
-                          />
-                          <p class="text-textMuted text-micro">
-                            {$interfaceStore.codePercentageMode === "code-only"
-                              ? "Percentages reflect only programming code files; markdowns and notes are excluded."
-                              : "Note: Markdowns and note files are counted toward percentages with an explanatory note."}
-                          </p>
-                        </div>
-                      {/if}
+                      <p class="text-textMuted text-micro mt-1.5">
+                        Automatic shows words on the header's buttons from 1100 px of window width
+                        and icons below it.
+                      </p>
                     </div>
-                    <div data-setting="harness-badges" hidden={!shown("harness-badges")}>
-                      <SettingToggle
-                        label="Manvi status"
-                        description="Policy and local-model status: in the status bar on a repository, in the title bar on Fleet, Agents and Tasks."
-                        ariaLabel="Show Manvi status"
-                        checked={$interfaceStore.showHarnessBadges}
-                        onchange={(next) => interfaceStore.setShowHarnessBadges(next)}
+
+                    <div data-setting="diagnostics-button" hidden={!shown("diagnostics-button")}>
+                      <div class="text-textPrimary text-meta font-medium mb-2">Diagnostics button</div>
+                      <SettingSegment
+                        ariaLabel="Diagnostics button visibility"
+                        options={DIAGNOSTICS_OPTIONS}
+                        value={$interfaceStore.diagnosticsButton}
+                        onselect={(mode) => interfaceStore.setDiagnosticsButton(mode)}
                       />
                     </div>
                   </section>
@@ -1338,7 +1232,7 @@
                     class="gp-card p-4 flex flex-col gap-3"
                     hidden={!shown("workspace-chrome")}
                   >
-                    <h3 class="gp-label">Workspace frame &amp; status bar widgets</h3>
+                    <h3 class="gp-label">Workspace frame &amp; focus</h3>
                     <div data-setting="workspace-chrome" hidden={!shown("workspace-chrome")} class="flex flex-col gap-3">
                       <div class="flex items-center justify-between gap-4">
                         <div>
@@ -1359,142 +1253,277 @@
                         checked={$interfaceStore.zenMode}
                         onchange={(next) => interfaceStore.setZenMode(next)}
                       />
+                    </div>
+                  </section>
+
+                  <section
+                    class="gp-card p-4 flex flex-col gap-3"
+                    hidden={!shown("status-bar")}
+                  >
+                    <h3 class="gp-label">Status bar</h3>
+                    <div data-setting="status-bar" hidden={!shown("status-bar")} class="flex flex-col gap-3">
+                      <div>
+                        <div class="text-textPrimary text-meta font-medium mb-2">Detail</div>
+                        <SettingSegment
+                          ariaLabel="Status bar detail"
+                          options={STATUS_BAR_OPTIONS}
+                          value={$interfaceStore.statusBarMode}
+                          onselect={(mode) => interfaceStore.setStatusBarMode(mode)}
+                        />
+                        <p class="text-textMuted text-micro mt-1.5">
+                          A hidden bar still comes back for a parked merge or rebase, unresolved
+                          conflicts, or a stalled file watcher — decluttering never costs you a
+                          warning.
+                        </p>
+                      </div>
                       <div>
                         <div class="text-textPrimary text-meta font-medium mb-1.5">Status bar widgets</div>
-                        <div class="grid grid-cols-2 sm:grid-cols-3 gap-x-4 gap-y-1">
+                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-1">
                           {#each STATUS_WIDGET_LABELS as w (w.id)}
                             <Checkbox
                               label={w.label}
-                              ariaLabel="Show {w.label} in status bar"
+                              description={w.description}
+                              ariaLabel={w.ariaLabel}
                               checked={$interfaceStore.statusBarWidgets[w.id]}
                               onchange={(next) => interfaceStore.setStatusBarWidget(w.id, next)}
                             />
                           {/each}
                         </div>
                       </div>
-                    </div>
-                  </section>
-                </div>
-              {:else if entry.id === "views"}
-                <div class="flex flex-col gap-4">
-                <div class="gp-card p-4 flex flex-col gap-4" data-setting="view-visibility" hidden={!shown("view-visibility")}>
-                  <p class="text-textMuted text-micro leading-relaxed">
-                    Unchecking a view removes it from the header only. It stays reachable from
-                    the command palette ({shortcutTextLabel("⌘K", $hostPlatform.os)}) and the View menu, the view you are currently in
-                    always shows, and Work reappears on its own while conflicts are
-                    unresolved — its Overview leads with the conflict editor until they are.
-                  </p>
-
-                  <!-- One flat list: the header is four tabs, so grouping
-                       them under "header tabs" / "header menu" headings would
-                       be describing a distinction that no longer exists. -->
-                  <div class="grid grid-cols-2 gap-x-6 gap-y-1">
-                    {#each VIEW_NAV as item (item.id)}
-                      {@const isShown = !hiddenViews.includes(item.id)}
-                      <Checkbox
-                        label={item.label}
-                        ariaLabel="Show {item.label} in the header"
-                        checked={isShown}
-                        onchange={(picked) => interfaceStore.setViewHidden(item.id, !picked)}
-                      />
-                    {/each}
-                  </div>
-
-                  <div class="flex items-center justify-between gap-3">
-                    <span class="text-textMuted text-micro">
-                      {hiddenViews.length === 0
-                        ? "Every view is listed in the header."
-                        : `${hiddenViews.length} view${hiddenViews.length === 1 ? "" : "s"} hidden from the header.`}
-                    </span>
-                    <button
-                      type="button"
-                      onclick={() => interfaceStore.showAllViews()}
-                      disabled={hiddenViews.length === 0}
-                      class="gp-btn shrink-0" data-size="sm"
-                    >
-                      Show all
-                    </button>
-                  </div>
-                </div>
-                <div class="gp-card p-4 flex flex-col gap-4" data-setting="view-sections" hidden={!shown("view-sections")}>
-                  <div>
-                    <h3 class="gp-label mb-1">Header view order</h3>
-                    <div class="flex flex-col gap-1">
-                      {#each $interfaceStore.viewOrder as tab, idx (tab)}
-                        {@const label = VIEW_NAV.find((v) => v.id === tab)?.label ?? tab}
-                        <div class="flex items-center justify-between py-1 px-2 rounded-lg bg-background/40 border border-edge">
-                          <span class="text-xs text-textPrimary">{label}</span>
-                          <div class="flex items-center gap-1">
-                            <button type="button" class="gp-icon-btn" disabled={idx === 0} onclick={() => moveViewOrder(idx, -1)} aria-label="Move {label} earlier">
-                              <ArrowUp size={12} />
-                            </button>
-                            <button type="button" class="gp-icon-btn" disabled={idx === $interfaceStore.viewOrder.length - 1} onclick={() => moveViewOrder(idx, 1)} aria-label="Move {label} later">
-                              <ArrowDown size={12} />
-                            </button>
-                          </div>
+                      {#if $interfaceStore.statusBarWidgets.language}
+                        <div class="pt-2 flex flex-col gap-1.5">
+                          <div class="text-textPrimary text-meta font-medium">Code percentage basis</div>
+                          <SettingSegment
+                            ariaLabel="Code percentage calculation options"
+                            options={CODE_PERCENTAGE_OPTIONS}
+                            value={$interfaceStore.codePercentageMode}
+                            onselect={(mode) => interfaceStore.setCodePercentageMode(mode)}
+                          />
+                          <p class="text-textMuted text-micro">
+                            {$interfaceStore.codePercentageMode === "code-only"
+                              ? "Percentages reflect only programming code files; markdowns and notes are excluded."
+                              : "Note: Markdowns and note files are counted toward percentages with an explanatory note."}
+                          </p>
                         </div>
-                      {/each}
-                    </div>
-                  </div>
-                  <div>
-                    <h3 class="gp-label mb-1">Global surfaces in header</h3>
-                    <div class="grid grid-cols-3 gap-2">
-                      {#each SURFACE_VISIBILITY_OPTIONS as surf (surf.id)}
-                        <Checkbox
-                          label={surf.label}
-                          ariaLabel="Show {surf.label} in header"
-                          checked={!$interfaceStore.hiddenSurfaces.includes(surf.id)}
-                          onchange={(picked) => interfaceStore.setSurfaceHidden(surf.id, !picked)}
-                        />
-                      {/each}
-                    </div>
-                  </div>
-                  <div>
-                    <div class="flex items-center justify-between mb-1">
-                      <h3 class="gp-label">Hidden view sections</h3>
-                      {#if $interfaceStore.hiddenSections.length > 0}
-                        <button type="button" class="gp-btn" data-size="sm" onclick={() => interfaceStore.showAllSections()}>Show all sections</button>
                       {/if}
                     </div>
-                    <div class="grid grid-cols-2 gap-x-6 gap-y-1">
-                      {#each Object.values(REGISTERED_VIEWS) as view (view.id)}
-                        {#each view.sections ?? [] as section (section.id)}
-                          {@const key = `${view.id}:${section.id}`}
-                          <Checkbox
-                            label="{view.label} → {section.label}"
-                            ariaLabel="Show {view.label} {section.label}"
-                            checked={!$interfaceStore.hiddenSections.includes(key)}
-                            onchange={(picked) => interfaceStore.setSectionHidden(view.id, section.id, !picked)}
-                          />
-                        {/each}
-                      {/each}
-                    </div>
-                  </div>
-                </div>
-                </div>
-              {:else if entry.id === "features"}
-                <div class="flex flex-col gap-4">
-                  <div class="gp-card p-4 flex flex-col gap-4" data-setting="features-views" hidden={!shown("features-views")}>
-                    <FeatureSettings group="views" />
-                  </div>
-                  <div class="gp-card p-4 flex flex-col gap-4" data-setting="features-sections" hidden={!shown("features-sections")}>
-                    <FeatureSettings group="sections" />
-                  </div>
-                  <div class="gp-card p-4 flex flex-col gap-4" data-setting="features-surfaces" hidden={!shown("features-surfaces")}>
-                    <FeatureSettings group="surfaces" />
-                  </div>
-                  <div class="gp-card p-4 flex flex-col gap-4" data-setting="features-hide" hidden={!shown("features-hide")}>
-                    <FeatureSettings group="hide" />
+                  </section>
+
+                  <div class="gp-card p-4 flex flex-col gap-4" data-setting="modules-visibility" hidden={!shown("modules-visibility")}>
+                    <ModulesVisibilitySettings />
                   </div>
                   <div class="gp-card p-4 flex flex-col gap-4" data-setting="features-background" hidden={!shown("features-background")}>
                     <FeatureSettings group="background" />
                   </div>
+
+                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["keybindings-editor"])}>
+                    <div data-setting="keybindings-editor" hidden={!shown("keybindings-editor")}>
+                      <KeybindingsSettings mode="editor" />
+                    </div>
+                  </section>
+                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["config-portability"])}>
+                    <div data-setting="config-portability" hidden={!shown("config-portability")}>
+                      <KeybindingsSettings mode="portability" />
+                    </div>
+                  </section>
+
+                  <div data-setting="mods-manager" hidden={!shown("mods-manager")}>
+                    {#if isOpen && activeSection === "workspace"}
+                      <LazyMount load={loadModsSection} name="Mods manager" />
+                    {/if}
+                  </div>
                 </div>
-              {:else if entry.id === "mods"}
-                <div data-setting="mods-manager" hidden={!shown("mods-manager")}>
-                  {#if isOpen && activeSection === "mods"}
-                    <LazyMount load={loadModsSection} name="Mods manager" />
-                  {/if}
+              {:else if entry.id === "git"}
+                <div class="flex flex-col gap-4">
+                  <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["graph-width", "ref-scope"])}>
+                    <h3 class="gp-label">Commit graph</h3>
+                    <div data-setting="graph-width" hidden={!shown("graph-width")}>
+                      <div class="text-textPrimary text-meta font-medium mb-2">Width</div>
+                      <SettingSegment
+                        ariaLabel="Graph width"
+                        options={GRAPH_WIDTH_OPTIONS}
+                        value={$interfaceStore.graphWidthMode}
+                        onselect={(mode) => interfaceStore.setGraphWidthMode(mode)}
+                      />
+                    </div>
+                    <div data-setting="ref-scope" hidden={!shown("ref-scope")}>
+                      <div class="text-textPrimary text-meta font-medium mb-2">Refs drawn</div>
+                      <SettingSegment
+                        ariaLabel="Refs drawn"
+                        options={REF_SCOPE_OPTIONS}
+                        value={$interfaceStore.graphRefScope}
+                        onselect={(scope) => interfaceStore.setGraphRefScope(scope)}
+                      />
+                      <p class="text-textMuted text-micro mt-1.5">
+                        Namespaces outside branches, remotes and tags — agent turn
+                        checkpoints, prefetch mirrors, CI pull refs — can add dozens of
+                        branches nothing in the UI can name. They are left out by default,
+                        and whatever is left out is named above the graph rather than
+                        silently dropped.
+                      </p>
+                    </div>
+                  </section>
+                  <section class="gp-card p-4 flex flex-col gap-1" hidden={!any(["graph-avatars", "github-avatars"])}>
+                    <h3 class="gp-label mb-1">Authors</h3>
+                    <div data-setting="graph-avatars" hidden={!shown("graph-avatars")}>
+                      <SettingToggle
+                        label="Author avatars"
+                        description="Initial badges beside the branches in the graph."
+                        ariaLabel="Show author avatars in the commit graph"
+                        checked={$interfaceStore.showGraphAvatars}
+                        onchange={(next) => interfaceStore.setShowGraphAvatars(next)}
+                      />
+                    </div>
+                    <div data-setting="github-avatars" hidden={!shown("github-avatars")}>
+                      <SettingToggle
+                        label="Show GitHub profile pictures"
+                        description="On by default. When a repository has a GitHub remote, Waylode asks GitHub through the GitHub CLI which account each commit email belongs to, and loads profile pictures from avatars.githubusercontent.com. Commits made with a GitHub noreply address load their picture directly from there. Off shows initials only and makes no requests."
+                        ariaLabel="Show GitHub profile pictures for commit authors"
+                        checked={$interfaceStore.showGithubAvatars}
+                        onchange={(next) => interfaceStore.setShowGithubAvatars(next)}
+                      />
+                    </div>
+                  </section>
+
+                  <section
+                    class="gp-card p-4 flex flex-col gap-3"
+                    hidden={!any(["diff-layout", "diff-wrap", "diff-syntax", "diff-whitespace"])}
+                  >
+                    <div>
+                      <h3 class="gp-label">Opening a diff</h3>
+                      <p class="text-textMuted text-micro mt-1">
+                        These set what a diff <em>opens</em> as. The toolbar above each diff
+                        still switches the file in front of you; what changes here is where it
+                        starts, which used to reset on every file.
+                      </p>
+                    </div>
+
+                    <div data-setting="diff-layout" hidden={!shown("diff-layout")} class="pb-1">
+                      <div class="text-textPrimary text-meta font-medium mb-2">Default layout</div>
+                      <SettingSegment
+                        ariaLabel="Default diff layout"
+                        options={DIFF_LAYOUT_OPTIONS}
+                        value={$interfaceStore.diffLayout}
+                        onselect={(layout) => interfaceStore.setDiffLayout(layout)}
+                      />
+                    </div>
+
+                    <div class="flex flex-col gap-1">
+                      <div data-setting="diff-wrap" hidden={!shown("diff-wrap")}>
+                        <SettingToggle
+                          label="Wrap long lines"
+                          description="Reflows instead of scrolling sideways. Wrapping is only offered on diffs under 4,000 rows — beyond that the rows stay fixed-height so the list can stay windowed."
+                          ariaLabel="Open diffs with word wrap on"
+                          checked={$interfaceStore.diffWordWrap}
+                          onchange={(next) => interfaceStore.setDiffWordWrap(next)}
+                        />
+                      </div>
+                      <div data-setting="diff-syntax" hidden={!shown("diff-syntax")}>
+                        <SettingToggle
+                          label="Syntax highlighting"
+                          description="Language coloring inside diff rows. Turning it off makes very large diffs cheaper to scroll."
+                          ariaLabel="Open diffs with syntax highlighting on"
+                          checked={$interfaceStore.diffSyntaxHighlight}
+                          onchange={(next) => interfaceStore.setDiffSyntaxHighlight(next)}
+                        />
+                      </div>
+                      <div data-setting="diff-whitespace" hidden={!shown("diff-whitespace")}>
+                        <SettingToggle
+                          label="Ignore whitespace"
+                          description="Hides whitespace-only changes in newly opened repositories. Staging still applies the real bytes, so a hidden change is hidden from reading, never from the commit."
+                          ariaLabel="Open repositories with whitespace-only changes ignored"
+                          checked={$interfaceStore.diffIgnoreWhitespace}
+                          onchange={(next) => interfaceStore.setDiffIgnoreWhitespace(next)}
+                        />
+                      </div>
+                    </div>
+                  </section>
+
+                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["tab-width", "preferred-editor"])}>
+                    <h3 class="gp-label">Code display</h3>
+                    <div data-setting="tab-width" hidden={!shown("tab-width")}>
+                      <div class="text-textPrimary text-meta font-medium mb-2">Tab width</div>
+                      <SettingSegment
+                        ariaLabel="Tab width"
+                        options={TAB_WIDTH_OPTIONS}
+                        value={String($interfaceStore.tabWidth)}
+                        onselect={(width) =>
+                          interfaceStore.setTabWidth(Number(width) as TabWidth)}
+                      />
+                      <p class="text-textMuted text-micro mt-1.5">
+                        Columns a literal tab advances to, in the diff, the file viewer,
+                        blame and the conflict editor. Display only — Waylode never
+                        rewrites the bytes in the file.
+                      </p>
+                    </div>
+                    <div data-setting="preferred-editor" hidden={!shown("preferred-editor")}>
+                      <div class="text-textPrimary text-meta font-medium mb-2">External editor</div>
+                      <select
+                        aria-label="External editor"
+                        data-testid="preferred-editor-select"
+                        class="gp-select"
+                        value={selectedEditorSegment}
+                        onchange={(e) => selectEditorSegment((e.currentTarget as HTMLSelectElement).value as EditorSegmentValue)}
+                      >
+                        {#each EDITOR_SEGMENT_OPTIONS as option (option.value)}
+                          <option value={option.value}>{option.label}</option>
+                        {/each}
+                      </select>
+                      {#if selectedEditorSegment === "custom"}
+                        <div class="mt-2 space-y-1">
+                          <input
+                            type="text"
+                            aria-label="Custom editor command template"
+                            data-testid="preferred-editor-custom-input"
+                            class="gp-field w-full font-mono text-meta"
+                            placeholder="nvim --server /tmp/nvim.pipe --remote +&#123;line&#125; &#123;file&#125;"
+                            value={customEditorTemplate}
+                            oninput={(e) => updateCustomEditorTemplate((e.currentTarget as HTMLInputElement).value)}
+                          />
+                          <p class="text-textMuted text-micro">
+                            Supports placeholders for file, line, column, and repository root (<code>&#123;file&#125;</code>, <code>&#123;line&#125;</code>, <code>&#123;col&#125;</code>).
+                          </p>
+                        </div>
+                      {/if}
+                      <p class="text-textMuted text-micro mt-1.5">
+                        Where Open in editor sends a file, at the selected line when there is
+                        one. Auto tries installed editors in order; a chosen editor that is not installed
+                        returns an error rather than substituting another.
+                      </p>
+                    </div>
+                  </section>
+
+                  <section
+                    class="gp-card p-4 flex flex-col gap-1"
+                    hidden={!any(["auto-github-alerts", "auto-coverage"])}
+                  >
+                    <h3 class="gp-label mb-1">When a repository opens</h3>
+                    <div data-setting="auto-github-alerts" hidden={!shown("auto-github-alerts")}>
+                      <SettingToggle
+                        label="Check GitHub alerts on launch"
+                        description="On by default. When a repository opens, Waylode uses the GitHub CLI, its credentials, and the network to fetch Dependabot and code scanning alerts. Critical and high findings raise a warning. A check that did not run is listed in Health, never toasted as an all-clear."
+                        ariaLabel="Automatically check GitHub Dependabot and code scanning alerts when a repository opens"
+                        checked={$interfaceStore.autoScanGithubAlerts}
+                        onchange={(next) => interfaceStore.setAutoScanGithubAlerts(next)}
+                      />
+                    </div>
+                    <div data-setting="auto-coverage" hidden={!shown("auto-coverage")}>
+                      <SettingToggle
+                        label="Generate coverage automatically"
+                        description="Off by default. When on, opening a repository with missing coverage runs its test suites once per session — minutes of CPU on a large repository — and writes coverage artifacts into the working tree. A run that only completes because files were excluded is always labelled, never reported as a clean result."
+                        ariaLabel="Automatically generate coverage for repositories that have none"
+                        checked={$interfaceStore.autoRunCoverage}
+                        onchange={(next) => interfaceStore.setAutoRunCoverage(next)}
+                      />
+                    </div>
+                  </section>
+
+                  <div class="gp-card p-4" data-setting="hygiene-defaults" hidden={!shown("hygiene-defaults")}>
+                    {#if isOpen && activeSection === "git"}<HygieneDefaultsPanel />{/if}
+                  </div>
+                  <div class="gp-card p-4" data-setting="global-cleaner" hidden={!shown("global-cleaner")}>
+                    <GlobalCleaner active={isOpen && activeSection === "git"} />
+                  </div>
                 </div>
               {:else if entry.id === "terminal"}
                 <!-- One row per card, all from one lazily loaded chunk, so a
@@ -1528,206 +1557,6 @@
                       <LazyMount load={loadProfilesSection} name="Profiles & sync" props={{ part: "portable" }} />
                     {/if}
                   </div>
-                </div>
-              {:else if entry.id === "graph"}
-                <div class="flex flex-col gap-4">
-                  <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["graph-width", "ref-scope"])}>
-                    <h3 class="gp-label">Graph</h3>
-                  <div data-setting="graph-width" hidden={!shown("graph-width")}>
-                    <div class="text-textPrimary text-meta font-medium mb-2">Width</div>
-                    <SettingSegment
-                      ariaLabel="Graph width"
-                      options={GRAPH_WIDTH_OPTIONS}
-                      value={$interfaceStore.graphWidthMode}
-                      onselect={(mode) => interfaceStore.setGraphWidthMode(mode)}
-                    />
-                  </div>
-                  <div data-setting="ref-scope" hidden={!shown("ref-scope")}>
-                    <div class="text-textPrimary text-meta font-medium mb-2">Refs drawn</div>
-                    <SettingSegment
-                      ariaLabel="Refs drawn"
-                      options={REF_SCOPE_OPTIONS}
-                      value={$interfaceStore.graphRefScope}
-                      onselect={(scope) => interfaceStore.setGraphRefScope(scope)}
-                    />
-                    <p class="text-textMuted text-micro mt-1.5">
-                      Namespaces outside branches, remotes and tags — agent turn
-                      checkpoints, prefetch mirrors, CI pull refs — can add dozens of
-                      branches nothing in the UI can name. They are left out by default,
-                      and whatever is left out is named above the graph rather than
-                      silently dropped.
-                    </p>
-                  </div>
-                  </section>
-                  <section class="gp-card p-4 flex flex-col gap-1" hidden={!any(["graph-avatars", "github-avatars"])}>
-                    <h3 class="gp-label mb-1">Authors</h3>
-                  <div data-setting="graph-avatars" hidden={!shown("graph-avatars")}>
-                    <SettingToggle
-                      label="Author avatars"
-                      description="Initial badges beside the branches in the graph."
-                      ariaLabel="Show author avatars in the commit graph"
-                      checked={$interfaceStore.showGraphAvatars}
-                      onchange={(next) => interfaceStore.setShowGraphAvatars(next)}
-                    />
-                  </div>
-                  <div data-setting="github-avatars" hidden={!shown("github-avatars")}>
-                    <SettingToggle
-                      label="Show GitHub profile pictures"
-                      description="On by default. When a repository has a GitHub remote, Waylode asks GitHub through the GitHub CLI which account each commit email belongs to, and loads profile pictures from avatars.githubusercontent.com. Commits made with a GitHub noreply address load their picture directly from there. Off shows initials only and makes no requests."
-                      ariaLabel="Show GitHub profile pictures for commit authors"
-                      checked={$interfaceStore.showGithubAvatars}
-                      onchange={(next) => interfaceStore.setShowGithubAvatars(next)}
-                    />
-                  </div>
-                  </section>
-                </div>
-              {:else if entry.id === "diff"}
-                <div class="flex flex-col gap-4">
-                  <section
-                    class="gp-card p-4 flex flex-col gap-3"
-                    hidden={!any(["diff-layout", "diff-wrap", "diff-syntax", "diff-whitespace"])}
-                  >
-                    <div>
-                      <h3 class="gp-label">Opening a diff</h3>
-                      <p class="text-textMuted text-micro mt-1">
-                        These set what a diff <em>opens</em> as. The toolbar above each diff
-                        still switches the file in front of you; what changes here is where it
-                        starts, which used to reset on every file.
-                      </p>
-                    </div>
-
-                  <div data-setting="diff-layout" hidden={!shown("diff-layout")} class="pb-1">
-                    <div class="text-textPrimary text-meta font-medium mb-2">Default layout</div>
-                    <SettingSegment
-                      ariaLabel="Default diff layout"
-                      options={DIFF_LAYOUT_OPTIONS}
-                      value={$interfaceStore.diffLayout}
-                      onselect={(layout) => interfaceStore.setDiffLayout(layout)}
-                    />
-                  </div>
-
-                  <div class="flex flex-col gap-1">
-                    <div data-setting="diff-wrap" hidden={!shown("diff-wrap")}>
-                      <SettingToggle
-                        label="Wrap long lines"
-                        description="Reflows instead of scrolling sideways. Wrapping is only offered on diffs under 4,000 rows — beyond that the rows stay fixed-height so the list can stay windowed."
-                        ariaLabel="Open diffs with word wrap on"
-                        checked={$interfaceStore.diffWordWrap}
-                        onchange={(next) => interfaceStore.setDiffWordWrap(next)}
-                      />
-                    </div>
-                    <div data-setting="diff-syntax" hidden={!shown("diff-syntax")}>
-                      <SettingToggle
-                        label="Syntax highlighting"
-                        description="Language coloring inside diff rows. Turning it off makes very large diffs cheaper to scroll."
-                        ariaLabel="Open diffs with syntax highlighting on"
-                        checked={$interfaceStore.diffSyntaxHighlight}
-                        onchange={(next) => interfaceStore.setDiffSyntaxHighlight(next)}
-                      />
-                    </div>
-                    <div data-setting="diff-whitespace" hidden={!shown("diff-whitespace")}>
-                      <SettingToggle
-                        label="Ignore whitespace"
-                        description="Hides whitespace-only changes in newly opened repositories. Staging still applies the real bytes, so a hidden change is hidden from reading, never from the commit."
-                        ariaLabel="Open repositories with whitespace-only changes ignored"
-                        checked={$interfaceStore.diffIgnoreWhitespace}
-                        onchange={(next) => interfaceStore.setDiffIgnoreWhitespace(next)}
-                      />
-                    </div>
-                  </div>
-                  </section>
-
-                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["tab-width", "preferred-editor"])}>
-                    <h3 class="gp-label">Code display</h3>
-                  <div data-setting="tab-width" hidden={!shown("tab-width")}>
-                    <div class="text-textPrimary text-meta font-medium mb-2">Tab width</div>
-                    <SettingSegment
-                      ariaLabel="Tab width"
-                      options={TAB_WIDTH_OPTIONS}
-                      value={String($interfaceStore.tabWidth)}
-                      onselect={(width) =>
-                        interfaceStore.setTabWidth(Number(width) as TabWidth)}
-                    />
-                    <p class="text-textMuted text-micro mt-1.5">
-                      Columns a literal tab advances to, in the diff, the file viewer,
-                      blame and the conflict editor. Display only — Waylode never
-                      rewrites the bytes in the file.
-                    </p>
-                  </div>
-                  <div data-setting="preferred-editor" hidden={!shown("preferred-editor")}>
-                    <div class="text-textPrimary text-meta font-medium mb-2">External editor</div>
-                    <select
-                      aria-label="External editor"
-                      data-testid="preferred-editor-select"
-                      class="gp-select"
-                      value={selectedEditorSegment}
-                      onchange={(e) => selectEditorSegment((e.currentTarget as HTMLSelectElement).value as EditorSegmentValue)}
-                    >
-                      {#each EDITOR_SEGMENT_OPTIONS as option (option.value)}
-                        <option value={option.value}>{option.label}</option>
-                      {/each}
-                    </select>
-                    {#if selectedEditorSegment === "custom"}
-                      <div class="mt-2 space-y-1">
-                        <input
-                          type="text"
-                          aria-label="Custom editor command template"
-                          data-testid="preferred-editor-custom-input"
-                          class="gp-field w-full font-mono text-meta"
-                          placeholder="nvim --server /tmp/nvim.pipe --remote +&#123;line&#125; &#123;file&#125;"
-                          value={customEditorTemplate}
-                          oninput={(e) => updateCustomEditorTemplate((e.currentTarget as HTMLInputElement).value)}
-                        />
-                        <p class="text-textMuted text-micro">
-                          Supports placeholders for file, line, column, and repository root (<code>&#123;file&#125;</code>, <code>&#123;line&#125;</code>, <code>&#123;col&#125;</code>).
-                        </p>
-                      </div>
-                    {/if}
-                    <p class="text-textMuted text-micro mt-1.5">
-                      Where Open in editor sends a file, at the selected line when there is
-                      one. Auto tries installed editors in order; a chosen editor that is not installed
-                      returns an error rather than substituting another.
-                    </p>
-                  </div>
-                  </section>
-                </div>
-              {:else if entry.id === "analysis"}
-                <section
-                  class="gp-card p-4 flex flex-col gap-1"
-                  hidden={!any(["auto-github-alerts", "auto-coverage"])}
-                >
-                  <h3 class="gp-label mb-1">When a repository opens</h3>
-                  <div data-setting="auto-github-alerts" hidden={!shown("auto-github-alerts")}>
-                    <SettingToggle
-                      label="Check GitHub alerts on launch"
-                      description="On by default. When a repository opens, Waylode uses the GitHub CLI, its credentials, and the network to fetch Dependabot and code scanning alerts. Critical and high findings raise a warning. A check that did not run is listed in Health, never toasted as an all-clear."
-                      ariaLabel="Automatically check GitHub Dependabot and code scanning alerts when a repository opens"
-                      checked={$interfaceStore.autoScanGithubAlerts}
-                      onchange={(next) => interfaceStore.setAutoScanGithubAlerts(next)}
-                    />
-                  </div>
-                  <div data-setting="auto-coverage" hidden={!shown("auto-coverage")}>
-                    <SettingToggle
-                      label="Generate coverage automatically"
-                      description="Off by default. When on, opening a repository with missing coverage runs its test suites once per session — minutes of CPU on a large repository — and writes coverage artifacts into the working tree. A run that only completes because files were excluded is always labelled, never reported as a clean result."
-                      ariaLabel="Automatically generate coverage for repositories that have none"
-                      checked={$interfaceStore.autoRunCoverage}
-                      onchange={(next) => interfaceStore.setAutoRunCoverage(next)}
-                    />
-                  </div>
-                </section>
-              {:else if entry.id === "keybindings"}
-                <div class="flex flex-col gap-4">
-                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["keybindings-editor"])}>
-                    <div data-setting="keybindings-editor" hidden={!shown("keybindings-editor")}>
-                      <KeybindingsSettings mode="editor" />
-                    </div>
-                  </section>
-                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["config-portability"])}>
-                    <div data-setting="config-portability" hidden={!shown("config-portability")}>
-                      <KeybindingsSettings mode="portability" />
-                    </div>
-                  </section>
                 </div>
               {:else if entry.id === "agents"}
                 <div class="flex flex-col gap-4">
@@ -2124,166 +1953,219 @@
                   </div>
                 </section>
                 </div>
-              {:else if entry.id === "permissions"}
-                <PermissionsSettings
-                  active={isOpen && activeSection === "permissions"}
-                  {shown}
-                  filtering={!filter.all}
-                />
-              {:else if entry.id === "hygiene"}
+              {:else if entry.id === "system"}
                 <div class="flex flex-col gap-4">
-                  <div class="gp-card p-4" data-setting="hygiene-defaults" hidden={!shown("hygiene-defaults")}>
-                    {#if isOpen && activeSection === "hygiene"}<HygieneDefaultsPanel />{/if}
-                  </div>
-                  <div class="gp-card p-4" data-setting="global-cleaner" hidden={!shown("global-cleaner")}><GlobalCleaner active={isOpen && activeSection === "hygiene"} /></div>
-                </div>
-              {:else if entry.id === "awake"}
-                <AwakeSettings
-                  {shown}
-                  filtering={!filter.all}
-                  active={isOpen && activeSection === "awake"}
-                />
-              {:else if entry.id === "updates"}
-                <section
-                  class="gp-card p-4 flex flex-col gap-2"
-                  hidden={!any(["update-check", "update-betas", "update-now"])}
-                >
-                  <div class="flex flex-wrap items-center justify-between gap-2">
-                    <h3 class="gp-label">Releases</h3>
-                    <div class="flex items-center gap-2 text-micro text-textMuted">
-                      <span class="font-mono text-textPrimary" data-installed-version>v{APP_VERSION}</span>
-                      <span class="px-1.5 py-0.5 rounded bg-surfaceHover capitalize">{installedBuildChannel}</span>
-                      <span>Last checked: {lastCheckedLabel}</span>
-                    </div>
-                  </div>
-                  <div data-setting="update-check" hidden={!shown("update-check")}>
-                    <SettingToggle
-                      label="Check for new releases"
-                      description="Off by default. When on, Waylode contacts its own public repository at most once a day to compare release tags. It never downloads or installs anything."
-                      ariaLabel="Automatically check for new Waylode releases"
-                      checked={$interfaceStore.checkForUpdates}
-                      onchange={(next) => interfaceStore.setCheckForUpdates(next)}
-                    />
-                  </div>
-
-                  <div data-setting="update-betas" hidden={!shown("update-betas")}>
-                    <SettingToggle
-                      label="Include beta releases"
-                      description="Off by default. When on, a check also tells you about betas, which come before each stable release and get less testing. Applies to automatic checks and Check now."
-                      ariaLabel="Include beta releases in update checks"
-                      checked={$interfaceStore.includeBetaUpdates}
-                      onchange={(next) => interfaceStore.setIncludeBetaUpdates(next)}
-                    />
-                  </div>
-
-                  <div
-                    data-setting="update-now"
-                    hidden={!shown("update-now")}
-                    class="py-1.5 flex items-center justify-between gap-3"
+                  <section
+                    class="gp-card p-4 flex flex-col gap-1"
+                    hidden={!any(["status-icon", "hide-dock", "status-icon-counts", "launch-at-login"])}
                   >
-                    <span class="text-textPrimary text-meta font-medium">Check now</span>
-                    <button
-                      type="button"
-                      onclick={runManualUpdateCheck}
-                      disabled={updateBusy}
-                      class="gp-btn flex items-center gap-1.5" data-size="sm"
-                    >
-                      <RefreshCw size={11} class={updateBusy ? "animate-spin" : ""} />
-                      {updateBusy ? "Checking…" : "Check"}
-                    </button>
-                  </div>
-
-                  {#if updateStatus}
-                    <div
-                      class="text-micro {updateStatus.kind === 'available'
-                        ? 'text-accent'
-                        : updateStatus.kind === 'failed'
-                          ? 'text-danger'
-                          : 'text-textMuted'}"
-                      role="status"
-                    >
-                      {updateStatus.message}
-                      {#if updateStatus.kind === "available" && updateUrl}
-                        <button
-                          type="button"
-                          onclick={() => openExternalUrl(updateUrl)}
-                          class="underline underline-offset-2 hover:text-textPrimary ml-1"
-                        >
-                          View release
-                        </button>
-                        {#if !updateAlreadySkipped}
-                          <button
-                            type="button"
-                            onclick={skipAvailableUpdate}
-                            class="underline underline-offset-2 text-textMuted hover:text-textPrimary ml-2"
-                          >
-                            Skip this version
-                          </button>
-                        {:else}
-                          <span class="ml-2 text-textMuted">(Skipped)</span>
-                        {/if}
-                      {:else if updateStatus.kind === "failed" && updateUrl}
-                        <button
-                          type="button"
-                          onclick={() => openExternalUrl(updateUrl)}
-                          class="underline underline-offset-2 hover:text-textPrimary ml-1"
-                        >
-                          Open releases page
-                        </button>
-                      {/if}
+                    <h3 class="gp-label mb-1">Background and startup</h3>
+                    <div data-setting="status-icon" hidden={!shown("status-icon")}>
+                      <SettingToggle
+                        label={statusIconSettingLabel($hostPlatform.os)}
+                        description="Show repository status while Waylode is in the background. Closing the window hides it; use Quit to exit."
+                        ariaLabel={`Show ${statusIconLocationName($hostPlatform.os)} status icon`}
+                        checked={$interfaceStore.showStatusIcon}
+                        onchange={(next) => interfaceStore.setShowStatusIcon(next)}
+                      />
                     </div>
-                  {/if}
-
-                  {#if updateOpenError}
-                    <div class="text-micro text-danger" role="alert">
-                      {updateOpenError}
-                    </div>
-                  {/if}
-
-                  {#if installGuidance && displayedUpdate}
-                    <div class="mt-1 rounded-lg border border-edge bg-background/60 p-3 flex flex-col gap-2 text-micro">
-                      <div class="flex items-center justify-between gap-2">
-                        <span class="font-medium text-textPrimary">{installGuidance.title}</span>
-                        {#if displayedUpdate.checksumsUrl}
-                          <button
-                            type="button"
-                            onclick={() => openExternalUrl(displayedUpdate.checksumsUrl ?? "")}
-                            class="underline underline-offset-2 text-textMuted hover:text-textPrimary"
-                          >
-                            SHA256SUMS.txt
-                          </button>
-                        {/if}
+                    <!-- Both rows act only while the status icon is on, so they sit
+                         under it, indented. -->
+                    <div class="flex flex-col gap-1 pl-4">
+                      <div data-setting="hide-dock" hidden={!shown("hide-dock")}>
+                        <SettingToggle
+                          label="Hide Dock icon while closed"
+                          description="Keep Waylode in the menu bar only after you close the window. Opening Waylode from the status panel restores the Dock."
+                          ariaLabel="Hide Dock icon while the main window is closed"
+                          checked={$interfaceStore.hideDockWhenClosed}
+                          disabled={!$interfaceStore.showStatusIcon}
+                          onchange={(next) => interfaceStore.setHideDockWhenClosed(next)}
+                        />
                       </div>
-                      <p class="text-textMuted leading-relaxed">{installGuidance.steps}</p>
-                      {#if checksumsCommand}
-                        <div class="flex items-center justify-between gap-2 rounded border border-edge bg-surface px-2 py-1.5 font-mono text-meta text-textPrimary">
-                          <code class="truncate">{checksumsCommand}</code>
-                          <button
-                            type="button"
-                            onclick={() => copyMcp("update-checksum", checksumsCommand)}
-                            class="gp-btn shrink-0 flex items-center gap-1"
-                            data-size="sm"
-                            aria-label="Copy SHA-256 verification command"
-                          >
-                            {#if mcpCopied === "update-checksum"}
-                              <Check size={11} />
-                              Copied
-                            {:else}
-                              <Copy size={11} />
-                              Copy
-                            {/if}
-                          </button>
-                        </div>
-                      {/if}
-                      {#if installGuidance.warning}
-                        <p class="flex items-start gap-1.5 text-warn leading-relaxed">
-                          <AlertTriangle size={12} class="shrink-0 mt-0.5" />
-                          <span>{installGuidance.warning}</span>
+                      <div data-setting="status-icon-counts" hidden={!shown("status-icon-counts")}>
+                        <SettingToggle
+                          label="Show counts beside the icon"
+                          description={`Optional changed and conflict counts next to the ${statusIconLocationName($hostPlatform.os)} glyph. Off by default.`}
+                          ariaLabel={`Show counts beside the ${statusIconLocationName($hostPlatform.os)} status icon`}
+                          checked={$interfaceStore.statusIconCounts}
+                          disabled={!$interfaceStore.showStatusIcon}
+                          onchange={(next) => interfaceStore.setStatusIconCounts(next)}
+                        />
+                      </div>
+                    </div>
+                    <div data-setting="launch-at-login" hidden={!shown("launch-at-login")}>
+                      <SettingToggle
+                        label="Open at login"
+                        description={`Start Waylode when you sign in. Uses ${launchAtLoginMechanism($hostPlatform.os)}; the operating system is the source of truth.`}
+                        ariaLabel="Open Waylode at login"
+                        checked={launchAtLogin.state === "on"}
+                        disabled={launchRow.disabled}
+                        onchange={(next) => void setLaunchAtLogin(next)}
+                      />
+                      {#if launchRow.note}
+                        <p
+                          class="mt-1 text-micro {launchRow.note.tone === 'warn' ? 'text-warn' : 'text-textMuted'}"
+                          role="status"
+                        >
+                          {launchRow.note.text}
                         </p>
                       {/if}
                     </div>
-                  {/if}
-                </section>
+                  </section>
+
+                  <section
+                    class="gp-card p-4 flex flex-col gap-2"
+                    hidden={!any(["update-check", "update-betas", "update-now"])}
+                  >
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                      <h3 class="gp-label">Releases</h3>
+                      <div class="flex items-center gap-2 text-micro text-textMuted">
+                        <span class="font-mono text-textPrimary" data-installed-version>v{APP_VERSION}</span>
+                        <span class="px-1.5 py-0.5 rounded bg-surfaceHover capitalize">{installedBuildChannel}</span>
+                        <span>Last checked: {lastCheckedLabel}</span>
+                      </div>
+                    </div>
+                    <div data-setting="update-check" hidden={!shown("update-check")}>
+                      <SettingToggle
+                        label="Check for new releases"
+                        description="Off by default. When on, Waylode contacts its own public repository at most once a day to compare release tags. It never downloads or installs anything."
+                        ariaLabel="Automatically check for new Waylode releases"
+                        checked={$interfaceStore.checkForUpdates}
+                        onchange={(next) => interfaceStore.setCheckForUpdates(next)}
+                      />
+                    </div>
+
+                    <div data-setting="update-betas" hidden={!shown("update-betas")}>
+                      <SettingToggle
+                        label="Include beta releases"
+                        description="Off by default. When on, a check also tells you about betas, which come before each stable release and get less testing. Applies to automatic checks and Check now."
+                        ariaLabel="Include beta releases in update checks"
+                        checked={$interfaceStore.includeBetaUpdates}
+                        onchange={(next) => interfaceStore.setIncludeBetaUpdates(next)}
+                      />
+                    </div>
+
+                    <div
+                      data-setting="update-now"
+                      hidden={!shown("update-now")}
+                      class="py-1.5 flex items-center justify-between gap-3"
+                    >
+                      <span class="text-textPrimary text-meta font-medium">Check now</span>
+                      <button
+                        type="button"
+                        onclick={runManualUpdateCheck}
+                        disabled={updateBusy}
+                        class="gp-btn flex items-center gap-1.5" data-size="sm"
+                      >
+                        <RefreshCw size={11} class={updateBusy ? "animate-spin" : ""} />
+                        {updateBusy ? "Checking…" : "Check"}
+                      </button>
+                    </div>
+
+                    {#if updateStatus}
+                      <div
+                        class="text-micro {updateStatus.kind === 'available'
+                          ? 'text-accent'
+                          : updateStatus.kind === 'failed'
+                            ? 'text-danger'
+                            : 'text-textMuted'}"
+                        role="status"
+                      >
+                        {updateStatus.message}
+                        {#if updateStatus.kind === "available" && updateUrl}
+                          <button
+                            type="button"
+                            onclick={() => openExternalUrl(updateUrl)}
+                            class="underline underline-offset-2 hover:text-textPrimary ml-1"
+                          >
+                            View release
+                          </button>
+                          {#if !updateAlreadySkipped}
+                            <button
+                              type="button"
+                              onclick={skipAvailableUpdate}
+                              class="underline underline-offset-2 text-textMuted hover:text-textPrimary ml-2"
+                            >
+                              Skip this version
+                            </button>
+                          {:else}
+                            <span class="ml-2 text-textMuted">(Skipped)</span>
+                          {/if}
+                        {:else if updateStatus.kind === "failed" && updateUrl}
+                          <button
+                            type="button"
+                            onclick={() => openExternalUrl(updateUrl)}
+                            class="underline underline-offset-2 hover:text-textPrimary ml-1"
+                          >
+                            Open releases page
+                          </button>
+                        {/if}
+                      </div>
+                    {/if}
+
+                    {#if updateOpenError}
+                      <div class="text-micro text-danger" role="alert">
+                        {updateOpenError}
+                      </div>
+                    {/if}
+
+                    {#if installGuidance && displayedUpdate}
+                      <div class="mt-1 rounded-lg border border-edge bg-background/60 p-3 flex flex-col gap-2 text-micro">
+                        <div class="flex items-center justify-between gap-2">
+                          <span class="font-medium text-textPrimary">{installGuidance.title}</span>
+                          {#if displayedUpdate.checksumsUrl}
+                            <button
+                              type="button"
+                              onclick={() => openExternalUrl(displayedUpdate.checksumsUrl ?? "")}
+                              class="underline underline-offset-2 text-textMuted hover:text-textPrimary"
+                            >
+                              SHA256SUMS.txt
+                            </button>
+                          {/if}
+                        </div>
+                        <p class="text-textMuted leading-relaxed">{installGuidance.steps}</p>
+                        {#if checksumsCommand}
+                          <div class="flex items-center justify-between gap-2 rounded border border-edge bg-surface px-2 py-1.5 font-mono text-meta text-textPrimary">
+                            <code class="truncate">{checksumsCommand}</code>
+                            <button
+                              type="button"
+                              onclick={() => copyMcp("update-checksum", checksumsCommand)}
+                              class="gp-btn shrink-0 flex items-center gap-1"
+                              data-size="sm"
+                              aria-label="Copy SHA-256 verification command"
+                            >
+                              {#if mcpCopied === "update-checksum"}
+                                <Check size={11} />
+                                Copied
+                              {:else}
+                                <Copy size={11} />
+                                Copy
+                              {/if}
+                            </button>
+                          </div>
+                        {/if}
+                        {#if installGuidance.warning}
+                          <p class="flex items-start gap-1.5 text-warn leading-relaxed">
+                            <AlertTriangle size={12} class="shrink-0 mt-0.5" />
+                            <span>{installGuidance.warning}</span>
+                          </p>
+                        {/if}
+                      </div>
+                    {/if}
+                  </section>
+
+                  <PermissionsSettings
+                    active={isOpen && activeSection === "system"}
+                    {shown}
+                    filtering={!filter.all}
+                  />
+
+                  <AwakeSettings
+                    {shown}
+                    filtering={!filter.all}
+                    active={isOpen && activeSection === "system"}
+                  />
+                </div>
               {/if}
             </div>
           {/each}

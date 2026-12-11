@@ -2,8 +2,11 @@ import { describe, it, expect, beforeEach, vi } from "vitest";
 import { get } from "svelte/store";
 import {
   BELL_ASKS_FOR_READER_REV,
+  FEATURE_HIDE_WIDGETS_REV,
   interfaceStore,
   migrateBellAsksForReader,
+  migrateStatusBarWidgets,
+  STATUS_BAR_WIDGETS_REV,
 } from "../interfaceStore";
 import { memoryStorage } from "../../repos/persist";
 import { asksForReader } from "../../terminal/sessionActivity";
@@ -1512,6 +1515,119 @@ describe("interfaceStore schema versioning and forward compatibility", () => {
       expect(saved.schemaVersion).toBe(2);
       expect(saved.futureSetting).toEqual({ enabled: true });
       expect(saved).not.toHaveProperty("showWalkthroughButton");
+    } finally {
+      if (restore) Object.defineProperty(globalThis, "window", restore);
+      else Reflect.deleteProperty(globalThis, "window");
+      vi.resetModules();
+    }
+  });
+
+  it("migrates legacy showLanguageBar and showHarnessBadges into statusBarWidgets once", async () => {
+    // Pure helper checks: pre-rev carries legacy false into statusBarWidgets;
+    // at current rev, statusBarWidgets is authoritative even if legacy flags differ.
+    const migrated = migrateStatusBarWidgets(
+      { language: true, cadence: true, host_load: true, manvi: true, palette: true, shortcuts: true },
+      undefined,
+      false,
+      false,
+    );
+    expect(migrated.language).toBe(false);
+    expect(migrated.manvi).toBe(false);
+    expect(migrated.host_load).toBe(true);
+
+    const postRev = migrateStatusBarWidgets(
+      { language: true, cadence: true, host_load: true, manvi: true, palette: true, shortcuts: true },
+      STATUS_BAR_WIDGETS_REV,
+      false,
+      false,
+    );
+    expect(postRev.language).toBe(true);
+    expect(postRev.manvi).toBe(true);
+
+    const restore = Object.getOwnPropertyDescriptor(globalThis, "window");
+    try {
+      const storage = memoryStorage({
+        gitpulse_interface_prefs: JSON.stringify({
+          showLanguageBar: false,
+          showHarnessBadges: false,
+          statusBarWidgets: {
+            language: true,
+            cadence: true,
+            host_load: true,
+            manvi: true,
+            palette: true,
+            shortcuts: true,
+          },
+        }),
+      });
+      Object.defineProperty(globalThis, "window", {
+        value: { localStorage: storage },
+        configurable: true,
+        writable: true,
+      });
+      vi.resetModules();
+      const mod1 = await import("../interfaceStore");
+      const first = get(mod1.interfaceStore);
+      expect(first.statusBarWidgets.language).toBe(false);
+      expect(first.statusBarWidgets.manvi).toBe(false);
+      expect(first.statusBarWidgetsRev).toBe(STATUS_BAR_WIDGETS_REV);
+
+      // Turning them back on persists with STATUS_BAR_WIDGETS_REV and survives reload.
+      mod1.interfaceStore.setStatusBarWidget("language", true);
+      mod1.interfaceStore.setStatusBarWidget("manvi", true);
+      mod1.interfaceStore.flush();
+      expect(get(mod1.interfaceStore).showLanguageBar).toBe(true);
+      expect(get(mod1.interfaceStore).showHarnessBadges).toBe(true);
+
+      vi.resetModules();
+      const mod2 = await import("../interfaceStore");
+      const second = get(mod2.interfaceStore);
+      expect(second.statusBarWidgets.language).toBe(true);
+      expect(second.statusBarWidgets.manvi).toBe(true);
+      expect(second.statusBarWidgetsRev).toBe(STATUS_BAR_WIDGETS_REV);
+    } finally {
+      if (restore) Object.defineProperty(globalThis, "window", restore);
+      else Reflect.deleteProperty(globalThis, "window");
+      vi.resetModules();
+    }
+  });
+
+  it("reconciles legacy hide:manvi and hide:host-load from tools.json once without overriding later user toggles", async () => {
+    const restore = Object.getOwnPropertyDescriptor(globalThis, "window");
+    try {
+      const storage = memoryStorage({
+        gitpulse_interface_prefs: JSON.stringify({}),
+      });
+      Object.defineProperty(globalThis, "window", {
+        value: { localStorage: storage },
+        configurable: true,
+        writable: true,
+      });
+      vi.resetModules();
+      const mod1 = await import("../interfaceStore");
+      expect(get(mod1.interfaceStore).statusBarWidgets.manvi).toBe(true);
+      expect(get(mod1.interfaceStore).statusBarWidgets.host_load).toBe(true);
+      expect(get(mod1.interfaceStore).featureHideWidgetsRev).toBe(0);
+
+      // First startup reconciliation applies legacy hide:* entries.
+      mod1.interfaceStore.reconcileLegacyFeatureHides(["hide:manvi", "hide:host-load"]);
+      mod1.interfaceStore.flush();
+      expect(get(mod1.interfaceStore).statusBarWidgets.manvi).toBe(false);
+      expect(get(mod1.interfaceStore).statusBarWidgets.host_load).toBe(false);
+      expect(get(mod1.interfaceStore).featureHideWidgetsRev).toBe(FEATURE_HIDE_WIDGETS_REV);
+
+      // User re-enables both widgets in Settings.
+      mod1.interfaceStore.setStatusBarWidget("manvi", true);
+      mod1.interfaceStore.setStatusBarWidget("host_load", true);
+      mod1.interfaceStore.flush();
+
+      // Reload and re-run reconciliation with the same tools.json: user's choice wins.
+      vi.resetModules();
+      const mod2 = await import("../interfaceStore");
+      mod2.interfaceStore.reconcileLegacyFeatureHides(["hide:manvi", "hide:host-load"]);
+      expect(get(mod2.interfaceStore).statusBarWidgets.manvi).toBe(true);
+      expect(get(mod2.interfaceStore).statusBarWidgets.host_load).toBe(true);
+      expect(get(mod2.interfaceStore).featureHideWidgetsRev).toBe(FEATURE_HIDE_WIDGETS_REV);
     } finally {
       if (restore) Object.defineProperty(globalThis, "window", restore);
       else Reflect.deleteProperty(globalThis, "window");

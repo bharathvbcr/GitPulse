@@ -513,6 +513,19 @@ export interface InterfacePrefs extends AppearancePrefs {
   zenMode: boolean;
   /** Per-widget visibility toggles on the bottom StatusBar. */
   statusBarWidgets: Record<StatusBarWidgetId, boolean>;
+  /**
+   * Revision of the `statusBarWidgets` single-owner migration. Pre-revision-1
+   * snapshots may have `showLanguageBar: false` or `showHarnessBadges: false`
+   * while `statusBarWidgets` still had defaults (`true`); those off states are
+   * copied into `statusBarWidgets` once.
+   */
+  statusBarWidgetsRev: number;
+  /**
+   * Revision of the one-time migration from `tools.json` `hide:manvi` and
+   * `hide:host-load` into `statusBarWidgets`. Stays 0 until `featureStore.load()`
+   * runs and reconciles those legacy feature hides once.
+   */
+  featureHideWidgetsRev: number;
   /** User keybinding overrides keyed by action id (`action -> chord`). */
   keymapOverrides: Record<string, string>;
   /** Active workspace preset/profile id, or null when customized freely. */
@@ -664,6 +677,38 @@ export function migrateBellAsksForReader(stored: unknown, storedRev: unknown): b
   return typeof storedRev === "number" && storedRev >= BELL_ASKS_FOR_READER_REV;
 }
 
+/**
+ * Revision of the `statusBarWidgets` single-owner migration. Bumped to 1 when
+ * `statusBarWidgets.language` and `statusBarWidgets.manvi` became the single
+ * visibility owners replacing `showLanguageBar` and `showHarnessBadges`.
+ */
+export const STATUS_BAR_WIDGETS_REV = 1;
+
+/**
+ * Revision of the one-time migration from `tools.json` `hide:manvi` and
+ * `hide:host-load` into `statusBarWidgets`.
+ */
+export const FEATURE_HIDE_WIDGETS_REV = 1;
+
+/**
+ * Reconciles `statusBarWidgets` with legacy `showLanguageBar` and
+ * `showHarnessBadges` flags once for pre-revision-1 snapshots.
+ */
+export function migrateStatusBarWidgets(
+  storedWidgets: unknown,
+  storedRev: unknown,
+  legacyShowLanguageBar: unknown,
+  legacyShowHarnessBadges: unknown,
+): Record<StatusBarWidgetId, boolean> {
+  const widgets = sanitizeStatusBarWidgets(storedWidgets);
+  const reconciled = typeof storedRev === "number" && storedRev >= STATUS_BAR_WIDGETS_REV;
+  if (!reconciled) {
+    if (legacyShowLanguageBar === false) widgets.language = false;
+    if (legacyShowHarnessBadges === false) widgets.manvi = false;
+  }
+  return widgets;
+}
+
 const DEFAULTS: InterfacePrefs = {
   ...APPEARANCE_DEFAULTS,
   accent: DEFAULT_ACCENT,
@@ -750,6 +795,8 @@ const DEFAULTS: InterfacePrefs = {
   terminalDockPosition: "bottom",
   zenMode: false,
   statusBarWidgets: { ...DEFAULT_STATUS_BAR_WIDGETS },
+  statusBarWidgetsRev: STATUS_BAR_WIDGETS_REV,
+  featureHideWidgetsRev: 0,
   keymapOverrides: {},
   activeProfileId: null,
   savedProfiles: [],
@@ -1052,7 +1099,19 @@ function readPrefs(): InterfacePrefs {
       sidebarSide: parsed.sidebarSide === "right" ? "right" : "left",
       terminalDockPosition: parsed.terminalDockPosition === "right" ? "right" : "bottom",
       zenMode: parsed.zenMode === true,
-      statusBarWidgets: sanitizeStatusBarWidgets(parsed.statusBarWidgets),
+      statusBarWidgets: migrateStatusBarWidgets(
+        parsed.statusBarWidgets,
+        parsed.statusBarWidgetsRev,
+        parsed.showLanguageBar,
+        parsed.showHarnessBadges,
+      ),
+      statusBarWidgetsRev: STATUS_BAR_WIDGETS_REV,
+      featureHideWidgetsRev:
+        typeof parsed.featureHideWidgetsRev === "number" &&
+        Number.isInteger(parsed.featureHideWidgetsRev) &&
+        parsed.featureHideWidgetsRev >= 0
+          ? parsed.featureHideWidgetsRev
+          : 0,
       keymapOverrides: sanitizeKeymapOverrides(parsed.keymapOverrides),
       activeProfileId:
         typeof parsed.activeProfileId === "string" && parsed.activeProfileId.length > 0
@@ -1229,9 +1288,17 @@ function createInterfaceStore() {
     setDiffSyntaxHighlight: (on: boolean) => patch({ diffSyntaxHighlight: on }),
     setDiffIgnoreWhitespace: (ignore: boolean) => patch({ diffIgnoreWhitespace: ignore }),
     setTabWidth: (width: TabWidth) => patch({ tabWidth: width }),
-    setShowLanguageBar: (show: boolean) => patch({ showLanguageBar: show }),
+    setShowLanguageBar: (show: boolean) =>
+      patch((prefs) => ({
+        showLanguageBar: show,
+        statusBarWidgets: { ...prefs.statusBarWidgets, language: show },
+      })),
     setCodePercentageMode: (mode: CodePercentageMode) => patch({ codePercentageMode: mode }),
-    setShowHarnessBadges: (show: boolean) => patch({ showHarnessBadges: show }),
+    setShowHarnessBadges: (show: boolean) =>
+      patch((prefs) => ({
+        showHarnessBadges: show,
+        statusBarWidgets: { ...prefs.statusBarWidgets, manvi: show },
+      })),
     setShowGraphAvatars: (show: boolean) => patch({ showGraphAvatars: show }),
     setShowGithubAvatars: (show: boolean) => patch({ showGithubAvatars: show }),
     setGraphWidthMode: (mode: GraphWidthMode) => patch({ graphWidthMode: mode }),
@@ -1450,7 +1517,34 @@ function createInterfaceStore() {
     setStatusBarWidget: (id: StatusBarWidgetId, shown: boolean) =>
       patch((prefs) => ({
         statusBarWidgets: { ...prefs.statusBarWidgets, [id]: shown },
+        ...(id === "language" ? { showLanguageBar: shown } : {}),
+        ...(id === "manvi" ? { showHarnessBadges: shown } : {}),
       })),
+    /**
+     * One-time startup migration: copies legacy `hide:manvi` and
+     * `hide:host-load` entries from `tools.json` into `statusBarWidgets`.
+     * Stamped with `FEATURE_HIDE_WIDGETS_REV` so re-enabling a widget later
+     * stays on even if `tools.json` still lists the legacy hide id.
+     */
+    reconcileLegacyFeatureHides: (disabled: readonly string[]) =>
+      patch((prefs) => {
+        if (prefs.featureHideWidgetsRev >= FEATURE_HIDE_WIDGETS_REV) return {};
+        const hideManvi = disabled.includes("hide:manvi");
+        const hideHostLoad = disabled.includes("hide:host-load");
+        const nextWidgets =
+          hideManvi || hideHostLoad
+            ? {
+                ...prefs.statusBarWidgets,
+                ...(hideManvi ? { manvi: false } : {}),
+                ...(hideHostLoad ? { host_load: false } : {}),
+              }
+            : prefs.statusBarWidgets;
+        return {
+          statusBarWidgets: nextWidgets,
+          ...(hideManvi ? { showHarnessBadges: false } : {}),
+          featureHideWidgetsRev: FEATURE_HIDE_WIDGETS_REV,
+        };
+      }),
     setKeymapOverride: (actionId: string, chord: string | null) =>
       patch((prefs) => {
         const next = { ...prefs.keymapOverrides };
@@ -1476,7 +1570,28 @@ function createInterfaceStore() {
         savedProfiles: prefs.savedProfiles.filter((entry) => entry.id !== id),
         activeProfileId: prefs.activeProfileId === id ? null : prefs.activeProfileId,
       })),
-    applySettingsPatch: (partial: Partial<InterfacePrefs>) => patch(partial),
+    applySettingsPatch: (partial: Partial<InterfacePrefs>) =>
+      patch((prefs) => {
+        const next: Partial<InterfacePrefs> = { ...partial };
+        if (partial.statusBarWidgets) {
+          next.showLanguageBar = partial.statusBarWidgets.language;
+          next.showHarnessBadges = partial.statusBarWidgets.manvi;
+        } else if (
+          partial.showLanguageBar !== undefined ||
+          partial.showHarnessBadges !== undefined
+        ) {
+          next.statusBarWidgets = {
+            ...prefs.statusBarWidgets,
+            ...(partial.showLanguageBar !== undefined
+              ? { language: partial.showLanguageBar }
+              : {}),
+            ...(partial.showHarnessBadges !== undefined
+              ? { manvi: partial.showHarnessBadges }
+              : {}),
+          };
+        }
+        return next;
+      }),
     /** Resets only the keys belonging to a Settings section without touching user libraries. */
     resetSection: (fields: ReadonlyArray<keyof InterfacePrefs>) =>
       patch(() => {

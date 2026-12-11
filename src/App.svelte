@@ -64,7 +64,7 @@
   import { isImeComposition } from "./lib/keyboard/imeGuard";
   import { sectionForChord } from "./lib/views/viewShortcuts";
   import { featureStore } from "./lib/features/featureStore";
-  import { elementHidden, featureReason, sectionDisabled, surfaceDisabled, viewDisabled } from "./lib/features/clamp";
+  import { featureReason, sectionDisabled, surfaceDisabled, viewDisabled } from "./lib/features/clamp";
   import { VIEW_PANE_ID } from "./lib/views/viewRegistry";
   import Tooltip from "./lib/components/Tooltip.svelte";
   import ToastContainer from "./lib/components/ToastContainer.svelte";
@@ -240,7 +240,7 @@
   // unsaved-drafts registry, and registers its own quit flush.
   import "./lib/diff/conflictSession";
   import { flushPendingWrites } from "./lib/async/deferredWrite";
-  import { isSettingsSectionId, type SettingsSectionId } from "./lib/ui/settingsSections";
+  import { resolveSettingsSection } from "./lib/ui/settingsSections";
 
   const isPopoutMode =
     typeof window !== "undefined" && /[?&]popout=(diff|terminal)\b/.test(window.location.search);
@@ -248,7 +248,7 @@
   let isRebaseModalOpen = $state(false);
   let isCloneModalOpen = $state(false);
   let isSettingsModalOpen = $state(false);
-  let requestedSettingsSection = $state<SettingsSectionId | null>(null);
+  let requestedSettingsSection = $state<string | null>(null);
   let isShortcutsOpen = $state(false);
   let isDiagnosticsOpen = $state(false);
 
@@ -287,8 +287,9 @@
     paletteOpenSignal += 1;
   }
 
-  /** Opens Settings directly to a section, waiting for the lazy chunk on first open. */
-  async function openSettingsSection(section: SettingsSectionId) {
+  /** Opens Settings directly to a section (current or legacy alias), waiting for the lazy chunk on first open. */
+  async function openSettingsSection(section: string) {
+    if (!resolveSettingsSection(section)) return;
     requestedSettingsSection = section;
     isSettingsModalOpen = true;
     await loadSettingsModal();
@@ -832,11 +833,10 @@
 
     const openSettingsWithSection = (event: Event) => {
       const section = (event as CustomEvent<{ section?: unknown }>).detail?.section;
-      if (typeof section !== "string" || section.length === 0) return;
-      const typed = section as SettingsSectionId;
-      requestedSettingsSection = typed;
+      if (typeof section !== "string" || !resolveSettingsSection(section)) return;
+      requestedSettingsSection = section;
       if (!isSettingsModalOpen) {
-        void openSettingsSection(typed);
+        void openSettingsSection(section);
       }
     };
     window.addEventListener("waylode:open-settings", openSettingsWithSection);
@@ -1455,7 +1455,7 @@
     // section natively; route them through the one section-opening path so an
     // already-open modal switches too.
     const awakeOpenSettingsListenReady = listen<string>("awake-open-settings", (event) => {
-      void openSettingsSection(isSettingsSectionId(event.payload) ? event.payload : "awake");
+      void openSettingsSection(resolveSettingsSection(event.payload) ? event.payload : "awake");
     }).then(
       (unlisten) => track(unlisten),
       (err) => diagnostics.warn("boot:awake-open-settings", err),
@@ -1497,7 +1497,12 @@
     // The scan belongs to Insights → Health, so it also needs that section on
     // (Settings → Features). It waits for Rust's answer so a stale last-known
     // copy cannot start a request the user turned off.
-    void featureStore.load();
+    void featureStore.load().then(() => {
+      const features = get(featureStore);
+      if (features.loaded && !features.unreadable) {
+        interfaceStore.reconcileLegacyFeatureHides(features.disabled);
+      }
+    });
     const githubScanWanted = () => {
       const features = get(featureStore);
       return (
@@ -1812,10 +1817,8 @@
     <!-- Host-wide chips, last so the Diagnostics badge sits at the window corner. -->
     <div class="gp-titlebar-actions flex items-center gap-2 shrink-0 pl-2 h-full" data-waylode-slot="titlebar:right">
       <LazyMount load={loadSlotHost} name="Title-bar slots" props={{ slot: "titlebar:right" }} />
-      {#if !elementHidden("manvi", $featureStore.disabled)}
-        {#if $interfaceStore.showHarnessBadges && !manviInStatusBar}
-          <HarnessBadge variant="compact" />
-        {/if}
+      {#if $interfaceStore.statusBarWidgets.manvi && !manviInStatusBar}
+        <HarnessBadge variant="compact" />
       {/if}
       <!-- "When recorded" hides this only while the log is genuinely empty,
            errors and warnings alike; the palette opens Diagnostics either way. -->

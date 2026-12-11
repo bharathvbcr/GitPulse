@@ -54,27 +54,27 @@ export interface SettingEntry {
  * is a filter result that hides everything. Neither can ship.
  */
 export const SETTINGS_CATALOG: readonly SettingEntry[] = [
-  { id: "status-icon", section: "layout", label: "Menu bar status icon",
+  { id: "status-icon", section: "system", label: "Menu bar status icon",
     keywords: "tray background close hide window repository conflicts menu bar stash pulse fleet terminal dock launch login autostart counts" },
   // macOS-only: the activation-policy path behind it is compiled only there,
   // and Windows and Linux have no Dock to hide.
-  { id: "hide-dock", section: "layout", label: "Hide Dock icon while closed",
+  { id: "hide-dock", section: "system", label: "Hide Dock icon while closed",
     keywords: "dock accessory menu bar hide closed window", requires: "dockHiding" },
   {
     id: "keybindings-editor",
-    section: "keybindings",
+    section: "workspace",
     label: "Keybindings editor & presets",
     keywords: "keybindings shortcuts keymap vim triage leader rebind chord conflict preset",
   },
   {
     id: "config-portability",
-    section: "keybindings",
+    section: "workspace",
     label: "Export / import Waylode config JSON",
     keywords: "dotfiles export import config json backup keybindings editor notifications recipes",
   },
-  { id: "status-icon-counts", section: "layout", label: "Show counts beside the icon",
+  { id: "status-icon-counts", section: "system", label: "Show counts beside the icon",
     keywords: "tray title counts conflicts changed menu bar" },
-  { id: "launch-at-login", section: "layout", label: "Open at login",
+  { id: "launch-at-login", section: "system", label: "Open at login",
     keywords: "autostart launch agent login item startup background" },
   {
     id: "session-alerts",
@@ -99,123 +99,123 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
   { id: "workspace-importer", section: "agents", label: "Import from Cursor, VS Code, or GitKraken", keywords: "import workspace cursor vscode code-workspace gitkraken mcp claude codex migrate" },
   { id: "diagnostics-bundle", section: "agents", label: "Redacted diagnostics support bundle", keywords: "diagnostics bundle support export dc-redact redacted logs troubleshooting" },
   { id: "crash-reports", section: "agents", label: "Offer to report crashes", keywords: "crash report quit unexpectedly panic privacy diagnostics github issue send" },
-  { id: "hygiene-defaults", section: "hygiene", label: "Hygiene defaults", keywords: "repository hygiene default retention days inherit override per repository shared cache review weekly all repositories scope storage preview" },
-  { id: "global-cleaner", section: "hygiene", label: "Global build cleaner", keywords: "repository hygiene storage disk cache clean cleanup schedule scheduled retention exclusions roots cargo go build artifacts reclaim worktree worktrees stale prune clone clones budget target idle disk space per-project vetoes" },
+  { id: "hygiene-defaults", section: "git", label: "Hygiene defaults", keywords: "repository hygiene default retention days inherit override per repository shared cache review weekly all repositories scope storage preview" },
+  { id: "global-cleaner", section: "git", label: "Global build cleaner", keywords: "repository hygiene storage disk cache clean cleanup schedule scheduled retention exclusions roots cargo go build artifacts reclaim worktree worktrees stale prune clone clones budget target idle disk space per-project vetoes" },
   {
     id: "awake-session-control",
-    section: "awake",
+    section: "system",
     label: "Keep Awake session",
     keywords: "keep awake lid closed sleep caffeinate start stop extend end timer ventilation bag surface",
     requires: "macos",
   },
   {
     id: "awake-setup",
-    section: "awake",
+    section: "system",
     label: "Privileged lid-closed setup",
     keywords: "sudoers pmset disablesleep install uninstall backstop launchagent privileged setup",
     requires: "macos",
   },
   {
     id: "awake-default-duration",
-    section: "awake",
+    section: "system",
     label: "Default Keep Awake duration",
     keywords: "duration timer minutes hours 30m 1h 2h 4h 8h awake",
     requires: "macos",
   },
   {
     id: "awake-auto-agents",
-    section: "awake",
+    section: "system",
     label: "Auto-keep-awake while agents run",
     keywords: "auto agents running cap grace idle automatic awake",
     requires: "macos",
   },
   {
     id: "awake-keep-screen",
-    section: "awake",
+    section: "system",
     label: "Keep screen on & unlocked",
     keywords: "screen display awake unlocked assertion prevent user idle",
     requires: "macos",
   },
   {
     id: "awake-tray-countdown",
-    section: "awake",
+    section: "system",
     label: "Show countdown in menu bar",
     keywords: "tray menu bar countdown timer remaining awake",
     requires: "macos",
   },
   {
     id: "awake-darken-display",
-    section: "awake",
+    section: "system",
     label: "Darken display & keyboard on lid close",
     keywords: "darken dim display brightness keyboard backlight lid close clamshell refused",
     requires: "macos",
   },
   {
     id: "awake-lock-screen",
-    section: "awake",
+    section: "system",
     label: "Lock screen on lid close",
     keywords: "lock screen security login lid close clamshell",
     requires: "macos",
   },
   {
     id: "awake-mute-audio",
-    section: "awake",
+    section: "system",
     label: "Mute audio on lid close",
     keywords: "mute audio speakers volume output device waiting disconnected lid close",
     requires: "macos",
   },
   {
     id: "awake-low-power",
-    section: "awake",
+    section: "system",
     label: "Low Power Mode on lid close",
     keywords: "low power mode lpm battery lid close pmset",
     requires: "macos",
   },
   {
     id: "awake-freeze-apps",
-    section: "awake",
+    section: "system",
     label: "Freeze background apps on lid close",
     keywords: "freeze pause sigstop slack discord whatsapp apps picker protect agent list lid close",
     requires: "macos",
   },
   {
     id: "awake-docker-rule",
-    section: "awake",
+    section: "system",
     label: "Docker idle rule",
     keywords: "docker container socket pause freeze idle lid close",
     requires: "macos",
   },
   {
     id: "awake-app-nap",
-    section: "awake",
+    section: "system",
     label: "Disable App Nap for agent apps",
     keywords: "app nap nsappsleepdisabled cfpreferences background throttling agents",
     requires: "macos",
   },
   {
     id: "awake-battery-floors",
-    section: "awake",
+    section: "system",
     label: "Battery safety floors",
     keywords: "battery percentage floor low power mode end sleep shutdown protection",
     requires: "macos",
   },
   {
     id: "awake-thermal-rules",
-    section: "awake",
+    section: "system",
     label: "Thermal safety rules",
     keywords: "thermal heat temperature nominal fair serious critical hold timeout lid closed",
     requires: "macos",
   },
   {
     id: "awake-browser-throttling",
-    section: "awake",
+    section: "system",
     label: "Browser occlusion throttling",
     keywords: "browser chrome arc brave edge vivaldi comet occlusion backgrounding flags relaunch",
     requires: "macos",
   },
   {
     id: "awake-hotspot",
-    section: "awake",
+    section: "system",
     label: "iPhone Hotspot failover",
     keywords: "iphone hotspot wifi tethering ssid keychain password location services failover",
     requires: "macos",
@@ -419,163 +419,129 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
   },
   {
     id: "status-bar",
-    section: "layout",
-    label: "Status bar",
-    keywords: "bottom bar footer branch cadence shortcuts hide compact",
+    section: "workspace",
+    label: "Status bar & widgets",
+    keywords:
+      "bottom bar footer branch cadence shortcuts hide compact widgets language mix languages breakdown percentage code markdown notes prose options host load gauge manvi policy checks harness local model chips status badges title bar palette",
   },
   {
     id: "diagnostics-button",
-    section: "layout",
+    section: "workspace",
     label: "Diagnostics button",
     keywords: "errors warnings header toolbar log troubleshoot",
   },
   {
     id: "header-labels",
-    section: "layout",
+    section: "workspace",
     label: "Header button labels",
     keywords: "open clone title bar words icons text only automatic width narrow compact labels",
   },
   {
     id: "repo-tabs",
-    section: "layout",
+    section: "workspace",
     label: "Hide repository tabs when alone",
     keywords: "tab strip repositories single hide chrome",
   },
   {
     id: "stack-worktree-tabs",
-    section: "layout",
+    section: "workspace",
     label: "Stack worktree tabs",
     keywords: "tab strip worktrees agents repository checkouts stack group switcher fatigue clutter",
   },
   {
     id: "collapse-inactive-group-tabs",
-    section: "layout",
+    section: "workspace",
     label: "Collapse inactive tabs in groups",
     keywords: "tab strip repository groups collapse minimize inactive active focus clutter shells terminals",
   },
   {
     id: "collapse-inactive-include-shells",
-    section: "layout",
+    section: "workspace",
     label: "Collapse tabs with active shells",
     keywords: "tab strip repository groups shells terminals active background collapse inactive focus clutter",
   },
   {
-    id: "language-bar",
-    section: "layout",
-    label: "Language mix",
-    keywords: "languages breakdown status bar percentage code markdown notes prose options",
-  },
-  {
-    id: "harness-badges",
-    section: "layout",
-    label: "Manvi status",
-    keywords: "manvi policy checks harness local model chips status badges title bar status bar footer header hide show toolbar agents",
-  },
-  {
-    id: "view-visibility",
-    section: "views",
-    label: "Views in the header",
-    keywords: "tabs nav navigation hide show work history files health insights fleet",
-  },
-  {
-    id: "features-views",
-    section: "features",
-    label: "Turn views off",
-    keywords: "disable enable turn off mavi code history insights feature enablement doors palette menu shortcut",
-  },
-  {
-    id: "features-sections",
-    section: "features",
-    label: "Turn sections off",
-    keywords: "disable enable turn off remote tasks map diff coverage health storage section lens chord",
-  },
-  {
-    id: "features-surfaces",
-    section: "features",
-    label: "Turn surfaces off",
-    keywords: "disable enable turn off fleet tasks agents plane surface header palette menu shortcut",
-  },
-  {
-    id: "features-hide",
-    section: "features",
-    label: "Hide interface elements",
-    keywords: "hide terminal dock manvi badge host load gauge status bar interface element",
+    id: "modules-visibility",
+    section: "workspace",
+    label: "Modules & visibility",
+    keywords:
+      "views sections surfaces header tabs nav navigation reorder hide show disable enable turn off work mavi code history insights fleet tasks agents remote map diff coverage health storage feature enablement doors palette menu shortcut terminal dock toggle",
   },
   {
     id: "features-background",
-    section: "features",
-    label: "Turn background work off",
+    section: "workspace",
+    label: "Background work",
     keywords: "disable stop ci watch verification sweep code map live refresh devmap polling gh github actions background worker",
   },
   {
     id: "graph-width",
-    section: "graph",
+    section: "git",
     label: "Graph width",
     keywords: "balanced wide full viewport lanes columns size",
   },
   {
     id: "ref-scope",
-    section: "graph",
+    section: "git",
     label: "Refs drawn",
     keywords: "branches remotes tags namespaces all named checkpoints prefetch",
   },
   {
     id: "graph-avatars",
-    section: "graph",
+    section: "git",
     label: "Author avatars",
     keywords: "initials badges gutter author who committed",
   },
   {
     id: "github-avatars",
-    section: "graph",
+    section: "git",
     label: "GitHub profile pictures",
     keywords: "avatar photo picture github gravatar author who committed network gh",
   },
   {
     id: "diff-layout",
-    section: "diff",
+    section: "git",
     label: "Default diff layout",
     keywords: "unified split side by side inline two column compare",
   },
   {
     id: "diff-wrap",
-    section: "diff",
+    section: "git",
     label: "Wrap long lines by default",
     keywords: "word wrap soft wrap reflow long lines horizontal scroll",
   },
   {
     id: "diff-syntax",
-    section: "diff",
+    section: "git",
     label: "Syntax highlighting by default",
     keywords: "colour color tokens language highlight code",
   },
   {
     id: "diff-whitespace",
-    section: "diff",
+    section: "git",
     label: "Ignore whitespace by default",
     keywords: "whitespace indentation reindent blank spaces tabs noise",
   },
   {
     id: "tab-width",
-    section: "diff",
+    section: "git",
     label: "Tab width",
     keywords: "tab size indent indentation columns spaces 2 4 8",
   },
   {
     id: "preferred-editor",
-    section: "diff",
+    section: "git",
     label: "External editor",
     keywords: "open in editor external ide vs code vscode antigravity cursor zed line goto launch preferred default auto",
   },
   {
     id: "auto-github-alerts",
-    section: "analysis",
+    section: "git",
     label: "Check GitHub alerts on launch",
     keywords: "dependabot code scanning codeql github security gh alerts launch automatic",
   },
   {
     id: "auto-coverage",
-    section: "analysis",
+    section: "git",
     label: "Generate coverage automatically",
     keywords: "tests test suite coverage lcov cpu artifacts run",
   },
@@ -705,55 +671,49 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
   },
   {
     id: "permissions-environment",
-    section: "permissions",
+    section: "system",
     label: "App install & signing identity",
     keywords: "applications bundle translocation quarantine code signing developer id ad-hoc unsigned persistence",
   },
   {
     id: "permissions-macos",
-    section: "permissions",
+    section: "system",
     label: "Operating system permissions",
     keywords: "privacy security macos tcc files folders desktop documents downloads notifications full disk access automation login items system settings",
   },
   {
     id: "permissions-repo-trust",
-    section: "permissions",
+    section: "system",
     label: "Trusted repositories",
     keywords: "repository trust revoke worktree checkout protected folder desktop documents downloads git safety",
   },
   {
     id: "permissions-privacy-label",
-    section: "permissions",
+    section: "system",
     label: "What Waylode never requests",
     keywords: "privacy label nutrition camera microphone screen recording accessibility input monitoring keylogging contacts calendar photos telemetry analytics local-first",
   },
   {
     id: "update-check",
-    section: "updates",
+    section: "system",
     label: "Check for new releases",
     keywords: "update updates version release github network automatic",
   },
   {
     id: "update-betas",
-    section: "updates",
+    section: "system",
     label: "Include beta releases",
     keywords: "update beta prerelease pre-release channel preview early release version",
   },
   {
     id: "workspace-chrome",
-    section: "layout",
-    label: "Workspace layout & status bar widgets",
-    keywords: "sidebar left right zen mode focus distraction free status bar widgets language cadence host load manvi palette shortcuts",
-  },
-  {
-    id: "view-sections",
-    section: "views",
-    label: "View order, sections & global surfaces",
-    keywords: "reorder header tabs hide sections fleet agents tasks work remote code map insights pulse coverage health storage",
+    section: "workspace",
+    label: "Workspace frame & focus",
+    keywords: "sidebar left right zen mode focus distraction free chrome",
   },
   {
     id: "mods-manager",
-    section: "mods",
+    section: "workspace",
     label: "Installed mods & Safe Mode",
     keywords: "mods plugin extension safe mode css palette command slot sha256 consent enable install bundle",
   },
@@ -789,7 +749,7 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
   },
   {
     id: "update-now",
-    section: "updates",
+    section: "system",
     label: "Check now",
     keywords: "update manual check release version now",
   },
@@ -821,10 +781,7 @@ export const SECTION_RESET_FIELDS: Partial<
     "customThemeByAppearance",
     "timestampStyle",
   ],
-  layout: [
-    "showStatusIcon",
-    "hideDockWhenClosed",
-    "statusIconCounts",
+  workspace: [
     "headerLabels",
     "diagnosticsButton",
     "statusBarMode",
@@ -838,8 +795,24 @@ export const SECTION_RESET_FIELDS: Partial<
     "sidebarSide",
     "zenMode",
     "statusBarWidgets",
+    "hiddenViews",
+    "hiddenSections",
+    "hiddenSurfaces",
+    "viewOrder",
   ],
-  views: ["hiddenViews", "hiddenSections", "hiddenSurfaces", "viewOrder"],
+  git: [
+    "graphWidthMode",
+    "graphRefScope",
+    "showGraphAvatars",
+    "showGithubAvatars",
+    "diffLayout",
+    "diffWordWrap",
+    "diffSyntaxHighlight",
+    "diffIgnoreWhitespace",
+    "tabWidth",
+    "autoRunCoverage",
+    "autoScanGithubAlerts",
+  ],
   terminal: [
     "terminalDockPosition",
     "terminalFontSize",
@@ -853,10 +826,13 @@ export const SECTION_RESET_FIELDS: Partial<
     "terminalGpu",
     "terminalScreenReader",
   ],
-  graph: ["graphWidthMode", "graphRefScope", "showGraphAvatars", "showGithubAvatars"],
-  diff: ["diffLayout", "diffWordWrap", "diffSyntaxHighlight", "diffIgnoreWhitespace", "tabWidth"],
-  analysis: ["autoRunCoverage", "autoScanGithubAlerts"],
-  updates: ["checkForUpdates", "includeBetaUpdates"],
+  system: [
+    "showStatusIcon",
+    "hideDockWhenClosed",
+    "statusIconCounts",
+    "checkForUpdates",
+    "includeBetaUpdates",
+  ],
 };
 
 export function isSectionModified(
@@ -864,14 +840,7 @@ export function isSectionModified(
   prefs: InterfacePrefs,
 ): boolean {
   switch (section) {
-    case "views":
-      return (
-        prefs.hiddenViews.length > 0 ||
-        prefs.hiddenSections.length > 0 ||
-        prefs.hiddenSurfaces.length > 0 ||
-        prefs.viewOrder.join(",") !== "work,mavi,code,history,insights"
-      );
-    case "layout":
+    case "workspace":
       return (
         prefs.sidebarSide !== "left" ||
         prefs.zenMode ||
@@ -879,7 +848,11 @@ export function isSectionModified(
         !prefs.statusBarWidgets.language ||
         !prefs.statusBarWidgets.cadence ||
         !prefs.statusBarWidgets.host_load ||
-        !prefs.statusBarWidgets.manvi
+        !prefs.statusBarWidgets.manvi ||
+        prefs.hiddenViews.length > 0 ||
+        prefs.hiddenSections.length > 0 ||
+        prefs.hiddenSurfaces.length > 0 ||
+        prefs.viewOrder.join(",") !== "work,mavi,code,history,insights"
       );
     case "terminal":
       return prefs.terminalDockPosition !== "bottom" || !prefs.terminalGpu;

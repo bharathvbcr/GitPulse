@@ -10,21 +10,12 @@ import { KEEP_AWAKE_SUMMARY, PRIVACY_PERMISSIONS_SUMMARY } from "./platformCopy"
  */
 export const SETTINGS_SECTION_IDS = [
   "appearance",
-  "layout",
-  "views",
-  "features",
-  "mods",
+  "workspace",
+  "git",
   "terminal",
-  "profiles",
-  "graph",
-  "diff",
-  "analysis",
-  "keybindings",
   "agents",
-  "permissions",
-  "hygiene",
-  "awake",
-  "updates",
+  "system",
+  "profiles",
 ] as const;
 
 export type SettingsSectionId = (typeof SETTINGS_SECTION_IDS)[number];
@@ -44,54 +35,19 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
     summary: "Theme, colors, type, shape, material, motion and density.",
   },
   {
-    id: "layout",
-    label: "Layout",
-    summary: "Which parts of the window frame stay on screen.",
+    id: "workspace",
+    label: "Workspace",
+    summary: "Window chrome, status bar, module visibility, keybindings and mods.",
   },
   {
-    id: "views",
-    label: "Views",
-    summary: "Which views the header lists. Hidden ones stay in the command palette.",
-  },
-  {
-    id: "features",
-    label: "Features",
-    summary: "Turn views, sections and background work off. Unlike Views, this closes every door.",
-  },
-  {
-    id: "mods",
-    label: "Mods",
-    summary: "Install declarative mods: scoped CSS, palette commands and status-bar slots. A mod stays off until you enable it.",
+    id: "git",
+    label: "Git & code",
+    summary: "Commit graph, diff display, repository analysis and hygiene.",
   },
   {
     id: "terminal",
     label: "Terminal",
     summary: "Dock placement, fonts, scrollback buffers, input, and WebGL rendering.",
-  },
-  {
-    id: "profiles",
-    label: "Profiles & Sync",
-    summary: "Switch workspace presets or export and import portable settings.",
-  },
-  {
-    id: "graph",
-    label: "Commit graph",
-    summary: "Graph width, which refs are drawn and the author gutter.",
-  },
-  {
-    id: "diff",
-    label: "Diff & code",
-    summary: "How a diff opens, and how code is drawn everywhere.",
-  },
-  {
-    id: "analysis",
-    label: "Analysis",
-    summary: "Work Waylode may run against the repository itself.",
-  },
-  {
-    id: "keybindings",
-    label: "Keybindings",
-    summary: "Custom keymaps, Vim triage preset, tmux leader key, and dotfile config export/import.",
   },
   {
     id: "agents",
@@ -100,31 +56,60 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
       "MCP for agents, the Manvi policy connection, local model servers, and installing the DevMap and Manvi CLIs.",
   },
   {
-    id: "permissions",
-    label: "Privacy & Permissions",
-    summary: PRIVACY_PERMISSIONS_SUMMARY,
+    id: "system",
+    label: "System",
+    summary: `Background startup, updates, privacy permissions and Keep Awake. ${PRIVACY_PERMISSIONS_SUMMARY} ${KEEP_AWAKE_SUMMARY}`,
   },
   {
-    id: "hygiene",
-    label: "Repository hygiene",
-    summary:
-      "Defaults every repository inherits, and the scheduled cleaner's own roots, limits and history.",
-  },
-  {
-    id: "awake",
-    label: "Keep Awake",
-    summary: KEEP_AWAKE_SUMMARY,
-  },
-  {
-    id: "updates",
-    label: "Updates",
-    summary: "Whether Waylode checks its own repository for releases.",
+    id: "profiles",
+    label: "Profiles & Sync",
+    summary: "Switch workspace presets or export and import portable settings.",
   },
 ];
+
+export interface ResolvedSettingsTarget {
+  readonly section: SettingsSectionId;
+  /** Group label to jump to inside the consolidated section, when targeted via a legacy alias. */
+  readonly group?: string;
+}
+
+/**
+ * Legacy section IDs retired when the 16-section rail consolidated into 7.
+ * Existing palette commands, notification actions, and deep links resolve
+ * through this map to their consolidated section and group.
+ */
+export const LEGACY_SETTINGS_SECTION_ALIASES: Readonly<Record<string, ResolvedSettingsTarget>> = {
+  layout: { section: "workspace", group: "Layout & tabs" },
+  views: { section: "workspace", group: "Modules & visibility" },
+  features: { section: "workspace", group: "Modules & visibility" },
+  keybindings: { section: "workspace", group: "Keybindings" },
+  mods: { section: "workspace", group: "Mods" },
+  graph: { section: "git", group: "Commit graph" },
+  diff: { section: "git", group: "Diff & code" },
+  analysis: { section: "git", group: "Analysis" },
+  hygiene: { section: "git", group: "Repository hygiene" },
+  updates: { section: "system", group: "Updates" },
+  permissions: { section: "system", group: "Privacy & permissions" },
+  awake: { section: "system", group: "Keep Awake" },
+};
 
 export function isSettingsSectionId(value: unknown): value is SettingsSectionId {
   return (
     typeof value === "string" &&
     (SETTINGS_SECTION_IDS as readonly string[]).includes(value)
   );
+}
+
+/**
+ * Resolves a current or legacy section ID to its consolidated section and
+ * optional target group. Returns null for unknown values.
+ */
+export function resolveSettingsSection(value: unknown): ResolvedSettingsTarget | null {
+  if (isSettingsSectionId(value)) {
+    return { section: value };
+  }
+  if (typeof value === "string" && Object.hasOwn(LEGACY_SETTINGS_SECTION_ALIASES, value)) {
+    return LEGACY_SETTINGS_SECTION_ALIASES[value];
+  }
+  return null;
 }

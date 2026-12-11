@@ -194,87 +194,106 @@ describe("SettingsModal category rail", () => {
   });
 });
 
-describe("SettingsModal layout options", () => {
+describe("SettingsModal workspace options", () => {
   const body = open();
 
   it("offers the chrome the main window can drop", () => {
-    const layout = panel(body, "layout");
-    expect(layout).toContain('aria-label="Status bar detail"');
-    expect(layout).toContain('aria-label="Diagnostics button visibility"');
+    const workspace = panel(body, "workspace");
+    expect(workspace).toContain('aria-label="Status bar detail"');
+    expect(workspace).toContain('aria-label="Diagnostics button visibility"');
     // Header button labels: Automatic follows the header's width, Icons only
     // overrides it. Restored after the header rebuild dropped the choice.
-    expect(layout).toContain('data-setting="header-labels"');
-    expect(layout).toContain('aria-label="Header button labels"');
-    expect(layout).toContain(">Automatic");
-    expect(layout).toContain(">Icons only");
-    expect(layout).toContain(
+    expect(workspace).toContain('data-setting="header-labels"');
+    expect(workspace).toContain('aria-label="Header button labels"');
+    expect(workspace).toContain(">Automatic");
+    expect(workspace).toContain(">Icons only");
+    expect(workspace).toContain(
       'aria-label="Hide the repository tab strip while a single repository is open"',
     );
-    expect(layout).toContain('aria-label="Show the language mix in the status bar"');
-    expect(layout).toContain('aria-label="Show Manvi status"');
-    expect(prose(layout)).toContain("Policy and local-model status: in the status bar on a repository, in the title bar on Fleet, Agents and Tasks.");
+    expect(workspace).toContain('aria-label="Show the language mix in the status bar"');
+    expect(workspace).toContain('aria-label="Show Manvi status"');
+    expect(prose(workspace)).toContain("Policy and local-model status: in the status bar on a repository, in the title bar on Fleet, Agents and Tasks.");
   });
 
   it("says a hidden status bar still comes back for anything that needs attention", () => {
     // The setting would otherwise read as "never show me this again", which
     // is not what it does — and must not be what a user believes it does.
-    const layout = panel(body, "layout");
-    expect(layout).toContain("parked merge or rebase");
-    expect(layout).toContain("unresolved");
-    expect(layout).toContain("watcher");
+    const workspace = panel(body, "workspace");
+    expect(workspace).toContain("parked merge or rebase");
+    expect(workspace).toContain("unresolved");
+    expect(workspace).toContain("watcher");
   });
 
   it("offers every status-bar and diagnostics choice, with the defaults selected", () => {
-    const layout = panel(body, "layout");
+    const workspace = panel(body, "workspace");
+    const beforeModules = workspace.slice(0, workspace.indexOf('data-setting="modules-visibility"'));
     for (const label of ["Full", "Compact", "Hidden", "Always", "When recorded", "Automatic", "Icons only"]) {
-      expect(layout, `missing option ${label}`).toContain(`>${label}`);
+      expect(beforeModules, `missing option ${label}`).toContain(`>${label}`);
     }
-    // *Which* options are pressed, not how many. A bare count agreed just as
-    // readily when the wrong ones were selected — "Compact" and "When
-    // recorded" would have satisfied `toHaveLength(2)` — and then broke, with
-    // nothing in the failure naming the cause, the first time this panel grew
-    // another segment. Reading the label out of each pressed button checks the
-    // thing the test is named for and survives a fourth one being added.
-    const pressed = [...layout.matchAll(/aria-pressed="true"[^>]*>\s*([^<]*?)\s*</g)].map(
+    const pressed = [...beforeModules.matchAll(/aria-pressed="true"[^>]*>\s*([^<]*?)\s*</g)].map(
       (match) => match[1],
     );
     expect(pressed.sort()).toEqual(["Always", "Automatic", "Full", "Left", "Only code files"]);
   });
+
+  it("wires StatusBar and App.svelte to single statusBarWidgets flags without duplicate gates", () => {
+    const statusBarSource = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), "StatusBar.svelte"),
+      "utf8",
+    );
+    const appSource = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), "../../App.svelte"),
+      "utf8",
+    );
+    expect(statusBarSource).not.toContain("elementHidden");
+    expect(statusBarSource).not.toContain("showLanguageBar");
+    expect(statusBarSource).not.toContain("showHarnessBadges");
+    expect(statusBarSource).toContain("$interfaceStore.statusBarWidgets.language");
+    expect(statusBarSource).toContain("$interfaceStore.statusBarWidgets.host_load");
+    expect(statusBarSource).toContain("$interfaceStore.statusBarWidgets.manvi");
+    expect(appSource).not.toContain('elementHidden("hide:manvi")');
+    expect(appSource).toContain("$interfaceStore.statusBarWidgets.manvi && !manviInStatusBar");
+  });
 });
 
-describe("SettingsModal view visibility", () => {
+describe("SettingsModal unified Modules & visibility", () => {
   const body = open();
 
-  it("offers a checkbox for every registered view", () => {
-    const views = panel(body, "views");
+  it("offers a tri-state Shown/Hidden/Disabled control for every registered view and keeps pinned features locked", () => {
+    const workspace = panel(body, "workspace");
     for (const tab of VIEW_TABS) {
       const label = viewNavItemFor(tab)?.label;
       expect(label, `no nav item for ${tab}`).toBeTruthy();
-      expect(views, `no checkbox for ${tab}`).toContain(
-        `aria-label="Show ${label} in the header"`,
+      expect(workspace, `no tri-state control for ${tab}`).toContain(
+        `aria-label="${label} view visibility"`,
       );
     }
-    // Nothing is hidden by default, so every box renders checked.
-    expect(views).not.toContain('type="checkbox" checked={false}');
+    expect(workspace).toContain('data-feature-id="view:work"');
+    expect(workspace).toContain('data-locked="true"');
+    expect(workspace).toContain(">Shown");
+    expect(workspace).toContain(">Hidden");
+    expect(workspace).toContain(">Disabled");
+    expect(workspace).toContain("Show terminal dock toggle");
+    expect(workspace).toContain("can never be turned off");
   });
 
-  it("states that hiding a view is cosmetic, not a loss of access", () => {
-    const views = panel(body, "views");
-    expect(views).toContain("command palette");
-    expect(views).toContain("View menu");
-    expect(views).toContain("Work reappears");
+  it("states that hiding a view is cosmetic while disabling stops its backing work", () => {
+    const workspace = panel(body, "workspace");
+    expect(prose(workspace)).toContain("command palette");
+    expect(prose(workspace)).toContain("View menu");
+    expect(prose(workspace)).toContain("Background work");
   });
 });
 
 describe("SettingsModal automatic GitHub alerts", () => {
   it("checks GitHub alerts on launch by default and names the gh CLI cost", () => {
-    const analysis = panel(open(), "analysis");
-    expect(analysis).toContain(
+    const git = panel(open(), "git");
+    expect(git).toContain(
       'aria-label="Automatically check GitHub Dependabot and code scanning alerts when a repository opens"',
     );
-    expect(analysis).toContain("On by default");
-    expect(analysis).toContain("GitHub CLI");
-    expect(analysis).toContain("Critical and high");
+    expect(git).toContain("On by default");
+    expect(git).toContain("GitHub CLI");
+    expect(git).toContain("Critical and high");
   });
 });
 
@@ -310,11 +329,11 @@ describe("SettingsModal automatic coverage toggle", () => {
     // working tree is not what a settings toggle is normally assumed to do.
     // Scoped to the Analysis panel: the Updates panel also opens "Off by
     // default", and an unscoped assertion passed with this copy deleted.
-    const analysis = panel(open(), "analysis");
-    expect(analysis).not.toBe("");
-    expect(analysis).toContain("Off by default");
-    expect(analysis).toContain("writes coverage artifacts into the working tree");
-    expect(analysis).toContain("never reported as a clean result");
+    const git = panel(open(), "git");
+    expect(git).not.toBe("");
+    expect(git).toContain("Off by default");
+    expect(git).toContain("writes coverage artifacts into the working tree");
+    expect(git).toContain("never reported as a clean result");
   });
 });
 
@@ -549,7 +568,11 @@ describe("SettingsModal appearance additions", () => {
 
 describe("SettingsModal diff and code panel", () => {
   const body = open();
-  const diff = panel(body, "diff");
+  const git = panel(body, "git");
+  const diff = git.slice(
+    git.lastIndexOf("<section", git.indexOf('data-setting="diff-layout"')),
+    git.indexOf("</section>", git.indexOf('data-setting="tab-width"')),
+  );
 
   it("says these are defaults, not a lock on the toolbar", () => {
     // Otherwise the panel reads as "force every diff unified", which would be
@@ -767,21 +790,21 @@ describe("SettingsModal native rendering switches", () => {
 
 describe("SettingsModal Privacy & Permissions panel", () => {
   const body = open();
-  const permissions = panel(body, "permissions");
+  const system = panel(body, "system");
 
-  it("renders all four privacy and permissions catalog sections inside the permissions panel", () => {
+  it("renders all four privacy and permissions catalog sections inside the system panel", () => {
     for (const id of [
       "permissions-environment",
       "permissions-macos",
       "permissions-repo-trust",
       "permissions-privacy-label",
     ]) {
-      expect(permissions, `missing ${id}`).toContain(`data-setting="${id}"`);
+      expect(system, `missing ${id}`).toContain(`data-setting="${id}"`);
     }
-    expect(permissions).toContain("App install &amp; signing identity");
-    expect(permissions).toContain("Operating system permissions");
-    expect(permissions).toContain("Trusted repositories");
-    expect(permissions).toContain("What Waylode never requests");
+    expect(system).toContain("App install &amp; signing identity");
+    expect(system).toContain("Operating system permissions");
+    expect(system).toContain("Trusted repositories");
+    expect(system).toContain("What Waylode never requests");
   });
 
   it("matches all four permissions controls through the search catalog and wires waylode:open-settings", () => {
@@ -793,7 +816,7 @@ describe("SettingsModal Privacy & Permissions panel", () => {
     ] as const) {
       const result = matchSettings(query);
       expect(result.settings, query).toContain(expectedId);
-      expect(result.sections, query).toContain("permissions");
+      expect(result.sections, query).toContain("system");
     }
     expect(source).toContain('window.addEventListener("waylode:open-settings"');
     expect(source).toContain("requestedSection = null");
@@ -802,14 +825,14 @@ describe("SettingsModal Privacy & Permissions panel", () => {
 
 describe("SettingsModal Updates panel", () => {
   const body = open();
-  const updates = panel(body, "updates");
+  const system = panel(body, "system");
 
   it("renders installed version, build channel, and last-checked metadata without adding catalog-untracked data-setting rows", () => {
-    expect(updates).toContain("data-installed-version");
-    expect(updates).toContain("Last checked:");
-    expect(updates).toContain('data-setting="update-check"');
-    expect(updates).toContain('data-setting="update-betas"');
-    expect(updates).toContain('data-setting="update-now"');
+    expect(system).toContain("data-installed-version");
+    expect(system).toContain("Last checked:");
+    expect(system).toContain('data-setting="update-check"');
+    expect(system).toContain('data-setting="update-betas"');
+    expect(system).toContain('data-setting="update-now"');
   });
 
   it("wires manual bypass, channel-change reset, failed releases-page fallback, skip action, and SHA-256 install guidance", () => {
@@ -826,12 +849,13 @@ describe("SettingsModal Updates panel", () => {
 });
 
 describe("SettingsModal Keep Awake panel", () => {
-  it("mounts AwakeSettings under the awake section and gates all entries on macos", () => {
-    expect(source).toContain('entry.id === "awake"');
+  it("mounts AwakeSettings under the system section and gates all entries on macos", () => {
+    expect(source).toContain('entry.id === "system"');
     expect(source).toContain("<AwakeSettings");
-    const awakeEntries = SETTINGS_CATALOG.filter((entry) => entry.section === "awake");
+    const awakeEntries = SETTINGS_CATALOG.filter((entry) => entry.id.startsWith("awake-"));
     expect(awakeEntries.length).toBeGreaterThanOrEqual(10);
     for (const entry of awakeEntries) {
+      expect(entry.section, entry.id).toBe("system");
       expect(entry.requires, entry.id).toBe("macos");
     }
 
@@ -843,10 +867,10 @@ describe("SettingsModal Keep Awake panel", () => {
       liquid_glass: false,
       high_refresh: false,
     });
-    const awakePanel = panel(open(), "awake");
-    expect(awakePanel).toContain("Use on a stable, well-ventilated surface");
+    const systemPanel = panel(open(), "system");
+    expect(systemPanel).toContain("Use on a stable, well-ventilated surface");
     for (const entry of awakeEntries) {
-      expect(awakePanel).toContain(`data-setting="${entry.id}"`);
+      expect(systemPanel).toContain(`data-setting="${entry.id}"`);
     }
     resetHostPlatformForTests();
   });
@@ -875,10 +899,10 @@ describe("SettingsModal group pills and rail tooltips", () => {
     const start = body.indexOf('data-settings-groups="appearance"');
     expect(start).toBeGreaterThan(-1);
     const nav = body.slice(start, body.indexOf("</nav>", start));
-    for (const label of ["Theme and wallpaper", "Type", "Density", "Terminal", "Interface"]) {
+    for (const label of ["Theme & colors", "Type & material", "Terminal & interface"]) {
       expect(nav, label).toContain(asRendered(label));
     }
-    expect(nav).toContain(asRendered("Type\n• Text size\n• Interface font\n• Code font"));
+    expect(nav).toContain(asRendered("Type & material\n• Text size\n• Interface font\n• Code font\n• Corner style\n• Reduce motion\n• Density"));
     // Outside the scroller, so it stays in view while the page scrolls.
     expect(start).toBeLessThan(body.indexOf("data-dialog-body"));
     // One bar, for the open page only.
@@ -907,10 +931,10 @@ describe("SettingsModal group pills and rail tooltips", () => {
   });
 
   it("lists a page's groups and settings in its rail tab's tooltip", () => {
-    const tab = body.slice(body.indexOf('id="settings-tab-graph"'));
+    const tab = body.slice(body.indexOf('id="settings-tab-profiles"'));
     const tag = tab.slice(0, tab.indexOf(">"));
     expect(tag).toContain(
-      asRendered("Commit graph\nGraph: Graph width, Refs drawn\nAuthors: Author avatars, GitHub profile pictures"),
+      asRendered("Profiles & Sync\nWorkspace presets\nPortable profile export & import"),
     );
   });
 

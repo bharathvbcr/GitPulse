@@ -41,18 +41,23 @@
         "A surface that is turned off is gone from the header, the command palette, the menu and the shortcut list.",
     },
     hide: {
-      title: "Hide interface elements",
+      title: "Terminal dock toggle",
       blurb:
-        "These only hide something that is drawn. Nothing underneath is turned off: sessions, policy checks and sampling keep running.",
+        "UI-only dock toggle rule. Nothing underneath is turned off: open docks stay open, and terminal sessions and agent hooks keep running.",
     },
     background: {
       title: "Background work",
       blurb:
-        "Work Waylode does on its own, with no window open. Turning one off stops it in the app itself, so it holds for agents too.",
+        "Work Waylode does on its own, with no window open. Turning one off stops it in the app itself, so background tasks stop for agents too.",
     },
   };
 
-  const entries = $derived(FEATURE_CATALOG.filter((entry) => entry.kind === KIND[group]));
+  const RETIRED_HIDE_IDS = new Set(["hide:manvi", "hide:host-load"]);
+  const entries = $derived(
+    FEATURE_CATALOG.filter(
+      (entry) => entry.kind === KIND[group] && !RETIRED_HIDE_IDS.has(entry.id),
+    ),
+  );
   const pinned = $derived(
     PINNED_FEATURES.filter((entry) =>
       group === "views" ? entry.id.startsWith("view:") : group === "sections" ? entry.id.startsWith("section:") : false,

@@ -15,7 +15,7 @@
   }: {
     /** Group name for screen readers, e.g. "Theme appearance". */
     ariaLabel: string;
-    options: readonly { value: T; label: string; title?: string }[];
+    options: readonly { value: T; label: string; title?: string; disabled?: boolean }[];
     value: T;
     onselect?: (next: T) => void;
     /** "sm" sets the labels in metadata type for a control inside a field or a narrow rail. */
@@ -26,12 +26,13 @@
 
 <div class="gp-segmented" role="group" aria-label={ariaLabel} data-size={size === "sm" ? "sm" : undefined}>
   {#each options as option (option.value)}
+    {@const optionDisabled = disabled || option.disabled === true}
     <button
       type="button"
       onclick={() => {
-        if (!disabled) onselect?.(option.value);
+        if (!optionDisabled) onselect?.(option.value);
       }}
-      {disabled}
+      disabled={optionDisabled}
       aria-pressed={value === option.value}
       data-active={value === option.value ? "true" : "false"}
       class="gp-seg-btn"
