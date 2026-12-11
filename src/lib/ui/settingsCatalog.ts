@@ -460,18 +460,6 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     keywords: "tab strip repository groups shells terminals active background collapse inactive focus clutter",
   },
   {
-    id: "language-bar",
-    section: "layout",
-    label: "Language mix",
-    keywords: "languages breakdown status bar percentage code markdown notes prose options",
-  },
-  {
-    id: "harness-badges",
-    section: "layout",
-    label: "Manvi status",
-    keywords: "manvi policy checks harness local model chips status badges title bar status bar footer header hide show toolbar agents",
-  },
-  {
     id: "view-visibility",
     section: "views",
     label: "Views in the header",
@@ -743,7 +731,8 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     id: "workspace-chrome",
     section: "layout",
     label: "Workspace layout & status bar widgets",
-    keywords: "sidebar left right zen mode focus distraction free status bar widgets language cadence host load manvi palette shortcuts",
+    keywords:
+      "sidebar left right zen mode focus distraction free status bar widgets language mix breakdown percentage code markdown notes prose cadence host load manvi policy checks harness local model chips status badges title bar footer header palette shortcuts",
   },
   {
     id: "view-sections",

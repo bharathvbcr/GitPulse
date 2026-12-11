@@ -64,7 +64,7 @@
   import { isImeComposition } from "./lib/keyboard/imeGuard";
   import { sectionForChord } from "./lib/views/viewShortcuts";
   import { featureStore } from "./lib/features/featureStore";
-  import { elementHidden, featureReason, sectionDisabled, surfaceDisabled, viewDisabled } from "./lib/features/clamp";
+  import { featureReason, sectionDisabled, surfaceDisabled, viewDisabled } from "./lib/features/clamp";
   import { VIEW_PANE_ID } from "./lib/views/viewRegistry";
   import Tooltip from "./lib/components/Tooltip.svelte";
   import ToastContainer from "./lib/components/ToastContainer.svelte";
@@ -1498,6 +1498,13 @@
     // (Settings → Features). It waits for Rust's answer so a stale last-known
     // copy cannot start a request the user turned off.
     void featureStore.load();
+    track(
+      featureStore.subscribe((features) => {
+        if (features.loaded && !features.unreadable) {
+          interfaceStore.reconcileFeatureHides(features.disabled);
+        }
+      }),
+    );
     const githubScanWanted = () => {
       const features = get(featureStore);
       return (
@@ -1812,10 +1819,8 @@
     <!-- Host-wide chips, last so the Diagnostics badge sits at the window corner. -->
     <div class="gp-titlebar-actions flex items-center gap-2 shrink-0 pl-2 h-full" data-waylode-slot="titlebar:right">
       <LazyMount load={loadSlotHost} name="Title-bar slots" props={{ slot: "titlebar:right" }} />
-      {#if !elementHidden("manvi", $featureStore.disabled)}
-        {#if $interfaceStore.showHarnessBadges && !manviInStatusBar}
-          <HarnessBadge variant="compact" />
-        {/if}
+      {#if $interfaceStore.statusBarWidgets.manvi && !manviInStatusBar}
+        <HarnessBadge variant="compact" />
       {/if}
       <!-- "When recorded" hides this only while the log is genuinely empty,
            errors and warnings alike; the palette opens Diagnostics either way. -->

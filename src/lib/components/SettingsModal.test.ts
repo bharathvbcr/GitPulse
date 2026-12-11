@@ -13,6 +13,9 @@ import { VIEW_TABS } from "../repos/persist";
 import { viewNavItemFor } from "../views/viewNav";
 import { resetHostPlatformForTests } from "../stores/platformStore";
 import { MANVI_FOCUS_LIST } from "../ui/manviFocus";
+import { SETTINGS_RAIL_GROUPS } from "../ui/settingsSections";
+import { interfaceStore } from "../stores/interfaceStore";
+import { featureStore } from "../features/featureStore";
 
 const source = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "SettingsModal.svelte"),
@@ -147,9 +150,11 @@ describe("SettingsModal", () => {
     const body = open();
 
     expect(body).toContain('role="switch"');
-    expect(body).toContain('aria-label="Show the language mix in the status bar"');
-    expect(body).toContain('aria-label="Show Manvi status"');
-    // Defaults are on, so both switches render checked.
+    expect(body).toContain('aria-label="Show Language bar in status bar"');
+    expect(body).toContain('aria-label="Show Manvi badge in status bar"');
+    expect(body).not.toContain('aria-label="Show the language mix in the status bar"');
+    expect(body).not.toContain('aria-label="Show Manvi status"');
+    // Defaults are on, so switches render checked.
     expect(body).toContain('aria-checked="true"');
   });
 
@@ -178,6 +183,14 @@ describe("SettingsModal category rail", () => {
       expect(body).toContain(asRendered(label));
     },
   );
+
+  it("renders the 4 non-interactive rail group headers while keeping all 16 sections", () => {
+    for (const group of SETTINGS_RAIL_GROUPS) {
+      expect(body).toContain(`data-rail-group="${asRendered(group)}"`);
+    }
+    const headers = body.match(/data-rail-group="/g) ?? [];
+    expect(headers).toHaveLength(4);
+  });
 
   it("shows exactly one panel at a time", () => {
     const visible = SETTINGS_SECTIONS.filter((entry) => {
@@ -210,9 +223,15 @@ describe("SettingsModal layout options", () => {
     expect(layout).toContain(
       'aria-label="Hide the repository tab strip while a single repository is open"',
     );
-    expect(layout).toContain('aria-label="Show the language mix in the status bar"');
-    expect(layout).toContain('aria-label="Show Manvi status"');
-    expect(prose(layout)).toContain("Policy and local-model status: in the status bar on a repository, in the title bar on Fleet, Agents and Tasks.");
+    expect(layout).toContain('aria-label="Show Language bar in status bar"');
+    expect(layout).toContain('aria-label="Show Host load meter in status bar"');
+    expect(layout).toContain('aria-label="Show Manvi badge in status bar"');
+    expect(layout).not.toContain('aria-label="Show the language mix in the status bar"');
+    expect(layout).not.toContain('aria-label="Show Manvi status"');
+    expect(layout).toContain("Code percentage basis");
+    expect(layout.match(/aria-label="Show Language bar in status bar"/g) ?? []).toHaveLength(1);
+    expect(layout.match(/aria-label="Show Host load meter in status bar"/g) ?? []).toHaveLength(1);
+    expect(layout.match(/aria-label="Show Manvi badge in status bar"/g) ?? []).toHaveLength(1);
   });
 
   it("says a hidden status bar still comes back for anything that needs attention", () => {
@@ -263,6 +282,35 @@ describe("SettingsModal view visibility", () => {
     expect(views).toContain("command palette");
     expect(views).toContain("View menu");
     expect(views).toContain("Work reappears");
+  });
+
+  it("shows cross-panel badges between Views and Features and omits retired hide:* checkboxes", () => {
+    const defaultFeatures = panel(open(), "features");
+    expect(defaultFeatures).toContain('data-feature-id="hide:terminal"');
+    expect(defaultFeatures).not.toContain('data-feature-id="hide:manvi"');
+    expect(defaultFeatures).not.toContain('data-feature-id="hide:host-load"');
+
+    // Cosmetically hiding a view or surface shows "Hidden in Views" inside Features.
+    interfaceStore.reset();
+    interfaceStore.setSurfaceHidden("fleet", true);
+    interfaceStore.setViewHidden("mavi", true);
+    try {
+      const featuresWithHidden = panel(open(), "features");
+      expect(featuresWithHidden).toContain('data-cross-panel-badge="hidden-in-views"');
+      expect(featuresWithHidden).toContain("Hidden in Views");
+      expect(featuresWithHidden).toContain("Open Views");
+    } finally {
+      interfaceStore.reset();
+    }
+
+    // Check that SettingsModal wires Disabled in Features badge + Open Features button in Views.
+    expect(source).toContain('data-cross-panel-badge="disabled-in-features"');
+    expect(source).toContain("Disabled in Features");
+    expect(source).toContain('openSettingsSection("features")');
+    expect(source).toContain('surfaceDisabled(surf.id, $featureStore.disabled)');
+    expect(source).toContain('viewDisabled(item.id, $featureStore.disabled)');
+    expect(source).toContain('sectionDisabled(view.id, section.id, $featureStore.disabled)');
+    void featureStore;
   });
 });
 

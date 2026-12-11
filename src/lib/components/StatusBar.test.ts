@@ -204,4 +204,20 @@ describe("StatusBar", () => {
       interfaceStore.setGlobalSurface("repository");
     }
   });
+
+  it("gates language, host_load, and manvi solely on statusBarWidgets", () => {
+    expect(source).toContain("$interfaceStore.statusBarWidgets.language");
+    expect(source).toContain("$interfaceStore.statusBarWidgets.host_load");
+    expect(source).toContain("$interfaceStore.statusBarWidgets.manvi");
+    expect(source).not.toContain("showLanguageBar");
+    expect(source).not.toContain("showHarnessBadges");
+    expect(source).not.toContain("elementHidden");
+
+    interfaceStore.setStatusBarWidget("manvi", false);
+    try {
+      expect(bar()).not.toContain("data-manvi-chip");
+    } finally {
+      interfaceStore.setStatusBarWidget("manvi", true);
+    }
+  });
 });

@@ -400,10 +400,10 @@ describe("HarnessBadge model options", () => {
       "utf8",
     );
     expect(app).toMatch(
-      /\{#if \$interfaceStore\.showHarnessBadges && !manviInStatusBar\}\s*<HarnessBadge variant="compact" \/>/,
+      /\{#if \$interfaceStore\.statusBarWidgets\.manvi && !manviInStatusBar\}\s*<HarnessBadge variant="compact" \/>/,
     );
     const ungated = app.replace(
-      /\{#if \$interfaceStore\.showHarnessBadges && !manviInStatusBar\}[\s\S]*?\{\/if\}/,
+      /\{#if \$interfaceStore\.statusBarWidgets\.manvi && !manviInStatusBar\}[\s\S]*?\{\/if\}/,
       "",
     );
     expect(ungated).not.toMatch(/<HarnessBadge(?:\s|\/>)/);

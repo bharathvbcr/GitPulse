@@ -953,7 +953,7 @@
           body().dispatchEvent(new WheelEvent("wheel", { deltaY: -1 }));
           body().scrollTop = 0;
           check("at the top of the page the first pill is current", await until(() => currentPill()?.textContent.includes("Agent defaults")), pillState());
-          check("the pills read in page order", pills()[0]?.textContent.includes("Agent defaults") && pills().at(-1)?.textContent.includes("DevMap and Manvi"));
+          check("the pills read in page order", pills()[0]?.textContent.includes("Agent defaults") && pills().at(-1)?.textContent.includes("Trust, plugins & CLIs"));
           check("a pill's hover text lists the settings in its group", pill("Host load")?.title.includes("• Host load: swap used"));
           check("a rail tab's hover text lists the page's groups and settings", tab("graph").title.includes("Authors: Author avatars, GitHub profile pictures"));
           body().scrollTop = 0;
@@ -977,7 +977,7 @@
           check("scrolling a group's card to the top by hand makes its pill current", await until(() => currentPill() === sessions), pillState());
           body().dispatchEvent(new WheelEvent("wheel", { deltaY: 1 }));
           body().scrollTop = body().scrollHeight;
-          check("at the end of the page the last pill is current", await until(() => currentPill()?.textContent.includes("DevMap and Manvi")), pillState());
+          check("at the end of the page the last pill is current", await until(() => currentPill()?.textContent.includes("Trust, plugins & CLIs")), pillState());
           await wait(1700);
           pill("Manvi").click();
           await wait(400);

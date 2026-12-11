@@ -69,6 +69,8 @@
   import { askConfirm } from "../stores/modalStore";
   import { repoStore } from "../stores/repoStore";
   import { productTour } from "../tools/productTour";
+  import { featureStore } from "../features/featureStore";
+  import { sectionDisabled, surfaceDisabled, viewDisabled } from "../features/clamp";
   import {
     SETTINGS_SECTIONS,
     isSettingsSectionId,
@@ -196,6 +198,11 @@
   const CLI_NAMES = { codeMap: "devmap", policy: "manvi" } as const;
 
   let activeSection = $state<SettingsSectionId>("appearance");
+
+  function openSettingsSection(section: SettingsSectionId) {
+    query = "";
+    activeSection = section;
+  }
 
   $effect(() => {
     const onOpenSettings = (event: Event) => {
@@ -1045,10 +1052,19 @@
           aria-orientation="vertical"
           class="w-52 shrink-0 overflow-y-auto bg-surfaceHover/30 px-3 py-3 flex flex-col gap-0.5"
         >
-          {#each railSections as entry (entry.id)}
+          {#each railSections as entry, index (entry.id)}
             {@const Icon = SECTION_ICONS[entry.id]}
             {@const active = activeSection === entry.id}
             {@const modified = isSectionModified(entry.id, $interfaceStore)}
+            {#if index === 0 || railSections[index - 1].railGroup !== entry.railGroup}
+              <div
+                role="presentation"
+                data-rail-group={entry.railGroup}
+                class="gp-label px-3 select-none {index === 0 ? 'pt-0.5 pb-1' : 'pt-3 pb-1'}"
+              >
+                {entry.railGroup}
+              </div>
+            {/if}
             <button
               type="button"
               role="tab"
@@ -1238,7 +1254,7 @@
 
                   <section
                     class="gp-card p-4 flex flex-col gap-1"
-                    hidden={!any(["status-bar", "language-bar", "harness-badges"])}
+                    hidden={!shown("status-bar")}
                   >
                     <h3 class="gp-label mb-1">Status bar</h3>
                   <div data-setting="status-bar" hidden={!shown("status-bar")} class="pb-2">
@@ -1255,40 +1271,6 @@
                       warning.
                     </p>
                   </div>
-                    <div data-setting="language-bar" hidden={!shown("language-bar")}>
-                      <SettingToggle
-                        label="Language mix"
-                        description="Dominant language in the status bar; click it for the full breakdown."
-                        ariaLabel="Show the language mix in the status bar"
-                        checked={$interfaceStore.showLanguageBar}
-                        onchange={(next) => interfaceStore.setShowLanguageBar(next)}
-                      />
-                      {#if $interfaceStore.showLanguageBar}
-                        <div class="mt-1 mb-2 pl-4 flex flex-col gap-1.5">
-                          <div class="text-textPrimary text-meta font-medium">Code percentage basis</div>
-                          <SettingSegment
-                            ariaLabel="Code percentage calculation options"
-                            options={CODE_PERCENTAGE_OPTIONS}
-                            value={$interfaceStore.codePercentageMode}
-                            onselect={(mode) => interfaceStore.setCodePercentageMode(mode)}
-                          />
-                          <p class="text-textMuted text-micro">
-                            {$interfaceStore.codePercentageMode === "code-only"
-                              ? "Percentages reflect only programming code files; markdowns and notes are excluded."
-                              : "Note: Markdowns and note files are counted toward percentages with an explanatory note."}
-                          </p>
-                        </div>
-                      {/if}
-                    </div>
-                    <div data-setting="harness-badges" hidden={!shown("harness-badges")}>
-                      <SettingToggle
-                        label="Manvi status"
-                        description="Policy and local-model status: in the status bar on a repository, in the title bar on Fleet, Agents and Tasks."
-                        ariaLabel="Show Manvi status"
-                        checked={$interfaceStore.showHarnessBadges}
-                        onchange={(next) => interfaceStore.setShowHarnessBadges(next)}
-                      />
-                    </div>
                   </section>
 
                   <section
@@ -1363,12 +1345,30 @@
                         <div class="text-textPrimary text-meta font-medium mb-1.5">Status bar widgets</div>
                         <div class="grid grid-cols-2 sm:grid-cols-3 gap-x-4 gap-y-1">
                           {#each STATUS_WIDGET_LABELS as w (w.id)}
-                            <Checkbox
-                              label={w.label}
-                              ariaLabel="Show {w.label} in status bar"
-                              checked={$interfaceStore.statusBarWidgets[w.id]}
-                              onchange={(next) => interfaceStore.setStatusBarWidget(w.id, next)}
-                            />
+                            <div class={w.id === "language" && $interfaceStore.statusBarWidgets.language ? "col-span-full" : ""}>
+                              <Checkbox
+                                label={w.label}
+                                ariaLabel="Show {w.label} in status bar"
+                                checked={$interfaceStore.statusBarWidgets[w.id]}
+                                onchange={(next) => interfaceStore.setStatusBarWidget(w.id, next)}
+                              />
+                              {#if w.id === "language" && $interfaceStore.statusBarWidgets.language}
+                                <div class="mt-1.5 mb-2 pl-6 flex flex-col items-start gap-1.5">
+                                  <div class="text-textPrimary text-meta font-medium">Code percentage basis</div>
+                                  <SettingSegment
+                                    ariaLabel="Code percentage calculation options"
+                                    options={CODE_PERCENTAGE_OPTIONS}
+                                    value={$interfaceStore.codePercentageMode}
+                                    onselect={(mode) => interfaceStore.setCodePercentageMode(mode)}
+                                  />
+                                  <p class="text-textMuted text-micro">
+                                    {$interfaceStore.codePercentageMode === "code-only"
+                                      ? "Percentages reflect only programming code files; markdowns and notes are excluded."
+                                      : "Note: Markdowns and note files are counted toward percentages with an explanatory note."}
+                                  </p>
+                                </div>
+                              {/if}
+                            </div>
                           {/each}
                         </div>
                       </div>
@@ -1391,12 +1391,30 @@
                   <div class="grid grid-cols-2 gap-x-6 gap-y-1">
                     {#each VIEW_NAV as item (item.id)}
                       {@const isShown = !hiddenViews.includes(item.id)}
-                      <Checkbox
-                        label={item.label}
-                        ariaLabel="Show {item.label} in the header"
-                        checked={isShown}
-                        onchange={(picked) => interfaceStore.setViewHidden(item.id, !picked)}
-                      />
+                      {@const disabledInFeatures = viewDisabled(item.id, $featureStore.disabled)}
+                      <div class="flex flex-col gap-0.5">
+                        <Checkbox
+                          label={item.label}
+                          ariaLabel="Show {item.label} in the header"
+                          checked={isShown}
+                          onchange={(picked) => interfaceStore.setViewHidden(item.id, !picked)}
+                        />
+                        {#if disabledInFeatures}
+                          <div
+                            class="flex items-center gap-1.5 pl-6 text-micro text-warn"
+                            data-cross-panel-badge="disabled-in-features"
+                          >
+                            <span>Disabled in Features</span>
+                            <button
+                              type="button"
+                              class="underline hover:text-textPrimary cursor-pointer"
+                              onclick={() => openSettingsSection("features")}
+                            >
+                              Open Features
+                            </button>
+                          </div>
+                        {/if}
+                      </div>
                     {/each}
                   </div>
 
@@ -1440,12 +1458,30 @@
                     <h3 class="gp-label mb-1">Global surfaces in header</h3>
                     <div class="grid grid-cols-3 gap-2">
                       {#each SURFACE_VISIBILITY_OPTIONS as surf (surf.id)}
-                        <Checkbox
-                          label={surf.label}
-                          ariaLabel="Show {surf.label} in header"
-                          checked={!$interfaceStore.hiddenSurfaces.includes(surf.id)}
-                          onchange={(picked) => interfaceStore.setSurfaceHidden(surf.id, !picked)}
-                        />
+                        {@const disabledInFeatures = surfaceDisabled(surf.id, $featureStore.disabled)}
+                        <div class="flex flex-col gap-0.5">
+                          <Checkbox
+                            label={surf.label}
+                            ariaLabel="Show {surf.label} in header"
+                            checked={!$interfaceStore.hiddenSurfaces.includes(surf.id)}
+                            onchange={(picked) => interfaceStore.setSurfaceHidden(surf.id, !picked)}
+                          />
+                          {#if disabledInFeatures}
+                            <div
+                              class="flex items-center gap-1.5 pl-6 text-micro text-warn"
+                              data-cross-panel-badge="disabled-in-features"
+                            >
+                              <span>Disabled in Features</span>
+                              <button
+                                type="button"
+                                class="underline hover:text-textPrimary cursor-pointer"
+                                onclick={() => openSettingsSection("features")}
+                              >
+                                Open Features
+                              </button>
+                            </div>
+                          {/if}
+                        </div>
                       {/each}
                     </div>
                   </div>
@@ -1460,12 +1496,30 @@
                       {#each Object.values(REGISTERED_VIEWS) as view (view.id)}
                         {#each view.sections ?? [] as section (section.id)}
                           {@const key = `${view.id}:${section.id}`}
-                          <Checkbox
-                            label="{view.label} → {section.label}"
-                            ariaLabel="Show {view.label} {section.label}"
-                            checked={!$interfaceStore.hiddenSections.includes(key)}
-                            onchange={(picked) => interfaceStore.setSectionHidden(view.id, section.id, !picked)}
-                          />
+                          {@const disabledInFeatures = sectionDisabled(view.id, section.id, $featureStore.disabled)}
+                          <div class="flex flex-col gap-0.5">
+                            <Checkbox
+                              label="{view.label} → {section.label}"
+                              ariaLabel="Show {view.label} {section.label}"
+                              checked={!$interfaceStore.hiddenSections.includes(key)}
+                              onchange={(picked) => interfaceStore.setSectionHidden(view.id, section.id, !picked)}
+                            />
+                            {#if disabledInFeatures}
+                              <div
+                                class="flex items-center gap-1.5 pl-6 text-micro text-warn"
+                                data-cross-panel-badge="disabled-in-features"
+                              >
+                                <span>Disabled in Features</span>
+                                <button
+                                  type="button"
+                                  class="underline hover:text-textPrimary cursor-pointer"
+                                  onclick={() => openSettingsSection("features")}
+                                >
+                                  Open Features
+                                </button>
+                              </div>
+                            {/if}
+                          </div>
                         {/each}
                       {/each}
                     </div>
@@ -1475,19 +1529,19 @@
               {:else if entry.id === "features"}
                 <div class="flex flex-col gap-4">
                   <div class="gp-card p-4 flex flex-col gap-4" data-setting="features-views" hidden={!shown("features-views")}>
-                    <FeatureSettings group="views" />
+                    <FeatureSettings group="views" onOpenViews={() => openSettingsSection("views")} />
                   </div>
                   <div class="gp-card p-4 flex flex-col gap-4" data-setting="features-sections" hidden={!shown("features-sections")}>
-                    <FeatureSettings group="sections" />
+                    <FeatureSettings group="sections" onOpenViews={() => openSettingsSection("views")} />
                   </div>
                   <div class="gp-card p-4 flex flex-col gap-4" data-setting="features-surfaces" hidden={!shown("features-surfaces")}>
-                    <FeatureSettings group="surfaces" />
+                    <FeatureSettings group="surfaces" onOpenViews={() => openSettingsSection("views")} />
                   </div>
                   <div class="gp-card p-4 flex flex-col gap-4" data-setting="features-hide" hidden={!shown("features-hide")}>
-                    <FeatureSettings group="hide" />
+                    <FeatureSettings group="hide" onOpenViews={() => openSettingsSection("views")} />
                   </div>
                   <div class="gp-card p-4 flex flex-col gap-4" data-setting="features-background" hidden={!shown("features-background")}>
-                    <FeatureSettings group="background" />
+                    <FeatureSettings group="background" onOpenViews={() => openSettingsSection("views")} />
                   </div>
                 </div>
               {:else if entry.id === "mods"}

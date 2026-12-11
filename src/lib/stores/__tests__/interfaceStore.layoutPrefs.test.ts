@@ -2,6 +2,9 @@ import { describe, it, expect, beforeEach, vi } from "vitest";
 import { get } from "svelte/store";
 import {
   interfaceStore,
+  migrateStatusBarWidgets,
+  STATUS_BAR_WIDGETS_FEATURE_REV,
+  STATUS_BAR_WIDGETS_REV,
   type SavedInterfaceProfile,
   type SidebarSide,
   type TerminalDockPosition,
@@ -169,6 +172,42 @@ describe("interfaceStore layout, section and profile preferences", () => {
     expect(prefs.wallpaperMotion).toBe(false);
     interfaceStore.setWallpaperMotion(true);
     expect(get(interfaceStore).wallpaperMotion).toBe(true);
+  });
+
+  it("migrates legacy showLanguageBar and showHarnessBadges into statusBarWidgets once via revision field", () => {
+    const preRev = migrateStatusBarWidgets(undefined, false, false, undefined);
+    expect(preRev.language).toBe(false);
+    expect(preRev.manvi).toBe(false);
+    expect(preRev.host_load).toBe(true);
+
+    // Once at STATUS_BAR_WIDGETS_REV, statusBarWidgets is authoritative even if legacy flags are false.
+    const postRev = migrateStatusBarWidgets(
+      { language: true, manvi: true, host_load: false },
+      false,
+      false,
+      STATUS_BAR_WIDGETS_REV,
+    );
+    expect(postRev.language).toBe(true);
+    expect(postRev.manvi).toBe(true);
+    expect(postRev.host_load).toBe(false);
+  });
+
+  it("reconciles legacy hide:manvi and hide:host-load into statusBarWidgets once, then lets Layout toggles win", () => {
+    interfaceStore.reconcileFeatureHides(["hide:manvi", "hide:host-load", "hide:terminal"]);
+    let prefs = get(interfaceStore);
+    expect(prefs.statusBarWidgets.manvi).toBe(false);
+    expect(prefs.statusBarWidgets.host_load).toBe(false);
+    expect(prefs.showHarnessBadges).toBe(false);
+    expect(prefs.statusBarWidgetsFeatureRev).toBe(STATUS_BAR_WIDGETS_FEATURE_REV);
+
+    // Re-enabling via Settings -> Layout stays on even if tools.json still contains hide:manvi / hide:host-load.
+    interfaceStore.setStatusBarWidget("manvi", true);
+    interfaceStore.setStatusBarWidget("host_load", true);
+    interfaceStore.reconcileFeatureHides(["hide:manvi", "hide:host-load"]);
+    prefs = get(interfaceStore);
+    expect(prefs.statusBarWidgets.manvi).toBe(true);
+    expect(prefs.statusBarWidgets.host_load).toBe(true);
+    expect(prefs.showHarnessBadges).toBe(true);
   });
 });
 
