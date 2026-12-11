@@ -1319,6 +1319,23 @@ pub fn deliver_to_main<R: Runtime, P: Serialize + Clone>(
     }
 }
 
+/// Broadcasts an event to every open webview window via `app.emit(...)` while
+/// also queuing it for `"main"` when `"main"` is hibernated or not yet ready.
+///
+/// Used for multi-window lifecycle events (such as orchestrated child terminal
+/// spawn/close) that both `"main"` and open detached popout windows must see.
+pub fn deliver_globally<R: Runtime, P: Serialize + Clone>(
+    app: &AppHandle<R>,
+    event: &str,
+    payload: P,
+) -> Result<(), String> {
+    if should_queue_for_main(app) {
+        let value = serde_json::to_value(&payload).map_err(|e| e.to_string())?;
+        queue_main_event(app, event, value);
+    }
+    app.emit(event, payload).map_err(|e| e.to_string())
+}
+
 /// Installs the tray icon and Dock policy during `--background` lazy boot when
 /// persisted settings indicate `show_status_icon` is enabled, keeping `"main"`
 /// hibernated with zero WebView memory.
@@ -2545,6 +2562,99 @@ mod tests {
         .unwrap();
         assert_eq!(desktop.hibernation.pending_len(), 0);
         assert_eq!(delivered.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn deliver_globally_reaches_popouts_and_main_and_queues_when_hibernated() {
+        use crate::terminal::orchestrate::{
+            AppOrchestrateUiSink, OrchestrateUiSink, TerminalChildClosedPayload,
+            TerminalChildSpawnedPayload, CHILD_CLOSED_EVENT, CHILD_SPAWNED_EVENT,
+        };
+        use tauri::{Listener, WebviewUrl, WebviewWindowBuilder};
+
+        let app = tauri::test::mock_builder()
+            .manage(DesktopState::default())
+            .build(crate::context())
+            .unwrap();
+        let desktop = app.state::<DesktopState>();
+        desktop
+            .hibernation
+            .set_lifecycle(hibernate::MainWindowLifecycle::Hibernated);
+
+        let popout = WebviewWindowBuilder::new(
+            &app,
+            "waylode-popout-terminal-1",
+            WebviewUrl::App("index.html?popout=terminal".into()),
+        )
+        .build()
+        .unwrap();
+
+        let popout_spawned = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let popout_closed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let popout_spawned_cb = std::sync::Arc::clone(&popout_spawned);
+        let popout_closed_cb = std::sync::Arc::clone(&popout_closed);
+        let _l1 = popout.listen(CHILD_SPAWNED_EVENT, move |_| {
+            popout_spawned_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        let _l2 = popout.listen(CHILD_CLOSED_EVENT, move |_| {
+            popout_closed_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+
+        let sink = AppOrchestrateUiSink::new(app.handle().clone());
+        let spawned_payload = TerminalChildSpawnedPayload {
+            id: "child-1".into(),
+            parent_session_id: "parent-1".into(),
+            repo_path: "/repo".into(),
+            cwd: "/repo".into(),
+            shell: "/bin/sh".into(),
+            launcher: "shell".into(),
+            title: None,
+            name: None,
+            labels: None,
+            split: false,
+            split_grid_seq: None,
+        };
+        let closed_payload = TerminalChildClosedPayload {
+            id: "child-1".into(),
+            parent_session_id: "parent-1".into(),
+            repo_path: "/repo".into(),
+        };
+
+        // While main is hibernated: events are queued for main AND emitted to popout.
+        sink.child_spawned(spawned_payload.clone());
+        sink.child_closed(closed_payload.clone());
+        assert_eq!(desktop.hibernation.pending_len(), 2);
+        assert_eq!(popout_spawned.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(popout_closed.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let _ = desktop.hibernation.drain_pending();
+
+        // Once main is visible and ready: both main and popout receive events, nothing queued.
+        let main = WebviewWindowBuilder::new(&app, "main", WebviewUrl::App("index.html".into()))
+            .build()
+            .unwrap();
+        desktop
+            .hibernation
+            .set_lifecycle(hibernate::MainWindowLifecycle::Visible);
+        desktop.hibernation.set_main_ready(true);
+
+        let main_spawned = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let main_closed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let main_spawned_cb = std::sync::Arc::clone(&main_spawned);
+        let main_closed_cb = std::sync::Arc::clone(&main_closed);
+        let _l3 = main.listen(CHILD_SPAWNED_EVENT, move |_| {
+            main_spawned_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        let _l4 = main.listen(CHILD_CLOSED_EVENT, move |_| {
+            main_closed_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+
+        sink.child_spawned(spawned_payload);
+        sink.child_closed(closed_payload);
+        assert_eq!(desktop.hibernation.pending_len(), 0);
+        assert_eq!(main_spawned.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(main_closed.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(popout_spawned.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(popout_closed.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[cfg(target_os = "macos")]

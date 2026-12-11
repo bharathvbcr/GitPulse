@@ -497,4 +497,8 @@ export interface RepoStoreDeps {
      */
     hostedFor?(repoPath: string): number;
   };
+  /** When true, this store runs in a detached popout window and never writes `gitpulse_workspace_v1`. */
+  isPopout?: boolean;
+  /** Optional BroadcastChannel sync bridge for forwarding/receiving workspace edits. */
+  syncBridge?: import("../windowing/syncBridge").WindowSyncBridge | null;
 }
