@@ -2,8 +2,6 @@
   import { repoStore } from "../stores/repoStore";
   import type { ViewTab } from "../repos/persist";
   import { activeSectionFor, sectionsFor, VIEW_REGISTRY } from "../views/viewRegistry";
-  import { visibleSectionsFor } from "../views/viewVisibility";
-  import { interfaceStore } from "../stores/interfaceStore";
   import { destinationGuide, tipGuideDescId, tipGuideKey } from "../views/viewGuide";
   import { focusTabAt, handleTablistKeydown, tabProps } from "../dom/tablist";
   import { sectionIcon } from "../views/viewIcons";
@@ -11,7 +9,7 @@
   import { crossfade } from "svelte/transition";
   import { isMacOS } from "../platform";
   import { liquidSelection } from "../ui/transitions";
-  import { featureStore } from "../features/featureStore";
+  import { capabilityStore, visibleSectionsForCapabilities } from "../capabilities/capabilityStore";
 
   const macos = isMacOS();
   const [sendSelection, receiveSelection] = crossfade(liquidSelection());
@@ -51,19 +49,13 @@
     onExitUp?: () => void;
   } = $props();
 
-  // Sections turned off in Settings → Features are not drawn; ones hidden in
-  // Settings → Views are drawn only while pinned (active, or holding conflicts).
+  // Sections resolved exclusively through capabilityStore.
   const sections = $derived.by(() => {
     const listed = new Set(
-      visibleSectionsFor(
-        view,
-        $interfaceStore.hiddenSections,
-        {
-          activeSection: $repoStore.viewSections[view] ?? null,
-          conflictedCount: $repoStore.conflictedCount,
-        },
-        $featureStore.disabled,
-      ).map((section) => section.id),
+      visibleSectionsForCapabilities($capabilityStore, view, {
+        activeSection: $repoStore.viewSections[view] ?? null,
+        conflictedCount: $repoStore.conflictedCount,
+      }).map((section) => section.id),
     );
     return sectionsFor(view).filter((section) => listed.has(section.id));
   });

@@ -8,6 +8,11 @@ import {
   SURFACE_FEATURES,
   type NamedFeature,
 } from "./catalog";
+import {
+  CAPABILITY_REGISTRY,
+  KNOWN_WIDGET_CAPABILITIES,
+  PINNED_CAPABILITY_IDS,
+} from "../capabilities/registry";
 
 /**
  * SC-005: Rust owns the background ids (`KNOWN_BACKGROUND_FEATURES` in
@@ -108,6 +113,35 @@ describe("the one feature id grammar", () => {
       expect(entry.id.startsWith("hide:")).toBe(true);
       expect(entry.label.startsWith("Hide")).toBe(true);
       expect(entry.summary).toMatch(/keeps? /);
+    }
+  });
+});
+
+/** Extended capability ID grammar matching Rust's `validate_capability_id`. */
+const CAPABILITY_ID_SHAPE =
+  /^(view:[a-z]+|section:[a-z]+:[a-z]+|(bg|surface|hide|widget):-*[a-z][a-z-]*)$/;
+
+describe("capability registry parity with Rust", () => {
+  it("lists every KNOWN_WIDGET_CAPABILITIES id on both sides", () => {
+    const rust = rustIds("KNOWN_WIDGET_CAPABILITIES");
+    expect(rust, "KNOWN_WIDGET_CAPABILITIES is not in tool_config.rs").not.toBeNull();
+    expect([...(rust ?? [])].sort()).toEqual(
+      KNOWN_WIDGET_CAPABILITIES.map((widget) => widget.id).sort(),
+    );
+  });
+
+  it("pins the same capability ids on both sides", () => {
+    const rustPinned = rustIds("PINNED_FEATURES");
+    expect(rustPinned, "PINNED_FEATURES is not in tool_config.rs").not.toBeNull();
+    expect([...(rustPinned ?? [])].sort()).toEqual([...PINNED_CAPABILITY_IDS].sort());
+  });
+
+  it("gives every registered capability a valid unique id accepted by Rust", () => {
+    const ids = CAPABILITY_REGISTRY.map((entry) => entry.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    for (const id of ids) {
+      expect(id, id).toMatch(CAPABILITY_ID_SHAPE);
+      expect(id.length).toBeLessThanOrEqual(64);
     }
   });
 });

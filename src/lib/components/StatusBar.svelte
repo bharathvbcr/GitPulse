@@ -25,8 +25,7 @@
   import { describeWatch, watchMarker } from "../repos/watchState";
   import { RadioTower } from "@lucide/svelte";
   import { interfaceStore } from "../stores/interfaceStore";
-  import { featureStore } from "../features/featureStore";
-  import { elementHidden } from "../features/clamp";
+  import { capabilityStore, isCapabilityVisible } from "../capabilities/capabilityStore";
   import { resolveStatusBarMode } from "../ui/statusBarMode";
   import { hostLoadPulse, startHostLoad } from "../stores/hostLoadStore";
   import { diagnostics } from "../diagnostics/diagnostics";
@@ -312,13 +311,13 @@
   <div class="hidden sm:flex items-center gap-3 text-micro min-w-0" data-waylode-slot="statusbar:center">
     <!-- The language breakdown used to be its own 32px strip. It is reference
          material, not a control, so it rides here and expands on demand. -->
-    {#if detail === "full" && $interfaceStore.showLanguageBar && $interfaceStore.statusBarWidgets.language}
+    {#if detail === "full" && isCapabilityVisible($capabilityStore, "widget:language")}
       <LazyMount load={loadLanguageSegment} name="The language mix" />
     {/if}
     <!-- Cadence reads the commits already loaded for the graph, so it costs
          no additional fetch. Hidden while syncing, when the window would be
          drawn from a partially loaded history. -->
-    {#if detail === "full" && $interfaceStore.statusBarWidgets.cadence && !$isLoadingStore && $graphStore.commits.length > 0}
+    {#if detail === "full" && isCapabilityVisible($capabilityStore, "widget:cadence") && !$isLoadingStore && $graphStore.commits.length > 0}
       <CommitCadence commits={$graphStore.commits} days={30} />
     {/if}
     {@render modSlot("statusbar:center")}
@@ -356,7 +355,7 @@
          than as a box behind a link. Colour sits on the spans: the protected
          rule's colour outranks a utility on the button, and a mod's selectors
          never reach these children. -->
-    {#if detail === "full" && $interfaceStore.statusBarWidgets.palette}
+    {#if detail === "full" && isCapabilityVisible($capabilityStore, "widget:palette")}
     <button
       type="button"
       data-tour="palette"
@@ -370,7 +369,7 @@
     </button>
     {/if}
 
-    {#if detail === "full" && $interfaceStore.statusBarWidgets.shortcuts}
+    {#if detail === "full" && isCapabilityVisible($capabilityStore, "widget:shortcuts")}
     <button
       type="button"
       data-waylode-protected="true"
@@ -387,7 +386,7 @@
          invisible but focusable Manvi chip beside the title bar's. -->
     {#if $interfaceStore.globalSurface === "repository"}
       <LiveSpendHud variant="statusbar" repoPath={$currentRepoPath} />
-      {#if $interfaceStore.statusBarWidgets.host_load && !elementHidden("host-load", $featureStore.disabled)}
+      {#if isCapabilityVisible($capabilityStore, "hide:host-load")}
         <!-- Loaded, not imported: the strip and its metrics are about 19 KB, and
              as a static import they pushed the entry chunk past its 640 KB budget.
              Until the chunk lands the bar draws nothing here, as it does before
@@ -398,7 +397,7 @@
           props={{ detail: detail === "full" ? "full" : "minimal" }}
         />
       {/if}
-      {#if $interfaceStore.showHarnessBadges && $interfaceStore.statusBarWidgets.manvi && !elementHidden("manvi", $featureStore.disabled)}
+      {#if isCapabilityVisible($capabilityStore, "hide:manvi")}
         <HarnessBadge variant="full" />
       {/if}
     {/if}

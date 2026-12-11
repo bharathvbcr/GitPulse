@@ -1,30 +1,19 @@
 import { KEEP_AWAKE_SUMMARY, PRIVACY_PERMISSIONS_SUMMARY } from "./platformCopy";
 
 /**
- * The Settings modal's category rail.
+ * The Settings modal's 6-section domain rail.
  *
- * One catalog so the rail, the panel switch and the contract test all derive
- * from the same list: adding a category here and its panel branch is the whole
- * change, and a category without a panel fails the test rather than rendering
- * an empty pane.
+ * One catalog so the rail, the panel switch, the legacy alias resolver, and
+ * the contract tests all derive from the same list. Navigation stays flat at
+ * 6 top-level domain sections.
  */
 export const SETTINGS_SECTION_IDS = [
   "appearance",
-  "layout",
-  "views",
-  "features",
-  "mods",
+  "workspace",
+  "git",
   "terminal",
-  "profiles",
-  "graph",
-  "diff",
-  "analysis",
-  "keybindings",
   "agents",
-  "permissions",
-  "hygiene",
-  "awake",
-  "updates",
+  "system",
 ] as const;
 
 export type SettingsSectionId = (typeof SETTINGS_SECTION_IDS)[number];
@@ -41,57 +30,23 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
   {
     id: "appearance",
     label: "Appearance",
-    summary: "Theme, colors, type, shape, material, motion and density.",
+    summary: "Theme, colors, type, shape, material, motion, density and interface look.",
   },
   {
-    id: "layout",
-    label: "Layout",
-    summary: "Which parts of the window frame stay on screen.",
+    id: "workspace",
+    label: "Workspace",
+    summary:
+      "Window layout, workspace capabilities (views, surfaces, widgets, background workers), mods, profiles and keybindings.",
   },
   {
-    id: "views",
-    label: "Views",
-    summary: "Which views the header lists. Hidden ones stay in the command palette.",
-  },
-  {
-    id: "features",
-    label: "Features",
-    summary: "Turn views, sections and background work off. Unlike Views, this closes every door.",
-  },
-  {
-    id: "mods",
-    label: "Mods",
-    summary: "Install declarative mods: scoped CSS, palette commands and status-bar slots. A mod stays off until you enable it.",
+    id: "git",
+    label: "Git & Diff",
+    summary: "Commit graph, diff & code display, repository analysis and hygiene defaults.",
   },
   {
     id: "terminal",
     label: "Terminal",
     summary: "Dock placement, fonts, scrollback buffers, input, and WebGL rendering.",
-  },
-  {
-    id: "profiles",
-    label: "Profiles & Sync",
-    summary: "Switch workspace presets or export and import portable settings.",
-  },
-  {
-    id: "graph",
-    label: "Commit graph",
-    summary: "Graph width, which refs are drawn and the author gutter.",
-  },
-  {
-    id: "diff",
-    label: "Diff & code",
-    summary: "How a diff opens, and how code is drawn everywhere.",
-  },
-  {
-    id: "analysis",
-    label: "Analysis",
-    summary: "Work Waylode may run against the repository itself.",
-  },
-  {
-    id: "keybindings",
-    label: "Keybindings",
-    summary: "Custom keymaps, Vim triage preset, tmux leader key, and dotfile config export/import.",
   },
   {
     id: "agents",
@@ -100,31 +55,53 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
       "MCP for agents, the Manvi policy connection, local model servers, and installing the DevMap and Manvi CLIs.",
   },
   {
-    id: "permissions",
-    label: "Privacy & Permissions",
-    summary: PRIVACY_PERMISSIONS_SUMMARY,
-  },
-  {
-    id: "hygiene",
-    label: "Repository hygiene",
-    summary:
-      "Defaults every repository inherits, and the scheduled cleaner's own roots, limits and history.",
-  },
-  {
-    id: "awake",
-    label: "Keep Awake",
-    summary: KEEP_AWAKE_SUMMARY,
-  },
-  {
-    id: "updates",
-    label: "Updates",
-    summary: "Whether Waylode checks its own repository for releases.",
+    id: "system",
+    label: "System",
+    summary: `Startup, ${PRIVACY_PERMISSIONS_SUMMARY} ${KEEP_AWAKE_SUMMARY} Releases and updates.`,
   },
 ];
+
+/**
+ * Legacy 16-section deep-link alias map for `waylode:open-settings` events
+ * and `requestedSection` props so every existing link opens the right domain section.
+ */
+export const LEGACY_SETTINGS_SECTION_ALIASES: Readonly<Record<string, SettingsSectionId>> = {
+  // Current 6 domain sections
+  appearance: "appearance",
+  workspace: "workspace",
+  git: "git",
+  terminal: "terminal",
+  agents: "agents",
+  system: "system",
+  // Legacy 16 sections mapped onto the 6 domains
+  layout: "workspace",
+  views: "workspace",
+  features: "workspace",
+  mods: "workspace",
+  profiles: "workspace",
+  keybindings: "workspace",
+  graph: "git",
+  diff: "git",
+  analysis: "git",
+  hygiene: "git",
+  permissions: "system",
+  awake: "system",
+  updates: "system",
+};
 
 export function isSettingsSectionId(value: unknown): value is SettingsSectionId {
   return (
     typeof value === "string" &&
     (SETTINGS_SECTION_IDS as readonly string[]).includes(value)
   );
+}
+
+/**
+ * Resolves either a current 6-section id or any of the 16 legacy section ids
+ * to its canonical `SettingsSectionId`, or `null` if unknown.
+ */
+export function resolveSettingsSection(value: unknown): SettingsSectionId | null {
+  if (typeof value !== "string") return null;
+  if (isSettingsSectionId(value)) return value;
+  return LEGACY_SETTINGS_SECTION_ALIASES[value] ?? null;
 }

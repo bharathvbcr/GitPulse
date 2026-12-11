@@ -14,6 +14,7 @@
   import { LAYERS } from "../ui/layers";
   import { repoStore } from "../stores/repoStore";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { capabilityStore, isCapabilityVisible } from "../capabilities/capabilityStore";
   import { harnessStore, verdictDetail, verdictLabel } from "../stores/harnessStore";
   import {
     harnessPermissionMode,
@@ -285,7 +286,7 @@
   {/if}
 {/snippet}
 
-{#if $interfaceStore.showHarnessBadges}
+{#if isCapabilityVisible($capabilityStore, "hide:manvi")}
 <div class="flex items-center gap-1.5" data-testid="manvi-status" data-variant={variant}>
   <!-- One chip for Manvi: its tone is the permission mode, so connected,
        unavailable, "a rule fired" and "not probed yet" stay distinct states.

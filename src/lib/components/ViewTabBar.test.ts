@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import { get } from "svelte/store";
 import ViewTabBar from "./ViewTabBar.svelte";
-import { interfaceStore } from "../stores/interfaceStore";
+import { setCapabilitiesForTests } from "../capabilities/capabilityStore";
 import { repoStore } from "../stores/repoStore";
 import { VIEW_NAV } from "../views/viewNav";
 import { destinationGuide, tipGuideKey } from "../views/viewGuide";
@@ -66,7 +66,7 @@ const header = (conflictedCount = 0) =>
 
 describe("ViewTabBar view visibility", () => {
   afterEach(() => {
-    interfaceStore.showAllViews();
+    setCapabilitiesForTests({});
     repoStore.setActiveTab("work");
   });
 
@@ -81,7 +81,7 @@ describe("ViewTabBar view visibility", () => {
   });
 
   it("drops a hidden tab from the header", () => {
-    interfaceStore.setViewHidden("code", true);
+    setCapabilitiesForTests({ "view:code": "hidden" });
     const body = header();
     expect(body).not.toContain(">Code<");
     // The control: hiding one view leaves the others alone.
@@ -91,7 +91,7 @@ describe("ViewTabBar view visibility", () => {
   it("keeps the active view listed even when it is hidden", () => {
     // repoStore starts on Work; hiding it must not erase the only marker of
     // where the user currently is.
-    interfaceStore.setViewHidden("work", true);
+    setCapabilitiesForTests({ "view:work": "hidden" });
     expect(header()).toContain(">Work<");
   });
 
@@ -118,7 +118,7 @@ describe("ViewTabBar view visibility", () => {
     // is always Work and the *active* pin keeps it listed for a different
     // reason. A test asserting it here would pass without exercising it.
     // `pinnedVisibleReason` covers it in views/viewVisibility.test.ts.
-    interfaceStore.setViewHidden("work", true);
+    setCapabilitiesForTests({ "view:work": "hidden" });
     repoStore.setActiveTab("history");
     expect(get(repoStore).activeTab).toBe("work");
     expect(header(0)).toContain(">Work<");

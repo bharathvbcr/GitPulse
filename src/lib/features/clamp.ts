@@ -8,12 +8,19 @@ import {
   type GlobalSurfaceName,
   type HideName,
 } from "./catalog";
+import {
+  clampCapabilityState,
+  isCapabilityPinned,
+  type CapabilityState,
+} from "../capabilities/registry";
 import type { ViewTab } from "../repos/persist";
 import {
   defaultSectionFor,
   REGISTERED_VIEWS,
   resolveSection,
 } from "../views/viewRegistry";
+
+export { clampCapabilityState, isCapabilityPinned, type CapabilityState };
 
 /** The reason every door gives for a feature that is off. */
 export const DISABLED_REASON = "Turned off in Settings → Features";

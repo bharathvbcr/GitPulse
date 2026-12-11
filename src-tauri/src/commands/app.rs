@@ -616,6 +616,26 @@ pub async fn cmd_features_save(
     .await
 }
 
+/// The unified workspace capabilities map (`tools.json` `capabilities` merged
+/// with legacy `features.disabled`).
+#[tauri::command(async)]
+pub async fn cmd_capabilities() -> Result<crate::tool_config::CapabilitiesView, IpcError> {
+    off_thread(move || Ok(crate::tool_config::capabilities_view())).await
+}
+
+/// Replaces the unified workspace capabilities map. Refused while the stored
+/// block is unreadable, and for any id that fails the shape or bounds.
+#[tauri::command(async)]
+pub async fn cmd_capabilities_save(
+    states: std::collections::BTreeMap<String, crate::tool_config::CapabilityState>,
+) -> Result<crate::tool_config::CapabilitiesView, IpcError> {
+    off_thread(move || {
+        crate::tool_config::set_capabilities(states).map_err(CommandError::from)?;
+        Ok(crate::tool_config::capabilities_view())
+    })
+    .await
+}
+
 /// Reports which terminal sessions the user can actually see.
 ///
 /// Plural because a split terminal shows two at once. Only the renderer knows

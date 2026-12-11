@@ -2,8 +2,7 @@
   import { onMount, untrack } from "svelte";
   import { repoStore, type OpenRepoTab } from "../stores/repoStore";
   import { interfaceStore } from "../stores/interfaceStore";
-  import { featureStore } from "../features/featureStore";
-  import { surfaceDisabled } from "../features/clamp";
+  import { capabilityStore, isCapabilityVisible } from "../capabilities/capabilityStore";
   import { isCaseInsensitiveFs, displayName, identityKey, isPathAmong } from "../repos/paths";
   import { portal } from "../dom/portal";
   import { bindHorizontalWheel } from "../dom/overflowHint";
@@ -1767,7 +1766,7 @@
     >
       <!-- Fleet, Agents and Tasks are peers of a repository tab, not of a
            view: one surface for the whole workspace, not another repository. -->
-      {#if !surfaceDisabled("fleet", $featureStore.disabled) && (fleetOpen || !$interfaceStore.hiddenSurfaces.includes("fleet"))}
+      {#if isCapabilityVisible($capabilityStore, "surface:fleet", { active: fleetOpen })}
       {@render surfaceTab({
         id: "fleet",
         open: fleetOpen,
@@ -1779,7 +1778,7 @@
         tour: "fleet",
       })}
       {/if}
-      {#if !surfaceDisabled("agents", $featureStore.disabled) && (agentsOpen || !$interfaceStore.hiddenSurfaces.includes("agents"))}
+      {#if isCapabilityVisible($capabilityStore, "surface:agents", { active: agentsOpen })}
       {@render surfaceTab({
         id: "agents",
         open: agentsOpen,
@@ -1794,7 +1793,7 @@
         tour: "agents",
       })}
       {/if}
-      {#if !surfaceDisabled("tasks", $featureStore.disabled) && (tasksOpen || !$interfaceStore.hiddenSurfaces.includes("tasks"))}
+      {#if isCapabilityVisible($capabilityStore, "surface:tasks", { active: tasksOpen })}
       {@render surfaceTab({
         id: "tasks",
         open: tasksOpen,
