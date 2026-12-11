@@ -242,6 +242,30 @@ pub fn cancel_workflow_run(
     run_gh_in(repo_path, &args)
 }
 
+/// The exact argv [`fetch_failed_run_log`] runs to read failed job logs for a
+/// settled workflow run.
+pub fn failed_run_log_argv(remote: &GitHubRepoRef, run_id: u64) -> Result<Vec<String>, String> {
+    validate_run_id(run_id)?;
+    let mut args = vec![
+        "gh".to_string(),
+        "run".to_string(),
+        "view".to_string(),
+        run_id.to_string(),
+        "--log-failed".to_string(),
+    ];
+    args.extend(super::gh_repo_flags(remote));
+    Ok(args)
+}
+
+/// Fetches the failed-job logs for `run_id` via `gh run view --log-failed`
+/// using the module's existing timeout and bounded output capture.
+pub fn fetch_failed_run_log(repo_path: &str, run_id: u64) -> Result<String, CommandError> {
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| CommandError::from("No GitHub remote configured"))?;
+    let args = failed_run_log_argv(&remote, run_id)?;
+    run_gh_in(repo_path, &args)
+}
+
 /// Run ids are positive database ids; zero would be a fabricated target.
 fn validate_run_id(run_id: u64) -> Result<(), String> {
     if run_id == 0 {
@@ -429,6 +453,22 @@ mod tests {
             cancel_run_argv(&remote("github.com"), 0).unwrap_err(),
             "Invalid workflow run id"
         );
+        assert_eq!(
+            failed_run_log_argv(&ghes, 99).unwrap(),
+            vec![
+                "gh",
+                "run",
+                "view",
+                "99",
+                "--log-failed",
+                "--repo",
+                "acme.ghe.com/acme/gitpulse"
+            ]
+        );
+        assert_eq!(
+            failed_run_log_argv(&remote("github.com"), 0).unwrap_err(),
+            "Invalid workflow run id"
+        );
     }
 
     /// The gate must judge the real process line: every builder's first
@@ -440,6 +480,7 @@ mod tests {
             trigger_workflow_argv(&r, "ci.yml", "main").unwrap(),
             rerun_run_argv(&r, 1).unwrap(),
             cancel_run_argv(&r, 1).unwrap(),
+            failed_run_log_argv(&r, 1).unwrap(),
         ] {
             assert_eq!(argv.first().map(String::as_str), Some("gh"));
         }

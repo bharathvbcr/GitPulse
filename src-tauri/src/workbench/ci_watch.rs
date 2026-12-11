@@ -45,6 +45,9 @@
 
 use super::intake;
 use super::{query, WorkbenchError, WorkbenchState};
+use crate::github::ci_watch_playbook::{
+    CiAutoFixPlaybook, CiFailureEvent, CiFixLaneLaunchSpec, CiPlaybookEngine, PlaybookEvaluation,
+};
 use crate::github::outcome::{Finished, RunOutcome};
 use crate::github::GitHubRunsReport;
 use dc_store::Store;
@@ -77,7 +80,27 @@ const MAX_ATTEMPTS: u8 = 3;
 /// Run pages read per sweep, 200 runs each, newest first.
 const MAX_PAGES: usize = 3;
 const SWEEP_PERIOD: Duration = Duration::from_secs(5);
-const ATTEMPT_PREFIX: &str = "refs/heads/gitpulse/";
+/// Branch ref prefixes watched and attributed by `ci_watch` across all Waylode
+/// attempt, PR worktree, isolated agent, container lane, and remote runner flows.
+pub(crate) const WATCHED_BRANCH_PREFIXES: &[&str] = &[
+    "refs/heads/gitpulse/",
+    "refs/heads/pr/",
+    "refs/heads/agent/",
+    "refs/heads/waylode-lane/",
+    "refs/heads/waylode/",
+];
+/// Maximum size in bytes of the optional local `ci-playbooks.json` rules file.
+const MAX_LOCAL_PLAYBOOKS_BYTES: u64 = 256 * 1024;
+/// Maximum description bytes placed into a playbook proposal request (below
+/// `intake_proposals::MAX_REQUEST_BYTES` so JSON framing always fits).
+const MAX_PLAYBOOK_DESCRIPTION_BYTES: usize = 48 * 1024;
+
+/// Returns true when `head_ref` matches one of [`WATCHED_BRANCH_PREFIXES`].
+pub(crate) fn is_watched_head_ref(head_ref: &str) -> bool {
+    WATCHED_BRANCH_PREFIXES
+        .iter()
+        .any(|prefix| head_ref.starts_with(prefix))
+}
 
 /// A run the watcher is following: where it works and what CI should say about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,7 +151,7 @@ pub(crate) fn candidate_of(run: &Value, now: i64) -> Option<Candidate> {
     Some(Candidate {
         run_id: run["id"].as_str()?.to_owned(),
         task_id: run["task_id"].as_str()?.to_owned(),
-        attempt: head_ref.is_some_and(|name| name.starts_with(ATTEMPT_PREFIX)),
+        attempt: head_ref.is_some_and(is_watched_head_ref),
         branch,
         checkout,
     })
@@ -195,6 +218,9 @@ pub(crate) trait Backend {
     /// One `gh` listing for the repository at `checkout`. It folds a checked
     /// report into the shared baseline (`github::outcome`) before it returns.
     fn runs(&self, checkout: &str) -> GitHubRunsReport;
+    /// Bounded failed-job log output for `run_id` in `checkout`, or `None` when
+    /// unavailable, timed out, or the checkout is untrusted.
+    fn failed_log(&self, checkout: &str, run_id: u64) -> Option<String>;
     /// The finishes the baseline has seen since the last call, oldest first.
     fn take_finished(&self, max: usize) -> Vec<Finished>;
     /// Finishes that were lost because nobody drained them in time.
@@ -296,6 +322,9 @@ pub(crate) struct Watcher {
     /// health that has not changed is not re-recorded on every wake: each
     /// `note_degraded` logs an error and counts one more failure.
     reported: Option<Option<String>>,
+    /// Local CI auto-fix playbook evaluator (defaults to empty / dry-run when
+    /// no local rules are configured).
+    pub(crate) playbooks: CiPlaybookEngine,
 }
 
 /// The subsystem name Diagnostics lists while CI cannot be read.
@@ -308,6 +337,14 @@ const FEATURE_ID: &str = "bg:ci-watch";
 const TURNED_OFF: &str = "turned off in Settings → Features; CI results are not being watched";
 
 impl Watcher {
+    /// Creates a watcher initialized with the given CI auto-fix playbook rules.
+    pub(crate) fn with_playbooks(playbooks: Vec<CiAutoFixPlaybook>) -> Self {
+        Self {
+            playbooks: CiPlaybookEngine::new(playbooks),
+            ..Self::default()
+        }
+    }
+
     /// Why CI results cannot currently be trusted to arrive, or `None`. A
     /// repository the user has not trusted is a choice and is not a fault;
     /// `gh` missing, signed out or failing, and a trust store that cannot be
@@ -663,6 +700,9 @@ impl Watcher {
                 Ok(Recorded::New) => {
                     report.recorded += 1;
                     woke = true;
+                    if item.finished.run.outcome == RunOutcome::Failed {
+                        self.evaluate_playbook(store, backend, candidate, &item.finished.run);
+                    }
                 }
                 Ok(Recorded::Repeat) => report.already_recorded += 1,
                 Ok(Recorded::Unrecordable(why)) => {
@@ -684,6 +724,161 @@ impl Watcher {
             backend.wake();
         }
     }
+
+    /// Evaluates configured CI auto-fix playbooks for a newly recorded failure
+    /// and files an approval-gated backlog task when a rule triggers.
+    fn evaluate_playbook(
+        &mut self,
+        store: &Store,
+        backend: &dyn Backend,
+        candidate: &Candidate,
+        run: &crate::github::WorkflowRunInfo,
+    ) {
+        let has_active_rules = self.playbooks.playbooks.iter().any(|pb| pb.enabled);
+        let raw_log = if has_active_rules {
+            backend
+                .failed_log(&candidate.checkout, run.id)
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let workflow_name = if run.name.trim().is_empty() {
+            "workflow".to_owned()
+        } else {
+            run.name.clone()
+        };
+        let event = CiFailureEvent {
+            repo_path: candidate.checkout.clone(),
+            run_id: run.id,
+            workflow_name: workflow_name.clone(),
+            check_name: workflow_name,
+            branch: run.head_branch.clone(),
+            head_sha: run.head_sha.clone(),
+            conclusion: run.conclusion.clone(),
+            outcome: run.outcome,
+            run_url: run.url.clone(),
+            raw_log,
+            observed_at_secs: u64::try_from(backend.unix_now()).unwrap_or(0),
+        };
+        match self.playbooks.evaluate(&event) {
+            PlaybookEvaluation::Trigger(spec) => {
+                if let Err(error) = file_playbook_proposal(store, &spec, run.id) {
+                    log::warn!(
+                        target: "workbench",
+                        "ci watch playbook {} triggered for run {} but could not file backlog task: {}: {}",
+                        spec.playbook_id,
+                        run.id,
+                        error.code,
+                        error.message
+                    );
+                }
+            }
+            PlaybookEvaluation::Skip(reason) => {
+                log::debug!(
+                    target: "workbench",
+                    "ci watch playbook skipped for run {} on {}: {reason:?}",
+                    run.id,
+                    run.head_branch
+                );
+            }
+        }
+    }
+}
+
+/// Loads optional local CI auto-fix playbook rules from `ci-playbooks.json` in
+/// the Waylode config directory. Missing, oversized, or malformed files fall
+/// back to an empty rule set (dry-run evaluation).
+fn load_local_playbooks() -> Vec<CiAutoFixPlaybook> {
+    let Some(path) = crate::tool_config::default_config_dir().map(|d| d.join("ci-playbooks.json"))
+    else {
+        return Vec::new();
+    };
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return Vec::new();
+    };
+    if !meta.is_file() || meta.len() > MAX_LOCAL_PLAYBOOKS_BYTES {
+        log::warn!(
+            target: "workbench",
+            "ci watch skipped local playbooks at {}: not a regular file or exceeds {MAX_LOCAL_PLAYBOOKS_BYTES} bytes",
+            path.display()
+        );
+        return Vec::new();
+    }
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    match serde_json::from_str::<Vec<CiAutoFixPlaybook>>(&raw) {
+        Ok(rules) => rules,
+        Err(error) => {
+            log::warn!(
+                target: "workbench",
+                "ci watch could not parse local playbooks at {}: {error}",
+                path.display()
+            );
+            Vec::new()
+        }
+    }
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = text.chars().take(keep).collect();
+    out.push('…');
+    out
+}
+
+fn truncate_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
+/// Files an approval-gated backlog task via `intake::file_proposal` for a
+/// triggered playbook spec, deduplicated by `(playbook_id, run_id, attempt_number)`.
+fn file_playbook_proposal(
+    store: &Store,
+    spec: &CiFixLaneLaunchSpec,
+    run_id: u64,
+) -> Result<Value, WorkbenchError> {
+    let title = truncate_chars(&spec.task_title, crate::tasks::file_tasks::MAX_TASK_TITLE);
+    let description = truncate_bytes(&spec.prompt, MAX_PLAYBOOK_DESCRIPTION_BYTES);
+    let mut payload = json!({
+        "repo_path": spec.repo_path,
+        "origin": {
+            "kind": "ci_playbook",
+            "playbook_id": spec.playbook_id,
+            "run_id": run_id,
+            "attempt_number": spec.attempt_number,
+        },
+        "title": title,
+        "description": description,
+        "kind": "bug",
+        "labels": spec.labels,
+        "acceptance_criteria": spec.acceptance_criteria,
+        "reviewed_related": [],
+    });
+    let reply = intake::file_proposal(store, &payload.to_string())?;
+    if reply["outcome"] == "related_tasks_exist" {
+        let related_ids: Vec<String> = reply["related"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item["item_id"].as_str().map(str::to_owned))
+            .collect();
+        if !related_ids.is_empty() {
+            payload["reviewed_related"] = json!(related_ids);
+            return intake::file_proposal(store, &payload.to_string());
+        }
+    }
+    Ok(reply)
 }
 
 fn group_by_checkout(candidates: &[Candidate]) -> HashMap<String, Vec<Candidate>> {
@@ -781,7 +976,7 @@ pub(crate) fn attempt_in(
     branch: &str,
 ) -> Result<Option<Attempt>, WorkbenchError> {
     let head_ref = format!("refs/heads/{branch}");
-    if !head_ref.starts_with(ATTEMPT_PREFIX) {
+    if !is_watched_head_ref(&head_ref) {
         return Ok(None);
     }
     let root = checkout
@@ -993,6 +1188,22 @@ impl Backend for HostBackend {
         // Not the panel's loader: that one moves the panel's own baseline.
         crate::github::watch_workflow_runs_report(checkout)
     }
+    fn failed_log(&self, checkout: &str, run_id: u64) -> Option<String> {
+        if !matches!(self.trusted(checkout), Ok(true)) {
+            return None;
+        }
+        match crate::github::actions::fetch_failed_run_log(checkout, run_id) {
+            Ok(log) => Some(log),
+            Err(error) => {
+                log::debug!(
+                    target: "workbench",
+                    "ci watch could not fetch failed log for run {run_id} in {checkout}: {}",
+                    error.into_message()
+                );
+                None
+            }
+        }
+    }
     fn take_finished(&self, max: usize) -> Vec<Finished> {
         crate::github::outcome::with_observer(|observer| observer.take_pending(max))
     }
@@ -1056,7 +1267,7 @@ pub(crate) fn watcher_store<'a>(
 pub(crate) fn install(host: WorkbenchState) {
     if let Err(error) = crate::supervisor::spawn_service("workbench-ci-watch", move || {
         let backend = HostBackend(host.clone());
-        let mut watcher = Watcher::default();
+        let mut watcher = Watcher::with_playbooks(load_local_playbooks());
         // Its own connection, like the verification driver's: a sweep waits on
         // `gh`, and the board's reads must not queue behind that.
         let mut held: Option<(Store, super::store_probe::FileId)> = None;
