@@ -60,7 +60,7 @@ describe("the agent handoff has one implementation", () => {
     // reader off the sheet that launched it. Showing is the pane's button.
     // The form hands an accepted attempt to the module owner, which starts
     // (never shows) its terminal; showing is the pane's button.
-    expect(form).toContain("startPreparedAttempt(run, { remember: chosen })");
+    expect(form).toMatch(/startPreparedAttempt\(run,\s*\{\s*remember:\s*chosen\b/);
     expect(form).not.toContain("startTaskTerminal(");
     expect(form).not.toContain("showTaskTerminal(");
     expect(owner).toContain("startTerminal: startTaskTerminal,");
