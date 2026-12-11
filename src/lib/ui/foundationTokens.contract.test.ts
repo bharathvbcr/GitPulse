@@ -112,10 +112,10 @@ describe("shape, space, density and edge tokens", () => {
     }
   });
 
-  it("declares exactly three edge stops at 0.35, 0.65 and 0.9 of the border color", () => {
+  it("declares exactly three edge stops at 0.35, 0.8 and 0.9 of the border color", () => {
     const root = declarations(blockOf("\n  :root {\n    /* The three border-opacity"));
     expect(root.get("--gp-edge-soft")).toBe("rgb(var(--c-border) / 0.35)");
-    expect(root.get("--gp-edge")).toBe("rgb(var(--c-border) / 0.65)");
+    expect(root.get("--gp-edge")).toBe("rgb(var(--c-border) / 0.8)");
     expect(root.get("--gp-edge-strong")).toBe("rgb(var(--c-border) / 0.9)");
     expect([...root.keys()].filter((name) => name.startsWith("--gp-edge"))).toHaveLength(3);
   });

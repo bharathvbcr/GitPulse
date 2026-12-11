@@ -188,7 +188,9 @@
      sm (24px, also the unmarked height) | md (28px). The `gp-btn-primary/-danger` classes below
      stay as working aliases until Wave 2 migrates their call sites and empties
      them. Only colors and the press transform animate. */
-  @apply inline-flex select-none items-center gap-1.5 whitespace-nowrap rounded-full border bg-surface px-3 py-0 text-xs font-medium text-textPrimary shadow-xs;
+  @apply inline-flex select-none items-center gap-1.5 whitespace-nowrap rounded-full border bg-surface px-3 py-0 text-xs font-medium text-textPrimary;
+  --gp-shadow-base: 0 1px 2px 0 rgb(0 0 0 / 0.05);
+  box-shadow: var(--gp-shadow-base);
   /* Unmarked, it is 24px (DESIGN_LANGUAGE §8), the height of data-size="sm" with the wider pill padding; data-size="md" is the 28px opt-in. No vertical padding, so the line box cannot push it past 24. */
   min-height: 24px;
   border-color: var(--gp-edge);
@@ -227,14 +229,14 @@
   &[data-variant="primary"] {
     @apply border-transparent font-semibold text-onAccent;
     background-image: var(--brand-gradient);
-    box-shadow: var(--shadow-glow);
+    --gp-shadow-base: var(--shadow-glow);
     &:hover {
       @apply border-transparent;
       filter: brightness(1.08);
     }
     &:disabled {
       filter: none;
-      box-shadow: none;
+      --gp-shadow-base: 0 0 transparent;
     }
   }
 
@@ -270,7 +272,7 @@
   &[data-variant="ghost"] {
     background-color: transparent;
     border-color: transparent;
-    box-shadow: none;
+    --gp-shadow-base: 0 0 transparent;
     color: rgb(var(--c-accent));
     &:hover {
       background-color: transparent;
@@ -287,7 +289,8 @@
   transition-duration: var(--gp-dur-fast);
   transition-timing-function: var(--gp-ease-effect);
   background-image: var(--brand-gradient);
-  box-shadow: var(--shadow-glow);
+  --gp-shadow-base: var(--shadow-glow);
+  box-shadow: var(--gp-shadow-base);
   &:hover {
     filter: brightness(1.08);
   }
@@ -297,7 +300,7 @@
   &:disabled {
     @apply cursor-not-allowed opacity-40;
     filter: none;
-    box-shadow: none;
+    --gp-shadow-base: 0 0 transparent;
   }
 }
 
@@ -308,7 +311,8 @@
   transition-duration: var(--gp-dur-fast);
   transition-timing-function: var(--gp-ease-effect);
   background-image: linear-gradient(135deg, rgb(var(--c-danger) / 0.85), rgb(var(--c-danger)));
-  box-shadow: 0 6px 22px -8px rgb(var(--c-danger) / 0.55);
+  --gp-shadow-base: 0 6px 22px -8px rgb(var(--c-danger) / 0.55);
+  box-shadow: var(--gp-shadow-base);
   &:hover {
     filter: brightness(1.08);
   }
@@ -318,7 +322,7 @@
   &:disabled {
     @apply cursor-not-allowed opacity-40;
     filter: none;
-    box-shadow: none;
+    --gp-shadow-base: 0 0 transparent;
   }
 }
 
@@ -529,7 +533,8 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
    band (h-6) so it never sits on a row. */
 @utility gp-scroll-cue-pill {
   @apply pointer-events-auto inline-flex h-6 max-w-[calc(100%-1.5rem)] cursor-pointer items-center gap-1 rounded-full border border-edge bg-surface/90 pr-2 pl-2.5 text-micro font-medium text-textMuted;
-  box-shadow: var(--shadow-bubble-lift);
+  --gp-shadow-base: var(--shadow-bubble-lift);
+  box-shadow: var(--gp-shadow-base);
   &:hover {
     @apply bg-surfaceHover text-textPrimary;
   }
@@ -862,6 +867,7 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
   @apply rounded-full px-2.5 py-1 text-xs text-textMuted;
   /* The sm height (24px) whatever text size a caller picks. */
   min-height: 24px;
+  box-shadow: var(--gp-shadow-base, 0 0 transparent);
   transition-property: color, background-color;
   transition-duration: var(--gp-dur-fast);
   transition-timing-function: var(--gp-ease-effect);
@@ -870,7 +876,7 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
   }
   &[data-active='true'] {
     @apply bg-surface font-semibold text-accent;
-    box-shadow: var(--shadow-bubble);
+    --gp-shadow-base: var(--shadow-bubble);
   }
   /* Compact: inside a field or a narrow rail, where the control is secondary
      to the text beside it. Same 24px target, metadata type, tighter padding. */
@@ -1100,7 +1106,7 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     --c-bg: 11 14 23;
     --c-surface: 20 26 41;
     --c-surface-hover: 31 39 58;
-    --c-border: 44 54 78;
+    --c-border: 120 132 160;
     --c-accent: 128 158 255;
     --c-text: 233 237 248;
     --c-text-muted: 148 161 190;
@@ -1172,11 +1178,11 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
      runtime (lib/ui/accents.ts writes the triplet inline on <html>), and a
      literal here would leave a teal window wearing a blue focus ring. */
     --shadow-glow: 0 6px 22px -8px rgb(var(--c-accent) / 0.55);
-    --ring-focus: 0 0 0 3px rgb(var(--c-accent) / 0.28);
-    /* A text field's focus: its edge leans toward the accent, with no halo.
-       The caret already says where typing goes (owner, 2026-11-11: "make the
-       focus ring less annoying"); the ring stays for operated controls. */
-    --field-focus-edge: rgb(var(--c-accent) / 0.45);
+    --ring-focus: 0 0 0 2px rgb(var(--c-accent));
+    /* A text field's focus: an opaque accent edge meeting WCAG 1.4.11 (3:1),
+       with no halo. The caret already says where typing goes; the ring stays
+       for operated controls. */
+    --field-focus-edge: rgb(var(--c-accent));
     --brand-gradient: linear-gradient(
       135deg,
       #7dd3fc 0%,
@@ -1259,9 +1265,9 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
      darker than the ring colour this replaces, which strengthens the focus
      indicator rather than weakening it. */
     --shadow-glow: 0 6px 22px -8px rgb(var(--c-accent) / 0.45);
-    --ring-focus: 0 0 0 3px rgb(var(--c-accent) / 0.22);
-    /* Light plates wash a pale tint out, so the edge is a little stronger. */
-    --field-focus-edge: rgb(var(--c-accent) / 0.55);
+    --ring-focus: 0 0 0 2px rgb(var(--c-accent));
+    /* Opaque accent edge meeting WCAG 1.4.11 (3:1) on light surfaces. */
+    --field-focus-edge: rgb(var(--c-accent));
     --brand-gradient: linear-gradient(
       135deg,
       #0284c7 0%,
@@ -1278,7 +1284,7 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
        focused or hovered fields. Everything that was /40../90 collapses onto
        these; they follow --c-border so a derived palette moves them. */
     --gp-edge-soft: rgb(var(--c-border) / 0.35);
-    --gp-edge: rgb(var(--c-border) / 0.65);
+    --gp-edge: rgb(var(--c-border) / 0.8);
     --gp-edge-strong: rgb(var(--c-border) / 0.9);
 
     /* Density (§7): comfortable is the default; `html[data-density]` below
@@ -1409,15 +1415,16 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
   ::selection {
     background-color: rgb(var(--c-accent) / 0.32);
   }
+}
 
+@layer utilities {
   /* Keyboard focus is a ring on the controls you operate: buttons, tabs,
-     boxes, sliders, colour and file pickers, selects. A text box you type
-     into (text, search, number, time…) carries none; its
-     caret marks it (owner decision 2026-11-11: "don't highlight this when
-     typing", then "turn off the global highlighting rule"). A focused text
-     box always matches :focus-visible, so this rule used to draw a box
-     inside every search pill while typing. Forced colours below still
-     outline every focused field, text included. */
+     boxes, sliders, colour and file pickers, selects. Placed in @layer
+     utilities so utility box-shadow rules do not clobber it, and composed
+     with --gp-shadow-base so elevation shadows stay visible underneath.
+     Unstyled text inputs and textareas keep the native browser focus
+     indicator; styled .gp-field inputs draw --field-focus-edge. Forced
+     colours below still outline every focused control, text included. */
   button:focus-visible,
   [role="button"]:focus-visible,
   [role="tab"]:focus-visible,
@@ -1428,16 +1435,9 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
   input[type="file"]:focus-visible,
   select:focus-visible {
     outline: none;
-    box-shadow: var(--ring-focus);
+    box-shadow: var(--ring-focus), var(--gp-shadow-base, 0 0 transparent);
   }
 
-  input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"]):focus-visible,
-  textarea:focus-visible {
-    outline: none;
-  }
-}
-
-@layer utilities {
   /*
  * Forced colours (Windows High Contrast) and high-contrast preferences.
  *

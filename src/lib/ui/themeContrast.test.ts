@@ -2,7 +2,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { tokenClass } from "../files/syntaxHighlight";
 import { ACCENTS } from "./accents";
-import { TEXT_MIN } from "./color/guard";
+import { NON_TEXT_MIN, TEXT_MIN } from "./color/guard";
 import { SHIPPED_BASE_HEX, SHIPPED_CONTRAST, deriveTokens, type TokenKey } from "./color/derive";
 import { contrastRatio, formatHex, inSrgbGamut, oklchToRgb, type Rgb } from "./color/oklch";
 
@@ -43,9 +43,12 @@ describe("light-theme contrast contract", () => {
     expect(contrast(rgbVariable("c-accent"), lightHover)).toBeGreaterThanOrEqual(4.5);
   });
 
-  it("keeps 80%-opacity control borders distinguishable at 3:1", () => {
-    const rendered = composite(rgbVariable("c-border"), lightHover, 0.8);
-    expect(contrast(rendered, lightHover)).toBeGreaterThanOrEqual(3);
+  it("keeps --gp-edge control borders distinguishable at 3:1", () => {
+    const edgeMatch = css.match(/--gp-edge:\s*rgb\(var\(--c-border\)\s*\/\s*([\d.]+)\)/);
+    expect(edgeMatch, "missing --gp-edge alpha").toBeTruthy();
+    const alpha = Number(edgeMatch![1]);
+    const rendered = composite(rgbVariable("c-border"), lightHover, alpha);
+    expect(contrast(rendered, lightHover)).toBeGreaterThanOrEqual(NON_TEXT_MIN);
   });
 
   it("has no light-only status ramp: status colour is the --c-ok/warn/danger/info roles, measured in both themes below", () => {
@@ -111,6 +114,36 @@ describe("foundation color roles meet the contrast guard in both themes", () => 
 
   describe.each(["dark", "light"] as const)("%s theme", (theme) => {
     const surfaces = ["c-bg", "c-surface", "c-surface-hover"].map((name) => triplet(theme, name));
+
+    it("keeps --gp-edge at 3:1 (WCAG 1.4.11) against every surface", () => {
+      const edgeMatch = css.match(/--gp-edge:\s*rgb\(var\(--c-border\)(?:\s*\/\s*([\d.]+))?\)/);
+      expect(edgeMatch, "missing --gp-edge token").toBeTruthy();
+      const alpha = edgeMatch![1] ? Number(edgeMatch![1]) : 1;
+      const border = triplet(theme, "c-border");
+      for (const surface of surfaces) {
+        expect(contrastRatio(over(border, surface, alpha), surface)).toBeGreaterThanOrEqual(NON_TEXT_MIN);
+      }
+    });
+
+    it("keeps --ring-focus at 3:1 (WCAG 1.4.11) against every surface", () => {
+      const ringMatch = blocks[theme].match(/--ring-focus:[^;]*rgb\(var\(--c-accent\)(?:\s*\/\s*([\d.]+))?\)/);
+      expect(ringMatch, `missing --ring-focus in ${theme}`).toBeTruthy();
+      const alpha = ringMatch![1] ? Number(ringMatch![1]) : 1;
+      const accent = triplet(theme, "c-accent");
+      for (const surface of surfaces) {
+        expect(contrastRatio(over(accent, surface, alpha), surface)).toBeGreaterThanOrEqual(NON_TEXT_MIN);
+      }
+    });
+
+    it("keeps --field-focus-edge at 3:1 (WCAG 1.4.11) against every surface", () => {
+      const edgeMatch = blocks[theme].match(/--field-focus-edge:\s*rgb\(var\(--c-accent\)(?:\s*\/\s*([\d.]+))?\)/);
+      expect(edgeMatch, `missing --field-focus-edge in ${theme}`).toBeTruthy();
+      const alpha = edgeMatch![1] ? Number(edgeMatch![1]) : 1;
+      const accent = triplet(theme, "c-accent");
+      for (const surface of surfaces) {
+        expect(contrastRatio(over(accent, surface, alpha), surface)).toBeGreaterThanOrEqual(NON_TEXT_MIN);
+      }
+    });
 
     it.each([...ROLES, "accent"])("keeps %s text at 4.5:1 on every surface", (role) => {
       for (const surface of surfaces) {
