@@ -225,6 +225,9 @@ fn components_are_protected(parts: &[String], repo_relative: bool) -> bool {
             let lower = win[1].to_ascii_lowercase();
             if lower == "ci.toml"
                 || lower == "capability-grants.json"
+                || lower == "approval-ticket-key.json"
+                || lower == "approval-ticket-nonces.json"
+                || lower == "pr-batch-queue.sqlite"
                 || lower.starts_with("hooks.")
             {
                 return true;

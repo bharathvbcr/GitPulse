@@ -238,11 +238,49 @@ export interface PullRequestDiff {
 export type PrReviewVerdict = "approve" | "request_changes" | "comment";
 export type PrMergeMethod = "merge" | "squash" | "rebase";
 
+export type BulkPlanAction = "merge" | "close";
+
+export interface BulkPlanItem {
+  number: number;
+  action: BulkPlanAction;
+  head_oid: string;
+  method?: PrMergeMethod;
+  delete_branch?: boolean;
+  comment?: string;
+}
+
+export interface BulkPlan {
+  repo: string;
+  items: BulkPlanItem[];
+}
+
+export interface ApprovalTicket {
+  version: number;
+  ticket_id: string;
+  nonce: string;
+  repo: string;
+  plan_digest: string;
+  items: BulkPlanItem[];
+  issued_at: string;
+  expires_at: string;
+  issued_by: string;
+  key_id: string;
+  signature: string;
+}
+
 /** Mirrors the `PrAction` enum `cmd_github_pr_action` takes. */
 export type PrAction =
   | { kind: "create"; title: string; body: string; base: string; draft: boolean }
   | { kind: "review"; number: number; verdict: PrReviewVerdict; body: string }
-  | { kind: "merge"; number: number; method: PrMergeMethod; delete_branch: boolean; head_oid: string };
+  | { kind: "merge"; number: number; method: PrMergeMethod; delete_branch: boolean; head_oid: string }
+  | { kind: "close"; number: number; head_oid: string; comment?: string; delete_branch?: boolean }
+  | {
+      kind: "bulk_plan";
+      plan: BulkPlan;
+      dry_run?: boolean;
+      approval_ticket?: ApprovalTicket | null;
+      job_id?: string | null;
+    };
 
 /**
  * The full context payload. Declared inside GitHubPanel until `check:types`

@@ -192,20 +192,345 @@ pub(crate) fn contains(repo: &Path, tip: &str, commit: &str) -> Result<bool, Com
     }
 }
 
+/// A parsed remote PR mutation command (`gh pr merge`, `gh pr close`,
+/// `gh pr reopen`, or a mutating `gh api` PR call).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RemotePrCommand {
+    pub action: String,
+    pub number: u64,
+    pub head_oid: Option<String>,
+}
+
+fn is_gh_binary(arg: &str) -> bool {
+    let base = arg
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(arg)
+        .to_ascii_lowercase();
+    base == "gh" || base == "gh.exe"
+}
+
+fn parse_pr_number(tok: &str) -> u64 {
+    let trimmed = tok.trim().trim_start_matches('#');
+    if let Ok(n) = trimmed.parse::<u64>() {
+        if n > 0 {
+            return n;
+        }
+    }
+    if let Some((_, tail)) = trimmed.rsplit_once("/pull/") {
+        let num_part = tail.split('/').next().unwrap_or(tail);
+        if let Ok(n) = num_part.parse::<u64>() {
+            if n > 0 {
+                return n;
+            }
+        }
+    }
+    0
+}
+
+/// Detects whether `argv` invokes a remote GitHub PR mutation (`gh pr merge`,
+/// `gh pr close`, `gh pr reopen`, or a mutating `gh api` PR call).
+pub(crate) fn remote_pr_mutation(argv: &[&str]) -> Option<RemotePrCommand> {
+    let first = *argv.first()?;
+    if !is_gh_binary(first) {
+        return None;
+    }
+    let mut rest = &argv[1..];
+    while let Some(arg) = rest.first() {
+        if arg.starts_with('-') {
+            rest = &rest[1..];
+        } else {
+            break;
+        }
+    }
+    let sub = rest.first()?.to_ascii_lowercase();
+    let sub_rest = &rest[1..];
+    match sub.as_str() {
+        "pr" => {
+            let mut pr_rest = sub_rest;
+            while let Some(arg) = pr_rest.first() {
+                if arg.starts_with('-') {
+                    pr_rest = &pr_rest[1..];
+                } else {
+                    break;
+                }
+            }
+            let verb = pr_rest.first()?.to_ascii_lowercase();
+            if !matches!(verb.as_str(), "merge" | "close" | "reopen") {
+                return None;
+            }
+            let valued = [
+                "-R",
+                "--repo",
+                "-b",
+                "--body",
+                "-F",
+                "--body-file",
+                "-t",
+                "--subject",
+                "-c",
+                "--comment",
+                "--match-head-commit",
+                "--author-email",
+            ];
+            let mut number = 0u64;
+            let mut head_oid = None;
+            let mut i = 1;
+            while i < pr_rest.len() {
+                let tok = pr_rest[i];
+                if tok == "--" {
+                    if number == 0 {
+                        if let Some(next) = pr_rest.get(i + 1) {
+                            number = parse_pr_number(next);
+                        }
+                    }
+                    break;
+                }
+                if let Some(val) = tok.strip_prefix("--match-head-commit=") {
+                    head_oid = Some(val.to_ascii_lowercase());
+                    i += 1;
+                    continue;
+                }
+                if tok == "--match-head-commit" {
+                    if let Some(val) = pr_rest.get(i + 1) {
+                        head_oid = Some(val.to_ascii_lowercase());
+                        i += 2;
+                        continue;
+                    }
+                }
+                if tok.starts_with('-') {
+                    if !tok.contains('=') && valued.contains(&tok) {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if number == 0 {
+                    number = parse_pr_number(tok);
+                }
+                i += 1;
+            }
+            Some(RemotePrCommand {
+                action: verb,
+                number,
+                head_oid,
+            })
+        }
+        "api" => {
+            let mut method = String::new();
+            let mut has_body = false;
+            let mut endpoint = String::new();
+            let mut graphql_mutation = false;
+            let valued = [
+                "-X",
+                "--method",
+                "-f",
+                "-F",
+                "--field",
+                "--raw-field",
+                "--input",
+                "-H",
+                "--header",
+                "-q",
+                "--jq",
+                "-t",
+                "--template",
+                "--hostname",
+                "--cache",
+                "-p",
+                "--preview",
+            ];
+            let mut i = 0;
+            while i < sub_rest.len() {
+                let tok = sub_rest[i];
+                if tok == "-X" || tok == "--method" {
+                    if let Some(m) = sub_rest.get(i + 1) {
+                        method = m.to_ascii_uppercase();
+                        i += 2;
+                        continue;
+                    }
+                } else if let Some(m) = tok.strip_prefix("--method=") {
+                    method = m.to_ascii_uppercase();
+                    i += 1;
+                    continue;
+                } else if matches!(tok, "-f" | "-F" | "--field" | "--raw-field" | "--input") {
+                    has_body = true;
+                    if let Some(val) = sub_rest.get(i + 1) {
+                        let lower = val.to_ascii_lowercase();
+                        if lower.contains("mergepullrequest")
+                            || lower.contains("closepullrequest")
+                            || lower.contains("reopenpullrequest")
+                            || lower.contains("enablepullrequestautomerge")
+                        {
+                            graphql_mutation = true;
+                        }
+                        i += 2;
+                        continue;
+                    }
+                } else if tok.starts_with("--field=")
+                    || tok.starts_with("--raw-field=")
+                    || tok.starts_with("--input=")
+                    || tok.starts_with("-f")
+                    || tok.starts_with("-F")
+                {
+                    has_body = true;
+                    let lower = tok.to_ascii_lowercase();
+                    if lower.contains("mergepullrequest")
+                        || lower.contains("closepullrequest")
+                        || lower.contains("reopenpullrequest")
+                        || lower.contains("enablepullrequestautomerge")
+                    {
+                        graphql_mutation = true;
+                    }
+                    i += 1;
+                    continue;
+                } else if tok.starts_with('-') {
+                    if !tok.contains('=') && valued.contains(&tok) {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                } else if endpoint.is_empty() {
+                    endpoint = tok.to_string();
+                }
+                i += 1;
+            }
+            let trimmed_ep = endpoint.trim_start_matches('/');
+            if trimmed_ep.eq_ignore_ascii_case("graphql") && graphql_mutation {
+                return Some(RemotePrCommand {
+                    action: "api_mutation".to_string(),
+                    number: 0,
+                    head_oid: None,
+                });
+            }
+            let ep_no_query = trimmed_ep.split('?').next().unwrap_or(trimmed_ep);
+            let parts: Vec<&str> = ep_no_query.split('/').collect();
+            let pulls_idx = parts.iter().position(|p| p.eq_ignore_ascii_case("pulls"))?;
+            let mutating = matches!(method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE")
+                || (method.is_empty() && has_body);
+            if !mutating {
+                return None;
+            }
+            let number = parts
+                .get(pulls_idx + 1)
+                .and_then(|p| p.parse::<u64>().ok())
+                .unwrap_or(0);
+            let action = if ep_no_query.to_ascii_lowercase().ends_with("/merge") {
+                "merge"
+            } else {
+                "api_mutation"
+            };
+            Some(RemotePrCommand {
+                action: action.to_string(),
+                number,
+                head_oid: None,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn split_shell_words(command: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for ch in command.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && !in_single {
+            escaped = true;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            continue;
+        }
+        if ch.is_whitespace() && !in_single && !in_double {
+            if !current.is_empty() {
+                words.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        current.push(ch);
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
+}
+
+/// Reports whether a rendered command line targets a remote PR mutation.
+pub(crate) fn is_remote_pr_mutation_command(command: &str) -> bool {
+    let words = split_shell_words(command);
+    let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+    remote_pr_mutation(&refs).is_some()
+}
+
 /// The rules a review-gate refusal is reported under.
 pub(crate) const RULE_UNREVIEWED: &str = "review.unreviewed";
 pub(crate) const RULE_STALE: &str = "review.stale";
 pub(crate) const RULE_REFUSED: &str = "review.refused";
 pub(crate) const RULE_UNAVAILABLE: &str = "review.unavailable";
+pub(crate) const RULE_REMOTE_PR_MUTATION: &str = "command.remote_pr_mutation";
 
-/// The review gate: `Ok` when the command lands no agent attempt, the gate is
-/// off for this repository, or every attempt landed has a decision that
-/// permits landing exactly its current tip.
+/// The review gate: `Ok` when the command lands no agent attempt (and performs
+/// no unapproved remote PR mutation), the gate is off for this repository, or
+/// every attempt landed has a decision that permits landing exactly its current tip.
 ///
 /// A refusal is GitPulse's own (`checked: false` — the harness is not asked),
 /// returned as a verdict so [`super::guard_command`] records it in the ledger
 /// like every other gate decision.
 pub(crate) fn gate(repo_path: &str, argv: &[&str]) -> Result<(), Box<super::PolicyVerdict>> {
+    gate_with_ticket(repo_path, argv, None, None)
+}
+
+/// Like [`gate`], optionally validating a signed single-use [`ApprovalTicket`]
+/// for remote PR mutation commands (`gh pr merge`, `gh pr close`, mutating `gh api`).
+pub(crate) fn gate_with_ticket(
+    repo_path: &str,
+    argv: &[&str],
+    ticket: Option<&crate::grants::approval_ticket::ApprovalTicket>,
+    head_oid_hint: Option<&str>,
+) -> Result<(), Box<super::PolicyVerdict>> {
+    if let Some(remote_pr) = remote_pr_mutation(argv) {
+        let target = super::render_command(argv);
+        let Some(ticket) = ticket else {
+            return Err(refusal(
+                RULE_REMOTE_PR_MUTATION,
+                &target,
+                format!(
+                    "Remote pull-request mutation (`gh pr {}`) requires a valid, single-use signed approval ticket.",
+                    remote_pr.action
+                ),
+            ));
+        };
+        let effective_head = remote_pr.head_oid.as_deref().or(head_oid_hint);
+        if let Err(err) = crate::grants::approval_ticket::verify_and_consume_ticket_for_command(
+            Path::new(repo_path),
+            ticket,
+            remote_pr.number,
+            &remote_pr.action,
+            effective_head,
+        ) {
+            return Err(refusal(
+                RULE_REMOTE_PR_MUTATION,
+                &target,
+                format!("Remote pull-request mutation denied: {err}"),
+            ));
+        }
+        return Ok(());
+    }
     let Some(revisions) = landed_revisions(argv) else {
         return Ok(());
     };
@@ -408,7 +733,128 @@ mod tests {
         assert_eq!(argv(&["git", "cherry-pick", "--continue"]), None);
         assert_eq!(argv(&["git", "commit", "-m", "x"]), None);
         assert_eq!(argv(&["git", "merge"]), None);
+        // Local git landed_revisions ignores gh pr merge, while remote_pr_mutation catches it.
         assert_eq!(argv(&["gh", "pr", "merge", "1"]), None);
+        assert_eq!(
+            remote_pr_mutation(&["gh", "pr", "merge", "1"]),
+            Some(RemotePrCommand {
+                action: "merge".to_string(),
+                number: 1,
+                head_oid: None,
+            })
+        );
+    }
+
+    #[test]
+    fn review_gate_blocks_unapproved_gh_pr_mutations_and_records_via_record_gate() {
+        let dir = crate::test_support::git_repo();
+        let repo_buf = dir
+            .path()
+            .canonicalize()
+            .unwrap_or_else(|_| dir.path().to_path_buf());
+        let repo = repo_buf.to_str().expect("utf8 path");
+
+        for argv in [
+            &["gh", "pr", "merge", "42", "--squash"][..],
+            &["gh", "pr", "close", "42", "--delete-branch"][..],
+            &["gh", "api", "-X", "PUT", "repos/acme/app/pulls/42/merge"][..],
+        ] {
+            let err = gate(repo, argv).expect_err("unapproved gh pr mutation must block");
+            assert_eq!(err.status, super::super::PolicyStatus::Blocked);
+            assert_eq!(err.rule, RULE_REMOTE_PR_MUTATION);
+            assert_eq!(err.severity, "hard");
+        }
+
+        // Read-only gh pr commands are not blocked by the remote PR mutation gate.
+        assert!(gate(repo, &["gh", "pr", "view", "42"]).is_ok());
+        assert!(gate(repo, &["gh", "pr", "list"]).is_ok());
+        assert!(gate(repo, &["gh", "api", "repos/acme/app/pulls/42"]).is_ok());
+
+        // Guarding through guard_command records the refusal in the ledger via record_gate.
+        let before = crate::ledger::latest_cursor(repo).expect("cursor");
+        let guard_res = super::super::guard_command(repo, &["gh", "pr", "merge", "42"]);
+        assert!(
+            guard_res.is_err(),
+            "guard_command must reject unapproved gh pr merge"
+        );
+        let after = crate::ledger::latest_cursor(repo).expect("cursor");
+        assert!(after > before, "record_gate must persist the gh pr refusal");
+        let events = crate::ledger::tail(repo, before, 10).expect("tail");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].outcome, "blocked");
+        assert!(
+            events[0]
+                .verdict_json
+                .as_deref()
+                .unwrap_or("")
+                .contains(RULE_REMOTE_PR_MUTATION),
+            "ledger row must record command.remote_pr_mutation"
+        );
+    }
+
+    #[test]
+    fn review_gate_with_ticket_allows_once_and_rejects_replay_or_head_oid_mismatch() {
+        use crate::github::PrMergeMethod;
+        use crate::grants::approval_ticket::{
+            issue_approval_ticket, BulkPlan, BulkPlanAction, BulkPlanItem, HumanConfirmation,
+        };
+
+        let dir = crate::test_support::git_repo();
+        let repo = dir.path().to_str().expect("utf8 path");
+        let oid = "0123456789abcdef0123456789abcdef01234567";
+        let wrong_oid = "fedcba9876543210fedcba9876543210fedcba98";
+        let plan = BulkPlan {
+            repo: "acme/app".into(),
+            items: vec![BulkPlanItem {
+                number: 42,
+                action: BulkPlanAction::Merge,
+                head_oid: oid.into(),
+                method: Some(PrMergeMethod::Squash),
+                delete_branch: false,
+                comment: None,
+            }],
+        };
+        let human = HumanConfirmation::confirm_on_host("alice").unwrap();
+        let ticket = issue_approval_ticket(dir.path(), &plan, 300, &human).unwrap();
+
+        // Wrong head_oid -> hard denial, nonce not consumed.
+        let bad_err = gate_with_ticket(
+            repo,
+            &["gh", "pr", "merge", "42", "--match-head-commit", wrong_oid],
+            Some(&ticket),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(bad_err.rule, RULE_REMOTE_PR_MUTATION);
+        assert!(
+            bad_err.reason.contains("head_oid mismatch"),
+            "{}",
+            bad_err.reason
+        );
+
+        // Valid ticket succeeds once.
+        gate_with_ticket(
+            repo,
+            &["gh", "pr", "merge", "42", "--match-head-commit", oid],
+            Some(&ticket),
+            None,
+        )
+        .expect("valid ticket should pass");
+
+        // Replay of the same ticket nonce -> hard denial.
+        let replay_err = gate_with_ticket(
+            repo,
+            &["gh", "pr", "merge", "42", "--match-head-commit", oid],
+            Some(&ticket),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(replay_err.rule, RULE_REMOTE_PR_MUTATION);
+        assert!(
+            replay_err.reason.contains("replay"),
+            "{}",
+            replay_err.reason
+        );
     }
 
     fn repo_with_attempt() -> (tempfile::TempDir, String) {

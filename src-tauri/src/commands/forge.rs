@@ -198,9 +198,11 @@ pub async fn cmd_github_pr_diff(
     off_thread(move || crate::github::fetch_pull_request_diff(&repo_path, number)).await
 }
 
-/// Creates, reviews or merges a pull request through gh. Each is published
-/// on GitHub, so the frontend confirms first. The argv is built once, judged,
-/// and that same argv is what runs.
+/// Creates, reviews, closes, merges, or executes a bulk plan on pull requests
+/// through gh. Each is published on GitHub, so the frontend confirms first.
+/// For single PR actions the argv is built once, judged, and that same argv is
+/// what runs. `PrAction::BulkPlan` routes through the SQLite-backed resumable
+/// batch queue with signed single-use approval ticket verification.
 #[tauri::command(async)]
 pub async fn cmd_github_pr_action(
     repo_path: String,
@@ -209,6 +211,71 @@ pub async fn cmd_github_pr_action(
     off_thread(move || {
         let remote = discover_github_remote(&repo_path)?
             .ok_or_else(|| "No GitHub remote configured".to_string())?;
+        if let crate::github::PrAction::BulkPlan {
+            plan,
+            dry_run,
+            approval_ticket,
+            job_id,
+        } = action
+        {
+            let mut backend = crate::github::batch_queue::GhBatchBackend {
+                repo_path: &repo_path,
+                remote: &remote,
+            };
+            let report = crate::github::batch_queue::execute_bulk_plan(
+                &repo_path,
+                &plan,
+                dry_run,
+                approval_ticket.as_ref(),
+                job_id.as_deref(),
+                crate::workbench::rate_governor::RateGovernor::shared(),
+                &mut backend,
+            )
+            .map_err(CommandError::plain)?;
+            let output = serde_json::to_string(&report).map_err(|e| {
+                CommandError::plain(format!("failed to serialize batch report: {e}"))
+            })?;
+            let policy = crate::harness::PolicyVerdict {
+                status: if dry_run {
+                    crate::harness::PolicyStatus::Allowed
+                } else {
+                    crate::harness::PolicyStatus::Granted
+                },
+                checked: true,
+                target: format!("github.pr.bulk_plan:{}", report.plan_digest),
+                rule: if dry_run {
+                    String::new()
+                } else {
+                    crate::harness::review::RULE_REMOTE_PR_MUTATION.to_string()
+                },
+                severity: if dry_run {
+                    "none".to_string()
+                } else {
+                    "hard".to_string()
+                },
+                reason: if dry_run {
+                    "Bulk PR dry-run plan computed without remote mutations.".to_string()
+                } else {
+                    format!(
+                        "Authorized by signed approval ticket {} (plan {}).",
+                        report.ticket_id.as_deref().unwrap_or("resumed"),
+                        report.plan_digest
+                    )
+                },
+                demoted: String::new(),
+                grant_id: report.ticket_id.clone().unwrap_or_default(),
+                granted_by: approval_ticket
+                    .as_ref()
+                    .map(|t| t.issued_by.clone())
+                    .unwrap_or_default(),
+                widened: String::new(),
+                degraded: Vec::new(),
+                task_id: String::new(),
+                detail: String::new(),
+                detail_code: String::new(),
+            };
+            return Ok(Guarded { policy, output });
+        }
         let head = match action {
             crate::github::PrAction::Create { .. } => GitReader::current_branch(&repo_path)?,
             _ => None,
