@@ -406,7 +406,7 @@ pub async fn run_relay_runtime_with_broker_keys(
     }
 
     // Background periodic SRL refresh + broker sync + fail-closed staleness guard.
-    let rev_task = host_seed.map(|seed| {
+    let rev_task = host_seed.clone().map(|seed| {
         let rev_http = relay_ws_to_http_base(&effective.relay_url)
             .and_then(|base| build_relay_http_client(&base).map(|client| (base, client)));
         let dev_id = host_device_id.clone();
