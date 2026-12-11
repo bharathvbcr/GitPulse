@@ -380,6 +380,65 @@ describe("bestInstallRung & stack install", () => {
     ).toBeNull();
   });
 
+  it("handles unpinned ladders without prebuilt_release and failing preflight when cargo or go is absent", async () => {
+    vi.mocked(invoke).mockImplementation(async (cmd: string, rawArgs?: unknown) => {
+      const args = rawArgs as { tool?: string } | undefined;
+      if (cmd === "cmd_tool_ladder") {
+        const isDevmap = args?.tool === "devmap";
+        return {
+          tool: args?.tool,
+          selected: null,
+          rungs: [
+            { rung: "already_on_path", available: false, block: "missing", command: null, cost: "nothing" },
+            {
+              rung: "toolchain_remote",
+              available: false,
+              block: isDevmap ? "cargo is not installed" : "go is not installed",
+              command: isDevmap ? "cargo install --git …" : "go install …",
+              cost: isDevmap ? "~1–2 min" : "under a minute typically",
+            },
+            { rung: "local_checkout", available: false, block: "no local checkout", command: null, cost: "~1–2 min" },
+          ],
+        };
+      }
+      if (cmd === "cmd_tool_preflight") {
+        const isDevmap = args?.tool === "devmap";
+        return {
+          tool: args?.tool,
+          ok: false,
+          requirements: isDevmap
+            ? [
+                { name: "cargo", found: false, path: null, version: null, satisfies: false, note: "needed for cargo install / --git" },
+                { name: "c_compiler", found: true, path: "/usr/bin/cc", version: null, satisfies: true, note: null },
+              ]
+            : [
+                { name: "go", found: false, path: null, version: null, satisfies: false, note: "Manvi go.mod directs go 1.27.4" },
+              ],
+          estimate: isDevmap
+            ? "cargo --git ~83s measured / cold release ~77s; checkout similar (grammars + LTO)"
+            : "go install @latest / checkout: under a minute typically",
+        };
+      }
+      return {};
+    });
+
+    for (const tool of ["devmap", "manvi"] as const) {
+      openSetupWizard(tool, "preflight");
+      await flush();
+
+      const ladder = get(onboardingStore.ladder);
+      expect(ladder).not.toBeNull();
+      expect(ladder?.rungs.some((r) => r.rung === "prebuilt_release")).toBe(false);
+      expect(bestInstallRung(ladder)).toBeNull();
+
+      const preflight = get(onboardingStore.preflight);
+      expect(preflight).not.toBeNull();
+      expect(preflight?.ok).toBe(false);
+      expect(preflight?.requirements.some((r) => r.name === "curl")).toBe(false);
+      expect(preflight?.estimate).not.toContain("prebuilt: seconds");
+    }
+  });
+
   it("runInstall forwards analysis preset to cmd_external_tool_install", async () => {
     vi.mocked(invoke).mockImplementation(async (cmd: string) => {
       if (cmd === "cmd_external_tool_install") {

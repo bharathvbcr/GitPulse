@@ -108,6 +108,14 @@
     Boolean($status?.devmap?.installed && $status?.manvi?.installed && analysisComplete),
   );
   const bestRung = $derived(bestInstallRung($ladder));
+  const missingPrerequisites = $derived(
+    Boolean(
+      $ladder &&
+        !toolStatus?.installed &&
+        $ladder.selected !== "already_on_path" &&
+        (!bestRung || ($preflight !== null && $preflight.tool === $wizard.tool && !$preflight.ok)),
+    ),
+  );
   const anyMissingInstallReady = $derived(
     (!analysisComplete && ($status?.devmap?.install_ready ?? true)) ||
       (!$status?.manvi?.installed && ($status?.manvi?.install_ready ?? true)),
@@ -594,6 +602,21 @@
                   </li>
                 {/each}
               </ul>
+              {#if missingPrerequisites}
+                <div class="gp-notice" data-tone="warn" role="status" data-testid="setup-missing-toolchain-hint">
+                  <AlertTriangle size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
+                  <div class="min-w-0 flex-1 space-y-1.5 text-micro">
+                    <p>
+                      {$wizard.tool === "devmap"
+                        ? "Install Rust / Cargo (and a C compiler) before building DevMap in-app."
+                        : "Install a matching Go toolchain before building Manvi in-app."}
+                    </p>
+                    <button type="button" class="gp-btn" data-size="sm" onclick={() => setWizardStep("preflight")}>
+                      View prerequisites
+                    </button>
+                  </div>
+                </div>
+              {/if}
             {/if}
             {#if toolStatus}
               <p class="font-mono text-micro text-textMuted break-all">{toolStatusSummary(toolStatus)}</p>

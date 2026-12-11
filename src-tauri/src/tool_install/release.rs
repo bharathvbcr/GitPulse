@@ -100,7 +100,7 @@ pub(crate) fn binary_name(tool: ExternalTool) -> &'static str {
 }
 
 /// Manvi has no Windows release target (CGO / `O_NOFOLLOW`).
-fn platform_supported(tool: ExternalTool) -> Result<(), String> {
+pub(crate) fn platform_supported(tool: ExternalTool) -> Result<(), String> {
     let target = platform_target();
     if target == "unsupported" {
         return Err(format!(
@@ -160,8 +160,8 @@ pub struct PinnedRelease {
 ///   one way, so that Manvi would be a stale reader of the shared task store.
 ///
 /// Pin a tool once a release that reads the current schemas is published,
-/// downloaded and checked; until then the rung reports itself unavailable and
-/// the pinned source installs are used.
+/// downloaded and checked; until then the prebuilt rung is omitted from the
+/// install ladder and the pinned source installs are used.
 pub const PINNED_RELEASES: &[PinnedRelease] = &[];
 
 /// The pin for `tool` on `target`, if the table has one.
@@ -185,7 +185,19 @@ fn pinned_asset_url(tool: ExternalTool, pin: &PinnedRelease) -> String {
     )
 }
 
-fn release_urls_in(table: &[PinnedRelease], tool: ExternalTool) -> ReleaseAvailability {
+/// Whether `table` carries a supported prebuilt release for `tool` on the
+/// current platform target.
+pub(crate) fn has_pinned_release_in(table: &[PinnedRelease], tool: ExternalTool) -> bool {
+    platform_supported(tool).is_ok() && pinned_for(table, tool, platform_target()).is_some()
+}
+
+/// Whether [`PINNED_RELEASES`] carries a supported prebuilt release for `tool`
+/// on the current platform target.
+pub fn has_pinned_release(tool: ExternalTool) -> bool {
+    has_pinned_release_in(PINNED_RELEASES, tool)
+}
+
+pub(crate) fn release_urls_in(table: &[PinnedRelease], tool: ExternalTool) -> ReleaseAvailability {
     if let Err(reason) = platform_supported(tool) {
         return ReleaseAvailability::Unavailable { reason };
     }
@@ -251,10 +263,8 @@ fn refuse_downgrade(installed: Option<&str>, pinned: &str) -> Result<(), String>
     }
 }
 
-/// Probe whether a release asset exists (HEAD / lightweight GET). Soft: a
-/// network failure is "unavailable", not an install error yet.
-pub fn probe_release(tool: ExternalTool) -> ReleaseAvailability {
-    let urls = release_urls(tool);
+pub(crate) fn probe_release_in(table: &[PinnedRelease], tool: ExternalTool) -> ReleaseAvailability {
+    let urls = release_urls_in(table, tool);
     let ReleaseAvailability::Available {
         asset_url,
         version,
@@ -284,6 +294,12 @@ pub fn probe_release(tool: ExternalTool) -> ReleaseAvailability {
             ),
         },
     }
+}
+
+/// Probe whether a release asset exists (HEAD / lightweight GET). Soft: a
+/// network failure is "unavailable", not an install error yet.
+pub fn probe_release(tool: ExternalTool) -> ReleaseAvailability {
+    probe_release_in(PINNED_RELEASES, tool)
 }
 
 /// Every network round trip this module has made, counted so a test can assert
@@ -869,6 +885,54 @@ mod tests {
         );
         // File may exist on disk but must not be treated as installed success.
         assert!(err.contains("refusing"));
+    }
+
+    #[test]
+    fn has_pinned_release_matches_tool_and_current_platform() {
+        assert!(!has_pinned_release_in(&[], ExternalTool::Devmap));
+        assert!(!has_pinned_release_in(&[], ExternalTool::Manvi));
+        for tool in [ExternalTool::Devmap, ExternalTool::Manvi] {
+            assert_eq!(
+                has_pinned_release(tool),
+                has_pinned_release_in(PINNED_RELEASES, tool)
+            );
+        }
+
+        if platform_supported(ExternalTool::Devmap).is_ok() {
+            let devmap_table = [PinnedRelease {
+                tool: "devmap",
+                version: "v0.9.0",
+                target: platform_target(),
+                asset_name: "devmap-v0.9.0.tar.xz",
+                format: AssetFormat::TarXz,
+                sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+            }];
+            assert!(has_pinned_release_in(&devmap_table, ExternalTool::Devmap));
+            assert!(!has_pinned_release_in(&devmap_table, ExternalTool::Manvi));
+        }
+
+        if platform_supported(ExternalTool::Manvi).is_ok() {
+            let manvi_table = [PinnedRelease {
+                tool: "manvi",
+                version: "v0.9.0",
+                target: platform_target(),
+                asset_name: "manvi-v0.9.0",
+                format: AssetFormat::Raw,
+                sha256: "1111111111111111111111111111111111111111111111111111111111111111",
+            }];
+            assert!(has_pinned_release_in(&manvi_table, ExternalTool::Manvi));
+            assert!(!has_pinned_release_in(&manvi_table, ExternalTool::Devmap));
+        }
+
+        let other_target = [PinnedRelease {
+            tool: "devmap",
+            version: "v0.9.0",
+            target: "wasm32-unknown-unknown",
+            asset_name: "devmap-v0.9.0.tar.xz",
+            format: AssetFormat::TarXz,
+            sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+        }];
+        assert!(!has_pinned_release_in(&other_target, ExternalTool::Devmap));
     }
 
     #[test]
