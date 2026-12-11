@@ -2210,3 +2210,95 @@ fn teammate_peer_agent_never_promotes_to_human_and_respects_peer_overflow_and_ma
         .iter()
         .any(|c| c.claim.text.contains("waylode_agent_inbox")));
 }
+
+#[test]
+fn envelope_provenance_all_variants_round_trip_and_wake_invariants() {
+    let variants = vec![
+        (EnvelopeProvenance::HumanConfirmed, true),
+        (
+            EnvelopeProvenance::PeerAgent {
+                msg_id: "msg-peer-1".into(),
+                from_peer: "claude:abc".into(),
+                provider: "claude".into(),
+                branch: "feat/x".into(),
+                thread_key: "thr-1".into(),
+                hop: 1,
+                max_hops: 4,
+                truncated_in_bus: false,
+                repo_root: "/tmp/repo".into(),
+            },
+            true,
+        ),
+        (
+            EnvelopeProvenance::TeammatePeerAgent {
+                msg_id: "msg-tm-1".into(),
+                space_id: "sp_team_1".into(),
+                from_member: "gh:42".into(),
+                from_device: "dev_alice".into(),
+                from_peer: "claude:alice".into(),
+                provider: "claude".into(),
+                branch: "feat/a2a".into(),
+                thread_key: "thr-a2a".into(),
+                hop: 1,
+                max_hops: 4,
+                handoff_id: "hf-1".into(),
+                allow_auto_wake: false,
+                repo_root: "/tmp/repo".into(),
+            },
+            false,
+        ),
+        (
+            EnvelopeProvenance::TeammatePeerAgent {
+                msg_id: "msg-tm-2".into(),
+                space_id: "sp_team_1".into(),
+                from_member: "gh:42".into(),
+                from_device: "dev_alice".into(),
+                from_peer: "claude:alice".into(),
+                provider: "claude".into(),
+                branch: "feat/a2a".into(),
+                thread_key: "thr-a2a".into(),
+                hop: 1,
+                max_hops: 4,
+                handoff_id: "hf-2".into(),
+                allow_auto_wake: true,
+                repo_root: "/tmp/repo".into(),
+            },
+            true,
+        ),
+        (
+            EnvelopeProvenance::SystemSteward {
+                msg_id: "msg-st-1".into(),
+                model: "steward-v1".into(),
+                mode: "advisory".into(),
+                tier: "soft".into(),
+                binding: "repo".into(),
+                repo_root: "/tmp/repo".into(),
+                bus_seq: 9,
+            },
+            false,
+        ),
+        (
+            EnvelopeProvenance::UntrustedSpacePeer {
+                space_id: "sp_team_1".into(),
+                channel_id: "ch_eng".into(),
+                seq: 7,
+                sender_account: "gh:99".into(),
+                sender_device_id: "dev_bob".into(),
+                repo_root: "/tmp/repo".into(),
+            },
+            false,
+        ),
+    ];
+
+    for (prov, expected_wake) in variants {
+        assert_eq!(
+            prov.can_wake(),
+            expected_wake,
+            "can_wake mismatch for {prov:?}"
+        );
+        let json = serde_json::to_string(&prov).expect("serialize EnvelopeProvenance");
+        let back: EnvelopeProvenance =
+            serde_json::from_str(&json).expect("deserialize EnvelopeProvenance");
+        assert_eq!(back, prov);
+    }
+}

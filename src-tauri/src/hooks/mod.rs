@@ -5325,6 +5325,11 @@ pub(crate) fn compaction_state_capsule(
                             "manvi-steward"
                         }
                         crate::agent_mailbox::EnvelopeProvenance::HumanConfirmed => "human",
+                        // Team Space input is untrusted peer-human text: name it as
+                        // such so the preview is never read as a person's word.
+                        crate::agent_mailbox::EnvelopeProvenance::UntrustedSpacePeer { .. } => {
+                            "untrusted-space-peer"
+                        }
                     };
                     unread_lines.push(format!(
                         "[mailbox id={} from={from}] {preview}",

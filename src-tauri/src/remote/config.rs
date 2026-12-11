@@ -26,7 +26,15 @@ pub const EXIT_CODE_FREE_OR_DISABLED: i32 = 4;
 pub const RELAY_LOCK_FILE: &str = "wayloded-relay.lock";
 
 /// Default cloud relay WebSocket URL for `pro` and `team` tiers.
-pub const DEFAULT_CLOUD_RELAY_URL: &str = "wss://relay.gitpulse.dev";
+pub const DEFAULT_CLOUD_RELAY_URL: &str = "wss://relay.waylode.dev";
+
+/// Legacy GitPulse cloud relay WebSocket URL accepted for backwards compatibility.
+pub const LEGACY_CLOUD_RELAY_URL: &str = "wss://relay.gitpulse.dev";
+
+pub(crate) fn is_default_cloud_relay_url(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_end_matches('/');
+    trimmed == DEFAULT_CLOUD_RELAY_URL || trimmed == LEGACY_CLOUD_RELAY_URL
+}
 
 /// Default macOS Data Protection Keychain Access Group shared between
 /// Waylode Desktop and `wayloded --relay` in notarized builds.
@@ -425,7 +433,7 @@ pub fn evaluate_relay_gate(
         } else if cfg
             .relay_url
             .as_deref()
-            .is_some_and(|u| u.trim() != DEFAULT_CLOUD_RELAY_URL)
+            .is_some_and(|u| !is_default_cloud_relay_url(u))
         {
             return Err(RelayGateError::InvalidEnterpriseBundle(
                 "enterprise BYOC relay_url requires a valid offline org-signed policy bundle"
@@ -435,7 +443,7 @@ pub fn evaluate_relay_gate(
     } else if cfg
         .relay_url
         .as_deref()
-        .is_some_and(|u| !u.trim().is_empty() && u.trim() != DEFAULT_CLOUD_RELAY_URL)
+        .is_some_and(|u| !u.trim().is_empty() && !is_default_cloud_relay_url(u))
         && !cfg.allow_insecure_loopback
     {
         return Err(RelayGateError::InvalidRelayUrl(format!(

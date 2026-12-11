@@ -1891,3 +1891,31 @@ fn approval_state_write_does_not_follow_a_planted_temp_symlink_and_is_private() 
     assert_eq!(mode(dir.path()), 0o700);
     assert!(!tmp.exists(), "the temp name is gone after the rename");
 }
+
+#[test]
+fn default_cloud_relay_url_matches_waylode_and_accepts_legacy_fallback() {
+    use super::config::{DEFAULT_CLOUD_RELAY_URL, LEGACY_CLOUD_RELAY_URL};
+
+    assert_eq!(DEFAULT_CLOUD_RELAY_URL, "wss://relay.waylode.dev");
+    assert_eq!(LEGACY_CLOUD_RELAY_URL, "wss://relay.gitpulse.dev");
+
+    let default_cfg = RemoteControlConfig {
+        tier: Tier::Team,
+        remote_control_enabled: true,
+        relay_url: None,
+        ..Default::default()
+    };
+    let eff_default = evaluate_relay_gate(&default_cfg, None, 1_700_000_000)
+        .expect("default relay config should succeed");
+    assert_eq!(eff_default.relay_url, DEFAULT_CLOUD_RELAY_URL);
+
+    let legacy_cfg = RemoteControlConfig {
+        tier: Tier::Pro,
+        remote_control_enabled: true,
+        relay_url: Some(LEGACY_CLOUD_RELAY_URL.into()),
+        ..Default::default()
+    };
+    let eff_legacy = evaluate_relay_gate(&legacy_cfg, None, 1_700_000_000)
+        .expect("legacy relay_url fallback should be accepted on Pro tier");
+    assert_eq!(eff_legacy.relay_url, LEGACY_CLOUD_RELAY_URL);
+}
