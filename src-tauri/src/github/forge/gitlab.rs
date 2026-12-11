@@ -4,8 +4,9 @@
 //! with `GITLAB_TOKEN` / `GL_TOKEN` environment fallback. Zero proxy/relay coupling.
 
 use super::{
-    forge_http_request, lookup_forge_token, validate_https_api_base, ForgeIssue, ForgeKind,
-    ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgeRepoRef,
+    forge_http_request, lookup_forge_token, validate_https_api_base, ForgeCreatePrRequest,
+    ForgeIssue, ForgeKind, ForgeNoteReceipt, ForgePipelineRun, ForgePrRef, ForgeProvider,
+    ForgePullRequest, ForgeRepoRef, ForgeStackAdapter,
 };
 use crate::ipc_error::CommandError;
 use http::Method;
@@ -129,6 +130,139 @@ impl ForgeProvider for GitLabProvider {
     }
 }
 
+impl ForgeStackAdapter for GitLabProvider {
+    fn kind(&self) -> ForgeKind {
+        ForgeKind::GitLab
+    }
+
+    fn list_pull_requests(
+        &self,
+        repo: &ForgeRepoRef,
+        state: &str,
+    ) -> Result<Vec<ForgePrRef>, CommandError> {
+        let gl_state = match state.to_ascii_lowercase().as_str() {
+            "all" => "all",
+            "merged" => "merged",
+            "closed" => "closed",
+            _ => "opened",
+        };
+        let body = self.get_json(
+            repo,
+            &format!("merge_requests?state={gl_state}&per_page=100"),
+        )?;
+        parse_gitlab_mr_refs(&body)
+    }
+
+    fn get_pull_request(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u64,
+    ) -> Result<ForgePrRef, CommandError> {
+        let body = self.get_json(repo, &format!("merge_requests/{number}"))?;
+        parse_gitlab_mr_ref(&body)
+    }
+
+    fn create_pull_request(
+        &self,
+        repo: &ForgeRepoRef,
+        req: &ForgeCreatePrRequest,
+        gate: &dyn Fn(&[&str]) -> Result<(), CommandError>,
+    ) -> Result<ForgePrRef, CommandError> {
+        let title = if req.draft && !req.title.starts_with("Draft:") {
+            format!("Draft: {}", req.title.trim())
+        } else {
+            req.title.trim().to_string()
+        };
+        gate(&[
+            "gitlab-api",
+            "mr",
+            "create",
+            "--source",
+            &req.head_branch,
+            "--target",
+            &req.base_branch,
+        ])?;
+        let token = Self::auth_token(&repo.host).ok_or_else(|| {
+            CommandError::from(format!(
+                "Creating a GitLab merge request on {} requires a token in Keychain or GITLAB_TOKEN",
+                repo.host
+            ))
+        })?;
+        let url = Self::project_endpoint(repo, "merge_requests")?;
+        let payload = serde_json::json!({
+            "source_branch": req.head_branch,
+            "target_branch": req.base_branch,
+            "title": title,
+            "description": req.body,
+        });
+        let headers = [("PRIVATE-TOKEN", token.as_str(), true)];
+        let resp = forge_http_request(Method::POST, url, &headers, Some(&payload))?;
+        if !(200..300).contains(&resp.status) {
+            return Err(CommandError::from(format!(
+                "GitLab merge request creation failed with HTTP {}",
+                resp.status
+            )));
+        }
+        parse_gitlab_mr_ref(&resp.body)
+    }
+
+    fn retarget_pull_request(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u64,
+        new_base: &str,
+        gate: &dyn Fn(&[&str]) -> Result<(), CommandError>,
+    ) -> Result<ForgePrRef, CommandError> {
+        let num_str = number.to_string();
+        gate(&["gitlab-api", "mr", "edit", &num_str, "--target", new_base])?;
+        let token = Self::auth_token(&repo.host).ok_or_else(|| {
+            CommandError::from(format!(
+                "Retargeting a GitLab merge request on {} requires a token in Keychain or GITLAB_TOKEN",
+                repo.host
+            ))
+        })?;
+        let url = Self::project_endpoint(repo, &format!("merge_requests/{number}"))?;
+        let payload = serde_json::json!({ "target_branch": new_base });
+        let headers = [("PRIVATE-TOKEN", token.as_str(), true)];
+        let resp = forge_http_request(Method::PUT, url, &headers, Some(&payload))?;
+        if !(200..300).contains(&resp.status) {
+            return Err(CommandError::from(format!(
+                "GitLab merge request retarget failed with HTTP {}",
+                resp.status
+            )));
+        }
+        parse_gitlab_mr_ref(&resp.body)
+    }
+
+    fn edit_pull_request_body(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u64,
+        new_body: &str,
+        gate: &dyn Fn(&[&str]) -> Result<(), CommandError>,
+    ) -> Result<ForgePrRef, CommandError> {
+        let num_str = number.to_string();
+        gate(&["gitlab-api", "mr", "edit", &num_str, "--description"])?;
+        let token = Self::auth_token(&repo.host).ok_or_else(|| {
+            CommandError::from(format!(
+                "Editing a GitLab merge request on {} requires a token in Keychain or GITLAB_TOKEN",
+                repo.host
+            ))
+        })?;
+        let url = Self::project_endpoint(repo, &format!("merge_requests/{number}"))?;
+        let payload = serde_json::json!({ "description": new_body });
+        let headers = [("PRIVATE-TOKEN", token.as_str(), true)];
+        let resp = forge_http_request(Method::PUT, url, &headers, Some(&payload))?;
+        if !(200..300).contains(&resp.status) {
+            return Err(CommandError::from(format!(
+                "GitLab merge request edit failed with HTTP {}",
+                resp.status
+            )));
+        }
+        parse_gitlab_mr_ref(&resp.body)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct GitLabUser {
     #[serde(default)]
@@ -140,6 +274,8 @@ struct GitLabMrRaw {
     iid: u64,
     #[serde(default)]
     title: String,
+    #[serde(default)]
+    description: Option<String>,
     #[serde(default)]
     state: String,
     #[serde(default)]
@@ -222,6 +358,30 @@ pub fn parse_gitlab_mrs(bytes: &[u8]) -> Result<Vec<ForgePullRequest>, CommandEr
             author: mr.author.map(|u| u.username).unwrap_or_default(),
         })
         .collect())
+}
+
+pub fn parse_gitlab_mr_ref(bytes: &[u8]) -> Result<ForgePrRef, CommandError> {
+    let mr: GitLabMrRaw = serde_json::from_slice(bytes)
+        .map_err(|e| CommandError::from(format!("Invalid GitLab MR JSON: {e}")))?;
+    Ok(gitlab_raw_to_ref(mr))
+}
+
+pub fn parse_gitlab_mr_refs(bytes: &[u8]) -> Result<Vec<ForgePrRef>, CommandError> {
+    let raw: Vec<GitLabMrRaw> = serde_json::from_slice(bytes)
+        .map_err(|e| CommandError::from(format!("Invalid GitLab MR JSON: {e}")))?;
+    Ok(raw.into_iter().map(gitlab_raw_to_ref).collect())
+}
+
+fn gitlab_raw_to_ref(mr: GitLabMrRaw) -> ForgePrRef {
+    ForgePrRef {
+        number: mr.iid,
+        url: mr.web_url,
+        title: mr.title,
+        head_ref: mr.source_branch,
+        base_ref: mr.target_branch,
+        body: mr.description.unwrap_or_default(),
+        state: normalize_gitlab_mr_state(&mr.state),
+    }
 }
 
 pub fn parse_gitlab_pipelines(bytes: &[u8]) -> Result<Vec<ForgePipelineRun>, CommandError> {
@@ -381,5 +541,14 @@ mod tests {
         let note = parse_gitlab_note(br#"{"id": 555, "body": "LGTM"}"#).unwrap();
         assert_eq!(note.id, "555");
         assert_eq!(note.body, "LGTM");
+
+        let mr_ref = parse_gitlab_mr_ref(
+            br#"{"iid": 43, "title": "feat: stack step 2", "description": "User notes", "state": "opened", "source_branch": "feat/b2", "target_branch": "feat/b1", "web_url": "https://gitlab.com/acme/app/-/merge_requests/43"}"#,
+        )
+        .unwrap();
+        assert_eq!(mr_ref.number, 43);
+        assert_eq!(mr_ref.body, "User notes");
+        assert_eq!(mr_ref.base_ref, "feat/b1");
+        assert_eq!(mr_ref.state, "OPEN");
     }
 }

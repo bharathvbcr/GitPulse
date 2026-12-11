@@ -208,6 +208,224 @@ pub trait ForgeProvider: Send + Sync {
     ) -> Result<ForgeNoteReceipt, CommandError>;
 }
 
+/// Request payload to open a pull request / merge request during stack sync.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgeCreatePrRequest {
+    pub title: String,
+    pub body: String,
+    pub head_branch: String,
+    pub base_branch: String,
+    pub draft: bool,
+}
+
+/// Unified pull request / merge request record used by the stack sync engine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgePrRef {
+    pub number: u64,
+    pub url: String,
+    pub title: String,
+    pub head_ref: String,
+    pub base_ref: String,
+    pub body: String,
+    pub state: String,
+}
+
+/// Unified stack-sync forge interface across GitHub, GitLab, and Bitbucket.
+///
+/// Every mutating method takes a `gate` callback so the caller can pass each
+/// command argv through `guard` and fold all verdicts with `VerdictFold`.
+pub trait ForgeStackAdapter: Send + Sync {
+    fn kind(&self) -> ForgeKind;
+
+    fn list_pull_requests(
+        &self,
+        repo: &ForgeRepoRef,
+        state: &str,
+    ) -> Result<Vec<ForgePrRef>, CommandError>;
+
+    fn get_pull_request(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u64,
+    ) -> Result<ForgePrRef, CommandError>;
+
+    fn create_pull_request(
+        &self,
+        repo: &ForgeRepoRef,
+        req: &ForgeCreatePrRequest,
+        gate: &dyn Fn(&[&str]) -> Result<(), CommandError>,
+    ) -> Result<ForgePrRef, CommandError>;
+
+    fn retarget_pull_request(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u64,
+        new_base: &str,
+        gate: &dyn Fn(&[&str]) -> Result<(), CommandError>,
+    ) -> Result<ForgePrRef, CommandError>;
+
+    fn edit_pull_request_body(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u64,
+        new_body: &str,
+        gate: &dyn Fn(&[&str]) -> Result<(), CommandError>,
+    ) -> Result<ForgePrRef, CommandError>;
+}
+
+/// Concrete [`ForgeStackAdapter`] backed by the `gh` CLI and [`crate::github::PrAction`].
+pub struct GitHubStackAdapter {
+    repo_path: String,
+}
+
+impl GitHubStackAdapter {
+    pub fn new(repo_path: impl Into<String>) -> Self {
+        Self {
+            repo_path: repo_path.into(),
+        }
+    }
+
+    fn gh_remote(repo: &ForgeRepoRef) -> crate::github::GitHubRepoRef {
+        crate::github::GitHubRepoRef {
+            host: repo.host.clone(),
+            owner: repo.owner.clone(),
+            name: repo.name.clone(),
+        }
+    }
+}
+
+impl ForgeStackAdapter for GitHubStackAdapter {
+    fn kind(&self) -> ForgeKind {
+        ForgeKind::GitHub
+    }
+
+    fn list_pull_requests(
+        &self,
+        repo: &ForgeRepoRef,
+        state: &str,
+    ) -> Result<Vec<ForgePrRef>, CommandError> {
+        let gh_remote = Self::gh_remote(repo);
+        crate::github::list_pull_requests_for_stack(&self.repo_path, &gh_remote, state)
+    }
+
+    fn get_pull_request(
+        &self,
+        _repo: &ForgeRepoRef,
+        number: u64,
+    ) -> Result<ForgePrRef, CommandError> {
+        let detail = crate::github::view_pull_request(&self.repo_path, number)?;
+        Ok(ForgePrRef {
+            number: detail.number,
+            url: detail.url,
+            title: detail.title,
+            head_ref: detail.head_ref,
+            base_ref: detail.base_ref,
+            body: detail.body,
+            state: detail.state.to_ascii_uppercase(),
+        })
+    }
+
+    fn create_pull_request(
+        &self,
+        repo: &ForgeRepoRef,
+        req: &ForgeCreatePrRequest,
+        gate: &dyn Fn(&[&str]) -> Result<(), CommandError>,
+    ) -> Result<ForgePrRef, CommandError> {
+        let gh_remote = Self::gh_remote(repo);
+        let action = crate::github::PrAction::Create {
+            title: req.title.clone(),
+            body: req.body.clone(),
+            base: req.base_branch.clone(),
+            draft: req.draft,
+        };
+        let argv = crate::github::pr_action_argv(&gh_remote, &action, Some(&req.head_branch))?;
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        gate(&refs)?;
+        let output = crate::github::run_pr_action(&self.repo_path, &argv)?;
+        let (number, url) = crate::github::parse_created_pr_url(&output).ok_or_else(|| {
+            CommandError::from(format!(
+                "Could not parse created GitHub PR URL from gh output: {output}"
+            ))
+        })?;
+        Ok(ForgePrRef {
+            number,
+            url,
+            title: req.title.clone(),
+            head_ref: req.head_branch.clone(),
+            base_ref: req.base_branch.clone(),
+            body: req.body.clone(),
+            state: "OPEN".to_string(),
+        })
+    }
+
+    fn retarget_pull_request(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u64,
+        new_base: &str,
+        gate: &dyn Fn(&[&str]) -> Result<(), CommandError>,
+    ) -> Result<ForgePrRef, CommandError> {
+        let gh_remote = Self::gh_remote(repo);
+        let action = crate::github::PrAction::Edit {
+            number,
+            title: None,
+            body: None,
+            base: Some(new_base.to_string()),
+        };
+        let argv = crate::github::pr_action_argv(&gh_remote, &action, None)?;
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        gate(&refs)?;
+        let _ = crate::github::run_pr_action(&self.repo_path, &argv)?;
+        Ok(ForgePrRef {
+            number,
+            url: format!("{}/pull/{number}", repo.html_url()),
+            title: String::new(),
+            head_ref: String::new(),
+            base_ref: new_base.to_string(),
+            body: String::new(),
+            state: "OPEN".to_string(),
+        })
+    }
+
+    fn edit_pull_request_body(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u64,
+        new_body: &str,
+        gate: &dyn Fn(&[&str]) -> Result<(), CommandError>,
+    ) -> Result<ForgePrRef, CommandError> {
+        let gh_remote = Self::gh_remote(repo);
+        let action = crate::github::PrAction::Edit {
+            number,
+            title: None,
+            body: Some(new_body.to_string()),
+            base: None,
+        };
+        let argv = crate::github::pr_action_argv(&gh_remote, &action, None)?;
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        gate(&refs)?;
+        let _ = crate::github::run_pr_action(&self.repo_path, &argv)?;
+        Ok(ForgePrRef {
+            number,
+            url: format!("{}/pull/{number}", repo.html_url()),
+            title: String::new(),
+            head_ref: String::new(),
+            base_ref: String::new(),
+            body: new_body.to_string(),
+            state: "OPEN".to_string(),
+        })
+    }
+}
+
+/// Constructs the concrete [`ForgeStackAdapter`] for a discovered [`ForgeRepoRef`].
+pub fn stack_adapter_for(repo_path: &str, repo: &ForgeRepoRef) -> Box<dyn ForgeStackAdapter> {
+    match repo.kind {
+        ForgeKind::GitHub => Box::new(GitHubStackAdapter::new(repo_path)),
+        ForgeKind::GitLab => Box::new(gitlab::GitLabProvider::new()),
+        ForgeKind::Bitbucket => Box::new(bitbucket::BitbucketProvider::new()),
+    }
+}
+
 /// Classifies a hostname into a [`ForgeKind`], supporting GitHub, GitLab (including
 /// `gitlab.*` and explicitly configured self-hosted GitLab domains), and Bitbucket.
 pub fn classify_forge_host(host: &str, self_hosted_gitlab_hosts: &[String]) -> Option<ForgeKind> {

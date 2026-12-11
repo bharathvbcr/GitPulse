@@ -13,8 +13,8 @@
  *   (c) a shared field whose normalized wire type or backend-required
  *       presence no longer agrees.
  *
- * SCOPE: see CONTRACTS below for exactly what is checked — 178 contracts over
- * 460 structs, spanning both wire surfaces: command returns and event payloads.
+ * SCOPE: see CONTRACTS below for exactly what is checked — 179 contracts over
+ * 468 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -184,6 +184,7 @@ export const CONTRACTS = Object.freeze([
   { label: "graph", rustPath: rust("commands", "commit_graph.rs"), tsPath: ts("stores", "graphStore.ts"), structs: ["CommitGraphPayload"] },
   { label: "refs", rustPath: rust("graph", "refs.rs"), tsPath: ts("stores", "graphStore.ts"), structs: ["RefDecoration"] },
   { label: "stack", rustPath: rust("stack", "stack_tree.rs"), tsPath: ts("stack", "types.ts"), structs: ["StackHierarchyPayload", "StackedBranchNode", "BranchAncestryChain"] },
+  { label: "stack-sync", rustPath: rust("engine", "stack_sync.rs"), tsPath: ts("stack", "types.ts"), structs: ["StackSyncStep", "StackSyncBranchItem", "StackSyncReceipt", "StackSyncJournalSummary", "StackSyncPlanOptions", "StackSyncPlan", "StackSyncExecutionResult", "StackSyncProgressEvent"] },
   { label: "status", rustPath: rust("engine", "git_reader.rs"), tsPath: ts("repos", "storeTypes.ts"), structs: ["FileStatus", "BranchStatsReport", "DiffPayload"] },
   { label: "file-content", rustPath: rust("engine", "git_reader.rs"), tsPath: ts("files", "types.ts"), structs: ["BlameLine", "FileBlob"] },
   { label: "folder-browse", rustPath: rust("engine", "folder_browse.rs"), tsPath: ts("files", "explorerFolder.ts"), structs: ["ResolvedPathTarget", "FolderFileListing"] },

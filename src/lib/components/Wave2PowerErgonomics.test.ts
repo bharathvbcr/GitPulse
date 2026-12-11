@@ -51,14 +51,18 @@ describe("Wave-2 Power Ergonomics UI wiring", () => {
     expect(read("PolicyActivity.svelte")).toContain('data-testid="policy-grant-modal"');
   });
 
-  it("renders Submit / Sync Stack button and preview wiring in CodeStackViewer", () => {
+  it("renders Submit / Sync Stack button and StackSyncInspector drawer wiring in CodeStackViewer", () => {
     const { body } = render(CodeStackViewer);
     expect(body).toContain('data-testid="stack-submit-sync-btn"');
-    const src = read("CodeStackViewer.svelte");
-    expect(src).toContain('data-testid="stack-submit-preview"');
-    expect(src).toContain('data-testid="stack-submit-execute-btn"');
-    expect(src).toContain("planStackPrChain");
-    expect(src).toContain("buildStackNavigationTable");
+    const viewerSrc = read("CodeStackViewer.svelte");
+    expect(viewerSrc).toContain("StackSyncInspector");
+    const inspectorSrc = read("StackSyncInspector.svelte");
+    expect(inspectorSrc).toContain('data-testid="stack-submit-preview"');
+    expect(inspectorSrc).toContain('data-testid="stack-submit-execute-btn"');
+    expect(inspectorSrc).toContain('data-testid="stack-sync-resume-banner"');
+    expect(inspectorSrc).toContain("cmd_stack_plan_sync");
+    expect(inspectorSrc).toContain("cmd_stack_execute_sync");
+    expect(inspectorSrc).toContain("cmd_stack_resume_sync");
   });
 
   it("wires Split Recipes, Broadcast Input warning banner, and raised agent scrollback cap", () => {
