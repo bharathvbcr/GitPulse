@@ -1037,11 +1037,13 @@ pub fn save_policy(config_dir: &Path, policy: &IsolationPolicy) -> Result<(), St
 /// Loads `IsolationPolicy` from `<config_dir>/isolation-policy.json`, returning `Default` if absent.
 pub fn load_policy(config_dir: &Path) -> Result<IsolationPolicy, String> {
     let target = config_dir.join("isolation-policy.json");
-    if !target.exists() {
-        return Ok(IsolationPolicy::default());
-    }
-    let raw = std::fs::read_to_string(&target)
-        .map_err(|e| format!("failed to read isolation policy: {e}"))?;
+    let raw = match std::fs::read_to_string(&target) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(IsolationPolicy::default());
+        }
+        Err(e) => return Err(format!("failed to read isolation policy: {e}")),
+    };
     serde_json::from_str(&raw).map_err(|e| format!("failed to parse isolation policy: {e}"))
 }
 

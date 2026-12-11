@@ -353,6 +353,36 @@ fn allow_write_conflicts_with_deny_list(writable: &str, deny_list: &[String]) ->
     })
 }
 
+fn canonical_policy_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let expanded = expand_tilde_path(trimmed).unwrap_or_else(|| PathBuf::from(trimmed));
+    let canon = crate::isolation::os_sandbox::canonicalize_for_sandbox(&expanded);
+    let norm = normalize_policy_path(&canon.to_string_lossy());
+    if norm.is_empty() {
+        None
+    } else {
+        Some(norm)
+    }
+}
+
+/// Normalizes an OS-sandbox `IsolationSpawnSpec`'s `repo_root` and `allow_write`
+/// paths to their canonical resolved targets bound to the server-resolved `repo`.
+pub(crate) fn canonicalize_os_sandbox_spec_paths(
+    spec: &mut IsolationSpawnSpec,
+    resolved_repo: &Path,
+) {
+    let repo_canon = crate::isolation::os_sandbox::canonicalize_for_sandbox(resolved_repo);
+    spec.repo_root = Some(repo_canon.to_string_lossy().into_owned());
+    spec.allow_write = spec
+        .allow_write
+        .iter()
+        .filter_map(|raw| canonical_policy_path(raw))
+        .collect();
+}
+
 /// Validates a `SpawnRequest`'s optional [`IsolationSpawnSpec`] against the
 /// enforced isolation policy and any verified [`EnterprisePostureFloor`].
 ///
@@ -377,18 +407,35 @@ pub fn validate_spawn_isolation_against_policy(
         ));
     }
 
-    if required_posture != IsolationPosture::Native {
+    let floor_requires_restrictions = enforced
+        .floor
+        .as_ref()
+        .is_some_and(|f| !f.mandatory_deny_read.is_empty() || !f.allowed_domains_cap.is_empty());
+    let requires_containment =
+        required_posture != IsolationPosture::Native || floor_requires_restrictions;
+
+    if requires_containment {
         let Some(spec) = spec else {
-            return Err(format!(
-                "Isolation policy requires '{}' posture, but spawn request omitted isolation spec",
-                required_posture.as_str()
-            ));
+            return Err(if required_posture != IsolationPosture::Native {
+                format!(
+                    "Isolation policy requires '{}' posture, but spawn request omitted isolation spec",
+                    required_posture.as_str()
+                )
+            } else {
+                "Enterprise posture floor requires mandatory restrictions, but spawn request omitted isolation spec"
+                    .to_owned()
+            });
         };
         if spec.owner == SandboxOwner::None {
-            return Err(format!(
-                "Isolation policy requires '{}' posture, but spawn request specified sandbox owner 'none'",
-                required_posture.as_str()
-            ));
+            return Err(if required_posture != IsolationPosture::Native {
+                format!(
+                    "Isolation policy requires '{}' posture, but spawn request specified sandbox owner 'none'",
+                    required_posture.as_str()
+                )
+            } else {
+                "Enterprise posture floor requires mandatory restrictions, but spawn request specified sandbox owner 'none'"
+                    .to_owned()
+            });
         }
         match spec.posture {
             IsolationPosture::Container if !spec.owner.is_container() => {
@@ -405,16 +452,29 @@ pub fn validate_spawn_isolation_against_policy(
                     spec.owner.as_str()
                 ));
             }
+            IsolationPosture::Native
+                if !(spec.owner.is_waylode_os_sandbox()
+                    || spec.owner.is_provider_owned()
+                    || spec.owner.is_container()) =>
+            {
+                return Err(format!(
+                    "Enterprise posture floor requires an enforcing sandbox owner, got '{}'",
+                    spec.owner.as_str()
+                ));
+            }
             _ => {}
         }
-        if spec.owner.is_provider_owned()
-            && !crate::isolation::provider_sandbox::owner_matches_program(spec.owner, program)
-        {
-            return Err(format!(
-                "Isolation policy rejected sandbox owner '{}' for program '{}'",
-                spec.owner.as_str(),
-                program.unwrap_or("<default shell>")
-            ));
+        if spec.owner.is_provider_owned() {
+            if !crate::isolation::provider_sandbox::owner_matches_program(
+                spec.owner, program, repo_root,
+            ) {
+                return Err(format!(
+                    "Isolation policy rejected sandbox owner '{}' for program '{}'",
+                    spec.owner.as_str(),
+                    program.unwrap_or("<default shell>")
+                ));
+            }
+            crate::isolation::provider_sandbox::validate_provider_sandbox_args(spec.owner, args)?;
         }
         if let Some(raw_args) = args {
             crate::isolation::provider_sandbox::reject_bypass_args(raw_args)?;
@@ -434,6 +494,40 @@ pub fn validate_spawn_isolation_against_policy(
             }
         }
     }
+
+    // ProviderCodex and ProviderAgy do not enforce deny_read, deny_write, or egress
+    // restrictions; reject spoofed or incompatible claims under active containment.
+    if requires_containment
+        && matches!(
+            spec.owner,
+            SandboxOwner::ProviderCodex | SandboxOwner::ProviderAgy
+        )
+    {
+        if !required_deny_read.is_empty() {
+            return Err(format!(
+                "Isolation policy rejected sandbox owner '{}': provider sandbox cannot enforce required deny_read rules",
+                spec.owner.as_str()
+            ));
+        }
+        if !enforced.policy.deny_write.is_empty() {
+            return Err(format!(
+                "Isolation policy rejected sandbox owner '{}': provider sandbox cannot enforce required deny_write rules",
+                spec.owner.as_str()
+            ));
+        }
+        if enforced.policy.egress.mode != EgressMode::Open
+            || enforced
+                .floor
+                .as_ref()
+                .is_some_and(|f| !f.allowed_domains_cap.is_empty())
+        {
+            return Err(format!(
+                "Isolation policy rejected sandbox owner '{}': provider sandbox cannot enforce restricted egress",
+                spec.owner.as_str()
+            ));
+        }
+    }
+
     for req_path in &required_deny_read {
         if !deny_list_covers(&spec.deny_read, req_path) {
             return Err(format!(
@@ -495,17 +589,69 @@ pub fn validate_spawn_isolation_against_policy(
         }
     }
 
-    // 4. Verify allow_write does not traverse via '..', does not conflict with deny_read,
-    //    and (under non-Native posture) stays within repo_root and enforced writable_roots.
-    let mut allowed_write_roots: Vec<String> = Vec::new();
+    // 4. Bind spec.repo_root to the resolved repository so callers cannot widen OS sandbox mounts.
+    let mut allowed_repo_canons: Vec<String> = Vec::new();
     if let Some(repo) = repo_root {
-        allowed_write_roots.extend(policy_path_variants(&repo.to_string_lossy(), true));
+        if let Some(c) = canonical_policy_path(&repo.to_string_lossy()) {
+            allowed_repo_canons.push(c);
+        }
         if let Some(toplevel) = resolve_git_toplevel(repo) {
-            allowed_write_roots.extend(policy_path_variants(&toplevel.to_string_lossy(), true));
+            if let Some(c) = canonical_policy_path(&toplevel.to_string_lossy()) {
+                if !allowed_repo_canons.contains(&c) {
+                    allowed_repo_canons.push(c);
+                }
+            }
         }
     }
+    if let Some(raw_spec_repo) = &spec.repo_root {
+        let trimmed = raw_spec_repo.trim();
+        if trimmed.is_empty() {
+            return Err("Isolation policy rejected spawn spec: empty repo_root".to_owned());
+        }
+        if Path::new(trimmed)
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err(format!(
+                "Isolation policy rejected spawn spec: repo_root '{trimmed}' cannot contain '..'"
+            ));
+        }
+        if allow_write_conflicts_with_deny_list(trimmed, &required_deny_read) {
+            return Err(format!(
+                "Isolation policy rejected spawn spec: repo_root '{trimmed}' conflicts with deny_read"
+            ));
+        }
+        if requires_containment && !allowed_repo_canons.is_empty() {
+            let Some(spec_repo_canon) = canonical_policy_path(trimmed) else {
+                return Err(format!(
+                    "Isolation policy rejected spawn spec: invalid repo_root '{trimmed}'"
+                ));
+            };
+            let spec_toplevel_canon = resolve_git_toplevel(Path::new(&spec_repo_canon))
+                .and_then(|t| canonical_policy_path(&t.to_string_lossy()))
+                .unwrap_or_else(|| spec_repo_canon.clone());
+            let matches_resolved = allowed_repo_canons.iter().any(|r| r == &spec_repo_canon)
+                && allowed_repo_canons
+                    .iter()
+                    .any(|r| r == &spec_toplevel_canon);
+            if !matches_resolved {
+                return Err(format!(
+                    "Isolation policy rejected spawn spec: repo_root '{trimmed}' does not match resolved repository"
+                ));
+            }
+        }
+    }
+
+    // 5. Verify allow_write does not traverse via '..', does not conflict with deny_read,
+    //    and (under active containment) its resolved canonical target stays within
+    //    repo_root and enforced writable_roots (preventing symlink escapes).
+    let mut allowed_write_roots_canon: Vec<String> = allowed_repo_canons;
     for root in &enforced.policy.writable_roots {
-        allowed_write_roots.extend(policy_path_variants(root, true));
+        if let Some(c) = canonical_policy_path(root) {
+            if !allowed_write_roots_canon.contains(&c) {
+                allowed_write_roots_canon.push(c);
+            }
+        }
     }
 
     for raw_write in &spec.allow_write {
@@ -521,21 +667,25 @@ pub fn validate_spawn_isolation_against_policy(
                 "Isolation policy rejected spawn spec: allow_write path '{trimmed}' cannot contain '..'"
             ));
         }
-        if allow_write_conflicts_with_deny_list(trimmed, &required_deny_read) {
+        let Some(resolved_write) = canonical_policy_path(trimmed) else {
+            return Err(format!(
+                "Isolation policy rejected spawn spec: invalid allow_write path '{trimmed}'"
+            ));
+        };
+        if allow_write_conflicts_with_deny_list(trimmed, &required_deny_read)
+            || allow_write_conflicts_with_deny_list(&resolved_write, &required_deny_read)
+        {
             return Err(format!(
                 "Isolation policy rejected spawn spec: allow_write path '{trimmed}' conflicts with deny_read"
             ));
         }
-        if required_posture != IsolationPosture::Native {
-            let w_variants = policy_path_variants(trimmed, true);
-            let permitted = w_variants.iter().any(|w_v| {
-                allowed_write_roots
-                    .iter()
-                    .any(|allowed_v| is_same_or_subpath(w_v, allowed_v))
-            });
+        if requires_containment {
+            let permitted = allowed_write_roots_canon
+                .iter()
+                .any(|allowed_v| is_same_or_subpath(&resolved_write, allowed_v));
             if !permitted {
                 return Err(format!(
-                    "Isolation policy rejected spawn spec: allow_write path '{trimmed}' is outside repository and policy writable_roots"
+                    "Isolation policy rejected spawn spec: allow_write path '{trimmed}' resolves outside repository and policy writable_roots"
                 ));
             }
         }
@@ -687,13 +837,81 @@ mod tests {
         )
         .is_err());
 
-        // Matching program 'codex' passes under default Contained (open egress, no deny_read).
+        // Matching program '/usr/local/bin/codex' without '--sandbox' is rejected.
         assert!(validate_spawn_isolation_against_policy(
             Some(&spoofed),
             &contained_enforced,
             Some(repo),
             Some("/usr/local/bin/codex"),
             None,
+        )
+        .is_err());
+
+        // Matching program '/usr/local/bin/codex' with '--sandbox workspace-write' passes
+        // under default Contained (open egress, no deny_read).
+        let codex_args = vec!["--sandbox".to_owned(), "workspace-write".to_owned()];
+        assert!(validate_spawn_isolation_against_policy(
+            Some(&spoofed),
+            &contained_enforced,
+            Some(repo),
+            Some("/usr/local/bin/codex"),
+            Some(&codex_args),
+        )
+        .is_ok());
+
+        // Untrusted path '/tmp/codex' with matching basename must be rejected.
+        assert!(validate_spawn_isolation_against_policy(
+            Some(&spoofed),
+            &contained_enforced,
+            Some(repo),
+            Some("/tmp/codex"),
+            Some(&codex_args),
+        )
+        .is_err());
+
+        // ProviderCodex cannot satisfy a policy that requires deny_read or restricted egress.
+        let strict_contained = enforced_from(
+            IsolationPolicy {
+                posture: IsolationPosture::Contained,
+                deny_read: vec!["/etc/secret".into()],
+                ..Default::default()
+            },
+            None,
+        );
+        let mut fake_strict_codex = spoofed.clone();
+        fake_strict_codex.deny_read = vec!["/etc/secret".into()];
+        assert!(validate_spawn_isolation_against_policy(
+            Some(&fake_strict_codex),
+            &strict_contained,
+            Some(repo),
+            Some("/usr/local/bin/codex"),
+            Some(&codex_args),
+        )
+        .is_err());
+
+        // ProviderClaude requires '--settings' JSON with sandbox.enabled and failIfUnavailable.
+        let mut claude_spec = base_contained_spec(repo);
+        claude_spec.owner = SandboxOwner::ProviderClaude;
+        claude_spec.egress = EgressPolicy::default();
+        claude_spec.deny_read = vec!["/etc/secret".into()];
+        assert!(validate_spawn_isolation_against_policy(
+            Some(&claude_spec),
+            &strict_contained,
+            Some(repo),
+            Some("/usr/local/bin/claude"),
+            None,
+        )
+        .is_err());
+        let claude_args = vec![
+            "--settings".to_owned(),
+            r#"{"sandbox":{"enabled":true,"failIfUnavailable":true}}"#.to_owned(),
+        ];
+        assert!(validate_spawn_isolation_against_policy(
+            Some(&claude_spec),
+            &strict_contained,
+            Some(repo),
+            Some("/usr/local/bin/claude"),
+            Some(&claude_args),
         )
         .is_ok());
 
@@ -849,6 +1067,74 @@ mod tests {
         traversal_write.allow_write = vec!["/tmp/test-repo/../outside".into()];
         assert!(validate_spawn_isolation_against_policy(
             Some(&traversal_write),
+            &enforced,
+            Some(repo),
+            Some("/bin/sh"),
+            None,
+        )
+        .is_err());
+
+        // Forged spec.repo_root outside the resolved repository is rejected.
+        let mut forged_repo = compliant.clone();
+        forged_repo.repo_root = Some("/etc".into());
+        assert!(validate_spawn_isolation_against_policy(
+            Some(&forged_repo),
+            &enforced,
+            Some(repo),
+            Some("/bin/sh"),
+            None,
+        )
+        .is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_allow_write_escaping_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let escape_link = repo.join("escape");
+        std::os::unix::fs::symlink(&outside, &escape_link).unwrap();
+
+        let enforced = enforced_from(
+            IsolationPolicy {
+                posture: IsolationPosture::Contained,
+                ..Default::default()
+            },
+            None,
+        );
+        let mut spec = base_contained_spec(&repo);
+        spec.deny_read.clear();
+        spec.egress = EgressPolicy::default();
+        spec.allow_write = vec![escape_link.to_string_lossy().into_owned()];
+        let err = validate_spawn_isolation_against_policy(
+            Some(&spec),
+            &enforced,
+            Some(&repo),
+            Some("/bin/sh"),
+            None,
+        )
+        .expect_err("symlink pointing outside repository must be rejected");
+        assert!(
+            err.contains("resolves outside repository"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn native_posture_floor_with_mandatory_restrictions_requires_isolation_spec() {
+        let repo = Path::new("/tmp/test-repo");
+        let floor = EnterprisePostureFloor {
+            min_posture: IsolationPosture::Native,
+            mandatory_deny_read: vec!["~/.corp-keys".into()],
+            allowed_domains_cap: Vec::new(),
+            allow_break_glass_devcontainer: false,
+        };
+        let enforced = enforced_from(IsolationPolicy::default(), Some(floor));
+        assert!(validate_spawn_isolation_against_policy(
+            None,
             &enforced,
             Some(repo),
             Some("/bin/sh"),

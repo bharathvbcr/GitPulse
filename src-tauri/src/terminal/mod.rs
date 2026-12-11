@@ -5198,6 +5198,10 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             // ONLY Waylode-owned OS sandbox targets (`grok` / raw shells) wrap here;
             // provider-owned sandboxes (`codex`, `claude`, `agy`) never double-sandbox.
             let mut effective_spec = spec.clone();
+            crate::isolation::effective::canonicalize_os_sandbox_spec_paths(
+                &mut effective_spec,
+                &repo,
+            );
             let mut proxy_url_override: Option<String> = None;
             if effective_spec.starts_egress_proxy() {
                 let secrets = collect_proxy_secrets(&effective_spec.egress, env.as_ref());
