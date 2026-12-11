@@ -78,12 +78,11 @@ use sha2::{Digest, Sha256};
 #[cfg(target_os = "macos")]
 use crate::engine::git_cli::find_git_root;
 use crate::engine::git_cli::{
-    git_captured, git_captured_with_stdin, git_text_capped, git_with_index, resolve_git_common_dir,
-    validate_repo, validate_repo_git_safe,
+    git_captured, resolve_git_common_dir, validate_repo, validate_repo_git_safe,
 };
 use crate::engine::git_writer::{
-    absent_oid_for_len, is_full_oid, repo_mutation_lock, validate_oid, validate_ref_name,
-    GitWriter, MAX_OPS, MAX_REFERENCE_NAME_LENGTH, OP_EXPIRY_SECS, SNAPSHOT_IDENTITY_ARGS,
+    repo_mutation_lock, validate_oid, validate_ref_name, GitWriter, MAX_OPS,
+    MAX_REFERENCE_NAME_LENGTH, OP_EXPIRY_SECS,
 };
 use crate::engine::process::BoundedRun;
 
@@ -110,8 +109,6 @@ pub const MAX_LABEL_CHARS: usize = 200;
 pub const MAX_LIST_LIMIT: usize = 50;
 /// Bytes of patch one diff call returns.
 pub const MAX_DIFF_BYTES: usize = 256 * 1024;
-/// Bytes of `--numstat` read per listed checkpoint.
-const MAX_STAT_BYTES: usize = 256 * 1024;
 const MAX_SESSION_CHARS: usize = 96;
 const KEY_HEX_CHARS: usize = 16;
 const STAMP_DIGITS: usize = 16;
@@ -214,52 +211,6 @@ impl Omissions {
     /// True when the checkpoint holds less than the whole worktree.
     pub fn is_partial(&self) -> bool {
         self.untracked_omitted() > 0 || self.wholesale.is_some()
-    }
-
-    fn trailer(&self) -> String {
-        format!(
-            "found={} admitted={} env={} flagged={} unreadable={} toolarge={} nested={} state={} wholesale={} cap_files={} cap_bytes={} found_bytes={}",
-            self.untracked_found,
-            self.untracked_admitted,
-            self.env_files,
-            self.secret_flagged,
-            self.unreadable_or_special,
-            self.too_large,
-            self.nested_repos,
-            self.tool_state,
-            self.wholesale.as_deref().unwrap_or("-"),
-            self.cap_files,
-            self.cap_bytes,
-            self.found_bytes,
-        )
-    }
-
-    fn from_trailer(value: &str) -> Self {
-        let mut out = Omissions::default();
-        for token in value.split_whitespace() {
-            let Some((key, val)) = token.split_once('=') else {
-                continue;
-            };
-            let number = || val.parse::<u64>().unwrap_or(0);
-            match key {
-                "found" => out.untracked_found = number() as usize,
-                "admitted" => out.untracked_admitted = number() as usize,
-                "env" => out.env_files = number() as usize,
-                "flagged" => out.secret_flagged = number() as usize,
-                "unreadable" => out.unreadable_or_special = number() as usize,
-                "toolarge" => out.too_large = number() as usize,
-                "nested" => out.nested_repos = number() as usize,
-                "state" => out.tool_state = number() as usize,
-                "wholesale" if val != "-" && !val.is_empty() => {
-                    out.wholesale = Some(val.chars().take(40).collect());
-                }
-                "cap_files" => out.cap_files = number() as usize,
-                "cap_bytes" => out.cap_bytes = number(),
-                "found_bytes" => out.found_bytes = number(),
-                _ => {}
-            }
-        }
-        out
     }
 }
 
@@ -427,10 +378,12 @@ impl Drop for CaptureGuard {
 
 /// A private index file, removed (with its lock sibling) however the capture
 /// ends: normal return, early error, or a panic unwinding through it.
+#[cfg(test)]
 struct TempIndex {
     path: PathBuf,
 }
 
+#[cfg(test)]
 impl TempIndex {
     fn create(dir: Option<&Path>) -> Result<Self, String> {
         let dir = match dir {
@@ -499,6 +452,7 @@ impl TempIndex {
     }
 }
 
+#[cfg(test)]
 impl Drop for TempIndex {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
@@ -512,21 +466,6 @@ impl Drop for TempIndex {
 fn default_index_dir() -> PathBuf {
     // A test must not write into the developer's real cache directory.
     std::env::temp_dir().join("gitpulse-turn-checkpoint-tests")
-}
-
-#[cfg(not(test))]
-fn default_index_dir() -> PathBuf {
-    let base = crate::tool_config::default_cache_dir().unwrap_or_else(std::env::temp_dir);
-    let dir = base.join("turn-checkpoints");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        let _ = std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&dir);
-    }
-    dir
 }
 
 // ── keys, stamps, refs ────────────────────────────────────────────────────────
@@ -571,6 +510,44 @@ fn ref_for(key: &str, stamp: &str) -> String {
     format!("{TURN_REF_PREFIX}{key}/{stamp}")
 }
 
+const TURN_STORE_ROOT_NS: &str = "turns";
+
+fn turn_namespace(key: &str) -> String {
+    format!("{TURN_STORE_ROOT_NS}/{key}")
+}
+
+/// One file delta relative to `head` inside an encrypted turn checkpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CheckpointFileDelta {
+    path: String,
+    /// `"100644"`, `"100755"`, or `"120000"`; `None` when deleted.
+    mode: Option<String>,
+    /// File bytes (or symlink target bytes); `None` when deleted.
+    bytes: Option<Vec<u8>>,
+    deleted: bool,
+}
+
+/// Encrypted turn checkpoint payload stored in `SnapshotStore` under `turns/<key>/<stamp>.enc`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TurnCheckpointRecord {
+    v: u32,
+    key: String,
+    stamp: String,
+    stamp_ms: u64,
+    ref_name: String,
+    head: String,
+    tree: String,
+    commit: String,
+    event: String,
+    label: String,
+    session_id: String,
+    branch: Option<String>,
+    omissions: Omissions,
+    files: Vec<CheckpointFileDelta>,
+    #[serde(default)]
+    scan: crate::engine::snapshot_store::SnapshotScanSummary,
+}
+
 #[derive(Debug, Clone)]
 struct Tip {
     key: String,
@@ -580,63 +557,72 @@ struct Tip {
     oid: String,
 }
 
-/// Every well-formed checkpoint ref under `prefix`, oldest first. A ref that
-/// does not parse as `<key>/<digits>` is not a checkpoint and is ignored.
+fn read_checkpoint_record(
+    repo: &Path,
+    key: &str,
+    stamp: &str,
+) -> Result<Option<TurnCheckpointRecord>, String> {
+    let store =
+        crate::engine::snapshot_store::SnapshotStore::open(repo).map_err(|e| e.to_string())?;
+    let Some((_, plaintext)) = store
+        .read(&turn_namespace(key), stamp)
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(None);
+    };
+    let record: TurnCheckpointRecord = serde_json::from_slice(&plaintext)
+        .map_err(|e| format!("corrupt turn checkpoint {key}/{stamp}: {e}"))?;
+    Ok(Some(record))
+}
+
+/// Every well-formed checkpoint record under `prefix`, oldest first.
 fn list_tips(repo: &Path, prefix: &str) -> Result<Vec<Tip>, String> {
-    let out = run_ok(
-        repo,
-        &[
-            "for-each-ref",
-            "--format=%(refname)%00%(objectname)",
-            prefix,
-        ],
-    )?;
+    let store =
+        crate::engine::snapshot_store::SnapshotStore::open(repo).map_err(|e| e.to_string())?;
+    let keys: Vec<String> = if prefix == TURN_REF_PREFIX {
+        store
+            .list_subnamespaces(TURN_STORE_ROOT_NS)
+            .map_err(|e| e.to_string())?
+    } else if let Some(rest) = prefix.strip_prefix(TURN_REF_PREFIX) {
+        let key = rest.trim_end_matches('/');
+        if valid_key(key) {
+            vec![key.to_string()]
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
     let mut tips = Vec::new();
-    for line in out.lines() {
-        let Some((ref_name, oid)) = line.split_once('\0') else {
-            continue;
-        };
-        let Some(rest) = ref_name.strip_prefix(TURN_REF_PREFIX) else {
-            continue;
-        };
-        let Some((key, stamp)) = rest.split_once('/') else {
-            continue;
-        };
-        if !valid_key(key) || !valid_stamp(stamp) || validate_oid(oid).is_err() {
+    for key in keys {
+        if !valid_key(&key) {
             continue;
         }
-        let Ok(stamp_ms) = stamp.parse::<u64>() else {
-            continue;
-        };
-        tips.push(Tip {
-            key: key.to_string(),
-            stamp_ms,
-            stamp: stamp.to_string(),
-            ref_name: ref_name.to_string(),
-            oid: oid.to_string(),
-        });
+        let stamps = store
+            .list(&turn_namespace(&key))
+            .map_err(|e| e.to_string())?;
+        for stamp in stamps {
+            if !valid_stamp(&stamp) {
+                continue;
+            }
+            let Ok(stamp_ms) = stamp.parse::<u64>() else {
+                continue;
+            };
+            let Ok(Some(record)) = read_checkpoint_record(repo, &key, &stamp) else {
+                continue;
+            };
+            tips.push(Tip {
+                key: key.clone(),
+                stamp_ms,
+                stamp,
+                ref_name: record.ref_name,
+                oid: record.commit,
+            });
+        }
     }
     tips.sort_by_key(|tip| (tip.key.clone(), tip.stamp_ms));
     Ok(tips)
-}
-
-/// The tree and first parent of a commit.
-fn commit_tree_and_parent(repo: &Path, oid: &str) -> Result<(String, Option<String>), String> {
-    let text = run_ok(repo, &["cat-file", "commit", oid])?;
-    let mut tree = None;
-    let mut parent = None;
-    for line in text.lines() {
-        if line.is_empty() {
-            break;
-        }
-        if let Some(value) = line.strip_prefix("tree ") {
-            tree = Some(value.to_string());
-        } else if let Some(value) = line.strip_prefix("parent ") {
-            parent.get_or_insert_with(|| value.to_string());
-        }
-    }
-    let tree = tree.ok_or_else(|| format!("commit {oid} has no tree"))?;
-    Ok((tree, parent))
 }
 
 // ── sanitizing ────────────────────────────────────────────────────────────────
@@ -731,8 +717,14 @@ fn read_regular_bounded(path: &Path, limit: u64) -> std::io::Result<Option<Vec<u
     Ok((bytes.len() as u64 <= limit).then_some(bytes))
 }
 
+struct AdmittedUntracked {
+    path: String,
+    mode: String,
+    bytes: Vec<u8>,
+}
+
 struct Untracked {
-    admitted: Vec<Vec<u8>>,
+    admitted: Vec<AdmittedUntracked>,
     omissions: Omissions,
 }
 
@@ -746,9 +738,23 @@ fn wholesale(mut omissions: Omissions, code: &str, detail: String) -> Untracked 
     }
 }
 
+fn file_mode_for_meta(meta: &std::fs::Metadata) -> &'static str {
+    if meta.file_type().is_symlink() {
+        return "120000";
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 != 0 {
+            return "100755";
+        }
+    }
+    "100644"
+}
+
 /// Decides which untracked files may enter the checkpoint. Every path that is
 /// not admitted is counted under the reason it was left out.
-fn admit_untracked(repo: &Path, index: &Path, cfg: &CaptureConfig) -> Untracked {
+fn admit_untracked(repo: &Path, cfg: &CaptureConfig) -> Untracked {
     let mut om = Omissions {
         cap_files: cfg.max_untracked_files,
         cap_bytes: cfg.max_untracked_bytes,
@@ -756,9 +762,10 @@ fn admit_untracked(repo: &Path, index: &Path, cfg: &CaptureConfig) -> Untracked 
     };
     let mut args: Vec<&str> = STAGING_FLAGS.to_vec();
     args.extend(["ls-files", "--others", "--exclude-standard", "-z"]);
-    let listing = match git_with_index(repo, index, &args, b"") {
-        Ok(bytes) => bytes,
-        Err(e) => return wholesale(om, "listing_failed", e.message().to_string()),
+    let listing = match run(repo, &args) {
+        Ok(done) if done.success => done.stdout,
+        Ok(done) => return wholesale(om, "listing_failed", stderr_text(&done)),
+        Err(e) => return wholesale(om, "listing_failed", e),
     };
     let entries: Vec<&[u8]> = listing
         .split(|b| *b == 0)
@@ -780,7 +787,7 @@ fn admit_untracked(repo: &Path, index: &Path, cfg: &CaptureConfig) -> Untracked 
         return wholesale(om, "cap_exceeded", detail);
     }
 
-    let mut candidates: Vec<(Vec<u8>, Candidate)> = Vec::new();
+    let mut candidates: Vec<(Vec<u8>, Candidate, String)> = Vec::new();
     let mut total_bytes: u64 = 0;
     for entry in entries {
         if entry.ends_with(b"/") {
@@ -805,9 +812,10 @@ fn admit_untracked(repo: &Path, index: &Path, cfg: &CaptureConfig) -> Untracked 
             om.unreadable_or_special += 1;
             continue;
         };
+        let mode = file_mode_for_meta(&meta).to_string();
         let kind = meta.file_type();
         if kind.is_symlink() {
-            candidates.push((entry.to_vec(), Candidate::Symlink(full)));
+            candidates.push((entry.to_vec(), Candidate::Symlink(full), mode));
         } else if kind.is_file() {
             total_bytes = total_bytes.saturating_add(meta.len());
             if total_bytes > cfg.max_untracked_bytes {
@@ -818,7 +826,7 @@ fn admit_untracked(repo: &Path, index: &Path, cfg: &CaptureConfig) -> Untracked 
                 );
                 return wholesale(om, "cap_exceeded", detail);
             }
-            candidates.push((entry.to_vec(), Candidate::File(full)));
+            candidates.push((entry.to_vec(), Candidate::File(full), mode));
         } else {
             om.unreadable_or_special += 1;
         }
@@ -827,7 +835,7 @@ fn admit_untracked(repo: &Path, index: &Path, cfg: &CaptureConfig) -> Untracked 
 
     let started = Instant::now();
     let mut admitted = Vec::new();
-    for (entry, candidate) in candidates {
+    for (entry, candidate, mode) in candidates {
         if started.elapsed() > cfg.scan_budget {
             let detail = format!("the scan passed its {:?} bound", cfg.scan_budget);
             return wholesale(om, "scan_timeout", detail);
@@ -849,7 +857,17 @@ fn admit_untracked(repo: &Path, index: &Path, cfg: &CaptureConfig) -> Untracked 
             }
         };
         match (cfg.scanner)(&bytes) {
-            Ok(false) => admitted.push(entry),
+            Ok(false) => {
+                if let Ok(path_str) = std::str::from_utf8(&entry) {
+                    admitted.push(AdmittedUntracked {
+                        path: path_str.to_string(),
+                        mode,
+                        bytes,
+                    });
+                } else {
+                    om.unreadable_or_special += 1;
+                }
+            }
             Ok(true) => om.secret_flagged += 1,
             Err(e) => return wholesale(om, "scan_failed", e),
         }
@@ -861,50 +879,110 @@ fn admit_untracked(repo: &Path, index: &Path, cfg: &CaptureConfig) -> Untracked 
     }
 }
 
-/// Stages `paths` (literal, NUL-separated on stdin) into the private index.
-/// A path that vanished between the scan and here is dropped and the rest
-/// retried once: an agent's temporary file must not fail a whole capture.
-fn stage_untracked(
-    repo: &Path,
-    index: &Path,
-    paths: &mut Vec<Vec<u8>>,
-    omissions: &mut Omissions,
-) -> Result<(), String> {
-    if paths.is_empty() {
-        return Ok(());
-    }
-    for attempt in 0..2 {
-        let mut stdin = Vec::new();
-        for path in paths.iter() {
-            stdin.extend_from_slice(path);
-            stdin.push(0);
-        }
-        let mut args: Vec<&str> = STAGING_FLAGS.to_vec();
-        args.extend([
-            "--literal-pathspecs",
-            "add",
-            "--pathspec-from-file=-",
-            "--pathspec-file-nul",
-        ]);
-        match git_with_index(repo, index, &args, &stdin) {
-            Ok(_) => return Ok(()),
-            Err(e) if attempt == 0 => {
-                let before = paths.len();
-                paths.retain(|path| {
-                    path_from_bytes(path)
-                        .is_some_and(|p| std::fs::symlink_metadata(repo.join(p)).is_ok())
-                });
-                let dropped = before - paths.len();
-                if dropped == 0 {
-                    return Err(e.message().to_string());
-                }
-                omissions.unreadable_or_special += dropped;
-                omissions.untracked_admitted = paths.len();
+fn collect_tracked_deltas(repo: &Path) -> Result<Vec<CheckpointFileDelta>, String> {
+    let index_exists = run(repo, &["rev-parse", "--git-path", "index"])
+        .ok()
+        .filter(|out| out.success)
+        .map(|out| {
+            let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let p = PathBuf::from(raw);
+            if p.is_absolute() {
+                p.exists()
+            } else {
+                repo.join(p).exists()
             }
-            Err(e) => return Err(e.message().to_string()),
+        })
+        .unwrap_or(true);
+    let mut args: Vec<&str> = STAGING_FLAGS.to_vec();
+    args.extend(["diff", "--name-status", "--no-renames", "-z", "HEAD", "--"]);
+    let diff_out = run(repo, &args)?;
+    if !diff_out.success {
+        return Err(format!("git diff HEAD failed: {}", stderr_text(&diff_out)));
+    }
+    let parts: Vec<&[u8]> = diff_out
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut deltas = Vec::new();
+    let mut idx = 0usize;
+    while idx + 1 < parts.len() {
+        let status = std::str::from_utf8(parts[idx]).unwrap_or("");
+        let path_bytes = parts[idx + 1];
+        idx += 2;
+        let Ok(path) = std::str::from_utf8(path_bytes) else {
+            continue;
+        };
+        let full = repo.join(path);
+        if status.starts_with('D') && (index_exists || std::fs::symlink_metadata(&full).is_err()) {
+            deltas.push(CheckpointFileDelta {
+                path: path.to_string(),
+                mode: None,
+                bytes: None,
+                deleted: true,
+            });
+            continue;
+        }
+        match std::fs::symlink_metadata(&full) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = std::fs::read_link(&full)
+                    .map_err(|e| format!("cannot read symlink {path}: {e}"))?;
+                deltas.push(CheckpointFileDelta {
+                    path: path.to_string(),
+                    mode: Some("120000".to_string()),
+                    bytes: Some(target.to_string_lossy().into_owned().into_bytes()),
+                    deleted: false,
+                });
+            }
+            Ok(meta) if meta.file_type().is_file() => {
+                let bytes = std::fs::read(&full)
+                    .map_err(|e| format!("cannot read tracked file {path}: {e}"))?;
+                deltas.push(CheckpointFileDelta {
+                    path: path.to_string(),
+                    mode: Some(file_mode_for_meta(&meta).to_string()),
+                    bytes: Some(bytes),
+                    deleted: false,
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                deltas.push(CheckpointFileDelta {
+                    path: path.to_string(),
+                    mode: None,
+                    bytes: None,
+                    deleted: true,
+                });
+            }
+            _ => {}
         }
     }
-    Err("staging untracked files did not settle".into())
+    Ok(deltas)
+}
+
+fn compute_checkpoint_tree_digest(head: &str, files: &[CheckpointFileDelta]) -> String {
+    let mut h = Sha256::new();
+    h.update(b"wlss-turn-tree-v1\0");
+    h.update(head.as_bytes());
+    h.update(b"\0");
+    for f in files {
+        h.update(f.path.as_bytes());
+        h.update(b"\0");
+        h.update(if f.deleted { b"D" } else { b"F" });
+        h.update(f.mode.as_deref().unwrap_or("").as_bytes());
+        h.update(b"\0");
+        if let Some(bytes) = &f.bytes {
+            let bhash = Sha256::digest(bytes);
+            h.update(bhash);
+        }
+        h.update(b"\0");
+    }
+    let out = h.finalize();
+    out.iter()
+        .take(20)
+        .fold(String::with_capacity(40), |mut acc, b| {
+            use std::fmt::Write;
+            let _ = write!(acc, "{b:02x}");
+            acc
+        })
 }
 
 // ── capture ───────────────────────────────────────────────────────────────────
@@ -998,132 +1076,142 @@ fn capture_inner(
     };
     let line = resolve_line(repo)?;
 
-    let temp = TempIndex::create(cfg.index_dir.as_deref())?;
-    let real_index = run_ok(
-        repo,
-        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
-    )?;
-    // An index that is absent or cannot be copied is seeded from HEAD instead:
-    // never an empty index, which would read as "every tracked file deleted".
-    if !matches!(temp.seed_from(Path::new(&real_index)), Ok(true)) {
-        let _ = std::fs::write(&temp.path, b"");
-        let mut args: Vec<&str> = STAGING_FLAGS.to_vec();
-        args.extend(["read-tree", "HEAD"]);
-        git_with_index(repo, &temp.path, &args, b"")
-            .map_err(|e| Stop::Fail(e.message().to_string()))?;
-    }
-
-    // A parked merge, rebase or cherry-pick leaves unmerged entries, which
-    // `add -u` would resolve by staging the working file. Look first.
+    // A parked merge, rebase or cherry-pick leaves unmerged entries.
     let mut args: Vec<&str> = STAGING_FLAGS.to_vec();
     args.extend(["ls-files", "--unmerged", "-z"]);
-    let unmerged = git_with_index(repo, &temp.path, &args, b"")
-        .map_err(|e| Stop::Fail(e.message().to_string()))?;
-    if !unmerged.is_empty() {
+    let unmerged = run(repo, &args).map_err(Stop::Fail)?;
+    if !unmerged.success {
+        return fail(format!(
+            "git ls-files --unmerged failed: {}",
+            stderr_text(&unmerged)
+        ));
+    }
+    if !unmerged.stdout.is_empty() {
         return Err(Stop::Skip(
             "the index holds unmerged entries: a merge or rebase is parked".into(),
         ));
     }
 
-    let mut args: Vec<&str> = STAGING_FLAGS.to_vec();
-    args.extend(["add", "-u"]);
-    git_with_index(repo, &temp.path, &args, b"")
-        .map_err(|e| Stop::Fail(e.message().to_string()))?;
+    let tracked_deltas = collect_tracked_deltas(repo).map_err(Stop::Fail)?;
 
     #[cfg(test)]
     if cfg.inject_failure == Some("after_tracked") {
         return fail("injected failure after staging tracked changes");
     }
 
-    let mut untracked = admit_untracked(repo, &temp.path, cfg);
-    stage_untracked(
-        repo,
-        &temp.path,
-        &mut untracked.admitted,
-        &mut untracked.omissions,
-    )?;
+    let untracked = admit_untracked(repo, cfg);
     let omissions = untracked.omissions;
 
-    let mut args: Vec<&str> = STAGING_FLAGS.to_vec();
-    args.push("write-tree");
-    let tree_out = git_with_index(repo, &temp.path, &args, b"")
-        .map_err(|e| Stop::Fail(e.message().to_string()))?;
-    let tree = String::from_utf8_lossy(&tree_out).trim().to_string();
-    validate_oid(&tree).map_err(|e| Stop::Fail(e.message().to_string()))?;
-    drop(temp);
+    let mut file_map: std::collections::BTreeMap<String, CheckpointFileDelta> =
+        std::collections::BTreeMap::new();
+    for delta in tracked_deltas {
+        file_map.insert(delta.path.clone(), delta);
+    }
+    for u in untracked.admitted {
+        file_map
+            .entry(u.path.clone())
+            .or_insert(CheckpointFileDelta {
+                path: u.path,
+                mode: Some(u.mode),
+                bytes: Some(u.bytes),
+                deleted: false,
+            });
+    }
+    let files: Vec<CheckpointFileDelta> = file_map.into_values().collect();
+
+    // Scan ALL captured files (tracked + staged + untracked) with `leak_scan` (`dc_redact::find_secret`).
+    let scan = crate::engine::snapshot_store::scan_named_blobs(
+        files
+            .iter()
+            .filter_map(|f| f.bytes.as_deref().map(|b| (f.path.as_str(), b))),
+    );
+    if !scan.is_clean() {
+        log::warn!(
+            "turn checkpoint captured {} potential credential hit(s) in encrypted store (rules: {})",
+            scan.hits_total,
+            scan.rules.join(", ")
+        );
+    }
+
+    let tree = compute_checkpoint_tree_digest(&head, &files);
 
     let own_prefix = format!("{TURN_REF_PREFIX}{}/", line.key);
     let tips = list_tips(repo, &own_prefix)?;
     if let Some(newest) = tips.last() {
-        let (newest_tree, newest_parent) = commit_tree_and_parent(repo, &newest.oid)?;
-        if newest_tree == tree && newest_parent.as_deref() == Some(head.as_str()) {
-            let mut result = CaptureResult::bare(CaptureOutcome::Unchanged, request.event, None);
-            result.reason = Some("the newest checkpoint already holds this tree".into());
-            result.key = Some(line.key);
-            result.id = Some(newest.stamp.clone());
-            result.ref_name = Some(newest.ref_name.clone());
-            result.commit = Some(newest.oid.clone());
-            result.tree = Some(tree);
-            result.head = Some(head);
-            result.omissions = omissions;
-            return Ok(result);
+        if let Ok(Some(newest_rec)) = read_checkpoint_record(repo, &newest.key, &newest.stamp) {
+            if newest_rec.tree == tree && newest_rec.head == head {
+                let mut result =
+                    CaptureResult::bare(CaptureOutcome::Unchanged, request.event, None);
+                result.reason = Some("the newest checkpoint already holds this tree".into());
+                result.key = Some(line.key);
+                result.id = Some(newest.stamp.clone());
+                result.ref_name = Some(newest.ref_name.clone());
+                result.commit = Some(newest.oid.clone());
+                result.tree = Some(tree);
+                result.head = Some(head);
+                result.omissions = omissions;
+                return Ok(result);
+            }
         }
     }
 
     let label = request.label.map(sanitize_label).unwrap_or_default();
     let session = sanitize_session(request.session_id);
-    let mut message = format!("turn checkpoint ({})", request.event.as_str());
-    if !label.is_empty() {
-        message.push_str(": ");
-        message.push_str(&label);
-    }
-    message.push_str(&format!(
-        "\n\nGitPulse-Checkpoint: turn\nGitPulse-Event: {}\nGitPulse-Session: {session}\nGitPulse-Branch: {}\nGitPulse-Untracked: {}\n",
-        request.event.as_str(),
-        line.branch.as_deref().unwrap_or("detached"),
-        omissions.trailer(),
-    ));
-
-    let mut commit_args: Vec<&str> = SNAPSHOT_IDENTITY_ARGS.to_vec();
-    commit_args.extend(["commit-tree", &tree, "-p", &head, "-F", "-"]);
-    let commit_run = git_captured_with_stdin(repo, &commit_args, message.as_bytes())
-        .map_err(|e| Stop::Fail(e.message().to_string()))?;
-    if !commit_run.success {
-        return fail(format!(
-            "git commit-tree failed: {}",
-            stderr_text(&commit_run)
-        ));
-    }
-    let commit = String::from_utf8_lossy(&commit_run.stdout)
-        .trim()
-        .to_string();
-    validate_oid(&commit).map_err(|e| Stop::Fail(e.message().to_string()))?;
+    let store = crate::engine::snapshot_store::SnapshotStore::open(repo)
+        .map_err(|e| Stop::Fail(e.to_string()))?;
+    let _ = crate::engine::snapshot_store::migrate_legacy_snapshot_refs_once(repo);
 
     // Stamps rise strictly within a key, so ids sort by age even if the clock
-    // stepped back, and the create-only ref below cannot collide with our own.
+    // stepped back, and the create-exclusive write below cannot collide.
     let floor = tips.last().map_or(0, |tip| tip.stamp_ms.saturating_add(1));
     let mut stamp_ms = cfg.now_ms.max(floor);
-    let absent = absent_oid_for_len(head.len());
     let mut created = None;
     let mut last_error = String::new();
     for _ in 0..REF_CREATE_ATTEMPTS {
         let stamp = stamp_text(stamp_ms);
         let ref_name = ref_for(&line.key, &stamp);
         validate_ref_name(&ref_name).map_err(|e| Stop::Fail(e.message().to_string()))?;
-        match create_ref_exclusive(repo, &ref_name, &commit, absent) {
-            Ok(()) => {
-                created = Some((stamp, ref_name));
+        let commit_seed = format!(
+            "wlss-turn-commit-v1:{tree}:{head}:{}:{label}:{session}:{stamp}",
+            request.event.as_str()
+        );
+        let commit = crate::engine::snapshot_store::content_digest_40(commit_seed.as_bytes());
+        let record = TurnCheckpointRecord {
+            v: 1,
+            key: line.key.clone(),
+            stamp: stamp.clone(),
+            stamp_ms,
+            ref_name: ref_name.clone(),
+            head: head.clone(),
+            tree: tree.clone(),
+            commit: commit.clone(),
+            event: request.event.as_str().to_string(),
+            label: label.clone(),
+            session_id: session.clone(),
+            branch: line.branch.clone(),
+            omissions: omissions.clone(),
+            files: files.clone(),
+            scan: scan.clone(),
+        };
+        let payload = zeroize::Zeroizing::new(
+            serde_json::to_vec(&record)
+                .map_err(|e| Stop::Fail(format!("failed to serialize turn checkpoint: {e}")))?,
+        );
+        match store.create_exclusive(&turn_namespace(&line.key), &stamp, &payload) {
+            Ok(_) => {
+                created = Some((stamp, ref_name, commit));
                 break;
             }
-            Err(e) => {
+            Err(crate::engine::snapshot_store::StoreError::AlreadyExists(e)) => {
                 last_error = e;
                 stamp_ms = stamp_ms.saturating_add(1);
             }
+            Err(e) => return fail(format!("failed to write encrypted turn checkpoint: {e}")),
         }
     }
-    let Some((stamp, ref_name)) = created else {
+    let Some((stamp, ref_name, commit)) = created else {
         return fail(format!(
-            "could not create a checkpoint ref after {REF_CREATE_ATTEMPTS} attempts: {last_error}"
+            "could not create a checkpoint after {REF_CREATE_ATTEMPTS} attempts: {last_error}"
         ));
     };
 
@@ -1145,26 +1233,12 @@ fn capture_inner(
     Ok(result)
 }
 
-/// Creates `ref_name` at `oid` only if it does not exist (`absent` is Git's
-/// all-zero expected old value), so a racing writer is never overwritten.
-fn create_ref_exclusive(
-    repo: &Path,
-    ref_name: &str,
-    oid: &str,
-    absent: &str,
-) -> Result<(), String> {
-    let finished = run(repo, &["update-ref", ref_name, oid, absent])?;
-    if finished.success {
-        Ok(())
-    } else {
-        Err(stderr_text(&finished))
-    }
-}
-
 /// Deletes checkpoints beyond `cfg.max_keep` for `key` (oldest first) and any
 /// checkpoint of any key older than `cfg.expiry_secs`, never `keep_ref`.
-/// Returns how many were deleted, or the first failure.
+/// Unlinks expired ciphertext files immediately from disk.
 fn prune(repo: &Path, key: &str, keep_ref: &str, cfg: &CaptureConfig) -> Result<usize, String> {
+    let store =
+        crate::engine::snapshot_store::SnapshotStore::open(repo).map_err(|e| e.to_string())?;
     let tips = list_tips(repo, TURN_REF_PREFIX)?;
     let now_secs = cfg.now_ms / 1000;
     let mut removed = 0usize;
@@ -1174,8 +1248,12 @@ fn prune(repo: &Path, key: &str, keep_ref: &str, cfg: &CaptureConfig) -> Result<
             && now_secs > tip.stamp_ms / 1000
             && now_secs - tip.stamp_ms / 1000 > cfg.expiry_secs;
         if expired {
-            delete_tip(repo, tip)?;
-            removed += 1;
+            if store
+                .delete(&turn_namespace(&tip.key), &tip.stamp)
+                .map_err(|e| e.to_string())?
+            {
+                removed += 1;
+            }
         } else if tip.key == key {
             survivors.push(tip);
         }
@@ -1188,24 +1266,15 @@ fn prune(repo: &Path, key: &str, keep_ref: &str, cfg: &CaptureConfig) -> Result<
             .filter(|tip| tip.ref_name != keep_ref)
             .take(excess)
         {
-            delete_tip(repo, tip)?;
-            removed += 1;
+            if store
+                .delete(&turn_namespace(&tip.key), &tip.stamp)
+                .map_err(|e| e.to_string())?
+            {
+                removed += 1;
+            }
         }
     }
     Ok(removed)
-}
-
-fn delete_tip(repo: &Path, tip: &Tip) -> Result<(), String> {
-    let finished = run(repo, &["update-ref", "-d", &tip.ref_name, &tip.oid])?;
-    if finished.success {
-        Ok(())
-    } else {
-        Err(format!(
-            "could not delete {}: {}",
-            tip.ref_name,
-            stderr_text(&finished)
-        ))
-    }
 }
 
 // ── list ──────────────────────────────────────────────────────────────────────
@@ -1247,88 +1316,58 @@ pub struct TurnCheckpointList {
     pub truncated: bool,
 }
 
-struct Parsed {
-    label: String,
-    event: Option<String>,
-    session_id: Option<String>,
-    branch: Option<String>,
-    omissions: Omissions,
-}
+fn checkpoint_diff_pairs(
+    repo: &Path,
+    record: &TurnCheckpointRecord,
+    against: Option<&TurnCheckpointRecord>,
+) -> Vec<crate::engine::snapshot_store::DiffFilePair> {
+    let mut paths = std::collections::BTreeSet::new();
+    for f in &record.files {
+        paths.insert(f.path.clone());
+    }
+    if let Some(base_rec) = against {
+        for f in &base_rec.files {
+            paths.insert(f.path.clone());
+        }
+    }
 
-fn parse_message(contents: &str) -> Parsed {
-    let mut lines = contents.lines();
-    let subject = lines.next().unwrap_or("");
-    let label = subject
-        .split_once("): ")
-        .map(|(_, label)| label.to_string())
-        .unwrap_or_default();
-    let mut parsed = Parsed {
-        label: label.chars().take(MAX_LABEL_CHARS).collect(),
-        event: None,
-        session_id: None,
-        branch: None,
-        omissions: Omissions::default(),
+    let base_commit = against.map_or(record.head.as_str(), |b| b.head.as_str());
+    let base_blobs = crate::engine::snapshot_store::read_commit_blob_map(repo, base_commit, &paths);
+    let head_blobs = if against.is_some() && base_commit != record.head {
+        crate::engine::snapshot_store::read_commit_blob_map(repo, &record.head, &paths)
+    } else {
+        base_blobs.clone()
     };
-    let mut in_body = false;
-    for line in lines {
-        if line.is_empty() {
-            in_body = true;
-            continue;
-        }
-        if !in_body {
-            continue;
-        }
-        let Some((name, value)) = line.split_once(": ") else {
-            continue;
-        };
-        let value = value.trim();
-        match name {
-            "GitPulse-Event" if parsed.event.is_none() => {
-                parsed.event = TurnEvent::parse(value).map(|e| e.as_str().to_string());
-            }
-            "GitPulse-Session" if parsed.session_id.is_none() => {
-                parsed.session_id = Some(value.chars().take(MAX_SESSION_CHARS).collect());
-            }
-            "GitPulse-Branch" if parsed.branch.is_none() => {
-                parsed.branch = Some(value.chars().take(256).collect());
-            }
-            "GitPulse-Untracked" => parsed.omissions = Omissions::from_trailer(value),
-            _ => {}
-        }
-    }
-    parsed
-}
 
-/// `(files, additions, deletions, complete)` of `git diff --numstat base head`.
-fn numstat(repo: &Path, base: &str, to: &str) -> Result<(usize, u64, u64, bool), String> {
-    let (text, incomplete) = git_text_capped(
-        repo,
-        &[
-            "diff",
-            "--numstat",
-            "--no-renames",
-            "--no-ext-diff",
-            "--no-textconv",
-            base,
-            to,
-            "--",
-        ],
-        MAX_STAT_BYTES,
-    )
-    .map_err(|e| e.message().to_string())?;
-    let mut files = 0usize;
-    let mut additions = 0u64;
-    let mut deletions = 0u64;
-    for line in text.lines() {
-        let mut fields = line.splitn(3, '\t');
-        let (Some(add), Some(del), Some(_)) = (fields.next(), fields.next(), fields.next()) else {
-            continue;
-        };
-        files += 1;
-        additions += add.parse::<u64>().unwrap_or(0);
-        deletions += del.parse::<u64>().unwrap_or(0);
+    let mut old_map = std::collections::BTreeMap::new();
+    let mut new_map = std::collections::BTreeMap::new();
+
+    for path in &paths {
+        if let Some((m, b)) = base_blobs.get(path) {
+            old_map.insert(path.clone(), (m.clone(), b.clone()));
+        }
+        if let Some((m, b)) = head_blobs.get(path) {
+            new_map.insert(path.clone(), (m.clone(), b.clone()));
+        }
     }
-    Ok((files, additions, deletions, incomplete.is_none()))
+    if let Some(base_rec) = against {
+        for f in &base_rec.files {
+            if f.deleted {
+                old_map.remove(&f.path);
+            } else if let (Some(m), Some(b)) = (&f.mode, &f.bytes) {
+                old_map.insert(f.path.clone(), (m.clone(), b.clone()));
+            }
+        }
+    }
+    for f in &record.files {
+        if f.deleted {
+            new_map.remove(&f.path);
+        } else if let (Some(m), Some(b)) = (&f.mode, &f.bytes) {
+            new_map.insert(f.path.clone(), (m.clone(), b.clone()));
+        }
+    }
+
+    crate::engine::snapshot_store::build_diff_pairs(&old_map, &new_map)
 }
 
 /// Lists up to `limit` of this worktree's checkpoints, newest first.
@@ -1341,38 +1380,34 @@ pub fn list_turn_checkpoints(repo_path: &str, limit: usize) -> Result<TurnCheckp
     let limit = limit.clamp(1, MAX_LIST_LIMIT);
     // Newest first; one more than `limit` so the last listed has a baseline.
     let window: Vec<&Tip> = tips.iter().rev().take(limit + 1).collect();
+    let mut records: Vec<Option<TurnCheckpointRecord>> = Vec::with_capacity(window.len());
+    for tip in &window {
+        records.push(read_checkpoint_record(&repo, &tip.key, &tip.stamp)?);
+    }
     let mut entries = Vec::new();
     for (position, tip) in window.iter().take(limit).enumerate() {
-        let contents = run_ok(&repo, &["cat-file", "commit", &tip.oid])?;
-        let body = contents.split_once("\n\n").map_or("", |(_, body)| body);
-        let parsed = parse_message(body);
-        let (tree, parent) = commit_tree_and_parent(&repo, &tip.oid)?;
-        let base = match window.get(position + 1) {
-            Some(previous) => previous.oid.clone(),
-            None => match &parent {
-                Some(parent) => parent.clone(),
-                None => run_ok(&repo, &["hash-object", "-t", "tree", "--stdin"])
-                    .map_err(|_| "a checkpoint has no parent to compare with".to_string())?,
-            },
+        let Some(rec) = records[position].as_ref() else {
+            continue;
         };
-        let (files, additions, deletions, stats_complete) =
-            numstat(&repo, &base, &tip.oid).unwrap_or((0, 0, 0, false));
+        let prev = records.get(position + 1).and_then(Option::as_ref);
+        let pairs = checkpoint_diff_pairs(&repo, rec, prev);
+        let (files, additions, deletions) = crate::engine::snapshot_store::compute_numstat(&pairs);
         entries.push(TurnCheckpointSummary {
             id: tip.stamp.clone(),
-            ref_name: tip.ref_name.clone(),
-            commit: tip.oid.clone(),
-            tree,
-            parent,
+            ref_name: rec.ref_name.clone(),
+            commit: rec.commit.clone(),
+            tree: rec.tree.clone(),
+            parent: Some(rec.head.clone()),
             created_at: i64::try_from(tip.stamp_ms / 1000).unwrap_or(i64::MAX),
-            label: parsed.label,
-            event: parsed.event,
-            session_id: parsed.session_id,
-            branch: parsed.branch,
+            label: rec.label.clone(),
+            event: TurnEvent::parse(&rec.event).map(|e| e.as_str().to_string()),
+            session_id: Some(rec.session_id.clone()),
+            branch: Some(rec.branch.clone().unwrap_or_else(|| "detached".to_string())),
             files,
             additions,
             deletions,
-            stats_complete,
-            omissions: parsed.omissions,
+            stats_complete: true,
+            omissions: rec.omissions.clone(),
         });
     }
     Ok(TurnCheckpointList {
@@ -1400,32 +1435,24 @@ pub struct TurnCheckpointDiff {
     pub redacted: bool,
 }
 
-fn resolve_checkpoint(repo: &Path, key: &str, id: &str) -> Result<String, String> {
+fn resolve_checkpoint_record(
+    repo: &Path,
+    key: &str,
+    id: &str,
+) -> Result<TurnCheckpointRecord, String> {
     if !valid_stamp(id) {
         return Err("a checkpoint id is the digits of its stamp".into());
     }
     let stamp = stamp_text(id.parse::<u64>().map_err(|_| "the id is not a number")?);
     let ref_name = ref_for(key, &stamp);
     validate_ref_name(&ref_name).map_err(|e| e.message().to_string())?;
-    let finished = run(
-        repo,
-        &[
-            "rev-parse",
-            "--verify",
-            "-q",
-            &format!("{ref_name}^{{commit}}"),
-        ],
-    )?;
-    if !finished.success {
-        return Err(format!("this worktree has no checkpoint {id}"));
-    }
-    let oid = String::from_utf8_lossy(&finished.stdout).trim().to_string();
-    validate_oid(&oid).map_err(|e| e.message().to_string())?;
-    Ok(oid)
+    read_checkpoint_record(repo, key, &stamp)?
+        .ok_or_else(|| format!("this worktree has no checkpoint {id}"))
 }
 
 /// The patch from `against` (or the checkpoint's parent commit) to the
-/// checkpoint `id`, bounded, with external diff drivers and textconv off.
+/// checkpoint `id`, rendered in memory from the encrypted snapshot store
+/// without calling `git diff` on hidden refs.
 pub fn diff_turn_checkpoint(
     repo_path: &str,
     id: &str,
@@ -1433,37 +1460,26 @@ pub fn diff_turn_checkpoint(
 ) -> Result<TurnCheckpointDiff, String> {
     let repo = validate_repo_git_safe(repo_path).map_err(|e| e.message().to_string())?;
     let line = resolve_line(&repo)?;
-    let commit = resolve_checkpoint(&repo, &line.key, id)?;
-    let base = match against {
-        Some(other) => resolve_checkpoint(&repo, &line.key, other)?,
-        None => commit_tree_and_parent(&repo, &commit)?
-            .1
-            .ok_or("the checkpoint has no parent commit to compare with")?,
+    let record = resolve_checkpoint_record(&repo, &line.key, id)?;
+    let against_record = match against {
+        Some(other) => Some(resolve_checkpoint_record(&repo, &line.key, other)?),
+        None => None,
     };
-    let (patch, incomplete) = git_text_capped(
-        &repo,
-        &[
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-color",
-            "--no-renames",
-            &base,
-            &commit,
-            "--",
-        ],
-        MAX_DIFF_BYTES,
-    )
-    .map_err(|e| e.message().to_string())?;
+    let base_commit = against_record
+        .as_ref()
+        .map_or_else(|| record.head.clone(), |r| r.commit.clone());
+    let pairs = checkpoint_diff_pairs(&repo, &record, against_record.as_ref());
+    let (patch, truncated) =
+        crate::engine::snapshot_store::render_unified_diff(&pairs, MAX_DIFF_BYTES);
     let redacted_patch = dc_redact::redact_secrets(&patch);
     Ok(TurnCheckpointDiff {
         id: id.to_string(),
         against: against.map(str::to_string),
-        base_commit: base,
-        commit,
+        base_commit,
+        commit: record.commit,
         redacted: redacted_patch != patch,
         patch: redacted_patch,
-        truncated: incomplete.is_some(),
+        truncated,
     })
 }
 
@@ -1508,42 +1524,21 @@ fn validate_turn_checkpoint_ref(checkpoint_ref: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn resolve_exact_turn_ref(repo: &Path, checkpoint_ref: &str) -> Result<String, String> {
-    let finished = run(
-        repo,
-        &[
-            "for-each-ref",
-            "--format=%(refname)%00%(objectname)",
-            checkpoint_ref,
-        ],
-    )?;
-    if !finished.success {
-        return Err(format!(
-            "git for-each-ref failed: {}",
-            stderr_text(&finished)
-        ));
+fn resolve_exact_turn_record(
+    repo: &Path,
+    checkpoint_ref: &str,
+) -> Result<TurnCheckpointRecord, String> {
+    let suffix = checkpoint_ref
+        .strip_prefix(TURN_REF_PREFIX)
+        .ok_or_else(|| format!("checkpoint ref must begin strictly with {TURN_REF_PREFIX}"))?;
+    let (key, stamp) = suffix
+        .split_once('/')
+        .ok_or_else(|| format!("checkpoint ref {checkpoint_ref} does not exist"))?;
+    if !valid_key(key) || !valid_stamp(stamp) {
+        return Err(format!("checkpoint ref {checkpoint_ref} does not exist"));
     }
-    let out = String::from_utf8_lossy(&finished.stdout);
-    let mut found: Option<String> = None;
-    for line in out.lines() {
-        let Some((ref_name, oid)) = line.split_once('\0') else {
-            continue;
-        };
-        if ref_name == checkpoint_ref {
-            validate_oid(oid).map_err(|e| e.message().to_string())?;
-            if !is_full_oid(oid) {
-                return Err(format!(
-                    "checkpoint ref {checkpoint_ref} resolved to non-full OID {oid}"
-                ));
-            }
-            if found.replace(oid.to_string()).is_some() {
-                return Err(format!(
-                    "checkpoint ref {checkpoint_ref} matched multiple refs"
-                ));
-            }
-        }
-    }
-    found.ok_or_else(|| format!("checkpoint ref {checkpoint_ref} does not exist"))
+    read_checkpoint_record(repo, key, stamp)?
+        .ok_or_else(|| format!("checkpoint ref {checkpoint_ref} does not exist"))
 }
 
 fn working_tree_has_user_changes(worktree: &Path) -> Result<bool, String> {
@@ -1586,14 +1581,27 @@ fn ensure_no_parked_op(worktree: &Path) -> Result<(), String> {
 /// Restores `worktree_path`'s tracked tree and index to `checkpoint_ref` while
 /// keeping `HEAD` attached to its branch.
 ///
-/// Refuses non-`refs/gitpulse/turns/` refs, parked multi-step operations, and
-/// dirty worktrees unless `force == true`. Records a pre-restore op snapshot
-/// under `refs/gitpulse/ops/*` before mutating so the restore is undoable.
+/// Refuses non-`refs/gitpulse/turns/` refs, parked multi-step operations,
+/// detected credentials unless `confirm_secrets == true`, and dirty worktrees
+/// unless `force == true`. Records a pre-restore op snapshot before mutating
+/// so the restore is undoable.
 pub fn restore_turn_checkpoint(
     repo: &Path,
     worktree_path: &Path,
     checkpoint_ref: &str,
     force: bool,
+) -> Result<TurnCheckpointRestore, String> {
+    restore_turn_checkpoint_with_options(repo, worktree_path, checkpoint_ref, force, false)
+}
+
+/// Restores a turn checkpoint with explicit `confirm_secrets` control for the
+/// pre-restore `leak_scan` credential gate.
+pub fn restore_turn_checkpoint_with_options(
+    repo: &Path,
+    worktree_path: &Path,
+    checkpoint_ref: &str,
+    force: bool,
+    confirm_secrets: bool,
 ) -> Result<TurnCheckpointRestore, String> {
     validate_turn_checkpoint_ref(checkpoint_ref)?;
 
@@ -1615,8 +1623,20 @@ pub fn restore_turn_checkpoint(
     }
 
     // Preflight checks before recording an op snapshot so refused calls do not
-    // pollute `refs/gitpulse/ops/*`.
-    let _ = resolve_exact_turn_ref(&repo_canon, checkpoint_ref)?;
+    // pollute the encrypted op snapshot store.
+    let preflight_record = resolve_exact_turn_record(&repo_canon, checkpoint_ref)?;
+    let scan = crate::engine::snapshot_store::scan_named_blobs(
+        preflight_record
+            .files
+            .iter()
+            .filter_map(|f| f.bytes.as_deref().map(|b| (f.path.as_str(), b))),
+    );
+    if !scan.is_clean() && !confirm_secrets {
+        return Err(crate::engine::snapshot_store::format_secret_block_error(
+            &format!("turn checkpoint {checkpoint_ref} restore"),
+            &scan,
+        ));
+    }
     ensure_no_parked_op(&wt_canon)?;
     if !force && working_tree_has_user_changes(&wt_canon)? {
         return Err(
@@ -1652,14 +1672,71 @@ pub fn restore_turn_checkpoint(
             "working tree became dirty before restore; pass force=true to overwrite".into(),
         );
     }
-    let commit = resolve_exact_turn_ref(&repo_canon, checkpoint_ref)?;
-    let (tree, _) = commit_tree_and_parent(&repo_canon, &commit)?;
-    validate_oid(&tree).map_err(|e| e.message().to_string())?;
+    let record = resolve_exact_turn_record(&repo_canon, checkpoint_ref)?;
+    let live_scan = crate::engine::snapshot_store::scan_named_blobs(
+        record
+            .files
+            .iter()
+            .filter_map(|f| f.bytes.as_deref().map(|b| (f.path.as_str(), b))),
+    );
+    if !live_scan.is_clean() && !confirm_secrets {
+        return Err(crate::engine::snapshot_store::format_secret_block_error(
+            &format!("turn checkpoint {checkpoint_ref} restore"),
+            &live_scan,
+        ));
+    }
+    validate_oid(&record.head).map_err(|e| e.message().to_string())?;
 
     let branch_before = resolve_branch(&wt_canon)?;
     let head_before = resolve_head(&wt_canon)?;
 
-    run_ok(&wt_canon, &["read-tree", "--reset", "-u", &tree])?;
+    // Reset tracked tree & index to the checkpoint's base commit tree without
+    // detaching or moving HEAD.
+    let base_tree = format!("{}^{{tree}}", record.head);
+    run_ok(&wt_canon, &["read-tree", "--reset", "-u", &base_tree])?;
+
+    // Apply encrypted checkpoint file deltas into the worktree.
+    for delta in &record.files {
+        let dest = crate::engine::git_cli::sandbox_join(&wt_canon, &delta.path)?;
+        if delta.deleted {
+            if dest.exists() || dest.symlink_metadata().is_ok() {
+                let _ = std::fs::remove_file(&dest);
+            }
+            let _ = run(
+                &wt_canon,
+                &["rm", "--cached", "--ignore-unmatch", "--", &delta.path],
+            );
+            continue;
+        }
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed creating parent dir for {}: {e}", delta.path))?;
+        }
+        let bytes = delta.bytes.as_deref().unwrap_or(&[]);
+        if delta.mode.as_deref() == Some("120000") {
+            let _ = std::fs::remove_file(&dest);
+            #[cfg(unix)]
+            {
+                let target = std::str::from_utf8(bytes)
+                    .map_err(|e| format!("invalid symlink target for {}: {e}", delta.path))?;
+                std::os::unix::fs::symlink(target, &dest)
+                    .map_err(|e| format!("failed restoring symlink {}: {e}", delta.path))?;
+            }
+            #[cfg(not(unix))]
+            {
+                std::fs::write(&dest, bytes)
+                    .map_err(|e| format!("failed restoring {}: {e}", delta.path))?;
+            }
+        } else {
+            std::fs::write(&dest, bytes)
+                .map_err(|e| format!("failed restoring {}: {e}", delta.path))?;
+            #[cfg(unix)]
+            if delta.mode.as_deref() == Some("100755") {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+    }
 
     let branch_after = resolve_branch(&wt_canon)?;
     let head_after = resolve_head(&wt_canon)?;
@@ -1671,8 +1748,8 @@ pub fn restore_turn_checkpoint(
 
     Ok(TurnCheckpointRestore {
         checkpoint_ref: checkpoint_ref.to_string(),
-        commit,
-        tree,
+        commit: record.commit,
+        tree: record.tree,
         branch: branch_after,
         head_before,
         head_after,

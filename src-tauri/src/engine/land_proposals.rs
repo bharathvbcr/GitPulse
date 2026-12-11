@@ -25,14 +25,15 @@
 //!   verified.
 
 use crate::engine::git_cli::{
-    git_captured, git_captured_with_stdin, git_spawn_quarantined_streaming, git_text,
-    resolve_git_common_dir, without_lazy_fetch,
+    git_spawn_quarantined_streaming, git_text, resolve_git_common_dir, without_lazy_fetch,
 };
-use crate::engine::git_writer::{
-    absent_oid_for_len, is_full_oid, validate_ref_name, SNAPSHOT_IDENTITY_ARGS,
-};
+use crate::engine::git_writer::{absent_oid_for_len, is_full_oid, validate_ref_name};
 use crate::engine::object_quarantine::ObjectQuarantine;
 use crate::engine::process::{DEFAULT_TIMEOUT, MAX_OUTPUT_BYTES};
+use crate::engine::snapshot_store::{
+    migrate_legacy_snapshot_refs_once, scan_named_blobs, CasDeleteResult, SnapshotScanSummary,
+    SnapshotStore,
+};
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -42,6 +43,7 @@ use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use zeroize::Zeroizing;
 
 /// Reserved ref prefix under which conflict proposals are persisted.
 pub const PROPOSAL_REF_PREFIX: &str = "refs/gitpulse/proposals/";
@@ -788,19 +790,13 @@ fn validate_proposed_path(path: &str) -> Result<Vec<&str>, CommandError> {
 }
 
 #[derive(Default)]
-struct SparseTreeNode {
-    files: BTreeMap<String, (String, String)>,
-    dirs: BTreeMap<String, SparseTreeNode>,
+struct SparsePathTree {
+    files: BTreeMap<String, ()>,
+    dirs: BTreeMap<String, SparsePathTree>,
 }
 
-impl SparseTreeNode {
-    fn insert(
-        &mut self,
-        segments: &[&str],
-        mode: String,
-        blob_oid: String,
-        full_path: &str,
-    ) -> Result<(), CommandError> {
+impl SparsePathTree {
+    fn insert(&mut self, segments: &[&str], full_path: &str) -> Result<(), CommandError> {
         let Some((head, tail)) = segments.split_first() else {
             return Err(format!("Empty path segments for {full_path:?}").into());
         };
@@ -811,7 +807,7 @@ impl SparseTreeNode {
                 )
                 .into());
             }
-            self.files.insert((*head).to_string(), (mode, blob_oid));
+            self.files.insert((*head).to_string(), ());
             Ok(())
         } else {
             if self.files.contains_key(*head) {
@@ -820,42 +816,54 @@ impl SparseTreeNode {
                 );
             }
             let child = self.dirs.entry((*head).to_string()).or_default();
-            child.insert(tail, mode, blob_oid, full_path)
+            child.insert(tail, full_path)
         }
     }
+}
 
-    fn write_tree_quarantined(
-        &self,
-        repo: &Path,
-        quarantine: &ObjectQuarantine,
-        alternates: &OsStr,
-        created_oids: &mut Vec<String>,
-    ) -> Result<String, CommandError> {
-        let mut mktree_input = Vec::new();
-        for (name, (mode, blob_oid)) in &self.files {
-            mktree_input.extend_from_slice(format!("{mode} blob {blob_oid}\t{name}\0").as_bytes());
-        }
-        for (name, subtree) in &self.dirs {
-            let subtree_oid =
-                subtree.write_tree_quarantined(repo, quarantine, alternates, created_oids)?;
-            mktree_input
-                .extend_from_slice(format!("040000 tree {subtree_oid}\t{name}\0").as_bytes());
-        }
-        let out = run_quarantined_with_stdin(
-            repo,
-            quarantine,
-            alternates,
-            &["mktree", "-z"],
-            &mktree_input,
-            DEFAULT_TIMEOUT,
-        )?;
-        let tree_oid = String::from_utf8_lossy(&out).trim().to_string();
-        if !is_full_lowercase_oid(&tree_oid) {
-            return Err(format!("mktree returned invalid tree OID: {tree_oid:?}").into());
-        }
-        created_oids.push(tree_oid.clone());
-        Ok(tree_oid)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ProposalFileRecord {
+    path: String,
+    mode: String,
+    blob_oid: String,
+    bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ProposalRecord {
+    v: u32,
+    summary: ProposalSummary,
+    files: Vec<ProposalFileRecord>,
+    #[serde(default)]
+    scan: SnapshotScanSummary,
+}
+
+const PROPOSAL_STORE_PREFIX: &str = "proposals";
+
+fn proposal_store_namespace(branch_hash: &str) -> String {
+    format!("{PROPOSAL_STORE_PREFIX}/{branch_hash}")
+}
+
+fn split_proposal_ref(ref_name: &str) -> Result<(&str, &str), CommandError> {
+    validate_proposal_ref(ref_name)?;
+    let rest = ref_name
+        .strip_prefix(PROPOSAL_REF_PREFIX)
+        .ok_or_else(|| format!("Invalid proposal ref {ref_name:?}"))?;
+    rest.split_once('/')
+        .ok_or_else(|| format!("Invalid proposal ref {ref_name:?}").into())
+}
+
+fn sha256_hex_sized(bytes: &[u8], target_len: usize) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
     }
+    if target_len == 40 {
+        hex.truncate(40);
+    }
+    hex
 }
 
 fn verify_commit_oid(repo: &Path, oid: &str, label: &str) -> Result<(), CommandError> {
@@ -874,62 +882,28 @@ fn verify_commit_oid(repo: &Path, oid: &str, label: &str) -> Result<(), CommandE
     Ok(())
 }
 
-/// Reads an exact ref target without Git DWIM fallback. Returns `None` if absent.
-/// Rejects symbolic refs and non-commit targets.
-fn read_exact_proposal_ref(
+/// Reads a stored encrypted proposal record by exact logical ref name. Returns `None` if absent.
+fn read_proposal_record_by_ref(
     repo: &Path,
     ref_name: &str,
-) -> Result<Option<(String, i64)>, CommandError> {
-    validate_proposal_ref(ref_name)?;
-    let raw = git_text(
-        repo,
-        &[
-            "for-each-ref",
-            "--format=%(refname)%00%(objectname)%00%(objecttype)%00%(symref)%00%(committerdate:unix)",
-            ref_name,
-        ],
-    )?;
-    for line in raw.lines() {
-        if line.is_empty() {
-            continue;
-        }
-        let mut parts = line.split('\0');
-        let found_ref = parts.next().unwrap_or_default();
-        if found_ref != ref_name {
-            continue;
-        }
-        let oid = parts.next().unwrap_or_default().trim();
-        let obj_type = parts.next().unwrap_or_default().trim();
-        let symref = parts.next().unwrap_or_default().trim();
-        let committer_unix_str = parts.next().unwrap_or_default().trim();
-        if !symref.is_empty() {
-            return Err(format!("Refusing symbolic proposal ref {ref_name} -> {symref}").into());
-        }
-        if obj_type != "commit" {
-            return Err(format!(
-                "Proposal ref {ref_name} targets non-commit object type {obj_type:?}"
-            )
-            .into());
-        }
-        if !is_full_lowercase_oid(oid) {
-            return Err(format!("Proposal ref {ref_name} holds invalid OID {oid:?}").into());
-        }
-        let committer_unix = committer_unix_str
-            .parse::<i64>()
-            .map_err(|_| format!("Invalid committer timestamp on {ref_name}"))?;
-        return Ok(Some((oid.to_string(), committer_unix)));
-    }
-    Ok(None)
+) -> Result<Option<ProposalRecord>, CommandError> {
+    let (branch_hash, source_commit_oid) = split_proposal_ref(ref_name)?;
+    let store = SnapshotStore::open(repo)?;
+    let ns = proposal_store_namespace(branch_hash);
+    let Some((_, bytes)) = store.read(&ns, source_commit_oid)? else {
+        return Ok(None);
+    };
+    let record: ProposalRecord = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("Failed decoding proposal record {ref_name}: {e}"))?;
+    Ok(Some(record))
 }
 
 // ── Create / Read / List / Drop Proposals ────────────────────────────────────
 
-/// Builds a proposal commit in a **separate [`ObjectQuarantine`]** holding ONLY
-/// the proposed file blobs at their repo paths, 2 parents `[tip_oid, source_commit_oid]`,
-/// server `now` timestamps, and validated/escaped single-line trailers (`Resolver:`,
-/// `Requested-By:`), migrates the objects to the repository's ODB, and writes
-/// `refs/gitpulse/proposals/<sha256(branch)[:16]>/<source_commit_oid>` atomically
-/// via CAS (`update-ref --no-deref`).
+/// Persists a conflict proposal package inside the AEAD-encrypted local snapshot store
+/// under `proposals/<sha256(branch)[:16]>/<source_commit_oid>.enc` without writing to
+/// `.git/objects` or `.git/refs`. Preserves atomic CAS semantics (`expected_old_oid`),
+/// trailer validation/escaping, path collision checks, and `leak_scan` inspection.
 pub fn create_proposal(
     repo: &Path,
     request: &CreateProposalRequest,
@@ -948,7 +922,9 @@ pub fn create_proposal(
     let resolver = sanitize_proposal_trailer_value(&request.resolver)?;
     let requested_by = sanitize_proposal_trailer_value(&request.requested_by)?;
 
-    let mut parsed_files = Vec::with_capacity(request.files.len());
+    let oid_len = request.source_commit_oid.len();
+    let mut path_tree = SparsePathTree::default();
+    let mut stored_files = Vec::with_capacity(request.files.len());
     for file in &request.files {
         if !matches!(file.mode.as_str(), "100644" | "100755" | "120000") {
             return Err(format!(
@@ -965,129 +941,78 @@ pub fn create_proposal(
             .into());
         }
         let segments = validate_proposed_path(&file.path)?;
-        parsed_files.push((file, segments));
+        path_tree.insert(&segments, &file.path)?;
+        let blob_oid = sha256_hex_sized(&file.bytes, oid_len);
+        stored_files.push(ProposalFileRecord {
+            path: file.path.clone(),
+            mode: file.mode.clone(),
+            blob_oid,
+            bytes: file.bytes.clone(),
+        });
     }
+    stored_files.sort_by(|a, b| a.path.cmp(&b.path));
 
-    // Read observed current ref before quarantine/migration if caller did not supply CAS expected_old.
-    let expected_old = match &request.expected_old_oid {
+    let scan_blobs: Vec<(&str, &[u8])> = stored_files
+        .iter()
+        .map(|f| (f.path.as_str(), f.bytes.as_slice()))
+        .collect();
+    let scan = scan_named_blobs(scan_blobs.iter().copied());
+
+    let store = SnapshotStore::open(repo)?;
+    let _ = migrate_legacy_snapshot_refs_once(repo);
+    let ns = proposal_store_namespace(&branch_hash);
+
+    let zero_oid = absent_oid_for_len(oid_len);
+    let expected_old: Option<String> = match &request.expected_old_oid {
         Some(expected) => {
-            if !is_full_lowercase_oid(expected)
-                && expected != absent_oid_for_len(request.source_commit_oid.len())
-            {
+            if expected == zero_oid {
+                None
+            } else if is_full_lowercase_oid(expected) {
+                Some(expected.clone())
+            } else {
                 return Err(format!("Invalid expected_old_oid: {expected:?}").into());
             }
-            expected.clone()
         }
-        None => match read_exact_proposal_ref(repo, &ref_name)? {
-            Some((oid, _)) => oid,
-            None => absent_oid_for_len(request.source_commit_oid.len()).to_string(),
-        },
+        None => {
+            read_proposal_record_by_ref(repo, &ref_name)?.map(|rec| rec.summary.proposal_commit_oid)
+        }
     };
 
-    // Build all proposal objects inside a dedicated ObjectQuarantine.
-    let quarantine = ObjectQuarantine::new(repo).map_err(|e| CommandError::plain(e.to_string()))?;
-    let alternates = quarantine_alternates(repo)?;
-    let mut created_oids: Vec<String> = Vec::new();
-    let mut root_node = SparseTreeNode::default();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO);
+    let committer_unix = now.as_secs() as i64;
+    let now_nanos = now.as_nanos();
 
-    for (file, segments) in &parsed_files {
-        let blob_out = run_quarantined_with_stdin(
-            repo,
-            &quarantine,
-            &alternates,
-            &["hash-object", "-w", "--no-filters", "--stdin"],
-            &file.bytes,
-            DEFAULT_TIMEOUT,
-        )?;
-        let blob_oid = String::from_utf8_lossy(&blob_out).trim().to_string();
-        if !is_full_lowercase_oid(&blob_oid) {
-            return Err(format!("hash-object returned invalid OID: {blob_oid:?}").into());
-        }
-        created_oids.push(blob_oid.clone());
-        root_node.insert(segments, file.mode.clone(), blob_oid, &file.path)?;
+    let mut tree_hasher = Sha256::new();
+    tree_hasher.update(b"waylode-proposal-tree-v1\0");
+    for f in &stored_files {
+        tree_hasher.update(f.mode.as_bytes());
+        tree_hasher.update(b" ");
+        tree_hasher.update(f.blob_oid.as_bytes());
+        tree_hasher.update(b"\t");
+        tree_hasher.update(f.path.as_bytes());
+        tree_hasher.update(b"\0");
     }
+    let tree_oid = sha256_hex_sized(&tree_hasher.finalize(), oid_len);
 
-    let tree_oid =
-        root_node.write_tree_quarantined(repo, &quarantine, &alternates, &mut created_oids)?;
+    let mut commit_hasher = Sha256::new();
+    commit_hasher.update(b"waylode-proposal-commit-v1\0");
+    commit_hasher.update(tree_oid.as_bytes());
+    commit_hasher.update(b"\0");
+    commit_hasher.update(request.tip_oid.as_bytes());
+    commit_hasher.update(b"\0");
+    commit_hasher.update(request.source_commit_oid.as_bytes());
+    commit_hasher.update(b"\0");
+    commit_hasher.update(resolver.as_bytes());
+    commit_hasher.update(b"\0");
+    commit_hasher.update(requested_by.as_bytes());
+    commit_hasher.update(b"\0");
+    commit_hasher.update(now_nanos.to_le_bytes());
+    let proposal_commit_oid = sha256_hex_sized(&commit_hasher.finalize(), oid_len);
 
-    let message = format!(
-        "gitpulse: proposals for landing {} onto {}\n\nResolver: {resolver}\nRequested-By: {requested_by}\n",
-        request.source_commit_oid, request.tip_oid
-    );
-
-    let mut commit_args: Vec<&str> = SNAPSHOT_IDENTITY_ARGS.to_vec();
-    commit_args.extend(["commit-tree", &tree_oid, "-p", &request.tip_oid]);
-    if request.source_commit_oid != request.tip_oid {
-        commit_args.extend(["-p", &request.source_commit_oid]);
-    }
-    commit_args.extend(["-F", "-"]);
-
-    // `git_spawn_quarantined_streaming` strips GIT_AUTHOR_DATE and
-    // GIT_COMMITTER_DATE via `pin_git_environment`, so Git records server `now`.
-    let commit_out = run_quarantined_with_stdin(
-        repo,
-        &quarantine,
-        &alternates,
-        &commit_args,
-        message.as_bytes(),
-        DEFAULT_TIMEOUT,
-    )?;
-    let proposal_commit_oid = String::from_utf8_lossy(&commit_out).trim().to_string();
-    if !is_full_lowercase_oid(&proposal_commit_oid) {
-        return Err(format!("commit-tree returned invalid OID: {proposal_commit_oid:?}").into());
-    }
-    created_oids.push(proposal_commit_oid.clone());
-
-    // Migrate objects from quarantine into the repository ODB before CAS update-ref.
-    let mut oid_list = String::new();
-    for oid in &created_oids {
-        oid_list.push_str(oid);
-        oid_list.push('\n');
-    }
-    let pack_bytes = run_quarantined_with_stdin(
-        repo,
-        &quarantine,
-        &alternates,
-        &["pack-objects", "--stdout", "-q"],
-        oid_list.as_bytes(),
-        DEFAULT_TIMEOUT,
-    )?;
-    let unpack_run = git_captured_with_stdin(repo, &["unpack-objects", "-q"], &pack_bytes)?
-        .require_complete("git unpack-objects")?;
-    if !unpack_run.success {
-        return Err(format!(
-            "Failed to migrate proposal objects from quarantine: {}",
-            String::from_utf8_lossy(&unpack_run.stderr).trim()
-        )
-        .into());
-    }
-    drop(quarantine);
-
-    // Atomic CAS ref update.
-    let update_run = git_captured(
-        repo,
-        &[
-            "update-ref",
-            "--no-deref",
-            &ref_name,
-            &proposal_commit_oid,
-            &expected_old,
-        ],
-    )?
-    .require_complete("git update-ref")?;
-    if !update_run.success {
-        return Err(format!(
-            "CAS ref update failed for {ref_name} (expected {expected_old}): {}",
-            String::from_utf8_lossy(&update_run.stderr).trim()
-        )
-        .into());
-    }
-
-    let (_, committer_unix) = read_exact_proposal_ref(repo, &ref_name)?
-        .ok_or_else(|| format!("Proposal ref {ref_name} missing immediately after write"))?;
-
-    Ok(ProposalSummary {
-        ref_name,
+    let summary = ProposalSummary {
+        ref_name: ref_name.clone(),
         branch_hash,
         source_commit_oid: request.source_commit_oid.clone(),
         proposal_commit_oid,
@@ -1096,80 +1021,42 @@ pub fn create_proposal(
         committer_unix,
         resolver,
         requested_by,
-    })
-}
+    };
+    let record = ProposalRecord {
+        v: 1,
+        summary: summary.clone(),
+        files: stored_files,
+        scan,
+    };
+    let payload = Zeroizing::new(
+        serde_json::to_vec(&record)
+            .map_err(|e| format!("Failed serializing proposal record: {e}"))?,
+    );
 
-fn parse_proposal_commit(
-    repo: &Path,
-    ref_name: &str,
-    proposal_commit_oid: &str,
-    committer_unix: i64,
-) -> Result<ProposalSummary, CommandError> {
-    let raw = git_text(repo, &["cat-file", "commit", proposal_commit_oid])?;
-    let (header, body) = raw
-        .split_once("\n\n")
-        .ok_or_else(|| format!("Proposal commit {proposal_commit_oid} has no message body"))?;
-
-    let mut tree_oid: Option<String> = None;
-    let mut parents: Vec<String> = Vec::new();
-    for line in header.lines() {
-        if let Some(rest) = line.strip_prefix("tree ") {
-            tree_oid = Some(rest.trim().to_string());
-        } else if let Some(rest) = line.strip_prefix("parent ") {
-            parents.push(rest.trim().to_string());
-        }
-    }
-    let tree_oid = tree_oid
-        .filter(|oid| is_full_lowercase_oid(oid))
-        .ok_or_else(|| format!("Proposal commit {proposal_commit_oid} missing valid tree"))?;
-    let tip_oid = parents
-        .first()
-        .filter(|oid| is_full_lowercase_oid(oid))
-        .cloned()
-        .ok_or_else(|| format!("Proposal commit {proposal_commit_oid} missing tip parent"))?;
-
-    let rest = ref_name
-        .strip_prefix(PROPOSAL_REF_PREFIX)
-        .ok_or_else(|| format!("Invalid proposal ref {ref_name:?}"))?;
-    let (branch_hash, source_commit_oid_from_ref) = rest
-        .split_once('/')
-        .ok_or_else(|| format!("Invalid proposal ref {ref_name:?}"))?;
-
-    let source_commit_oid = parents
-        .get(1)
-        .filter(|oid| is_full_lowercase_oid(oid))
-        .cloned()
-        .unwrap_or_else(|| source_commit_oid_from_ref.to_string());
-
-    let mut resolver = String::new();
-    let mut requested_by = String::new();
-    for line in body.lines() {
-        if let Some(val) = line.strip_prefix("Resolver: ") {
-            if resolver.is_empty() {
-                resolver = val.trim().to_string();
-            }
-        } else if let Some(val) = line.strip_prefix("Requested-By: ") {
-            if requested_by.is_empty() {
-                requested_by = val.trim().to_string();
-            }
-        }
+    let updated = store.put_cas_if(
+        &ns,
+        &request.source_commit_oid,
+        &payload,
+        |existing| match (&expected_old, existing) {
+            (None, None) => true,
+            (Some(exp), Some(bytes)) => serde_json::from_slice::<ProposalRecord>(bytes)
+                .map(|rec| rec.summary.proposal_commit_oid == *exp)
+                .unwrap_or(false),
+            _ => false,
+        },
+    )?;
+    if !updated {
+        let exp_display = expected_old.as_deref().unwrap_or(zero_oid);
+        return Err(
+            format!("CAS ref update failed for {ref_name} (expected {exp_display})").into(),
+        );
     }
 
-    Ok(ProposalSummary {
-        ref_name: ref_name.to_string(),
-        branch_hash: branch_hash.to_string(),
-        source_commit_oid,
-        proposal_commit_oid: proposal_commit_oid.to_string(),
-        tree_oid,
-        tip_oid,
-        committer_unix,
-        resolver,
-        requested_by,
-    })
+    Ok(summary)
 }
 
 /// Reads a proposal package by `(branch, source_commit_oid)`.
-/// Returns `Ok(None)` when the proposal ref does not exist.
+/// Returns `Ok(None)` when the proposal does not exist.
 pub fn read_proposal(
     repo: &Path,
     branch: &str,
@@ -1179,126 +1066,64 @@ pub fn read_proposal(
     read_proposal_by_ref(repo, &ref_name)
 }
 
-/// Reads a proposal package by exact full proposal ref (`refs/gitpulse/proposals/<hash16>/<oid>`).
+/// Reads a proposal package by exact logical proposal ref (`refs/gitpulse/proposals/<hash16>/<oid>`).
 pub fn read_proposal_by_ref(
     repo: &Path,
     ref_name: &str,
 ) -> Result<Option<ProposalPackage>, CommandError> {
-    let Some((proposal_commit_oid, committer_unix)) = read_exact_proposal_ref(repo, ref_name)?
-    else {
+    let Some(record) = read_proposal_record_by_ref(repo, ref_name)? else {
         return Ok(None);
     };
-    let summary = parse_proposal_commit(repo, ref_name, &proposal_commit_oid, committer_unix)?;
-
-    let ls_run = git_captured(repo, &["ls-tree", "-r", "-z", &summary.tree_oid])?
-        .require_complete("git ls-tree")?;
-    if !ls_run.success {
-        return Err(format!(
-            "Failed reading proposal tree {}: {}",
-            summary.tree_oid,
-            String::from_utf8_lossy(&ls_run.stderr).trim()
-        )
-        .into());
-    }
-
-    let mut files = Vec::new();
-    for record in ls_run.stdout.split(|&b| b == 0).filter(|r| !r.is_empty()) {
-        if files.len() >= MAX_PROPOSAL_FILES {
-            return Err(format!(
-                "Proposal tree {} exceeds maximum file count ({MAX_PROPOSAL_FILES})",
-                summary.tree_oid
-            )
-            .into());
-        }
-        let Some(tab) = record.iter().position(|&b| b == b'\t') else {
-            return Err("Malformed ls-tree record in proposal tree".into());
-        };
-        let meta = std::str::from_utf8(&record[..tab])
-            .map_err(|e| format!("Invalid UTF-8 in proposal ls-tree header: {e}"))?;
-        let path = std::str::from_utf8(&record[tab + 1..])
-            .map_err(|e| format!("Invalid UTF-8 in proposal file path: {e}"))?;
-        let mut fields = meta.split_whitespace();
-        let mode = fields.next().unwrap_or_default();
-        let obj_type = fields.next().unwrap_or_default();
-        let blob_oid = fields.next().unwrap_or_default();
-        if obj_type != "blob" || !is_full_lowercase_oid(blob_oid) {
-            return Err(format!(
-                "Invalid proposal tree entry for {path:?}: type={obj_type:?}, oid={blob_oid:?}"
-            )
-            .into());
-        }
-        validate_proposed_path(path)?;
-        let size_text = git_text(repo, &["cat-file", "-s", blob_oid])?;
-        let size: usize = size_text
-            .trim()
-            .parse()
-            .map_err(|_| format!("Invalid blob size for {blob_oid}"))?;
-        if size > MAX_PROPOSAL_FILE_BYTES {
-            return Err(format!(
-                "Proposal blob {blob_oid} ({path}) exceeds {MAX_PROPOSAL_FILE_BYTES} bytes"
-            )
-            .into());
-        }
-        let bytes = crate::engine::git_cli::git(repo, &["cat-file", "blob", blob_oid])?;
-        files.push(ProposedFileEntry {
-            path: path.to_string(),
-            mode: mode.to_string(),
-            blob_oid: blob_oid.to_string(),
-            bytes,
-        });
-    }
-
-    Ok(Some(ProposalPackage { summary, files }))
+    let files = record
+        .files
+        .into_iter()
+        .map(|f| ProposedFileEntry {
+            path: f.path,
+            mode: f.mode,
+            blob_oid: f.blob_oid,
+            bytes: f.bytes,
+        })
+        .collect();
+    Ok(Some(ProposalPackage {
+        summary: record.summary,
+        files,
+    }))
 }
 
-/// Lists proposals under `refs/gitpulse/proposals/` (or for a single `branch`
-/// when `Some`), sorted newest first. Skips symbolic refs or non-commit targets
-/// cleanly and counts them in `skipped`.
+/// Lists proposals stored in the encrypted local store (or for a single `branch`
+/// when `Some`), sorted newest first. Skips malformed records cleanly and counts
+/// them in `skipped`.
 pub fn list_proposals_report(
     repo: &Path,
     branch: Option<&str>,
 ) -> Result<ProposalListReport, CommandError> {
-    let prefix = match branch {
-        Some(b) => format!("{PROPOSAL_REF_PREFIX}{}/", branch_proposal_hash(b)?),
-        None => PROPOSAL_REF_PREFIX.to_string(),
+    let store = SnapshotStore::open(repo)?;
+    let branch_hashes: Vec<String> = match branch {
+        Some(b) => vec![branch_proposal_hash(b)?],
+        None => store.list_subnamespaces(PROPOSAL_STORE_PREFIX)?,
     };
-    let raw = git_text(
-        repo,
-        &[
-            "for-each-ref",
-            "--format=%(refname)%00%(objectname)%00%(objecttype)%00%(symref)%00%(committerdate:unix)",
-            &prefix,
-        ],
-    )?;
 
     let mut proposals = Vec::new();
     let mut skipped = 0usize;
-    for line in raw.lines() {
-        if line.is_empty() {
-            continue;
-        }
-        let mut parts = line.split('\0');
-        let ref_name = parts.next().unwrap_or_default();
-        let oid = parts.next().unwrap_or_default().trim();
-        let obj_type = parts.next().unwrap_or_default().trim();
-        let symref = parts.next().unwrap_or_default().trim();
-        let committer_unix_str = parts.next().unwrap_or_default().trim();
-
-        if !symref.is_empty()
-            || obj_type != "commit"
-            || !is_valid_proposal_ref(ref_name)
-            || !is_full_lowercase_oid(oid)
-        {
-            skipped += 1;
-            continue;
-        }
-        let Ok(committer_unix) = committer_unix_str.parse::<i64>() else {
-            skipped += 1;
-            continue;
-        };
-        match parse_proposal_commit(repo, ref_name, oid, committer_unix) {
-            Ok(summary) => proposals.push(summary),
-            Err(_) => skipped += 1,
+    for branch_hash in branch_hashes {
+        let ns = proposal_store_namespace(&branch_hash);
+        let ids = store.list(&ns)?;
+        for id in ids {
+            let Ok(Some((_, bytes))) = store.read(&ns, &id) else {
+                skipped += 1;
+                continue;
+            };
+            let Ok(record) = serde_json::from_slice::<ProposalRecord>(&bytes) else {
+                skipped += 1;
+                continue;
+            };
+            if !is_valid_proposal_ref(&record.summary.ref_name)
+                || !is_full_lowercase_oid(&record.summary.proposal_commit_oid)
+            {
+                skipped += 1;
+                continue;
+            }
+            proposals.push(record.summary);
         }
     }
 
@@ -1318,10 +1143,8 @@ pub fn list_proposals(
     Ok(list_proposals_report(repo, branch)?.proposals)
 }
 
-/// Idempotently drops a proposal ref on successful land via CAS (`OldOID = observed,
-/// NewOID = ZeroOID`). Returns `Ok(true)` if deleted, `Ok(false)` if already absent
-/// (or concurrently deleted by a sweep). Refuses symbolic/non-commit refs or a
-/// concurrent overwrite to a different OID.
+/// Idempotently drops a proposal on successful land via CAS. Returns `Ok(true)` if deleted,
+/// `Ok(false)` if already absent (or concurrently deleted by a sweep).
 pub fn drop_proposal(
     repo: &Path,
     branch: &str,
@@ -1331,28 +1154,20 @@ pub fn drop_proposal(
     drop_proposal_by_ref(repo, &ref_name)
 }
 
-/// Idempotent CAS drop of an exact proposal ref (`refs/gitpulse/proposals/<hash16>/<oid>`).
+/// Idempotent CAS drop of an exact proposal (`refs/gitpulse/proposals/<hash16>/<oid>`).
 pub fn drop_proposal_by_ref(repo: &Path, ref_name: &str) -> Result<bool, CommandError> {
-    let Some((observed_oid, _)) = read_exact_proposal_ref(repo, ref_name)? else {
+    let Some(observed) = read_proposal_record_by_ref(repo, ref_name)? else {
         return Ok(false);
     };
-    let run = git_captured(
-        repo,
-        &["update-ref", "-d", "--no-deref", ref_name, &observed_oid],
-    )?
-    .require_complete("git update-ref -d")?;
-    if run.success {
-        return Ok(true);
+    match cas_delete_proposal_ref(repo, ref_name, &observed.summary.proposal_commit_oid)? {
+        CasDeleteOutcome::Deleted => Ok(true),
+        CasDeleteOutcome::AlreadyGone => Ok(false),
+        CasDeleteOutcome::Moved => Err(format!(
+            "CAS drop failed for {ref_name} (expected {})",
+            observed.summary.proposal_commit_oid
+        )
+        .into()),
     }
-    // Idempotent if a concurrent sweeper deleted it before our delete landed.
-    if read_exact_proposal_ref(repo, ref_name)?.is_none() {
-        return Ok(false);
-    }
-    Err(format!(
-        "CAS drop failed for {ref_name} (expected {observed_oid}): {}",
-        String::from_utf8_lossy(&run.stderr).trim()
-    )
-    .into())
 }
 
 // ── Coalescing TTL/Cap ProposalSweeper ───────────────────────────────────────
@@ -1530,15 +1345,9 @@ impl ProposalSweeper {
         mut before_delete: impl FnMut(&str, &str),
     ) -> Result<SweepReport, CommandError> {
         let branch_hash = branch_proposal_hash(branch)?;
-        let prefix = format!("{PROPOSAL_REF_PREFIX}{branch_hash}/");
-        let raw = git_text(
-            repo,
-            &[
-                "for-each-ref",
-                "--format=%(refname)%00%(objectname)%00%(objecttype)%00%(symref)%00%(committerdate:unix)",
-                &prefix,
-            ],
-        )?;
+        let store = SnapshotStore::open(repo)?;
+        let ns = proposal_store_namespace(&branch_hash);
+        let ids = store.list(&ns)?;
 
         struct Candidate {
             ref_name: String,
@@ -1550,29 +1359,22 @@ impl ProposalSweeper {
         let mut survivors: Vec<Candidate> = Vec::new();
         let ttl_secs = self.ttl.as_secs();
 
-        for line in raw.lines() {
-            if line.is_empty() {
-                continue;
-            }
-            let mut parts = line.split('\0');
-            let ref_name = parts.next().unwrap_or_default();
-            let oid = parts.next().unwrap_or_default().trim();
-            let obj_type = parts.next().unwrap_or_default().trim();
-            let symref = parts.next().unwrap_or_default().trim();
-            let committer_unix_str = parts.next().unwrap_or_default().trim();
-
-            if !symref.is_empty()
-                || obj_type != "commit"
-                || !is_valid_proposal_ref(ref_name)
-                || !is_full_lowercase_oid(oid)
-            {
-                report.skipped += 1;
-                continue;
-            }
-            let Ok(committer_unix) = committer_unix_str.parse::<i64>() else {
+        for id in ids {
+            let Ok(Some((_, bytes))) = store.read(&ns, &id) else {
                 report.skipped += 1;
                 continue;
             };
+            let Ok(record) = serde_json::from_slice::<ProposalRecord>(&bytes) else {
+                report.skipped += 1;
+                continue;
+            };
+            let ref_name = record.summary.ref_name.as_str();
+            let oid = record.summary.proposal_commit_oid.as_str();
+            let committer_unix = record.summary.committer_unix;
+            if !is_valid_proposal_ref(ref_name) || !is_full_lowercase_oid(oid) {
+                report.skipped += 1;
+                continue;
+            }
 
             let expired =
                 now_unix > committer_unix && (now_unix - committer_unix) as u64 > ttl_secs;
@@ -1621,33 +1423,24 @@ enum CasDeleteOutcome {
     Moved,
 }
 
-/// CAS-safe delete equivalent to `OldOID = observed_oid, NewOID = ZeroOID`.
-/// Leaves any newer concurrent overwrite intact if the ref already moved.
+/// CAS-safe delete on the encrypted proposal record.
+/// Leaves any newer concurrent overwrite intact if the record's `proposal_commit_oid` changed.
 fn cas_delete_proposal_ref(
     repo: &Path,
     ref_name: &str,
     observed_oid: &str,
 ) -> Result<CasDeleteOutcome, CommandError> {
-    let zero_oid = absent_oid_for_len(observed_oid.len());
-    let stdin = format!("update {ref_name}\0{zero_oid}\0{observed_oid}\0");
-    let run = git_captured_with_stdin(
-        repo,
-        &["update-ref", "--no-deref", "--stdin", "-z"],
-        stdin.as_bytes(),
-    )?
-    .require_complete("git update-ref --stdin")?;
-    if run.success {
-        return Ok(CasDeleteOutcome::Deleted);
-    }
-    match read_exact_proposal_ref(repo, ref_name) {
-        Ok(None) => Ok(CasDeleteOutcome::AlreadyGone),
-        Ok(Some((current_oid, _))) if current_oid != observed_oid => Ok(CasDeleteOutcome::Moved),
-        Ok(Some(_)) => Err(format!(
-            "Failed deleting proposal ref {ref_name}: {}",
-            String::from_utf8_lossy(&run.stderr).trim()
-        )
-        .into()),
-        Err(_) => Ok(CasDeleteOutcome::Moved),
+    let (branch_hash, source_commit_oid) = split_proposal_ref(ref_name)?;
+    let store = SnapshotStore::open(repo)?;
+    let ns = proposal_store_namespace(branch_hash);
+    match store.delete_cas_if(&ns, source_commit_oid, |bytes| {
+        serde_json::from_slice::<ProposalRecord>(bytes)
+            .map(|rec| rec.summary.proposal_commit_oid == observed_oid)
+            .unwrap_or(false)
+    })? {
+        CasDeleteResult::Deleted => Ok(CasDeleteOutcome::Deleted),
+        CasDeleteResult::AlreadyGone => Ok(CasDeleteOutcome::AlreadyGone),
+        CasDeleteResult::Moved => Ok(CasDeleteOutcome::Moved),
     }
 }
 
@@ -1937,20 +1730,17 @@ mod tests {
             summary.requested_by
         );
 
-        // Verify 2 parents [tip, source_commit_oid], sparse tree (ONLY proposed files), and no raw injected trailer.
-        let commit_raw =
-            git_text(&repo, &["cat-file", "commit", &summary.proposal_commit_oid]).unwrap();
-        let parent_lines: Vec<&str> = commit_raw
-            .lines()
-            .filter(|l| l.starts_with("parent "))
-            .collect();
-        assert_eq!(
-            parent_lines,
-            vec![format!("parent {tip}"), format!("parent {feat}")]
+        // Verify zero hidden Git refs and zero new Git objects were created for the proposal.
+        assert!(
+            git_text(&repo, &["for-each-ref", PROPOSAL_REF_PREFIX])
+                .unwrap()
+                .trim()
+                .is_empty(),
+            "proposals must not write refs/gitpulse/proposals/* Git refs"
         );
         assert!(
-            !commit_raw.lines().any(|l| l.starts_with("Fake-Trailer:")),
-            "injected trailer leaked into commit:\n{commit_raw}"
+            git_text(&repo, &["cat-file", "-t", &summary.proposal_commit_oid]).is_err(),
+            "proposal commit must not be written to .git/objects"
         );
 
         // List proposals for branch and globally.

@@ -1669,6 +1669,10 @@
         "minLength": 1,
         "type": "string"
       },
+      "confirm_secrets": {
+        "description": "Explicitly confirm re-materializing snapshot contents flagged by secret scan (default false)",
+        "type": "boolean"
+      },
       "force": {
         "description": "Overwrite uncommitted changes in the worktree (default false)",
         "type": "boolean"

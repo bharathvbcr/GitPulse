@@ -320,6 +320,7 @@ pub async fn cmd_restore_turn_checkpoint(
     worktree_path: Option<String>,
     checkpoint_ref: String,
     force: Option<bool>,
+    confirm_secrets: Option<bool>,
 ) -> Result<crate::engine::turn_checkpoint::TurnCheckpointRestore, IpcError> {
     off_thread(move || {
         let wt_str = worktree_path
@@ -329,11 +330,12 @@ pub async fn cmd_restore_turn_checkpoint(
             .unwrap_or(&repo_path);
         let argv = ["git", "read-tree", "--reset", "-u", &checkpoint_ref];
         let _ = guard(wt_str, &argv)?;
-        let restored = crate::engine::turn_checkpoint::restore_turn_checkpoint(
+        let restored = crate::engine::turn_checkpoint::restore_turn_checkpoint_with_options(
             std::path::Path::new(&repo_path),
             std::path::Path::new(wt_str),
             &checkpoint_ref,
             force.unwrap_or(false),
+            confirm_secrets.unwrap_or(false),
         )
         .map_err(CommandError::from)?;
         crate::ledger::record_turn_checkpoint_restore_event(

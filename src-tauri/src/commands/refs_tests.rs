@@ -33,18 +33,21 @@ fn restore_turn_checkpoint_and_non_standard_ref_inventory_commands_work() {
         .to_string();
     crate::test_support::git_in(repo, &["update-ref", "refs/backup/save-1", &head_oid]);
 
-    // Inventory command sees both refs/gitpulse and refs/backup without mutating them.
+    // Inventory command sees refs/backup without mutating it, and turn checkpoints
+    // are stored in the encrypted local store rather than refs/gitpulse/*.
     let inv = tauri::async_runtime::block_on(cmd_non_standard_ref_inventory(repo_str.clone()))
         .expect("cmd_non_standard_ref_inventory");
-    assert!(inv.total_refs >= 2);
+    assert!(inv.total_refs >= 1);
     assert!(inv
         .namespaces
         .iter()
         .any(|n| n.namespace == "refs/backup" && n.count == 1));
-    assert!(inv
-        .namespaces
-        .iter()
-        .any(|n| n.namespace == "refs/gitpulse" && n.count >= 1));
+    assert!(
+        !inv.namespaces
+            .iter()
+            .any(|n| n.namespace == "refs/gitpulse"),
+        "turn checkpoints must not create refs/gitpulse/* Git refs"
+    );
 
     // Mutate tracked.txt further and verify restore refuses without force, then succeeds with force.
     std::fs::write(repo.join("tracked.txt"), "v3-dirty\n").unwrap();
@@ -53,6 +56,7 @@ fn restore_turn_checkpoint_and_non_standard_ref_inventory_commands_work() {
         None,
         cp_ref.clone(),
         Some(false),
+        None,
     ));
     assert!(refused.is_err());
 
@@ -61,6 +65,7 @@ fn restore_turn_checkpoint_and_non_standard_ref_inventory_commands_work() {
         None,
         cp_ref.clone(),
         Some(true),
+        None,
     ))
     .expect("cmd_restore_turn_checkpoint with force");
     assert_eq!(restored.checkpoint_ref, cp_ref);
@@ -102,6 +107,7 @@ fn restore_turn_checkpoint_and_non_standard_ref_inventory_commands_work() {
         Some(wt_str.clone()),
         wt_ref.clone(),
         Some(true),
+        None,
     ))
     .expect("linked worktree restore");
     assert_eq!(wt_restored.checkpoint_ref, wt_ref);

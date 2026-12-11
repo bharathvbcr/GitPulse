@@ -85,13 +85,14 @@ export async function diffTurnCheckpoint(
 export async function restoreTurnCheckpoint(
   repoPath: string,
   checkpointRef: string,
-  options: { worktreePath?: string | null; force?: boolean } = {},
+  options: { worktreePath?: string | null; force?: boolean; confirmSecrets?: boolean } = {},
 ): Promise<TurnCheckpointRestore> {
   return invoke<TurnCheckpointRestore>("cmd_restore_turn_checkpoint", {
     repoPath,
     worktreePath: options.worktreePath ?? null,
     checkpointRef,
     force: options.force ?? false,
+    confirmSecrets: options.confirmSecrets ?? false,
   });
 }
 

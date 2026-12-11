@@ -11,15 +11,17 @@
 //! the result.
 
 use crate::engine::agent_bus::{self, AgentBusMessage, MAX_MESSAGE_BODY_BYTES};
-use crate::engine::git_cli::{
-    self, git_captured, git_captured_with_stdin, git_text, git_with_index,
-};
-use crate::engine::git_writer::{
-    absent_oid_for_len, is_full_oid, validate_ref_name, SNAPSHOT_IDENTITY_ARGS,
+use crate::engine::git_cli::{self, git_captured, git_text};
+use crate::engine::git_writer::{is_full_oid, validate_ref_name};
+use crate::engine::snapshot_store::{
+    format_secret_block_error, migrate_legacy_snapshot_refs_once, scan_named_blobs,
+    SnapshotScanSummary, SnapshotStore,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use sha2::{Digest, Sha256};
+use std::path::Path;
+use zeroize::Zeroizing;
 
 /// The envelope version this build writes and the newest it reads.
 pub const ENVELOPE_VERSION: u32 = 1;
@@ -353,8 +355,6 @@ pub fn base_oid_from_body(body: &str) -> Option<String> {
 
 // ── git ──────────────────────────────────────────────────────────────────────────────
 
-const STAGING_FLAGS: [&str; 4] = ["-c", "core.fsmonitor=false", "-c", "core.splitIndex=false"];
-
 fn run_ok(repo: &Path, args: &[&str]) -> Result<String, String> {
     git_text(repo, args)
         .map(|out| out.trim().to_string())
@@ -375,43 +375,34 @@ pub fn head_oid(repo: &Path) -> Result<String, String> {
     })
 }
 
-/// A private index file beside the worktree's git directory, removed however the snapshot ends.
-struct PrivateIndex(PathBuf);
-
-impl PrivateIndex {
-    fn new(repo: &Path) -> Result<Self, String> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-        let git_dir =
-            git_cli::resolve_git_dir(repo).map_err(crate::ipc_error::CommandError::into_message)?;
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        Ok(Self(git_dir.join(format!(
-            "waylode-handoff-index-{}-{nanos}-{}",
-            std::process::id(),
-            SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ))))
-    }
-
-    fn git(&self, repo: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-        let mut full: Vec<&str> = STAGING_FLAGS.to_vec();
-        full.extend_from_slice(args);
-        git_with_index(repo, &self.0, &full, b"")
-            .map_err(crate::ipc_error::CommandError::into_message)
-    }
+/// One file captured inside an encrypted handoff work snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoffWorkEntry {
+    pub path: String,
+    /// `None` means the tracked file was deleted in the working tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<Vec<u8>>,
+    #[serde(default)]
+    pub executable: bool,
 }
 
-impl Drop for PrivateIndex {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-        let mut lock = self.0.clone().into_os_string();
-        lock.push(".lock");
-        let _ = std::fs::remove_file(PathBuf::from(lock));
-    }
+/// Encrypted payload persisted in `SnapshotStore` under `handoffs/<handoff_id>.enc`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HandoffWorkRecord {
+    pub v: u32,
+    pub handoff_id: String,
+    pub work_ref: String,
+    pub work_oid: String,
+    pub base_oid: String,
+    pub created_at: i64,
+    pub files: Vec<HandoffWorkEntry>,
+    #[serde(default)]
+    pub scan: SnapshotScanSummary,
 }
 
-/// A snapshot commit and the ref that keeps it.
+const HANDOFF_SNAPSHOT_NS: &str = "handoffs";
+
+/// A snapshot identifier and logical ref that keeps it in the encrypted local store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkSnapshot {
     pub base_oid: String,
@@ -481,8 +472,14 @@ pub fn secret_like_reason(path: &str) -> Option<&'static str> {
 }
 
 fn changed_tracked_paths(repo: &Path) -> Result<Vec<String>, String> {
-    let out = git_captured(repo, &["diff", "--name-only", "-z", "HEAD"])
-        .map_err(crate::ipc_error::CommandError::into_message)?;
+    // `--diff-filter=MDT` matches the prior `read-tree HEAD` + `add -u` contract:
+    // modified, deleted, or type-changed files tracked at HEAD are included, while
+    // newly staged-but-uncommitted files (`A`) must be named explicitly in `files`.
+    let out = git_captured(
+        repo,
+        &["diff", "--name-only", "--diff-filter=MDT", "-z", "HEAD"],
+    )
+    .map_err(crate::ipc_error::CommandError::into_message)?;
     if !out.success {
         return Err(format!(
             "git diff failed: {}",
@@ -499,12 +496,26 @@ fn changed_tracked_paths(repo: &Path) -> Result<Vec<String>, String> {
         .collect())
 }
 
-/// Everything a snapshot would copy is vetted before any object is written: the named files
-/// must stay inside the worktree, be regular files, not look like secrets, and not be ignored
-/// unless `force_ignored`; and the tracked changes plus named files must fit the file and byte
-/// bounds. A tracked change to a secret-like file is refused too, since `add -u` would copy it.
-/// Forcing never applies to a secret-like name.
-fn vet_snapshot_files(repo: &Path, files: &[String], force_ignored: bool) -> Result<(), String> {
+#[cfg(unix)]
+fn is_executable_meta(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn is_executable_meta(_meta: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// Everything a snapshot would copy is vetted before any encrypted record is written:
+/// the named files must stay inside the worktree, be regular files, not look like secrets
+/// (by name OR by `leak_scan` content inspection), and not be ignored unless `force_ignored`;
+/// and the tracked changes plus named files must fit the file and byte bounds.
+fn vet_snapshot_files(
+    repo: &Path,
+    files: &[String],
+    force_ignored: bool,
+) -> Result<(Vec<HandoffWorkEntry>, SnapshotScanSummary), String> {
     let tracked = changed_tracked_paths(repo)?;
     for path in &tracked {
         if let Some(reason) = secret_like_reason(path) {
@@ -557,17 +568,83 @@ fn vet_snapshot_files(repo: &Path, files: &[String], force_ignored: bool) -> Res
             "the snapshot would carry {bytes} bytes, over the limit of {MAX_SNAPSHOT_BYTES}"
         ));
     }
-    Ok(())
+
+    let mut entries = Vec::with_capacity(all.len());
+    for path in all {
+        let full = repo.join(&path);
+        match std::fs::symlink_metadata(&full) {
+            Ok(meta) => {
+                if meta.is_dir() {
+                    return Err(format!("{path} is a directory; name the files in it"));
+                }
+                let content =
+                    std::fs::read(&full).map_err(|e| format!("{path} cannot be read: {e}"))?;
+                entries.push(HandoffWorkEntry {
+                    path,
+                    content: Some(content),
+                    executable: is_executable_meta(&meta),
+                });
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                entries.push(HandoffWorkEntry {
+                    path,
+                    content: None,
+                    executable: false,
+                });
+            }
+            Err(err) => return Err(format!("{path} cannot be read: {err}")),
+        }
+    }
+
+    let scan_blobs: Vec<(&str, &[u8])> = entries
+        .iter()
+        .filter_map(|e| e.content.as_deref().map(|b| (e.path.as_str(), b)))
+        .collect();
+    let scan = scan_named_blobs(scan_blobs.iter().copied());
+    if !scan.is_clean() {
+        return Err(format_secret_block_error("handoff snapshot", &scan));
+    }
+
+    Ok((entries, scan))
 }
 
-/// Commits the worktree's tracked changes plus `files` on top of HEAD without touching the
-/// worktree, its index or its branch: a private index is seeded from HEAD, `add -u` stages the
-/// tracked changes, the named files are added, and the tree is committed as a child of HEAD under
-/// `refs/waylode/handoffs/<handoff_id>`. The ref is created only if absent, so a reused id fails
-/// instead of replacing an earlier snapshot.
+fn compute_work_oid(base: &str, handoff_id: &str, entries: &[HandoffWorkEntry]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"waylode-handoff-v1\0");
+    hasher.update(base.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(handoff_id.as_bytes());
+    hasher.update(b"\0");
+    for entry in entries {
+        hasher.update(entry.path.as_bytes());
+        hasher.update(b"\0");
+        hasher.update([u8::from(entry.executable)]);
+        match &entry.content {
+            Some(bytes) => {
+                hasher.update([1u8]);
+                hasher.update((bytes.len() as u64).to_le_bytes());
+                hasher.update(bytes);
+            }
+            None => hasher.update([0u8]),
+        }
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+/// Captures the worktree's tracked changes plus `files` on top of HEAD into an AEAD-encrypted
+/// local snapshot record under `handoffs/<handoff_id>.enc` without touching `.git/objects`,
+/// `.git/refs`, the worktree, its index, or its branch. The record is created exclusively
+/// (atomic lock + O_CREAT semantics), so a reused id fails instead of replacing an earlier
+/// snapshot.
 ///
-/// A file that is new and staged but never committed is not tracked at HEAD, so `add -u` misses
-/// it; name it in `files`. The files are vetted first by [`vet_snapshot_files`].
+/// A file that is new and staged but never committed is not tracked at HEAD, so tracked diff
+/// misses it; name it in `files`. The files are vetted first by [`vet_snapshot_files`].
 pub fn snapshot_work(
     repo: &Path,
     handoff_id: &str,
@@ -578,120 +655,188 @@ pub fn snapshot_work(
     let base = head_oid(repo)?;
     let reference = work_ref_name(handoff_id);
     validate_ref_name(&reference).map_err(|e| e.message().to_string())?;
-    let existing = git_captured(repo, &["show-ref", "--verify", "--quiet", &reference])
-        .map_err(crate::ipc_error::CommandError::into_message)?;
-    if existing.success {
+
+    let store = SnapshotStore::open(repo).map_err(|e| e.to_string())?;
+    let _ = migrate_legacy_snapshot_refs_once(repo);
+
+    if store
+        .exists(HANDOFF_SNAPSHOT_NS, handoff_id)
+        .map_err(|e| e.to_string())?
+    {
         return Err(format!(
             "{reference} already exists; a handoff id is used once"
         ));
     }
-    vet_snapshot_files(repo, files, force_ignored)?;
 
-    let index = PrivateIndex::new(repo)?;
-    index.git(repo, &["read-tree", "HEAD"])?;
-    index.git(repo, &["add", "-u"])?;
-    if !files.is_empty() {
-        let specs: Vec<String> = files.iter().map(|f| format!(":(literal){f}")).collect();
-        let mut args: Vec<&str> = vec!["add"];
-        if force_ignored {
-            args.push("--force");
+    let (entries, scan) = vet_snapshot_files(repo, files, force_ignored)?;
+    let work_oid = compute_work_oid(&base, handoff_id, &entries);
+    let created_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+
+    let record = HandoffWorkRecord {
+        v: ENVELOPE_VERSION,
+        handoff_id: handoff_id.to_string(),
+        work_ref: reference.clone(),
+        work_oid: work_oid.clone(),
+        base_oid: base.clone(),
+        created_at,
+        files: entries,
+        scan,
+    };
+    let payload = Zeroizing::new(
+        serde_json::to_vec(&record)
+            .map_err(|e| format!("failed to serialize handoff snapshot: {e}"))?,
+    );
+    match store.create_exclusive(HANDOFF_SNAPSHOT_NS, handoff_id, &payload) {
+        Ok(_) => {}
+        Err(crate::engine::snapshot_store::StoreError::AlreadyExists(_)) => {
+            return Err(format!(
+                "{reference} already exists; a handoff id is used once"
+            ));
         }
-        args.push("--");
-        args.extend(specs.iter().map(String::as_str));
-        index.git(repo, &args)?;
+        Err(err) => return Err(err.to_string()),
     }
-    let tree_out = index.git(repo, &["write-tree"])?;
-    let tree = String::from_utf8_lossy(&tree_out).trim().to_string();
-    oid("tree id", &tree)?;
-    drop(index);
 
-    let message = format!("waylode handoff {handoff_id}\n\nWaylode-Handoff: {handoff_id}\n");
-    let mut commit_args: Vec<&str> = SNAPSHOT_IDENTITY_ARGS.to_vec();
-    commit_args.extend(["commit-tree", &tree, "-p", &base, "-F", "-"]);
-    let commit_run = git_captured_with_stdin(repo, &commit_args, message.as_bytes())
-        .map_err(crate::ipc_error::CommandError::into_message)?;
-    if !commit_run.success {
-        return Err(format!(
-            "git commit-tree failed: {}",
-            String::from_utf8_lossy(&commit_run.stderr)
-                .chars()
-                .take(500)
-                .collect::<String>()
-        ));
-    }
-    let commit = String::from_utf8_lossy(&commit_run.stdout)
-        .trim()
-        .to_string();
-    oid("commit id", &commit)?;
-
-    let created = git_captured(
-        repo,
-        &[
-            "update-ref",
-            &reference,
-            &commit,
-            absent_oid_for_len(base.len()),
-        ],
-    )
-    .map_err(crate::ipc_error::CommandError::into_message)?;
-    if !created.success {
-        return Err(format!(
-            "cannot create {reference}: {}",
-            String::from_utf8_lossy(&created.stderr)
-                .chars()
-                .take(500)
-                .collect::<String>()
-        ));
-    }
     Ok(WorkSnapshot {
         base_oid: base,
         work_ref: reference,
-        work_oid: commit,
+        work_oid,
     })
 }
 
-/// Drops a handoff ref after a failed post, so no snapshot is kept for a handoff nobody received.
-pub fn drop_work_ref(repo: &Path, handoff_id: &str) {
-    let _ = git_captured(repo, &["update-ref", "-d", &work_ref_name(handoff_id)]);
+/// Reads and decrypts a handoff work snapshot from the local encrypted store.
+pub fn read_work_snapshot(
+    repo: &Path,
+    handoff_id: &str,
+) -> Result<Option<HandoffWorkRecord>, String> {
+    validate_handoff_id(handoff_id)?;
+    let store = SnapshotStore::open(repo).map_err(|e| e.to_string())?;
+    let Some((_, bytes)) = store
+        .read(HANDOFF_SNAPSHOT_NS, handoff_id)
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(None);
+    };
+    let record: HandoffWorkRecord = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("failed to decode handoff snapshot {handoff_id}: {e}"))?;
+    Ok(Some(record))
 }
 
-/// Drops every handoff ref whose snapshot commit is older than `max_age_secs` at `now_unix`:
-/// the work was never answered or never closed, and a ref nobody will read only pins objects.
-/// A ref whose handoff is still open (`keep_open`: offered, accepted, in progress or blocked)
-/// is kept whatever its age. Returns the refs dropped. Runs from the handoff path, so no
-/// thread is needed.
+/// Renders an in-memory unified diff of a handoff work snapshot against its `base_oid`
+/// without calling `git diff` on hidden refs or writing plaintext to disk.
+pub fn diff_work_snapshot(repo: &Path, handoff_id: &str) -> Result<String, String> {
+    let record = read_work_snapshot(repo, handoff_id)?
+        .ok_or_else(|| format!("handoff snapshot {handoff_id} not found"))?;
+    let paths: std::collections::BTreeSet<String> =
+        record.files.iter().map(|e| e.path.clone()).collect();
+    let base_map: std::collections::BTreeMap<String, (String, Vec<u8>)> =
+        crate::engine::snapshot_store::read_commit_blob_map(repo, &record.base_oid, &paths)
+            .into_iter()
+            .collect();
+    let mut after_map = base_map.clone();
+    for entry in &record.files {
+        match &entry.content {
+            Some(bytes) => {
+                let mode = if entry.executable {
+                    "100755".to_string()
+                } else {
+                    "100644".to_string()
+                };
+                after_map.insert(entry.path.clone(), (mode, bytes.clone()));
+            }
+            None => {
+                after_map.remove(&entry.path);
+            }
+        }
+    }
+    let pairs = crate::engine::snapshot_store::build_diff_pairs(&base_map, &after_map);
+    let (patch, _) = crate::engine::snapshot_store::render_unified_diff(&pairs, usize::MAX);
+    Ok(patch)
+}
+
+/// Materializes a handoff work snapshot into `repo`, re-scanning all file contents with
+/// `leak_scan` before writing and blocking if secrets are detected unless `confirm_secrets` is true.
+pub fn apply_work_snapshot(
+    repo: &Path,
+    handoff_id: &str,
+    confirm_secrets: bool,
+) -> Result<usize, String> {
+    let record = read_work_snapshot(repo, handoff_id)?
+        .ok_or_else(|| format!("handoff snapshot {handoff_id} not found"))?;
+    let scan_blobs: Vec<(&str, &[u8])> = record
+        .files
+        .iter()
+        .filter_map(|e| e.content.as_deref().map(|b| (e.path.as_str(), b)))
+        .collect();
+    let scan = scan_named_blobs(scan_blobs.iter().copied());
+    if !scan.is_clean() && !confirm_secrets {
+        return Err(format_secret_block_error("handoff snapshot restore", &scan));
+    }
+
+    let mut applied = 0usize;
+    for entry in &record.files {
+        let target = git_cli::sandbox_join(repo, &entry.path)?;
+        match &entry.content {
+            Some(bytes) => {
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        format!("failed to create directory for {}: {e}", entry.path)
+                    })?;
+                }
+                std::fs::write(&target, bytes)
+                    .map_err(|e| format!("failed to write {}: {e}", entry.path))?;
+                #[cfg(unix)]
+                if entry.executable {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ =
+                        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755));
+                }
+            }
+            None => {
+                let _ = std::fs::remove_file(&target);
+            }
+        }
+        applied += 1;
+    }
+    Ok(applied)
+}
+
+/// Drops an encrypted handoff snapshot file after a failed post or cleanup.
+pub fn drop_work_ref(repo: &Path, handoff_id: &str) {
+    if validate_handoff_id(handoff_id).is_err() {
+        return;
+    }
+    if let Ok(store) = SnapshotStore::open(repo) {
+        let _ = store.delete(HANDOFF_SNAPSHOT_NS, handoff_id);
+    }
+}
+
+/// Drops every encrypted handoff snapshot whose `created_at` is older than `max_age_secs`
+/// at `now_unix`. A handoff that is still open (`keep_open`) is kept whatever its age.
+/// Returns the logical `work_ref` names dropped.
 pub fn sweep_stale_work_refs(
     repo: &Path,
     now_unix: i64,
     max_age_secs: i64,
     keep_open: &std::collections::BTreeSet<String>,
 ) -> Result<Vec<String>, String> {
-    let listed = git_captured(
-        repo,
-        &[
-            "for-each-ref",
-            "--format=%(refname)%00%(committerdate:unix)",
-            REF_PREFIX,
-        ],
-    )
-    .map_err(crate::ipc_error::CommandError::into_message)?;
+    let store = SnapshotStore::open(repo).map_err(|e| e.to_string())?;
+    let ids = store.list(HANDOFF_SNAPSHOT_NS).map_err(|e| e.to_string())?;
     let mut dropped = Vec::new();
-    for line in String::from_utf8_lossy(&listed.stdout).lines() {
-        let Some((reference, stamp)) = line.split_once('\0') else {
+    for id in ids {
+        if validate_handoff_id(&id).is_err() || keep_open.contains(&id) {
+            continue;
+        }
+        let Ok(Some((_, bytes))) = store.read(HANDOFF_SNAPSHOT_NS, &id) else {
             continue;
         };
-        let Some(id) = reference.strip_prefix(REF_PREFIX) else {
+        let Ok(record) = serde_json::from_slice::<HandoffWorkRecord>(&bytes) else {
             continue;
         };
-        let Ok(created) = stamp.trim().parse::<i64>() else {
-            continue;
-        };
-        if validate_handoff_id(id).is_ok()
-            && !keep_open.contains(id)
-            && now_unix.saturating_sub(created) > max_age_secs
-        {
-            drop_work_ref(repo, id);
-            dropped.push(reference.to_string());
+        if now_unix.saturating_sub(record.created_at) > max_age_secs {
+            let _ = store.delete(HANDOFF_SNAPSHOT_NS, &id);
+            dropped.push(work_ref_name(&id));
         }
     }
     Ok(dropped)
@@ -1193,25 +1338,43 @@ mod tests {
         let snap = snapshot_work(root, "ho-snap", &["new.txt".to_string()], false).unwrap();
         assert_eq!(snap.base_oid, head_before);
         assert_eq!(snap.work_ref, "refs/waylode/handoffs/ho-snap");
-        assert_eq!(
-            run_ok(root, &["rev-parse", &snap.work_ref]).unwrap(),
-            snap.work_oid
-        );
-        assert_eq!(
-            run_ok(root, &["rev-parse", &format!("{}^", snap.work_oid)]).unwrap(),
-            head_before,
-            "the snapshot is a child of HEAD"
-        );
-        let at = |path: &str| run_ok(root, &["show", &format!("{}:{path}", snap.work_oid)]);
-        assert_eq!(at("tracked.txt").unwrap(), "one\ntwo");
-        assert_eq!(at("new.txt").unwrap(), "named");
         assert!(
-            at("unnamed.txt").is_err(),
+            run_ok(root, &["for-each-ref", "refs/waylode/handoffs/"])
+                .unwrap()
+                .is_empty(),
+            "handoff snapshots must not create refs/waylode/handoffs/* Git refs"
+        );
+        let stored = read_work_snapshot(root, "ho-snap")
+            .unwrap()
+            .expect("encrypted handoff snapshot exists");
+        assert_eq!(stored.work_oid, snap.work_oid);
+        assert_eq!(stored.base_oid, head_before);
+        let at = |path: &str| -> Option<String> {
+            stored
+                .files
+                .iter()
+                .find(|e| e.path == path)
+                .and_then(|e| e.content.as_deref())
+                .map(|b| {
+                    String::from_utf8_lossy(b)
+                        .trim_end_matches('\n')
+                        .to_string()
+                })
+        };
+        assert_eq!(at("tracked.txt").as_deref(), Some("one\ntwo"));
+        assert_eq!(at("new.txt").as_deref(), Some("named"));
+        assert!(
+            at("unnamed.txt").is_none(),
             "an unnamed untracked file is not captured"
         );
         // Characterization: a file staged as new but never committed is not tracked at HEAD, so
-        // add -u misses it unless it is named.
-        assert!(at("staged_new.txt").is_err());
+        // diff --diff-filter=MDT misses it unless it is named.
+        assert!(at("staged_new.txt").is_none());
+
+        // In-memory diff renders without hidden Git refs.
+        let diff = diff_work_snapshot(root, "ho-snap").unwrap();
+        assert!(diff.contains("tracked.txt"), "{diff}");
+        assert!(diff.contains("new.txt"), "{diff}");
 
         // The sender's worktree, index, branch and stray files are exactly as they were.
         assert_eq!(status(), status_before);
@@ -1232,14 +1395,21 @@ mod tests {
             .collect();
         assert!(
             leftovers.is_empty(),
-            "the private index is removed: {leftovers:?}"
+            "no private index is created: {leftovers:?}"
         );
 
         // A handoff id is used once.
         let again = snapshot_work(root, "ho-snap", &[], false).unwrap_err();
         assert!(again.contains("already exists"), "{again}");
+        let store = SnapshotStore::open(root).unwrap();
+        let enc_path = store.record_path(HANDOFF_SNAPSHOT_NS, "ho-snap").unwrap();
+        assert!(enc_path.is_file());
         drop_work_ref(root, "ho-snap");
-        assert!(run_ok(root, &["rev-parse", "--verify", "--quiet", &snap.work_ref]).is_err());
+        assert!(
+            !enc_path.exists(),
+            "ciphertext file must unlink immediately"
+        );
+        assert!(read_work_snapshot(root, "ho-snap").unwrap().is_none());
         let _ = repo;
     }
 
@@ -1327,10 +1497,31 @@ mod tests {
         assert!(try_snapshot(&[], false).unwrap_err().contains(".env"));
         git_in(root, &["checkout", "--", ".env"]);
 
+        // A regular config file whose contents contain a credential is refused by leak_scan.
+        let fake_pat = format!("{}_{}", "ghp", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
+        std::fs::write(root.join("app_config.txt"), format!("token={fake_pat}\n")).unwrap();
+        let content_err = try_snapshot(&["app_config.txt"], false).unwrap_err();
+        assert!(
+            content_err.contains("leak_scan"),
+            "expected leak_scan refusal: {content_err}"
+        );
+        let _ = std::fs::remove_file(root.join("app_config.txt"));
+
         // Forcing takes an ignored file that is not a secret.
         let forced = try_snapshot(&["ignored.txt"], true).expect("forced");
-        let shown = run_ok(root, &["show", &format!("{}:ignored.txt", forced.work_oid)]);
-        assert_eq!(shown.unwrap(), "x");
+        let rec = read_work_snapshot(root, "ho-vet").unwrap().unwrap();
+        assert_eq!(rec.work_oid, forced.work_oid);
+        let shown = rec
+            .files
+            .iter()
+            .find(|e| e.path == "ignored.txt")
+            .and_then(|e| e.content.as_deref())
+            .map(|b| {
+                String::from_utf8_lossy(b)
+                    .trim_end_matches('\n')
+                    .to_string()
+            });
+        assert_eq!(shown.as_deref(), Some("x"));
         drop_work_ref(root, "ho-vet");
 
         // Bounds on file count and total bytes.
@@ -1372,11 +1563,11 @@ mod tests {
         let kept =
             sweep_stale_work_refs(root, now + 13 * day, WORK_REF_MAX_AGE_SECS, &none_open).unwrap();
         assert!(kept.is_empty(), "{kept:?}");
-        assert!(run_ok(root, &["rev-parse", "--verify", &snap.work_ref]).is_ok());
+        assert!(read_work_snapshot(root, "ho-old").unwrap().is_some());
         let dropped =
             sweep_stale_work_refs(root, now + 15 * day, WORK_REF_MAX_AGE_SECS, &none_open).unwrap();
         assert_eq!(dropped, vec![snap.work_ref.clone()]);
-        assert!(run_ok(root, &["rev-parse", "--verify", "--quiet", &snap.work_ref]).is_err());
+        assert!(read_work_snapshot(root, "ho-old").unwrap().is_none());
     }
 
     #[test]
@@ -1401,7 +1592,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(dropped, vec![ended.work_ref.clone()], "{dropped:?}");
-        assert!(run_ok(root, &["rev-parse", "--verify", &open.work_ref]).is_ok());
+        assert!(read_work_snapshot(root, "ho-open").unwrap().is_some());
+        assert!(read_work_snapshot(root, "ho-ended").unwrap().is_none());
+        let _ = open;
     }
 
     #[test]

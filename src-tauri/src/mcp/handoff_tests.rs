@@ -6,7 +6,6 @@ use crate::engine::agent_bus::{post_thread_message, MessageOrigin};
 use crate::engine::git_cli::git_text;
 use crate::test_support::git_in;
 use serde_json::{json, Value};
-use std::ops::Not;
 
 /// The peer id the fixture's receiver is stored under on a handoff row.
 const WORKER: &str = "agy:11111111-2222-4333-8444-666666666666";
@@ -110,11 +109,21 @@ fn a_handoff_with_uncommitted_work_posts_an_envelope_and_leaves_the_sender_alone
     assert_eq!(out["base_oid"], head);
     assert_eq!(out["work_ref"], "refs/waylode/handoffs/ho-e2e-1");
     let work_oid = out["work_oid"].as_str().unwrap();
+    let snap = crate::engine::handoff::read_work_snapshot(fx.dir.path(), "ho-e2e-1")
+        .expect("read encrypted handoff snapshot")
+        .expect("encrypted handoff snapshot exists");
+    assert_eq!(snap.work_oid, work_oid);
     assert_eq!(
-        git(&fx, &["rev-parse", "refs/waylode/handoffs/ho-e2e-1"]),
-        work_oid
+        snap.files
+            .iter()
+            .find(|f| f.path == "new.txt")
+            .and_then(|f| f.content.as_deref()),
+        Some(b"fresh\n".as_slice())
     );
-    assert_eq!(git(&fx, &["show", &format!("{work_oid}:new.txt")]), "fresh");
+    assert!(
+        git(&fx, &["for-each-ref", "refs/waylode/handoffs/"]).is_empty(),
+        "handoff snapshot must not write any ref under refs/waylode/handoffs/"
+    );
     assert_eq!(out["message"]["kind"], "handoff");
     assert_eq!(out["message"]["thread_key"], "handoff-ho-e2e-1");
     let body: Value = serde_json::from_str(out["message"]["body"].as_str().unwrap()).unwrap();
@@ -250,14 +259,9 @@ fn done_is_refused_when_the_stored_handoff_has_no_base() {
 }
 
 fn ref_exists(fx: &Fixture, id: &str) -> bool {
-    git_text(
-        fx.dir.path(),
-        &["for-each-ref", &format!("refs/waylode/handoffs/{id}")],
-    )
-    .expect("for-each-ref")
-    .trim()
-    .is_empty()
-    .not()
+    crate::engine::handoff::read_work_snapshot(fx.dir.path(), id)
+        .expect("read encrypted handoff snapshot")
+        .is_some()
 }
 
 fn commit_child(fx: &Fixture) -> String {
@@ -449,9 +453,16 @@ fn force_ignored_shares_an_ignored_file_but_never_a_secret_like_one() {
     )
     .expect("an ignored file is shared when forced");
     let work_oid = out["work_oid"].as_str().unwrap();
+    let snap = crate::engine::handoff::read_work_snapshot(fx.dir.path(), "ho-force-2")
+        .expect("read encrypted handoff snapshot")
+        .expect("encrypted handoff snapshot exists");
+    assert_eq!(snap.work_oid, work_oid);
     assert_eq!(
-        git(&fx, &["show", &format!("{work_oid}:build/out.txt")]),
-        "x"
+        snap.files
+            .iter()
+            .find(|f| f.path == "build/out.txt")
+            .and_then(|f| f.content.as_deref()),
+        Some(b"x\n".as_slice())
     );
 }
 
@@ -464,7 +475,10 @@ fn deadbranch_inventory_and_proposal_sweeper_leave_handoff_refs_alone() {
         json!({"handoff_id": "ho-scan-1", "include_uncommitted": true}),
     )
     .expect("handoff");
-    let before = git(&fx, &["rev-parse", "refs/waylode/handoffs/ho-scan-1"]);
+    let before = crate::engine::handoff::read_work_snapshot(fx.dir.path(), "ho-scan-1")
+        .expect("read encrypted handoff snapshot")
+        .expect("handoff snapshot exists")
+        .work_oid;
 
     let scan = crate::engine::deadbranch::scan_stale_branches(
         &fx.repo,
@@ -486,10 +500,13 @@ fn deadbranch_inventory_and_proposal_sweeper_leave_handoff_refs_alone() {
     crate::engine::land_proposals::ProposalSweeper::default()
         .sweep_branch(fx.dir.path(), "main")
         .expect("proposal sweep");
+    let after = crate::engine::handoff::read_work_snapshot(fx.dir.path(), "ho-scan-1")
+        .expect("read encrypted handoff snapshot")
+        .expect("handoff snapshot still exists")
+        .work_oid;
     assert_eq!(
-        git(&fx, &["rev-parse", "refs/waylode/handoffs/ho-scan-1"]),
-        before,
-        "no scanner or sweeper touched the handoff ref"
+        after, before,
+        "no scanner or sweeper touched the handoff snapshot"
     );
 }
 

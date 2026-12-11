@@ -236,6 +236,7 @@ export interface OpUndoPlan {
   seq: number;
   expected_refs: OpUndoExpectation[];
   confirm_dirty: boolean;
+  confirm_secrets?: boolean;
 }
 
 export interface OpUndoOutcome {
