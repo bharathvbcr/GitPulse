@@ -194,6 +194,22 @@ pub struct FileStatus {
     pub warnings: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BlameOptions {
+    /// Pass `-w` to ignore whitespace-only edits.
+    #[serde(default)]
+    pub ignore_whitespace: bool,
+    /// Pass `-M` to detect moved/copied lines within the same file.
+    #[serde(default)]
+    pub detect_moves: bool,
+    /// Pass `-C` to detect lines copied from other files.
+    #[serde(default)]
+    pub detect_copies: bool,
+    /// Repository-relative path to an ignore-revs file (e.g. `.git-blame-ignore-revs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ignore_revs_file: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BlameLine {
     pub line_no: usize,
@@ -211,6 +227,62 @@ pub struct BlameLine {
     /// path across a rename. Present exactly when `previous_commit` is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_path: Option<String>,
+    /// Origin filename reported by porcelain `filename <path>` when it differs
+    /// from the blamed file path (e.g. `-C` copy detection or pre-rename origin).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_path: Option<String>,
+    /// True when porcelain marked the line `ignored` or `unblamable` under
+    /// `--ignore-revs-file`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ignored: bool,
+}
+
+/// One commit in a file's `--follow` history ([`GitReader::get_file_history`]).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileHistoryEntry {
+    pub id: String,
+    pub author_name: String,
+    pub author_email: String,
+    pub timestamp: i64,
+    pub summary: String,
+    /// The file's path at this commit (may differ from the requested path across renames).
+    pub path: String,
+    /// The file's previous path when this commit renamed or copied it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renamed_from: Option<String>,
+}
+
+/// One page of [`GitReader::get_file_history`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileHistoryPage {
+    pub entries: Vec<FileHistoryEntry>,
+    pub has_more: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncation_reason: Option<String>,
+}
+
+/// One commit hunk from `git log -L` ([`GitReader::get_line_history`]).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LineHistoryEntry {
+    pub commit_id: String,
+    pub author_name: String,
+    pub author_email: String,
+    pub timestamp: i64,
+    pub summary: String,
+    pub path: String,
+    pub patch: String,
+}
+
+/// Bounded output of [`GitReader::get_line_history`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LineHistoryReport {
+    pub entries: Vec<LineHistoryEntry>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncation_reason: Option<String>,
 }
 
 /// Diff text plus whether it was cut at [`budget::MAX_DIFF_BYTES`].
@@ -1485,10 +1557,12 @@ impl GitReader {
         repo_path: &str,
         file_path: &str,
         revision: Option<&str>,
+        options: Option<&BlameOptions>,
     ) -> Result<Vec<BlameLine>, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
+        let opts = options.cloned().unwrap_or_default();
         if let Some(revision) = revision {
-            return blame_at_revision(&repo, file_path, revision);
+            return blame_at_revision(&repo, file_path, revision, &opts);
         }
         // Canonical join resolves existing prefixes through symlinks so a
         // symlinked directory cannot redirect the read outside the repository;
@@ -1500,6 +1574,16 @@ impl GitReader {
             return Err("Blame unavailable: selected path is not a regular file".into());
         }
         check_working_tree_size(&dest, MAX_WORKING_TREE_BYTES)?;
+        let (config_args, flag_args) = blame_option_args(&repo, &opts)?;
+        let mut owned_args: Vec<String> =
+            Vec::with_capacity(config_args.len() + flag_args.len() + 4);
+        owned_args.extend(config_args);
+        owned_args.push("blame".to_string());
+        owned_args.push("--porcelain".to_string());
+        owned_args.extend(flag_args);
+        owned_args.push("--".to_string());
+        owned_args.push(file_path.to_string());
+        let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
         // NOTE: no :(literal) magic here. `git blame` treats its <file>
         // argument as a literal path, NOT a pathspec (globs do not widen:
         // "weird?.txt" with no such literal file fails outright), and it
@@ -1511,11 +1595,7 @@ impl GitReader {
         // for every line). This Vec-only API cannot label a prefix as
         // incomplete, so hitting the cap must fail visibly instead of
         // returning partial data.
-        let result = git_text_capped(
-            &repo,
-            &["blame", "--porcelain", "--", file_path],
-            budget::MAX_BLAME_BYTES,
-        );
+        let result = git_text_capped(&repo, &arg_refs, budget::MAX_BLAME_BYTES);
         let (stdout, incomplete) = match result {
             Ok(result) => result,
             Err(error) => {
@@ -1555,7 +1635,158 @@ impl GitReader {
         if let Some(reason) = incomplete {
             return Err(format!("Blame unavailable: {}", reason.describe()).into());
         }
-        bound_blame_payload(parse_blame_porcelain(&stdout, false)?)
+        bound_blame_payload(parse_blame_porcelain_for_path(
+            &stdout,
+            false,
+            Some(file_path),
+        )?)
+    }
+
+    /// Reads one file's commit history with `--follow`, supporting spaces in
+    /// paths, rename transitions, and `skip`/`limit` pagination.
+    ///
+    /// Deliberately separate from `history_log_args`: `--follow` is incompatible
+    /// with multi-ref graph chunk caching and `--parents` lane solving.
+    pub fn get_file_history(
+        repo_path: &str,
+        file_path: &str,
+        revision: Option<&str>,
+        skip: usize,
+        limit: usize,
+    ) -> Result<FileHistoryPage, CommandError> {
+        let repo = validate_repo_git_safe(repo_path)?;
+        if file_path.is_empty() {
+            return Ok(FileHistoryPage {
+                entries: Vec::new(),
+                has_more: false,
+                truncated: false,
+                truncation_reason: None,
+            });
+        }
+        sandbox_join(&repo, file_path)?;
+        let rev = match revision.map(str::trim).filter(|r| !r.is_empty()) {
+            Some(r) => {
+                crate::engine::git_writer::validate_oid_or_revision(r)?;
+                r
+            }
+            None => "HEAD",
+        };
+        let cap = limit.clamp(1, 200);
+        let skip_clamped = skip.min(10_000);
+        // `git log --follow --skip=N` can drop rename transitions that occur
+        // within the skipped prefix; fetch `skip + cap + 1` commits so
+        // `--follow` always observes every rename in order, then slice.
+        let fetch = skip_clamped.saturating_add(cap).saturating_add(1);
+        let spec = literal_pathspec(file_path);
+        let max_count = format!("-n{fetch}");
+        let args = [
+            "-c",
+            "core.quotepath=off",
+            "log",
+            "--follow",
+            "--name-status",
+            "-z",
+            max_count.as_str(),
+            "--format=format:%x1e%H%x01%ct%x01%an%x01%ae%x01%s%x00",
+            rev,
+            "--",
+            spec.as_str(),
+        ];
+        let (bytes, incomplete) = git_cli::git_bytes_capped_timeout(
+            &repo,
+            &args,
+            crate::engine::content_search::SEARCH_TIMEOUT,
+            budget::MAX_BLAME_BYTES,
+        )?;
+        let all_entries = parse_file_history_z(&bytes, file_path, incomplete.is_some());
+        let mut entries: Vec<FileHistoryEntry> =
+            all_entries.into_iter().skip(skip_clamped).collect();
+        let has_more = entries.len() > cap;
+        if has_more {
+            entries.truncate(cap);
+        }
+        let (truncated, truncation_reason) = match incomplete {
+            Some(reason) => (true, Some(reason.describe())),
+            None => (false, None),
+        };
+        Ok(FileHistoryPage {
+            entries,
+            has_more: has_more || truncated,
+            truncated,
+            truncation_reason,
+        })
+    }
+
+    /// Reads the commit evolution of lines `start_line..=end_line` of
+    /// `file_path` via `git log -L`, bounded by `MAX_BLAME_BYTES` and
+    /// `SEARCH_TIMEOUT` and honoring `ReadScope` cancellation.
+    ///
+    /// Deliberately separate from `history_log_args`.
+    pub fn get_line_history(
+        repo_path: &str,
+        file_path: &str,
+        start_line: usize,
+        end_line: usize,
+        revision: Option<&str>,
+        max_entries: usize,
+    ) -> Result<LineHistoryReport, CommandError> {
+        let repo = validate_repo_git_safe(repo_path)?;
+        if file_path.is_empty() {
+            return Err("Line history unavailable: file path is empty".into());
+        }
+        sandbox_join(&repo, file_path)?;
+        if start_line == 0 || end_line < start_line {
+            return Err("Line history unavailable: invalid line range".into());
+        }
+        let rev = match revision.map(str::trim).filter(|r| !r.is_empty()) {
+            Some(r) => {
+                crate::engine::git_writer::validate_oid_or_revision(r)?;
+                r
+            }
+            None => "HEAD",
+        };
+        let cap = max_entries.clamp(1, 100);
+        let fetch = cap.saturating_add(1);
+        let max_count = format!("-n{fetch}");
+        let range_spec = format!("{start_line},{end_line}:{file_path}");
+        let args = [
+            "-c",
+            "core.quotepath=off",
+            "log",
+            max_count.as_str(),
+            "--no-color",
+            "--format=format:%x1e%H%x01%ct%x01%an%x01%ae%x01%s%x1f",
+            "-L",
+            range_spec.as_str(),
+            rev,
+        ];
+        let (bytes, incomplete) = git_cli::git_bytes_capped_timeout(
+            &repo,
+            &args,
+            crate::engine::content_search::SEARCH_TIMEOUT,
+            budget::MAX_BLAME_BYTES,
+        )?;
+        let text = String::from_utf8_lossy(&bytes);
+        let mut entries = parse_line_history(&text, file_path);
+        let hit_limit = entries.len() > cap;
+        if hit_limit {
+            entries.truncate(cap);
+        }
+        let (truncated, truncation_reason) = match incomplete {
+            Some(reason) => (true, Some(reason.describe())),
+            None if hit_limit => (
+                true,
+                Some(format!(
+                    "showing the {cap} most recent commits for this line range"
+                )),
+            ),
+            None => (false, None),
+        };
+        Ok(LineHistoryReport {
+            entries,
+            truncated,
+            truncation_reason,
+        })
     }
 
     /// Lists every path the file explorer may show: tracked files plus
@@ -6508,34 +6739,93 @@ fn parse_status_records(bytes: &[u8]) -> Vec<RawStatusRecord> {
     records
 }
 
+/// Builds pre-subcommand `-c` flags and `git blame` flags for [`BlameOptions`],
+/// validating any `ignore_revs_file` inside the repository root.
+fn blame_option_args(
+    repo: &Path,
+    options: &BlameOptions,
+) -> Result<(Vec<String>, Vec<String>), CommandError> {
+    let mut config_args = Vec::new();
+    let mut flag_args = Vec::new();
+    if options.ignore_whitespace {
+        flag_args.push("-w".to_string());
+    }
+    if options.detect_moves {
+        flag_args.push("-M".to_string());
+    }
+    if options.detect_copies {
+        // Two `-C` flags tell `git blame` to also look for copies in unmodified
+        // files at the commit that created the file, not only files modified in
+        // the same commit.
+        flag_args.push("-C".to_string());
+        flag_args.push("-C".to_string());
+    }
+    if let Some(revs_file) = options
+        .ignore_revs_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let resolved = sandbox_join_canonical(repo, revs_file)?;
+        let meta = std::fs::metadata(&resolved).map_err(|_| {
+            format!("Blame unavailable: ignore-revs file '{revs_file}' does not exist")
+        })?;
+        if !meta.is_file() {
+            return Err(format!(
+                "Blame unavailable: ignore-revs path '{revs_file}' is not a regular file"
+            )
+            .into());
+        }
+        // Ask Git to emit porcelain `ignored` / `unblamable` lines so the UI
+        // can highlight lines whose attribution bypassed an ignored commit.
+        config_args.push("-c".to_string());
+        config_args.push("blame.markIgnoredLines=true".to_string());
+        config_args.push("-c".to_string());
+        config_args.push("blame.markUnblamableLines=true".to_string());
+        flag_args.push(format!("--ignore-revs-file={revs_file}"));
+    }
+    Ok((config_args, flag_args))
+}
+
 /// [`GitReader::get_file_blame`] at a revision: peel to a commit oid, then
 /// blame the path as recorded in that commit.
 fn blame_at_revision(
     repo: &Path,
     file_path: &str,
     revision: &str,
+    options: &BlameOptions,
 ) -> Result<Vec<BlameLine>, CommandError> {
     crate::engine::git_writer::validate_oid_or_revision(revision)?;
     // Lexical containment only: the path is read from a tree object, never
     // from disk, so a symlinked directory in the checkout cannot redirect it.
     sandbox_join(repo, file_path)?;
+    let (config_args, flag_args) = blame_option_args(repo, options)?;
     let spec = format!("{revision}^{{commit}}");
     let oid = git_text(repo, &["rev-parse", "--verify", "--quiet", spec.as_str()])
         .map_err(|_| format!("Blame unavailable: '{revision}' does not name a commit"))?;
     let oid = oid.trim();
     validate_oid(oid)
         .map_err(|_| format!("Blame unavailable: '{revision}' does not name a commit"))?;
+    let mut owned_args: Vec<String> = Vec::with_capacity(config_args.len() + flag_args.len() + 5);
+    owned_args.extend(config_args);
+    owned_args.push("blame".to_string());
+    owned_args.push("--porcelain".to_string());
+    owned_args.extend(flag_args);
+    owned_args.push(oid.to_string());
+    owned_args.push("--".to_string());
+    owned_args.push(file_path.to_string());
+    let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
     // Same literal-path note as the working-tree form: `git blame` takes a
     // path, not a pathspec, and rejects `:(literal)` magic.
-    let (stdout, incomplete) = git_text_capped(
-        repo,
-        &["blame", "--porcelain", oid, "--", file_path],
-        budget::MAX_BLAME_BYTES,
-    )?;
+    let (stdout, incomplete) = git_text_capped(repo, &arg_refs, budget::MAX_BLAME_BYTES)?;
     if let Some(reason) = incomplete {
         return Err(format!("Blame unavailable: {}", reason.describe()).into());
     }
-    bound_blame_payload(parse_blame_porcelain(&stdout, false)?)
+    bound_blame_payload(parse_blame_porcelain_for_path(
+        &stdout,
+        false,
+        Some(file_path),
+    )?)
 }
 
 /// A new file has content but no committed author. Preserve every line while
@@ -6581,6 +6871,8 @@ fn uncommitted_file_blame(repo: &Path, path: &Path) -> Result<Vec<BlameLine>, Co
             content: content.into(),
             previous_commit: None,
             previous_path: None,
+            origin_path: None,
+            ignored: false,
         };
         payload_bytes += blame_wire_bytes(&line)?;
         if payload_bytes > budget::MAX_BLAME_BYTES {
@@ -6658,6 +6950,8 @@ struct BlameCommit {
     time: Option<i64>,
     /// `previous` as the commit's first `filename` block gave it.
     previous: Option<(String, String)>,
+    /// `filename` as the commit's first `filename` block gave it.
+    filename: Option<String>,
     /// A `filename` line has been seen for this commit.
     pathed: bool,
 }
@@ -6670,10 +6964,19 @@ struct BlameGroup {
     /// the group's `filename` block restated (a commit that touched more than
     /// one path restates `previous` and `filename` per group).
     previous: Option<(String, String)>,
+    /// `filename` for every line of the group (may differ from the blamed file
+    /// under `-C` copy detection or across renames).
+    filename: Option<String>,
+    /// Whether porcelain marked this group `ignored` or `unblamable`.
+    ignored: bool,
 }
 
 fn malformed_blame(why: &str) -> CommandError {
     format!("Blame unavailable: git printed a blame this reader cannot trust ({why})").into()
+}
+
+fn parse_blame_porcelain(stdout: &str, cut_short: bool) -> Result<Vec<BlameLine>, CommandError> {
+    parse_blame_porcelain_for_path(stdout, cut_short, None)
 }
 
 /// Parses `git blame --porcelain` output. See [`blame_header_oid`] for how the
@@ -6692,7 +6995,15 @@ fn malformed_blame(why: &str) -> CommandError {
 /// `cut_short` is for output the caller already knows was cut at a cap or a
 /// deadline: the unfinished tail is dropped and the complete lines before it
 /// are returned (the caller marks its own result as a lower bound).
-fn parse_blame_porcelain(stdout: &str, cut_short: bool) -> Result<Vec<BlameLine>, CommandError> {
+///
+/// When `target_path` is provided, `origin_path` is populated only when the
+/// porcelain `filename` differs from `target_path` (avoiding redundant per-line
+/// wire bloat for normal uncopied lines).
+fn parse_blame_porcelain_for_path(
+    stdout: &str,
+    cut_short: bool,
+    target_path: Option<&str>,
+) -> Result<Vec<BlameLine>, CommandError> {
     let text = if cut_short {
         stdout.rfind('\n').map_or("", |end| &stdout[..=end])
     } else if stdout.is_empty() || stdout.ends_with('\n') {
@@ -6728,6 +7039,11 @@ fn parse_blame_porcelain(stdout: &str, cut_short: bool) -> Result<Vec<BlameLine>
                 Some((oid, path)) => (Some(oid.clone()), Some(path.clone())),
                 None => (None, None),
             };
+            let origin_path = open
+                .filename
+                .as_ref()
+                .filter(|name| target_path.is_some_and(|target| name.as_str() != target))
+                .cloned();
             blame_lines.push(BlameLine {
                 line_no: blame_lines.len() + 1,
                 commit_id: open.oid.clone(),
@@ -6737,6 +7053,8 @@ fn parse_blame_porcelain(stdout: &str, cut_short: bool) -> Result<Vec<BlameLine>
                 content: content.to_string(),
                 previous_commit,
                 previous_path,
+                origin_path,
+                ignored: open.ignored,
             });
             open.left -= 1;
         } else if let Some(oid) = blame_header_oid(line, oid_len) {
@@ -6769,6 +7087,8 @@ fn parse_blame_porcelain(stdout: &str, cut_short: bool) -> Result<Vec<BlameLine>
                         oid: oid.to_string(),
                         left: lines,
                         previous: commit.previous.clone(),
+                        filename: commit.filename.clone(),
+                        ignored: false,
                     });
                     block_previous = None;
                 }
@@ -6798,22 +7118,170 @@ fn parse_blame_porcelain(stdout: &str, cut_short: bool) -> Result<Vec<BlameLine>
                 commit.time = Some(time.parse().unwrap_or(0));
             } else if let Some(rest) = line.strip_prefix("previous ") {
                 block_previous = parse_blame_previous(rest, oid_len);
-            } else if line.starts_with("filename ") {
+            } else if let Some(rest) = line.strip_prefix("filename ") {
+                let parsed_name = parse_blame_filename(rest);
                 // `previous` precedes `filename` in a block, and a block that
                 // names a path restates it for this group even when absent.
                 if !commit.pathed {
                     commit.pathed = true;
                     commit.previous = block_previous.clone();
+                    commit.filename = parsed_name.clone();
                 }
                 open.previous = block_previous.take();
+                open.filename = parsed_name;
+            } else if line == "ignored" || line == "unblamable" {
+                open.ignored = true;
             }
-            // committer*, summary, boundary, ignored, unblamable: not carried.
+            // committer*, summary, boundary: not carried.
         }
     }
     if !cut_short && (awaiting_content || group.is_some_and(|open| open.left > 0)) {
         return Err(malformed_blame("the output ends inside a group"));
     }
     Ok(blame_lines)
+}
+
+fn parse_blame_filename(rest: &str) -> Option<String> {
+    let path = if rest.starts_with('"') {
+        unquote_c_style(rest)?
+    } else {
+        rest.to_string()
+    };
+    if path.is_empty() {
+        return None;
+    }
+    Some(path)
+}
+
+/// Parses `git log --follow --name-status -z --format=format:%x1e%H%x01%ct%x01%an%x01%ae%x01%s%x00`.
+fn parse_file_history_z(
+    stdout: &[u8],
+    requested_path: &str,
+    cut_short: bool,
+) -> Vec<FileHistoryEntry> {
+    let mut entries = Vec::new();
+    let mut current_path = requested_path.to_string();
+    let records: Vec<&[u8]> = stdout.split(|&b| b == 0x1e).skip(1).collect();
+    let count = records.len();
+    for (idx, record) in records.into_iter().enumerate() {
+        // When stdout was cut at the byte cap, the final record may be partial.
+        if cut_short && idx + 1 == count {
+            break;
+        }
+        let Some(nul_pos) = record.iter().position(|&b| b == 0) else {
+            continue;
+        };
+        let header = String::from_utf8_lossy(&record[..nul_pos]);
+        let mut fields = header.splitn(5, '\x01');
+        let (Some(id), Some(ts), Some(author_name), Some(author_email), Some(summary)) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            continue;
+        };
+        let id = id.trim();
+        if id.is_empty() {
+            continue;
+        }
+        let timestamp = ts.trim().parse::<i64>().unwrap_or(0);
+        // After the header's NUL, git prints an optional '\n' then NUL-delimited
+        // name-status tokens: `M\0path\0` or `R100\0old\0new\0`.
+        let mut tail = &record[nul_pos + 1..];
+        while tail
+            .first()
+            .is_some_and(|&b| b == b'\n' || b == b'\r' || b == 0)
+        {
+            tail = &tail[1..];
+        }
+        let mut parts = tail
+            .split(|&b| b == 0)
+            .filter(|p| !p.is_empty())
+            .map(|p| String::from_utf8_lossy(p).into_owned());
+        let mut entry_path = current_path.clone();
+        let mut renamed_from: Option<String> = None;
+        if let Some(status) = parts.next() {
+            if status.starts_with('R') || status.starts_with('C') {
+                if let (Some(old_p), Some(new_p)) = (parts.next(), parts.next()) {
+                    entry_path = new_p;
+                    renamed_from = Some(old_p.clone());
+                    current_path = old_p;
+                }
+            } else if let Some(p) = parts.next() {
+                entry_path = p.clone();
+                current_path = p;
+            }
+        }
+        entries.push(FileHistoryEntry {
+            id: id.to_string(),
+            author_name: author_name.to_string(),
+            author_email: author_email.to_string(),
+            timestamp,
+            summary: summary.to_string(),
+            path: entry_path,
+            renamed_from,
+        });
+    }
+    entries
+}
+
+/// Parses `git log -L --format=format:%x1e%H%x01%ct%x01%an%x01%ae%x01%s%x1f`.
+fn parse_line_history(stdout: &str, requested_path: &str) -> Vec<LineHistoryEntry> {
+    let mut entries = Vec::new();
+    for record in stdout.split('\x1e').skip(1) {
+        let Some((header, patch_raw)) = record.split_once('\x1f') else {
+            continue;
+        };
+        let mut fields = header.splitn(5, '\x01');
+        let (Some(commit_id), Some(ts), Some(author_name), Some(author_email), Some(summary)) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            continue;
+        };
+        let commit_id = commit_id.trim();
+        if commit_id.is_empty() {
+            continue;
+        }
+        let timestamp = ts.trim().parse::<i64>().unwrap_or(0);
+        let patch = patch_raw.trim_matches('\n').to_string();
+        let path = extract_diff_path(&patch).unwrap_or_else(|| requested_path.to_string());
+        entries.push(LineHistoryEntry {
+            commit_id: commit_id.to_string(),
+            author_name: author_name.to_string(),
+            author_email: author_email.to_string(),
+            timestamp,
+            summary: summary.to_string(),
+            path,
+            patch,
+        });
+    }
+    entries
+}
+
+fn extract_diff_path(patch: &str) -> Option<String> {
+    for line in patch.lines() {
+        if let Some(rest) = line.strip_prefix("+++ b/") {
+            let trimmed = rest.trim_end_matches('\t');
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    for line in patch.lines() {
+        if let Some(rest) = line.strip_prefix("--- a/") {
+            let trimmed = rest.trim_end_matches('\t');
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Parses the `<oid> <path>` tail of a porcelain `previous` line. The oid must
@@ -11852,7 +12320,7 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
     /// The `--line-porcelain` parser this module shipped before blame moved to
     /// `--porcelain`, kept only as the oracle the parity tests compare against.
     #[cfg(unix)]
-    fn oracle_line_porcelain(stdout: &str) -> Vec<BlameLine> {
+    fn oracle_line_porcelain(stdout: &str, target_path: Option<&str>) -> Vec<BlameLine> {
         let mut blame_lines = Vec::new();
         let mut current_sha = String::new();
         let mut current_author = String::new();
@@ -11861,6 +12329,8 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
         let mut line_no = 0usize;
         let mut oid_len: Option<usize> = None;
         let mut current_previous: Option<(String, String)> = None;
+        let mut current_filename: Option<String> = None;
+        let mut current_ignored = false;
         for line in stdout.lines() {
             if let Some(content) = line.strip_prefix('\t') {
                 line_no += 1;
@@ -11868,6 +12338,10 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
                     Some((oid, path)) => (Some(oid.clone()), Some(path.clone())),
                     None => (None, None),
                 };
+                let origin_path = current_filename
+                    .as_ref()
+                    .filter(|name| target_path.is_some_and(|target| name.as_str() != target))
+                    .cloned();
                 blame_lines.push(BlameLine {
                     line_no,
                     commit_id: current_sha.clone(),
@@ -11877,6 +12351,8 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
                     content: content.to_string(),
                     previous_commit,
                     previous_path,
+                    origin_path,
+                    ignored: current_ignored,
                 });
             } else if let Some(author) = line.strip_prefix("author ") {
                 current_author = author.to_string();
@@ -11886,10 +12362,16 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
                 current_time = time.parse().unwrap_or(0);
             } else if let Some(rest) = line.strip_prefix("previous ") {
                 current_previous = parse_blame_previous(rest, oid_len);
+            } else if let Some(rest) = line.strip_prefix("filename ") {
+                current_filename = parse_blame_filename(rest);
+            } else if line == "ignored" || line == "unblamable" {
+                current_ignored = true;
             } else if let Some(oid) = blame_header_oid(line, oid_len) {
                 oid_len = Some(oid.len());
                 current_sha = oid.to_string();
                 current_previous = None;
+                current_filename = None;
+                current_ignored = false;
             }
         }
         blame_lines
@@ -11920,8 +12402,9 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
             argv.extend_from_slice(args);
             git_text_capped(repo, &argv, 32 * 1024 * 1024).unwrap().0
         };
-        let old = oracle_line_porcelain(&run("--line-porcelain"));
-        let new = parse_blame_porcelain(&run("--porcelain"), false).unwrap();
+        let target = args.last().copied();
+        let old = oracle_line_porcelain(&run("--line-porcelain"), target);
+        let new = parse_blame_porcelain_for_path(&run("--porcelain"), false, target).unwrap();
         (old, new)
     }
 
@@ -12047,7 +12530,7 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
                     blame_json(&new),
                     "{file} at {revision:?}: --porcelain differs from --line-porcelain"
                 );
-                let shipped = GitReader::get_file_blame(path, file, revision).unwrap();
+                let shipped = GitReader::get_file_blame(path, file, revision, None).unwrap();
                 assert_eq!(
                     blame_json(&shipped),
                     blame_json(&old),
@@ -12081,19 +12564,19 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
             moved.contains("\nfilename old.txt\n") && moved.contains("\nfilename moved.txt\n"),
             "the filename changes inside one file's blame: {moved}"
         );
-        let story = GitReader::get_file_blame(path, "story.txt", None).unwrap();
+        let story = GitReader::get_file_blame(path, "story.txt", None, None).unwrap();
         let authors: HashSet<&str> = story.iter().map(|l| l.author_name.as_str()).collect();
         assert_eq!(authors, HashSet::from(["Ann", "Bob", "Cy"]));
-        let latin = GitReader::get_file_blame(path, "latin.txt", None).unwrap();
+        let latin = GitReader::get_file_blame(path, "latin.txt", None, None).unwrap();
         // Git re-encodes the byte on its way out, so this names the author
         // whole; the lossy decode of a truly invalid name is the same call
         // for both parsers (they read the same `&str`).
         assert!(latin[0].author_name.starts_with("Ren"), "{:?}", latin[0]);
-        let crlf = GitReader::get_file_blame(path, "crlf.txt", None).unwrap();
+        let crlf = GitReader::get_file_blame(path, "crlf.txt", None, None).unwrap();
         assert_eq!(crlf[0].content, "one", "CRLF is stripped as it always was");
-        let nonl = GitReader::get_file_blame(path, "nonl.txt", None).unwrap();
+        let nonl = GitReader::get_file_blame(path, "nonl.txt", None, None).unwrap();
         assert_eq!(nonl[1].content, "last without newline");
-        assert!(GitReader::get_file_blame(path, "empty.txt", None)
+        assert!(GitReader::get_file_blame(path, "empty.txt", None, None)
             .unwrap()
             .is_empty());
     }
@@ -12256,7 +12739,7 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
             "the old format is past the cap for this file: {} bytes",
             old.0.len()
         );
-        let lines = GitReader::get_file_blame(path, "big.txt", Some("HEAD"))
+        let lines = GitReader::get_file_blame(path, "big.txt", Some("HEAD"), None)
             .expect("a 40,000-line one-commit file is under the bound");
         assert_eq!(lines.len(), 40_000);
         assert_eq!(lines[0].line_no, 1);
@@ -12276,7 +12759,7 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
         let dir = one_commit_big_file(200_000, 10, "Test User", "big");
         let path = dir.path().to_str().unwrap();
         for revision in [Some("HEAD"), None] {
-            let error = GitReader::get_file_blame(path, "big.txt", revision)
+            let error = GitReader::get_file_blame(path, "big.txt", revision, None)
                 .expect_err("a blame over the IPC budget must not be returned");
             let message = error.message();
             assert!(
@@ -12287,7 +12770,8 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
         // The same payload is accepted below the bound.
         let small = one_commit_big_file(50_000, 10, "Test User", "big");
         let lines =
-            GitReader::get_file_blame(small.path().to_str().unwrap(), "big.txt", None).unwrap();
+            GitReader::get_file_blame(small.path().to_str().unwrap(), "big.txt", None, None)
+                .unwrap();
         assert_eq!(lines.len(), 50_000);
         assert!(blame_json(&lines).len() < budget::MAX_BLAME_BYTES);
     }
@@ -12299,13 +12783,190 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
     fn blame_over_the_porcelain_cap_is_refused_for_size_never_partial() {
         let dir = one_commit_big_file(120_000, 100, "Test User", "big");
         let path = dir.path().to_str().unwrap();
-        let error = GitReader::get_file_blame(path, "big.txt", Some("HEAD"))
+        let error = GitReader::get_file_blame(path, "big.txt", Some("HEAD"), None)
             .expect_err("a blame over the cap must not be returned");
         let message = error.message();
         assert!(
             message.contains("Blame unavailable") && message.contains("exceeded"),
             "the refusal must name the size limit: {message}"
         );
+    }
+
+    #[test]
+    fn blame_options_support_w_m_c_and_ignore_revs_and_reject_traversal() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        git_in(root, &["init", "-b", "main"]);
+        git_in(root, &["config", "user.name", "Ann"]);
+        git_in(root, &["config", "user.email", "ann@example.com"]);
+        let base_lines = (1..=10)
+            .map(|i| format!("shared block line {i} with enough tokens\n"))
+            .collect::<String>();
+        std::fs::write(root.join("src.txt"), &base_lines).unwrap();
+        git_in(root, &["add", "."]);
+        git_in(root, &["commit", "-m", "initial"]);
+        let c1 = git_text(root, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Whitespace-only edit by Bob
+        git_in(root, &["config", "user.name", "Bob"]);
+        git_in(root, &["config", "user.email", "bob@example.com"]);
+        let reformatted = base_lines.replace("shared block line 2", "  shared block line 2  ");
+        std::fs::write(root.join("src.txt"), &reformatted).unwrap();
+        git_in(root, &["add", "."]);
+        git_in(root, &["commit", "-m", "reformat"]);
+        let c2 = git_text(root, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Copy lines from src.txt into copy.txt + create .git-blame-ignore-revs
+        std::fs::write(root.join("copy.txt"), &reformatted).unwrap();
+        std::fs::write(root.join(".git-blame-ignore-revs"), format!("{c2}\n")).unwrap();
+        git_in(root, &["add", "."]);
+        git_in(root, &["commit", "-m", "copy and ignore revs"]);
+
+        let repo_str = root.to_str().unwrap();
+
+        // Without -w, line 2 belongs to c2 (Bob).
+        let plain = GitReader::get_file_blame(repo_str, "src.txt", None, None).unwrap();
+        assert_eq!(plain[1].commit_id, c2);
+        assert!(!plain[1].ignored);
+
+        // With -w, line 2 attributes back to c1 (Ann).
+        let ws = GitReader::get_file_blame(
+            repo_str,
+            "src.txt",
+            None,
+            Some(&BlameOptions {
+                ignore_whitespace: true,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        assert_eq!(ws[1].commit_id, c1);
+
+        // With --ignore-revs-file, line 2 attributes back to c1 and is marked ignored.
+        let ignored = GitReader::get_file_blame(
+            repo_str,
+            "src.txt",
+            Some("HEAD"),
+            Some(&BlameOptions {
+                ignore_revs_file: Some(".git-blame-ignore-revs".to_string()),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        assert_eq!(ignored[1].commit_id, c1);
+        assert!(ignored[1].ignored);
+
+        // With -C on copy.txt, lines report origin_path = Some("src.txt").
+        let copied = GitReader::get_file_blame(
+            repo_str,
+            "copy.txt",
+            None,
+            Some(&BlameOptions {
+                detect_copies: true,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        assert_eq!(copied[0].origin_path.as_deref(), Some("src.txt"));
+
+        // Path traversal in ignore_revs_file is rejected.
+        assert!(GitReader::get_file_blame(
+            repo_str,
+            "src.txt",
+            None,
+            Some(&BlameOptions {
+                ignore_revs_file: Some("../outside".to_string()),
+                ..Default::default()
+            }),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn file_history_follows_renames_handles_spaces_and_paginates() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        git_in(root, &["init", "-b", "main"]);
+        git_in(root, &["config", "user.name", "Ann"]);
+        git_in(root, &["config", "user.email", "ann@example.com"]);
+
+        std::fs::write(root.join("old name.txt"), "a\nb\nc\nd\ne\n").unwrap();
+        git_in(root, &["add", "."]);
+        git_in(root, &["commit", "-m", "c1"]);
+
+        std::fs::write(root.join("old name.txt"), "a\nb2\nc\nd\ne\n").unwrap();
+        git_in(root, &["add", "."]);
+        git_in(root, &["commit", "-m", "c2"]);
+
+        git_in(root, &["mv", "old name.txt", "new name.txt"]);
+        git_in(root, &["commit", "-m", "c3 rename"]);
+
+        std::fs::write(root.join("new name.txt"), "a\nb2\nc2\nd\ne\n").unwrap();
+        git_in(root, &["add", "."]);
+        git_in(root, &["commit", "-m", "c4 edit"]);
+
+        let repo_str = root.to_str().unwrap();
+
+        let page1 = GitReader::get_file_history(repo_str, "new name.txt", None, 0, 2).unwrap();
+        assert_eq!(page1.entries.len(), 2);
+        assert!(page1.has_more);
+        assert_eq!(page1.entries[0].summary, "c4 edit");
+        assert_eq!(page1.entries[0].path, "new name.txt");
+        assert_eq!(page1.entries[0].renamed_from, None);
+        assert_eq!(page1.entries[1].summary, "c3 rename");
+        assert_eq!(page1.entries[1].path, "new name.txt");
+        assert_eq!(
+            page1.entries[1].renamed_from.as_deref(),
+            Some("old name.txt")
+        );
+
+        let page2 = GitReader::get_file_history(repo_str, "new name.txt", None, 2, 10).unwrap();
+        assert_eq!(page2.entries.len(), 2);
+        assert!(!page2.has_more);
+        assert_eq!(page2.entries[0].summary, "c2");
+        assert_eq!(page2.entries[0].path, "old name.txt");
+        assert_eq!(page2.entries[1].summary, "c1");
+        assert_eq!(page2.entries[1].path, "old name.txt");
+
+        // Traversal rejected
+        assert!(GitReader::get_file_history(repo_str, "../escape.txt", None, 0, 10).is_err());
+    }
+
+    #[test]
+    fn line_history_returns_per_commit_hunks_and_validates_inputs() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        git_in(root, &["init", "-b", "main"]);
+        git_in(root, &["config", "user.name", "Ann"]);
+        git_in(root, &["config", "user.email", "ann@example.com"]);
+
+        std::fs::write(root.join("my file.txt"), "l1\nl2\nl3\nl4\n").unwrap();
+        git_in(root, &["add", "."]);
+        git_in(root, &["commit", "-m", "init"]);
+
+        std::fs::write(root.join("my file.txt"), "l1\nl2 v2\nl3\nl4\n").unwrap();
+        git_in(root, &["add", "."]);
+        git_in(root, &["commit", "-m", "edit line 2"]);
+
+        let repo_str = root.to_str().unwrap();
+        let report = GitReader::get_line_history(repo_str, "my file.txt", 2, 3, None, 10).unwrap();
+        assert_eq!(report.entries.len(), 2);
+        assert!(!report.truncated);
+        assert_eq!(report.entries[0].summary, "edit line 2");
+        assert_eq!(report.entries[0].path, "my file.txt");
+        assert!(report.entries[0].patch.contains("+l2 v2"));
+        assert_eq!(report.entries[1].summary, "init");
+
+        // Invalid range & path traversal rejected
+        assert!(GitReader::get_line_history(repo_str, "my file.txt", 0, 2, None, 10).is_err());
+        assert!(GitReader::get_line_history(repo_str, "my file.txt", 5, 2, None, 10).is_err());
+        assert!(GitReader::get_line_history(repo_str, "../x.txt", 1, 2, None, 10).is_err());
     }
 
     #[test]

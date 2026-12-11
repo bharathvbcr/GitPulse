@@ -1874,6 +1874,17 @@ pub(crate) fn git_text_capped_shared(
     Ok((text_from_bytes(bytes), incomplete))
 }
 
+/// Runs a git read with an explicit timeout and stdout byte cap while honoring
+/// any active [`read_cancel`] (`ReadScope`) on the current thread.
+pub(crate) fn git_bytes_capped_timeout(
+    repo: &Path,
+    args: &[&str],
+    timeout: Duration,
+    cap: usize,
+) -> Result<(Vec<u8>, Option<Incomplete>), CommandError> {
+    git_run_capped(Some(repo), args, timeout, None, cap)
+}
+
 fn git_run_inner(
     repo: Option<&Path>,
     args: &[&str],

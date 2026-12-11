@@ -40,10 +40,10 @@ let statuses = [status(file, "M")];
 let listing = [file];
 // The open file's history, newest first, and what was asked of it.
 const fileCommits = [
-  { id: "e".repeat(40), author_name: "Ada", timestamp: Math.floor(Date.now() / 1000) - 3600, summary: "second change to app" },
-  { id: "d".repeat(40), author_name: "Bob", timestamp: Math.floor(Date.now() / 1000) - 86400, summary: "first change to app" },
+  { id: "e".repeat(40), author_name: "Ada", author_email: "ada@example.invalid", timestamp: Math.floor(Date.now() / 1000) - 3600, summary: "second change to app", path: file },
+  { id: "d".repeat(40), author_name: "Bob", author_email: "bob@example.invalid", timestamp: Math.floor(Date.now() / 1000) - 86400, summary: "first change to app", path: file },
 ];
-const graphReads = [], fileDiffReads = [];
+const graphReads = [], historyReads = [], fileDiffReads = [];
 let historyFails = false;
 const splitBlob = () => ({ path: splitFile, is_binary: false, is_image: false, mime: "application/octet-stream", text: splitDisk.text, base64: null, invalid_utf8_bytes: 0, eol: "lf", disk_base: splitDisk.base });
 const blob = () => ({ path: file, is_binary: false, is_image: false, mime: "application/octet-stream", text: disk.text, base64: null, invalid_utf8_bytes: 0, eol: "lf", disk_base: disk.base });
@@ -79,8 +79,12 @@ mockIPC((cmd, args) => {
     case "cmd_repo_operation": case "cmd_workspace_sync": case "cmd_watch_repo": case "cmd_unwatch_repo": case "cmd_note_tab_activated": case "cmd_last_fetch_at": case "cmd_set_recent_menu": return null;
     case "cmd_devmap_maybe_refresh": return { decision: "skip_unavailable", facts: { available: false, is_fresh: false, schema_ok: false, already_building: false }, reason: null };
     case "cmd_devcouncil_init": return { repo: args.repoPath, state_dir: "/fixture/.devmap", exclude: { status: "already_ignored", source: "harness" }, workspace_registry: null, workspace_reason: null, skipped_untrusted: [], skipped_unavailable: [], devmap_available: false };
-    // A file's history is the graph limited by `path:`; the rows are the shape
-    // `CommitGraphPayload` really has, and `has_more` says older ones exist.
+    // A file's history uses dedicated `cmd_get_file_history` (`git log --follow`),
+    // returning per-commit historical paths and `has_more` for pagination.
+    case "cmd_get_file_history":
+      historyReads.push(args);
+      if (historyFails) throw new Error("git log failed (fixture)");
+      return { entries: fileCommits, has_more: true };
     case "cmd_get_commit_graph":
       graphReads.push(args);
       if (historyFails) throw new Error("git log failed (fixture)");
@@ -698,14 +702,14 @@ const type = async value => { const area = textarea(); area.value = value; area.
     const menu = () => document.querySelector('[data-testid="file-history-menu"]');
     const items = () => [...(menu()?.querySelectorAll("[data-file-history-commit]") ?? [])];
     await until(() => Boolean(toggle()), "the open file's path bar offers History");
-    graphReads.length = 0;
+    historyReads.length = 0;
     toggle().click(); await tick();
     await until(() => items().length > 0, "the history menu lists commits");
     check("History asks for the open file's own commits from HEAD, bounded", () =>
-      graphReads.at(-1)?.query === `path:${file}` && graphReads.at(-1)?.revision === "HEAD" && graphReads.at(-1)?.maxCommits === 20);
+      historyReads.at(-1)?.filePath === file && historyReads.at(-1)?.revision === "HEAD" && historyReads.at(-1)?.limit === 20);
     check("and lists them newest first, with subject and author", () =>
       items().length === 2 && items()[0].textContent.includes("second change to app") && items()[0].textContent.includes("Ada"));
-    check("and says the list is only the newest when older ones exist", () => menu().textContent.includes("most recent changes"));
+    check("and says the list is only the newest when older ones exist", () => menu().textContent.includes("Load more") || menu().textContent.includes("most recent changes"));
     items()[1].click(); await tick();
     await until(() => get(repoStore).selectedCommitId === fileCommits[1].id, "the chosen change is selected");
     await until(() => fileDiffReads.length > 0, "the change's diff is read");

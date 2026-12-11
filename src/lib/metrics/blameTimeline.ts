@@ -284,7 +284,9 @@ export function areBlameLinesEqual(a: readonly BlameLine[], b: readonly BlameLin
       la.commit_id !== lb.commit_id ||
       la.timestamp !== lb.timestamp ||
       la.author_name !== lb.author_name ||
-      la.content !== lb.content
+      la.content !== lb.content ||
+      (la.origin_path ?? "") !== (lb.origin_path ?? "") ||
+      Boolean(la.ignored) !== Boolean(lb.ignored)
     ) {
       return false;
     }

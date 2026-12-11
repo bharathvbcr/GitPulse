@@ -33,12 +33,14 @@
     path: string;
   } = $props();
 
-  /** How many of the newest changes the menu lists. */
-  const LIMIT = 20;
+  /** Page size per request. */
+  const PAGE_SIZE = 20;
 
   let open = $state(false);
   let history = $state<FileHistory | null>(null);
   let loading = $state(false);
+  let loadingMore = $state(false);
+  let loadMoreError = $state<string | null>(null);
   let toggleEl: HTMLButtonElement | undefined = $state();
   let listEl: HTMLDivElement | undefined = $state();
   let guard: AsyncGuard | null = null;
@@ -60,7 +62,7 @@
   const dismissal = $derived({
     anchor: { kind: "element" as const, element: toggleEl, gap: 4, align: "end" as const },
     inset: 8,
-    revision: `${loading}|${history?.status ?? ""}|${history?.status === "loaded" ? history.commits.length : 0}`,
+    revision: `${loading}|${loadingMore}|${history?.status ?? ""}|${history?.status === "loaded" ? history.commits.length : 0}`,
     dismiss: { inside: "[data-file-history]", escape: "bubble" as const, resize: true },
     onDismiss: (reason: string) => close(reason === "escape"),
   });
@@ -69,6 +71,8 @@
     guard?.cancel();
     guard = null;
     loading = false;
+    loadingMore = false;
+    loadMoreError = null;
     if (!open) return;
     open = false;
     if (restoreFocus) restoreFocusTo(toggleEl);
@@ -81,8 +85,10 @@
     const mine = createAsyncGuard();
     guard = mine;
     loading = true;
+    loadingMore = false;
+    loadMoreError = null;
     history = null;
-    const answer = await loadFileHistory(invoke, repo, path, LIMIT);
+    const answer = await loadFileHistory(invoke, repo, path, PAGE_SIZE, 0);
     if (!mine.isLive()) return;
     history = answer;
     loading = false;
@@ -90,6 +96,31 @@
       focusFirst = false;
       await tick();
       listEl?.querySelector<HTMLButtonElement>("button")?.focus();
+    }
+  }
+
+  async function loadMore() {
+    const repo = repoPath;
+    if (!repo || !path || loadingMore || history?.status !== "loaded") return;
+    const existing = history.commits;
+    const mine = createAsyncGuard();
+    guard = mine;
+    loadingMore = true;
+    loadMoreError = null;
+    const next = await loadFileHistory(invoke, repo, path, PAGE_SIZE, existing.length);
+    if (!mine.isLive()) return;
+    loadingMore = false;
+    if (next.status === "loaded") {
+      const seen = new Set(existing.map((c) => c.id));
+      const merged = [...existing, ...next.commits.filter((c) => !seen.has(c.id))];
+      history = {
+        status: "loaded",
+        commits: merged,
+        hasMore: next.hasMore && next.commits.length > 0,
+        ...(next.truncated ? { truncated: true, truncationReason: next.truncationReason } : {}),
+      };
+    } else if (next.status === "error") {
+      loadMoreError = next.message;
     }
   }
 
@@ -104,7 +135,7 @@
     void load();
   }
 
-  function openChange(commitId: string) {
+  function openChange(commitId: string, path: string) {
     close(false);
     void repoStore.selectCommitFileDiff(commitId, path);
   }
@@ -169,8 +200,9 @@
             type="button"
             class="change"
             data-file-history-commit={c.id}
-            onclick={() => openChange(c.id)}
-            title="Show {c.id.slice(0, 7)}'s change to {name} on the Diff page"
+            data-file-history-path={c.path}
+            onclick={() => openChange(c.id, c.path)}
+            title="Show {c.id.slice(0, 7)}'s change to {c.path} on the Diff page"
           >
             <span class="meta">
               <span class="font-mono text-accent font-semibold">{c.id.slice(0, 7)}</span>
@@ -178,10 +210,34 @@
             </span>
             <span class="subject">{c.message || "(no message)"}</span>
             <span class="author">{c.author}</span>
+            {#if c.renamedFrom}
+              <span class="rename" data-file-history-rename title="Renamed from {c.renamedFrom} to {c.path}">
+                renamed from {c.renamedFrom}
+              </span>
+            {:else if c.path !== path}
+              <span class="rename" title="Historical path at {c.id.slice(0, 7)}">
+                at {c.path}
+              </span>
+            {/if}
           </button>
         {/each}
+        {#if loadMoreError}
+          <p class="note failed" role="alert">Couldn't load older commits: {loadMoreError}</p>
+        {/if}
+        {#if history.truncated && history.truncationReason}
+          <p class="note" role="status">Partial history: {history.truncationReason}</p>
+        {/if}
         {#if history.hasMore}
-          <p class="note pt-1">The {history.commits.length} most recent changes. Older ones are in History.</p>
+          <button
+            type="button"
+            class="gp-btn self-start ml-1.5 mt-1"
+            data-size="sm"
+            data-file-history-load-more
+            disabled={loadingMore}
+            onclick={() => void loadMore()}
+          >
+            {loadingMore ? "Loading…" : "Load more"}
+          </button>
         {/if}
       {/if}
     </div>
@@ -196,6 +252,7 @@
   .meta{display:flex;justify-content:space-between;gap:8px;font-size:var(--text-micro)}
   .subject{font-size:var(--text-meta);color:rgb(var(--c-text));overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .author{font-size:var(--text-micro);color:rgb(var(--c-text-muted));overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .rename{font-size:var(--text-micro);font-family:var(--font-mono);color:rgb(var(--c-accent));overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .note{margin:0;padding:2px 6px;font-size:var(--text-micro);line-height:1.35;color:rgb(var(--c-text-muted))}
   .note.failed{color:rgb(var(--c-danger))}
 </style>

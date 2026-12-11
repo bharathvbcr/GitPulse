@@ -1,11 +1,14 @@
 import { describe, expect, it, vi } from "vitest";
-import { fileHistoryQuery, loadFileHistory, MAX_FILE_HISTORY, WHITESPACE_PATH_REASON } from "./fileHistory";
+import { loadFileHistory, MAX_FILE_HISTORY_PAGE } from "./fileHistory";
 
-const row = (i: number) => ({
+const entry = (i: number, over: Record<string, unknown> = {}) => ({
   id: String(i).padStart(40, "0"),
   author_name: `author ${i}`,
+  author_email: `author${i}@example.com`,
   timestamp: 1_700_000_000 - i,
   summary: `change ${i}`,
+  path: "a.ts",
+  ...over,
 });
 
 function fakeInvoke(result: unknown, fail = false) {
@@ -16,59 +19,83 @@ function fakeInvoke(result: unknown, fail = false) {
 }
 
 describe("file history", () => {
-  it("asks the graph for the file's own history, path given literally", () => {
-    expect(fileHistoryQuery("src/routes/[id]/+page.svelte")).toBe("path:src/routes/[id]/+page.svelte");
-  });
-
-  it("refuses a path the query grammar cannot express instead of searching messages", async () => {
-    expect(fileHistoryQuery("docs/my notes.md")).toBeNull();
-    expect(fileHistoryQuery("")).toBeNull();
-    const invoke = fakeInvoke({ rows: [] });
-    expect(await loadFileHistory(invoke, "/r", "docs/my notes.md", 10)).toEqual({
-      status: "unsupported",
-      reason: WHITESPACE_PATH_REASON,
+  it("loads paths with spaces and preserves historical rename paths", async () => {
+    const invoke = fakeInvoke({
+      entries: [
+        entry(0, { path: "docs/new notes.md", renamed_from: "docs/old notes.md" }),
+        entry(1, { path: "docs/old notes.md" }),
+      ],
+      has_more: true,
     });
-    expect(invoke).not.toHaveBeenCalled();
-  });
-
-  it("maps rows newest first and says when older commits were left out", async () => {
-    const invoke = fakeInvoke({ rows: [row(0), row(1)], has_more: true });
-    const history = await loadFileHistory(invoke, "/r", "a.ts", 2);
-    expect(invoke).toHaveBeenCalledWith("cmd_get_commit_graph", {
+    const history = await loadFileHistory(invoke, "/r", "docs/new notes.md", 20, 0);
+    expect(invoke).toHaveBeenCalledWith("cmd_get_file_history", {
       repoPath: "/r",
-      maxCommits: 2,
-      query: "path:a.ts",
-      // From HEAD: with no revision the graph walks every branch and tag,
-      // listing changes that were never part of this file's past.
+      filePath: "docs/new notes.md",
       revision: "HEAD",
       skip: 0,
+      limit: 20,
     });
     expect(history).toEqual({
       status: "loaded",
       hasMore: true,
       commits: [
-        { id: row(0).id, author: "author 0", date: row(0).timestamp * 1000, message: "change 0" },
-        { id: row(1).id, author: "author 1", date: row(1).timestamp * 1000, message: "change 1" },
+        {
+          id: entry(0).id,
+          author: "author 0",
+          date: entry(0).timestamp * 1000,
+          message: "change 0",
+          path: "docs/new notes.md",
+          renamedFrom: "docs/old notes.md",
+        },
+        {
+          id: entry(1).id,
+          author: "author 1",
+          date: entry(1).timestamp * 1000,
+          message: "change 1",
+          path: "docs/old notes.md",
+        },
       ],
     });
   });
 
+  it("supports skip pagination past the initial page", async () => {
+    const invoke = fakeInvoke({ entries: [entry(2)], has_more: false });
+    const history = await loadFileHistory(invoke, "/r", "a.ts", 20, 40);
+    expect(invoke).toHaveBeenCalledWith("cmd_get_file_history", {
+      repoPath: "/r",
+      filePath: "a.ts",
+      revision: "HEAD",
+      skip: 40,
+      limit: 20,
+    });
+    expect(history).toMatchObject({ status: "loaded", hasMore: false });
+  });
+
   it("caps an oversized answer and reports it as more", async () => {
-    const history = await loadFileHistory(fakeInvoke({ rows: [row(0), row(1), row(2)], has_more: false }), "/r", "a.ts", 2);
+    const history = await loadFileHistory(
+      fakeInvoke({ entries: [entry(0), entry(1), entry(2)], has_more: false }),
+      "/r",
+      "a.ts",
+      2,
+    );
     expect(history).toMatchObject({ status: "loaded", hasMore: true });
     if (history.status === "loaded") expect(history.commits).toHaveLength(2);
   });
 
-  it("bounds the request whatever the caller asks for", async () => {
-    const invoke = fakeInvoke({ rows: [] });
+  it("bounds the request page size whatever the caller asks for", async () => {
+    const invoke = fakeInvoke({ entries: [], has_more: false });
     await loadFileHistory(invoke, "/r", "a.ts", 10_000);
     await loadFileHistory(invoke, "/r", "a.ts", Number.NaN);
-    const asked = vi.mocked(invoke).mock.calls.map((call) => (call as unknown[])[1] as { maxCommits: number });
-    expect(asked.map((a) => a.maxCommits)).toEqual([MAX_FILE_HISTORY, 1]);
+    const asked = vi.mocked(invoke).mock.calls.map((call) => (call as unknown[])[1] as { limit: number });
+    expect(asked.map((a) => a.limit)).toEqual([MAX_FILE_HISTORY_PAGE, 1]);
   });
 
   it("keeps a failed read distinct from a file with no history", async () => {
-    expect(await loadFileHistory(fakeInvoke({ rows: [] }), "/r", "a.ts", 5)).toEqual({ status: "loaded", commits: [], hasMore: false });
+    expect(await loadFileHistory(fakeInvoke({ entries: [], has_more: false }), "/r", "a.ts", 5)).toEqual({
+      status: "loaded",
+      commits: [],
+      hasMore: false,
+    });
     const failed = await loadFileHistory(fakeInvoke(null, true), "/r", "a.ts", 5);
     expect(failed.status).toBe("error");
   });

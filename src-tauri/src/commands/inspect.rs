@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::engine::commit_signature::{verify_commit_signature, CommitSignatureCheck};
+use crate::engine::git_reader::{BlameOptions, FileHistoryPage, LineHistoryReport};
 use crate::ipc_error::CommandError;
 
 #[tauri::command(async)]
@@ -335,8 +336,65 @@ pub async fn cmd_get_file_blame(
     repo_path: String,
     file_path: String,
     revision: Option<String>,
+    options: Option<BlameOptions>,
 ) -> Result<Vec<BlameLine>, IpcError> {
-    off_thread(move || GitReader::get_file_blame(&repo_path, &file_path, revision.as_deref())).await
+    off_thread(move || {
+        GitReader::get_file_blame(
+            &repo_path,
+            &file_path,
+            revision.as_deref(),
+            options.as_ref(),
+        )
+    })
+    .await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_get_file_history(
+    repo_path: String,
+    file_path: String,
+    revision: Option<String>,
+    skip: Option<usize>,
+    limit: Option<usize>,
+    request_id: Option<String>,
+) -> Result<FileHistoryPage, IpcError> {
+    let read = ReadScope::open(request_id.as_deref());
+    off_thread(move || {
+        let _cancellable = read.enter();
+        GitReader::get_file_history(
+            &repo_path,
+            &file_path,
+            revision.as_deref(),
+            skip.unwrap_or(0),
+            limit.unwrap_or(20),
+        )
+    })
+    .await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_get_line_history(
+    repo_path: String,
+    file_path: String,
+    start_line: usize,
+    end_line: usize,
+    revision: Option<String>,
+    max_entries: Option<usize>,
+    request_id: Option<String>,
+) -> Result<LineHistoryReport, IpcError> {
+    let read = ReadScope::open(request_id.as_deref());
+    off_thread(move || {
+        let _cancellable = read.enter();
+        GitReader::get_line_history(
+            &repo_path,
+            &file_path,
+            start_line,
+            end_line,
+            revision.as_deref(),
+            max_entries.unwrap_or(25),
+        )
+    })
+    .await
 }
 
 #[tauri::command(async)]
@@ -408,6 +466,30 @@ pub async fn cmd_search_content(
     off_thread(move || {
         let cancel = crate::codeintel::begin_cancellable_query(cancel_token.as_deref());
         let result = crate::engine::content_search::search(
+            &repo_path,
+            &pattern,
+            &options.unwrap_or_default(),
+            &|| cancel.is_cancelled(),
+        );
+        crate::codeintel::finish_cancellable_query(cancel_token.as_deref());
+        result
+    })
+    .await
+}
+
+/// Repository-wide commit-history diff search (`git log -S` for literal
+/// pickaxe queries or `git log -G` for regex queries). Bounded and cancellable
+/// through the shared query registry.
+#[tauri::command(async)]
+pub async fn cmd_search_history(
+    repo_path: String,
+    pattern: String,
+    options: Option<crate::engine::content_search::HistorySearchOptions>,
+    cancel_token: Option<String>,
+) -> Result<crate::engine::content_search::HistorySearchReport, IpcError> {
+    off_thread(move || {
+        let cancel = crate::codeintel::begin_cancellable_query(cancel_token.as_deref());
+        let result = crate::engine::content_search::search_history(
             &repo_path,
             &pattern,
             &options.unwrap_or_default(),

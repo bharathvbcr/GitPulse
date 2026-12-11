@@ -8,7 +8,15 @@
  * had before it was moved out of its components.
  */
 
-/** One line of `git blame --line-porcelain` output. */
+/** Options for `cmd_get_file_blame` (Rust `git_reader::BlameOptions`). */
+export interface BlameOptions {
+  ignore_whitespace?: boolean;
+  detect_moves?: boolean;
+  detect_copies?: boolean;
+  ignore_revs_file?: string;
+}
+
+/** One line of `git blame --porcelain` output. */
 export interface BlameLine {
   line_no: number;
   commit_id: string;
@@ -20,6 +28,47 @@ export interface BlameLine {
   previous_commit?: string;
   /** The file's path in `previous_commit` (differs across a rename). */
   previous_path?: string;
+  /** Origin filename when copied or renamed from another path (`-C` / rename). */
+  origin_path?: string;
+  /** True when porcelain marked the line ignored/unblamable under `--ignore-revs-file`. */
+  ignored?: boolean;
+}
+
+/** One commit in a file's `--follow` history (Rust `git_reader::FileHistoryEntry`). */
+export interface FileHistoryEntry {
+  id: string;
+  author_name: string;
+  author_email: string;
+  timestamp: number;
+  summary: string;
+  path: string;
+  renamed_from?: string;
+}
+
+/** One page of `cmd_get_file_history` (Rust `git_reader::FileHistoryPage`). */
+export interface FileHistoryPage {
+  entries: FileHistoryEntry[];
+  has_more: boolean;
+  truncated?: boolean;
+  truncation_reason?: string;
+}
+
+/** One commit hunk from `cmd_get_line_history` (Rust `git_reader::LineHistoryEntry`). */
+export interface LineHistoryEntry {
+  commit_id: string;
+  author_name: string;
+  author_email: string;
+  timestamp: number;
+  summary: string;
+  path: string;
+  patch: string;
+}
+
+/** Bounded output of `cmd_get_line_history` (Rust `git_reader::LineHistoryReport`). */
+export interface LineHistoryReport {
+  entries: LineHistoryEntry[];
+  truncated?: boolean;
+  truncation_reason?: string;
 }
 
 /** What a file-tree delete removed (Rust `git_writer::DeleteOutcome`). */
