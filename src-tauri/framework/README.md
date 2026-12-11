@@ -64,6 +64,13 @@ not published upstream releases.
   `tauri build` refuses a mismatch, and `scripts/advisory-lockfile-contract.test.ts`
   checks the pairs from both lockfiles. Cargo patches both the registry and Git
   source so registry plugins share the same runtime types.
+- `muda`'s GTK (`src/platform_impl/gtk/mod.rs`) and Windows
+  (`src/platform_impl/windows/mod.rs`) backends render menu accelerators as
+  display-only hints (`gtk::AccelLabel::set_accel` and Win32 `\t{accelerator}`
+  labels) without registering live `gtk::AccelGroup` or Win32 `HACCEL` tables.
+  This keeps menu clicks and mnemonics intact while letting the webview own
+  off-macOS keyboard shortcuts so `Ctrl` chords reach focused terminals
+  untouched. macOS native menu accelerator registration is unchanged.
 - `tauri`'s mock runtime returns `Error::WindowNotFound` from `gtk_window` and
   `default_vbox` instead of `unimplemented!()`, because callers already treat an
   error as "no GTK window" and the panic aborted every Linux mock app that built
