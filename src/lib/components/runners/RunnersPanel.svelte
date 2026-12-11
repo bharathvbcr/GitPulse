@@ -596,7 +596,7 @@
                 <li>
                   <button
                     type="button"
-                    class="w-full text-left px-2 py-1.5 rounded border border-border/60 hover:bg-surface/80 flex items-center justify-between gap-2 text-micro"
+                    class="w-full text-left px-2 py-1.5 rounded border border-border/65 hover:bg-surface/80 flex items-center justify-between gap-2 text-micro"
                     onclick={() => pickDiscoveredHost(item)}
                     data-testid="discovery-host-option"
                   >
@@ -633,7 +633,7 @@
                 <li>
                   <button
                     type="button"
-                    class="w-full text-left px-2 py-1.5 rounded border border-border/60 hover:bg-surface/80 flex items-center justify-between gap-2 text-micro"
+                    class="w-full text-left px-2 py-1.5 rounded border border-border/65 hover:bg-surface/80 flex items-center justify-between gap-2 text-micro"
                     onclick={() => pickDiscoveredHost(peer)}
                     data-testid="discovery-host-option"
                   >

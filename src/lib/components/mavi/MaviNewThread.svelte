@@ -1247,7 +1247,7 @@
           {#each hosts.slice(0, 12) as item (item.host)}
             <button
               type="button"
-              class="gp-chip cursor-pointer hover:border-accent/60"
+              class="gp-chip cursor-pointer hover:border-accent/65"
               data-tone={host === item.host ? "ok" : "neutral"}
               onclick={() => (host = item.host)}
               title={item.detail ? `${item.sourceLabel} (${item.detail})` : item.sourceLabel}
