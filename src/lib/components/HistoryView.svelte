@@ -7,7 +7,13 @@
 
   /** Named once: the tab and its panel must agree on the id. */
   const view = "history" as const;
-  import { filterStore } from "../stores/filterStore";
+  import {
+    countActiveFacets,
+    filterStore,
+    summarizeStandingFilter,
+  } from "../stores/filterStore";
+  import { SlidersHorizontal } from "@lucide/svelte";
+  import CommitFilterDrawer from "./CommitFilterDrawer.svelte";
   import {
     providePageSearchScope,
     registerPageSearch,
@@ -56,6 +62,8 @@
   const section = $derived(activeSectionFor("history", $repoStore.viewSections));
   const list = $derived($repoStore.historyList);
   const asksSuspects = $derived(section === "graph" && list === "suspects");
+  let filtersOpen = $state(false);
+  const activeFacetCount = $derived(countActiveFacets($filterStore));
 
   // The suspects answer belongs to one repository; a switch drops it before
   // any list or chip can draw it under another repository's name.
@@ -90,10 +98,9 @@
   $effect(() =>
     registerStandingFilter("history", () => {
       if (asksSuspects) return null;
-      const { searchQuery, selectedBranch } = $filterStore;
-      if (!searchQuery && !selectedBranch) return null;
-      const parts = [searchQuery && `“${searchQuery}”`, selectedBranch].filter(Boolean).join(" · ");
-      return { label: `Commits: ${parts}`, title: "The commit filter applied in Graph. Clear it", clear: () => filterStore.clear() };
+      const label = summarizeStandingFilter($filterStore);
+      if (!label) return null;
+      return { label, title: "The commit filter applied in Graph. Clear it", clear: () => filterStore.clear() };
     }),
   );
 </script>
@@ -110,6 +117,28 @@
         value={list}
         onselect={(next) => repoStore.setHistoryList(next)}
       />
+      {#if list === "commits"}
+        <button
+          type="button"
+          onclick={() => (filtersOpen = !filtersOpen)}
+          aria-expanded={filtersOpen}
+          aria-controls="commit-filter-drawer"
+          data-active={filtersOpen || activeFacetCount > 0 ? "true" : "false"}
+          class="gp-btn h-7 px-2.5 text-xs ml-auto {filtersOpen || activeFacetCount > 0 ? 'border-accent/65 text-accent bg-accent/10' : ''}"
+          data-size="sm"
+        >
+          <SlidersHorizontal size={13} />
+          <span>Filters</span>
+          {#if activeFacetCount > 0}
+            <span
+              data-filter-badge
+              class="inline-flex items-center justify-center min-w-4 h-4 px-1 rounded-full bg-accent text-onAccent text-micro font-semibold leading-none"
+            >
+              {activeFacetCount}
+            </span>
+          {/if}
+        </button>
+      {/if}
     </ViewContextBar>
   {/if}
   <ViewSectionPanel {view} {section}>
@@ -135,6 +164,7 @@
           <LazyView load={loadSuspects} name="regression suspects" />
         {:else}
           <GraphNotices notices={$graphStore.notices} />
+          <CommitFilterDrawer bind:open={filtersOpen} />
           <CommitTable />
         {/if}
         <!-- Under every list: the diff follows the selection whichever one

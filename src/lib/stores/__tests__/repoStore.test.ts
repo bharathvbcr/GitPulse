@@ -32,7 +32,7 @@ function deferred<T>() {
 }
 
 function makeFilter() {
-  const store = writable<FilterState>({
+  const store = writable<Pick<FilterState, "searchQuery" | "selectedBranch">>({
     searchQuery: "",
     selectedBranch: null,
   });

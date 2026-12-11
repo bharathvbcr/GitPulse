@@ -473,7 +473,7 @@ export interface RepoStoreDeps {
     evict(path: string): void;
   };
   filter?: {
-    subscribe(run: (value: FilterState) => void): () => void;
+    subscribe(run: (value: Pick<FilterState, "searchQuery" | "selectedBranch">) => void): () => void;
     setSearch(query: string): void;
     selectBranch(branch: string | null): void;
     clear(): void;

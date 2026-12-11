@@ -1,8 +1,9 @@
 //! Commit graph assembly: the payload, mainline anchoring, lane solving, stack hierarchy.
 
 use super::*;
-use crate::engine::git_reader::FirstParentChain;
-use crate::ipc_error::CommandError;
+use crate::analyzer::CommitGraphFilterInput;
+use crate::engine::git_reader::{FirstParentChain, HistoryLogFilter};
+use crate::ipc_error::{CommandError, IpcErrorKind};
 use crate::stack::StackedBranchNode;
 use std::path::Path;
 
@@ -216,9 +217,32 @@ pub fn resolve_mainline_hint(
 /// the unfiltered one. Pure (no git access) so fixtures, smoke checks and
 /// unit tests run exactly the code the command runs.
 pub fn assemble_commit_graph(
+    raw_commits: Vec<RawCommitNode>,
+    max_commits: usize,
+    filter: &CommitFilter,
+    refs: Vec<RefDecoration>,
+    default_branch: Option<&str>,
+    head_id: Option<String>,
+    notes: GraphNotes,
+) -> CommitGraphPayload {
+    assemble_commit_graph_with_structured(
+        raw_commits,
+        max_commits,
+        filter,
+        None,
+        refs,
+        default_branch,
+        head_id,
+        notes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_commit_graph_with_structured(
     mut raw_commits: Vec<RawCommitNode>,
     max_commits: usize,
     filter: &CommitFilter,
+    structured: Option<&CommitGraphFilterInput>,
     refs: Vec<RefDecoration>,
     default_branch: Option<&str>,
     head_id: Option<String>,
@@ -234,10 +258,17 @@ pub fn assemble_commit_graph(
     // The tip whose ref labels the rail once the filter has moved the
     // anchor down the chain; None when nothing on the chain survived.
     let mut label_tip: Option<String> = None;
-    if !filter.is_empty() {
+    let run_post_walk = match structured {
+        Some(s) => s.needs_post_walk_filter(),
+        None => !filter.is_empty(),
+    };
+    if run_post_walk {
         let keep: Vec<bool> = raw_commits
             .iter()
-            .map(|c| filter.matches_commit(c))
+            .map(|c| match structured {
+                Some(s) => s.matches_post_walk(c),
+                None => filter.matches_commit(c),
+            })
             .collect();
         if keep.iter().any(|kept| !kept) {
             let chain = mainline_chain_ids(&raw_commits, &hint);
@@ -312,6 +343,7 @@ pub async fn cmd_get_commit_graph(
     ref_scope: Option<RefScope>,
     request_id: Option<String>,
     known_token: Option<String>,
+    filter: Option<CommitGraphFilterInput>,
 ) -> Result<CommitGraphPayload, IpcError> {
     // Registered before the body is queued, so a cancel that arrives while
     // the walk waits for a pool thread still finds it. Only the history walk
@@ -329,6 +361,7 @@ pub async fn cmd_get_commit_graph(
             skip,
             ref_scope,
             known_token,
+            filter,
         )
     })
     .await
@@ -398,8 +431,18 @@ pub(super) fn view_key(
     max_commits: usize,
     query: Option<&str>,
     ref_scope: RefScope,
+    filter: Option<&CommitGraphFilterInput>,
 ) -> u64 {
-    hash_of((repo_path, max_commits, query, ref_scope == RefScope::All))
+    let normalized_filter = filter
+        .map(CommitGraphFilterInput::normalized)
+        .filter(|f| !f.is_empty());
+    hash_of((
+        repo_path,
+        max_commits,
+        query,
+        ref_scope == RefScope::All,
+        normalized_filter,
+    ))
 }
 
 /// The hash of the ref tips a page starts from, or `None` when the page cannot
@@ -523,6 +566,7 @@ pub(super) fn graph_stamp(repo_path: &str, ref_scope: RefScope) -> Option<u64> {
 
 /// [`cmd_get_commit_graph`] on the calling thread, so a test can pin the
 /// clock the stamps are judged by.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn commit_graph_page(
     repo_path: String,
     max_commits: usize,
@@ -531,8 +575,29 @@ pub(super) fn commit_graph_page(
     skip: Option<usize>,
     ref_scope: Option<RefScope>,
     known_token: Option<String>,
+    structured_filter: Option<CommitGraphFilterInput>,
 ) -> Result<CommitGraphPayload, CommandError> {
     {
+        // Validate structured filter BEFORE spawning any git process so
+        // malformed regular expressions or inverted date ranges return typed
+        // per-field errors instead of silent empty graphs.
+        let structured_filter = structured_filter
+            .map(|f| f.normalized())
+            .filter(|f| !f.is_empty());
+        if let Some(ref f) = structured_filter {
+            if let Err(fields) = f.validate() {
+                let summary = fields
+                    .values()
+                    .next()
+                    .cloned()
+                    .unwrap_or_else(|| "Invalid commit filter".to_string());
+                return Err(CommandError::typed_with_detail(
+                    IpcErrorKind::InvalidFilter,
+                    summary,
+                    serde_json::json!({ "fields": fields }),
+                ));
+            }
+        }
         // One row over the cap: the extra row is the has_more probe and is
         // dropped before lanes are solved. This arithmetic and the reader's
         // page_count_limit clamp must stay in lockstep — if the clamp swallows
@@ -549,17 +614,20 @@ pub(super) fn commit_graph_page(
         // Two lists, not one: see [`GraphNotes`]. `warnings` is what someone
         // has to fix; `notices` is what this graph is honestly not drawing.
         let mut notes = GraphNotes::default();
-        // Parsing is pure string work, so it happens BEFORE the walk: a `path:`
-        // token has to reach git itself. Narrowing a full walk afterwards left
-        // every survivor naming parents that had been filtered out, and the
-        // lane solver drew the result as disconnected stubs; git's own
-        // path-limited log rewrites those parents to the nearest surviving
-        // ancestors and keeps the history connected.
-        let filter = query
-            .as_deref()
-            .map(CommitFilter::parse)
-            .unwrap_or_default();
-        let path_filter = filter.path.clone();
+        // Legacy `query` parsing applies only when no structured filter was
+        // supplied; structured facets push directly into `git log`.
+        let filter = if structured_filter.is_some() {
+            CommitFilter::default()
+        } else {
+            query
+                .as_deref()
+                .map(CommitFilter::parse)
+                .unwrap_or_default()
+        };
+        let log_filter = match structured_filter.as_ref() {
+            Some(f) => HistoryLogFilter::from_structured(f),
+            None => HistoryLogFilter::from_path(filter.path.as_deref()),
+        };
         // History is the long pole; HEAD and ref decorations are independent of
         // it, so they run concurrently instead of serializing three walks behind
         // one another on a large repository.
@@ -586,7 +654,13 @@ pub(super) fn commit_graph_page(
         } else {
             None
         };
-        let view = view_key(&repo_path, max_commits, query.as_deref(), ref_scope);
+        let view = view_key(
+            &repo_path,
+            max_commits,
+            query.as_deref(),
+            ref_scope,
+            structured_filter.as_ref(),
+        );
         // The probes run before the walk only for a token that can still hold
         // (same view, same stamp, unexpired): then the likeliest answer is
         // `unchanged` and a walk started beside the probes would be wasted. Any
@@ -608,12 +682,12 @@ pub(super) fn commit_graph_page(
             #[cfg(test)]
             let _carried = injected.clone().map(crate::sysload::inject_governor);
             let _cancellable = crate::engine::process::read_cancel::enter(walk_cancel.as_ref());
-            GitReader::read_commit_history_paged(
+            GitReader::read_commit_history_paged_filtered(
                 &repo_path,
                 skip.unwrap_or(0),
                 fetch_limit,
                 revision.as_deref(),
-                path_filter.as_deref(),
+                &log_filter,
                 ref_scope,
             )
         };
@@ -783,7 +857,8 @@ pub(super) fn commit_graph_page(
         let raw_commits = history?;
         // What the walk returned, before any lane is solved. Computed for the
         // plain view only: a filter's notices come from assembly.
-        let window = filter.is_empty().then(|| {
+        let is_plain_view = filter.is_empty() && structured_filter.is_none();
+        let window = is_plain_view.then(|| {
             window_key(
                 &raw_commits,
                 &refs,
@@ -825,10 +900,11 @@ pub(super) fn commit_graph_page(
                 });
             }
         }
-        let mut payload = assemble_commit_graph(
+        let mut payload = assemble_commit_graph_with_structured(
             raw_commits,
             max_commits,
             &filter,
+            structured_filter.as_ref(),
             refs,
             default_branch.as_deref(),
             head_id,
@@ -1029,4 +1105,356 @@ pub(super) fn stack_hierarchy(
         unresolved_branches,
         walk_incomplete: cut_short && unresolved_branches > 0,
     })
+}
+
+#[cfg(test)]
+mod structured_filter_tests {
+    use super::*;
+    use crate::analyzer::{CommitSearchScope, CommitSignatureFilter, CommitTopology};
+    use std::process::Command;
+
+    fn git_with_env(dir: &Path, args: &[&str], env: &[(&str, &str)]) {
+        let mut cmd = Command::new("git");
+        cmd.current_dir(dir)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null");
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().expect("git command");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn build_rich_repo() -> tempfile::TempDir {
+        let repo = crate::test_support::git_repo();
+        let root = repo.path();
+
+        // Commit 1: Ada Lovelace, 2026-08-01, file in directory with spaces
+        std::fs::create_dir_all(root.join("src/my module")).unwrap();
+        std::fs::write(root.join("src/my module/alpha file.txt"), "hello world\n").unwrap();
+        git_with_env(root, &["add", "."], &[]);
+        git_with_env(
+            root,
+            &[
+                "commit",
+                "-m",
+                "feat: initial alpha\n\nBody mentions OAUTH_TOKEN_V1",
+            ],
+            &[
+                ("GIT_AUTHOR_NAME", "Ada Lovelace"),
+                ("GIT_AUTHOR_EMAIL", "ada@example.com"),
+                ("GIT_COMMITTER_NAME", "Ada Lovelace"),
+                ("GIT_COMMITTER_EMAIL", "ada@example.com"),
+                ("GIT_AUTHOR_DATE", "2026-08-01T12:00:00+00:00"),
+                ("GIT_COMMITTER_DATE", "2026-08-01T12:00:00+00:00"),
+            ],
+        );
+
+        // Side branch commit by Grace Hopper on 2026-09-05 touching second spaced dir
+        git_with_env(root, &["checkout", "-b", "feature/space"], &[]);
+        std::fs::create_dir_all(root.join("docs/release notes")).unwrap();
+        std::fs::write(root.join("docs/release notes/v2.md"), "release_marker_42\n").unwrap();
+        git_with_env(root, &["add", "."], &[]);
+        git_with_env(
+            root,
+            &["commit", "-m", "docs: add release notes"],
+            &[
+                ("GIT_AUTHOR_NAME", "Grace Hopper"),
+                ("GIT_AUTHOR_EMAIL", "grace@example.com"),
+                ("GIT_COMMITTER_NAME", "Grace Hopper"),
+                ("GIT_COMMITTER_EMAIL", "grace@example.com"),
+                ("GIT_AUTHOR_DATE", "2026-09-05T12:00:00+00:00"),
+                ("GIT_COMMITTER_DATE", "2026-09-05T12:00:00+00:00"),
+            ],
+        );
+
+        // Back to main: commit by Ada on 2026-09-10, then merge feature/space on 2026-09-12
+        git_with_env(root, &["checkout", "main"], &[]);
+        std::fs::write(
+            root.join("src/my module/alpha file.txt"),
+            "hello world\nPICKAXE_NEEDLE_99\n",
+        )
+        .unwrap();
+        git_with_env(root, &["add", "."], &[]);
+        git_with_env(
+            root,
+            &["commit", "-m", "fix: add pickaxe needle"],
+            &[
+                ("GIT_AUTHOR_NAME", "Ada Lovelace"),
+                ("GIT_AUTHOR_EMAIL", "ada@example.com"),
+                ("GIT_COMMITTER_NAME", "Ada Lovelace"),
+                ("GIT_COMMITTER_EMAIL", "ada@example.com"),
+                ("GIT_AUTHOR_DATE", "2026-09-10T12:00:00+00:00"),
+                ("GIT_COMMITTER_DATE", "2026-09-10T12:00:00+00:00"),
+            ],
+        );
+
+        git_with_env(
+            root,
+            &[
+                "merge",
+                "--no-ff",
+                "feature/space",
+                "-m",
+                "Merge feature/space",
+            ],
+            &[
+                ("GIT_AUTHOR_NAME", "Ada Lovelace"),
+                ("GIT_AUTHOR_EMAIL", "ada@example.com"),
+                ("GIT_COMMITTER_NAME", "Ada Lovelace"),
+                ("GIT_COMMITTER_EMAIL", "ada@example.com"),
+                ("GIT_AUTHOR_DATE", "2026-09-12T12:00:00+00:00"),
+                ("GIT_COMMITTER_DATE", "2026-09-12T12:00:00+00:00"),
+            ],
+        );
+
+        repo
+    }
+
+    #[test]
+    fn invalid_filter_returns_typed_field_errors_without_spawning_git() {
+        let repo = build_rich_repo();
+        let root = repo.path().to_string_lossy().into_owned();
+        let before_spawns = crate::engine::process::spawn_log::spawns_in(repo.path()).len();
+
+        let bad = CommitGraphFilterInput {
+            text: "[invalid".to_string(),
+            regex: true,
+            date_from: Some("2026-09-20".to_string()),
+            date_to: Some("2026-09-10".to_string()),
+            ..Default::default()
+        };
+        let ipc = crate::ipc_error::run_command(|| {
+            commit_graph_page(root, 100, None, None, None, None, None, Some(bad))
+        })
+        .expect_err("invalid filter must fail before git log");
+        assert_eq!(ipc.kind, IpcErrorKind::InvalidFilter);
+        let fields = ipc
+            .detail
+            .as_ref()
+            .and_then(|d| d.get("fields"))
+            .and_then(|f| f.as_object())
+            .expect("detail.fields map");
+        assert!(fields.contains_key("text"));
+        assert!(fields.contains_key("dateRange"));
+        assert_eq!(
+            crate::engine::process::spawn_log::spawns_in(repo.path()).len(),
+            before_spawns,
+            "invalid filter must not spawn git"
+        );
+    }
+
+    #[test]
+    fn structured_filter_pushes_down_authors_paths_with_spaces_dates_topology_and_pickaxe() {
+        let repo = build_rich_repo();
+        let root = repo.path().to_string_lossy().into_owned();
+
+        // 1. Author with space + no merges
+        let by_ada_no_merges = commit_graph_page(
+            root.clone(),
+            100,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(CommitGraphFilterInput {
+                authors: vec!["Ada Lovelace".to_string()],
+                topology: CommitTopology::NoMerges,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        assert_eq!(by_ada_no_merges.rows.len(), 2);
+        assert!(by_ada_no_merges
+            .rows
+            .iter()
+            .all(|r| r.author_name == "Ada Lovelace" && !r.is_merge));
+
+        // 2. Merges only
+        let merges_only = commit_graph_page(
+            root.clone(),
+            100,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(CommitGraphFilterInput {
+                topology: CommitTopology::MergesOnly,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        assert_eq!(merges_only.rows.len(), 1);
+        assert_eq!(merges_only.rows[0].summary, "Merge feature/space");
+
+        // 3. Multiple paths with spaces (both branches modified one of the two paths, so
+        //    git log --parents keeps the merge commit plus the 3 non-merge commits)
+        let spaced_paths = commit_graph_page(
+            root.clone(),
+            100,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(CommitGraphFilterInput {
+                paths: vec![
+                    "src/my module/alpha file.txt".to_string(),
+                    "docs/release notes".to_string(),
+                ],
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        assert_eq!(spaced_paths.rows.len(), 4);
+
+        let docs_only = commit_graph_page(
+            root.clone(),
+            100,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(CommitGraphFilterInput {
+                paths: vec!["docs/release notes".to_string()],
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        assert_eq!(docs_only.rows.len(), 1);
+        assert_eq!(docs_only.rows[0].summary, "docs: add release notes");
+
+        // 4. Date range (2026-09-01 .. 2026-09-11 includes Grace's 09-05 and Ada's 09-10)
+        let september = commit_graph_page(
+            root.clone(),
+            100,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(CommitGraphFilterInput {
+                date_from: Some("2026-09-01".to_string()),
+                date_to: Some("2026-09-11".to_string()),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        assert_eq!(september.rows.len(), 2);
+
+        // 5. Full message regex search matches body text (OAUTH_TOKEN_V1), while Summary does not
+        let body_match = commit_graph_page(
+            root.clone(),
+            100,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(CommitGraphFilterInput {
+                text: "OAUTH_TOKEN_V[0-9]+".to_string(),
+                search_scope: CommitSearchScope::Message,
+                regex: true,
+                case_sensitive: true,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        assert_eq!(body_match.rows.len(), 1);
+        assert_eq!(body_match.rows[0].summary, "feat: initial alpha");
+
+        let summary_only = commit_graph_page(
+            root.clone(),
+            100,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(CommitGraphFilterInput {
+                text: "OAUTH_TOKEN_V1".to_string(),
+                search_scope: CommitSearchScope::Summary,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        assert_eq!(summary_only.rows.len(), 0);
+
+        // 6. Pickaxe literal (-S) and Pickaxe regex (-G)
+        let pickaxe_s = commit_graph_page(
+            root.clone(),
+            100,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(CommitGraphFilterInput {
+                text: "PICKAXE_NEEDLE_99".to_string(),
+                search_scope: CommitSearchScope::PickaxeLiteral,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        assert_eq!(pickaxe_s.rows.len(), 1);
+        assert_eq!(pickaxe_s.rows[0].summary, "fix: add pickaxe needle");
+
+        let pickaxe_g = commit_graph_page(
+            root.clone(),
+            100,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(CommitGraphFilterInput {
+                text: "release_marker_[0-9]+".to_string(),
+                search_scope: CommitSearchScope::PickaxeRegex,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        assert_eq!(pickaxe_g.rows.len(), 1);
+        assert_eq!(pickaxe_g.rows[0].summary, "docs: add release notes");
+
+        // 7. Unsigned signature filter uses conditional %G? and matches unsigned test commits
+        let unsigned = commit_graph_page(
+            root.clone(),
+            100,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(CommitGraphFilterInput {
+                signature: CommitSignatureFilter::Unsigned,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        assert_eq!(unsigned.rows.len(), 4);
+
+        // 8. view_key differentiates structured filters
+        let k_none = view_key(&root, 100, None, RefScope::Named, None);
+        let k_no_merges = view_key(
+            &root,
+            100,
+            None,
+            RefScope::Named,
+            Some(&CommitGraphFilterInput {
+                topology: CommitTopology::NoMerges,
+                ..Default::default()
+            }),
+        );
+        assert_ne!(k_none, k_no_merges);
+    }
 }

@@ -59,8 +59,7 @@
 
   function handleDayClick(day: HeatmapDay) {
     if (day.count === 0) return;
-    // `date:` is a first-class filter prefix (parseQuery + CommitFilter).
-    filterStore.setSearch(`date:${day.date}`);
+    filterStore.setDateRange(day.date, day.date);
     repoStore.setActiveTab("history");
   }
 

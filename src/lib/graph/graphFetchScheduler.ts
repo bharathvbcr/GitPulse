@@ -24,6 +24,11 @@
 export const GRAPH_FETCH_DEBOUNCE_MS = 200;
 
 import { isRefScope, type RefScope } from "./refScope";
+import {
+  normalizeCommitGraphFilterInput,
+  serializeCommitGraphFilterKey,
+  type CommitGraphFilterInput,
+} from "./commitFilter";
 
 /** The scope a request without one asks for. */
 const DEFAULT_REF_SCOPE: RefScope = "named";
@@ -42,6 +47,12 @@ export interface GraphFetchRequest {
    * (and every existing test) keeps the named default.
    */
   refScope?: RefScope;
+  /**
+   * Structured commit-graph filter facets. When present and non-default,
+   * serialized canonically into the request key and forwarded to
+   * `cmd_get_commit_graph`.
+   */
+  filter?: CommitGraphFilterInput | null;
 }
 
 export interface ScheduledLoad {
@@ -49,6 +60,7 @@ export interface ScheduledLoad {
   query: string;
   revision: string | null;
   refScope: RefScope;
+  filter?: CommitGraphFilterInput | null;
 }
 
 export type SetTimeoutFn = (fn: () => void, ms: number) => unknown;
@@ -87,6 +99,10 @@ export function normalizeGraphQuery(query: string): string {
 export function graphRequestKey(req: GraphFetchRequest): string {
   const scope = isRefScope(req.refScope) ? req.refScope : DEFAULT_REF_SCOPE;
   const base = `${req.path ?? ""}${KEY_SEP}${req.revision ?? ""}${KEY_SEP}${scope}`;
+  const filterKey = serializeCommitGraphFilterKey(req.filter);
+  if (filterKey) {
+    return `${base}${KEY_SEP}f:${filterKey}`;
+  }
   const query = normalizeGraphQuery(req.query);
   return query ? `${base}${KEY_SEP}${query}` : base;
 }
@@ -150,6 +166,7 @@ export function createGraphFetchScheduler(
       if (handle === null && key === lastFiredKey) return;
       disarm();
       armedKey = key;
+      const normalizedFilter = normalizeCommitGraphFilterInput(req.filter);
       pendingReq = {
         path: req.path,
         query: normalizeGraphQuery(req.query),
@@ -157,6 +174,7 @@ export function createGraphFetchScheduler(
         // Normalized here, once, so a scope that never reached the key can
         // never reach the load either.
         refScope: isRefScope(req.refScope) ? req.refScope : DEFAULT_REF_SCOPE,
+        ...(normalizedFilter !== null ? { filter: normalizedFilter } : {}),
       };
       handle = setTimeoutFn(fire, debounceMs);
     },

@@ -13,7 +13,11 @@ import { invalidateRepoListing } from "../files/repoListing";
 import { editorFileSaveQueue } from "../files/serialSave";
 import { applyResourceBudgets, COMPACT_BUDGETS, type ResourceBudgets } from "../resourceBudgets";
 import { layoutStore } from "../sidebar/layoutStore";
-import { filterStore } from "../stores/filterStore";
+import {
+  filterStore,
+  normalizeCommitGraphFilterInput,
+  type CommitGraphFilterInput,
+} from "../stores/filterStore";
 import { graphStore } from "../stores/graphStore";
 import { harnessStore } from "../stores/harnessStore";
 import { hostPressure, resourceProfile, type PressureInput } from "../stores/hostLoadStore";
@@ -104,7 +108,12 @@ export interface IdleShedderWiringDeps {
   activeRepo?: () => string | null;
   openRepoPaths?: () => readonly string[];
   repoTrustRequired?: () => boolean;
-  graphFilter?: () => { searchQuery: string; selectedBranch: string | null; refScope: "named" | "all" };
+  graphFilter?: () => {
+    searchQuery: string;
+    selectedBranch: string | null;
+    refScope: "named" | "all";
+    filter?: CommitGraphFilterInput | null;
+  };
   hasOpenModal?: () => boolean;
   gitMutationCount?: () => number;
   pendingFileSaves?: () => number;
@@ -258,6 +267,7 @@ export function startIdleShedder(deps: IdleShedderWiringDeps = {}): IdleShedder 
         searchQuery: filter.searchQuery,
         selectedBranch: filter.selectedBranch,
         refScope: prefs.graphRefScope,
+        filter: normalizeCommitGraphFilterInput(filter),
       };
     });
 
@@ -316,6 +326,7 @@ export function startIdleShedder(deps: IdleShedderWiringDeps = {}): IdleShedder 
             void graph
               .loadGraph(active, filter.searchQuery, filter.selectedBranch, {
                 refScope: filter.refScope,
+                ...(filter.filter ? { filter: filter.filter } : {}),
               })
               .catch(() => undefined);
           }
