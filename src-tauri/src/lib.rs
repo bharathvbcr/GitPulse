@@ -151,6 +151,100 @@ pub fn context<R: tauri::Runtime>() -> tauri::Context<R> {
     tauri::generate_context!()
 }
 
+/// Managed ownership of the desktop approval broker (`approval-broker.sock`)
+/// and its single-owner advisory lock (`control-plane.lock`).
+///
+/// The server is stored before the lock so that both explicit [`Self::shutdown`]
+/// and implicit `Drop` stop the listener and remove the socket before releasing
+/// `control-plane.lock`.
+#[cfg(all(feature = "gui", unix))]
+struct DesktopApprovalBrokerState {
+    inner: std::sync::Mutex<
+        Option<(
+            alerts::approval_broker::ApprovalBrokerServer,
+            alerts::control_plane::ControlPlaneLock,
+        )>,
+    >,
+}
+
+#[cfg(all(feature = "gui", unix))]
+impl DesktopApprovalBrokerState {
+    fn shutdown(&self) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((mut server, lock)) = guard.take() {
+            server.shutdown();
+            drop(lock);
+        }
+    }
+}
+
+/// Acquires `control-plane.lock` for Desktop and starts `ApprovalBrokerServer`
+/// on `approval-broker.sock` so cross-process hooks (`waylode-hook deliver`)
+/// can verify `HumanConfirmed` mailbox envelopes against this process's
+/// in-memory `HumanIssuanceLedger`.
+///
+/// Skipping startup when another owner holds the lock (or when binding fails)
+/// is non-fatal; cross-process claims simply fail closed to untrusted framing.
+#[cfg(all(feature = "gui", unix))]
+fn start_approval_broker() -> Option<DesktopApprovalBrokerState> {
+    use alerts::approval_broker::{
+        default_presence_provider, default_socket_path, ApprovalBroker, ApprovalBrokerServer,
+        TrustedApprovalKeyStore,
+    };
+    use alerts::control_plane::{ControlPlaneLock, ControlPlaneOwnerMode};
+    use std::sync::{Arc, Mutex};
+
+    let Some(config_dir) = tool_config::default_config_dir() else {
+        log::warn!(target: "alerts", "no per-user config directory; approval broker not started");
+        return None;
+    };
+    let Some(socket_path) = default_socket_path() else {
+        log::warn!(target: "alerts", "no approval broker socket path; approval broker not started");
+        return None;
+    };
+    let lock = match ControlPlaneLock::try_acquire(
+        &config_dir,
+        ControlPlaneOwnerMode::Desktop,
+        &socket_path,
+    ) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            log::info!(
+                target: "alerts",
+                "control-plane.lock is held by another owner; skipping desktop approval broker"
+            );
+            return None;
+        }
+        Err(error) => {
+            log::warn!(
+                target: "alerts",
+                "could not acquire control-plane.lock; approval broker not started: {error}"
+            );
+            return None;
+        }
+    };
+
+    let mailbox_root = config_dir.join("agent-mailbox");
+    let broker = Arc::new(ApprovalBroker::new(
+        "waylode-desktop",
+        mailbox_root,
+        default_presence_provider(),
+        Arc::new(TrustedApprovalKeyStore::new()),
+    ));
+    match ApprovalBrokerServer::bind_and_start(socket_path, broker) {
+        Ok(server) => Some(DesktopApprovalBrokerState {
+            inner: Mutex::new(Some((server, lock))),
+        }),
+        Err(error) => {
+            log::warn!(target: "alerts", "approval broker not started: {error}");
+            None
+        }
+    }
+}
+
 /// Starts the app's host-load sampler, emitting each tick's pulse as
 /// `host-load-pulse`. A platform with no sensor, or no config directory,
 /// logs why and runs without one; Health then reports the sensor dead.
@@ -531,6 +625,11 @@ pub fn run() {
             // centre that failed to install is a fault the status readout has
             // to be able to report rather than a reason to have no worker.
             alerts::start(workbench::notifications::session_host(app.handle()));
+            #[cfg(unix)]
+            if let Some(broker_state) = start_approval_broker() {
+                use tauri::Manager as _;
+                app.manage(broker_state);
+            }
             // The host-load sampler: here and nowhere else, so only the app
             // process ever samples (`tests/host_load_sampler_scope.rs` pins
             // that). A second GitPulse beside this one loses the snapshot's
@@ -1152,6 +1251,10 @@ pub fn run() {
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
                 use tauri::Manager;
+                #[cfg(unix)]
+                if let Some(broker) = app.try_state::<DesktopApprovalBrokerState>() {
+                    broker.shutdown();
+                }
                 teardown::run(&app.state::<terminal::TerminalSessions>());
                 // No Mavi agent outlives the app that shows it.
                 mavi::stop_all(&app.state::<mavi::MaviState>());
