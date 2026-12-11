@@ -6,7 +6,7 @@
 //!   host X25519 public key (`SHA-256("gitpulse-pairing/v1/safety-code\0" || host_x25519_pub)`).
 //!   Any QR payload whose embedded `safety_code` disagrees with the key-derived code
 //!   is rejected with [`ProtocolError::BindingMismatch`] before any network call.
-//! - Pairing QR URLs MUST use `wss://` (never `ws://`, even for loopback) and
+//! - Pairing QR URLs MUST use `wss://` (plaintext WebSocket schemes are rejected, even for loopback) and
 //!   MUST NOT contain embedded credentials.
 //! - Returned `DeviceCertificate` v2 blobs from `/v1/enrolments/self` are
 //!   cryptographically verified against the Account `IdentityKey` and checked for

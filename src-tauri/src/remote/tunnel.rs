@@ -1128,13 +1128,23 @@ pub async fn approve_mobile_enrollment(
     Ok(mobile_cert)
 }
 
-/// Converts a `wss://` or `ws://` relay base URL to its corresponding `https://` / `http://` origin.
+/// Converts a relay WebSocket base URL (`wss`, or loopback-only plaintext `ws` in tests)
+/// to its corresponding `https://` or `http://` origin.
 pub(crate) fn relay_http_base_url(ws_or_http_url: &str) -> String {
     let trimmed = ws_or_http_url.trim();
-    let base = if let Some(rest) = trimmed.strip_prefix("wss://") {
-        format!("https://{rest}")
-    } else if let Some(rest) = trimmed.strip_prefix("ws://") {
-        format!("http://{rest}")
+    let base = if let Ok(mut parsed) = url::Url::parse(trimmed) {
+        match parsed.scheme() {
+            "wss" => {
+                let _ = parsed.set_scheme("https");
+            }
+            "ws" => {
+                let _ = parsed.set_scheme("http");
+            }
+            _ => {}
+        }
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        parsed.to_string()
     } else {
         trimmed.to_string()
     };
@@ -1294,6 +1304,26 @@ mod tests {
         assert_eq!(
             host_mgr.open_from_mobile(&valid_frame, &rev_cache).unwrap(),
             event
+        );
+    }
+
+    #[test]
+    fn relay_http_base_url_converts_schemes_and_strips_ws_path() {
+        assert_eq!(
+            relay_http_base_url("wss://relay.gitpulse.dev/v1/tunnel/ws"),
+            "https://relay.gitpulse.dev"
+        );
+        assert_eq!(
+            relay_http_base_url("wss://relay.gitpulse.dev:8443/prefix/v1/tunnel/ws?region=us#frag"),
+            "https://relay.gitpulse.dev:8443/prefix"
+        );
+        assert_eq!(
+            relay_http_base_url("ws://127.0.0.1:8080/v1/tunnel/ws"),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            relay_http_base_url("https://relay.gitpulse.dev/"),
+            "https://relay.gitpulse.dev"
         );
     }
 }
