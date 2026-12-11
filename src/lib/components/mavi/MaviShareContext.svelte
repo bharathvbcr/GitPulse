@@ -9,7 +9,7 @@
   import { portal } from "../../dom/portal";
   import { LAYERS } from "../../ui/layers";
   import { popupEnter } from "../../ui/headerMotion";
-  import { popover, popoverExit, restoreFocusTo, type PopoverOptions } from "../../ui/popover";
+  import { popover, popoverExit, type PopoverOptions } from "../../ui/popover";
   import { toastStore } from "../../stores/toastStore";
   import { maviStore } from "../../mavi/store.svelte";
   import { STATUS_LABEL, targetLabel, type ThreadRecord } from "../../mavi/threads";
@@ -31,9 +31,13 @@
       escape: "capture",
       resize: true,
     },
-    onDismiss: (reason) => {
+    focus: {
+      entry: "first",
+      trap: true,
+      restoreTo: () => triggerEl ?? null,
+    },
+    onDismiss: () => {
       open = false;
-      if (reason === "escape") restoreFocusTo(triggerEl);
     },
   });
 
@@ -57,7 +61,6 @@
         return;
       }
       open = false;
-      restoreFocusTo(triggerEl);
     } finally {
       busy = null;
     }
@@ -92,6 +95,7 @@
       style:z-index={LAYERS.MENU}
       role="dialog"
       aria-label="Share context from another thread"
+      tabindex="-1"
     >
       <div class="p-2.5 flex flex-col gap-2">
         <div class="flex flex-col gap-0.5">

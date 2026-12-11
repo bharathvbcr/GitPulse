@@ -16,6 +16,7 @@
   import { modStore } from "../mods/modStore";
   import { crashDeps as deps } from "../diagnostics/crashIpc";
   import { describeError } from "../ui/copy/describeFailure";
+  import { isDialogEscape } from "../keyboard/dialogEscape";
   import { trapFocus } from "../ui/focusTrap";
   import { portal } from "../dom/portal";
   import { LAYERS } from "../ui/layers";
@@ -55,6 +56,7 @@
   let postAnyway = $state(false);
   let bundleNote = $state<string | null>(null);
   let safeMode = $state<SafeModeStatus | null>(null);
+  let titleInputEl: HTMLInputElement | undefined = $state();
 
   const quiet = $derived(view ? isQuietCrash(view.marker) : false);
   const open = $derived(view !== null && (!quiet || expanded));
@@ -232,6 +234,12 @@
       toastStore.error("Couldn't leave safe mode: " + describeError(failure, "crash-report"));
     }
   }
+  function onDialogKeydown(event: KeyboardEvent) {
+    if (busy || !isDialogEscape(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    void resolve(false);
+  }
 </script>
 
 {#if safeMode?.active}
@@ -267,12 +275,15 @@
     aria-modal="true"
     aria-labelledby="crash-report-title"
     aria-describedby="crash-report-description"
+    tabindex="-1"
+    onkeydown={onDialogKeydown}
     class="gp-scrim bg-black/40 flex items-center justify-center p-4"
     style="z-index: {LAYERS.MODAL}"
     data-testid="crash-report-dialog"
   >
     <div
-      use:trapFocus={{ autofocus: false }}
+      use:trapFocus={{ initial: () => titleInputEl ?? null }}
+      tabindex="-1"
       class="gp-card w-full max-w-2xl max-h-[90vh] rounded-2xl shadow-float flex flex-col overflow-hidden text-textPrimary text-xs"
     >
       <div class="p-5 pb-3 flex items-start justify-between gap-3">
@@ -292,6 +303,7 @@
           <label class="flex flex-col gap-1">
             <span class="font-medium">Title (editable)</span>
             <input
+              bind:this={titleInputEl}
               class="gp-field w-full"
               maxlength="256"
               spellcheck="false"

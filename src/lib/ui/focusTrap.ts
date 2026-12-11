@@ -51,6 +51,37 @@ export function enumerateFocusables<T extends FocusableProbe>(
 
 interface Documentish {
   activeElement: Element | null;
+  addEventListener?: (
+    type: string,
+    listener: EventListener,
+    options?: boolean | AddEventListenerOptions,
+  ) => void;
+  removeEventListener?: (
+    type: string,
+    listener: EventListener,
+    options?: boolean | EventListenerOptions,
+  ) => void;
+}
+
+interface ActiveTrap {
+  node: HTMLElement;
+}
+
+/**
+ * LIFO stack of mounted focus traps. Only the topmost connected trap handles
+ * document-level Tab events so nested modals (or a portaled dialog popover
+ * opened above a modal) never fight over Tab containment.
+ */
+const activeTraps: ActiveTrap[] = [];
+
+function isTopmostTrap(entry: ActiveTrap): boolean {
+  while (
+    activeTraps.length > 0 &&
+    activeTraps[activeTraps.length - 1].node.isConnected === false
+  ) {
+    activeTraps.pop();
+  }
+  return activeTraps[activeTraps.length - 1] === entry;
 }
 
 function ownerDocumentOf(node: Node): Documentish {
@@ -112,15 +143,24 @@ export interface TrapFocusOptions {
   autofocus?: boolean;
   /** Preferred initial-focus target; consulted only when autofocus is set. */
   initial?: () => HTMLElement | null;
+  /**
+   * Whether destroying the trap restores focus to the element that held it on
+   * mount. True by default; callers that manage conditional restoration (such
+   * as `popover`, which avoids stealing focus on outside pointer clicks) pass
+   * `false`.
+   */
+  restoreFocus?: boolean;
 }
 
 /**
  * Svelte action: modal dialog focus management.
  *
  * On mount it records the previously focused element, moves focus inside
- * `node`, and intercepts Tab/Shift+Tab so keyboard focus cycles within the
- * dialog. On destroy the previously focused element regains focus — unless
- * it left the document meanwhile (its anchor dialog closed first).
+ * `node`, and intercepts Tab/Shift+Tab on `ownerDocument` (falling back to
+ * `node` in bare-Node test doubles without `document.addEventListener`) so
+ * keyboard focus cycles within the topmost active dialog and cannot escape
+ * behind the modal backdrop. On destroy the previously focused element regains
+ * focus — unless it left the document meanwhile or `restoreFocus` is `false`.
  */
 export function trapFocus(node: HTMLElement, options: TrapFocusOptions = {}) {
   if (typeof document === "undefined") {
@@ -128,10 +168,10 @@ export function trapFocus(node: HTMLElement, options: TrapFocusOptions = {}) {
     return { update(_next: TrapFocusOptions) {}, destroy() {} };
   }
 
-  let previous = isHtmlElement(document.activeElement)
-    ? document.activeElement
-    : null;
+  const doc = ownerDocumentOf(node);
+  const previous = isHtmlElement(doc.activeElement) ? doc.activeElement : null;
   let config = options;
+  const entry: ActiveTrap = { node };
 
   const placeInitialFocus = () => {
     const shouldAutofocus = config.autofocus ?? true;
@@ -149,6 +189,7 @@ export function trapFocus(node: HTMLElement, options: TrapFocusOptions = {}) {
   };
 
   function onKeyDown(event: KeyboardEvent) {
+    if (!isTopmostTrap(entry)) return;
     if (event.key !== "Tab" || event.altKey || event.ctrlKey || event.metaKey) {
       return;
     }
@@ -156,7 +197,15 @@ export function trapFocus(node: HTMLElement, options: TrapFocusOptions = {}) {
     cycleFocus(node, !event.shiftKey);
   }
 
-  node.addEventListener("keydown", onKeyDown);
+  activeTraps.push(entry);
+  const useDocListener =
+    typeof doc.addEventListener === "function" &&
+    typeof doc.removeEventListener === "function";
+  if (useDocListener) {
+    doc.addEventListener!("keydown", onKeyDown as EventListener);
+  } else {
+    node.addEventListener("keydown", onKeyDown);
+  }
   placeInitialFocus();
 
   return {
@@ -164,8 +213,16 @@ export function trapFocus(node: HTMLElement, options: TrapFocusOptions = {}) {
       config = next;
     },
     destroy() {
-      node.removeEventListener("keydown", onKeyDown);
-      if (previous?.isConnected) previous.focus();
+      const idx = activeTraps.lastIndexOf(entry);
+      if (idx >= 0) activeTraps.splice(idx, 1);
+      if (useDocListener) {
+        doc.removeEventListener!("keydown", onKeyDown as EventListener);
+      } else {
+        node.removeEventListener("keydown", onKeyDown);
+      }
+      if ((config.restoreFocus ?? true) && previous?.isConnected) {
+        previous.focus();
+      }
     },
   };
 }

@@ -566,6 +566,194 @@ describe("restoreFocusTo", () => {
   });
 });
 
+describe("popover focus management", () => {
+  class FakeEl {
+    nodeType = 1;
+    isConnected = true;
+    attrs = new Map<string, string>();
+    children: FakeEl[] = [];
+    style: Record<string, string> = {};
+    offsetWidth = 200;
+    offsetHeight = 120;
+    focusCalls = 0;
+
+    constructor(attrs: Record<string, string> = {}) {
+      for (const [k, v] of Object.entries(attrs)) this.attrs.set(k, v);
+    }
+    getAttribute(name: string) {
+      return this.attrs.get(name) ?? null;
+    }
+    hasAttribute(name: string) {
+      return this.attrs.has(name);
+    }
+    querySelectorAll() {
+      return this.children;
+    }
+    contains(other: unknown) {
+      return other === this || this.children.includes(other as FakeEl);
+    }
+    closest() {
+      return null;
+    }
+    focus() {
+      this.focusCalls += 1;
+      const doc = (globalThis as Record<string, unknown>).document as
+        | { activeElement: unknown }
+        | undefined;
+      if (doc) doc.activeElement = this;
+    }
+  }
+
+  function fakeDocument(initialActive: unknown = null) {
+    const listeners: Array<{ type: string; fn: (e: unknown) => void }> = [];
+    const doc = {
+      activeElement: initialActive,
+      addEventListener(type: string, fn: (e: unknown) => void) {
+        listeners.push({ type, fn });
+      },
+      removeEventListener(type: string, fn: (e: unknown) => void) {
+        const idx = listeners.findIndex((l) => l.type === type && l.fn === fn);
+        if (idx >= 0) listeners.splice(idx, 1);
+      },
+      dispatch(type: string, event: Record<string, unknown>) {
+        for (const l of [...listeners]) {
+          if (l.type === type) l.fn(event);
+        }
+      },
+      listeners,
+    };
+    vi.stubGlobal("HTMLElement", FakeEl);
+    vi.stubGlobal("document", doc);
+    return doc;
+  }
+
+  it("focuses the first focusable descendant on mount when focus.entry is 'first'", () => {
+    fakeWindow();
+    const doc = fakeDocument();
+    const hidden = new FakeEl({ hidden: "" });
+    const first = new FakeEl();
+    const second = new FakeEl();
+    const panel = new FakeEl({ tabindex: "-1" });
+    panel.children = [hidden, first, second];
+
+    const handle = popover(panel as unknown as HTMLElement, {
+      focus: { entry: "first" },
+    });
+    expect(doc.activeElement).toBe(first);
+    expect(first.focusCalls).toBe(1);
+    expect(panel.focusCalls).toBe(0);
+    handle.destroy();
+  });
+
+  it("falls back to focusing the panel when focus.entry is 'first' and only tabindex='-1' panel exists", () => {
+    fakeWindow();
+    const doc = fakeDocument();
+    const panel = new FakeEl({ tabindex: "-1" });
+
+    const handle = popover(panel as unknown as HTMLElement, {
+      focus: { entry: "first" },
+    });
+    expect(doc.activeElement).toBe(panel);
+    expect(panel.focusCalls).toBe(1);
+    handle.destroy();
+  });
+
+  it("leaves focus untouched when focus.entry is omitted or 'none'", () => {
+    fakeWindow();
+    const opener = new FakeEl();
+    const doc = fakeDocument(opener);
+    const panel = new FakeEl({ tabindex: "-1" });
+    const btn = new FakeEl();
+    panel.children = [btn];
+
+    const omitted = popover(panel as unknown as HTMLElement, {});
+    expect(doc.activeElement).toBe(opener);
+    omitted.destroy();
+
+    const none = popover(panel as unknown as HTMLElement, { focus: { entry: "none" } });
+    expect(doc.activeElement).toBe(opener);
+    none.destroy();
+  });
+
+  it("traps Tab inside the popover when focus.trap is true", () => {
+    fakeWindow();
+    const opener = new FakeEl();
+    const doc = fakeDocument(opener);
+    const first = new FakeEl();
+    const second = new FakeEl();
+    const panel = new FakeEl({ tabindex: "-1" });
+    panel.children = [first, second];
+
+    const handle = popover(panel as unknown as HTMLElement, {
+      focus: { entry: "first", trap: true },
+    });
+    expect(doc.activeElement).toBe(first);
+
+    const prevented = vi.fn();
+    doc.dispatch("keydown", { key: "Tab", shiftKey: false, preventDefault: prevented });
+    expect(prevented).toHaveBeenCalledTimes(1);
+    expect(doc.activeElement).toBe(second);
+
+    doc.dispatch("keydown", { key: "Tab", shiftKey: false, preventDefault: prevented });
+    expect(doc.activeElement).toBe(first);
+
+    handle.destroy();
+    expect(doc.listeners).toEqual([]);
+  });
+
+  it("restores focus automatically on Escape and when closed while focus is inside", () => {
+    const win = fakeWindow();
+    const trigger = new FakeEl();
+    const doc = fakeDocument(trigger);
+    const btn = new FakeEl();
+    const panel = new FakeEl({ tabindex: "-1" });
+    panel.children = [btn];
+
+    // 1. Escape dismissal restores focus even if activeElement drifted outside.
+    const onEsc = popover(panel as unknown as HTMLElement, {
+      dismiss: { escape: "bubble" },
+      focus: { entry: "first", restoreTo: () => trigger as unknown as HTMLElement },
+      onDismiss: () => {},
+    });
+    expect(doc.activeElement).toBe(btn);
+    doc.activeElement = null;
+    win.dispatch("keydown", { key: "Escape", preventDefault() {}, stopPropagation() {} });
+    onEsc.destroy();
+    expect(doc.activeElement).toBe(trigger);
+
+    // 2. Closing via an internal close button (focus still inside panel) restores focus.
+    const onInnerClose = popover(panel as unknown as HTMLElement, {
+      focus: { entry: "first", restoreTo: trigger as unknown as HTMLElement },
+    });
+    expect(doc.activeElement).toBe(btn);
+    onInnerClose.destroy();
+    expect(doc.activeElement).toBe(trigger);
+  });
+
+  it("does not steal focus back to trigger when dismissed by an outside pointer click", () => {
+    const win = fakeWindow();
+    const trigger = new FakeEl();
+    const externalInput = new FakeEl();
+    const doc = fakeDocument(trigger);
+    const btn = new FakeEl();
+    const panel = new FakeEl({ tabindex: "-1" });
+    panel.children = [btn];
+
+    const handle = popover(panel as unknown as HTMLElement, {
+      dismiss: { pointer: "pointerdown" },
+      focus: { entry: "first", trap: true, restoreTo: () => trigger as unknown as HTMLElement },
+      onDismiss: () => {},
+    });
+    expect(doc.activeElement).toBe(btn);
+
+    // Outside pointerdown fires while focus is still inside panel; then browser focuses externalInput.
+    win.dispatch("pointerdown", { target: externalInput }, true);
+    doc.activeElement = externalInput;
+    handle.destroy();
+    expect(doc.activeElement).toBe(externalInput);
+  });
+});
+
 describe("popover outside a browser", () => {
   it("is inert under SSR instead of throwing", () => {
     vi.stubGlobal("window", undefined);

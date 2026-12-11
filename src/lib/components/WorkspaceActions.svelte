@@ -38,6 +38,7 @@
   /** The last sweep's one-line outcome. It names failures and skips, never just "done". */
   let sweepLine = $state<string | null>(null);
   let detailsOpen = $state(false);
+  let triggerEl: HTMLButtonElement | undefined = $state();
   /** Cooperative cancellation handed to the run. */
   let cancelToken = $state<{ aborted: boolean } | null>(null);
 
@@ -118,6 +119,11 @@
     dismiss: {
       inside: "[data-workspace-wip], [data-workspace-wip-trigger]",
       escape: "bubble" as const,
+    },
+    focus: {
+      entry: "first" as const,
+      trap: true,
+      restoreTo: () => triggerEl ?? null,
     },
     onDismiss: () => { detailsOpen = false; },
   };
@@ -215,6 +221,7 @@
 
     <button
       type="button"
+      bind:this={triggerEl}
       data-workspace-wip-trigger
       class="gp-chip min-h-6 shrink-0 cursor-pointer"
       data-tone={wip.allClear ? "ok" : "warn"}
@@ -242,6 +249,7 @@
         style="z-index: {LAYERS.MENU}"
         role="dialog"
         aria-label="Workspace status"
+        tabindex="-1"
       >
         <div class="gp-scroll max-h-[70vh] overflow-y-auto p-2">
           <div class="mb-2 flex items-start gap-2">

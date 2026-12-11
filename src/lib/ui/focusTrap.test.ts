@@ -287,6 +287,142 @@ describe("trapFocus action", () => {
     action.destroy();
     expect(currentTarget()).toBe(outside);
   });
+
+  function installDocumentWithEvents(initialActive: unknown = null) {
+    const docListeners = new Map<string, Array<(event: unknown) => void>>();
+    const doc = {
+      activeElement: initialActive,
+      addEventListener(event: string, fn: (event: unknown) => void) {
+        const list = docListeners.get(event) ?? [];
+        list.push(fn);
+        docListeners.set(event, list);
+      },
+      removeEventListener(event: string, fn: (event: unknown) => void) {
+        const list = docListeners.get(event) ?? [];
+        const index = list.indexOf(fn);
+        if (index >= 0) list.splice(index, 1);
+      },
+      dispatchEvent(event: unknown & { type: string }) {
+        for (const fn of [...(docListeners.get(event.type) ?? [])]) {
+          fn(event);
+        }
+      },
+      listenerCount(event: string) {
+        return (docListeners.get(event) ?? []).length;
+      },
+    };
+    (globalThis as Record<string, unknown>).HTMLElement = FakeNodeWithEvents;
+    (globalThis as Record<string, unknown>).document = doc;
+    return doc;
+  }
+
+  const makeTabEvent = (shiftKey = false) => {
+    let defaultPrevented = false;
+    return {
+      type: "keydown",
+      key: "Tab",
+      shiftKey,
+      altKey: false,
+      ctrlKey: false,
+      metaKey: false,
+      preventDefault() {
+        defaultPrevented = true;
+      },
+      get defaultPrevented() {
+        return defaultPrevented;
+      },
+    };
+  };
+
+  it("registers Tab trapping on ownerDocument so Tab cannot escape when focus starts outside the modal", async () => {
+    const outside = new FakeNodeWithEvents();
+    const doc = installDocumentWithEvents(outside);
+
+    const dialog = new FakeNodeWithEvents();
+    const btn1 = new FakeNodeWithEvents();
+    const btn2 = new FakeNodeWithEvents();
+    dialog.children = [btn1, btn2];
+
+    const { trapFocus } = await import("./focusTrap");
+    const action = trapFocus(dialog as unknown as HTMLElement, { autofocus: false });
+    expect(doc.listenerCount("keydown")).toBe(1);
+    expect(dialog.listeners.get("keydown") ?? []).toHaveLength(0);
+    // Focus is still outside the modal node; pressing Tab at the document level
+    // must pull focus into the modal instead of letting it move behind the backdrop.
+    expect(doc.activeElement).toBe(outside);
+
+    const tabForward = makeTabEvent(false);
+    doc.dispatchEvent(tabForward);
+    expect(tabForward.defaultPrevented).toBe(true);
+    expect(doc.activeElement).toBe(btn1);
+
+    const tabBackward = makeTabEvent(true);
+    doc.dispatchEvent(tabBackward);
+    expect(tabBackward.defaultPrevented).toBe(true);
+    expect(doc.activeElement).toBe(btn2);
+
+    action.destroy();
+    expect(doc.listenerCount("keydown")).toBe(0);
+    expect(doc.activeElement).toBe(outside);
+  });
+
+  it("maintains a LIFO stack so only the topmost nested trap handles Tab and parent resumes on close", async () => {
+    const opener = new FakeNodeWithEvents();
+    const doc = installDocumentWithEvents(opener);
+
+    const outer = new FakeNodeWithEvents();
+    const outerA = new FakeNodeWithEvents();
+    const outerB = new FakeNodeWithEvents();
+    outer.children = [outerA, outerB];
+
+    const inner = new FakeNodeWithEvents();
+    const innerA = new FakeNodeWithEvents();
+    const innerB = new FakeNodeWithEvents();
+    inner.children = [innerA, innerB];
+
+    const { trapFocus } = await import("./focusTrap");
+    const outerAction = trapFocus(outer as unknown as HTMLElement);
+    expect(doc.activeElement).toBe(outerA);
+
+    const innerAction = trapFocus(inner as unknown as HTMLElement);
+    expect(doc.activeElement).toBe(innerA);
+
+    // Tab cycles inside the inner modal only; outer does not steal it.
+    doc.dispatchEvent(makeTabEvent(false));
+    expect(doc.activeElement).toBe(innerB);
+    doc.dispatchEvent(makeTabEvent(false));
+    expect(doc.activeElement).toBe(innerA);
+
+    // Destroying inner restores focus to outerA and re-enables outer's trap.
+    innerAction.destroy();
+    expect(doc.activeElement).toBe(outerA);
+
+    doc.dispatchEvent(makeTabEvent(false));
+    expect(doc.activeElement).toBe(outerB);
+
+    outerAction.destroy();
+    expect(doc.activeElement).toBe(opener);
+    expect(doc.listenerCount("keydown")).toBe(0);
+  });
+
+  it("skips focus restoration on destroy when restoreFocus is false", async () => {
+    const outside = new FakeNodeWithEvents();
+    const clickedElsewhere = new FakeNodeWithEvents();
+    const doc = installDocumentWithEvents(outside);
+
+    const dialog = new FakeNodeWithEvents();
+    const btn1 = new FakeNodeWithEvents();
+    dialog.children = [btn1];
+
+    const { trapFocus } = await import("./focusTrap");
+    const action = trapFocus(dialog as unknown as HTMLElement, {
+      autofocus: false,
+      restoreFocus: false,
+    });
+    doc.activeElement = clickedElsewhere;
+    action.destroy();
+    expect(doc.activeElement).toBe(clickedElsewhere);
+  });
 });
 
 describe("focusAdjacentToMenuOpener", () => {
