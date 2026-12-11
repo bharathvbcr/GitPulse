@@ -15,6 +15,7 @@
     X,
   } from "@lucide/svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
+  import type { DiffPayload } from "../repos/storeTypes";
   import { invoke } from "../ipc/invoke";
   import { formatError } from "../ui/formatError";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
@@ -39,12 +40,6 @@
   } from "../investigation/investigationStore";
   import Checkbox from "./Checkbox.svelte";
   import EmptyState from "./EmptyState.svelte";
-
-  interface DiffPayload {
-    text: string;
-    truncated: boolean;
-    truncation_reason?: string | null;
-  }
 
   const MODES: { id: InvestigationMode; label: string; hint: string }[] = [
     { id: "pickaxe_s", label: "Pickaxe -S", hint: "Commits that added or removed occurrences of a string" },

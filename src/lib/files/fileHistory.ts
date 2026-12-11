@@ -1,4 +1,5 @@
 import type { FileHistoryReport } from "../investigation/types";
+import type { InvokeFn } from "../stores/graphStore";
 import { formatError } from "../ui/formatError";
 
 /**
@@ -39,14 +40,12 @@ export const MAX_FILE_HISTORY = 50;
 
 export const EMPTY_PATH_REASON = "Select a file to inspect its history.";
 
-type Invoke = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
-
 /**
  * Reads up to `limit` of the newest commits that changed `path` (following
  * renames). `hasMore` says the backend found older commits past the limit.
  */
 export async function loadFileHistory(
-  invoke: Invoke,
+  invoke: InvokeFn,
   repoPath: string,
   path: string,
   limit: number,

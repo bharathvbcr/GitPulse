@@ -228,7 +228,7 @@ describe("FileViewer", () => {
     expect(pulse.indexOf("{:else if historyNote}")).toBeLessThan(pulse.indexOf("No prior commits recorded"));
     // The open file's path bar carries the History menu beside Diff.
     expect(source).toContain("<FileHistoryMenu repoPath={$currentRepoPath} path={activeTabPath} />");
-    expect(menu).toContain("repoStore.selectCommitFileDiff(commitId, path)");
+    expect(menu).toContain("repoStore.selectCommitFileDiff(commitId, commitPath ?? path)");
   });
 
   it("ignores its pane shortcuts while covered (inert) or already handled", () => {
