@@ -4672,7 +4672,7 @@ const TAG_LIST_FORMAT: &str =
 /// ref storage, preserving Git's exact error message), and `Err` when trust or
 /// host-load admission refuses the read.
 pub(crate) fn head_id_in_process(repo: &Path) -> Result<Option<String>, CommandError> {
-    let Some(gix_repo) = crate::engine::gix_pool::open(repo, "git rev-parse HEAD")? else {
+    let Some(gix_repo) = crate::engine::gix_pool::open(repo, "git rev-parse")? else {
         return Ok(None);
     };
     match gix_repo.head_id() {
