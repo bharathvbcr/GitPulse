@@ -303,7 +303,9 @@
       : codexCatalogState?.previous?.models ?? [],
   );
   let modelsLoading = $derived(
-    claudeCatalogState?.status === "loading" || agyCatalogState?.status === "loading",
+    claudeCatalogState?.status === "loading" ||
+      agyCatalogState?.status === "loading" ||
+      (maviPrefs.enableMultiBackend && codexCatalogState?.status === "loading"),
   );
   let activeCatalogState = $derived(
     agent === "claude"
@@ -343,7 +345,11 @@
     activeTrigger?.kind === "@" ? filterRepoFiles(repoFiles, activeTrigger.query) : [],
   );
   let allAgentModels = $derived(
-    buildAgentModelOptions({ claude: claudeCatalogModels, agy: agyCatalogModels }),
+    buildAgentModelOptions({
+      claude: claudeCatalogModels,
+      agy: agyCatalogModels,
+      codex: maviPrefs.enableMultiBackend ? codexCatalogModels : undefined,
+    }),
   );
   let matchedAgentModels = $derived(
     activeTrigger?.kind === "&" ? filterAgentModels(allAgentModels, activeTrigger.query) : [],
@@ -361,15 +367,9 @@
   let activeMenuIndex = $derived(menuCount > 0 ? Math.min(selectedIndex, menuCount - 1) : 0);
 
   let pickerModelsForActiveAgent = $derived(
-    agent === "codex"
-      ? codexCatalogModels.map((opt) => ({
-          id: `codex:${opt.id}`,
-          model: opt.id,
-          label: opt.label?.trim() || opt.id,
-        }))
-      : agent === "acp"
-        ? []
-        : allAgentModels.filter((opt) => opt.agent === agent && !opt.isAgentDefault),
+    agent === "acp"
+      ? []
+      : allAgentModels.filter((opt) => opt.agent === agent && !opt.isAgentDefault),
   );
 
   /** A live thread already works in this repository: the host allows one per worktree. */
@@ -506,10 +506,16 @@
   async function selectAgentModel(opt: AgentModelOption) {
     agentChosen = true;
     agent = opt.agent;
-    model = opt.model ?? (opt.agent === "claude" ? defaultClaudeModel : defaultAgyModel);
-    if (opt.agent === "agy") {
+    model =
+      opt.model ??
+      (opt.agent === "claude"
+        ? defaultClaudeModel
+        : opt.agent === "agy"
+          ? defaultAgyModel
+          : defaultCodexModel);
+    if (opt.agent !== "claude") {
       where = "local";
-      acknowledged = false;
+      if (opt.agent === "agy") acknowledged = false;
     }
     await applyReplacement("");
   }
@@ -753,7 +759,14 @@
         return;
       }
 
-      const isLocalTarget = where === "local" || agent !== "claude";
+      const selectedAgent = agent;
+      const selectedMode = mode;
+      const selectedAcknowledged = selectedMode === "bypass" ? acknowledged : false;
+      const selectedModel = model.trim() || undefined;
+      const selectedLauncherId = selectedAgent === "acp" ? acpLauncherId.trim() : undefined;
+      const selectedHost = host.trim();
+      const selectedDir = dir.trim();
+      const isLocalTarget = where === "local" || selectedAgent !== "claude";
       let repoPath = $currentRepoPath;
       if (isLocalTarget && newWorktree && repoPath) {
         repoPath = await createWorktree(repoPath);
@@ -762,12 +775,12 @@
       const key = await maviStore.create({
         target: isLocalTarget
           ? { kind: "local", repoPath: repoPath! }
-          : { kind: "ssh", host: host.trim(), dir: dir.trim() },
-        mode,
-        acknowledged: mode === "bypass" ? acknowledged : false,
-        model: model.trim() || undefined,
-        backend: agent === "codex" || agent === "acp" ? agent : undefined,
-        launcherId: agent === "acp" ? acpLauncherId.trim() : undefined,
+          : { kind: "ssh", host: selectedHost, dir: selectedDir },
+        mode: selectedMode,
+        acknowledged: selectedAcknowledged,
+        model: selectedModel,
+        backend: selectedAgent === "codex" || selectedAgent === "acp" ? selectedAgent : undefined,
+        launcherId: selectedLauncherId,
         firstMessage: finalMessage,
         attachments: attachments.length > 0 ? [...attachments] : undefined,
       });
@@ -1258,8 +1271,8 @@
           {/if}
         </div>
 
-        <!-- Mode pill (Mavi-hosted threads: Claude Code, Codex, ACP) -->
-        {#if agent !== "agy"}
+        <!-- Mode pill (Claude Code and Codex; ACP launchers define their own policy) -->
+        {#if agent === "claude" || agent === "codex"}
           <MaviModePicker
             {mode}
             place="below"

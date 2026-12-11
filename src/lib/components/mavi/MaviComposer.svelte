@@ -279,7 +279,7 @@
   }
 
   function handleSelectAgentModel(opt: AgentModelOption) {
-    if (onPickAgentModel) {
+    if (onPickAgentModel && (opt.agent === "claude" || opt.agent === "agy")) {
       void applyReplacement("");
       onPickAgentModel(opt.agent, opt.model);
     } else {

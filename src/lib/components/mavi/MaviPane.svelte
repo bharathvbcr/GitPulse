@@ -792,7 +792,9 @@
             onDropFiles={(files) => attachBrowserFilesToThread(record.key, files)}
             mode={record.mode as MaviModeId}
             remote={record.target.kind === "ssh"}
-            onChangeMode={(next, ack) => maviStore.setMode(record.key, next, ack)}
+            onChangeMode={record.backend === "codex" || record.backend === "acp"
+              ? undefined
+              : (next, ack) => maviStore.setMode(record.key, next, ack)}
             sendKey={maviPrefs.sendKey}
             textSize={maviPrefs.textSize}
             repoPath={root ?? $currentRepoPath}

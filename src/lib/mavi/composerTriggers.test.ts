@@ -281,4 +281,26 @@ describe("buildAgentModelOptions & filterAgentModels", () => {
     expect(filterAgentModels(options, "opus").map((o) => o.id)).toEqual(["claude:opus"]);
     expect(filterAgentModels(options, "agy-model-12").map((o) => o.model)).toEqual(["agy-model-12"]);
   });
+
+  it("includes Codex default and catalog models only when codex catalog is provided", () => {
+    const withoutCodex = buildAgentModelOptions({ claude: [], agy: [] });
+    expect(withoutCodex.some((o) => o.agent === "codex")).toBe(false);
+
+    const withCodex = buildAgentModelOptions({
+      claude: [],
+      agy: [],
+      codex: [
+        { id: "gpt-5.4", label: "GPT-5.4" },
+        { id: "gpt-5.4", label: "Duplicate" },
+        { id: "o3", label: null },
+      ],
+    });
+    const codexOptions = withCodex.filter((o) => o.agent === "codex");
+    expect(codexOptions.map((o) => ({ id: o.id, model: o.model, label: o.label, isDefault: !!o.isAgentDefault }))).toEqual([
+      { id: "codex", model: null, label: "Codex", isDefault: true },
+      { id: "codex:gpt-5.4", model: "gpt-5.4", label: "GPT-5.4", isDefault: false },
+      { id: "codex:o3", model: "o3", label: "o3", isDefault: false },
+    ]);
+    expect(filterAgentModels(withCodex, "gpt-5").map((o) => o.id)).toEqual(["codex:gpt-5.4"]);
+  });
 });

@@ -715,13 +715,23 @@ function onMavi(state: ThreadState, line: Json): void {
         steps.push(status ? `- [${status}] ${content}` : `- ${content}`);
       }
       if (steps.length > 0) {
-        push(state, {
-          kind: "notice",
-          id: `acp-plan:${uid(state)}`,
-          turn: state.turn,
-          tone: "info",
-          text: `Plan:\n${steps.join("\n")}`,
-        });
+        const text = `Plan:\n${steps.join("\n")}`;
+        const existing = state.items.find(
+          (item): item is Extract<TimelineItem, { kind: "notice" }> =>
+            item.kind === "notice" && item.id === "acp-plan",
+        );
+        if (existing) {
+          existing.turn = state.turn;
+          existing.text = text;
+        } else {
+          push(state, {
+            kind: "notice",
+            id: "acp-plan",
+            turn: state.turn,
+            tone: "info",
+            text,
+          });
+        }
       }
       break;
     }

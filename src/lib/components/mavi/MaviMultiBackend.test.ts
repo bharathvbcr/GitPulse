@@ -44,28 +44,30 @@ describe("Mavi multi-backend toggle gating", () => {
     expect(listCustomLaunchersMock).not.toHaveBeenCalled();
   });
 
-  it("exposes the flat multi-backend toggle in MaviCustomizePopover", () => {
+  it("exposes the flat multi-backend toggle in MaviCustomizePopover and reflects checked state", () => {
     const html = render(MaviCustomizePopover, {
       props: { open: true },
     }).body;
 
     expect(html).toContain("Enable Codex &amp; ACP backends");
-    expect(html).toContain('aria-checked="false"');
+    expect(html).toMatch(/aria-label="Enable Codex &amp; ACP backends"[^>]*aria-checked="false"|aria-checked="false"[^>]*aria-label="Enable Codex &amp; ACP backends"/);
 
     maviPrefs.enableMultiBackend = true;
     const htmlOn = render(MaviCustomizePopover, {
       props: { open: true },
     }).body;
     expect(htmlOn).toContain("Enable Codex &amp; ACP backends");
+    expect(htmlOn).toMatch(/aria-label="Enable Codex &amp; ACP backends"[^>]*aria-checked="true"|aria-checked="true"[^>]*aria-label="Enable Codex &amp; ACP backends"/);
   });
 
-  it("gates Codex/ACP UI and custom launcher IPC behind maviPrefs.enableMultiBackend and enforces local-only target", () => {
+  it("gates Codex/ACP UI, custom launcher IPC, and start parameters behind maviPrefs.enableMultiBackend", () => {
     expect(newThreadSource).toContain("{#if maviPrefs.enableMultiBackend}");
     expect(newThreadSource).toContain("if (!maviPrefs.enableMultiBackend) return;");
     expect(newThreadSource).toContain('disabled={agent !== "claude"}');
     expect(newThreadSource).toContain("Codex requires a local worktree");
     expect(newThreadSource).toContain("ACP requires a local worktree");
-    expect(newThreadSource).toContain('backend: agent === "codex" || agent === "acp" ? agent : undefined');
-    expect(newThreadSource).toContain('launcherId: agent === "acp" ? acpLauncherId.trim() : undefined');
+    expect(newThreadSource).toContain("codex: maviPrefs.enableMultiBackend ? codexCatalogModels : undefined");
+    expect(newThreadSource).toContain('backend: selectedAgent === "codex" || selectedAgent === "acp" ? selectedAgent : undefined');
+    expect(newThreadSource).toContain("launcherId: selectedLauncherId");
   });
 });

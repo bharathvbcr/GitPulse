@@ -91,7 +91,7 @@ describe("thread records in storage", () => {
       record("acp-thread", {
         backend: "acp",
         launcherId: "my-acp-bot",
-        conversationId: "acp_sess:42",
+        conversationId: "acp/Session+42=",
         lastActivityAt: 3,
       }),
     ]);
@@ -102,7 +102,7 @@ describe("thread records in storage", () => {
       key: "acp-thread",
       backend: "acp",
       launcherId: "my-acp-bot",
-      conversationId: "acp_sess:42",
+      conversationId: "acp/Session+42=",
     });
     expect(loaded[1]).toMatchObject({
       key: "codex-thread",
@@ -132,7 +132,7 @@ describe("thread records in storage", () => {
           target: { kind: "local", root: "/r" },
           backend: "acp",
           launcherId: "x".repeat(65),
-          conversationId: "has spaces!",
+          conversationId: "bad\nid",
         },
       ]),
     );

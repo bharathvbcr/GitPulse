@@ -23,7 +23,7 @@ export interface SlashCommandItem {
 
 export interface AgentModelOption {
   readonly id: string;
-  readonly agent: "claude" | "agy";
+  readonly agent: "claude" | "agy" | "codex";
   readonly agentLabel: string;
   readonly model: string | null;
   readonly label: string;
@@ -378,6 +378,7 @@ export function filterRepoFiles(
 export function buildAgentModelOptions(catalogs: {
   claude?: readonly { id: string; label: string | null }[];
   agy?: readonly { id: string; label: string | null }[];
+  codex?: readonly { id: string; label: string | null }[];
 }): AgentModelOption[] {
   const options: AgentModelOption[] = [
     {
@@ -443,6 +444,32 @@ export function buildAgentModelOptions(catalogs: {
       label: cleanLabel ?? entry.id,
       detail: cleanLabel && cleanLabel !== entry.id ? entry.id : "Antigravity model",
     });
+  }
+
+  if (catalogs.codex !== undefined) {
+    options.push({
+      id: "codex",
+      agent: "codex",
+      agentLabel: "Codex",
+      model: null,
+      label: "Codex",
+      detail: "Use Codex's default model",
+      isAgentDefault: true,
+    });
+    const seenCodex = new Set<string>();
+    for (const entry of catalogs.codex) {
+      if (seenCodex.has(entry.id)) continue;
+      seenCodex.add(entry.id);
+      const cleanLabel = entry.label?.trim() || null;
+      options.push({
+        id: `codex:${entry.id}`,
+        agent: "codex",
+        agentLabel: "Codex",
+        model: entry.id,
+        label: cleanLabel ?? entry.id,
+        detail: cleanLabel && cleanLabel !== entry.id ? entry.id : "Codex model",
+      });
+    }
   }
 
   return options;

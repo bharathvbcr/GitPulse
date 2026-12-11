@@ -514,13 +514,33 @@ describe("mavi_mode", () => {
     );
     expect(state.items.at(-1)).toMatchObject({
       kind: "notice",
+      id: "acp-plan",
       tone: "info",
       text: "Plan:\n- [completed] Inspect parser\n- [in_progress] Update tests",
     });
 
+    // Subsequent plan update replaces the existing plan notice in place.
+    const countAfterFirstPlan = state.items.length;
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "mavi_acp_plan",
+        entries: [
+          { content: "Inspect parser", status: "completed" },
+          { content: "Update tests", status: "completed" },
+        ],
+      }),
+    );
+    expect(state.items).toHaveLength(countAfterFirstPlan);
+    expect(state.items.filter((i) => i.kind === "notice" && i.id === "acp-plan")).toHaveLength(1);
+    expect(state.items.at(-1)).toMatchObject({
+      kind: "notice",
+      id: "acp-plan",
+      text: "Plan:\n- [completed] Inspect parser\n- [completed] Update tests",
+    });
+
     // Empty plan does not push a spurious notice.
-    const countBefore = state.items.length;
     applyLine(state, JSON.stringify({ type: "mavi_acp_plan", entries: [] }));
-    expect(state.items).toHaveLength(countBefore);
+    expect(state.items).toHaveLength(countAfterFirstPlan);
   });
 });

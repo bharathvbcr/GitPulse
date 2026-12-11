@@ -84,7 +84,14 @@ function parseLauncherId(value: unknown): string | undefined {
 
 function parseConversationId(value: unknown, backend: MaviBackend | undefined): string | null {
   if (typeof value !== "string") return null;
-  if (backend === "codex" || backend === "acp") {
+  if (backend === "acp") {
+    // ACP session IDs are opaque strings returned by the custom launcher; preserve
+    // any bounded non-empty printable ID without control characters.
+    return value.trim().length > 0 && value.length <= 256 && !/[\x00-\x1f\x7f]/.test(value)
+      ? value
+      : null;
+  }
+  if (backend === "codex") {
     return /^[a-zA-Z0-9._:-]{1,128}$/.test(value) ? value : null;
   }
   return /^[0-9a-f-]{36}$/i.test(value) ? value : null;
