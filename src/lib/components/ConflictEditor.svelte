@@ -131,11 +131,13 @@
     materializeResolution,
     loadConflictProposal,
     buildResolvedProposalTree,
+    landResolvedProposalTree,
     type ConflictDraft,
     type ConflictFileChoice,
     type ConflictSnapshot,
     type ConflictSaveRequest,
     type ConflictSaveOutcome,
+    type LandResolvedProposalTreeOutcome,
     type ProposalResolutionChoiceInput,
     type ProposalSessionSnapshot,
     type ResolutionState,
@@ -549,12 +551,17 @@
     return null;
   }
 
+  let proposalTargetBranch = $state("main");
+  let proposalLanding = $state(false);
+  let landedProposalOutcome = $state<LandResolvedProposalTreeOutcome | null>(null);
+
   async function buildProposalTree() {
     const repo = $currentRepoPath;
     const snap = proposalSnapshot;
     if (!repo || !snap) return;
     proposalBuilding = true;
     proposalError = null;
+    landedProposalOutcome = null;
     try {
       const resolutions = snap.files.map((file) => ({
         file_path: file.file_path,
@@ -567,11 +574,43 @@
         target_tip_oid: snap.tip_oid,
         resolutions,
       });
+      if (!proposalTargetBranch.trim()) {
+        proposalTargetBranch = $repoStore.currentBranch || "main";
+      }
     } catch (e) {
       proposalError = formatError(e);
       reportPanelError("conflict", e);
     } finally {
       proposalBuilding = false;
+    }
+  }
+
+  async function commitAndLandProposalTree() {
+    const repo = $currentRepoPath;
+    const snap = proposalSnapshot;
+    const tree = resolvedProposalTree;
+    if (!repo || !snap || !tree) return;
+    const targetBranch = proposalTargetBranch.trim() || $repoStore.currentBranch || "main";
+    proposalLanding = true;
+    proposalError = null;
+    try {
+      const result = await landResolvedProposalTree(repo, {
+        proposal_ref: snap.proposal_ref,
+        target_branch: targetBranch,
+        expected_target_tip_oid: tree.target_tip_oid,
+        source_commit_oid: tree.source_commit_oid,
+        tree_oid: tree.tree_oid,
+        verify_in_scratch: true,
+        drop_proposal: true,
+      });
+      if (!result) return;
+      landedProposalOutcome = result.output;
+      await refreshProposalRefs(false);
+    } catch (e) {
+      proposalError = formatError(e);
+      reportPanelError("conflict", e);
+    } finally {
+      proposalLanding = false;
     }
   }
 
@@ -581,7 +620,8 @@
       reviewGuard?.cancel(); reviewPath = null; reviewDiff = null; reviewError = null; reviewLoading = false;
       recoveryFile = null; recoveryVersion = 0;
       proposalRefs = []; selectedProposalRef = ""; proposalSnapshot = null; proposalChoices = {};
-      proposalError = null; resolvedProposalTree = null;
+      proposalError = null; resolvedProposalTree = null; landedProposalOutcome = null;
+      proposalTargetBranch = $repoStore.currentBranch || "main";
       void refreshProposalRefs(false);
     });
   });
@@ -697,8 +737,37 @@
         </div>
       {/if}
       {#if resolvedProposalTree}
-        <div class="source-notice" role="status" data-testid="proposal-resolved-tree">
-          Resolved ODB tree <code>{resolvedProposalTree.tree_oid}</code> ({resolvedProposalTree.resolved_files.length} file{resolvedProposalTree.resolved_files.length === 1 ? "" : "s"}).
+        <div class="source-notice flex flex-wrap items-center justify-between gap-2" role="status" data-testid="proposal-resolved-tree">
+          <span>
+            Resolved ODB tree <code>{resolvedProposalTree.tree_oid}</code> ({resolvedProposalTree.resolved_files.length} file{resolvedProposalTree.resolved_files.length === 1 ? "" : "s"}).
+          </span>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <label class="flex items-center gap-1 text-micro text-textMuted">
+              <span>Target</span>
+              <input
+                type="text"
+                class="gp-field w-28 font-mono text-micro"
+                data-testid="proposal-target-branch-input"
+                aria-label="Target branch for Pure-ODB proposal land"
+                bind:value={proposalTargetBranch}
+                disabled={proposalLanding}
+              />
+            </label>
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              data-variant="primary"
+              data-testid="proposal-commit-land-btn"
+              disabled={proposalLanding || !proposalTargetBranch.trim()}
+              onclick={() => void commitAndLandProposalTree()}
+            >{proposalLanding ? "Landing…" : "Commit & land"}</button>
+          </div>
+        </div>
+      {/if}
+      {#if landedProposalOutcome}
+        <div class="source-notice" role="status" data-testid="proposal-landed-outcome">
+          Landed commit <code>{landedProposalOutcome.landed_commit_oid.slice(0, 12)}</code> onto <code>{landedProposalOutcome.target_branch}</code> via CAS update-ref.{landedProposalOutcome.proposal_dropped ? " Proposal ref cleaned up." : ""}
         </div>
       {/if}
     </div>

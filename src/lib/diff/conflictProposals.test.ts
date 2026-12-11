@@ -6,10 +6,14 @@ const { invoke } = vi.hoisted(() => ({
 
 vi.mock("../ipc/invoke", () => ({ invoke }));
 
-import { buildResolvedProposalTree, loadConflictProposal } from "./conflictSession";
+import {
+  buildResolvedProposalTree,
+  landResolvedProposalTree,
+  loadConflictProposal,
+} from "./conflictSession";
 
 describe("conflict proposal IPC wrappers", () => {
-  it("invokes cmd_load_conflict_proposal and cmd_build_resolved_proposal_tree with exact payloads", async () => {
+  it("invokes cmd_load_conflict_proposal, cmd_build_resolved_proposal_tree, and cmd_land_resolved_proposal_tree with exact payloads", async () => {
     invoke.mockClear();
     await loadConflictProposal("/tmp/repo", "refs/gitpulse/proposals/0123456789abcdef/deadbeef");
     await buildResolvedProposalTree("/tmp/repo", {
@@ -23,6 +27,15 @@ describe("conflict proposal IPC wrappers", () => {
           choice: "AcceptProposal",
         },
       ],
+    });
+    await landResolvedProposalTree("/tmp/repo", {
+      proposal_ref: "refs/gitpulse/proposals/0123456789abcdef/deadbeef",
+      target_branch: "main",
+      expected_target_tip_oid: "def456",
+      source_commit_oid: "abc123",
+      tree_oid: "7890ab",
+      verify_in_scratch: true,
+      drop_proposal: true,
     });
     expect(invoke.mock.calls).toEqual([
       [
@@ -47,6 +60,21 @@ describe("conflict proposal IPC wrappers", () => {
                 choice: "AcceptProposal",
               },
             ],
+          },
+        },
+      ],
+      [
+        "cmd_land_resolved_proposal_tree",
+        {
+          repoPath: "/tmp/repo",
+          request: {
+            proposal_ref: "refs/gitpulse/proposals/0123456789abcdef/deadbeef",
+            target_branch: "main",
+            expected_target_tip_oid: "def456",
+            source_commit_oid: "abc123",
+            tree_oid: "7890ab",
+            verify_in_scratch: true,
+            drop_proposal: true,
           },
         },
       ],

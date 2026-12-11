@@ -1129,3 +1129,12 @@ fn an_enabled_watcher_still_sweeps() {
         .sweep_if_enabled(true, &world.store, &fake)
         .is_some());
 }
+
+#[test]
+fn default_attempt_prefixes_match_gitpulse_and_mavi_branches() {
+    let prefixes = configured_attempt_prefixes();
+    assert!(is_attempt_ref("refs/heads/gitpulse/fix-1234", &prefixes));
+    assert!(is_attempt_ref("refs/heads/mavi/auto-fix-42", &prefixes));
+    assert!(!is_attempt_ref("refs/heads/main", &prefixes));
+    assert!(!is_attempt_ref("refs/heads/feature/unrelated", &prefixes));
+}

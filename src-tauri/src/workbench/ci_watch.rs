@@ -77,7 +77,14 @@ const MAX_ATTEMPTS: u8 = 3;
 /// Run pages read per sweep, 200 runs each, newest first.
 const MAX_PAGES: usize = 3;
 const SWEEP_PERIOD: Duration = Duration::from_secs(5);
-const ATTEMPT_PREFIX: &str = "refs/heads/gitpulse/";
+
+pub(crate) fn configured_attempt_prefixes() -> Vec<String> {
+    crate::tool_config::ci_watch_attempt_prefixes()
+}
+
+pub(crate) fn is_attempt_ref(head_ref: &str, prefixes: &[String]) -> bool {
+    prefixes.iter().any(|prefix| head_ref.starts_with(prefix))
+}
 
 /// A run the watcher is following: where it works and what CI should say about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,10 +132,11 @@ pub(crate) fn candidate_of(run: &Value, now: i64) -> Option<Candidate> {
         Some(".git") => common.parent()?.to_str()?.to_owned(),
         _ => run["cwd"].as_str()?.to_owned(),
     };
+    let prefixes = configured_attempt_prefixes();
     Some(Candidate {
         run_id: run["id"].as_str()?.to_owned(),
         task_id: run["task_id"].as_str()?.to_owned(),
-        attempt: head_ref.is_some_and(|name| name.starts_with(ATTEMPT_PREFIX)),
+        attempt: head_ref.is_some_and(|name| is_attempt_ref(name, &prefixes)),
         branch,
         checkout,
     })
@@ -663,6 +671,26 @@ impl Watcher {
                 Ok(Recorded::New) => {
                     report.recorded += 1;
                     woke = true;
+                    if item.finished.run.outcome == RunOutcome::Failed {
+                        let workflow = if item.finished.run.name.trim().is_empty() {
+                            "workflow".to_string()
+                        } else {
+                            item.finished.run.name.clone()
+                        };
+                        crate::workbench::ci_playbook_worker::enqueue_failure(
+                            crate::workbench::ci_playbook_worker::PendingCiFailure {
+                                repo_path: candidate.checkout.clone(),
+                                run_id: item.finished.run.id,
+                                workflow_name: workflow.clone(),
+                                check_name: workflow,
+                                branch: item.finished.run.head_branch.clone(),
+                                head_sha: item.finished.run.head_sha.clone(),
+                                conclusion: item.finished.run.conclusion.clone(),
+                                run_url: item.finished.run.url.clone(),
+                                observed_at_secs: backend.unix_now().max(0) as u64,
+                            },
+                        );
+                    }
                 }
                 Ok(Recorded::Repeat) => report.already_recorded += 1,
                 Ok(Recorded::Unrecordable(why)) => {
@@ -781,7 +809,8 @@ pub(crate) fn attempt_in(
     branch: &str,
 ) -> Result<Option<Attempt>, WorkbenchError> {
     let head_ref = format!("refs/heads/{branch}");
-    if !head_ref.starts_with(ATTEMPT_PREFIX) {
+    let prefixes = configured_attempt_prefixes();
+    if !is_attempt_ref(&head_ref, &prefixes) {
         return Ok(None);
     }
     let root = checkout

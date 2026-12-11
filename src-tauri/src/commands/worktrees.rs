@@ -510,6 +510,8 @@ pub struct WorktreeMergeBatchOutcome {
     pub error: Option<String>,
     pub conflict_paths: Vec<String>,
     pub held_reason: Option<crate::engine::merge_tree::HeldReason>,
+    #[serde(default)]
+    pub proposal_ref: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -564,6 +566,29 @@ fn failed_batch_outcome(
     conflict_paths: Vec<String>,
     held_reason: Option<crate::engine::merge_tree::HeldReason>,
 ) -> WorktreeMergeBatchOutcome {
+    failed_batch_outcome_with_proposal(
+        lane,
+        before_oid,
+        source_oid,
+        code,
+        message,
+        conflict_paths,
+        held_reason,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn failed_batch_outcome_with_proposal(
+    lane: &WorktreeMergeBatchLane,
+    before_oid: Option<&str>,
+    source_oid: Option<String>,
+    code: &str,
+    message: String,
+    conflict_paths: Vec<String>,
+    held_reason: Option<crate::engine::merge_tree::HeldReason>,
+    proposal_ref: Option<String>,
+) -> WorktreeMergeBatchOutcome {
     WorktreeMergeBatchOutcome {
         branch: lane.branch.clone(),
         worktree_path: lane.worktree_path.clone(),
@@ -585,6 +610,7 @@ fn failed_batch_outcome(
         error: Some(message),
         conflict_paths,
         held_reason,
+        proposal_ref,
     }
 }
 
@@ -646,6 +672,7 @@ pub(crate) fn worktree_merge_batch_guarded(
     let fold = VerdictFold::default();
     let mut outcomes: Vec<Option<WorktreeMergeBatchOutcome>> = vec![None; lanes.len()];
     let mut queued_indices = Vec::new();
+    let mut queued_oids = Vec::new();
     let mut requests = Vec::new();
 
     for (idx, lane) in lanes.iter().enumerate() {
@@ -749,13 +776,18 @@ pub(crate) fn worktree_merge_batch_guarded(
         req.hot_files = lane.hot_files.clone().unwrap_or_default();
         req.verify_in_scratch = lane.verify_in_scratch.unwrap_or(false);
         queued_indices.push(idx);
+        queued_oids.push(resolved_oid);
         requests.push(req);
     }
 
     if !requests.is_empty() {
         let queue_outcomes =
             crate::engine::land_queue::global_land_queue().submit_batch_static(requests);
-        for (idx, res) in queued_indices.into_iter().zip(queue_outcomes) {
+        for ((idx, resolved_oid), res) in queued_indices
+            .into_iter()
+            .zip(queued_oids)
+            .zip(queue_outcomes)
+        {
             let lane = &lanes[idx];
             outcomes[idx] = Some(match res {
                 Ok(landed) if landed.reverted_by.is_some() => failed_batch_outcome(
@@ -871,18 +903,28 @@ pub(crate) fn worktree_merge_batch_guarded(
                         error: None,
                         conflict_paths: Vec::new(),
                         held_reason: None,
+                        proposal_ref: None,
                     }
                 }
                 Err(err) => {
                     let (code, message, conflict_paths, held_reason) = land_error_parts(err);
-                    failed_batch_outcome(
+                    let proposal_ref = if code == "conflict" {
+                        crate::engine::land_proposals::read_proposal(&repo, &target, &resolved_oid)
+                            .ok()
+                            .flatten()
+                            .map(|pkg| pkg.summary.ref_name)
+                    } else {
+                        None
+                    };
+                    failed_batch_outcome_with_proposal(
                         lane,
                         before_oid.as_deref(),
-                        lane.source_oid.clone(),
+                        Some(resolved_oid),
                         code,
                         message,
                         conflict_paths,
                         held_reason,
+                        proposal_ref,
                     )
                 }
             });
@@ -894,7 +936,7 @@ pub(crate) fn worktree_merge_batch_guarded(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let final_outcomes = outcomes
+    let final_outcomes: Vec<WorktreeMergeBatchOutcome> = outcomes
         .into_iter()
         .enumerate()
         .map(|(idx, opt)| {
@@ -912,6 +954,23 @@ pub(crate) fn worktree_merge_batch_guarded(
         })
         .collect();
 
+    let updates: Vec<crate::workbench::merge_train::LaneOutcomeUpdate> = final_outcomes
+        .iter()
+        .map(|o| crate::workbench::merge_train::LaneOutcomeUpdate {
+            branch: o.branch.clone(),
+            worktree_path: o.worktree_path.clone(),
+            ok: o.ok,
+            source_oid: o.source_oid.clone(),
+            proposal_ref: o.proposal_ref.clone(),
+            conflict_paths: o.conflict_paths.clone(),
+            error_code: o.error_code.clone(),
+            error_message: o.error.clone(),
+        })
+        .collect();
+    crate::workbench::merge_train::record_batch_outcomes_best_effort(
+        workbench, repo_path, &target, &updates,
+    );
+
     Ok(WorktreeMergeBatchResult {
         target_branch: target,
         before_oid,
@@ -919,6 +978,97 @@ pub(crate) fn worktree_merge_batch_guarded(
         policy: fold.finish().unwrap_or_else(no_git_verdict),
         outcomes: final_outcomes,
     })
+}
+
+/// Loads the persistent Merge Train Coordinator snapshot for `repo_path`.
+#[tauri::command(async)]
+pub async fn cmd_merge_train_status(
+    repo_path: String,
+    refresh_collisions: Option<bool>,
+    workbench: State<'_, crate::workbench::WorkbenchState>,
+) -> Result<crate::workbench::merge_train::MergeTrainSnapshot, IpcError> {
+    let workbench = workbench.inner().clone();
+    off_thread(move || {
+        crate::workbench::merge_train::load_snapshot(
+            &workbench,
+            &repo_path,
+            refresh_collisions.unwrap_or(false),
+        )
+    })
+    .await
+}
+
+/// Enqueues one or more local worktree or PR branches into the persistent Merge Train.
+#[tauri::command(async)]
+pub async fn cmd_merge_train_enqueue(
+    repo_path: String,
+    request: crate::workbench::merge_train::MergeTrainEnqueueRequest,
+    workbench: State<'_, crate::workbench::WorkbenchState>,
+) -> Result<crate::workbench::merge_train::MergeTrainSnapshot, IpcError> {
+    let workbench = workbench.inner().clone();
+    off_thread(move || {
+        crate::workbench::merge_train::enqueue_lanes(&workbench, &repo_path, &request)
+    })
+    .await
+}
+
+/// Removes a queued branch lane from the persistent Merge Train.
+#[tauri::command(async)]
+pub async fn cmd_merge_train_dequeue(
+    repo_path: String,
+    branch: String,
+    workbench: State<'_, crate::workbench::WorkbenchState>,
+) -> Result<crate::workbench::merge_train::MergeTrainSnapshot, IpcError> {
+    let workbench = workbench.inner().clone();
+    off_thread(move || crate::workbench::merge_train::dequeue_lane(&workbench, &repo_path, &branch))
+        .await
+}
+
+/// Updates persistent target branch and verification settings for the repository's Merge Train.
+#[tauri::command(async)]
+pub async fn cmd_merge_train_update_config(
+    repo_path: String,
+    target_branch: Option<String>,
+    verify_in_scratch: Option<bool>,
+    remove_worktrees: Option<bool>,
+    workbench: State<'_, crate::workbench::WorkbenchState>,
+) -> Result<crate::workbench::merge_train::MergeTrainSnapshot, IpcError> {
+    let workbench = workbench.inner().clone();
+    off_thread(move || {
+        crate::workbench::merge_train::update_config(
+            &workbench,
+            &repo_path,
+            target_branch.as_deref(),
+            verify_in_scratch,
+            remove_worktrees,
+        )
+    })
+    .await
+}
+
+/// Returns live CI Auto-Fix Playbook status, watched branch prefixes, and persisted evaluation history.
+#[tauri::command(async)]
+pub async fn cmd_ci_playbook_status(
+    repo_path: String,
+    workbench: State<'_, crate::workbench::WorkbenchState>,
+) -> Result<crate::workbench::ci_playbook_worker::CiPlaybookStatusSnapshot, IpcError> {
+    let workbench = workbench.inner().clone();
+    off_thread(move || crate::workbench::ci_playbook_worker::load_status(&workbench, &repo_path))
+        .await
+}
+
+/// Evaluates and launches a bounded CI remediation playbook for a failing branch.
+#[tauri::command(async)]
+pub async fn cmd_ci_playbook_trigger(
+    repo_path: String,
+    request: crate::workbench::ci_playbook_worker::CiPlaybookTriggerRequest,
+    workbench: State<'_, crate::workbench::WorkbenchState>,
+) -> Result<crate::workbench::ci_playbook_worker::CiPlaybookTriggerResult, IpcError> {
+    let workbench = workbench.inner().clone();
+    off_thread(move || {
+        crate::workbench::ci_playbook_worker::trigger_remediation(&workbench, &repo_path, &request)
+    })
+    .await
 }
 
 /// Reflink-copies the repository's ignored dependency caches into one of its

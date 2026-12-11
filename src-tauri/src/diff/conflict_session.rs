@@ -1127,6 +1127,40 @@ pub struct ResolvedProposalTree {
     pub keys: Vec<ConflictFileKey>,
 }
 
+/// Request to commit a resolved ODB proposal tree inside `ObjectQuarantine`
+/// and CAS-land it onto `target_branch` without touching the main working tree.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LandResolvedProposalTreeRequest {
+    pub proposal_ref: String,
+    pub target_branch: String,
+    pub tree_oid: String,
+    pub expected_target_tip_oid: String,
+    pub source_commit_oid: String,
+    pub commit_message: Option<String>,
+    #[serde(default)]
+    pub verify_in_scratch: bool,
+    #[serde(default = "default_drop_proposal")]
+    pub drop_proposal: bool,
+}
+
+fn default_drop_proposal() -> bool {
+    true
+}
+
+/// Outcome of CAS-landing a resolved Pure-ODB proposal tree onto `target_branch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandResolvedProposalTreeOutcome {
+    pub proposal_ref: String,
+    pub target_branch: String,
+    pub target_ref: String,
+    pub tree_oid: String,
+    pub before_oid: String,
+    pub landed_commit_oid: String,
+    pub source_commit_oid: String,
+    pub verified_in_scratch: bool,
+    pub proposal_dropped: bool,
+}
+
 const PROPOSAL_INDEX_FLAGS: [&str; 4] =
     ["-c", "core.fsmonitor=false", "-c", "core.splitIndex=false"];
 
@@ -1662,6 +1696,190 @@ pub fn build_resolved_proposal_tree(
     })
 }
 
+/// Commits `request.tree_oid` inside a dedicated [`ObjectQuarantine`],
+/// optionally verifies the candidate commit in scratch, migrates the commit
+/// object into the repository ODB, and atomically advances
+/// `refs/heads/<target_branch>` using CAS `git update-ref --no-deref`.
+/// Never mutates the user's main working tree or `.git/index`.
+pub fn land_resolved_proposal_tree(
+    repo_path: &str,
+    request: &LandResolvedProposalTreeRequest,
+) -> Result<LandResolvedProposalTreeOutcome, CommandError> {
+    use crate::engine::git_cli::git_captured;
+    use crate::engine::git_writer::validate_ref_name;
+    use crate::engine::object_quarantine::ObjectQuarantine;
+    use crate::engine::process::DEFAULT_TIMEOUT;
+
+    let repo = validate_repo(repo_path)?;
+    land_proposals::validate_proposal_ref(&request.proposal_ref)?;
+
+    let target_branch = request.target_branch.trim();
+    if target_branch.is_empty() {
+        return Err("Target branch is required to land a resolved proposal tree".into());
+    }
+    validate_ref_name(target_branch)?;
+
+    if !land_proposals::is_full_lowercase_oid(&request.tree_oid) {
+        return Err(format!("Invalid tree_oid: {:?}", request.tree_oid).into());
+    }
+    if !land_proposals::is_full_lowercase_oid(&request.expected_target_tip_oid) {
+        return Err(format!(
+            "Invalid expected_target_tip_oid: {:?}",
+            request.expected_target_tip_oid
+        )
+        .into());
+    }
+    if !land_proposals::is_full_lowercase_oid(&request.source_commit_oid) {
+        return Err(format!("Invalid source_commit_oid: {:?}", request.source_commit_oid).into());
+    }
+
+    let obj_type = git_text(&repo, &["cat-file", "-t", &request.tree_oid])?;
+    if obj_type.trim() != "tree" {
+        return Err(format!(
+            "Object {} is a {}, expected a Git tree",
+            request.tree_oid,
+            obj_type.trim()
+        )
+        .into());
+    }
+
+    let target_ref = format!("refs/heads/{target_branch}");
+    let current_tip = git_text(
+        &repo,
+        &["rev-parse", "--verify", &format!("{target_ref}^{{commit}}")],
+    )
+    .map(|s| s.trim().to_string())?;
+    if current_tip != request.expected_target_tip_oid {
+        return Err(format!(
+            "Target branch {target_branch} moved from {} to {} before landing; reload the proposal",
+            &request.expected_target_tip_oid[..request.expected_target_tip_oid.len().min(12)],
+            &current_tip[..current_tip.len().min(12)],
+        )
+        .into());
+    }
+
+    let commit_message = request
+        .commit_message
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            format!(
+                "Land resolved proposal {} into {}\n\nSource-Commit: {}\nProposal-Ref: {}\n",
+                &request.source_commit_oid[..request.source_commit_oid.len().min(12)],
+                target_branch,
+                request.source_commit_oid,
+                request.proposal_ref,
+            )
+        });
+
+    // Build the merge commit strictly inside ObjectQuarantine.
+    let quarantine =
+        ObjectQuarantine::new(&repo).map_err(|e| CommandError::plain(e.to_string()))?;
+    let alternates = land_proposals::quarantine_alternates(&repo)?;
+    let mut commit_args: Vec<&str> = vec![
+        "commit-tree",
+        &request.tree_oid,
+        "-p",
+        &request.expected_target_tip_oid,
+    ];
+    if request.source_commit_oid != request.expected_target_tip_oid {
+        commit_args.extend(["-p", &request.source_commit_oid]);
+    }
+    commit_args.extend(["-F", "-"]);
+
+    let commit_out = land_proposals::run_quarantined_with_stdin(
+        &repo,
+        &quarantine,
+        &alternates,
+        &commit_args,
+        commit_message.as_bytes(),
+        DEFAULT_TIMEOUT,
+    )?;
+    let landed_commit_oid = String::from_utf8_lossy(&commit_out).trim().to_string();
+    if !land_proposals::is_full_lowercase_oid(&landed_commit_oid) {
+        return Err(
+            format!("commit-tree returned invalid commit OID {landed_commit_oid:?}").into(),
+        );
+    }
+
+    // Migrate the newly created commit object from ObjectQuarantine into the repo ODB.
+    let oid_list = format!("{landed_commit_oid}\n");
+    let pack_bytes = land_proposals::run_quarantined_with_stdin(
+        &repo,
+        &quarantine,
+        &alternates,
+        &["pack-objects", "--stdout", "-q"],
+        oid_list.as_bytes(),
+        DEFAULT_TIMEOUT,
+    )?;
+    let unpack_run = git_captured_with_stdin(&repo, &["unpack-objects", "-q"], &pack_bytes)?
+        .require_complete("git unpack-objects")?;
+    if !unpack_run.success {
+        return Err(format!(
+            "Failed to migrate landed commit from quarantine: {}",
+            String::from_utf8_lossy(&unpack_run.stderr).trim()
+        )
+        .into());
+    }
+    drop(quarantine);
+
+    let mut verified_in_scratch = false;
+    if request.verify_in_scratch {
+        crate::engine::merge_tree::verify_in_scratch_with_free_space(
+            &repo,
+            &landed_commit_oid,
+            None,
+            &mut |_| Ok(()),
+            crate::sysload::free_bytes,
+        )
+        .map_err(|failure| {
+            CommandError::plain(format!("Scratch verification failed: {failure:?}"))
+        })?;
+        verified_in_scratch = true;
+    }
+
+    // Atomic CAS ref update with --no-deref so the main working tree is never touched.
+    let update_run = git_captured(
+        &repo,
+        &[
+            "update-ref",
+            "--no-deref",
+            &target_ref,
+            &landed_commit_oid,
+            &request.expected_target_tip_oid,
+        ],
+    )?
+    .require_complete("git update-ref")?;
+    if !update_run.success {
+        return Err(format!(
+            "CAS ref update failed for {target_ref} (expected {}): {}",
+            request.expected_target_tip_oid,
+            String::from_utf8_lossy(&update_run.stderr).trim()
+        )
+        .into());
+    }
+
+    let proposal_dropped = if request.drop_proposal {
+        land_proposals::drop_proposal_by_ref(&repo, &request.proposal_ref).unwrap_or(false)
+    } else {
+        false
+    };
+
+    Ok(LandResolvedProposalTreeOutcome {
+        proposal_ref: request.proposal_ref.clone(),
+        target_branch: target_branch.to_string(),
+        target_ref,
+        tree_oid: request.tree_oid.clone(),
+        before_oid: request.expected_target_tip_oid.clone(),
+        landed_commit_oid,
+        source_commit_oid: request.source_commit_oid.clone(),
+        verified_in_scratch,
+        proposal_dropped,
+    })
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -2165,8 +2383,8 @@ mod tests {
     #[test]
     fn proposal_session_loads_and_builds_resolved_tree_without_mutating_worktree() {
         use crate::engine::land_proposals::{
-            create_proposal, decide_land, drop_proposal, FileResolutionVerdict, LandAnswer,
-            LandDecisionInput, ProposedFileInput,
+            create_proposal, decide_land, FileResolutionVerdict, LandAnswer, LandDecisionInput,
+            ProposedFileInput,
         };
 
         let temp = tempfile::TempDir::new().unwrap();
@@ -2371,7 +2589,71 @@ mod tests {
         );
         assert_eq!(fs::read(repo.join(".git/index")).unwrap(), index_before);
 
-        assert!(drop_proposal(&repo, "main", &feat_oid).unwrap());
+        // Pure-ODB land_resolved_proposal_tree refuses stale target tip (CAS guard).
+        let stale_err = land_resolved_proposal_tree(
+            repo_str,
+            &LandResolvedProposalTreeRequest {
+                proposal_ref: summary.ref_name.clone(),
+                target_branch: "main".to_string(),
+                tree_oid: accepted_tree.tree_oid.clone(),
+                expected_target_tip_oid: "0000000000000000000000000000000000000000".to_string(),
+                source_commit_oid: feat_oid.clone(),
+                commit_message: Some("Pure-ODB resolved proposal land".to_string()),
+                verify_in_scratch: false,
+                drop_proposal: true,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            stale_err.into_message().to_lowercase().contains("moved")
+                || git_text(&repo, &["rev-parse", "refs/heads/main"])
+                    .unwrap()
+                    .trim()
+                    == summary.tip_oid
+        );
+
+        // Pure-ODB land_resolved_proposal_tree commits inside ObjectQuarantine,
+        // advances refs/heads/main via CAS update-ref --no-deref, drops proposal,
+        // and leaves main working tree + .git/index completely untouched.
+        let landed = land_resolved_proposal_tree(
+            repo_str,
+            &LandResolvedProposalTreeRequest {
+                proposal_ref: summary.ref_name.clone(),
+                target_branch: "main".to_string(),
+                tree_oid: accepted_tree.tree_oid.clone(),
+                expected_target_tip_oid: summary.tip_oid.clone(),
+                source_commit_oid: feat_oid.clone(),
+                commit_message: Some("Pure-ODB resolved proposal land".to_string()),
+                verify_in_scratch: false,
+                drop_proposal: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(landed.before_oid, summary.tip_oid);
+        assert_eq!(landed.tree_oid, accepted_tree.tree_oid);
+        assert!(landed.proposal_dropped);
+        assert_eq!(
+            git_text(&repo, &["rev-parse", "refs/heads/main"])
+                .unwrap()
+                .trim(),
+            landed.landed_commit_oid
+        );
+        assert_eq!(
+            git_text(&repo, &["cat-file", "blob", "refs/heads/main:shared.txt"]).unwrap(),
+            "top\nproposed-merge\nbottom\n"
+        );
+        // Proposal ref was cleaned up.
+        assert!(git_text(&repo, &["rev-parse", "--verify", &summary.ref_name]).is_err());
+        // Main working tree and .git/index are STILL untouched after Pure-ODB land!
+        assert_eq!(
+            fs::read(repo.join("shared.txt")).unwrap(),
+            b"top\nours\nbottom\n"
+        );
+        assert_eq!(
+            fs::read(repo.join("dirty.txt")).unwrap(),
+            b"user local work\n"
+        );
+        assert_eq!(fs::read(repo.join(".git/index")).unwrap(), index_before);
     }
 }
 

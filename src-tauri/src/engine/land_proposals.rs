@@ -646,7 +646,7 @@ pub struct SweepReport {
 
 // ── Quarantined Git Plumbing Helpers ─────────────────────────────────────────
 
-fn quarantine_alternates(repo: &Path) -> Result<std::ffi::OsString, CommandError> {
+pub(crate) fn quarantine_alternates(repo: &Path) -> Result<std::ffi::OsString, CommandError> {
     let objects = resolve_git_common_dir(repo)?.join("objects");
     if !objects.is_absolute() || !objects.is_dir() {
         return Err(format!(
@@ -686,7 +686,7 @@ fn read_bounded_stream<R: Read>(mut reader: R, cap: usize) -> Result<(Vec<u8>, b
     }
 }
 
-fn run_quarantined_with_stdin(
+pub(crate) fn run_quarantined_with_stdin(
     repo: &Path,
     quarantine: &ObjectQuarantine,
     alternates: &OsStr,

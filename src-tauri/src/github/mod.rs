@@ -249,6 +249,30 @@ pub fn watch_workflow_runs_report(repo_path: &str) -> GitHubRunsReport {
     report
 }
 
+/// Fetches bounded failed workflow run logs via `gh run view <run_id> --log-failed`
+/// for trusted repositories. Output is truncated to a safe diagnostic cap before
+/// downstream sanitization and untrusted-log framing.
+pub fn fetch_failed_workflow_run_log(repo_path: &str, run_id: u64) -> Result<String, CommandError> {
+    const MAX_RAW_LOG_BYTES: usize = 64 * 1024;
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| CommandError::plain("Repository has no GitHub remote"))?;
+    let run_id_str = run_id.to_string();
+    let stdout = run_gh(
+        &remote,
+        &["run", "view", &run_id_str, "--log-failed"],
+        Duration::from_secs(20),
+        Some(Path::new(repo_path)),
+    )?;
+    if stdout.len() <= MAX_RAW_LOG_BYTES {
+        Ok(String::from_utf8_lossy(&stdout).into_owned())
+    } else {
+        Ok(crate::engine::process::byte_tail(
+            &stdout,
+            MAX_RAW_LOG_BYTES,
+        ))
+    }
+}
+
 /// One listing, not yet folded into any baseline, and when it was asked for.
 fn fetch_workflow_runs_report(repo_path: &str) -> (GitHubRunsReport, Instant) {
     // Stamped before the request, so a slow call that lands after a newer one

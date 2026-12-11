@@ -447,6 +447,9 @@ pub fn run() {
                 workbench::ci_watch::install(
                     app.state::<workbench::WorkbenchState>().inner().clone(),
                 );
+                workbench::ci_playbook_worker::install(
+                    app.state::<workbench::WorkbenchState>().inner().clone(),
+                );
             }
             // A crash or force-quit leaves its task runs holding their
             // checkouts with no owner left to end them. Release the ones whose
@@ -749,6 +752,13 @@ pub fn run() {
             cmd_preview_conflict,
             cmd_load_conflict_proposal,
             cmd_build_resolved_proposal_tree,
+            cmd_land_resolved_proposal_tree,
+            cmd_merge_train_status,
+            cmd_merge_train_enqueue,
+            cmd_merge_train_dequeue,
+            cmd_merge_train_update_config,
+            cmd_ci_playbook_status,
+            cmd_ci_playbook_trigger,
             cmd_detect_language,
             cmd_get_file_blame,
             cmd_list_repo_files,

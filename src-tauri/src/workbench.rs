@@ -18,6 +18,8 @@ pub(crate) mod agent_models;
 pub mod agent_worktree;
 pub(crate) mod agy_plugin;
 #[doc(hidden)]
+pub(crate) mod ci_playbook_worker;
+#[doc(hidden)]
 pub(crate) mod ci_watch;
 pub(crate) mod claude_hook;
 pub mod conversation;
@@ -32,6 +34,7 @@ mod in_flight;
 pub(crate) mod intake;
 mod lineage;
 pub(crate) mod managed_run;
+pub(crate) mod merge_train;
 #[cfg(feature = "gui")]
 pub(crate) mod notifications;
 #[cfg(not(feature = "gui"))]
