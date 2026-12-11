@@ -566,6 +566,222 @@ describe("restoreFocusTo", () => {
   });
 });
 
+describe("native HTML Popover API mode", () => {
+  type FakeNativeNode = MeasurableNode & {
+    attrs: Map<string, string>;
+    open: boolean;
+    showPopover: ReturnType<typeof vi.fn>;
+    hidePopover: ReturnType<typeof vi.fn>;
+    focus: ReturnType<typeof vi.fn>;
+    dispatchToggle(newState: "open" | "closed"): void;
+  };
+
+  function fakeNativeNode(
+    options: {
+      size?: { width: number; height: number };
+      closedSize?: { width: number; height: number };
+      focusables?: Array<{ focus: ReturnType<typeof vi.fn>; attrs?: Record<string, string> }>;
+      autofocusEl?: { focus: ReturnType<typeof vi.fn> } | null;
+      contained?: unknown[];
+    } = {},
+  ): FakeNativeNode {
+    const attrs = new Map<string, string>();
+    const listeners = new Map<string, EventListener[]>();
+    const openSize = options.size ?? { width: 240, height: 180 };
+    const closedSize = options.closedSize ?? { width: 0, height: 0 };
+    const focusables = (options.focusables ?? []).map((item) => ({
+      nodeType: 1,
+      focus: item.focus,
+      hasAttribute: (name: string) => name in (item.attrs ?? {}),
+      getAttribute: (name: string) => (item.attrs ?? {})[name] ?? null,
+    }));
+    const contained = [...(options.contained ?? []), ...focusables, ...(options.autofocusEl ? [options.autofocusEl] : [])];
+    const node: Record<string, unknown> = {
+      nodeType: 1,
+      attrs,
+      open: false,
+      style: {} as Record<string, string>,
+      get offsetWidth() {
+        return node.open ? openSize.width : closedSize.width;
+      },
+      get offsetHeight() {
+        return node.open ? openSize.height : closedSize.height;
+      },
+      contains: (other: unknown) => other === node || contained.includes(other),
+      closest: () => null,
+      hasAttribute: (name: string) => attrs.has(name),
+      getAttribute: (name: string) => attrs.get(name) ?? null,
+      setAttribute: (name: string, value: string) => {
+        attrs.set(name, value);
+      },
+      matches: (selector: string) => selector === ":popover-open" && Boolean(node.open),
+      addEventListener: (type: string, fn: EventListener) => {
+        const list = listeners.get(type) ?? [];
+        list.push(fn);
+        listeners.set(type, list);
+      },
+      removeEventListener: (type: string, fn: EventListener) => {
+        const list = listeners.get(type);
+        if (!list) return;
+        const idx = list.indexOf(fn);
+        if (idx >= 0) list.splice(idx, 1);
+      },
+      querySelector: (selector: string) => (selector === "[autofocus]" ? (options.autofocusEl ?? null) : null),
+      querySelectorAll: () => focusables,
+      focus: vi.fn(),
+      showPopover: vi.fn(() => {
+        node.open = true;
+      }),
+      hidePopover: vi.fn(() => {
+        node.open = false;
+      }),
+      dispatchToggle(newState: "open" | "closed") {
+        node.open = newState === "open";
+        for (const fn of [...(listeners.get("toggle") ?? [])]) {
+          fn({ newState } as unknown as Event);
+        }
+      },
+    };
+    return node as unknown as FakeNativeNode;
+  }
+
+  it("sets popover='auto', calls showPopover() before placing, and hides on destroy", () => {
+    fakeWindow({ width: 1000, height: 800 });
+    const node = fakeNativeNode({
+      size: { width: 200, height: 150 },
+      closedSize: { width: 0, height: 0 },
+    });
+    const handle = popover(node, {
+      native: "auto",
+      anchor: { kind: "element", element: anchorElement({ left: 40, top: 300, bottom: 324 }), gap: 6, place: "above" },
+    });
+
+    expect(node.attrs.get("popover")).toBe("auto");
+    expect(node.showPopover).toHaveBeenCalledTimes(1);
+    // Measured height (150) is only available after showPopover() opens the top layer.
+    expect(node.style).toEqual({ left: "40px", top: "144px" });
+
+    handle.destroy();
+    expect(node.hidePopover).toHaveBeenCalledTimes(1);
+  });
+
+  it("supports popover='manual' for guarded dialogs", () => {
+    const win = fakeWindow();
+    const node = fakeNativeNode();
+    const handle = popover(node, { native: "manual", dismiss: { escape: "capture" } });
+    expect(node.attrs.get("popover")).toBe("manual");
+    expect(node.showPopover).toHaveBeenCalledTimes(1);
+    // Manual mode does not register the auto light-dismiss pointerup guard.
+    expect(win.shape()).not.toContain("pointerup:capture");
+    handle.destroy();
+    expect(node.hidePopover).toHaveBeenCalledTimes(1);
+  });
+
+  it("moves initial focus to the first focusable control on toggle open", () => {
+    fakeWindow();
+    const firstFocus = vi.fn();
+    const secondFocus = vi.fn();
+    const node = fakeNativeNode({
+      focusables: [{ focus: firstFocus }, { focus: secondFocus }],
+    });
+    vi.stubGlobal("document", { activeElement: null });
+
+    const handle = popover(node, { native: "auto" });
+    expect(firstFocus).not.toHaveBeenCalled();
+
+    node.dispatchToggle("open");
+    expect(firstFocus).toHaveBeenCalledTimes(1);
+    expect(secondFocus).not.toHaveBeenCalled();
+    handle.destroy();
+  });
+
+  it("prefers an [autofocus] descendant when present on toggle open", () => {
+    fakeWindow();
+    const firstFocus = vi.fn();
+    const autoFocus = vi.fn();
+    const node = fakeNativeNode({
+      focusables: [{ focus: firstFocus }],
+      autofocusEl: { focus: autoFocus },
+    });
+    vi.stubGlobal("document", { activeElement: null });
+
+    const handle = popover(node, { native: "auto" });
+    node.dispatchToggle("open");
+    expect(autoFocus).toHaveBeenCalledTimes(1);
+    expect(firstFocus).not.toHaveBeenCalled();
+    handle.destroy();
+  });
+
+  it("falls back to focusing the dialog node when it has no focusable children", () => {
+    fakeWindow();
+    const node = fakeNativeNode({ focusables: [] });
+    vi.stubGlobal("document", { activeElement: null });
+
+    const handle = popover(node, { native: "auto" });
+    node.dispatchToggle("open");
+    expect(node.attrs.get("tabindex")).toBe("-1");
+    expect(node.focus).toHaveBeenCalledTimes(1);
+    handle.destroy();
+  });
+
+  it("syncs Svelte state via onDismiss when native light-dismiss closes the popover", () => {
+    fakeWindow();
+    const node = fakeNativeNode();
+    const reasons: string[] = [];
+    const handle = popover(node, {
+      native: "auto",
+      onDismiss: (reason) => reasons.push(reason),
+    });
+
+    node.dispatchToggle("closed");
+    expect(reasons).toEqual(["pointer"]);
+    handle.destroy();
+  });
+
+  it("does not double-toggle when the user clicks the trigger button to close a popover='auto'", () => {
+    const win = fakeWindow();
+    const node = fakeNativeNode();
+    const triggerTarget = target("[data-trigger]");
+    const reasons: string[] = [];
+    const handle = popover(node, {
+      native: "auto",
+      dismiss: { inside: "[data-trigger]" },
+      onDismiss: (reason) => reasons.push(reason),
+    });
+
+    win.dispatch("pointerdown", { target: triggerTarget }, true);
+    win.dispatch("pointerup", { target: triggerTarget }, true);
+    // Browser light-dismisses the auto popover right before the trigger's click fires.
+    node.dispatchToggle("closed");
+    expect(reasons).toEqual([]);
+    handle.destroy();
+  });
+
+  it("restores focus to the trigger when closed internally while focus is inside, but not on outside pointer dismiss", () => {
+    const win = fakeWindow();
+    const openerFocus = vi.fn();
+    const opener = { isConnected: true, focus: openerFocus } as unknown as HTMLElement;
+    const innerControl = { nodeType: 1, focus: vi.fn() };
+
+    // Internal close (e.g. clicking a Close button inside the dialog)
+    const node1 = fakeNativeNode({ contained: [innerControl] });
+    vi.stubGlobal("document", { activeElement: innerControl });
+    const h1 = popover(node1, { native: { mode: "auto", returnFocusTo: opener } });
+    h1.destroy();
+    expect(openerFocus).toHaveBeenCalledTimes(1);
+
+    // Outside pointer dismiss must not steal focus back to the trigger
+    openerFocus.mockClear();
+    const node2 = fakeNativeNode({ contained: [innerControl] });
+    const h2 = popover(node2, {
+      native: { mode: "auto", returnFocusTo: opener },
+      onDismiss: () => h2.destroy(),
+    });
+    win.dispatch("pointerdown", { target: target(null) }, true);
+    expect(openerFocus).not.toHaveBeenCalled();
+  });
+});
+
 describe("popover outside a browser", () => {
   it("is inert under SSR instead of throwing", () => {
     vi.stubGlobal("window", undefined);

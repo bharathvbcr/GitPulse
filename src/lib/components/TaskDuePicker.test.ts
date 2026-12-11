@@ -61,16 +61,16 @@ describe("TaskDuePicker", () => {
   });
 
   it("closes without also closing the task sheet behind it", () => {
-    expect(source).toContain('event.key === "Escape"');
-    expect(source).toContain("event.stopPropagation()");
-    expect(source).toContain("shouldDismissOverlay");
+    expect(source).toContain('escape: "capture"');
+    expect(source).toContain("use:popover={dismissal}");
     expect(source).toContain("[data-task-due-picker], [data-task-due-popup]");
   });
 
-  it("is portaled, because the sheet body it lives in is a scroller", () => {
-    expect(source).toContain('use:portal={"body"}');
-    expect(source).toContain("clampMenuPosition");
-    expect(source).toContain("LAYERS.MENU");
+  it("uses the native top-layer popover API adjacent to its trigger so the sheet scroller cannot clip it", () => {
+    expect(source).toContain('popover="auto"');
+    expect(source).toContain('native: "auto"');
+    expect(source).toContain("gp-popover");
+    expect(source).not.toContain("use:portal");
   });
 
   it("takes its clock by injection so a test can pin the calendar", () => {

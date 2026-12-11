@@ -26,9 +26,7 @@
   import { summarizeRun, type BulkRunReport } from "../repos/workspaceOps";
   import { describeWorkspace, wipDestination } from "../repos/wipSummary";
   import { describeDestination } from "../views/viewRegistry";
-  import { popover, popoverExit } from "../ui/popover";
-  import { portal } from "../dom/portal";
-  import { LAYERS } from "../ui/layers";
+  import { popover, restoreFocusTo, type PopoverOptions } from "../ui/popover";
   import { markEnter, markExit } from "../ui/headerMotion";
   import { CloudDownload, AlertTriangle, CircleCheck, X } from "@lucide/svelte";
 
@@ -38,6 +36,7 @@
   /** The last sweep's one-line outcome. It names failures and skips, never just "done". */
   let sweepLine = $state<string | null>(null);
   let detailsOpen = $state(false);
+  let triggerEl: HTMLButtonElement | undefined = $state();
   /** Cooperative cancellation handed to the run. */
   let cancelToken = $state<{ aborted: boolean } | null>(null);
 
@@ -114,13 +113,17 @@
    * The trigger counts as inside, or its own pointerdown would close the
    * panel a beat before its click reopened it.
    */
-  const dismissal = {
+  const dismissal: PopoverOptions = $derived({
+    native: { mode: "auto", returnFocusTo: triggerEl },
     dismiss: {
       inside: "[data-workspace-wip], [data-workspace-wip-trigger]",
-      escape: "bubble" as const,
+      escape: "bubble",
     },
-    onDismiss: () => { detailsOpen = false; },
-  };
+    onDismiss: (reason) => {
+      detailsOpen = false;
+      if (reason === "escape") restoreFocusTo(triggerEl);
+    },
+  });
 
   async function run(kind: "fetch" | "pull") {
     if (running) return;
@@ -215,6 +218,7 @@
 
     <button
       type="button"
+      bind:this={triggerEl}
       data-workspace-wip-trigger
       class="gp-chip min-h-6 shrink-0 cursor-pointer"
       data-tone={wip.allClear ? "ok" : "warn"}
@@ -235,11 +239,10 @@
 
     {#if detailsOpen}
       <div
-        use:portal
-        use:popover={dismissal} out:popoverExit
+        popover="auto"
+        use:popover={dismissal}
         data-workspace-wip
-        class="fixed right-3 top-20 w-80 gp-menu gp-pop shadow-float text-meta"
-        style="z-index: {LAYERS.MENU}"
+        class="fixed right-3 top-20 w-80 gp-menu gp-popover shadow-float text-meta"
         role="dialog"
         aria-label="Workspace status"
       >

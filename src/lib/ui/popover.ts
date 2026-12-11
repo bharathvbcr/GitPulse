@@ -36,6 +36,7 @@
 import type { TransitionConfig } from "svelte/transition";
 import { clampMenuPosition } from "../branches/menuPosition";
 import { shouldDismissOverlay } from "./dismiss";
+import { enumerateFocusables } from "./focusTrap";
 import { headerTransition } from "./headerMotion";
 
 /**
@@ -125,6 +126,25 @@ export interface PopoverDismissOptions {
   escape?: "capture" | "bubble" | "none";
 }
 
+export interface NativePopoverOptions {
+  /**
+   * Native HTML `popover` attribute mode. Defaults to `"auto"` for top-layer
+   * stacking with browser light-dismiss and Escape handling. Use `"manual"`
+   * for guarded dialogs that may refuse dismissal (e.g. while busy).
+   */
+  mode?: "auto" | "manual";
+  /**
+   * Move initial focus inside the dialog when it opens (`toggle` with
+   * `newState === "open"`). Defaults to `true`.
+   */
+  autofocus?: boolean;
+  /**
+   * Element to restore focus to when closed via Escape or an internal control.
+   * Defaults to `anchor.element` when `anchor?.kind === "element"`.
+   */
+  returnFocusTo?: HTMLElement | null;
+}
+
 export interface PopoverOptions {
   /**
    * Where to put the panel. Omitted, the action positions nothing and does
@@ -132,6 +152,12 @@ export interface PopoverOptions {
    * places (an `absolute` dropdown under its trigger, a fixed corner panel).
    */
   anchor?: PopoverAnchor;
+  /**
+   * Promote this element into the browser top layer via the native HTML
+   * Popover API (`popover="auto"` or `popover="manual"`) instead of portaling
+   * it to `document.body`, preserving DOM adjacency to its trigger.
+   */
+  native?: boolean | "auto" | "manual" | NativePopoverOptions;
   /**
    * Fallback size, used only while the node reports no layout box. The node
    * is in the document by the time the action runs, so a measured size is
@@ -191,6 +217,32 @@ export function restoreFocusTo(element: HTMLElement | null | undefined): void {
  * node leaves — which, for a node inside `{#if open}`, is the moment it
  * closes.
  */
+function resolveNative(
+  native: PopoverOptions["native"],
+): { mode: "auto" | "manual"; autofocus: boolean; returnFocusTo?: HTMLElement | null } | null {
+  if (!native) return null;
+  if (native === true) return { mode: "auto", autofocus: true };
+  if (native === "auto" || native === "manual") return { mode: native, autofocus: true };
+  return {
+    mode: native.mode ?? "auto",
+    autofocus: native.autofocus ?? true,
+    returnFocusTo: native.returnFocusTo,
+  };
+}
+
+function isFocusableElement(value: unknown): value is HTMLElement {
+  return typeof value === "object" && value !== null && typeof (value as HTMLElement).focus === "function";
+}
+
+function isPopoverOpen(node: HTMLElement): boolean {
+  if (typeof node.matches !== "function") return false;
+  try {
+    return node.matches(":popover-open");
+  } catch {
+    return false;
+  }
+}
+
 export function popover(node: HTMLElement, options: PopoverOptions = {}) {
   if (typeof window === "undefined") {
     // SSR / bare Node: nothing to measure and no window to listen on.
@@ -199,8 +251,50 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
 
   let config = options;
   const active = new Map<ListenerKind, () => void>();
+  let destroyed = false;
+  let dismissedByOutside = false;
+  let triggerPointerDown = false;
+  let suppressCloseToggleUntil = 0;
 
-  const fire = (reason: DismissReason) => config.onDismiss?.(reason);
+  const fire = (reason: DismissReason) => {
+    if (reason !== "escape") dismissedByOutside = true;
+    config.onDismiss?.(reason);
+  };
+
+  const returnTarget = (): HTMLElement | null | undefined => {
+    const native = resolveNative(config.native);
+    if (native?.returnFocusTo !== undefined) return native.returnFocusTo;
+    return config.anchor?.kind === "element" ? config.anchor.element : null;
+  };
+
+  const placeInitialFocus = () => {
+    const native = resolveNative(config.native);
+    if (!native?.autofocus) return;
+    const activeEl = typeof document === "undefined" ? null : (document.activeElement as unknown);
+    if (isNodeLike(activeEl) && node.contains(activeEl)) return;
+
+    const autoTarget =
+      typeof node.querySelector === "function" ? node.querySelector("[autofocus]") : null;
+    if (isFocusableElement(autoTarget)) {
+      autoTarget.focus();
+      return;
+    }
+
+    if (typeof node.querySelectorAll === "function") {
+      const first = enumerateFocusables(node).find(isFocusableElement);
+      if (first) {
+        first.focus();
+        return;
+      }
+    }
+
+    if (isFocusableElement(node)) {
+      if (typeof node.hasAttribute === "function" && !node.hasAttribute("tabindex")) {
+        node.setAttribute?.("tabindex", "-1");
+      }
+      node.focus();
+    }
+  };
 
   /**
    * A text field inside the panel has focus. Scroll and resize are passive:
@@ -229,7 +323,43 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
   };
 
   const onPointer = (event: Event) => {
-    if (!isInside(event.target)) fire("pointer");
+    if (isInside(event.target)) {
+      // A pointerdown on the trigger (inside the selector, outside the popover
+      // node) will cause native `popover="auto"` light-dismiss on pointerup
+      // right before the trigger's `click` handler toggles `open`. Mark it so
+      // the resulting `toggle` close does not close `open` early and cause the
+      // trigger's `click` to immediately reopen it.
+      if (resolveNative(config.native)?.mode === "auto" && !(isNodeLike(event.target) && node.contains(event.target))) {
+        triggerPointerDown = true;
+      }
+      return;
+    }
+    triggerPointerDown = false;
+    fire("pointer");
+  };
+
+  const onTriggerPointerUp = (event: Event) => {
+    if (!triggerPointerDown) return;
+    triggerPointerDown = false;
+    if (isInside(event.target) && !(isNodeLike(event.target) && node.contains(event.target))) {
+      suppressCloseToggleUntil = Date.now() + 60;
+    }
+  };
+
+  const onToggle = (event: Event) => {
+    const newState = (event as { newState?: string }).newState;
+    if (newState === "open") {
+      place();
+      placeInitialFocus();
+      return;
+    }
+    if (newState === "closed" && !destroyed) {
+      if (suppressCloseToggleUntil > 0 && Date.now() <= suppressCloseToggleUntil) {
+        suppressCloseToggleUntil = 0;
+        return;
+      }
+      fire("pointer");
+    }
   };
 
   const onContext = (event: Event) => {
@@ -354,6 +484,38 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
     }
   };
 
+  const nativeCfg = resolveNative(config.native);
+  let hasToggleListener = false;
+  let hasPointerUpListener = false;
+
+  if (nativeCfg) {
+    if (typeof node.getAttribute === "function" && typeof node.setAttribute === "function") {
+      if (node.getAttribute("popover") !== nativeCfg.mode) {
+        node.setAttribute("popover", nativeCfg.mode);
+      }
+    } else if (typeof node.setAttribute === "function") {
+      node.setAttribute("popover", nativeCfg.mode);
+    }
+    if (typeof node.addEventListener === "function") {
+      node.addEventListener("toggle", onToggle);
+      hasToggleListener = true;
+    }
+    if (nativeCfg.mode === "auto") {
+      window.addEventListener("pointerup", onTriggerPointerUp, true);
+      hasPointerUpListener = true;
+    }
+    if (typeof node.showPopover === "function") {
+      try {
+        if (!isPopoverOpen(node)) node.showPopover();
+      } catch {
+        // Ignore InvalidStateError if already open or disconnected in tests.
+      }
+    } else {
+      // Fallback for engines without the Popover API: still move initial focus.
+      placeInitialFocus();
+    }
+  }
+
   syncListeners();
   place();
 
@@ -392,14 +554,40 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
       schedulePlace();
     },
     destroy() {
+      destroyed = true;
+      suppressCloseToggleUntil = 0;
       if (rafId && typeof window.cancelAnimationFrame === "function") {
         window.cancelAnimationFrame(rafId);
         rafId = 0;
       }
       resizeObserver?.disconnect();
       resizeObserver = null;
+      if (hasToggleListener && typeof node.removeEventListener === "function") {
+        node.removeEventListener("toggle", onToggle);
+      }
+      if (hasPointerUpListener) {
+        window.removeEventListener("pointerup", onTriggerPointerUp, true);
+      }
       for (const remove of active.values()) remove();
       active.clear();
+
+      const nativeOnDestroy = resolveNative(config.native);
+      if (nativeOnDestroy) {
+        const activeEl = typeof document === "undefined" ? null : (document.activeElement as unknown);
+        const focusWasInside = isNodeLike(activeEl) && node.contains(activeEl);
+        if (typeof node.hidePopover === "function") {
+          try {
+            if (typeof node.matches !== "function" || isPopoverOpen(node)) {
+              node.hidePopover();
+            }
+          } catch {
+            // Ignore InvalidStateError if already hidden or disconnected.
+          }
+        }
+        if (focusWasInside && !dismissedByOutside) {
+          restoreFocusTo(returnTarget());
+        }
+      }
     },
   };
 }

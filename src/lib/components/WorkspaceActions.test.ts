@@ -172,7 +172,9 @@ describe("a fetch-all sweep", () => {
     expect(fetch).not.toContain("max-[1099px]:sr-only");
   });
 
-  it("keeps the panel on the menu layer", () => {
-    expect(source).toContain('style="z-index: {LAYERS.MENU}"');
+  it("promotes the panel to the browser top layer via the native popover API", () => {
+    expect(source).toContain('popover="auto"');
+    expect(source).toContain("gp-popover");
+    expect(source).not.toContain("use:portal");
   });
 });

@@ -71,6 +71,14 @@ describe("every popover the action places leaves with the shared exit", () => {
     "lib/components/TaskBoard.svelte": { tag: /out:fly/, why: "the scope rail overlay flies out" },
   };
 
+  /**
+   * Native HTML Popover API dialogs render in the browser top layer without
+   * `use:portal` and leave via CSS `@starting-style` + `allow-discrete`
+   * (`.gp-popover[popover]` in `src/app.css`) instead of Svelte's `out:popoverExit`.
+   */
+  const isNativePopoverTag = (tag: string) =>
+    /\bpopover="(auto|manual)"/.test(tag) && /\bgp-popover\b/.test(tag);
+
   const found = svelteFiles(SRC).flatMap((file) => {
     const rel = relative(SRC, file).replaceAll("\\", "/");
     return popoverTags(readFileSync(file, "utf8")).map((tag) => ({ rel, tag }));
@@ -80,19 +88,40 @@ describe("every popover the action places leaves with the shared exit", () => {
     expect(found.length).toBeGreaterThanOrEqual(25);
   });
 
-  it("has out:popoverExit on each one, or names the exit it has instead", () => {
+  it("has out:popoverExit, native CSS gp-popover exit, or a listed OWN_EXIT on each one", () => {
     const missing = found
-      .filter(({ rel, tag }) => !/\bout:popoverExit\b/.test(tag) && !OWN_EXIT[rel]?.tag.test(tag))
+      .filter(
+        ({ rel, tag }) =>
+          !/\bout:popoverExit\b/.test(tag) && !isNativePopoverTag(tag) && !OWN_EXIT[rel]?.tag.test(tag),
+      )
       .map(({ rel, tag }) => `${rel}: ${tag.slice(0, 120).replace(/\s+/g, " ")}`);
     expect(missing).toEqual([]);
   });
 
-  it("lets only the listed elements keep their own exit, and the shared one covers the rest", () => {
+  it("lets only the listed elements keep their own exit, and covers the rest with out:popoverExit or native gp-popover", () => {
     for (const { rel, tag } of found) {
-      if (OWN_EXIT[rel]?.tag.test(tag)) expect(tag, `${rel}: ${OWN_EXIT[rel].why}`).not.toMatch(/\bout:popoverExit\b/);
+      if (OWN_EXIT[rel]?.tag.test(tag)) {
+        expect(tag, `${rel}: ${OWN_EXIT[rel].why}`).not.toMatch(/\bout:popoverExit\b/);
+      }
+      if (isNativePopoverTag(tag)) {
+        expect(tag, `${rel}: native top-layer popover uses CSS exit, not out:popoverExit`).not.toMatch(/\bout:popoverExit\b/);
+        expect(tag, `${rel}: native top-layer popover must not portal to body`).not.toMatch(/\buse:portal\b/);
+      }
     }
-    const shared = found.filter(({ tag }) => /\bout:popoverExit\b/.test(tag));
-    expect(shared.length).toBeGreaterThanOrEqual(22);
+    const nativePopovers = found.filter(({ tag }) => isNativePopoverTag(tag));
+    const jsExitPopovers = found.filter(({ tag }) => /\bout:popoverExit\b/.test(tag));
+    expect(nativePopovers.length).toBeGreaterThanOrEqual(9);
+    expect(nativePopovers.length + jsExitPopovers.length).toBeGreaterThanOrEqual(22);
+  });
+
+  it("defines the native CSS exit contract with @starting-style, allow-discrete, and reduced motion in app.css", () => {
+    const css = readFileSync(join(SRC, "app.css"), "utf8");
+    expect(css).toMatch(/\.gp-popover\[popover\]\s*\{[\s\S]*?transition-behavior:\s*allow-discrete/);
+    expect(css).toMatch(/\.gp-popover\[popover\]\s*\{[\s\S]*?transition-duration:\s*calc\(var\(--gp-dur-fast\)\s*\/\s*2\)/);
+    expect(css).toMatch(/\.gp-popover\[popover\]:popover-open\s*\{/);
+    expect(css).toMatch(/@starting-style\s*\{\s*\.gp-popover\[popover\]:popover-open\s*\{/);
+    expect(css).toMatch(/@media\s*\(prefers-reduced-motion:\s*reduce\)[\s\S]*?\.gp-popover\[popover\]/);
+    expect(css).toMatch(/html\[data-motion="reduced"\][\s\S]*?\.gp-popover\[popover\]/);
   });
 
   it("is the repository strip's exit too: RepoTabBar no longer keeps its own popupExit", () => {

@@ -59,10 +59,7 @@
   import { toastStore } from "../../stores/toastStore";
   import { runningAgents, terminalSessions } from "../../terminal/sessionRegistry";
   import { displayName, isCaseInsensitiveFs, sameRepo } from "../../repos/paths";
-  import { portal } from "../../dom/portal";
-  import { LAYERS } from "../../ui/layers";
-  import { popupEnter } from "../../ui/headerMotion";
-  import { popover, popoverExit, restoreFocusTo, type PopoverOptions } from "../../ui/popover";
+  import { popover, restoreFocusTo, type PopoverOptions } from "../../ui/popover";
   import { shortcutTextLabel } from "../../ui/platformCopy";
   import { hostPlatform } from "../../stores/platformStore";
   import Checkbox from "../Checkbox.svelte";
@@ -171,6 +168,7 @@
   function popoverConfig(kind: Exclude<ToolbarPopover, null>, anchorEl: HTMLElement | undefined): PopoverOptions {
     return {
       anchor: { kind: "element", element: anchorEl, gap: 6, align: "start" },
+      native: "auto",
       inset: 8,
       dismiss: {
         inside: `[data-mavi-start-pop="${uid}-${kind}"]`,
@@ -849,13 +847,10 @@
 
           {#if openPopover === "agent"}
             <div
-              use:portal={"body"}
+              popover="auto"
               use:popover={popoverConfig("agent", agentTriggerEl)}
-              in:popupEnter
-              out:popoverExit
               data-mavi-start-pop={`${uid}-agent`}
-              class="mavi-start-popover fixed gp-menu w-72"
-              style:z-index={LAYERS.MENU}
+              class="mavi-start-popover fixed gp-menu gp-popover w-72"
               role="dialog"
               aria-label="Agent and model"
             >
@@ -909,6 +904,7 @@
                       agentChosen = true;
                       model = "";
                       openPopover = null;
+                      restoreFocusTo(agentTriggerEl);
                     }}
                   >
                     <span class="text-xs text-textPrimary">Default</span>
@@ -935,6 +931,7 @@
                         agentChosen = true;
                         model = opt.model ?? "";
                         openPopover = null;
+                        restoreFocusTo(agentTriggerEl);
                       }}
                     >
                       <span class="min-w-0 flex-1 truncate text-xs font-mono text-textPrimary">{opt.label}</span>
@@ -999,13 +996,10 @@
 
           {#if openPopover === "target"}
             <div
-              use:portal={"body"}
+              popover="auto"
               use:popover={popoverConfig("target", targetTriggerEl)}
-              in:popupEnter
-              out:popoverExit
               data-mavi-start-pop={`${uid}-target`}
-              class="mavi-start-popover fixed gp-menu w-80"
-              style:z-index={LAYERS.MENU}
+              class="mavi-start-popover fixed gp-menu gp-popover w-80"
               role="dialog"
               aria-label="Where the agent runs"
             >

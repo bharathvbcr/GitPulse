@@ -5,9 +5,7 @@
   import { interfaceStore } from "../stores/interfaceStore";
   import { repoScope } from "../repos/repoScope.svelte";
   import LanguageLogo from "./LanguageLogo.svelte";
-  import { portal } from "../dom/portal";
-  import { LAYERS } from "../ui/layers";
-  import { popover, popoverExit } from "../ui/popover";
+  import { popover, restoreFocusTo, type PopoverOptions } from "../ui/popover";
   import { locMetric } from "../metrics/repoMetrics";
   import type { MetricSnapshot } from "../metrics/freshness";
   import {
@@ -145,15 +143,19 @@
    * grows — and, unlike the raw `bottom:` this used to carry, it cannot grow
    * off the top of the window and put the head of the list out of reach.
    */
-  const dismissal = $derived({
-    anchor: { kind: "element" as const, element: triggerEl, gap: 6, place: "above" as const },
+  const dismissal: PopoverOptions = $derived({
+    anchor: { kind: "element", element: triggerEl, gap: 6, place: "above" },
+    native: "auto",
     revision: mix.stats.length,
     dismiss: {
       inside: "[data-language-panel], [data-language-trigger]",
       resize: true,
-      escape: "bubble" as const,
+      escape: "bubble",
     },
-    onDismiss: close,
+    onDismiss: (reason) => {
+      close();
+      if (reason === "escape") restoreFocusTo(triggerEl);
+    },
   });
 </script>
 
@@ -204,13 +206,12 @@
 
 {#if open}
   <div
-    use:portal={"body"}
-    use:popover={dismissal} out:popoverExit
+    popover="auto"
+    use:popover={dismissal}
     data-language-panel
     role="dialog"
     aria-label="Language breakdown"
-    class="fixed w-72 gp-menu gp-pop p-3 text-xs text-textPrimary"
-    style="z-index: {LAYERS.MENU}"
+    class="fixed w-72 gp-menu gp-popover p-3 text-xs text-textPrimary"
   >
     <!-- Mode selector: two options for code percentage -->
     <div

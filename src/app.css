@@ -2617,6 +2617,42 @@ html[data-fullscreen] .gp-traffic-inset {
   pointer-events: none;
 }
 
+/*
+ * Native HTML Popover API dialog panels (`popover="auto"` / `popover="manual"`).
+ *
+ * Placed in `@layer components` so Tailwind utilities (`right-3`, `top-20`)
+ * and inline `left`/`top` from `clampMenuPosition` win over the UA popover
+ * `inset: 0; margin: auto` reset. Entrance plays at `--gp-dur-fast` over the
+ * spatial spring via `@starting-style`; exit plays at half of fast (70 ms,
+ * matching `EXIT_MS.fast`) with `allow-discrete` on `overlay` and `display`.
+ */
+@layer components {
+  .gp-popover[popover] {
+    margin: 0;
+    inset: auto;
+    opacity: 0;
+    transform: translate3d(0, -4px, 0) scale(0.985);
+    transition-property: opacity, transform, overlay, display;
+    transition-duration: calc(var(--gp-dur-fast) / 2);
+    transition-timing-function: var(--gp-ease-exit);
+    transition-behavior: allow-discrete;
+  }
+
+  .gp-popover[popover]:popover-open {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+    transition-duration: var(--gp-dur-fast);
+    transition-timing-function: var(--gp-ease-spatial);
+  }
+
+  @starting-style {
+    .gp-popover[popover]:popover-open {
+      opacity: 0;
+      transform: translate3d(0, -4px, 0) scale(0.985);
+    }
+  }
+}
+
 @media (prefers-reduced-motion: no-preference) {
   html:not([data-motion="reduced"]) .gp-view {
     animation: gp-view-in var(--gp-dur-base) var(--gp-ease-effect) both;
@@ -2658,7 +2694,7 @@ html[data-fullscreen] .gp-traffic-inset {
     animation: none !important;
   }
 
-  html :is(.transition-colors, .transition-all, .transition, [class*="transition-["], .gp-btn, .gp-btn-primary, .gp-btn-danger, .gp-icon-btn, .gp-chip, .gp-row, .gp-menu-item, .gp-seg-btn, .gp-field, .gp-field-multi, .gp-check, .gp-view-flyout-item, .gp-focus-flash, .gp-block-chip__actions, .anchor, .gp-md-copy, .gp-scroll-cue-btn) {
+  html :is(.transition-colors, .transition-all, .transition, [class*="transition-["], .gp-btn, .gp-btn-primary, .gp-btn-danger, .gp-icon-btn, .gp-chip, .gp-row, .gp-menu-item, .gp-seg-btn, .gp-field, .gp-field-multi, .gp-check, .gp-view-flyout-item, .gp-focus-flash, .gp-block-chip__actions, .anchor, .gp-popover[popover], .gp-md-copy, .gp-scroll-cue-btn) {
     transition: none !important;
   }
 
@@ -2671,7 +2707,7 @@ html[data-motion="reduced"] :is(.gp-view, .gp-overlay, .gp-pop, .gp-dock-motion,
   animation: none !important;
 }
 
-html[data-motion="reduced"] :is(.transition-colors, .transition-all, .transition, [class*="transition-["], .gp-btn, .gp-btn-primary, .gp-btn-danger, .gp-icon-btn, .gp-chip, .gp-row, .gp-menu-item, .gp-seg-btn, .gp-field, .gp-field-multi, .gp-check, .gp-view-flyout-item, .gp-focus-flash, .gp-block-chip__actions, .anchor, .gp-md-copy, .gp-scroll-cue-btn) {
+html[data-motion="reduced"] :is(.transition-colors, .transition-all, .transition, [class*="transition-["], .gp-btn, .gp-btn-primary, .gp-btn-danger, .gp-icon-btn, .gp-chip, .gp-row, .gp-menu-item, .gp-seg-btn, .gp-field, .gp-field-multi, .gp-check, .gp-view-flyout-item, .gp-focus-flash, .gp-block-chip__actions, .anchor, .gp-popover[popover], .gp-md-copy, .gp-scroll-cue-btn) {
   transition: none !important;
 }
 
