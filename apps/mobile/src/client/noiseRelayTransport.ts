@@ -7,6 +7,21 @@ import type {
   ControlPlaneTransport,
   EncryptedTunnelSocket,
 } from "./ControlPlaneClient";
+import {
+  CERT_EXPIRED_CLOSE_CODE,
+  CERT_EXPIRED_CLOSE_REASON,
+  checkPairedHostCertExpiry,
+  isCertificateExpiredError,
+  parseCertExpiresAt,
+} from "./certExpiry";
+
+export {
+  CERT_EXPIRED_CLOSE_CODE,
+  CERT_EXPIRED_CLOSE_REASON,
+  checkPairedHostCertExpiry,
+  isCertificateExpiredError,
+  parseCertExpiresAt,
+};
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 
@@ -420,6 +435,18 @@ export function createNoiseRelayTransport(
           return;
         }
 
+        const preConnectExpiry = checkPairedHostCertExpiry(pairedHost, now());
+        if (preConnectExpiry.status === "expired") {
+          failClosedClose(
+            CERT_EXPIRED_CLOSE_CODE,
+            CERT_EXPIRED_CLOSE_REASON,
+            new Error(
+              `Fail-closed: ${preConnectExpiry.target === "host" ? "Host" : "Device"} certificate expired at ${preConnectExpiry.expiresAt}.`,
+            ),
+          );
+          return;
+        }
+
         let requestUri: string;
         let fullUrl: string;
         try {
@@ -472,6 +499,18 @@ export function createNoiseRelayTransport(
               );
             }
 
+            const activeExpiry = checkPairedHostCertExpiry(activeHost, now());
+            if (activeExpiry.status === "expired") {
+              failClosedClose(
+                CERT_EXPIRED_CLOSE_CODE,
+                CERT_EXPIRED_CLOSE_REASON,
+                new Error(
+                  `Fail-closed: ${activeExpiry.target === "host" ? "Host" : "Device"} certificate expired at ${activeExpiry.expiresAt}.`,
+                ),
+              );
+              return;
+            }
+
             const hostEpoch = options.getHostEpoch();
             const streamId = `${activeHost.hostId}:${hostEpoch}`;
             const init = await crypto.tunnelInitiatorNew({
@@ -504,6 +543,10 @@ export function createNoiseRelayTransport(
           };
 
           void setupTunnel().catch((err) => {
+            if (isCertificateExpiredError(err)) {
+              failClosedClose(CERT_EXPIRED_CLOSE_CODE, CERT_EXPIRED_CLOSE_REASON, err);
+              return;
+            }
             failClosedClose(1011, "noise_ik_handshake_failed", err);
           });
         };

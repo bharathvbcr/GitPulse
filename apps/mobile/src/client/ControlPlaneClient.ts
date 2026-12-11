@@ -20,17 +20,22 @@ import {
   type SteeringPreviewReq,
   type SteeringPreviewResp,
 } from "../protocol/types";
-import { assertSecureRelayUrl } from "./noiseRelayTransport";
+import {
+  assertSecureRelayUrl,
+  CERT_EXPIRED_CLOSE_REASON,
+} from "./noiseRelayTransport";
 
 export { RECONNECT_MIN_MS, RECONNECT_MAX_MS };
 export const RELAY_CLOSE_REVOKED_OR_DOWNGRADED = WS_CLOSE_REVOKED;
+export const RELAY_CLOSE_CERT_EXPIRED_REASON = CERT_EXPIRED_CLOSE_REASON;
 
 export type ConnectionState =
   | "disconnected"
   | "connecting"
   | "handshaking"
   | "connected"
-  | "revoked";
+  | "revoked"
+  | "cert_expired";
 
 export interface ControlPlaneState {
   readonly connectionState: ConnectionState;
@@ -208,7 +213,11 @@ export class ControlPlaneClient {
 
     socket.onopen = () => {
       this.reconnectAttempt = 0;
-      this.setState({ connectionState: "connected" });
+      const nextBanners = this.state.banners.filter((b) => b.kind !== "cert_expired");
+      this.setState({
+        connectionState: "connected",
+        ...(nextBanners.length !== this.state.banners.length ? { banners: nextBanners } : {}),
+      });
       // Opus R6: Host is source of truth; request full inbox_snapshot on connect/reconnect.
       this.requestInboxSnapshot();
     };
@@ -223,6 +232,10 @@ export class ControlPlaneClient {
         this.handleRevocationOrDowngrade(
           event.reason || "Device revoked or remote_control entitlement downgraded (close 4003).",
         );
+        return;
+      }
+      if (event.reason === RELAY_CLOSE_CERT_EXPIRED_REASON) {
+        this.handleCertExpired();
         return;
       }
       this.setState({ connectionState: "disconnected", resyncing: false });
@@ -241,7 +254,10 @@ export class ControlPlaneClient {
     this.clearReconnectTimer();
     this.tunnel?.close(1000, "client_disconnect");
     this.tunnel = null;
-    if (this.state.connectionState !== "revoked") {
+    if (
+      this.state.connectionState !== "revoked" &&
+      this.state.connectionState !== "cert_expired"
+    ) {
       this.setState({ connectionState: "disconnected", resyncing: false });
     }
   }
@@ -410,7 +426,7 @@ export class ControlPlaneClient {
 
   dismissBanner(bannerId: string): void {
     this.setState({
-      banners: this.state.banners.filter((b) => b.id !== bannerId),
+      banners: this.state.banners.filter((b) => b.id !== bannerId || b.kind === "cert_expired"),
     });
   }
 
@@ -590,6 +606,26 @@ export class ControlPlaneClient {
     if (parsed && typeof parsed === "object" && "type" in parsed) {
       this.applyEvent(parsed as ControlPlaneEvent);
     }
+  }
+
+  private handleCertExpired(): void {
+    this.clearReconnectTimer();
+    this.tunnel = null;
+    const filteredBanners = this.state.banners.filter((b) => b.kind !== "cert_expired");
+    this.setState({
+      connectionState: "cert_expired",
+      resyncing: false,
+      openTickets: [],
+      ptyGrants: {},
+      banners: filteredBanners,
+    });
+    this.pushBanner({
+      severity: "error",
+      kind: "cert_expired",
+      title: "Device Certificate Expired",
+      message:
+        "This phone's 30-day certificate expired. Automatic reconnect has been paused to save battery. Scan a fresh QR code on your desktop to restore remote control.",
+    });
   }
 
   private handleRevocationOrDowngrade(reason: string): void {

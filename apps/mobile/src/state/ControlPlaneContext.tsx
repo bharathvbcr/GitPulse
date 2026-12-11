@@ -10,10 +10,16 @@ import {
   type ControlPlaneState,
 } from "../client/ControlPlaneClient";
 import {
+  buildCertExpiryWarning,
+  type CertExpiryWarning,
+} from "../client/certExpiry";
+import {
   assertSecureRelayUrl,
   createNoiseRelayTransport,
   type PairedRelayHost,
 } from "../client/noiseRelayTransport";
+
+export type { CertExpiryWarning };
 import {
   type ApprovalTicket,
   type SessionSnapshot,
@@ -54,6 +60,8 @@ export interface ControlPlaneContextValue {
   ) => void;
   readonly revokeDevice: (deviceId: string) => Promise<void>;
   readonly dismissBanner: (bannerId: string) => void;
+  readonly certExpiryWarning: CertExpiryWarning | null;
+  readonly dismissCertExpiryWarning: () => void;
   readonly resyncNow: () => void;
 }
 
@@ -99,6 +107,22 @@ export function ControlPlaneProvider({
   );
 
   const [state, setState] = useState<ControlPlaneState>(() => client.getState());
+  const [dismissedWarningKey, setDismissedWarningKey] = useState<string | null>(null);
+
+  const rawCertExpiryWarning = useMemo(
+    () =>
+      state.connectionState === "cert_expired" ? null : buildCertExpiryWarning(pairedHost),
+    [pairedHost, state.connectionState],
+  );
+
+  const activeWarningKey = rawCertExpiryWarning
+    ? `${pairedHost?.hostId ?? ""}:${rawCertExpiryWarning.target}:${rawCertExpiryWarning.expiresAt}`
+    : null;
+
+  const certExpiryWarning =
+    rawCertExpiryWarning && dismissedWarningKey !== activeWarningKey
+      ? rawCertExpiryWarning
+      : null;
 
   useEffect(() => {
     hostEpochRef.current = client.getState().hostEpoch;
@@ -246,9 +270,15 @@ export function ControlPlaneProvider({
         client.sendPtyInput(sessionKey, dataB64, biometricAttestedAtMs),
       revokeDevice: (deviceId) => client.revokeDevice(deviceId),
       dismissBanner: (bannerId) => client.dismissBanner(bannerId),
+      certExpiryWarning,
+      dismissCertExpiryWarning: () => {
+        if (activeWarningKey) {
+          setDismissedWarningKey(activeWarningKey);
+        }
+      },
       resyncNow: () => client.requestInboxSnapshot(),
     }),
-    [state, deviceKeys, client],
+    [state, deviceKeys, client, certExpiryWarning, activeWarningKey],
   );
 
   return <ControlPlaneContext.Provider value={value}>{children}</ControlPlaneContext.Provider>;
