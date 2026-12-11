@@ -4,7 +4,10 @@ const { invoke } = vi.hoisted(() => ({
   invoke: vi.fn().mockResolvedValue({}),
 }));
 
-vi.mock("../ipc/invoke", () => ({ invoke }));
+vi.mock("../ipc/invoke", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../ipc/invoke")>();
+  return { ...actual, invoke };
+});
 
 import {
   diffTurnCheckpoint,
@@ -136,12 +139,21 @@ describe("turnCheckpoints validation and error helpers", () => {
     expect(validateForkBranchName("branch.lock")).not.toBeNull();
   });
 
-  it("detects dirty working tree restore refusals", () => {
+  it("detects dirty working tree restore refusals by typed IpcErrorKind", () => {
     expect(
-      isDirtyWorkingTreeError("working tree has uncommitted changes; pass force=true to overwrite them"),
+      isDirtyWorkingTreeError({
+        kind: "dirty_working_tree",
+        message: "working tree has uncommitted changes; pass force=true to overwrite them",
+      }),
     ).toBe(true);
-    expect(isDirtyWorkingTreeError(new Error("working tree became dirty before restore"))).toBe(true);
-    expect(isDirtyWorkingTreeError("checkpoint ref does not exist")).toBe(false);
+    expect(
+      isDirtyWorkingTreeError({
+        kind: "unclassified",
+        message: "working tree has uncommitted changes; pass force=true to overwrite them",
+      }),
+    ).toBe(false);
+    expect(isDirtyWorkingTreeError("working tree has uncommitted changes")).toBe(false);
+    expect(isDirtyWorkingTreeError(new Error("checkpoint ref does not exist"))).toBe(false);
   });
 });
 

@@ -326,21 +326,21 @@
     };
   });
 
+  function handleSelectedKeyDown(event: KeyboardEvent) {
+    if (event.key !== "Escape") return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (activeAction !== null) {
+      activeAction = null;
+    } else {
+      backToList();
+    }
+  }
+
   $effect(() => {
     if (!selected) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        if (activeAction !== null) {
-          activeAction = null;
-        } else {
-          backToList();
-        }
-      }
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
+    window.addEventListener("keydown", handleSelectedKeyDown, true);
+    return () => window.removeEventListener("keydown", handleSelectedKeyDown, true);
   });
 </script>
 
@@ -440,7 +440,7 @@
           <div class="font-medium text-textPrimary">Rewind working tree to this turn?</div>
           <p class="text-textMuted leading-snug">
             Restores tracked files and index while staying on your current branch. A safety snapshot is
-            automatically saved under <code class="font-mono">refs/gitpulse/ops/*</code> so you can undo this
+            automatically saved under <code class="font-mono">refs/gitpulse/ops/</code> so you can undo this
             restore.
           </p>
 
@@ -535,7 +535,7 @@
               type="text"
               placeholder="fork/turn-branch"
               disabled={forkBusy}
-              class="w-full min-w-0 rounded border border-border bg-background px-2 py-1 font-mono text-micro text-text outline-none focus:border-accent"
+              class="gp-field w-full min-w-0 font-mono text-micro"
             />
             {#if forkBranchValidation}
               <div class="text-danger">{forkBranchValidation}</div>
@@ -553,7 +553,7 @@
                 type="text"
                 placeholder="Defaults to sibling directory"
                 disabled={forkBusy}
-                class="w-full min-w-0 rounded border border-border bg-background px-2 py-1 font-mono text-micro text-text outline-none focus:border-accent"
+                class="gp-field w-full min-w-0 font-mono text-micro"
               />
             </div>
           {/if}

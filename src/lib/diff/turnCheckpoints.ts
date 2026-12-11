@@ -1,7 +1,7 @@
 /**
  * IPC helpers and pure formatters for `refs/gitpulse/turns/` checkpoint browsing.
  */
-import { invoke } from "../ipc/invoke";
+import { invoke, ipcErrorKind } from "../ipc/invoke";
 
 /** Mirrors `Omissions` in src-tauri/src/engine/turn_checkpoint.rs: what a checkpoint left out. */
 export interface Omissions {
@@ -168,15 +168,12 @@ export function validateForkBranchName(raw: string): string | null {
 /**
  * Returns true when an error from `cmd_restore_turn_checkpoint` indicates the
  * working tree has uncommitted changes and requires `force: true` to overwrite.
+ *
+ * Reads the typed `dirty_working_tree` kind attached by `restore_turn_checkpoint_typed`
+ * rather than matching error message text.
  */
 export function isDirtyWorkingTreeError(err: unknown): boolean {
-  const text =
-    typeof err === "string"
-      ? err
-      : err && typeof err === "object" && "message" in err && typeof err.message === "string"
-        ? err.message
-        : String(err ?? "");
-  return /uncommitted changes|became dirty|pass force=true/i.test(text);
+  return ipcErrorKind(err) === "dirty_working_tree";
 }
 
 export function totalOmittedFiles(omissions: Omissions): number {

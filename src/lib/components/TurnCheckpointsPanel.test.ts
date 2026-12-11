@@ -28,7 +28,7 @@ describe("TurnCheckpointsPanel", () => {
   it("uses Toggle and Checkbox components and exposes Rewind and Fork actions", () => {
     expect(source).toContain('import Toggle from "./Toggle.svelte"');
     expect(source).toContain('import Checkbox from "./Checkbox.svelte"');
-    expect(source).toContain("refs/gitpulse/ops/*");
+    expect(source).toContain("refs/gitpulse/ops/");
     expect(source).toContain("Overwrite uncommitted changes");
     expect(source).toContain("Fork instead");
     expect(source).toContain("New branch");
