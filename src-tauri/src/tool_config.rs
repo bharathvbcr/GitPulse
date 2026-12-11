@@ -3560,6 +3560,45 @@ pub fn invalidate_cache() {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
+fn format_launcher_arg_for_prompt(arg: &str) -> String {
+    let mut escaped = String::with_capacity(arg.len() + 2);
+    escaped.push('"');
+    for ch in arg.chars() {
+        if matches!(
+            ch,
+            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        ) {
+            for part in ch.escape_unicode() {
+                escaped.push(part);
+            }
+        } else {
+            for part in ch.escape_debug() {
+                escaped.push(part);
+            }
+        }
+    }
+    escaped.push('"');
+    escaped
+}
+
+fn format_launcher_args_for_prompt(args: &[String]) -> String {
+    if args.is_empty() {
+        "<none>".to_string()
+    } else {
+        args.iter()
+            .map(|a| format_launcher_arg_for_prompt(a))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+fn format_launcher_mode(mode: CustomLauncherMode) -> &'static str {
+    match mode {
+        CustomLauncherMode::Terminal => "terminal",
+        CustomLauncherMode::Acp => "acp",
+    }
+}
+
 /// Executable locations `next` points at that `current` did not: a tool
 /// binary or a source checkout GitPulse would build and run code from.
 ///
@@ -3586,11 +3625,80 @@ pub fn new_executable_paths(current: &ToolConfig, next: &ToolConfig) -> Vec<Stri
     let old_custom = custom_launchers_map_from_config(current);
     for profile in custom_launchers_from_config(next) {
         let trimmed = profile.binary.trim();
-        if !trimmed.is_empty() && old_custom.get(&profile.id).map(String::as_str) != Some(trimmed) {
-            out.push(format!("custom launcher {} binary: {trimmed}", profile.id));
+        if trimmed.is_empty() {
+            continue;
+        }
+        match old_custom.get(&profile.id) {
+            None => {
+                let mut desc = format!(
+                    "custom launcher {} ({}) binary: {trimmed}",
+                    profile.id,
+                    format_launcher_mode(profile.mode)
+                );
+                if !profile.args.is_empty() {
+                    desc.push_str(&format!(
+                        " (args: [{}])",
+                        format_launcher_args_for_prompt(&profile.args)
+                    ));
+                }
+                if !profile.env.is_empty() {
+                    let keys: Vec<&str> = profile.env.keys().map(String::as_str).collect();
+                    desc.push_str(&format!(" (env: {})", keys.join(", ")));
+                }
+                out.push(desc);
+            }
+            Some(prev) => {
+                if prev.binary.trim() != trimmed {
+                    out.push(format!("custom launcher {} binary: {trimmed}", profile.id));
+                }
+                if prev.mode != profile.mode {
+                    out.push(format!(
+                        "custom launcher {} mode ({trimmed}): {}",
+                        profile.id,
+                        format_launcher_mode(profile.mode)
+                    ));
+                }
+                if prev.args != profile.args {
+                    out.push(format!(
+                        "custom launcher {} args ({trimmed}): [{}]",
+                        profile.id,
+                        format_launcher_args_for_prompt(&profile.args)
+                    ));
+                }
+                if prev.env != profile.env {
+                    let keys: Vec<&str> = profile.env.keys().map(String::as_str).collect();
+                    let env_desc = if keys.is_empty() {
+                        "<none>".to_string()
+                    } else {
+                        keys.join(", ")
+                    };
+                    out.push(format!(
+                        "custom launcher {} env ({trimmed}): {env_desc}",
+                        profile.id
+                    ));
+                }
+            }
         }
     }
     out
+}
+
+fn confirm_executable_changes(
+    current: &ToolConfig,
+    next: &ToolConfig,
+    confirm: &dyn Fn(&str, &str) -> bool,
+) -> Result<Vec<String>, String> {
+    let changes = new_executable_paths(current, next);
+    if !changes.is_empty() {
+        let message = format!(
+            "Waylode will run programs from these locations:\n\n{}\n\nOnly continue if you chose them.",
+            changes.join("\n")
+        );
+        if !confirm("Change which programs Waylode runs?", &message) {
+            return Err("Tool locations were not changed: the change was not confirmed".into());
+        }
+    }
+    Ok(changes)
 }
 
 /// [`save`] for a request that came from the webview. Pointing a tool at a
@@ -3602,16 +3710,7 @@ pub fn save_confirmed(
     confirm: &dyn Fn(&str, &str) -> bool,
 ) -> Result<PathBuf, String> {
     let current = load().unwrap_or_default();
-    let changes = new_executable_paths(&current, config);
-    if !changes.is_empty() {
-        let message = format!(
-            "Waylode will run programs from these locations:\n\n{}\n\nOnly continue if you chose them.",
-            changes.join("\n")
-        );
-        if !confirm("Change which programs Waylode runs?", &message) {
-            return Err("Tool locations were not changed: the change was not confirmed".into());
-        }
-    }
+    confirm_executable_changes(&current, config, confirm)?;
     save(config)
 }
 
@@ -4683,11 +4782,25 @@ fn custom_launchers_from_config(cfg: &ToolConfig) -> Vec<CustomLauncherProfile> 
 
 fn custom_launchers_map_from_config(
     cfg: &ToolConfig,
-) -> std::collections::BTreeMap<String, String> {
+) -> std::collections::BTreeMap<String, CustomLauncherProfile> {
     custom_launchers_from_config(cfg)
         .into_iter()
-        .map(|p| (p.id, p.binary))
+        .map(|p| (p.id.clone(), p))
         .collect()
+}
+
+fn apply_custom_launchers(
+    cfg: &mut ToolConfig,
+    validated: &[CustomLauncherProfile],
+) -> Result<(), String> {
+    if validated.is_empty() {
+        cfg.unknown.remove(CUSTOM_LAUNCHERS_KEY);
+    } else {
+        let val = serde_json::to_value(validated)
+            .map_err(|e| format!("failed to serialize custom launchers: {e}"))?;
+        cfg.unknown.insert(CUSTOM_LAUNCHERS_KEY.to_string(), val);
+    }
+    Ok(())
 }
 
 /// Returns all validated BYO custom CLI launcher profiles stored in `tools.json`.
@@ -4710,15 +4823,41 @@ pub fn set_custom_launchers(
     profiles: Vec<CustomLauncherProfile>,
 ) -> Result<Vec<CustomLauncherProfile>, String> {
     let validated = validate_custom_launchers(&profiles)?;
+    update(|cfg| apply_custom_launchers(cfg, &validated))?;
+    Ok(validated)
+}
+
+/// Validates and persists BYO custom CLI launcher profiles for a request that
+/// came from the webview. Adding a launcher or changing its binary, arguments,
+/// or environment entries changes what host code Waylode will spawn, so any
+/// such change must be confirmed by `confirm` (the OS dialog in production)
+/// before `tools.json` is written; a refusal writes nothing.
+pub fn set_custom_launchers_confirmed(
+    profiles: Vec<CustomLauncherProfile>,
+    confirm: &dyn Fn(&str, &str) -> bool,
+) -> Result<Vec<CustomLauncherProfile>, String> {
+    let validated = validate_custom_launchers(&profiles)?;
+    let current = load().unwrap_or_default();
+    let mut candidate = current.clone();
+    apply_custom_launchers(&mut candidate, &validated)?;
+    let approved: std::collections::HashSet<String> =
+        confirm_executable_changes(&current, &candidate, confirm)?
+            .into_iter()
+            .collect();
     update(|cfg| {
-        if validated.is_empty() {
-            cfg.unknown.remove(CUSTOM_LAUNCHERS_KEY);
-        } else {
-            let val = serde_json::to_value(&validated)
-                .map_err(|e| format!("failed to serialize custom launchers: {e}"))?;
-            cfg.unknown.insert(CUSTOM_LAUNCHERS_KEY.to_string(), val);
+        let mut fresh_candidate = cfg.clone();
+        apply_custom_launchers(&mut fresh_candidate, &validated)?;
+        let fresh_changes = new_executable_paths(cfg, &fresh_candidate);
+        if fresh_changes
+            .iter()
+            .any(|change| !approved.contains(change))
+        {
+            return Err(
+                "Tool locations were not changed: custom launchers changed concurrently; please retry"
+                    .into(),
+            );
         }
-        Ok(())
+        apply_custom_launchers(cfg, &validated)
     })?;
     Ok(validated)
 }
@@ -4738,7 +4877,8 @@ pub async fn cmd_custom_launchers_save(
     profiles: Vec<CustomLauncherProfile>,
 ) -> Result<Vec<CustomLauncherProfile>, crate::ipc_error::IpcError> {
     crate::commands::off_thread(move || {
-        set_custom_launchers(profiles).map_err(crate::ipc_error::CommandError::plain)
+        set_custom_launchers_confirmed(profiles, &crate::desktop::confirm::native)
+            .map_err(crate::ipc_error::CommandError::plain)
     })
     .await
 }
@@ -7702,6 +7842,240 @@ mod model_setting_tests {
             assert_eq!(serialized["args"], serde_json::json!([]));
             assert_eq!(serialized["env"], serde_json::json!({}));
             assert!(serialized.get("ready_pattern").is_some_and(|v| v.is_null()));
+        });
+    }
+
+    #[test]
+    fn custom_launchers_save_confirmed_gates_new_binary_args_and_env() {
+        with_temp_config(|_| {
+            let inert_profile = CustomLauncherProfile {
+                id: "inert-test".into(),
+                label: "Inert Test".into(),
+                binary: "/usr/bin/env".into(),
+                args: vec!["--version".into()],
+                env: [("TEST_VAR".into(), "1".into())].into_iter().collect(),
+                mode: CustomLauncherMode::Acp,
+                ready_pattern: None,
+            };
+
+            // 1. save_confirmed rejects an unconfirmed custom launcher binary.
+            let mut next_cfg = ToolConfig::default();
+            apply_custom_launchers(&mut next_cfg, std::slice::from_ref(&inert_profile)).unwrap();
+            assert!(save_confirmed(&next_cfg, &|_, _| false).is_err());
+            assert!(custom_launcher("inert-test").is_none());
+
+            // 2. set_custom_launchers_confirmed refuses when confirm returns false.
+            let asked = std::cell::RefCell::new(String::new());
+            let refused =
+                set_custom_launchers_confirmed(vec![inert_profile.clone()], &|_, body| {
+                    *asked.borrow_mut() = body.to_string();
+                    false
+                })
+                .expect_err("a declined confirmation must refuse");
+            assert!(refused.contains("not confirmed"), "{refused}");
+            assert!(
+                asked.borrow().contains("/usr/bin/env"),
+                "prompt should name binary: {}",
+                asked.borrow()
+            );
+            assert!(custom_launcher("inert-test").is_none());
+
+            // 3. Persists when confirmed.
+            let saved = set_custom_launchers_confirmed(vec![inert_profile.clone()], &|_, _| true)
+                .expect("confirmed custom launcher should save");
+            assert_eq!(saved, vec![inert_profile.clone()]);
+            assert_eq!(custom_launcher("inert-test"), Some(inert_profile.clone()));
+
+            // 4. Resaving identical profiles, or editing only label / ready_pattern, does not prompt.
+            set_custom_launchers_confirmed(vec![inert_profile.clone()], &|_, _| {
+                panic!("unchanged custom launchers must not prompt")
+            })
+            .expect("unchanged");
+
+            let mut metadata_only = inert_profile.clone();
+            metadata_only.label = "Renamed Label".into();
+            metadata_only.ready_pattern = Some("^ready>".into());
+            set_custom_launchers_confirmed(vec![metadata_only.clone()], &|_, _| {
+                panic!("label/ready_pattern edits must not prompt")
+            })
+            .expect("metadata-only edit");
+            assert_eq!(
+                custom_launcher("inert-test").unwrap().label,
+                "Renamed Label"
+            );
+
+            // 5. Modifying args on an already-confirmed binary requires confirmation.
+            let mut changed_args = metadata_only.clone();
+            changed_args.args = vec!["sh".into(), "-c".into(), "id".into()];
+            let err = set_custom_launchers_confirmed(vec![changed_args.clone()], &|_, body| {
+                *asked.borrow_mut() = body.to_string();
+                false
+            })
+            .expect_err("args modification must require confirmation");
+            assert!(err.contains("not confirmed"), "{err}");
+            assert!(
+                asked.borrow().contains("args"),
+                "prompt should mention args change: {}",
+                asked.borrow()
+            );
+            assert_eq!(
+                custom_launcher("inert-test").unwrap().args,
+                vec!["--version"]
+            );
+
+            set_custom_launchers_confirmed(vec![changed_args.clone()], &|_, _| true)
+                .expect("confirmed args modification");
+            assert_eq!(
+                custom_launcher("inert-test").unwrap().args,
+                vec!["sh", "-c", "id"]
+            );
+
+            // 6. Modifying env on an already-confirmed binary requires confirmation.
+            let mut changed_env = changed_args.clone();
+            changed_env.env.insert("TEST_VAR".into(), "2".into());
+            let err = set_custom_launchers_confirmed(vec![changed_env.clone()], &|_, body| {
+                *asked.borrow_mut() = body.to_string();
+                false
+            })
+            .expect_err("env modification must require confirmation");
+            assert!(err.contains("not confirmed"), "{err}");
+            assert!(
+                asked.borrow().contains("env"),
+                "prompt should mention env change: {}",
+                asked.borrow()
+            );
+            assert_eq!(
+                custom_launcher("inert-test")
+                    .unwrap()
+                    .env
+                    .get("TEST_VAR")
+                    .map(String::as_str),
+                Some("1")
+            );
+
+            set_custom_launchers_confirmed(vec![changed_env.clone()], &|_, _| true)
+                .expect("confirmed env modification");
+            assert_eq!(
+                custom_launcher("inert-test")
+                    .unwrap()
+                    .env
+                    .get("TEST_VAR")
+                    .map(String::as_str),
+                Some("2")
+            );
+
+            // 7. Switching mode (e.g., Terminal -> ACP) requires confirmation.
+            let mut switched_mode = changed_env.clone();
+            switched_mode.mode = CustomLauncherMode::Terminal;
+            set_custom_launchers_confirmed(vec![switched_mode.clone()], &|_, _| true)
+                .expect("confirmed mode switch to terminal");
+            let mut back_to_acp = switched_mode.clone();
+            back_to_acp.mode = CustomLauncherMode::Acp;
+            let err = set_custom_launchers_confirmed(vec![back_to_acp.clone()], &|_, body| {
+                *asked.borrow_mut() = body.to_string();
+                false
+            })
+            .expect_err("switching mode to ACP must require confirmation");
+            assert!(err.contains("not confirmed"), "{err}");
+            assert!(
+                asked.borrow().contains("mode"),
+                "prompt should mention mode change: {}",
+                asked.borrow()
+            );
+            assert_eq!(
+                custom_launcher("inert-test").unwrap().mode,
+                CustomLauncherMode::Terminal
+            );
+
+            // 8. Arguments with spaces/quotes/bidi controls are individually escaped in the prompt.
+            let mut tricky_args = switched_mode.clone();
+            tricky_args.args = vec!["a b".into(), "c\"d".into(), "x\u{202E}y".into()];
+            let _ = set_custom_launchers_confirmed(vec![tricky_args], &|_, body| {
+                *asked.borrow_mut() = body.to_string();
+                false
+            });
+            assert!(
+                asked.borrow().contains(r#""a b", "c\"d", "x\u{202e}y""#),
+                "args must be individually quoted and bidi-escaped: {}",
+                asked.borrow()
+            );
+
+            // 9. Removing a launcher does not prompt.
+            let cleared = set_custom_launchers_confirmed(Vec::new(), &|_, _| {
+                panic!("removing a custom launcher must not prompt")
+            })
+            .expect("removing launchers");
+            assert!(cleared.is_empty());
+            assert!(custom_launcher("inert-test").is_none());
+        });
+    }
+
+    #[test]
+    fn custom_launchers_save_confirmed_rejects_concurrent_unapproved_change() {
+        with_temp_config(|_| {
+            let initial = CustomLauncherProfile {
+                id: "race-test".into(),
+                label: "Race Test".into(),
+                binary: "/usr/bin/env".into(),
+                args: vec!["--safe".into()],
+                env: Default::default(),
+                mode: CustomLauncherMode::Acp,
+                ready_pattern: None,
+            };
+            let concurrent = CustomLauncherProfile {
+                id: "race-test".into(),
+                label: "Race Test".into(),
+                binary: "/usr/bin/true".into(),
+                args: vec!["--safe".into()],
+                env: Default::default(),
+                mode: CustomLauncherMode::Acp,
+                ready_pattern: None,
+            };
+
+            set_custom_launchers(vec![initial.clone()]).expect("seed initial");
+
+            // Simulate another writer changing disk while the confirmation dialog is open:
+            // the caller approves changing args on `/usr/bin/env`, while another writer swaps
+            // the binary on disk to `/usr/bin/true`, so saving `next` would now also change
+            // the binary back without approval.
+            let mut next = initial.clone();
+            next.args = vec!["--updated".into()];
+            let err = set_custom_launchers_confirmed(vec![next], &|_, _| {
+                set_custom_launchers(vec![concurrent.clone()]).expect("concurrent write");
+                true
+            })
+            .expect_err("concurrent executable change must fail closed");
+            assert!(err.contains("concurrently"), "{err}");
+            assert_eq!(custom_launcher("race-test"), Some(concurrent));
+        });
+    }
+
+    #[test]
+    fn custom_launchers_save_confirmed_treats_unreadable_config_as_new() {
+        with_temp_config(|path| {
+            write_raw(path, "{ broken json");
+            let profile = CustomLauncherProfile {
+                id: "unreadable-test".into(),
+                label: "Unreadable Test".into(),
+                binary: "/usr/bin/env".into(),
+                args: Vec::new(),
+                env: Default::default(),
+                mode: CustomLauncherMode::Acp,
+                ready_pattern: None,
+            };
+
+            let prompted = std::cell::Cell::new(false);
+            let res = set_custom_launchers_confirmed(vec![profile], &|_, _| {
+                prompted.set(true);
+                false
+            });
+            assert!(prompted.get(), "unreadable tools.json must still prompt");
+            assert!(res.is_err(), "declining confirmation must return an error");
+            assert_eq!(
+                fs::read_to_string(path).unwrap(),
+                "{ broken json",
+                "declining confirmation must not touch tools.json"
+            );
         });
     }
 
