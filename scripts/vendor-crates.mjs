@@ -236,6 +236,9 @@ export function sources(env = process.env, from = REPO) {
         // took it as a hard dependency upstream (it withholds secret paths from
         // the code graph), so a re-vendor without it fails to resolve.
         "dc-glob",
+        // Repository content search engine and wire types shared between
+        // Waylode's File Explorer adapter and the `dcgrep` CLI boundary.
+        "dc-grep",
         // The Lean trusted-computing-base analysis. `devmap-extract` reads
         // `.lean` files through `dc_evidence::lean_tcb` upstream (20e58a70),
         // its one owner, so dcverify and the code graph agree. A re-vendor

@@ -178,6 +178,10 @@ const ALLOWED_ENV_NAMES: &[(&str, &str)] = &[
     ),
     ("GIT_CONFIG_NOSYSTEM", "set to 1 by the constructor"),
     (
+        "CARGO",
+        "kept on purpose: set by Cargo when running tests; read by test helpers that build a sibling test binary, no state location",
+    ),
+    (
         "CARGO_HOME",
         "kept on purpose: the rustup shims tests spawn find their toolchain there",
     ),
