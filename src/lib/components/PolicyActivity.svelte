@@ -669,8 +669,9 @@
     role="dialog"
     aria-modal="true"
     aria-label="Grant scoped capability"
+    tabindex="-1"
     data-testid="policy-grant-modal"
-    use:trapFocus
+    use:trapFocus={{ onEscape: () => { grantModalOpen = false; } }}
   >
     <form
       class="gp-card w-full max-w-md p-4 space-y-3 bg-surface shadow-float"

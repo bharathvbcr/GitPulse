@@ -153,6 +153,10 @@
       resize: true,
       escape: "bubble" as const,
     },
+    focus: {
+      enter: true,
+      restoreOnEscape: true,
+    },
     onDismiss: close,
   });
 </script>

@@ -566,6 +566,158 @@ describe("restoreFocusTo", () => {
   });
 });
 
+describe("popover focus management and IME guard", () => {
+  function focusableChild(attrs: Record<string, string> = {}) {
+    const map = new Map(Object.entries(attrs));
+    const focus = vi.fn();
+    return {
+      nodeType: 1,
+      isConnected: true,
+      focus,
+      hasAttribute: (name: string) => map.has(name),
+      getAttribute: (name: string) => (map.has(name) ? (map.get(name) as string) : null),
+    };
+  }
+
+  function focusablePanel(children: ReturnType<typeof focusableChild>[] = [], attrs: Record<string, string> = {}) {
+    const map = new Map(Object.entries(attrs));
+    const focus = vi.fn();
+    const base = fakeNode();
+    return Object.assign(base, {
+      focus,
+      querySelectorAll: () => children,
+      hasAttribute: (name: string) => map.has(name),
+      getAttribute: (name: string) => (map.has(name) ? (map.get(name) as string) : null),
+      setAttribute: (name: string, value: string) => {
+        map.set(name, value);
+      },
+    });
+  }
+
+  it("focuses the first focusable descendant when focus.enter is true", () => {
+    fakeWindow();
+    const first = focusableChild();
+    const second = focusableChild();
+    const panel = focusablePanel([first, second]);
+    const handle = popover(panel, { focus: { enter: true } });
+    expect(first.focus).toHaveBeenCalledTimes(1);
+    expect(second.focus).not.toHaveBeenCalled();
+    expect(panel.focus).not.toHaveBeenCalled();
+    handle.destroy();
+  });
+
+  it("prioritizes focus.initial() over the first focusable descendant", () => {
+    fakeWindow();
+    const first = focusableChild();
+    const preferred = focusableChild();
+    const panel = focusablePanel([first, preferred]);
+    const handle = popover(panel, {
+      focus: { enter: true, initial: () => preferred as unknown as HTMLElement },
+    });
+    expect(preferred.focus).toHaveBeenCalledTimes(1);
+    expect(first.focus).not.toHaveBeenCalled();
+    handle.destroy();
+  });
+
+  it("adds tabindex='-1' and focuses the panel itself when no interactive child exists", () => {
+    fakeWindow();
+    const panel = focusablePanel([]);
+    const handle = popover(panel, { focus: { enter: true } });
+    expect(panel.getAttribute("tabindex")).toBe("-1");
+    expect(panel.focus).toHaveBeenCalledTimes(1);
+    handle.destroy();
+  });
+
+  it("restores focus to the anchor element on Escape, but not on pointer dismissal", () => {
+    const win = fakeWindow();
+    const openerFocus = vi.fn();
+    const opener = {
+      isConnected: true,
+      focus: openerFocus,
+      getBoundingClientRect: () => ({ left: 10, top: 10, bottom: 30, right: 90 }) as DOMRect,
+    } as unknown as HTMLElement;
+    const panel = focusablePanel([focusableChild()]);
+    const reasons: string[] = [];
+    const handle = popover(panel, {
+      anchor: { kind: "element", element: opener, gap: 6 },
+      dismiss: { escape: "capture" },
+      focus: { enter: true, restoreOnEscape: true },
+      onDismiss: (reason) => reasons.push(reason),
+    });
+
+    win.dispatch("pointerdown", { target: target(null) }, true);
+    expect(reasons).toEqual(["pointer"]);
+    expect(openerFocus).not.toHaveBeenCalled();
+
+    win.dispatch("keydown", { key: "Escape", preventDefault() {}, stopPropagation() {} }, true);
+    expect(reasons).toEqual(["pointer", "escape"]);
+    expect(openerFocus).toHaveBeenCalledTimes(1);
+    handle.destroy();
+  });
+
+  it("restores focus to a custom getter target or previously focused element when unanchored", () => {
+    const win = fakeWindow();
+    const prevFocus = vi.fn();
+    vi.stubGlobal("document", { activeElement: { isConnected: true, focus: prevFocus } });
+    const panel = focusablePanel([focusableChild()]);
+    const handle = popover(panel, {
+      dismiss: { escape: "bubble" },
+      focus: { enter: true, restoreOnEscape: true },
+      onDismiss: () => {},
+    });
+    win.dispatch("keydown", { key: "Escape", preventDefault() {}, stopPropagation() {} });
+    expect(prevFocus).toHaveBeenCalledTimes(1);
+    handle.destroy();
+
+    const customFocus = vi.fn();
+    const customTarget = { isConnected: true, focus: customFocus } as unknown as HTMLElement;
+    const handle2 = popover(focusablePanel([focusableChild()]), {
+      dismiss: { escape: "bubble" },
+      focus: { enter: true, restoreOnEscape: () => customTarget },
+      onDismiss: () => {},
+    });
+    win.dispatch("keydown", { key: "Escape", preventDefault() {}, stopPropagation() {} });
+    expect(customFocus).toHaveBeenCalledTimes(1);
+    handle2.destroy();
+  });
+
+  it("ignores Escape during IME composition and does not dismiss or restore focus", () => {
+    const win = fakeWindow();
+    const openerFocus = vi.fn();
+    const opener = {
+      isConnected: true,
+      focus: openerFocus,
+      getBoundingClientRect: () => ({ left: 10, top: 10, bottom: 30, right: 90 }) as DOMRect,
+    } as unknown as HTMLElement;
+    const onDismiss = vi.fn();
+    const prevented = vi.fn();
+    const stopped = vi.fn();
+    const handle = popover(focusablePanel([focusableChild()]), {
+      anchor: { kind: "element", element: opener, gap: 6 },
+      dismiss: { escape: "capture" },
+      focus: { enter: true, restoreOnEscape: true },
+      onDismiss,
+    });
+
+    win.dispatch(
+      "keydown",
+      { key: "Escape", isComposing: true, preventDefault: prevented, stopPropagation: stopped },
+      true,
+    );
+    win.dispatch(
+      "keydown",
+      { key: "Escape", keyCode: 229, preventDefault: prevented, stopPropagation: stopped },
+      true,
+    );
+
+    expect(onDismiss).not.toHaveBeenCalled();
+    expect(prevented).not.toHaveBeenCalled();
+    expect(stopped).not.toHaveBeenCalled();
+    expect(openerFocus).not.toHaveBeenCalled();
+    handle.destroy();
+  });
+});
+
 describe("popover outside a browser", () => {
   it("is inert under SSR instead of throwing", () => {
     vi.stubGlobal("window", undefined);

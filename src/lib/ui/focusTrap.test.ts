@@ -193,7 +193,7 @@ describe("trapFocus action", () => {
       if (index >= 0) list.splice(index, 1);
     }
 
-    dispatchEvent(event: unknown & { type: string }): void {
+    dispatchEvent(event: { type: string; [key: string]: unknown }): void {
       for (const fn of this.listeners.get(event.type) ?? []) {
         fn(event);
       }
@@ -286,6 +286,122 @@ describe("trapFocus action", () => {
 
     action.destroy();
     expect(currentTarget()).toBe(outside);
+  });
+
+  it("invokes onEscape on Escape key with preventDefault and stopPropagation", async () => {
+    installFakeDocument();
+    (globalThis as Record<string, unknown>).HTMLElement = FakeNodeWithEvents;
+
+    const dialog = new FakeNodeWithEvents({ tabindex: "-1" });
+    const btn = new FakeNodeWithEvents();
+    dialog.children = [btn];
+
+    let escaped = 0;
+    const { trapFocus } = await import("./focusTrap");
+    const action = trapFocus(dialog as unknown as HTMLElement, {
+      onEscape: () => {
+        escaped += 1;
+      },
+    });
+
+    let prevented = false;
+    let stopped = false;
+    dialog.dispatchEvent({
+      type: "keydown",
+      key: "Escape",
+      isComposing: false,
+      preventDefault: () => {
+        prevented = true;
+      },
+      stopPropagation: () => {
+        stopped = true;
+      },
+    });
+
+    expect(escaped).toBe(1);
+    expect(prevented).toBe(true);
+    expect(stopped).toBe(true);
+    action.destroy();
+  });
+
+  it("ignores Escape during IME composition (isComposing or keyCode 229)", async () => {
+    installFakeDocument();
+    (globalThis as Record<string, unknown>).HTMLElement = FakeNodeWithEvents;
+
+    const dialog = new FakeNodeWithEvents({ tabindex: "-1" });
+    let escaped = 0;
+    const { trapFocus } = await import("./focusTrap");
+    const action = trapFocus(dialog as unknown as HTMLElement, {
+      onEscape: () => {
+        escaped += 1;
+      },
+    });
+
+    let prevented = false;
+    let stopped = false;
+    dialog.dispatchEvent({
+      type: "keydown",
+      key: "Escape",
+      isComposing: true,
+      preventDefault: () => {
+        prevented = true;
+      },
+      stopPropagation: () => {
+        stopped = true;
+      },
+    });
+    dialog.dispatchEvent({
+      type: "keydown",
+      key: "Escape",
+      keyCode: 229,
+      preventDefault: () => {
+        prevented = true;
+      },
+      stopPropagation: () => {
+        stopped = true;
+      },
+    });
+
+    expect(escaped).toBe(0);
+    expect(prevented).toBe(false);
+    expect(stopped).toBe(false);
+    action.destroy();
+  });
+
+  it("uses updated onEscape callback after update()", async () => {
+    installFakeDocument();
+    (globalThis as Record<string, unknown>).HTMLElement = FakeNodeWithEvents;
+
+    const dialog = new FakeNodeWithEvents({ tabindex: "-1" });
+    let busy = true;
+    let closed = 0;
+    const { trapFocus } = await import("./focusTrap");
+    const action = trapFocus(dialog as unknown as HTMLElement, {
+      onEscape: () => {
+        if (!busy) closed += 1;
+      },
+    });
+
+    const fireEscape = () =>
+      dialog.dispatchEvent({
+        type: "keydown",
+        key: "Escape",
+        preventDefault: () => {},
+        stopPropagation: () => {},
+      });
+
+    fireEscape();
+    expect(closed).toBe(0);
+
+    busy = false;
+    action.update({
+      onEscape: () => {
+        if (!busy) closed += 1;
+      },
+    });
+    fireEscape();
+    expect(closed).toBe(1);
+    action.destroy();
   });
 });
 
