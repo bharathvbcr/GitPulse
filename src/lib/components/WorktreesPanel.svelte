@@ -7,14 +7,26 @@
    * because LazyView keys its cache on the loader's identity.
    */
   const loadBranchNameSuggestion: ViewLoader = () => import("./BranchNameSuggestion.svelte");
+  const loadScriptsDrawer: ViewLoader = () => import("./WorktreeScriptsDrawer.svelte");
+  const loadScriptLogs: ViewLoader = () => import("./WorktreeScriptLogs.svelte");
 </script>
 
 <script lang="ts">
   import { untrack } from "svelte";
+  import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { describeError } from "../ui/copy/describeFailure";
   import Checkbox from "./Checkbox.svelte";
   import Skeleton from "./Skeleton.svelte";
-  import { worktreeSetupNotices, type WorktreeHooksPreview, type WorktreeInfo, type WorktreeRouteInfo } from "../branches/types";
+  import {
+    worktreeSetupNotices,
+    type WorktreeHooksPreview,
+    type WorktreeInfo,
+    type WorktreeRouteInfo,
+    type WorktreeScriptOutputEvent,
+    type WorktreeScriptStatus,
+    type WorktreeScriptStatusEvent,
+  } from "../branches/types";
+  import { appendScriptLogLine } from "../worktrees/scriptLogs";
   import { toastStore } from "../stores/toastStore";
   import type { TaskScope, TaskView } from "../tasks/types";
   import { loadWorktreeTasks } from "../tasks/bindings";
@@ -42,6 +54,7 @@
     ChevronLeft,
     ChevronRight,
     Layers,
+    Play,
   } from "@lucide/svelte";
   import {
     buildBatchMergeLanes,
@@ -111,6 +124,16 @@
   let hooksPreview = $state<WorktreeHooksPreview | null>(null);
   let hooksError = $state<string | null>(null);
   let hooksBusy = $state(false);
+  let showScriptsDrawer = $state(false);
+  let scriptRunning = $state<Record<string, boolean>>({});
+  let scriptBusy = $state<Record<string, boolean>>({});
+  let scriptExitCode = $state<Record<string, number | null>>({});
+  let scriptLogs = $state<Record<string, WorktreeScriptOutputEvent[]>>({});
+  let scriptLogsExpanded = $state<Record<string, boolean>>({});
+
+  const hasApprovedRunScript = $derived(
+    Boolean(hooksPreview?.approved && (hooksPreview.config.run?.length ?? 0) > 0),
+  );
 
   async function readHooksPreview() {
     const repo = $repoStore.currentPath;
@@ -267,6 +290,7 @@
       hooksPreview = null;
       hooksError = null;
       hooksBusy = false;
+      showScriptsDrawer = false;
       forkTarget = null;
       if (forkTimer !== null) clearTimeout(forkTimer);
       forkTimer = null;
@@ -295,11 +319,67 @@
       if (!guard.isLive()) return;
       worktrees = next;
       await Promise.all([loadTaskState(repo, next, guard), loadLaneRuns(next, guard)]);
+      void loadHooksPreviewForRepo(repo, guard);
     } catch (err: unknown) {
       if (!guard.isLive()) return;
       error = reportPanelError("worktrees", err);
     } finally {
       if (guard.isLive()) isLoading = false;
+    }
+  }
+
+  /**
+   * Checks whether the repository has an approved hooks file so `runHooks` can
+   * auto-enable for trusted repos and per-worktree Run controls can appear.
+   * Deliberately non-fatal: untrusted repos or repos without hooks leave state clean.
+   */
+  async function loadHooksPreviewForRepo(repo: string, guard: AsyncGuard) {
+    try {
+      const preview = await invoke<WorktreeHooksPreview | null>("cmd_preview_worktree_hooks", { repoPath: repo });
+      if (!guard.isLive()) return;
+      hooksPreview = preview;
+      if (preview?.approved) {
+        runHooks = true;
+      }
+    } catch {
+      // Non-fatal: explicit hooks checkbox or drawer will surface any read error.
+    }
+  }
+
+  async function startWorktreeScript(wt: WorktreeInfo) {
+    const repo = $currentRepoPath;
+    if (!repo || scriptBusy[wt.path]) return;
+    scriptBusy = { ...scriptBusy, [wt.path]: true };
+    scriptExitCode = { ...scriptExitCode, [wt.path]: null };
+    scriptLogs = { ...scriptLogs, [wt.path]: [] };
+    scriptLogsExpanded = { ...scriptLogsExpanded, [wt.path]: true };
+    error = null;
+    try {
+      const status = await invoke<WorktreeScriptStatus>("cmd_run_worktree_script", {
+        repoPath: repo,
+        worktreePath: wt.path,
+      });
+      scriptRunning = { ...scriptRunning, [wt.path]: status.running };
+    } catch (err: unknown) {
+      error = reportPanelError("worktrees", err);
+    } finally {
+      scriptBusy = { ...scriptBusy, [wt.path]: false };
+    }
+  }
+
+  async function stopWorktreeScript(wt: WorktreeInfo) {
+    if (scriptBusy[wt.path]) return;
+    scriptBusy = { ...scriptBusy, [wt.path]: true };
+    error = null;
+    try {
+      const status = await invoke<WorktreeScriptStatus>("cmd_stop_worktree_script", {
+        worktreePath: wt.path,
+      });
+      scriptRunning = { ...scriptRunning, [wt.path]: status.running };
+    } catch (err: unknown) {
+      error = reportPanelError("worktrees", err);
+    } finally {
+      scriptBusy = { ...scriptBusy, [wt.path]: false };
     }
   }
 
@@ -985,6 +1065,47 @@
     window.addEventListener(KEYMAP_ACTION_EVENT, onKeymapAction);
     return () => window.removeEventListener(KEYMAP_ACTION_EVENT, onKeymapAction);
   });
+
+  $effect(() => {
+    if (typeof window === "undefined") return;
+    let active = true;
+    const unlisteners: UnlistenFn[] = [];
+    void Promise.all([
+      listen<WorktreeScriptOutputEvent>("worktree-script-output", (event) => {
+        if (!active) return;
+        const payload = event.payload;
+        if (!payload?.worktree_path) return;
+        const prev = scriptLogs[payload.worktree_path] ?? [];
+        scriptLogs = {
+          ...scriptLogs,
+          [payload.worktree_path]: appendScriptLogLine(prev, payload),
+        };
+      }),
+      listen<WorktreeScriptStatusEvent>("worktree-script-status", (event) => {
+        if (!active) return;
+        const payload = event.payload;
+        if (!payload?.worktree_path) return;
+        scriptRunning = { ...scriptRunning, [payload.worktree_path]: payload.running };
+        if (!payload.running) {
+          scriptExitCode = { ...scriptExitCode, [payload.worktree_path]: payload.exit_code };
+        }
+      }),
+    ])
+      .then((fns) => {
+        if (!active) {
+          for (const fn of fns) fn();
+          return;
+        }
+        unlisteners.push(...fns);
+      })
+      .catch(() => {
+        // Non-Tauri browser/test runtime: no native event bus.
+      });
+    return () => {
+      active = false;
+      for (const fn of unlisteners) fn();
+    };
+  });
 </script>
 
 <svelte:window onkeydown={onWorktreeWindowKeydown} />
@@ -996,6 +1117,16 @@
       <span>Worktrees ({worktrees.length})</span>
     </span>
     <div class="flex items-center gap-1">
+      <button
+        type="button"
+        onclick={() => (showScriptsDrawer = true)}
+        title="Configure repository scripts (.waylode/hooks.json & .worktreeinclude)"
+        aria-label="Configure scripts"
+        data-testid="worktrees-configure-scripts"
+        class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-micro text-textMuted hover:bg-surfaceHover hover:text-accent transition-colors"
+      >
+        <span>Scripts</span>
+      </button>
       <button
         onclick={prune}
         title="Prune stale worktree metadata"
@@ -1061,7 +1192,7 @@
         onchange={(next) => (zeroCopyDevmap = next)}
       />
       <Checkbox
-        label="Run repository hooks (.gitpulse/hooks)"
+        label={hooksPreview ? `Run repository hooks (${hooksPreview.file})` : "Run repository hooks"}
         checked={runHooks}
         onchange={(next) => {
           runHooks = next;
@@ -1075,7 +1206,18 @@
           {:else if hooksBusy && !hooksPreview}
             <p>Reading the hooks file…</p>
           {:else if !hooksPreview}
-            <p>This repository has no hooks file.</p>
+            <div class="flex items-center justify-between gap-2">
+              <p>This repository has no hooks file.</p>
+              <button
+                type="button"
+                class="gp-btn shrink-0"
+                data-variant="ghost"
+                data-size="sm"
+                onclick={() => (showScriptsDrawer = true)}
+              >
+                Configure scripts
+              </button>
+            </div>
           {:else}
             <p>
               {hooksPreview.file} runs these as shell commands in the new worktree and when merging:
@@ -1420,6 +1562,69 @@
           {/if}
          </div>
 
+          <!-- Managed run script controls & inline collapsible log strip -->
+          {#if hasApprovedRunScript || scriptRunning[wt.path] || (scriptLogs[wt.path]?.length ?? 0) > 0}
+            {@const isScriptRunning = Boolean(scriptRunning[wt.path])}
+            {@const logs = scriptLogs[wt.path] ?? []}
+            {@const logsOpen = Boolean(scriptLogsExpanded[wt.path])}
+            {@const exitCode = scriptExitCode[wt.path]}
+            <div class="pt-1 space-y-1 min-w-0">
+              <div class="flex items-center gap-1.5 min-w-0">
+                {#if isScriptRunning}
+                  <button
+                    type="button"
+                    onclick={() => void stopWorktreeScript(wt)}
+                    disabled={Boolean(scriptBusy[wt.path])}
+                    data-testid="worktree-stop-script"
+                    aria-label="Stop script in {wt.name}"
+                    class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-micro font-medium bg-danger/15 text-danger hover:bg-danger/25 transition-colors disabled:opacity-50"
+                  >
+                    <span class="inline-block w-2 h-2 bg-current" aria-hidden="true"></span>
+                    <span>Stop</span>
+                  </button>
+                {:else if hasApprovedRunScript}
+                  <button
+                    type="button"
+                    onclick={() => void startWorktreeScript(wt)}
+                    disabled={Boolean(scriptBusy[wt.path])}
+                    data-testid="worktree-run-script"
+                    aria-label="Run script in {wt.name}"
+                    class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-micro font-medium bg-accent/15 text-accent hover:bg-accent/25 transition-colors disabled:opacity-50"
+                  >
+                    <Play size={9} />
+                    <span>Run</span>
+                  </button>
+                {/if}
+                {#if isScriptRunning || logs.length > 0}
+                  <button
+                    type="button"
+                    onclick={() => {
+                      scriptLogsExpanded = { ...scriptLogsExpanded, [wt.path]: !logsOpen };
+                    }}
+                    class="inline-flex items-center gap-1 text-micro text-textMuted hover:text-textPrimary transition-colors"
+                    aria-expanded={logsOpen}
+                  >
+                    <ChevronRight size={10} class={logsOpen ? "rotate-90" : ""} />
+                    <span>
+                      {isScriptRunning
+                        ? `Running (${logs.length})`
+                        : exitCode !== null && exitCode !== undefined
+                          ? `Exited ${exitCode} (${logs.length})`
+                          : `Logs (${logs.length})`}
+                    </span>
+                  </button>
+                {/if}
+              </div>
+              {#if logsOpen && (isScriptRunning || logs.length > 0)}
+                <LazyView
+                  load={loadScriptLogs}
+                  name="script logs"
+                  props={{ running: isScriptRunning, logs }}
+                />
+              {/if}
+            </div>
+          {/if}
+
           <!-- Portless / Localhost routes badge -->
           {#if wt.active_routes && wt.active_routes.length > 0}
             <div class="flex items-center gap-1 flex-wrap pt-0.5 min-w-0">
@@ -1573,5 +1778,26 @@
         </div>
       {/each}
     </div>
+  {/if}
+
+  {#if showScriptsDrawer && $currentRepoPath}
+    <LazyView
+      load={loadScriptsDrawer}
+      name="repository scripts editor"
+      props={{
+        repoPath: $currentRepoPath,
+        initialPreview: hooksPreview,
+        onClose: () => {
+          showScriptsDrawer = false;
+        },
+        onSaved: (saved: WorktreeHooksPreview) => {
+          hooksPreview = saved;
+          hooksError = null;
+          runHooks = true;
+          showScriptsDrawer = false;
+          toastStore.success(`Saved and approved ${saved.file}.`);
+        },
+      }}
+    />
   {/if}
 </div>

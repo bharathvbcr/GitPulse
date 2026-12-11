@@ -456,3 +456,30 @@ describe("WorktreesPanel fork lane flow", () => {
     }
   });
 });
+
+describe("WorktreesPanel scripts editor and managed run script runner", () => {
+  it("renders the Configure scripts button in the header and lazy-loads WorktreeScriptsDrawer", () => {
+    const { body } = render(WorktreesPanel);
+    expect(body).toContain('data-testid="worktrees-configure-scripts"');
+    expect(body).toContain('aria-label="Configure scripts"');
+    expect(source).toContain('const loadScriptsDrawer: ViewLoader = () => import("./WorktreeScriptsDrawer.svelte");');
+  });
+
+  it("auto-enables runHooks when the repository has an approved hooks file", () => {
+    expect(source).toContain("void loadHooksPreviewForRepo(repo, guard);");
+    expect(source).toContain("if (preview?.approved) {");
+    expect(source).toContain("runHooks = true;");
+  });
+
+  it("wires Run/Stop controls and bounded streaming log events for managed run scripts", () => {
+    expect(source).toContain('"cmd_run_worktree_script"');
+    expect(source).toContain('"cmd_stop_worktree_script"');
+    expect(source).toContain('"worktree-script-output"');
+    expect(source).toContain('"worktree-script-status"');
+    expect(source).toContain("appendScriptLogLine(");
+    expect(source).toContain('data-testid="worktree-run-script"');
+    expect(source).toContain('data-testid="worktree-stop-script"');
+    expect(source).toContain("load={loadScriptLogs}");
+  });
+});
+

@@ -273,6 +273,89 @@ pub async fn cmd_approve_worktree_hooks(
     .await
 }
 
+/// Validates and writes `.waylode/hooks.json` from an explicit desktop UI save
+/// and records byte-for-byte human approval for the saved content.
+#[tauri::command(async)]
+pub async fn cmd_save_worktree_hooks(
+    repo_path: String,
+    config: crate::engine::worktree_hooks::WorktreeHooksConfig,
+) -> Result<crate::engine::worktree_hooks::WorktreeHooksPreview, IpcError> {
+    off_thread(move || {
+        let repo = crate::engine::git_cli::validate_repo(&repo_path)?;
+        crate::engine::save_worktree_hooks(&repo, &config)
+    })
+    .await
+}
+
+/// Reads `.worktreeinclude` at the repository root (empty string if absent).
+#[tauri::command(async)]
+pub async fn cmd_read_worktree_include(repo_path: String) -> Result<String, IpcError> {
+    off_thread(move || {
+        let repo = crate::engine::git_cli::validate_repo(&repo_path)?;
+        crate::engine::read_worktree_include(&repo)
+    })
+    .await
+}
+
+/// Validates and writes `.worktreeinclude` at the repository root from the
+/// desktop UI.
+#[tauri::command(async)]
+pub async fn cmd_save_worktree_include(
+    repo_path: String,
+    content: String,
+) -> Result<String, IpcError> {
+    off_thread(move || {
+        let repo = crate::engine::git_cli::validate_repo(&repo_path)?;
+        crate::engine::save_worktree_include(&repo, &content)
+    })
+    .await
+}
+
+/// Starts the repository's approved `run` script inside `worktree_path`,
+/// streaming bounded output and lifecycle events to the desktop UI.
+#[tauri::command(async)]
+pub async fn cmd_run_worktree_script(
+    app: tauri::AppHandle,
+    repo_path: String,
+    worktree_path: String,
+) -> Result<crate::engine::worktree_scripts::WorktreeScriptStatus, IpcError> {
+    use tauri::Emitter as _;
+    off_thread(move || {
+        let repo = crate::engine::git_cli::validate_repo(&repo_path)?;
+        let worktree = crate::engine::git_cli::validate_repo(&worktree_path)?;
+        let sink: crate::engine::worktree_scripts::ScriptEventSink =
+            std::sync::Arc::new(move |event| match event {
+                crate::engine::worktree_scripts::WorktreeScriptEvent::Output(payload) => {
+                    let _ = app.emit("worktree-script-output", payload);
+                }
+                crate::engine::worktree_scripts::WorktreeScriptEvent::Status(payload) => {
+                    let _ = app.emit("worktree-script-status", payload);
+                }
+            });
+        crate::engine::worktree_scripts::WorktreeScriptManager::global().start(
+            &repo,
+            &worktree,
+            worktree_path,
+            Some(sink),
+        )
+    })
+    .await
+}
+
+/// Stops any active managed `run` script running inside `worktree_path`.
+#[tauri::command(async)]
+pub async fn cmd_stop_worktree_script(
+    worktree_path: String,
+) -> Result<crate::engine::worktree_scripts::WorktreeScriptStatus, IpcError> {
+    off_thread(move || {
+        Ok(
+            crate::engine::worktree_scripts::WorktreeScriptManager::global()
+                .stop(std::path::Path::new(&worktree_path)),
+        )
+    })
+    .await
+}
+
 /// Removes a linked worktree, gated like every other destructive write.
 #[tauri::command(async)]
 pub async fn cmd_remove_worktree(
