@@ -84,14 +84,15 @@ impl ModWatcher {
         if super::is_safe_mode() {
             return Err("Mods directory watcher disabled in Safe Mode".into());
         }
-        std::fs::create_dir_all(root_dir).map_err(|e| e.to_string())?;
+        let bundles_dir = super::bundle::bundles_dir(root_dir);
+        std::fs::create_dir_all(&bundles_dir).map_err(|e| e.to_string())?;
         let (tx, rx) = mpsc::channel::<notify::Result<Event>>();
         let mut watcher = notify::recommended_watcher(move |res| {
             let _ = tx.send(res);
         })
         .map_err(|e| e.to_string())?;
         watcher
-            .watch(root_dir, RecursiveMode::Recursive)
+            .watch(&bundles_dir, RecursiveMode::NonRecursive)
             .map_err(|e| e.to_string())?;
 
         // Through the supervisor, like every long-lived thread: a panic here is

@@ -111,12 +111,16 @@ export function buildModPaletteItems(
   disabledFeatures: readonly string[],
 ): PaletteItem[] {
   const items: PaletteItem[] = [];
+  const seen = new Set<string>();
   for (const cmd of commands) {
-    if (!isRegisteredActionId(cmd.actionId)) continue;
+    if (!cmd.id.trim() || !isRegisteredActionId(cmd.actionId)) continue;
+    const itemId = `mod:${cmd.id}`;
+    if (seen.has(itemId)) continue;
+    seen.add(itemId);
     const spec = ACTION_REGISTRY[cmd.actionId];
     const disabledReason = spec.feature ? featureReason(spec.feature, disabledFeatures) : undefined;
     items.push({
-      id: `mod:${cmd.id}`,
+      id: itemId,
       label: cmd.label,
       description: cmd.description ?? `Mod: ${cmd.modName}`,
       category: `Mod · ${cmd.modName}`,

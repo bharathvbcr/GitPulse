@@ -1,3 +1,4 @@
+pub mod bundle;
 pub mod css_sanitizer;
 pub mod package;
 pub mod registry;
