@@ -20,6 +20,7 @@
 
 <script lang="ts">
   import { keyedList } from "../ui/eachKeys";
+  import { LAYERS } from "../ui/layers";
   import { SvelteSet } from "svelte/reactivity";
   import { untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
@@ -27,7 +28,7 @@
   import { interfaceStore } from "../stores/interfaceStore";
   import { filterStore } from "../stores/filterStore";
   import { invoke } from "../ipc/invoke";
-  import { readGitHubContext } from "../ipc/githubContext";
+  import { invalidateGitHubContext, readGitHubContext } from "../ipc/githubContext";
   import {
     FolderGit2,
     GitPullRequest,
@@ -46,6 +47,7 @@
     Search,
     X,
     ChevronDown,
+    Check,
   } from "@lucide/svelte";
   import { openExternal as openExternalUrl } from "../desktop/openExternal";
   import PullRequestDetail from "./github/PullRequestDetail.svelte";
@@ -61,6 +63,7 @@
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { harnessStore, verdictLabel, type Guarded } from "../stores/harnessStore";
   import type {
+    GitHubRemoteOption,
     WorkflowInfo,
     WorkflowRunInfo,
     CiLocalReport,
@@ -141,6 +144,36 @@
   const [sendSelection, receiveSelection] = crossfade(liquidSelection());
 
   let ctx = $state<GitHubContext | null>(null);
+  let selectedRemote = $state<string | null>(null);
+  let remoteMenuOpen = $state(false);
+  let settingDefaultRemote = $state(false);
+  let remoteMenuEl = $state<HTMLDivElement | null>(null);
+  let lastRepoPath = "";
+
+  const remotes = $derived<GitHubRemoteOption[]>(ctx?.remotes ?? []);
+  const activeRemote = $derived(selectedRemote ?? (ctx?.remote_name || null));
+  const activeRemoteOption = $derived(remotes.find((r) => r.name === activeRemote) ?? null);
+
+  function remoteCacheKey(repo: string, remote: string | null): string {
+    return remote ? `${repo}\0${remote}` : repo;
+  }
+
+  function isNonDefaultHost(host: string | undefined): boolean {
+    return !!host && host.toLowerCase() !== "github.com";
+  }
+
+  function onRemoteMenuPointerDown(event: MouseEvent) {
+    if (!remoteMenuOpen) return;
+    if (remoteMenuEl && !remoteMenuEl.contains(event.target as Node)) {
+      remoteMenuOpen = false;
+    }
+  }
+
+  function onRemoteMenuKeyDown(event: KeyboardEvent) {
+    if (remoteMenuOpen && event.key === "Escape") {
+      remoteMenuOpen = false;
+    }
+  }
 
   /**
    * Runs from the live poll, superseding the ones the full context carried.
@@ -337,10 +370,14 @@
    * the path moved, and applying it would show one repository's runs under
    * another's name.
    */
-  async function pollRunsOnce(repo: string): Promise<boolean> {
+  async function pollRunsOnce(repo: string, remote: string | null): Promise<boolean> {
     try {
-      const report = await invoke<GitHubRunsReport>("cmd_github_runs", { repoPath: repo });
+      const report = await invoke<GitHubRunsReport>("cmd_github_runs", {
+        repoPath: repo,
+        ...(remote ? { remoteName: remote } : {}),
+      });
       if ($repoStore.currentPath !== repo) return false;
+      if (selectedRemote !== remote) return false;
       liveRuns = report;
       if (report.checked) {
         // Which runs just went red is the native observer's call, the one the
@@ -380,12 +417,13 @@
   let livePoll: ReturnType<typeof createLivePoll> | null = null;
   $effect(() => {
     const repo = $currentRepoPath;
+    const remote = selectedRemote;
     liveRuns = null;
     failureNotice = null;
     liveState = { kind: "idle", reason: "" };
     if (!repo) return;
     const driver = createLivePoll({
-      poll: () => pollRunsOnce(repo),
+      poll: () => pollRunsOnce(repo, remote),
       onState: (next) => (liveState = next),
     });
     livePoll = driver;
@@ -455,13 +493,13 @@
   }
 
   /** `force` is every refresh a person or an action asked for; only the mount read may reuse a fresh one. */
-  async function loadFor(repo: string, force = true) {
+  async function loadFor(repo: string, force = true, remote: string | null = selectedRemote) {
     inflight?.cancel();
     const guard = createAsyncGuard();
     inflight = guard;
     loading = true;
     try {
-      const next = await readGitHubContext<GitHubContext>(repo, { force });
+      const next = await readGitHubContext<GitHubContext>(repo, { force, remoteName: remote });
       // Row 2's glance reads the branch's pull request from here; a failed
       // read is not recorded (pullRequestReads.ts).
       notePullRequests(repo, next);
@@ -487,7 +525,7 @@
       // One clock per fetch, so two pull requests opened in the same second
       // cannot disagree about their age.
       velocityNow = Date.now();
-      ctxCache.set(repo, next);
+      ctxCache.set(remoteCacheKey(repo, remote), next);
     } catch (err) {
       if (!guard.isLive()) return;
       if (ctx && !ctx.error) reportRefreshFailure(formatError(err));
@@ -509,13 +547,15 @@
    */
   async function refreshQuietly(repo: string) {
     if (quietRefreshing || loading || $repoStore.currentPath !== repo) return;
+    const remote = selectedRemote;
     quietRefreshing = true;
     try {
-      const next = await readGitHubContext<GitHubContext>(repo, { force: false });
+      const next = await readGitHubContext<GitHubContext>(repo, { force: false, remoteName: remote });
       // The glance's pull-request read is per repository, so it is recorded
       // even when the screen has moved on; a failed read is not recorded.
       notePullRequests(repo, next);
       if ($repoStore.currentPath !== repo || loading) return;
+      if (selectedRemote !== remote) return;
       if (next.error) {
         backgroundError = `Couldn't refresh GitHub in the background. ${next.error}`;
         return;
@@ -525,9 +565,9 @@
       liveRuns = null;
       fetchedAt = Date.now();
       velocityNow = Date.now();
-      ctxCache.set(repo, next);
+      ctxCache.set(remoteCacheKey(repo, remote), next);
     } catch (err) {
-      if ($repoStore.currentPath === repo) {
+      if ($repoStore.currentPath === repo && selectedRemote === remote) {
         backgroundError = `Couldn't refresh GitHub in the background. ${formatError(err)}`;
       }
     } finally {
@@ -546,16 +586,19 @@
     actionError = `${failure("refresh", "the remote", message)} — showing ${fetchedAgo ? `data fetched ${fetchedAgo}` : "the last data read"}`;
   }
 
-  async function loadWorkflowsFor(repo: string) {
+  async function loadWorkflowsFor(repo: string, remote: string | null = selectedRemote) {
     workflowsInflight?.cancel();
     const guard = createAsyncGuard();
     workflowsInflight = guard;
     workflowsLoading = true;
     try {
-      const next = await invoke<WorkflowsReport>("cmd_github_workflows", { repoPath: repo });
+      const next = await invoke<WorkflowsReport>("cmd_github_workflows", {
+        repoPath: repo,
+        ...(remote ? { remoteName: remote } : {}),
+      });
       if (!guard.isLive()) return;
       workflows = next;
-      workflowsCache.set(repo, next);
+      workflowsCache.set(remoteCacheKey(repo, remote), next);
     } catch (err) {
       if (!guard.isLive()) return;
       workflows = {
@@ -567,6 +610,49 @@
       };
     } finally {
       if (guard.isLive()) workflowsLoading = false;
+    }
+  }
+
+  async function selectRemote(remoteName: string) {
+    remoteMenuOpen = false;
+    const repo = $repoStore.currentPath;
+    if (!repo || remoteName === activeRemote) return;
+    selectedRemote = remoteName;
+    expandedPr = null;
+    creatingPr = false;
+    liveRuns = null;
+    actionNotice = null;
+    actionError = null;
+    backgroundError = null;
+    const cachedCtx = ctxCache.get(remoteCacheKey(repo, remoteName));
+    if (cachedCtx) ctx = cachedCtx;
+    const cachedWf = workflowsCache.get(remoteCacheKey(repo, remoteName));
+    if (cachedWf) workflows = cachedWf;
+    await Promise.all([loadFor(repo, false, remoteName), loadWorkflowsFor(repo, remoteName)]);
+  }
+
+  async function setDefaultRemote(remoteName: string) {
+    const repo = $repoStore.currentPath;
+    if (!repo || settingDefaultRemote) return;
+    settingDefaultRemote = true;
+    actionError = null;
+    actionNotice = null;
+    try {
+      const result = await invoke<Guarded<string>>("cmd_github_set_default_remote", {
+        repoPath: repo,
+        remoteName,
+      });
+      fileVerdict(result, repo);
+      invalidateGitHubContext(repo);
+      selectedRemote = remoteName;
+      remoteMenuOpen = false;
+      await reloadThenNotice(actionMessage(result, `Set ${remoteName} as the default remote.`));
+    } catch (err: unknown) {
+      if ($repoStore.currentPath === repo) {
+        actionError = failure("set", `${remoteName} as the default remote`, err);
+      }
+    } finally {
+      settingDefaultRemote = false;
     }
   }
 
@@ -654,10 +740,16 @@
     const repo = $currentRepoPath;
     const branch = checkedOutBranch;
     return untrack(() => {
+      if ((repo ?? "") !== lastRepoPath) {
+        lastRepoPath = repo ?? "";
+        selectedRemote = null;
+        remoteMenuOpen = false;
+      }
       // Hydrate last-known data synchronously so a revisit renders instantly;
       // the fetches below then refresh it in place.
-      ctx = ctxCache.get(repo ?? "") ?? null;
-      workflows = workflowsCache.get(repo ?? "") ?? null;
+      const cacheKey = remoteCacheKey(repo ?? "", selectedRemote);
+      ctx = ctxCache.get(cacheKey) ?? null;
+      workflows = workflowsCache.get(cacheKey) ?? null;
       // A hydrated context is from whenever it was fetched, not from now; the
       // refetch below stamps it. Narrowing does not survive a repository or
       // branch switch either — rows missing for a reason that scrolled away
@@ -753,7 +845,7 @@
     actionError = null;
     actionNotice = null;
     try {
-      const result = await openPullRequestWorktree(repo, number);
+      const result = await openPullRequestWorktree(repo, number, activeRemote);
       // No repoStore refresh: the checkout this panel shows did not change, and
       // a refresh reloads its commit graph (the github-panel harness pins that).
       if ($repoStore.currentPath !== repo) return;
@@ -772,7 +864,7 @@
     // spinner state; while any is running every button is disabled.
     checkingOut.add(number);
     try {
-      const result = await checkoutPullRequestInPlace(repo, number);
+      const result = await checkoutPullRequestInPlace(repo, number, activeRemote);
       if ($repoStore.currentPath !== repo) return;
       await repoStore.refresh(repo);
       if ($repoStore.currentPath !== repo) return;
@@ -841,6 +933,7 @@
         repoPath: repo,
         workflow: workflow.path,
         gitRef: refName,
+        ...(activeRemote ? { remoteName: activeRemote } : {}),
       });
       fileVerdict(result, repo);
       actionNotice = actionMessage(
@@ -865,6 +958,7 @@
       const result = await invoke<Guarded<string>>("cmd_github_rerun_run", {
         repoPath: repo,
         runId: run.id,
+        ...(activeRemote ? { remoteName: activeRemote } : {}),
       });
       fileVerdict(result, repo);
       actionNotice = actionMessage(result, `Re-running “${run.title || run.name}”.`);
@@ -886,6 +980,7 @@
       const result = await invoke<Guarded<string>>("cmd_github_cancel_run", {
         repoPath: repo,
         runId: run.id,
+        ...(activeRemote ? { remoteName: activeRemote } : {}),
       });
       fileVerdict(result, repo);
       actionNotice = actionMessage(
@@ -925,10 +1020,98 @@
   }
 </script>
 
+<svelte:window onmousedown={onRemoteMenuPointerDown} onkeydown={onRemoteMenuKeyDown} />
+
 <div class="flex-1 flex flex-col bg-background h-full text-xs font-sans">
   <PageHeader title="Remote">
     {#snippet meta()}
-      {#if ctx?.owner}
+      {#if remotes.length >= 2}
+        <div class="relative inline-flex items-center gap-1.5" bind:this={remoteMenuEl}>
+          <button
+            type="button"
+            class="gp-btn inline-flex items-center gap-1.5 max-w-80"
+            data-width-cap="remote selector control"
+            data-size="sm"
+            data-testid="remote-switcher-btn"
+            aria-haspopup="menu"
+            aria-expanded={remoteMenuOpen}
+            onclick={() => (remoteMenuOpen = !remoteMenuOpen)}
+            title="Switch GitHub remote"
+          >
+            <span class="font-mono font-medium text-textPrimary">{activeRemote ?? remotes[0].name}</span>
+            {#if ctx?.owner}
+              <span class="text-meta text-textMuted font-mono truncate">{ctx.owner}/{ctx.repo}</span>
+            {/if}
+            {#if isNonDefaultHost(ctx?.host)}
+              <span class="gp-chip" data-tone="neutral">{ctx?.host}</span>
+            {/if}
+            <ChevronDown size={12} class="shrink-0 text-textMuted transition-transform {remoteMenuOpen ? 'rotate-180' : ''}" />
+          </button>
+          {#if ctx?.html_url}
+            <button
+              type="button"
+              class="gp-icon-btn"
+              onclick={() => ctx && openExternal(ctx.html_url)}
+              title="Open {ctx.owner}/{ctx.repo} on GitHub"
+              aria-label="Open {ctx.owner}/{ctx.repo} on GitHub"
+            >
+              <ExternalLink size={12} />
+            </button>
+          {/if}
+          {#if remoteMenuOpen}
+            <div
+              role="menu"
+              data-testid="remote-switcher-menu"
+              data-width-cap="remote selector menu"
+              style="z-index: {LAYERS.MENU}"
+              class="absolute left-0 top-full mt-1.5 min-w-72 max-w-96 rounded-xl border border-edge bg-surface shadow-lg p-1.5 space-y-0.5"
+            >
+              {#each remotes as remote (remote.name)}
+                {@const isActive = remote.name === activeRemote}
+                <button
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={isActive}
+                  data-testid="remote-option-{remote.name}"
+                  class="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-left transition-colors {isActive ? 'bg-accent/10 text-textPrimary' : 'hover:bg-surfaceHover text-textPrimary'}"
+                  onclick={() => void selectRemote(remote.name)}
+                >
+                  <span class="min-w-0 flex flex-col">
+                    <span class="inline-flex items-center gap-1.5">
+                      <span class="font-mono font-medium text-xs">{remote.name}</span>
+                      {#if remote.is_default}
+                        <span class="gp-chip" data-tone="neutral">default</span>
+                      {/if}
+                      {#if isNonDefaultHost(remote.host)}
+                        <span class="gp-chip" data-tone="accent">{remote.host}</span>
+                      {/if}
+                    </span>
+                    <span class="text-meta text-textMuted font-mono truncate">{remote.owner}/{remote.repo}</span>
+                  </span>
+                  {#if isActive}
+                    <Check size={13} class="shrink-0 text-accent" />
+                  {/if}
+                </button>
+              {/each}
+              {#if activeRemoteOption && !activeRemoteOption.is_default}
+                <div class="mt-1.5 pt-1">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid="remote-set-default-btn"
+                    class="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-left text-meta text-accent hover:bg-surfaceHover disabled:opacity-40"
+                    disabled={settingDefaultRemote}
+                    onclick={() => activeRemoteOption && void setDefaultRemote(activeRemoteOption.name)}
+                  >
+                    <span>{settingDefaultRemote ? "Saving default…" : "Set as default"}</span>
+                    <span class="font-mono text-micro text-textMuted">{activeRemoteOption.name}</span>
+                  </button>
+                </div>
+              {/if}
+            </div>
+          {/if}
+        </div>
+      {:else if ctx?.owner}
         {#if ctx.html_url}
           <button
             type="button"
@@ -940,6 +1123,9 @@
           </button>
         {:else}
           <span class="text-meta text-textMuted font-mono truncate">{ctx.owner}/{ctx.repo}</span>
+        {/if}
+        {#if isNonDefaultHost(ctx.host)}
+          <span class="gp-chip" data-tone="neutral">{ctx.host}</span>
         {/if}
       {/if}
       <!-- How old what is on screen is. A listing carrying no timestamp reads
@@ -1191,6 +1377,7 @@
             <PullRequestCreate
               repoPath={$repoStore.currentPath}
               slug="{ctx.owner}/{ctx.repo}"
+              remoteName={activeRemote}
               headBranch={currentBranch}
               defaultBase={$repoStore.defaultBranch ?? "main"}
               onCreated={(message) => { creatingPr = false; void reloadThenNotice(message); }}
@@ -1350,6 +1537,7 @@
                       repoPath={$repoStore.currentPath}
                       number={pr.number}
                       slug="{ctx.owner}/{ctx.repo}"
+                      remoteName={activeRemote}
                       locked={prActionsLocked}
                       onChanged={(message) => void reloadThenNotice(message)}
                       onCheckedOut={(message) => void checkedOutInPlace(message)}
@@ -1383,7 +1571,7 @@
               </label>
             {/if}
           </div>
-          <IssueTaskActions issues={ctx.issues} onReported={() => void loadAll()}>
+          <IssueTaskActions issues={ctx.issues} remoteName={activeRemote} onReported={() => void loadAll()}>
             {#snippet children(rowAction)}
           {#if c.issues_error}
             <div class="gp-notice" data-tone="unknown" role="status">

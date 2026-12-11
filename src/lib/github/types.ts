@@ -244,6 +244,16 @@ export type PrAction =
   | { kind: "review"; number: number; verdict: PrReviewVerdict; body: string }
   | { kind: "merge"; number: number; method: PrMergeMethod; delete_branch: boolean; head_oid: string };
 
+/** One discovered trusted GitHub fetch remote. Mirrors `GitHubRemoteOption` in src-tauri/src/github/mod.rs. */
+export interface GitHubRemoteOption {
+  name: string;
+  host: string;
+  owner: string;
+  repo: string;
+  html_url: string;
+  is_default: boolean;
+}
+
 /**
  * The full context payload. Declared inside GitHubPanel until `check:types`
  * grew `extends` resolution and could read it here, next to the base whose
@@ -253,6 +263,10 @@ export interface GitHubContext extends GitHubContextBase {
   cli_present: boolean;
   host: string;
   html_url: string;
+  /** Git remote name that produced this context (e.g. `upstream`, `origin`). */
+  remote_name?: string;
+  /** All trusted GitHub fetch remotes discovered for this repository. */
+  remotes?: GitHubRemoteOption[];
   pull_requests: PullRequestInfo[];
   /** True when more open PRs exist than the display cap kept. */
   prs_truncated?: boolean;

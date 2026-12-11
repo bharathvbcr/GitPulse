@@ -101,7 +101,7 @@ describe("GitHubPanel silent background refresh", () => {
     expect(body).not.toContain("loading = true");
     expect(body).not.toContain("actionNotice");
     expect(body).not.toContain("actionError");
-    expect(body).toContain("readGitHubContext<GitHubContext>(repo, { force: false })");
+    expect(body).toContain("readGitHubContext<GitHubContext>(repo, { force: false, remoteName: remote })");
   });
 
   it("keeps what is on screen when the background read fails, and says so beside the stamp", () => {
@@ -127,7 +127,7 @@ describe("GitHubPanel's issue, outgoing and release additions", () => {
 
   it("mounts the three cards where the design puts them", () => {
     expect(source).toContain("<OutgoingCommitReview />");
-    expect(source).toContain("<IssueTaskActions issues={ctx.issues} onReported={() => void loadAll()}>");
+    expect(source).toContain("<IssueTaskActions issues={ctx.issues} remoteName={activeRemote} onReported={() => void loadAll()}>");
     expect(source).toContain("runs={runs}");
   });
 });

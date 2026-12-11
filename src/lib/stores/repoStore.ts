@@ -1359,9 +1359,16 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       body: string,
       labels: string[] = [],
       target?: { repoPath: string },
+      remoteName?: string | null,
     ): Promise<MutationOutcome<string>> => {
       const create = (path: string) =>
-        invokeFn("cmd_github_create_issue", { repoPath: path, title, body, labels });
+        invokeFn("cmd_github_create_issue", {
+          repoPath: path,
+          title,
+          body,
+          labels,
+          ...(remoteName ? { remoteName } : {}),
+        });
       const label = title.slice(0, 80);
       if (!target) return runMutating<string>("issue-report", label, create);
       const path = target.repoPath.trim();

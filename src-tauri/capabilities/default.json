@@ -212,6 +212,7 @@
     "allow-cmd-github-pr-view",
     "allow-cmd-github-rerun-run",
     "allow-cmd-github-runs",
+    "allow-cmd-github-set-default-remote",
     "allow-cmd-github-trigger-workflow",
     "allow-cmd-github-workflows",
     "allow-cmd-grant-repository-trust",
