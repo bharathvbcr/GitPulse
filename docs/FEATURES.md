@@ -116,7 +116,7 @@ Jump straight to the six capabilities that, combined, distinguish Waylode from t
 
 ## 6. Remote and GitHub
 
-- **Pull requests**: view, review, approve, merge, check out, open as a worktree, create.
+- **Pull requests**: view, review, approve, merge, mark ready or convert to draft, edit, update branch, close, reopen, check out, open as a worktree, and create inline (with push-before-create, PR template prefill, reviewers, and labels).
 - **Issues**, and issue to task.
 - **Actions**: workflows, runs, dispatch, rerun, cancel and timelines.
 - **Releases** and tag publishing with a preflight.

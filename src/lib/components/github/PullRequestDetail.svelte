@@ -77,6 +77,10 @@
   let reviewBody = $state("");
   let mergeMethod = $state<PrMergeMethod>("squash");
   let deleteBranch = $state(false);
+  let editing = $state(false);
+  let editTitle = $state("");
+  let editBody = $state("");
+  let editBase = $state("");
   let inflight: AsyncGuard | null = null;
 
   /** "Couldn't <verb> <object>. <Reason>" for an error line. */
@@ -110,6 +114,50 @@
   });
 
   const open = $derived(detail?.state === "OPEN");
+  const closed = $derived(detail?.state === "CLOSED");
+
+  const editHasChanges = $derived.by(() => {
+    if (!detail) return false;
+    return (
+      editTitle.trim() !== detail.title.trim() ||
+      editBody !== detail.body ||
+      editBase.trim() !== detail.base_ref
+    );
+  });
+
+  const editValid = $derived(
+    editHasChanges && editTitle.trim().length > 0 && editBase.trim().length > 0 && editBase.trim() !== detail?.head_ref,
+  );
+
+  function openEditDrawer() {
+    if (!detail) return;
+    editTitle = detail.title;
+    editBody = detail.body;
+    editBase = detail.base_ref;
+    editing = true;
+    actionError = null;
+  }
+
+  function actionFailure(action: Parameters<typeof confirmAndRunPrAction>[1], error: unknown): string {
+    switch (action.kind) {
+      case "merge":
+        return failure("merge", `#${number}`, error);
+      case "review":
+        return failure("submit", "the review", error);
+      case "ready":
+        return failure(action.undo ? "convert" : "mark", `#${number}`, error);
+      case "edit":
+        return failure("update", `#${number}`, error);
+      case "close":
+        return failure("close", `#${number}`, error);
+      case "reopen":
+        return failure("reopen", `#${number}`, error);
+      case "update_branch":
+        return failure("update", `#${number} branch`, error);
+      default:
+        return failure("update", `#${number}`, error);
+    }
+  }
 
   async function run(action: Parameters<typeof confirmAndRunPrAction>[1], done: string) {
     if (busy) return;
@@ -118,15 +166,14 @@
     try {
       const result = await confirmAndRunPrAction(repoPath, action, slug, { pr: detail });
       if (!result) return;
-      reviewBody = "";
+      if (action.kind === "review") reviewBody = "";
+      if (action.kind === "edit") editing = false;
       onChanged(`${result.output || done}${result.policy ? ` — ${verdictLabel(result.policy)}` : ""}`);
       // The list reload may drop this pull request and unmount the row; the
       // effect's teardown then cancels this read, so it is not wasted work.
       await load();
     } catch (error) {
-      actionError = action.kind === "merge"
-        ? failure("merge", `#${number}`, error)
-        : failure("submit", "the review", error);
+      actionError = actionFailure(action, error);
     } finally {
       busy = false;
     }
@@ -170,6 +217,37 @@
       { kind: "merge", number, method: mergeMethod, delete_branch: deleteBranch, head_oid: detail.head_oid },
       `Merged #${number}.`,
     );
+  }
+
+  function toggleReady(undo: boolean) {
+    void run(
+      { kind: "ready", number, undo },
+      undo ? `Converted #${number} to draft.` : `Marked #${number} ready for review.`,
+    );
+  }
+
+  function saveEdit() {
+    if (!detail || !editValid) return;
+    const action: Parameters<typeof confirmAndRunPrAction>[1] = {
+      kind: "edit",
+      number,
+      ...(editTitle.trim() !== detail.title.trim() ? { title: editTitle.trim() } : {}),
+      ...(editBody !== detail.body ? { body: editBody } : {}),
+      ...(editBase.trim() !== detail.base_ref ? { base: editBase.trim() } : {}),
+    };
+    void run(action, `Updated #${number}.`);
+  }
+
+  function updateBranch() {
+    void run({ kind: "update_branch", number, rebase: false }, `Updated branch for #${number}.`);
+  }
+
+  function closePr() {
+    void run({ kind: "close", number, delete_branch: false }, `Closed #${number}.`);
+  }
+
+  function reopenPr() {
+    void run({ kind: "reopen", number }, `Reopened #${number}.`);
   }
   let activeTab = $state<"overview" | "files">("overview");
   let diff = $state<PullRequestDiff | null>(null);
@@ -244,6 +322,7 @@
     void `${repoPath}:${number}`;
     diffGuard?.cancel();
     activeTab = "overview";
+    editing = false;
     diff = null;
     diffLoading = false;
     diffError = null;
@@ -383,7 +462,7 @@
       <div class="text-textMuted italic">No description.</div>
     {/if}
 
-    <div class="flex flex-wrap gap-1.5">
+    <div class="flex flex-wrap items-center gap-1.5">
       <button
         type="button"
         class="gp-btn"
@@ -398,7 +477,108 @@
         disabled={busy || locked}
         onclick={() => void checkoutInPlace()}
       >Checkout in place</button>
+      {#if open}
+        {#if detail.is_draft}
+          <button
+            type="button"
+            class="gp-btn"
+            data-variant="primary"
+            data-size="sm"
+            disabled={busy || locked}
+            onclick={() => toggleReady(false)}
+          >Mark ready for review</button>
+        {:else}
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            disabled={busy || locked}
+            onclick={() => toggleReady(true)}
+          >Convert to draft</button>
+        {/if}
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          aria-expanded={editing}
+          disabled={busy || locked}
+          onclick={() => (editing ? (editing = false) : openEditDrawer())}
+        >Edit</button>
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          disabled={busy || locked}
+          onclick={updateBranch}
+        >Update branch</button>
+        <button
+          type="button"
+          class="gp-btn ml-auto"
+          data-variant="ghost"
+          data-size="sm"
+          disabled={busy || locked}
+          onclick={closePr}
+        >Close</button>
+      {:else if closed}
+        <button
+          type="button"
+          class="gp-btn"
+          data-variant="primary"
+          data-size="sm"
+          disabled={busy || locked}
+          onclick={reopenPr}
+        >Reopen</button>
+      {/if}
     </div>
+
+    {#if open && editing}
+      <form
+        data-pr-edit={number}
+        class="rounded-lg border border-edge bg-surface/60 p-2.5 space-y-2"
+        onsubmit={(event) => { event.preventDefault(); saveEdit(); }}
+      >
+        <div class="flex flex-wrap items-center gap-2 text-meta text-textMuted font-mono">
+          <span>{detail.head_ref} →</span>
+          <input
+            class="gp-field inline-block w-44 text-meta!"
+            data-size="sm"
+            aria-label="Edit base branch for #{number}"
+            bind:value={editBase}
+            disabled={busy || locked}
+          />
+        </div>
+        <input
+          class="gp-field w-full"
+          placeholder="Pull request title"
+          aria-label="Edit title for #{number}"
+          bind:value={editTitle}
+          disabled={busy || locked}
+        />
+        <textarea
+          class="gp-field-multi w-full min-h-20 font-sans"
+          placeholder="Pull request description"
+          aria-label="Edit description for #{number}"
+          bind:value={editBody}
+          disabled={busy || locked}
+        ></textarea>
+        <div class="flex items-center justify-end gap-1.5">
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            disabled={busy || locked}
+            onclick={() => (editing = false)}
+          >Cancel</button>
+          <button
+            type="submit"
+            class="gp-btn"
+            data-variant="primary"
+            data-size="sm"
+            disabled={busy || locked || !editValid}
+          >Save changes…</button>
+        </div>
+      </form>
+    {/if}
 
     {#if open}
       <div class="space-y-1.5">
@@ -428,6 +608,9 @@
           <Checkbox ariaLabel="Delete branch" checked={deleteBranch} disabled={busy || locked} onchange={(next) => (deleteBranch = next)} />
           delete branch
         </label>
+        {#if detail.is_draft}
+          <span class="text-micro text-textMuted ml-auto">Mark ready for review to merge</span>
+        {/if}
         <button
           type="button"
           class="gp-btn"

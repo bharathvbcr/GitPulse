@@ -220,4 +220,16 @@ describe("CodeStackViewer cascade contracts", () => {
     expect(source).toContain("On no stack (");
     expect(source).toMatch(/only while it sits on its parent's current tip/);
   });
+
+  it("retargets update_base stack PRs via cmd_github_pr_action edit instead of manual gh pr edit commands", () => {
+    const fn = source.slice(source.indexOf("async function executeSubmitStack"), source.indexOf("async function loadStack"));
+    expect(fn).toContain('item.action === "update_base"');
+    expect(fn).toContain('kind: "edit"');
+    expect(fn).toContain('base: item.baseBranch');
+    expect(fn).toContain('invoke("cmd_github_pr_action", { repoPath, action })');
+    expect(fn).toContain('kind: "pr-edit"');
+    expect(fn).toContain("Updated ${updatedBaseCount} PR base(s)");
+    expect(fn).not.toContain("manualBaseUpdates");
+    expect(fn).not.toContain("gh pr edit");
+  });
 });

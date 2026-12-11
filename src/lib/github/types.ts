@@ -240,9 +240,32 @@ export type PrMergeMethod = "merge" | "squash" | "rebase";
 
 /** Mirrors the `PrAction` enum `cmd_github_pr_action` takes. */
 export type PrAction =
-  | { kind: "create"; title: string; body: string; base: string; draft: boolean }
+  | {
+      kind: "create";
+      title: string;
+      body: string;
+      base: string;
+      draft: boolean;
+      reviewers?: string[];
+      labels?: string[];
+    }
   | { kind: "review"; number: number; verdict: PrReviewVerdict; body: string }
-  | { kind: "merge"; number: number; method: PrMergeMethod; delete_branch: boolean; head_oid: string };
+  | { kind: "merge"; number: number; method: PrMergeMethod; delete_branch: boolean; head_oid: string }
+  | { kind: "ready"; number: number; undo?: boolean }
+  | {
+      kind: "edit";
+      number: number;
+      title?: string;
+      body?: string;
+      base?: string;
+      add_reviewers?: string[];
+      remove_reviewers?: string[];
+      add_labels?: string[];
+      remove_labels?: string[];
+    }
+  | { kind: "close"; number: number; comment?: string; delete_branch?: boolean }
+  | { kind: "reopen"; number: number; comment?: string }
+  | { kind: "update_branch"; number: number; rebase?: boolean };
 
 /**
  * The full context payload. Declared inside GitHubPanel until `check:types`
