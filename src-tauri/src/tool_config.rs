@@ -1734,6 +1734,7 @@ pub struct EffectiveStewardPolicy {
     pub slow_critical: bool,
     pub clean_critical: bool,
     pub clean_retention_days: u32,
+    pub allow_cloud_llm: bool,
     pub overridden: bool,
 }
 
@@ -1760,6 +1761,8 @@ pub struct ManviStewardSettings {
     pub clean_critical: bool,
     #[serde(default = "steward_default_retention_days")]
     pub clean_retention_days: u32,
+    #[serde(default = "steward_default_false")]
+    pub allow_cloud_llm: bool,
     #[serde(default)]
     pub repositories: std::collections::BTreeMap<String, RepoStewardOverride>,
 }
@@ -1773,6 +1776,7 @@ impl Default for ManviStewardSettings {
             slow_critical: false,
             clean_critical: false,
             clean_retention_days: STEWARD_DEFAULT_RETENTION_DAYS,
+            allow_cloud_llm: false,
             repositories: std::collections::BTreeMap::new(),
         }
     }
@@ -1851,6 +1855,7 @@ impl ManviStewardSettings {
                 .and_then(|o| o.clean_critical)
                 .unwrap_or(self.clean_critical),
             clean_retention_days: self.clean_retention_days,
+            allow_cloud_llm: self.allow_cloud_llm,
             overridden: over.is_some_and(|o| !o.is_empty()),
         }
     }
@@ -1893,6 +1898,7 @@ impl ManviStewardSettings {
             "clean_retention_days",
             &mut settings.clean_retention_days,
         );
+        field(object, "allow_cloud_llm", &mut settings.allow_cloud_llm);
         if let Some(repos_val) = object.get("repositories") {
             match repos_val.as_object() {
                 Some(repos_map) => {
@@ -7043,6 +7049,7 @@ mod model_setting_tests {
                 slow_critical: true,
                 clean_critical: false,
                 clean_retention_days: 14,
+                allow_cloud_llm: false,
                 repositories: std::collections::BTreeMap::new(),
             })
             .unwrap();
@@ -7130,16 +7137,23 @@ mod model_setting_tests {
         assert!(defaults.enabled && defaults.message_agents);
         assert!(!defaults.clean_critical, "deleting build caches is opt-in");
         assert!(!defaults.slow_critical, "slowing agents is opt-in");
+        assert!(!defaults.allow_cloud_llm, "cloud LLM calls are opt-in");
+        assert!(!defaults.effective_for(None).allow_cloud_llm);
         // A settings file that never named them reads the same defaults.
         let unnamed =
             ManviStewardSettings::from_stored(serde_json::json!({ "interval_secs": 300 }));
-        assert!(!unnamed.clean_critical && !unnamed.slow_critical);
+        assert!(!unnamed.clean_critical && !unnamed.slow_critical && !unnamed.allow_cloud_llm);
+        let deser: ManviStewardSettings =
+            serde_json::from_str(r#"{"interval_secs": 300}"#).unwrap();
+        assert!(!deser.allow_cloud_llm);
         // A saved choice to switch them on is kept.
         let chosen = ManviStewardSettings::from_stored(serde_json::json!({
             "clean_critical": true,
-            "slow_critical": true
+            "slow_critical": true,
+            "allow_cloud_llm": true
         }));
-        assert!(chosen.clean_critical && chosen.slow_critical);
+        assert!(chosen.clean_critical && chosen.slow_critical && chosen.allow_cloud_llm);
+        assert!(chosen.effective_for(None).allow_cloud_llm);
     }
 
     #[test]

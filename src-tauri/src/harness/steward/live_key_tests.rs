@@ -141,6 +141,7 @@ fn a_refused_key_reads_rejected_everywhere_and_a_fixed_account_recovers_live() {
     let status = || build_status(runtime(), ManviStewardSettings::default(), &manvi, None);
     let evaluate = cleanup_evaluator(&model, |system, user, max_tokens| {
         deps.call_manvi_assist_checked(&selection, system, user, max_tokens, true)
+            .map(|completion| completion.text)
     });
 
     // --- A key Anthropic refuses ---

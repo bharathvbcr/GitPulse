@@ -136,11 +136,12 @@ describe("ManviStewardSettings", () => {
     expect(body).not.toContain("ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789");
   });
 
-  it("messages agents by default and leaves cleaning and slowing for the person to switch on", () => {
+  it("messages agents by default and leaves cleaning, slowing, and cloud reasoning for the person to switch on", () => {
     expect(DEFAULT_MANVI_STEWARD_SETTINGS.enabled).toBe(true);
     expect(DEFAULT_MANVI_STEWARD_SETTINGS.message_agents).toBe(true);
     expect(DEFAULT_MANVI_STEWARD_SETTINGS.clean_critical).toBe(false);
     expect(DEFAULT_MANVI_STEWARD_SETTINGS.slow_critical).toBe(false);
+    expect(DEFAULT_MANVI_STEWARD_SETTINGS.allow_cloud_llm).toBe(false);
   });
 
   it("keeps three days of build caches by default and selects the 3d choice", () => {

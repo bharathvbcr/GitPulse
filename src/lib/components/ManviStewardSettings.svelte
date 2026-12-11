@@ -379,6 +379,14 @@
       onchange={(next) => void saveGlobal({ clean_critical: next })}
     />
 
+    <SettingToggle
+      label="Allow cloud model reasoning for steward"
+      description="By default, the steward sends deterministic directives and uses age-gated cleanup rules without calling a cloud model (local loopback models continue to run when memory is healthy). Turn this on to let Manvi call your configured cloud model when active agent sessions exist; token usage is recorded in the spend ledger."
+      checked={settings.allow_cloud_llm}
+      disabled={busy || !readOk || !settings.enabled}
+      onchange={(next) => void saveGlobal({ allow_cloud_llm: next })}
+    />
+
     <div class="space-y-1 pt-1" data-testid="manvi-steward-retention">
       <p class="text-textPrimary">Minimum cache age before critical cleanup</p>
       <SettingSegment
