@@ -241,9 +241,32 @@
   import "./lib/diff/conflictSession";
   import { flushPendingWrites } from "./lib/async/deferredWrite";
   import { isSettingsSectionId, type SettingsSectionId } from "./lib/ui/settingsSections";
+  import {
+    focusWindow,
+    listOpenWindows,
+    openPopoutWindow,
+    REDOCK_EVENT,
+    WINDOWS_CHANGED_EVENT,
+    type PopoutKind,
+    type RedockPayload,
+    type WindowEntry,
+  } from "./lib/windowing/popout";
 
   const isPopoutMode =
     typeof window !== "undefined" && /[?&]popout=(diff|terminal)\b/.test(window.location.search);
+
+  let openWindows = $state<WindowEntry[]>([]);
+
+  async function detachActivePane(preferredKind?: PopoutKind) {
+    const repoPath = get(repoStore).currentPath;
+    if (!repoPath) return;
+    const kind: PopoutKind =
+      preferredKind ?? (get(repoStore).terminalOpen ? "terminal" : "diff");
+    const result = await openPopoutWindow(kind, repoPath);
+    if (!result.opened && result.reason) {
+      toastStore.info(result.reason);
+    }
+  }
 
   let isRebaseModalOpen = $state(false);
   let isCloneModalOpen = $state(false);
@@ -1196,18 +1219,20 @@
         return;
       }
     };
-    window.addEventListener("keydown", handleGlobalKeydown);
-    track(() => window.removeEventListener("keydown", handleGlobalKeydown));
+    if (!isPopoutMode) {
+      window.addEventListener("keydown", handleGlobalKeydown);
+      track(() => window.removeEventListener("keydown", handleGlobalKeydown));
 
-    // Window geometry is remembered like everything else about a session.
-    // Detached from runBootSequence: a slow monitor enumeration must not delay
-    // the workspace restoring, and a refusal here is never fatal.
-    void installWindowStatePersistence(isTauri()).then(
-      (dispose) => track(dispose),
-      (error) => diagnostics.warn("boot:window-state", error),
-    );
+      // Window geometry is remembered like everything else about a session.
+      // Detached from runBootSequence: a slow monitor enumeration must not delay
+      // the workspace restoring, and a refusal here is never fatal.
+      void installWindowStatePersistence(isTauri()).then(
+        (dispose) => track(dispose),
+        (error) => diagnostics.warn("boot:window-state", error),
+      );
+    }
 
-    if (isTauri()) {
+    if (isTauri() && !isPopoutMode) {
       loadModsBoot()
         .then((boot) => boot.startMods(track, reportMods))
         .catch((error) => {
@@ -1227,6 +1252,34 @@
       );
       track(nativeMenuState.subscribe((state) => sync.update(state)));
       track(() => sync.dispose());
+
+      void listOpenWindows()
+        .then((windows) => {
+          openWindows = windows;
+        })
+        .catch(() => {});
+      void listen<WindowEntry[]>(WINDOWS_CHANGED_EVENT, (event) => {
+        if (Array.isArray(event.payload)) openWindows = event.payload;
+      }).then(
+        (unlisten) => track(unlisten),
+        (error) => diagnostics.warn("boot:windows-changed", error),
+      );
+      void listen<RedockPayload>(REDOCK_EVENT, (event) => {
+        const payload = event.payload;
+        if (!payload) return;
+        interfaceStore.setGlobalSurface("repository");
+        if (payload.repoPath && get(repoStore).currentPath !== payload.repoPath) {
+          void openFromExternal(payload.repoPath);
+        }
+        if (payload.kind === "terminal") {
+          repoStore.setTerminalOpen(true);
+        } else if (payload.kind === "diff") {
+          repoStore.setActiveTab("work", "overview");
+        }
+      }).then(
+        (unlisten) => track(unlisten),
+        (error) => diagnostics.warn("boot:redock", error),
+      );
     }
 
     async function focusAgentRequest(id: string) {
@@ -1350,6 +1403,8 @@
         interfaceStore.setGlobalSurface("repository");
         void repoStore.activateTabByDigit(digit);
       },
+      focusWindow: (label) => void focusWindow(label),
+      detachActivePane: () => void detachActivePane(),
       openError: (message) => toastStore.error(message),
       setDropActive: (active) => {
         setDropOverlay(active);
@@ -1378,34 +1433,36 @@
         routeRepoChange(repo, polled, blocked, { ...fileDerivedTargets, repoState: () => {} });
       }),
     );
-    const bootPromise = runBootSequence(
-      {
-        subscribeNativeShell,
-        takePendingOpen,
-        restoreWorkspace: () => repoStore.restoreWorkspace(),
-        safeMode: async () => (await crashDeps.safeMode()).active,
-        openRepo: openFromExternal,
-        syncRecentMenu: () => syncRecentMenu([...get(repoStore).recentRepos]),
-        handleRepoChanged: (path, change) => {
-          activity.noteWatcherEvent();
-          const blocked = path
-            ? get(repoStore).openTabs.some((tab) => tab.trustRequired === true && tab.path === path)
-            : false;
-          routeRepoChange(path, change ?? null, blocked, {
-            ...fileDerivedTargets,
-            repoState: (repo) => void repoStore.handleRepoChanged(repo),
-          });
-        },
-        listenRepoChanged: (changed) =>
-          listen<RepoChangedPayload>("repo-changed", (event) =>
-            changed(event.payload?.path, readRepoChange(event.payload?.change)),
-          ),
-        track,
-        onError: (step, err) => diagnostics.warn(`boot:${step}`, err),
-      },
-      [...$repoStore.recentRepos],
-      shellHandlers,
-    );
+    const bootPromise = isPopoutMode
+      ? Promise.resolve()
+      : runBootSequence(
+          {
+            subscribeNativeShell,
+            takePendingOpen,
+            restoreWorkspace: () => repoStore.restoreWorkspace(),
+            safeMode: async () => (await crashDeps.safeMode()).active,
+            openRepo: openFromExternal,
+            syncRecentMenu: () => syncRecentMenu([...get(repoStore).recentRepos]),
+            handleRepoChanged: (path, change) => {
+              activity.noteWatcherEvent();
+              const blocked = path
+                ? get(repoStore).openTabs.some((tab) => tab.trustRequired === true && tab.path === path)
+                : false;
+              routeRepoChange(path, change ?? null, blocked, {
+                ...fileDerivedTargets,
+                repoState: (repo) => void repoStore.handleRepoChanged(repo),
+              });
+            },
+            listenRepoChanged: (changed) =>
+              listen<RepoChangedPayload>("repo-changed", (event) =>
+                changed(event.payload?.path, readRepoChange(event.payload?.change)),
+              ),
+            track,
+            onError: (step, err) => diagnostics.warn(`boot:${step}`, err),
+          },
+          [...$repoStore.recentRepos],
+          shellHandlers,
+        );
 
     // Sessions ended together by one external signal: say what ended them and
     // offer to resume their Claude conversations.
@@ -1463,7 +1520,7 @@
 
     // Signal main-window readiness only after every boot/event listener is
     // attached so Rust's emit_to("main", ...) replay never drops an event.
-    if (isTauri()) {
+    if (isTauri() && !isPopoutMode) {
       void Promise.allSettled([
         bootPromise,
         waitForBootListeners(),
@@ -1688,6 +1745,7 @@
   const uiFontScale = $derived($interfaceStore.uiFontScale);
 
   $effect(() => {
+    if (isPopoutMode) return;
     const scale = uiFontScale;
     void (async () => {
       if (!zoomSetterResolved) {
@@ -2141,7 +2199,19 @@
       <LazyMount load={loadShortcutsModal} name="The shortcuts sheet" props={{ isOpen: isShortcutsOpen, onClose: () => (isShortcutsOpen = false) }} />
     {/if}
     {#if paletteMounted}
-      <LazyMount load={loadCommandPalette} name="The command palette" props={{ openSignal: paletteOpenSignal, onClone: openCloneDialog, onRebase: openRebaseDialog }} />
+      <LazyMount
+        load={loadCommandPalette}
+        name="The command palette"
+        props={{
+          openSignal: paletteOpenSignal,
+          onClone: openCloneDialog,
+          onRebase: openRebaseDialog,
+          openWindows,
+          currentWindowLabel: "main",
+          onFocusWindow: (label: string) => void focusWindow(label),
+          onDetachPane: (kind?: PopoutKind) => void detachActivePane(kind),
+        }}
+      />
     {/if}
     {#if branchCleanupMounted}
       <LazyMount load={loadBranchCleanupModal} name="Branch cleanup" props={{ isOpen: isBranchCleanupOpen, onClose: () => (isBranchCleanupOpen = false) }} />
@@ -2159,8 +2229,8 @@
       <LazyMount load={loadDiagnosticsModal} name="Diagnostics" props={{ isOpen: isDiagnosticsOpen, onClose: () => (isDiagnosticsOpen = false), onReportIssue: () => openHelpPage("issues/new/choose") }} />
     {/if}
   </svelte:boundary>
-  <Splash />
   {:else}
     <LazyView load={loadPopoutShell} name="Detached Window" />
   {/if}
+  <Splash />
 </div>

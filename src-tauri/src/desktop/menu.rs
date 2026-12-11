@@ -32,6 +32,9 @@ const FLEET_ACCEL: &str = "CmdOrCtrl+Shift+F";
 /// claim it, and it sits beside Fleet rather than on a reserved chord.
 const AGENTS_ACCEL: &str = "CmdOrCtrl+Shift+A";
 
+/// Re-dock focused detached window accelerator (⌘⇧D / Ctrl+Shift+D).
+const REDOCK_WINDOW_ACCEL: &str = "CmdOrCtrl+Shift+D";
+
 /// File-menu digit shortcuts: ⌘1–⌘8 select repository tab 1–8 and ⌘9 the last
 /// one, as a browser does. The same on every OS, and a native accelerator so it
 /// works while focus is in the terminal or an editor. The views must not reuse
@@ -161,6 +164,7 @@ pub fn build_native_menu<R: Runtime>(
     app: &AppHandle<R>,
     recents: &[String],
     state: &super::state::MenuState,
+    windows: &[super::windows::WindowEntry],
 ) -> tauri::Result<Menu<R>> {
     let pkg = app.package_info();
     let about = AboutMetadata {
@@ -488,18 +492,8 @@ pub fn build_native_menu<R: Runtime>(
         ],
     )?;
 
-    let window_menu = Submenu::with_id_and_items(
-        app,
-        WINDOW_SUBMENU_ID,
-        "Window",
-        true,
-        &[
-            &PredefinedMenuItem::minimize(app, None)?,
-            &PredefinedMenuItem::maximize(app, None)?,
-            &PredefinedMenuItem::separator(app)?,
-            &PredefinedMenuItem::close_window(app, None)?,
-        ],
-    )?;
+    let window_menu = Submenu::with_id_and_items(app, WINDOW_SUBMENU_ID, "Window", true, &[])?;
+    populate_window_submenu(app, &window_menu, windows, state)?;
 
     let help_menu = Submenu::with_id_and_items(
         app,
@@ -589,6 +583,78 @@ pub fn build_native_menu<R: Runtime>(
     Ok(menu)
 }
 
+/// Populates `WINDOW_SUBMENU_ID` with OS items, detach/re-dock controls, and
+/// live checkable window switcher entries for `"main"` and each open popout.
+fn populate_window_submenu<R: Runtime>(
+    app: &AppHandle<R>,
+    window_menu: &Submenu<R>,
+    windows: &[super::windows::WindowEntry],
+    state: &super::state::MenuState,
+) -> tauri::Result<()> {
+    let popout_focused = windows
+        .iter()
+        .any(|w| w.focused && w.kind != super::windows::WindowKind::Main);
+
+    window_menu.append(&PredefinedMenuItem::minimize(app, None)?)?;
+    window_menu.append(&PredefinedMenuItem::maximize(app, None)?)?;
+    window_menu.append(&PredefinedMenuItem::separator(app)?)?;
+
+    let detach_item = MenuItem::with_id(
+        app,
+        actions::DETACH_ACTIVE_PANE,
+        "Detach Active Pane",
+        state.enabled(actions::DETACH_ACTIVE_PANE),
+        None::<&str>,
+    )?;
+    let redock_item = MenuItem::with_id(
+        app,
+        actions::REDOCK_FOCUSED_WINDOW,
+        "Re-dock Focused Window",
+        popout_focused,
+        Some(REDOCK_WINDOW_ACCEL),
+    )?;
+    window_menu.append(&detach_item)?;
+    window_menu.append(&redock_item)?;
+    window_menu.append(&PredefinedMenuItem::separator(app)?)?;
+
+    for win in windows {
+        window_menu.append(&CheckMenuItem::with_id(
+            app,
+            NativeAction::focus_window_menu_id(&win.label),
+            super::state::menu_text(&win.menu_title()),
+            true,
+            win.focused,
+            None::<&str>,
+        )?)?;
+    }
+
+    window_menu.append(&PredefinedMenuItem::separator(app)?)?;
+    window_menu.append(&PredefinedMenuItem::close_window(app, None)?)?;
+    Ok(())
+}
+
+/// Replaces only the `Window` submenu's items in place so opening, closing, or
+/// focusing detached windows never rebuilds the root menu or flickers open menus.
+pub fn update_window_submenu<R: Runtime>(
+    app: &AppHandle<R>,
+    menu: &Menu<R>,
+    windows: &[super::windows::WindowEntry],
+    state: &super::state::MenuState,
+) -> tauri::Result<()> {
+    for entry in menu.items()? {
+        if let MenuItemKind::Submenu(sub) = entry {
+            if sub.id().as_ref() == WINDOW_SUBMENU_ID {
+                for existing in sub.items()? {
+                    let _ = sub.remove(&existing);
+                }
+                populate_window_submenu(app, &sub, windows, state)?;
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Updates in place so a status refresh does not replace an open native menu.
 pub fn apply_presentation<R: Runtime>(
     menu: &Menu<R>,
@@ -601,7 +667,9 @@ pub fn apply_presentation<R: Runtime>(
         for entry in items {
             let id = entry.id().as_ref();
             let dynamic = id.starts_with(actions::RECENT_PREFIX)
-                || id.starts_with(actions::REPOSITORY_PREFIX);
+                || id.starts_with(actions::REPOSITORY_PREFIX)
+                || id.starts_with(actions::FOCUS_WINDOW_PREFIX)
+                || id == actions::REDOCK_FOCUSED_WINDOW;
             let label = state.labels.iter().find(|label| label.id == id);
             match &entry {
                 MenuItemKind::Submenu(sub) => visit(sub.items()?, state)?,
@@ -751,6 +819,7 @@ mod tests {
             ("settings", SETTINGS_ACCEL),
             ("fleet", FLEET_ACCEL),
             ("agents", AGENTS_ACCEL),
+            ("redock window", REDOCK_WINDOW_ACCEL),
         ]
         .into_iter()
         .map(|(owner, accel)| (owner.to_string(), resolved(accel, macos)))
@@ -783,6 +852,7 @@ mod tests {
             SETTINGS_ACCEL,
             FLEET_ACCEL,
             AGENTS_ACCEL,
+            REDOCK_WINDOW_ACCEL,
         ] {
             assert!(
                 !accel.eq_ignore_ascii_case("Shift+F10"),

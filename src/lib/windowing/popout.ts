@@ -1,6 +1,25 @@
+import { invoke } from "@tauri-apps/api/core";
 import { isTauri } from "../platform";
 
 export type PopoutKind = "diff" | "terminal";
+export type WindowKind = "main" | PopoutKind;
+
+export interface WindowEntry {
+  label: string;
+  kind: WindowKind;
+  title: string;
+  repoPath: string | null;
+  focused: boolean;
+}
+
+export interface RedockPayload {
+  label: string;
+  kind: WindowKind;
+  repoPath: string | null;
+}
+
+export const WINDOWS_CHANGED_EVENT = "gitpulse-windows-changed";
+export const REDOCK_EVENT = "gitpulse-redock";
 
 export interface PopoutTarget {
   kind: PopoutKind;
@@ -50,12 +69,78 @@ export function popoutWindowTitle(kind: PopoutKind, repoPath: string | null): st
   return leaf ? `${base} — ${leaf}` : base;
 }
 
+export async function getCurrentWindowLabel(): Promise<string> {
+  if (isTauri()) {
+    try {
+      const { getCurrentWindow } = await import("@tauri-apps/api/window");
+      return getCurrentWindow().label;
+    } catch {
+      // Fallback below when Tauri window API is unavailable.
+    }
+  }
+  if (typeof window !== "undefined") {
+    const target = parsePopoutQuery(window.location.search);
+    if (target) return `waylode-popout-${target.kind}-1`;
+  }
+  return "main";
+}
+
+export async function listOpenWindows(): Promise<WindowEntry[]> {
+  if (!isTauri()) return [];
+  return invoke<WindowEntry[]>("cmd_list_windows");
+}
+
+export async function registerPopoutWindow(
+  label: string,
+  kind: PopoutKind,
+  title: string,
+  repoPath: string | null,
+): Promise<WindowEntry | null> {
+  if (!isTauri()) return null;
+  return invoke<WindowEntry>("cmd_register_popout_window", {
+    label,
+    kind,
+    title,
+    repoPath,
+  });
+}
+
+export async function focusWindow(label: string): Promise<boolean> {
+  if (!isTauri()) return false;
+  return invoke<boolean>("cmd_focus_window", { label });
+}
+
+export async function redockWindow(label?: string | null): Promise<RedockPayload | null> {
+  if (!isTauri()) return null;
+  return invoke<RedockPayload | null>("cmd_redock_window", {
+    label: label ?? null,
+  });
+}
+
+export async function dispatchWindowCommand(
+  id: string,
+  options: { path?: string | null; targetLabel?: string | null } = {},
+): Promise<boolean> {
+  if (!isTauri()) return false;
+  return invoke<boolean>("cmd_dispatch_window_command", {
+    id,
+    path: options.path ?? null,
+    targetLabel: options.targetLabel ?? null,
+  });
+}
+
 export interface PopoutWindowDeps {
   tauri?: boolean;
   createWebviewWindow?: (
     label: string,
     options: { url: string; title: string; width: number; height: number },
   ) => Promise<void> | void;
+  registerWindow?: (entry: {
+    label: string;
+    kind: PopoutKind;
+    title: string;
+    repoPath: string | null;
+  }) => Promise<unknown> | unknown;
   openBrowserWindow?: (url: string, label: string) => unknown;
   baseHref?: string;
 }
@@ -92,6 +177,11 @@ export async function openPopoutWindow(
           void win.once("tauri://created", () => resolve());
           void win.once("tauri://error", (err) => reject(err));
         });
+      }
+      if (deps.registerWindow) {
+        await deps.registerWindow({ label, kind, title, repoPath });
+      } else if (!deps.createWebviewWindow) {
+        await registerPopoutWindow(label, kind, title, repoPath);
       }
       return { opened: true, mode: "tauri", label, url };
     } catch (err) {

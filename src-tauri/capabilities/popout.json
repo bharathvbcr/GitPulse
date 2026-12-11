@@ -424,6 +424,11 @@
     "allow-cmd-transcript-fts-search",
     "allow-cmd-mcp-inspector-recent",
     "allow-cmd-workspace-import-preview",
-    "allow-cmd-export-diagnostics-bundle"
+    "allow-cmd-export-diagnostics-bundle",
+    "allow-cmd-list-windows",
+    "allow-cmd-register-popout-window",
+    "allow-cmd-focus-window",
+    "allow-cmd-redock-window",
+    "allow-cmd-dispatch-window-command"
   ]
 }
