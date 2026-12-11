@@ -2602,7 +2602,7 @@ mod tests {
             }
         }
         assert!(
-            started.elapsed() < Duration::from_secs(2),
+            started.elapsed() < crate::test_support::coverage_relaxed(Duration::from_secs(2)),
             "controller List RPC stalled behind slow observer ({:?})",
             started.elapsed()
         );

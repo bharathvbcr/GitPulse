@@ -301,7 +301,6 @@ site | src/runner/tunnel.rs | MockDaemonTransport::open | 1 | fixture-delay   # 
 site | src/runner/tunnel.rs | mock_transport_multiplexes_out_of_order_requests_by_id | 0 | race-widen   # lets the slow call reach the pipe first; each reply is matched by id whatever the order
 
 # src/storage/hygiene/global/tests.rs
-site | src/remote/tests.rs | ptyd_takeover_retries_through_post_fin_drain_race_and_succeeds | 1 | unbounded-poll   # the fake ptyd listener polls a non-blocking accept; it ends when the test drops the socket
 site | src/storage/hygiene/global/tests.rs | wait | 0 | bounded-poll
 
 # src/supervisor.rs

@@ -42,19 +42,18 @@ use std::path::Path;
 use std::time::Duration;
 
 /// A watch ends this long after its last start/renew.
-pub(crate) const LEASE_MS: i64 = 60_000;
+pub const LEASE_MS: i64 = 60_000;
 /// Most terminals one device may watch at once.
-pub(crate) const MAX_WATCHES_PER_DEVICE: usize = 4;
+pub const MAX_WATCHES_PER_DEVICE: usize = 4;
 /// Default ceiling for a transcript-seeded snapshot.
-#[cfg_attr(not(unix), allow(dead_code))]
-pub(crate) const TAIL_BYTES: usize = 64 * 1024;
+pub const TAIL_BYTES: usize = 64 * 1024;
 /// Raw bytes per `PtyOutput`. The 16 KiB `FrameClass::Pty` ceiling applies to
 /// the encrypted JSON event, in which the bytes are base64 (4/3 larger), so a
 /// raw chunk must stay well under 12 KiB.
-pub(crate) const CHUNK_RAW_BYTES: usize = 8 * 1024;
+pub const CHUNK_RAW_BYTES: usize = 8 * 1024;
 /// `ESC c` (RIS): a full terminal reset, scrollback included. Used ONLY on the
 /// initial seed of a new watch so the remote screen starts cleanly.
-pub(crate) const RESET: &[u8] = b"\x1bc";
+pub const RESET: &[u8] = b"\x1bc";
 /// How far into a clipped snapshot to look for the first line break to start at.
 const HEAD_TRIM_WINDOW: usize = 4 * 1024;
 
@@ -69,8 +68,7 @@ pub struct PtyTail {
 
 /// Decodes a [`TranscriptRead`] into a [`PtyTail`], failing closed if the host
 /// did not mark the tail redacted.
-#[cfg_attr(not(unix), allow(dead_code))]
-pub(crate) fn tail_from_read(read: TranscriptRead) -> Result<PtyTail, String> {
+pub fn tail_from_read(read: TranscriptRead) -> Result<PtyTail, String> {
     match read {
         TranscriptRead::Found(tail) => {
             if !tail.redacted {
@@ -93,7 +91,7 @@ pub(crate) fn tail_from_read(read: TranscriptRead) -> Result<PtyTail, String> {
 
 /// What a start/stop request did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WatchOutcome {
+pub enum WatchOutcome {
     Started,
     Renewed,
     Stopped,
@@ -107,7 +105,7 @@ pub(crate) enum WatchOutcome {
 
 /// Something worth a log line. Never carries output bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct AuditEvent {
+pub struct AuditEvent {
     pub device: String,
     pub session: String,
     pub what: &'static str,
@@ -115,7 +113,7 @@ pub(crate) struct AuditEvent {
 
 /// One `PtyOutput` to seal and send.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Emission {
+pub struct Emission {
     pub device: String,
     pub session_key: String,
     pub chunk_seq: u64,
@@ -147,7 +145,7 @@ struct Watch {
 
 /// Every device's watches for one tunnel connection.
 #[derive(Debug, Default)]
-pub(crate) struct PtyStreams {
+pub struct PtyStreams {
     watches: BTreeMap<(String, String), Watch>,
 }
 
@@ -160,7 +158,7 @@ fn event(device: &str, session: &str, what: &'static str) -> AuditEvent {
 }
 
 impl PtyStreams {
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.watches.is_empty()
     }
 
@@ -171,13 +169,13 @@ impl PtyStreams {
 
     /// Returns the set of terminal session IDs currently watched by at least
     /// one device.
-    pub(crate) fn watched_sessions(&self) -> BTreeSet<String> {
+    pub fn watched_sessions(&self) -> BTreeSet<String> {
         self.watches.keys().map(|(_, s)| s.clone()).collect()
     }
 
     /// Starts, renews or ends one watch. `known` is whether `session` is in
     /// the terminal list this device was sent.
-    pub(crate) fn watch(
+    pub fn watch(
         &mut self,
         device: &str,
         session: &str,
@@ -217,23 +215,23 @@ impl PtyStreams {
     }
 
     /// Ends watches whose lease has run out.
-    pub(crate) fn expire(&mut self, now_ms: i64) -> Vec<AuditEvent> {
+    pub fn expire(&mut self, now_ms: i64) -> Vec<AuditEvent> {
         self.remove_where("expired", |_, w| w.expires_ms <= now_ms)
     }
 
     /// Ends every watch of a device whose Noise session is gone.
-    pub(crate) fn retain_devices(&mut self, live: &[String]) -> Vec<AuditEvent> {
+    pub fn retain_devices(&mut self, live: &[String]) -> Vec<AuditEvent> {
         self.remove_where("device_gone", |(device, _), _| !live.contains(device))
     }
 
     /// Ends every watch of one device after a Noise rehandshake so the next
     /// watch starts fresh with a seed.
-    pub(crate) fn drop_device(&mut self, device: &str) -> Vec<AuditEvent> {
+    pub fn drop_device(&mut self, device: &str) -> Vec<AuditEvent> {
         self.remove_where("rehandshake", |(d, _), _| d == device)
     }
 
     /// Ends watches on terminals that are no longer in the terminal list.
-    pub(crate) fn retain_sessions(&mut self, live: &BTreeSet<&str>) -> Vec<AuditEvent> {
+    pub fn retain_sessions(&mut self, live: &BTreeSet<&str>) -> Vec<AuditEvent> {
         self.remove_where("session_gone", |(_, session), _| {
             !live.contains(session.as_str())
         })
@@ -263,7 +261,7 @@ impl PtyStreams {
     /// Subsequent live output for this watch is delivered via
     /// [`Self::push_live_chunk`] with no `\x1bc` resets. Calling `seed_device`
     /// on an already-seeded watch is a no-op.
-    pub(crate) fn seed_device(
+    pub fn seed_device(
         &mut self,
         device: &str,
         session: &str,
@@ -283,8 +281,7 @@ impl PtyStreams {
 
     /// Convenience wrapper that validates a [`TranscriptRead`] is redacted
     /// before seeding the watch.
-    #[cfg_attr(not(unix), allow(dead_code))]
-    pub(crate) fn seed_from_read(
+    pub fn seed_from_read(
         &mut self,
         device: &str,
         session: &str,
@@ -298,7 +295,7 @@ impl PtyStreams {
     /// observer connection to every seeded device watching `session`.
     ///
     /// Fails closed if `redacted` is `false`. Never emits `\x1bc` resets.
-    pub(crate) fn push_live_chunk(
+    pub fn push_live_chunk(
         &mut self,
         session: &str,
         chunk: &[u8],

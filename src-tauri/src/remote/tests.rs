@@ -900,14 +900,10 @@ fn ptyd_multi_client_desktop_controller_and_redacted_observer_coexist_without_ta
     });
 
     // Wait for waylode-ptyd socket to appear.
-    let wait_start = Instant::now();
-    while !sock_path.exists() {
-        assert!(
-            wait_start.elapsed() < Duration::from_secs(5),
-            "waylode-ptyd socket did not appear"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    assert!(
+        crate::test_support::wait_until(Duration::from_secs(5), || sock_path.exists()),
+        "waylode-ptyd socket did not appear"
+    );
 
     // 1. Daemon attaches directly as a host-redacted Observer.
     let coord = PtydPeerCoordinator::new();
@@ -923,7 +919,7 @@ fn ptyd_multi_client_desktop_controller_and_redacted_observer_coexist_without_ta
         .expect("desktop controller connects directly alongside observer");
     assert_eq!(ctrl.role, ClientRole::Controller);
     assert!(
-        ctrl.elapsed < Duration::from_millis(200),
+        ctrl.elapsed < crate::test_support::coverage_relaxed(Duration::from_millis(200)),
         "direct controller connect must not sleep 250ms (took {:?})",
         ctrl.elapsed
     );
@@ -976,8 +972,26 @@ fn ptyd_multi_client_desktop_controller_and_redacted_observer_coexist_without_ta
         }
     }
 
-    // Give the shell a moment to write its initial seed line into the ring.
-    std::thread::sleep(Duration::from_millis(80));
+    // Wait deterministically for the shell's initial seed line to hit the ring
+    // (the attached controller receives the same bytes from the PTY reader).
+    let mut seed_buf = Vec::new();
+    let _ = ctrl_reader
+        .get_ref()
+        .set_read_timeout(Some(crate::test_support::coverage_relaxed(
+            Duration::from_secs(5),
+        )));
+    loop {
+        let (hdr, payload) = proto::read_frame(&mut ctrl_reader).unwrap().unwrap();
+        let frame: HostFrame = proto::decode(&hdr).unwrap();
+        if let HostFrame::Output { session, .. } = frame {
+            if session == "term-1001-1" {
+                seed_buf.extend_from_slice(&payload);
+                if String::from_utf8_lossy(&seed_buf).contains("seed-secret=") {
+                    break;
+                }
+            }
+        }
+    }
 
     // 4. Disconnect the last controller -> server detaches controller views (Route::Hold).
     let _ = ctrl.stream.shutdown(Shutdown::Both);
@@ -1046,19 +1060,28 @@ fn ptyd_multi_client_desktop_controller_and_redacted_observer_coexist_without_ta
     // 6. Reopening a desktop controller connects directly without interrupting the observer.
     let ctrl2 = connect_desktop_controller(&sock_path, "0.2.0", Duration::from_secs(2))
         .expect("reopened desktop controller connects directly");
-    assert!(ctrl2.elapsed < Duration::from_millis(200));
+    assert!(ctrl2.elapsed < crate::test_support::coverage_relaxed(Duration::from_millis(200)));
 
     // Clean up all sessions and peers so idle_exit terminates the server cleanly.
     let mut ctrl2_stream = ctrl2.stream;
-    let _ = proto::write_frame(
+    let _ = ctrl2_stream.set_read_timeout(Some(crate::test_support::coverage_relaxed(
+        Duration::from_secs(5),
+    )));
+    proto::write_frame(
         &mut ctrl2_stream,
         &Envelope {
             id: 3,
             request: Request::StopAll,
         },
         &[],
-    );
-    std::thread::sleep(Duration::from_millis(50));
+    )
+    .unwrap();
+    loop {
+        let (hdr, _) = proto::read_frame(&mut ctrl2_stream).unwrap().unwrap();
+        if let HostFrame::Reply { id: 3, .. } = proto::decode(&hdr).unwrap() {
+            break;
+        }
+    }
     drop(ctrl2_stream);
     obs.close();
     coord.daemon_disconnect();
