@@ -21,6 +21,10 @@ pub const FORMAT_VERSION: u32 = 1;
 const MAX_OBJECTS: usize = 200_000;
 const MAX_SCAN_BLOBS: usize = 20_000;
 const MAX_SCAN_BLOB_BYTES: u64 = 8 * 1024 * 1024;
+/// Total-bytes ceiling for the inbound quarantine secret scan, which reads every
+/// candidate blob in one `git cat-file --batch` call. The outbound scan in
+/// [`check_for_secrets`] streams in `MAX_SCAN_BLOB_BYTES` batches instead.
+const MAX_SCAN_TOTAL_BYTES: u64 = 40 * 1024 * 1024;
 pub const MAX_BUNDLE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const RAW_CAP: usize = 16 * 1024 * 1024;
