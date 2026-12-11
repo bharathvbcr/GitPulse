@@ -436,9 +436,10 @@ fn schedule_devmap_refresh(repo_path: &str, repo_changed: bool) {
         }
     }
     let spawn_repo = repo.clone();
-    if let Err(err) = std::thread::Builder::new()
-        .name("wayloded-devmap-refresh".into())
-        .spawn(move || {
+    if let Err(err) = waylode_lib::supervisor::spawn_one_of_many(
+        "wayloded-devmap-refresh",
+        "wayloded-devmap-refresh",
+        move || {
             let _guard = InFlightRefreshGuard(spawn_repo.clone());
             let outcome = waylode_lib::devmap::live::start_refresh(&spawn_repo, repo_changed);
             if let Some(reason) = outcome.reason.as_deref() {
@@ -447,8 +448,8 @@ fn schedule_devmap_refresh(repo_path: &str, repo_changed: bool) {
                     outcome.decision
                 );
             }
-        })
-    {
+        },
+    ) {
         let mut guard = inflight.lock().unwrap_or_else(|e| e.into_inner());
         guard.remove(&repo);
         log::warn!("wayloded failed to spawn devmap refresh thread for {repo}: {err}");

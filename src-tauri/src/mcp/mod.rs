@@ -5833,9 +5833,10 @@ fn schedule_stale_devmap_refresh(repo_path: &str) {
         }
     }
     let spawn_repo = repo.clone();
-    if let Err(err) = std::thread::Builder::new()
-        .name("waylode-mcp-devmap-refresh".into())
-        .spawn(move || {
+    if let Err(err) = crate::supervisor::spawn_one_of_many(
+        "waylode-mcp-devmap-refresh",
+        "waylode-mcp-devmap-refresh",
+        move || {
             let _guard = InFlightRefreshGuard(spawn_repo.clone());
             let outcome = crate::devmap::live::start_refresh(&spawn_repo, true);
             if let Some(reason) = outcome.reason.as_deref() {
@@ -5844,8 +5845,8 @@ fn schedule_stale_devmap_refresh(repo_path: &str) {
                     outcome.decision
                 );
             }
-        })
-    {
+        },
+    ) {
         let mut guard = inflight.lock().unwrap_or_else(|e| e.into_inner());
         guard.remove(&repo);
         log::warn!("waylode-mcp failed to spawn devmap refresh thread for {repo}: {err}");
@@ -18738,7 +18739,8 @@ mod deferral_retry_tests {
         )
         .expect("collision_risk must not fail when devmap CLI is absent");
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(10),
+            started.elapsed()
+                < crate::test_support::env::coverage_relaxed(std::time::Duration::from_secs(10)),
             "stale MCP calls must remain non-blocking"
         );
         let items = risk["items"].as_array().expect("items array");
