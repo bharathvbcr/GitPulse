@@ -788,7 +788,7 @@ impl BestOfNCoordinator {
             if loser.id == winner.id {
                 continue;
             }
-            retired.push(retire_candidate_lane(&race.repo_path, loser));
+            retired.push(retire_candidate_lane(&race.repo_path, loser, gate));
         }
 
         let mut guard = self
@@ -825,10 +825,11 @@ impl BestOfNCoordinator {
                 "Best-of-N race '{race_id}' is already promoted."
             )));
         }
+        let mut gate = |args: &[&str]| harness_git_gate(&race.repo_path, args);
         let mut retired = Vec::with_capacity(race.candidates.len());
         for cand in &race.candidates {
             if cand.status != CandidateStatus::Retired && cand.status != CandidateStatus::Promoted {
-                retired.push(retire_candidate_lane(&race.repo_path, cand));
+                retired.push(retire_candidate_lane(&race.repo_path, cand, &mut gate));
             }
         }
         let mut guard = self
@@ -845,9 +846,31 @@ impl BestOfNCoordinator {
     }
 }
 
-fn retire_candidate_lane(repo_path: &str, cand: &CandidateLane) -> RetiredCandidateOutcome {
+fn normalize_git_argv<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    if args.first().copied() == Some("git") {
+        args.to_vec()
+    } else {
+        std::iter::once("git").chain(args.iter().copied()).collect()
+    }
+}
+
+fn harness_git_gate(repo_path: &str, args: &[&str]) -> Result<(), CommandError> {
+    let argv = normalize_git_argv(args);
+    crate::engine::process::mark_user_action(repo_path);
+    crate::harness::guard_command(repo_path, &argv).map_err(CommandError::plain)?;
+    Ok(())
+}
+
+fn retire_candidate_lane(
+    repo_path: &str,
+    cand: &CandidateLane,
+    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+) -> RetiredCandidateOutcome {
     let mut errors = Vec::new();
-    let worktree_removed = match remove_worktree(repo_path, &cand.worktree_path, true) {
+    let remove_args = ["worktree", "remove", "--force", cand.worktree_path.as_str()];
+    let worktree_removed = match gate(&remove_args)
+        .and_then(|()| remove_worktree(repo_path, &cand.worktree_path, true))
+    {
         Ok(removal) => {
             if let Some(err) = removal.cleanup_error {
                 errors.push(err);
@@ -859,16 +882,23 @@ fn retire_candidate_lane(repo_path: &str, cand: &CandidateLane) -> RetiredCandid
             false
         }
     };
-    let branch_deleted = match validate_repo(repo_path) {
-        Ok(repo) => match git_captured(&repo, &["branch", "-D", &cand.branch]) {
-            Ok(out) if out.success => true,
-            Ok(out) => {
-                let err_text = String::from_utf8_lossy(&out.stderr);
-                if !err_text.trim().is_empty() {
-                    errors.push(err_text.trim().to_string());
+    let delete_args = ["branch", "-D", cand.branch.as_str()];
+    let branch_deleted = match gate(&delete_args) {
+        Ok(()) => match validate_repo(repo_path) {
+            Ok(repo) => match git_captured(&repo, &delete_args) {
+                Ok(out) if out.success => true,
+                Ok(out) => {
+                    let err_text = String::from_utf8_lossy(&out.stderr);
+                    if !err_text.trim().is_empty() {
+                        errors.push(err_text.trim().to_string());
+                    }
+                    false
                 }
-                false
-            }
+                Err(e) => {
+                    errors.push(e.into_message());
+                    false
+                }
+            },
             Err(e) => {
                 errors.push(e.into_message());
                 false
@@ -1032,7 +1062,7 @@ pub async fn cmd_best_of_n_promote(
                 "Race does not belong to the requested repository.",
             ));
         }
-        let mut gate = |_argv: &[&str]| Ok(());
+        let mut gate = |args: &[&str]| harness_git_gate(&repo_path, args);
         shared_coordinator().promote_winner(
             &race_id,
             &candidate_id,
@@ -1311,5 +1341,148 @@ mod tests {
         assert!(coordinator
             .create_race(&root.to_string_lossy(), "Title", "Prompt", &dup, None)
             .is_err());
+    }
+
+    #[test]
+    fn normalize_git_argv_prepends_git_once() {
+        assert_eq!(
+            normalize_git_argv(&["branch", "-D", "race/cand-1"]),
+            vec!["git", "branch", "-D", "race/cand-1"]
+        );
+        assert_eq!(
+            normalize_git_argv(&["git", "worktree", "remove", "--force", "/tmp/wt"]),
+            vec!["git", "worktree", "remove", "--force", "/tmp/wt"]
+        );
+    }
+
+    #[test]
+    fn refusing_gate_blocks_promote_before_merge_and_blocks_retire_deletions() {
+        let (_dir, root) = init_repo();
+        let wt_parent = root.join(".races-gate-test");
+        let coordinator = BestOfNCoordinator::new();
+
+        let race = coordinator
+            .create_race(
+                &root.to_string_lossy(),
+                "Gate enforcement",
+                "Verify gate blocks merge and loser teardown",
+                &[
+                    BestOfNCandidateSpec {
+                        label: "Winner".into(),
+                        provider: "claude".into(),
+                        model: Some("sonnet".into()),
+                    },
+                    BestOfNCandidateSpec {
+                        label: "Loser".into(),
+                        provider: "codex".into(),
+                        model: Some("gpt-5-codex".into()),
+                    },
+                ],
+                Some(&wt_parent),
+            )
+            .expect("create race");
+
+        let winner_wt = PathBuf::from(&race.candidates[0].worktree_path);
+        std::fs::write(winner_wt.join("lib.rs"), "pub fn v() -> i32 { 99 }\n").unwrap();
+        git(&winner_wt, &["add", "."]);
+        git(&winner_wt, &["commit", "-qm", "winner commit"]);
+
+        let loser = &race.candidates[1];
+        let loser_wt = PathBuf::from(&loser.worktree_path);
+        std::fs::write(loser_wt.join("lib.rs"), "pub fn v() -> i32 { 7 }\n").unwrap();
+        git(&loser_wt, &["add", "."]);
+        git(&loser_wt, &["commit", "-qm", "loser commit"]);
+
+        // 1. A gate that refuses everything must stop promote_winner before main moves.
+        let mut seen_blocked: Vec<Vec<String>> = Vec::new();
+        let mut deny_all = |args: &[&str]| -> Result<(), CommandError> {
+            seen_blocked.push(args.iter().map(|s| (*s).to_string()).collect());
+            Err(CommandError::plain("policy refused git mutation"))
+        };
+        let err = coordinator
+            .promote_winner(&race.id, "cand-1", None, false, false, &mut deny_all)
+            .expect_err("refusing gate must block promotion");
+        assert!(
+            err.message().contains("policy refused git mutation"),
+            "unexpected error: {}",
+            err.message()
+        );
+        assert!(
+            !seen_blocked.is_empty(),
+            "gate must be consulted before merging"
+        );
+        assert!(
+            git(&root, &["show", "main:lib.rs"]).contains("1"),
+            "main must remain untouched when gate refuses"
+        );
+        assert_eq!(
+            coordinator.get_race(&race.id).unwrap().status,
+            RaceStatus::Running
+        );
+        assert!(winner_wt.is_dir(), "winner worktree must remain intact");
+        assert!(loser_wt.is_dir(), "loser worktree must remain intact");
+
+        // 2. A gate that allows the winner merge/teardown but refuses retiring the
+        //    losing candidate must still complete promotion and surface the refusals
+        //    in RetiredCandidateOutcome without deleting the losing worktree or branch.
+        let loser_wt_str = loser.worktree_path.clone();
+        let loser_branch = loser.branch.clone();
+        let mut retire_gate_calls: Vec<Vec<String>> = Vec::new();
+        let mut refuse_loser_teardown = |args: &[&str]| -> Result<(), CommandError> {
+            let is_loser_remove = args == ["worktree", "remove", "--force", loser_wt_str.as_str()];
+            let is_loser_branch_delete = args == ["branch", "-D", loser_branch.as_str()];
+            if is_loser_remove || is_loser_branch_delete {
+                retire_gate_calls.push(args.iter().map(|s| (*s).to_string()).collect());
+                return Err(CommandError::plain(format!(
+                    "policy refused loser teardown: {}",
+                    args.join(" ")
+                )));
+            }
+            Ok(())
+        };
+
+        let report = coordinator
+            .promote_winner(
+                &race.id,
+                "cand-1",
+                None,
+                false,
+                false,
+                &mut refuse_loser_teardown,
+            )
+            .expect("promotion succeeds even when loser teardown is refused");
+        assert!(report.merge.merged);
+        assert!(
+            git(&root, &["show", "main:lib.rs"]).contains("99"),
+            "main must contain winner commit"
+        );
+        assert_eq!(
+            coordinator.get_race(&race.id).unwrap().status,
+            RaceStatus::Promoted
+        );
+        assert_eq!(report.retired.len(), 1);
+        let outcome = &report.retired[0];
+        assert_eq!(outcome.candidate_id, loser.id);
+        assert!(!outcome.worktree_removed);
+        assert!(!outcome.branch_deleted);
+        let err_msg = outcome.error.as_deref().unwrap_or_default();
+        assert!(
+            err_msg.contains("policy refused loser teardown: worktree remove --force"),
+            "missing worktree removal refusal in error: {err_msg}"
+        );
+        assert!(
+            err_msg.contains("policy refused loser teardown: branch -D"),
+            "missing branch delete refusal in error: {err_msg}"
+        );
+        assert_eq!(retire_gate_calls.len(), 2);
+        assert!(
+            loser_wt.is_dir(),
+            "loser worktree must not be removed when gate refuses"
+        );
+        let branches = git(&root, &["branch", "--list", &loser.branch]);
+        assert!(
+            branches.contains(&loser.branch),
+            "loser branch must not be deleted when gate refuses"
+        );
     }
 }
