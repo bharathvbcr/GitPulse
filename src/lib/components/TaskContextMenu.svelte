@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { Archive, ArrowLeft, Bot, Calendar, Check, CircleDot, Clipboard, Copy, Hash, Minus, Plus, Sparkles, SquareCheck, SquarePen, Tag, Trash2, User } from "@lucide/svelte";
+  import { Archive, ArrowLeft, Bot, Calendar, Check, CircleDot, Clipboard, Copy, Hash, History, Minus, Plus, Sparkles, SquareCheck, SquarePen, Tag, Trash2, User } from "@lucide/svelte";
   import { portal } from "../dom/portal";
   import { popover, popoverExit } from "../ui/popover";
   import { cycleFocus } from "../ui/focusTrap";
@@ -221,6 +221,7 @@
 {#snippet menuIcon(name: TaskMenuIcon, danger?: boolean)}
   {#if name === "open"}<SquarePen size={13} />
   {:else if name === "enhance"}<Sparkles size={13} class="text-accent" />
+  {:else if name === "provenance"}<History size={13} />
   {:else if name === "duplicate"}<Copy size={13} />
   {:else if name === "copy"}<Copy size={13} />
   {:else if name === "id"}<Hash size={13} />

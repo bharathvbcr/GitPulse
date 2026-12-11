@@ -29,6 +29,12 @@ export const loadLanguageSegment: MountLoader = () => import("./LanguageSegment.
 export const loadSlotHost: MountLoader = () => import("./mods/SlotHost.svelte");
 export const loadWorkspacePresetPicker: MountLoader = () =>
   import("./onboarding/WorkspacePresetPicker.svelte");
+/**
+ * Loaded strictly on demand when the user opens the Provenance Inspector from
+ * the Command Palette or a task/branch context menu so startup cost stays zero.
+ */
+export const loadProvenanceInspectorDrawer: MountLoader = () =>
+  import("./ProvenanceInspectorDrawer.svelte");
 
 /**
  * Chunks worth having before the first interaction asks for them. Each is

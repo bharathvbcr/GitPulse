@@ -485,6 +485,125 @@ pub fn advance_green_ref(
     Ok(true)
 }
 
+/// A verified `refs/gitpulse/green/<branch>` watermark together with its local
+/// branch tip and commit distance for read-only provenance inspection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GreenRefEntry {
+    pub branch: String,
+    pub green_ref: String,
+    pub green_oid: String,
+    pub green_committed_at: Option<i64>,
+    pub branch_tip_oid: Option<String>,
+    /// Commits on `refs/heads/<branch>` not yet covered by the green watermark.
+    pub tip_distance: Option<u32>,
+    /// Commits on the green watermark not reachable from `refs/heads/<branch>` (e.g. after force-reset).
+    pub behind_green: Option<u32>,
+}
+
+/// Lists `refs/gitpulse/green/<branch>` watermarks for `repo`, optionally
+/// scoped to a single `branch`, and computes commit distance against the
+/// corresponding local branch tip `refs/heads/<branch>`.
+pub fn list_green_refs(
+    repo: &Path,
+    branch: Option<&str>,
+) -> Result<Vec<GreenRefEntry>, CommandError> {
+    let exact_ref = match branch.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let cleaned = raw
+                .strip_prefix(GREEN_REF_PREFIX)
+                .or_else(|| raw.strip_prefix("refs/heads/"))
+                .unwrap_or(raw);
+            Some(validate_green_branch(cleaned)?)
+        }
+        None => None,
+    };
+
+    let pattern = exact_ref.as_deref().unwrap_or("refs/gitpulse/green");
+    let run = git_captured(
+        repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname)\t%(objectname)\t%(symref)\t%(committerdate:unix)",
+            "--",
+            pattern,
+        ],
+    )?
+    .require_complete("git for-each-ref")?;
+    if !run.success {
+        return Err(format!(
+            "git for-each-ref failed for {pattern}: {}",
+            String::from_utf8_lossy(&run.stderr).trim()
+        )
+        .into());
+    }
+
+    let mut entries = Vec::new();
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    for line in stdout.lines() {
+        let mut parts = line.splitn(4, '\t');
+        let Some(refname) = parts.next() else {
+            continue;
+        };
+        let Some(branch_name) = refname.strip_prefix(GREEN_REF_PREFIX) else {
+            continue;
+        };
+        if let Some(expected) = exact_ref.as_deref() {
+            if refname != expected {
+                continue;
+            }
+        }
+        let green_oid = parts.next().unwrap_or_default().trim();
+        let symref = parts.next().unwrap_or_default().trim();
+        let committed_raw = parts.next().unwrap_or_default().trim();
+        if !symref.is_empty() || !is_full_lowercase_oid(green_oid) {
+            continue;
+        }
+        let green_committed_at = committed_raw.parse::<i64>().ok();
+        let local_ref = format!("refs/heads/{branch_name}");
+        let branch_tip_oid = read_exact_ref(repo, &local_ref).ok().flatten();
+
+        let (tip_distance, behind_green) = match branch_tip_oid.as_deref() {
+            Some(tip) if tip == green_oid => (Some(0), Some(0)),
+            Some(tip) => measure_green_distance(repo, green_oid, tip),
+            None => (None, None),
+        };
+
+        entries.push(GreenRefEntry {
+            branch: branch_name.to_string(),
+            green_ref: refname.to_string(),
+            green_oid: green_oid.to_string(),
+            green_committed_at,
+            branch_tip_oid,
+            tip_distance,
+            behind_green,
+        });
+    }
+
+    entries.sort_by(|a, b| a.branch.cmp(&b.branch));
+    Ok(entries)
+}
+
+fn measure_green_distance(
+    repo: &Path,
+    green_oid: &str,
+    tip_oid: &str,
+) -> (Option<u32>, Option<u32>) {
+    let range = format!("{green_oid}...{tip_oid}");
+    let Ok(run) = git_captured(repo, &["rev-list", "--left-right", "--count", &range])
+        .and_then(|r| r.require_complete("git rev-list"))
+    else {
+        return (None, None);
+    };
+    if !run.success {
+        return (None, None);
+    }
+    let text = String::from_utf8_lossy(&run.stdout);
+    let mut nums = text.split_whitespace();
+    let behind = nums.next().and_then(|s| s.parse::<u32>().ok());
+    let ahead = nums.next().and_then(|s| s.parse::<u32>().ok());
+    (ahead, behind)
+}
+
 impl ProvenanceFreshness {
     /// The answer for a commit nothing could be established about: no
     /// distance, no confidence, not fresh, and *not* "the notes were read".
@@ -4167,5 +4286,37 @@ mod green_ref_tests {
         };
         write_verification_note(path, &c1, &with_tree).expect("write");
         assert_eq!(read_verification_note(path, &c1).unwrap(), Some(with_tree));
+    }
+
+    #[test]
+    fn list_green_refs_reports_tip_distance_and_branch_filter() {
+        let (dir, c1, c2, _) = repo_with_branch_commits();
+        let repo = dir.path();
+
+        // No green refs initially -> empty list.
+        assert!(list_green_refs(repo, None).unwrap().is_empty());
+
+        // Advance green ref for main to c1 while main tip is at c2 (1 commit ahead).
+        assert!(advance_green_ref(repo, "main", &c1).unwrap());
+        let entries = list_green_refs(repo, None).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].branch, "main");
+        assert_eq!(entries[0].green_ref, "refs/gitpulse/green/main");
+        assert_eq!(entries[0].green_oid, c1);
+        assert_eq!(entries[0].branch_tip_oid.as_deref(), Some(c2.as_str()));
+        assert_eq!(entries[0].tip_distance, Some(1));
+        assert_eq!(entries[0].behind_green, Some(0));
+
+        // Advancing green ref to c2 reduces tip_distance to 0.
+        assert!(advance_green_ref(repo, "main", &c2).unwrap());
+        let synced = list_green_refs(repo, Some("refs/heads/main")).unwrap();
+        assert_eq!(synced.len(), 1);
+        assert_eq!(synced[0].tip_distance, Some(0));
+        assert_eq!(synced[0].behind_green, Some(0));
+
+        // Filtering by an absent branch returns empty.
+        assert!(list_green_refs(repo, Some("nonexistent"))
+            .unwrap()
+            .is_empty());
     }
 }

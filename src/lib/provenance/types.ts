@@ -117,3 +117,33 @@ export interface ProvenanceFreshness {
   /** Empty when the relation was measured; otherwise why it was not. */
   base_relation_reason: string;
 }
+
+/**
+ * Persisted landing identity record annotated with reachability and active
+ * revert detection. Mirrors `crate::ledger::land_identity::LandIdentityRecord`.
+ */
+export interface LandIdentityRecord {
+  id: number;
+  target_ref: string;
+  source_oid: string;
+  landed_oid: string;
+  status: string;
+  invocation_id: string | null;
+  recorded_at: string;
+  reachable: boolean;
+  reverted_by: string | null;
+}
+
+/**
+ * Verified `refs/gitpulse/green/<branch>` watermark with local branch tip
+ * distance. Mirrors `crate::engine::provenance::GreenRefEntry`.
+ */
+export interface GreenRefEntry {
+  branch: string;
+  green_ref: string;
+  green_oid: string;
+  green_committed_at: number | null;
+  branch_tip_oid: string | null;
+  tip_distance: number | null;
+  behind_green: number | null;
+}

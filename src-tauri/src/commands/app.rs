@@ -771,6 +771,46 @@ pub async fn cmd_provenance_freshness_batch(
     .await
 }
 
+/// Lists persisted landing identity records for `repo_path` with reachability
+/// and active revert-chain annotations.
+///
+/// Read-only audit query for the Provenance Inspector drawer: validates the
+/// repository path up front and runs all SQLite and Git queries off the main
+/// thread so the UI stays responsive.
+#[tauri::command(async)]
+pub async fn cmd_list_land_identities(
+    repo_path: String,
+    target_ref: Option<String>,
+    include_aborted: Option<bool>,
+    limit: Option<usize>,
+) -> Result<Vec<crate::ledger::land_identity::LandIdentityRecord>, IpcError> {
+    let repo = validate_repo(&repo_path).map_err(|e| IpcError::from(e.into_message()))?;
+    off_thread(move || {
+        crate::ledger::land_identity::list_land_identities(
+            &repo,
+            target_ref.as_deref(),
+            include_aborted.unwrap_or(false),
+            limit.unwrap_or(50),
+        )
+    })
+    .await
+}
+
+/// Lists verified `refs/gitpulse/green/<branch>` watermarks for `repo_path`
+/// alongside each local branch tip and commit distance.
+///
+/// Read-only audit query for the Provenance Inspector drawer: validates the
+/// repository path up front and runs all Git ref and rev-list reads off the
+/// main thread.
+#[tauri::command(async)]
+pub async fn cmd_list_green_refs(
+    repo_path: String,
+    branch: Option<String>,
+) -> Result<Vec<crate::engine::provenance::GreenRefEntry>, IpcError> {
+    let repo = validate_repo(&repo_path).map_err(|e| IpcError::from(e.into_message()))?;
+    off_thread(move || crate::engine::provenance::list_green_refs(&repo, branch.as_deref())).await
+}
+
 #[tauri::command]
 pub async fn cmd_cleaner_state() -> Result<crate::storage::hygiene::global::CleanerState, IpcError>
 {

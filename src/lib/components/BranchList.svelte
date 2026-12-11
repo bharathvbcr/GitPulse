@@ -41,6 +41,7 @@
   import EmptyState from "./EmptyState.svelte";
   import FreshnessBadge from "./FreshnessBadge.svelte";
   import { freshnessStore } from "../provenance/store";
+  import { openProvenanceInspector } from "../provenance/inspector";
   import {
     buildRowOffsets,
     clampScrollTopToOffsets,
@@ -77,6 +78,7 @@
     GitBranch,
     GitCompare,
     GitMerge,
+    History,
     MoreHorizontal,
     Pencil,
     Plus,
@@ -1606,6 +1608,17 @@
       {/if}
       <button role="menuitem" class="gp-menu-item" onclick={() => void copyText(b.name)}>
         <Copy size={12} /> Copy name
+      </button>
+      <button
+        role="menuitem"
+        class="gp-menu-item"
+        onclick={() => {
+          const targetBranch = b.is_remote ? localNameFor(b) : b.name;
+          closeMenu();
+          openProvenanceInspector({ tab: "landings", branch: targetBranch });
+        }}
+      >
+        <History size={12} /> View provenance
       </button>
       {#if !b.is_remote && b.tip_commit_id}
         <button

@@ -11,6 +11,7 @@ export type TaskMenuSubmenu = "move" | "priority" | "copy" | "due" | "owner" | "
 export type TaskMenuIcon =
   | "open"
   | "enhance"
+  | "provenance"
   | "duplicate"
   | "copy"
   | "id"
@@ -44,6 +45,7 @@ export type TaskAgentTarget =
 export type TaskMenuAction =
   | { kind: "open" }
   | { kind: "enhance" }
+  | { kind: "provenance" }
   | { kind: "duplicate" }
   | { kind: "copyTitle" }
   | { kind: "copyId" }
@@ -377,6 +379,13 @@ export function taskMenuItems(options: {
       }
     }
     if (options.canFileIssue !== false) items.push(githubIssueItem(cards, busy));
+    items.push({
+      id: "provenance",
+      label: "View provenance",
+      action: { kind: "provenance" },
+      icon: "provenance",
+      disabled: busy,
+    });
     items.push({
       id: "duplicate",
       label: "Duplicate…",
