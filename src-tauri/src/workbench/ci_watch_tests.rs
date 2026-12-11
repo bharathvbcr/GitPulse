@@ -1129,3 +1129,69 @@ fn an_enabled_watcher_still_sweeps() {
         .sweep_if_enabled(true, &world.store, &fake)
         .is_some());
 }
+
+#[test]
+fn mavi_attempt_branches_are_watched_and_emit_advisory_playbook_specs_on_failure() {
+    let world = world();
+    let mavi_branch = "mavi/fix-auth";
+    let _repo = world.attempt("mavi", Some(mavi_branch));
+    let fake = Fake::new();
+    fake.say(listing(vec![ci_run(701, "in_progress", "", mavi_branch)]));
+    fake.say(listing(vec![ci_run(
+        701,
+        "completed",
+        "failure",
+        mavi_branch,
+    )]));
+
+    let playbook = CiAutoFixPlaybook {
+        id: "mavi-ci-fix".into(),
+        name: "Mavi CI Fix".into(),
+        enabled: true,
+        workflow_pattern: "CI".into(),
+        check_pattern: "*".into(),
+        branch_prefix: "mavi/".into(),
+        launcher: "mavi".into(),
+        instruction_template: "Inspect the failing CI check and propose a minimal fix.".into(),
+        max_retries: 2,
+        cooldown_secs: 300,
+        labels: vec!["ci-fix".into()],
+    };
+    let mut watcher = Watcher::with_playbooks(vec![playbook]);
+
+    // First sweep sees the moving run on mavi/fix-auth.
+    let first = watcher.sweep(&world.store, &fake);
+    assert_eq!(first.polled, 1, "mavi/ branch should trigger CI polling");
+    assert_eq!(first.recorded, 0);
+    assert_eq!(first.playbook_advisories, 0);
+
+    // Advance past ACTIVE_POLL and observe the settled failure.
+    fake.advance(ACTIVE_POLL + Duration::from_secs(1));
+    let second = watcher.sweep(&world.store, &fake);
+    assert_eq!(second.polled, 1);
+    assert_eq!(
+        second.recorded, 1,
+        "settled mavi/ failure should be recorded"
+    );
+    assert_eq!(
+        second.playbook_advisories, 1,
+        "matching enabled playbook should emit one advisory fix spec"
+    );
+
+    let advisories = watcher.take_advisory_launches();
+    assert_eq!(advisories.len(), 1);
+    assert_eq!(advisories[0].playbook_id, "mavi-ci-fix");
+    assert_eq!(advisories[0].branch, mavi_branch);
+    assert_eq!(advisories[0].launcher, "mavi");
+    assert_eq!(advisories[0].attempt_number, 1);
+    assert_eq!(advisories[0].remaining_retries, 1);
+
+    let item = intake::get_item(&world.store, "task-mavi")
+        .unwrap()
+        .expect("task-mavi exists");
+    let logs = item["logs"].as_str().unwrap_or_default();
+    assert!(
+        logs.contains("CI fix advisory"),
+        "task logs should include reviewable advisory block: {logs}"
+    );
+}

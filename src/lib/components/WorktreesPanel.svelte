@@ -14,7 +14,10 @@
   import { describeError } from "../ui/copy/describeFailure";
   import Checkbox from "./Checkbox.svelte";
   import Skeleton from "./Skeleton.svelte";
-  import { worktreeSetupNotices, type WorktreeHooksPreview, type WorktreeInfo, type WorktreeRouteInfo } from "../branches/types";
+  import { worktreeSetupNotices, type BranchInfo, type WorktreeHooksPreview, type WorktreeInfo, type WorktreeRouteInfo } from "../branches/types";
+  import { getCollisionRisk } from "../insights/client";
+  import type { CollisionRisk } from "../insights/types";
+  import { openProposalInConflictEditor } from "../diff/proposalNavigation";
   import { toastStore } from "../stores/toastStore";
   import type { TaskScope, TaskView } from "../tasks/types";
   import { loadWorktreeTasks } from "../tasks/bindings";
@@ -174,6 +177,11 @@
   let batchBusy = $state(false);
   let batchConfirm = $state(false);
   let batchResult = $state<WorktreeMergeBatchResult | null>(null);
+  let batchTargetBranch = $state("");
+  let localBranches = $state<string[]>([]);
+  let collisionPreflight = $state<CollisionRisk | null>(null);
+  let collisionPreflightLoading = $state(false);
+  let collisionPreflightError = $state<string | null>(null);
   let inflight: AsyncGuard | null = null;
 
   const dirtyQueue = $derived(dirtyReviewQueue(worktrees));
@@ -247,6 +255,13 @@
       taskStateError = null;
       scopes = {};
       liveRuns = [];
+      batchTargetBranch = "";
+      localBranches = [];
+      collisionPreflight = null;
+      collisionPreflightLoading = false;
+      collisionPreflightError = null;
+      batchConfirm = false;
+      batchResult = null;
       aiSummaries = {};
       loadingSummaries = {};
       error = null;
@@ -294,6 +309,17 @@
       const next = await invoke<WorktreeInfo[]>("cmd_list_worktrees", { repoPath: repo, depth: "full" });
       if (!guard.isLive()) return;
       worktrees = next;
+      const mainBranch = next.find((wt) => wt.is_main)?.branch?.trim() ?? "";
+      const branchesList = await invoke<BranchInfo[]>("cmd_list_branches", { repoPath: repo }).catch(() => [] as BranchInfo[]);
+      if (!guard.isLive()) return;
+      const locals = branchesList
+        .filter((b) => !b.is_remote && b.name.trim().length > 0)
+        .map((b) => b.name.trim());
+      if (mainBranch && !locals.includes(mainBranch)) locals.unshift(mainBranch);
+      localBranches = locals;
+      if (!batchTargetBranch || (locals.length > 0 && !locals.includes(batchTargetBranch))) {
+        batchTargetBranch = mainBranch || locals[0] || "main";
+      }
       await Promise.all([loadTaskState(repo, next, guard), loadLaneRuns(next, guard)]);
     } catch (err: unknown) {
       if (!guard.isLive()) return;
@@ -866,18 +892,36 @@
     else next.delete(path);
     batchSelected = next;
     batchConfirm = false;
+    collisionPreflight = null;
+    collisionPreflightError = null;
+  }
+
+  async function runCollisionPreflight(repo: string, epoch: number) {
+    collisionPreflightLoading = true;
+    collisionPreflightError = null;
+    try {
+      const risk = await getCollisionRisk(repo);
+      if (tabScope.isCurrent(epoch)) collisionPreflight = risk;
+    } catch (err: unknown) {
+      if (tabScope.isCurrent(epoch)) {
+        collisionPreflightError = describeError(err);
+      }
+    } finally {
+      if (tabScope.isCurrent(epoch)) collisionPreflightLoading = false;
+    }
   }
 
   async function runBatchLand() {
     if (batchBusy || batchSelected.size === 0) return;
-    if (!batchConfirm) {
-      batchConfirm = true;
-      return;
-    }
-    batchConfirm = false;
     const target = repoStore.captureTarget();
     if (!target) return;
     const epoch = tabScope.epoch;
+    if (!batchConfirm) {
+      batchConfirm = true;
+      void runCollisionPreflight(target.path, epoch);
+      return;
+    }
+    batchConfirm = false;
     batchBusy = true;
     error = null;
     batchResult = null;
@@ -893,9 +937,10 @@
         toastStore.error("Repository changed while confirming batch merge; nothing was run.");
         return;
       }
+      const selectedTarget = batchTargetBranch.trim() || null;
       const res = await invoke<WorktreeMergeBatchResult>("cmd_worktree_merge_batch", {
         repoPath: target.path,
-        targetBranch: null,
+        targetBranch: selectedTarget,
         lanes,
         removeWorktrees: batchRemoveWorktrees,
       });
@@ -1140,6 +1185,25 @@
       {/if}
       {#if eligibleLand.length > 0}
         <div class="flex flex-wrap items-center justify-between gap-1.5 pt-0.5">
+          <label class="flex items-center gap-1.5 text-micro text-textMuted">
+            <span>Target branch</span>
+            <select
+              class="gp-select font-mono text-micro"
+              data-testid="worktrees-target-branch-select"
+              aria-label="Target branch for Land Queue"
+              bind:value={batchTargetBranch}
+              onchange={() => { batchConfirm = false; }}
+            >
+              {#each localBranches as branchName (branchName)}
+                <option value={branchName}>{branchName}</option>
+              {/each}
+              {#if batchTargetBranch && !localBranches.includes(batchTargetBranch)}
+                <option value={batchTargetBranch}>{batchTargetBranch}</option>
+              {/if}
+            </select>
+          </label>
+        </div>
+        <div class="flex flex-wrap items-center justify-between gap-1.5 pt-0.5">
           <button
             type="button"
             class="gp-btn px-1.5! text-micro"
@@ -1149,6 +1213,7 @@
               if (batchSelected.size === eligibleLand.length) batchSelected = new Set();
               else batchSelected = new Set(eligibleLand.map((w) => w.path));
               batchConfirm = false;
+              collisionPreflight = null;
             }}
           >
             {batchSelected.size === eligibleLand.length ? "Clear queue" : `Select ${eligibleLand.length} clean`}
@@ -1185,19 +1250,64 @@
           />
         </div>
         {#if batchConfirm}
+          {#if collisionPreflightLoading}
+            <p class="text-micro text-textMuted" role="status" data-testid="worktrees-collision-preflight">
+              Checking worktree collision risk…
+            </p>
+          {:else if collisionPreflight && (collisionPreflight.overlapping_files > 0 || collisionPreflight.shared_worktree_files > 0)}
+            <div
+              class="rounded-lg border border-warn/35 bg-warn/10 px-2.5 py-2 text-micro flex items-start gap-2"
+              role="status"
+              data-testid="worktrees-collision-preflight"
+            >
+              <AlertTriangle size={13} class="text-warn shrink-0 mt-0.5" />
+              <div class="flex flex-col gap-0.5 min-w-0">
+                <span class="font-medium text-warn">Collision preflight</span>
+                <span class="text-textMuted">
+                  {collisionPreflight.overlapping_files} overlapping file{collisionPreflight.overlapping_files === 1 ? "" : "s"} across {collisionPreflight.worktrees_involved} worktree{collisionPreflight.worktrees_involved === 1 ? "" : "s"}{#if collisionPreflight.items.length > 0}: {collisionPreflight.items.slice(0, 3).map((i) => i.path).join(", ")}{collisionPreflight.items.length > 3 ? "…" : ""}{/if}.
+                </span>
+              </div>
+            </div>
+          {:else if collisionPreflightError}
+            <p class="text-micro text-warn" role="status" data-testid="worktrees-collision-preflight">
+              Collision preflight unavailable: {collisionPreflightError}
+            </p>
+          {/if}
           <p class="text-warn" role="status">
-            Click Confirm Land once more to batch-merge {batchSelected.size} selected branch{batchSelected.size === 1 ? "" : "es"}.
+            Click Confirm Land once more to batch-merge {batchSelected.size} selected branch{batchSelected.size === 1 ? "" : "es"} into <span class="font-mono">{batchTargetBranch || "main"}</span>.
           </p>
         {/if}
       {/if}
       {#if batchResult}
-        <div class="space-y-0.5 mt-1 pt-1" data-testid="worktrees-land-queue-result">
+        <div class="space-y-1 mt-1 pt-1" data-testid="worktrees-land-queue-result">
           {#each batchResult.outcomes as out (out.branch)}
-            <div class="flex items-center justify-between gap-1 font-mono">
-              <span class="truncate">{out.branch}</span>
-              <span class={out.ok ? "text-ok" : "text-danger"}>
-                {out.ok ? (out.already_landed ? "already landed" : "landed") : out.error_code ?? "held"}
-              </span>
+            <div class="flex flex-col gap-1 rounded-lg border px-2 py-1.5 {out.ok ? 'border-edge-soft bg-surface/50' : 'border-danger/35 bg-danger/5'}">
+              <div class="flex items-center justify-between gap-1 font-mono text-micro">
+                <span class="truncate">{out.branch}</span>
+                <span class="rounded px-1.5 py-0.5 {out.ok ? 'bg-ok/15 text-ok' : 'bg-danger/15 text-danger'}">
+                  {out.ok ? (out.already_landed ? "already landed" : "landed") : out.error_code ?? "held"}
+                </span>
+              </div>
+              {#if !out.ok && out.error_code === "conflict" && out.proposal_ref}
+                <div class="flex items-center justify-between gap-2 pt-0.5">
+                  <span class="font-mono text-micro text-textMuted truncate">
+                    {out.conflict_paths.length} conflicted file{out.conflict_paths.length === 1 ? "" : "s"}
+                  </span>
+                  <button
+                    type="button"
+                    class="gp-btn px-2! text-micro"
+                    data-size="sm"
+                    data-variant="primary"
+                    data-testid="worktrees-resolve-proposal-btn"
+                    onclick={() => {
+                      const repo = $currentRepoPath;
+                      if (repo && out.proposal_ref) {
+                        openProposalInConflictEditor(repo, out.proposal_ref, batchResult?.target_branch ?? batchTargetBranch);
+                      }
+                    }}
+                  >Resolve proposal</button>
+                </div>
+              {/if}
             </div>
           {/each}
         </div>

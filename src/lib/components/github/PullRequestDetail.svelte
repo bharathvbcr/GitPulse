@@ -33,6 +33,12 @@
   import { sendToAgentFromPage } from "../../terminal/sendFromPage";
   import { composeMaviThread } from "../../mavi/navigate";
   import { toastStore } from "../../stores/toastStore";
+  import { repoStore } from "../../stores/repoStore";
+  import type { WorktreeInfo } from "../../branches/types";
+  import { getCollisionRisk } from "../../insights/client";
+  import { nonStandardRefInventory } from "../../ops/model";
+  import { openProposalInConflictEditor } from "../../diff/proposalNavigation";
+  import { summarizePrLocalLanes, type PrLocalLanesSummary } from "../../github/localLanes";
   import { crossfade } from "svelte/transition";
   import { isMacOS } from "../../platform";
   import { liquidSelection } from "../../ui/transitions";
@@ -78,6 +84,8 @@
   let mergeMethod = $state<PrMergeMethod>("squash");
   let deleteBranch = $state(false);
   let inflight: AsyncGuard | null = null;
+  let localLanes = $state<PrLocalLanesSummary | null>(null);
+  let localLanesGuard: AsyncGuard | null = null;
 
   /** "Couldn't <verb> <object>. <Reason>" for an error line. */
   function failure(verb: string, object: string, cause: unknown): string {
@@ -97,16 +105,42 @@
     loadError = null;
     try {
       const next = await invoke<PullRequestDetail>("cmd_github_pr_view", { repoPath, number });
-      if (guard.isLive()) detail = next;
+      if (guard.isLive()) {
+        detail = next;
+        if (next.base_ref) {
+          void loadLocalLanes(next.base_ref);
+        }
+      }
     } catch (error) {
       if (guard.isLive()) loadError = failure("load", `#${number}`, error);
     }
   }
 
+  async function loadLocalLanes(baseBranch: string) {
+    localLanesGuard?.cancel();
+    const guard = createAsyncGuard();
+    localLanesGuard = guard;
+    try {
+      const [worktrees, risk, inventory] = await Promise.all([
+        invoke<WorktreeInfo[]>("cmd_list_worktrees", { repoPath, depth: "fast" }).catch(() => [] as WorktreeInfo[]),
+        getCollisionRisk(repoPath).catch(() => null),
+        nonStandardRefInventory(repoPath).catch(() => null),
+      ]);
+      const summary = await summarizePrLocalLanes(baseBranch, worktrees, risk, inventory);
+      if (guard.isLive()) localLanes = summary;
+    } catch {
+      if (guard.isLive()) localLanes = null;
+    }
+  }
+
   $effect(() => {
     void number;
+    localLanes = null;
     void load();
-    return () => inflight?.cancel();
+    return () => {
+      inflight?.cancel();
+      localLanesGuard?.cancel();
+    };
   });
 
   const open = $derived(detail?.state === "OPEN");
@@ -381,6 +415,67 @@
       {/if}
     {:else}
       <div class="text-textMuted italic">No description.</div>
+    {/if}
+
+    {#if localLanes && (localLanes.collidingWorktrees.length > 0 || localLanes.activeAgentWorktrees.length > 0 || localLanes.pendingProposals.length > 0)}
+      <div
+        class="rounded-lg border border-warn/35 bg-warn/10 px-2.5 py-2 text-meta space-y-1.5"
+        role="status"
+        data-testid="pr-local-lanes-notice"
+      >
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <span class="font-medium text-warn">
+            Local worktrees targeting <code class="font-mono">{localLanes.baseBranch}</code>
+          </span>
+          <span class="font-mono text-micro text-textMuted">
+            {localLanes.collidingWorktrees.length} colliding · {localLanes.pendingProposals.length} proposal{localLanes.pendingProposals.length === 1 ? "" : "s"}
+          </span>
+        </div>
+        {#if localLanes.collidingWorktrees.length > 0}
+          <div class="flex flex-wrap items-center gap-1.5 text-micro">
+            <span class="text-textMuted">Colliding worktrees:</span>
+            {#each localLanes.collidingWorktrees as lane (lane.worktreePath)}
+              <button
+                type="button"
+                class="gp-btn px-1.5! text-micro font-mono"
+                data-size="sm"
+                data-variant="ghost"
+                data-testid="pr-local-lane-worktree"
+                onclick={() => void repoStore.openRepo(lane.worktreePath)}
+              >{lane.branch} ({lane.overlappingFiles.length})</button>
+            {/each}
+          </div>
+        {:else if localLanes.activeAgentWorktrees.length > 0}
+          <div class="flex flex-wrap items-center gap-1.5 text-micro">
+            <span class="text-textMuted">Active agent worktrees:</span>
+            {#each localLanes.activeAgentWorktrees as wt (wt.path)}
+              <button
+                type="button"
+                class="gp-btn px-1.5! text-micro font-mono"
+                data-size="sm"
+                data-variant="ghost"
+                data-testid="pr-local-lane-worktree"
+                onclick={() => void repoStore.openRepo(wt.path)}
+              >{wt.branch ?? wt.name}</button>
+            {/each}
+          </div>
+        {/if}
+        {#if localLanes.pendingProposals.length > 0}
+          <div class="flex flex-wrap items-center gap-1.5 text-micro">
+            <span class="text-textMuted">Pending proposals:</span>
+            {#each localLanes.pendingProposals as refName (refName)}
+              <button
+                type="button"
+                class="gp-btn px-1.5! text-micro font-mono"
+                data-size="sm"
+                data-variant="ghost"
+                data-testid="pr-local-lane-proposal"
+                onclick={() => openProposalInConflictEditor(repoPath, refName, localLanes?.baseBranch ?? detail?.base_ref)}
+              >{refName.split("/").slice(-1)[0]?.slice(0, 8) ?? refName}</button>
+            {/each}
+          </div>
+        {/if}
+      </div>
     {/if}
 
     <div class="flex flex-wrap gap-1.5">

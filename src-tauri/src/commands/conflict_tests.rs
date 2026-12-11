@@ -62,9 +62,9 @@ fn proposal_commands_load_and_build_resolved_tree() {
     assert!(snapshot.files[0].proposed_marker_free);
 
     let built = tauri::async_runtime::block_on(cmd_build_resolved_proposal_tree(
-        repo_str,
+        repo_str.clone(),
         BuildProposalTreeInput {
-            proposal_ref: summary.ref_name,
+            proposal_ref: summary.ref_name.clone(),
             expected_proposal_commit_oid: Some(summary.proposal_commit_oid),
             target_tip_oid: None,
             resolutions: vec![ProposalFileResolutionInput {
@@ -77,4 +77,67 @@ fn proposal_commands_load_and_build_resolved_tree() {
     .expect("cmd_build_resolved_proposal_tree");
     assert_eq!(built.resolved_files, vec!["shared.txt".to_string()]);
     assert!(!built.tree_oid.is_empty());
+
+    // Model-originated land without verified_tree_oid must be refused by decide_land.
+    let refused = tauri::async_runtime::block_on(cmd_land_resolved_proposal_tree(
+        repo_str.clone(),
+        LandProposalTreeInput {
+            proposal_ref: summary.ref_name.clone(),
+            target_branch: "main".to_string(),
+            tree_oid: built.tree_oid.clone(),
+            expected_tip_oid: Some(built.target_tip_oid.clone()),
+            verified_tree_oid: None,
+            origin: Some("model".to_string()),
+            commit_message: None,
+        },
+    ));
+    assert!(
+        refused.is_err(),
+        "model-originated land without verified_tree_oid must fail"
+    );
+
+    // Landing with exact verified_tree_oid advances refs/heads/main via CAS and drops proposal ref.
+    let landed = tauri::async_runtime::block_on(cmd_land_resolved_proposal_tree(
+        repo_str,
+        LandProposalTreeInput {
+            proposal_ref: summary.ref_name.clone(),
+            target_branch: "main".to_string(),
+            tree_oid: built.tree_oid.clone(),
+            expected_tip_oid: Some(built.target_tip_oid.clone()),
+            verified_tree_oid: Some(built.tree_oid.clone()),
+            origin: Some("human".to_string()),
+            commit_message: None,
+        },
+    ))
+    .expect("cmd_land_resolved_proposal_tree");
+    assert_eq!(landed.target_branch, "main");
+    assert_eq!(landed.before_oid, built.target_tip_oid);
+    assert_eq!(landed.tree_oid, built.tree_oid);
+    assert!(landed.proposal_dropped);
+
+    let new_main_oid = crate::engine::git_cli::git_text(repo, &["rev-parse", "refs/heads/main"])
+        .unwrap()
+        .trim()
+        .to_string();
+    assert_eq!(new_main_oid, landed.landed_oid);
+    let parents = crate::engine::git_cli::git_text(
+        repo,
+        &["rev-list", "--parents", "-n", "1", &landed.landed_oid],
+    )
+    .unwrap();
+    let parent_parts: Vec<&str> = parents.split_whitespace().collect();
+    assert_eq!(
+        parent_parts.len(),
+        3,
+        "merge commit should have two parents"
+    );
+    assert_eq!(parent_parts[1], built.target_tip_oid);
+    assert_eq!(parent_parts[2], built.source_commit_oid);
+
+    let remaining = crate::engine::land_proposals::read_proposal_by_ref(repo, &summary.ref_name)
+        .expect("read_proposal_by_ref");
+    assert!(
+        remaining.is_none(),
+        "proposal ref should be dropped after landing"
+    );
 }

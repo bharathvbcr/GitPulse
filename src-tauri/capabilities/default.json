@@ -266,6 +266,7 @@
     "allow-cmd-list-turn-checkpoints",
     "allow-cmd-list-worktrees",
     "allow-cmd-load-conflict-proposal",
+    "allow-cmd-land-resolved-proposal-tree",
     "allow-cmd-local-scan",
     "allow-cmd-lock-worktree",
     "allow-cmd-main-hibernate",
