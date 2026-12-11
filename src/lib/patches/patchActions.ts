@@ -26,10 +26,15 @@ export interface PatchDryRunReport {
 }
 
 /** Mirrors `PatchPickSummary` in `src-tauri/src/commands/patch.rs`. */
-export interface PatchPickSummary extends PatchDryRunReport {
+export interface PatchPickSummary {
   session_token: string;
   file_name: string;
   byte_size: number;
+  files_changed: number;
+  additions: number;
+  deletions: number;
+  clean: boolean;
+  warnings: string[];
   default_mode: PatchApplyMode;
 }
 

@@ -377,20 +377,24 @@ pub async fn cmd_check_patch_session(
     off_thread(move || GitWriter::check_patch(&repo_path, &bytes, mode)).await
 }
 
-pub(crate) async fn apply_patch_session_inner(
+pub(crate) async fn apply_patch_session_with_gate<F>(
     repo_path: String,
     session_token: String,
     mode: PatchApplyMode,
     three_way: bool,
     sessions: &PatchSessionStore,
-) -> Result<Guarded<PatchApplyOutcome>, IpcError> {
+    judge: F,
+) -> Result<Guarded<PatchApplyOutcome>, IpcError>
+where
+    F: FnOnce(&str, &[&str]) -> Result<crate::harness::PolicyVerdict, String> + Send + 'static,
+{
     let repo_root = validate_repo(&repo_path).map_err(|e| IpcError::from(e.into_message()))?;
     let bytes = sessions
         .get_bytes(&session_token, &repo_root)
         .map_err(|e| IpcError::from(e.into_message()))?;
     let result = off_thread_for("cmd_apply_patch_session", move || {
         let argv = GitWriter::apply_external_patch_argv(mode, three_way);
-        let policy = guard(&repo_path, &argv)?;
+        let policy = judge(&repo_path, &argv)?;
         let output = GitWriter::apply_external_patch(&repo_path, &bytes, mode, three_way)?;
         Ok(Guarded { policy, output })
     })
@@ -399,6 +403,17 @@ pub(crate) async fn apply_patch_session_inner(
         sessions.remove(&session_token);
     }
     result
+}
+
+#[cfg(test)]
+pub(crate) async fn apply_patch_session_inner(
+    repo_path: String,
+    session_token: String,
+    mode: PatchApplyMode,
+    three_way: bool,
+    sessions: &PatchSessionStore,
+) -> Result<Guarded<PatchApplyOutcome>, IpcError> {
+    apply_patch_session_with_gate(repo_path, session_token, mode, three_way, sessions, guard).await
 }
 
 /// Applies a cached patch session after routing the exact git command line
@@ -412,7 +427,15 @@ pub async fn cmd_apply_patch_session(
     three_way: bool,
     sessions: State<'_, PatchSessionStore>,
 ) -> Result<Guarded<PatchApplyOutcome>, IpcError> {
-    apply_patch_session_inner(repo_path, session_token, mode, three_way, sessions.inner()).await
+    apply_patch_session_with_gate(
+        repo_path,
+        session_token,
+        mode,
+        three_way,
+        sessions.inner(),
+        |repo, argv| guard(repo, argv),
+    )
+    .await
 }
 
 /// Discards a cached patch session when the user cancels the confirmation
@@ -427,7 +450,7 @@ pub async fn cmd_discard_patch_session(
 }
 
 #[cfg(test)]
-mod tests {
+mod patch_command_tests {
     use super::*;
 
     #[test]
