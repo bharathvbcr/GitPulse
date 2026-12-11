@@ -671,13 +671,7 @@ pub fn run_relay_with_trust_anchor(
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     let end = rt.block_on(async move {
-        let ctrl_tx = shutdown_tx.clone();
-        tokio::spawn(async move {
-            if tokio::signal::ctrl_c().await.is_ok() {
-                let _ = ctrl_tx.send(true);
-            }
-        });
-        run_relay_tunnel_loop(
+        let relay_fut = run_relay_tunnel_loop(
             config_dir,
             effective,
             trust,
@@ -685,8 +679,22 @@ pub fn run_relay_with_trust_anchor(
             approval_keys,
             loop_cfg,
             shutdown_rx,
-        )
-        .await
+        );
+        tokio::pin!(relay_fut);
+        tokio::select! {
+            end = &mut relay_fut => end,
+            res = tokio::signal::ctrl_c() => {
+                match res {
+                    Ok(()) => {
+                        let _ = shutdown_tx.send(true);
+                    }
+                    Err(err) => {
+                        log::warn!(target: "wayloded", "failed to listen for ctrl_c signal: {err}");
+                    }
+                }
+                relay_fut.await
+            }
+        }
     });
 
     match end {
