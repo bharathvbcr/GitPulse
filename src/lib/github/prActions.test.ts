@@ -1,15 +1,18 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   checkoutPullRequestInPlace,
+  confirmAndRunPrAction,
   describePrAction,
   describePrWorktree,
   openPullRequestWorktree,
   type PrWorktreeOpened,
 } from "./prActions";
-import type { PullRequestDetail } from "./types";
+import type { PrAction, PullRequestDetail } from "./types";
 
 const invoke = vi.hoisted(() => vi.fn());
+const askConfirm = vi.hoisted(() => vi.fn());
 vi.mock("../ipc/invoke", () => ({ invoke: (...args: unknown[]) => invoke(...args) }));
+vi.mock("../stores/modalStore", () => ({ askConfirm: (...args: unknown[]) => askConfirm(...args) }));
 
 const pr: PullRequestDetail = {
   number: 7,
@@ -38,11 +41,81 @@ describe("describePrAction", () => {
       { kind: "create", title: "t", body: "", base: "main", draft: false } as const,
       { kind: "review", number: 7, verdict: "approve", body: "" } as const,
       { kind: "merge", number: 7, method: "squash", delete_branch: false, head_oid: pr.head_oid } as const,
+      { kind: "ready", number: 7, undo: false } as const,
+      { kind: "ready", number: 7, undo: true } as const,
+      { kind: "edit", number: 7, title: "Updated", base: "develop" } as const,
+      { kind: "close", number: 7, comment: "Closing", delete_branch: true } as const,
+      { kind: "reopen", number: 7, comment: "Reopening" } as const,
+      { kind: "update_branch", number: 7, rebase: true } as const,
     ]) {
       expect(describePrAction(action, "acme/gitpulse", { pr, headBranch: "feat/x" }).message).toContain(
         "published on GitHub (acme/gitpulse)",
       );
     }
+  });
+
+  it("describes ready, draft conversion, edit, close, reopen, update_branch, and create metadata", () => {
+    const createWithMeta = describePrAction(
+      {
+        kind: "create",
+        title: "Add stack sync",
+        body: "",
+        base: "main",
+        draft: false,
+        reviewers: ["alice", "acme/core"],
+        labels: ["enhancement", "stack"],
+      },
+      "acme/gitpulse",
+      { headBranch: "feat/stack" },
+    );
+    expect(createWithMeta.message).toContain("Reviewers: alice, acme/core");
+    expect(createWithMeta.message).toContain("Labels: enhancement, stack");
+
+    const ready = describePrAction({ kind: "ready", number: 7, undo: false }, "acme/gitpulse", { pr });
+    expect(ready.title).toBe("Mark Ready for Review");
+    expect(ready.confirmLabel).toBe("Mark Ready");
+    expect(ready.destructive).toBe(false);
+    expect(ready.message).toContain("Mark #7 Add search ready for review?");
+
+    const draft = describePrAction({ kind: "ready", number: 7, undo: true }, "acme/gitpulse", { pr });
+    expect(draft.title).toBe("Convert to Draft");
+    expect(draft.message).toContain("Convert #7 Add search back to a draft");
+
+    const edit = describePrAction(
+      {
+        kind: "edit",
+        number: 7,
+        title: "Renamed PR",
+        base: "feat/parent",
+        add_labels: ["stack"],
+      },
+      "acme/gitpulse",
+      { pr },
+    );
+    expect(edit.title).toBe("Edit Pull Request");
+    expect(edit.message).toContain("Title: Renamed PR");
+    expect(edit.message).toContain("Base branch: feat/parent");
+    expect(edit.message).toContain("Add labels: stack");
+
+    const close = describePrAction(
+      { kind: "close", number: 7, comment: "Superseded", delete_branch: true },
+      "acme/gitpulse",
+      { pr },
+    );
+    expect(close.destructive).toBe(true);
+    expect(close.message).toContain("Close #7 Add search?");
+    expect(close.message).toContain("Superseded");
+    expect(close.message).toContain("feat/search will also be deleted");
+
+    const reopen = describePrAction({ kind: "reopen", number: 7, comment: "Back" }, "acme/gitpulse", { pr });
+    expect(reopen.destructive).toBe(false);
+    expect(reopen.message).toContain("Reopen #7 Add search?");
+    expect(reopen.message).toContain("Back");
+
+    const update = describePrAction({ kind: "update_branch", number: 7, rebase: true }, "acme/gitpulse", { pr });
+    expect(update.title).toBe("Update Pull Request Branch");
+    expect(update.message).toContain("feat/search");
+    expect(update.message).toContain("from main using rebase");
   });
 
   it("names the pinned head and the branch deletion on a merge, and marks it destructive", () => {
@@ -159,5 +232,60 @@ describe("opening a pull request", () => {
   it("rejects with the backend's refusal and records nothing", async () => {
     invoke.mockRejectedValue(new Error("Worktree path already exists: /x"));
     await expect(openPullRequestWorktree("/repo", 7)).rejects.toThrow("already exists");
+  });
+});
+
+describe("confirmAndRunPrAction", () => {
+  beforeEach(() => {
+    invoke.mockReset();
+    askConfirm.mockReset();
+  });
+
+  it("invokes cmd_github_pr_action for every lifecycle action kind once confirmed", async () => {
+    askConfirm.mockResolvedValue(true);
+    invoke.mockResolvedValue({ policy: null, output: "ok" });
+
+    const actions: PrAction[] = [
+      { kind: "ready", number: 7, undo: false },
+      { kind: "ready", number: 7, undo: true },
+      { kind: "edit", number: 7, title: "New title", base: "feat/parent" },
+      { kind: "close", number: 7, delete_branch: false },
+      { kind: "reopen", number: 7 },
+      { kind: "update_branch", number: 7, rebase: false },
+      {
+        kind: "create",
+        title: "Stack PR",
+        body: "Summary",
+        base: "main",
+        draft: false,
+        reviewers: ["alice"],
+        labels: ["stack"],
+      },
+    ];
+
+    for (const action of actions) {
+      const result = await confirmAndRunPrAction("/repo", action, "acme/gitpulse", {
+        pr,
+        headBranch: "feat/search",
+      });
+      expect(result).toEqual({ policy: null, output: "ok" });
+      expect(invoke).toHaveBeenLastCalledWith("cmd_github_pr_action", {
+        repoPath: "/repo",
+        action,
+      });
+    }
+    expect(invoke).toHaveBeenCalledTimes(actions.length);
+  });
+
+  it("does not invoke cmd_github_pr_action when confirmation is cancelled", async () => {
+    askConfirm.mockResolvedValue(false);
+    const result = await confirmAndRunPrAction(
+      "/repo",
+      { kind: "ready", number: 7, undo: false },
+      "acme/gitpulse",
+      { pr },
+    );
+    expect(result).toBeNull();
+    expect(invoke).not.toHaveBeenCalled();
   });
 });

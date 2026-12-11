@@ -85,6 +85,30 @@ export async function checkoutPullRequestInPlace(
 
 export { withVerdict };
 
+function prActionJournalKind(action: PrAction): string {
+  switch (action.kind) {
+    case "update_branch":
+      return "pr-update-branch";
+    case "ready":
+      return action.undo ? "pr-draft" : "pr-ready";
+    default:
+      return `pr-${action.kind}`;
+  }
+}
+
+function prActionJournalLabel(action: PrAction): string {
+  switch (action.kind) {
+    case "create":
+      return `pr create ${action.base}`;
+    case "ready":
+      return `pr ${action.undo ? "ready --undo" : "ready"} #${action.number}`;
+    case "update_branch":
+      return `pr update-branch #${action.number}`;
+    default:
+      return `pr ${action.kind} #${action.number}`;
+  }
+}
+
 /**
  * Confirms, sends and journals one pull-request action — the only way the
  * panel sends one. Resolves `null` when the person cancels; a refusal or a
@@ -99,14 +123,15 @@ export async function confirmAndRunPrAction(
   const confirmation = describePrAction(action, slug, context);
   const confirmed = await askConfirm(confirmation);
   if (!confirmed) return null;
-  const label = action.kind === "create" ? `pr create ${action.base}` : `pr ${action.kind} #${action.number}`;
+  const kind = prActionJournalKind(action);
+  const label = prActionJournalLabel(action);
   try {
     const result = await invoke<Guarded<string>>("cmd_github_pr_action", { repoPath, action });
     harnessStore.recordVerdict(result.policy, repoPath);
-    harnessStore.recordAction({ repoPath, kind: `pr-${action.kind}`, label, ok: true });
+    harnessStore.recordAction({ repoPath, kind, label, ok: true });
     return result;
   } catch (error) {
-    harnessStore.recordAction({ repoPath, kind: `pr-${action.kind}`, label, ok: false });
+    harnessStore.recordAction({ repoPath, kind, label, ok: false });
     throw error;
   } finally {
     // Merged, closed or created: every reader of the shared GitHub context
@@ -151,18 +176,26 @@ export function describePrAction(
 ): PrActionConfirmation {
   const published = `This is published on GitHub (${slug}) under your account.`;
   switch (action.kind) {
-    case "create":
+    case "create": {
+      const lines = [
+        `Open ${action.draft ? "a draft" : "a"} pull request from ${context.headBranch ?? "the current branch"} into ${action.base}?`,
+        `Title: ${action.title.trim()}`,
+      ];
+      if (action.reviewers && action.reviewers.length > 0) {
+        lines.push(`Reviewers: ${action.reviewers.join(", ")}`);
+      }
+      if (action.labels && action.labels.length > 0) {
+        lines.push(`Labels: ${action.labels.join(", ")}`);
+      }
+      lines.push("Waylode does not push: the branch must already be on GitHub, or gh refuses.");
+      lines.push(published);
       return {
         title: "Open Pull Request",
-        message: [
-          `Open ${action.draft ? "a draft" : "a"} pull request from ${context.headBranch ?? "the current branch"} into ${action.base}?`,
-          `Title: ${action.title.trim()}`,
-          "Waylode does not push: the branch must already be on GitHub, or gh refuses.",
-          published,
-        ].join("\n\n"),
+        message: lines.join("\n\n"),
         confirmLabel: "Open Pull Request",
         destructive: false,
       };
+    }
     case "review": {
       const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
       return {
@@ -193,6 +226,97 @@ export function describePrAction(
         message: lines.join("\n\n"),
         confirmLabel: "Merge",
         destructive: true,
+      };
+    }
+    case "ready": {
+      const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
+      if (action.undo) {
+        return {
+          title: "Convert to Draft",
+          message: [
+            `Convert ${subject} back to a draft pull request?`,
+            "Draft pull requests cannot be merged until marked ready for review.",
+            published,
+          ].join("\n\n"),
+          confirmLabel: "Convert to Draft",
+          destructive: false,
+        };
+      }
+      return {
+        title: "Mark Ready for Review",
+        message: [
+          `Mark ${subject} ready for review?`,
+          "Reviewers will be notified and merging will unlock once checks pass.",
+          published,
+        ].join("\n\n"),
+        confirmLabel: "Mark Ready",
+        destructive: false,
+      };
+    }
+    case "edit": {
+      const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
+      const changes: string[] = [];
+      if (action.title !== undefined) changes.push(`Title: ${action.title.trim()}`);
+      if (action.body !== undefined) changes.push("Description updated.");
+      if (action.base !== undefined) changes.push(`Base branch: ${action.base}`);
+      if (action.add_reviewers?.length) changes.push(`Add reviewers: ${action.add_reviewers.join(", ")}`);
+      if (action.remove_reviewers?.length) changes.push(`Remove reviewers: ${action.remove_reviewers.join(", ")}`);
+      if (action.add_labels?.length) changes.push(`Add labels: ${action.add_labels.join(", ")}`);
+      if (action.remove_labels?.length) changes.push(`Remove labels: ${action.remove_labels.join(", ")}`);
+      return {
+        title: "Edit Pull Request",
+        message: [
+          `Update ${subject}?`,
+          ...(changes.length > 0 ? [changes.join("\n")] : []),
+          published,
+        ].join("\n\n"),
+        confirmLabel: "Save Changes",
+        destructive: false,
+      };
+    }
+    case "close": {
+      const pr = context.pr;
+      const subject = pr ? `#${action.number} ${pr.title}` : `#${action.number}`;
+      const lines = [`Close ${subject}?`];
+      if (action.comment?.trim()) {
+        lines.push(`Comment:\n${action.comment.trim()}`);
+      }
+      if (action.delete_branch) {
+        lines.push(`The branch${pr ? ` ${pr.head_ref}` : ""} will also be deleted.`);
+      }
+      lines.push(published);
+      return {
+        title: "Close Pull Request",
+        message: lines.join("\n\n"),
+        confirmLabel: "Close Pull Request",
+        destructive: true,
+      };
+    }
+    case "reopen": {
+      const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
+      const lines = [`Reopen ${subject}?`];
+      if (action.comment?.trim()) {
+        lines.push(`Comment:\n${action.comment.trim()}`);
+      }
+      lines.push(published);
+      return {
+        title: "Reopen Pull Request",
+        message: lines.join("\n\n"),
+        confirmLabel: "Reopen",
+        destructive: false,
+      };
+    }
+    case "update_branch": {
+      const pr = context.pr;
+      const subject = pr ? `#${action.number} ${pr.title}` : `#${action.number}`;
+      const branchLine = pr
+        ? `Update ${subject} (${pr.head_ref}) from ${pr.base_ref}${action.rebase ? " using rebase" : ""}?`
+        : `Update ${subject} from its base branch${action.rebase ? " using rebase" : ""}?`;
+      return {
+        title: "Update Pull Request Branch",
+        message: [branchLine, published].join("\n\n"),
+        confirmLabel: "Update Branch",
+        destructive: false,
       };
     }
   }

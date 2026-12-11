@@ -195,6 +195,10 @@
           }
           return structuredClone(contexts[a.repoPath]);
         },
+        cmd_get_file_content: (a) => {
+          if (a.filePath === ".github/PULL_REQUEST_TEMPLATE.md") return "## Summary\n";
+          throw new Error("File not found");
+        },
         cmd_github_pr_view: (a) => ({
           number: a.number, title: `PR ${a.number}`, state: "OPEN", url: `https://github.com/acme/app/pull/${a.number}`, is_draft: false,
           author: "ada", head_ref: `topic-${a.number}`, base_ref: "main", head_oid: "c".repeat(40), body: "Adds repository search.", body_truncated: false,
@@ -480,10 +484,16 @@
             verdicts.at(-1)?.verdict?.status === "warned");
           filterStore.clear();
 
-          // ---- external links --------------------------------------------------
+          // ---- unified PR creation & external links ---------------------------
           button("New pull request", $("[data-page-header]", stage)).click();
           await settle();
-          check("New pull request opens GitHub's compare form through the canonical opener", () =>
+          check("header New pull request opens the inline PullRequestCreate form", () =>
+            !!$("[data-pr-create]", stage) && windowOpens.length === 0);
+          button("Cancel", $("[data-pr-create]", stage)).click();
+          await settle();
+          button("Open on GitHub", $("[data-page-header]", stage)).click();
+          await settle();
+          check("Open on GitHub opens GitHub's compare form through the canonical opener", () =>
             opened.at(-1)?.startsWith("https://github.com/acme/app/compare/main...") && windowOpens.length === 0);
           buttonLabelled("Open PR #2 on GitHub").click();
           await settle();

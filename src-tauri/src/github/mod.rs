@@ -2284,31 +2284,57 @@ fn validate_gh_body(subject: &str, body: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_issue_label(label: &str) -> Result<Option<String>, String> {
+fn validate_gh_label(subject: &str, label: &str) -> Result<Option<String>, String> {
     let label = label.trim();
     if label.is_empty() {
         return Ok(None);
     }
     // A leading '-' makes the label option-shaped: interpolated as
-    // `gh issue create … --label <label>`, some CLI parsers read
-    // "-inbox" (or worse, "-oProxyCommand=…") as flags rather than as
-    // the label's value. Labels are names on GitHub anyway — none begin
-    // with '-' — so refuse instead of hoping every parser quotes well.
+    // `gh … --label <label>`, some CLI parsers read "-inbox" (or worse,
+    // "-oProxyCommand=…") as flags rather than as the label's value.
+    // Labels are names on GitHub anyway — none begin with '-' — so refuse
+    // instead of hoping every parser quotes well.
     if label.starts_with('-') {
-        return Err(format!("Issue label '{label}' must not start with '-'"));
+        return Err(format!("{subject} label '{label}' must not start with '-'"));
     }
     if label.chars().count() > 128 {
-        return Err("Issue label exceeds the 128 character limit".into());
+        return Err(format!("{subject} label exceeds the 128 character limit"));
     }
     if label
         .chars()
         .any(|c| c.is_control() || BIDI_OVERRIDE_CHARS.contains(&c))
     {
         return Err(format!(
-            "Issue label '{label}' must not contain control or bidirectional override characters"
+            "{subject} label '{label}' must not contain control or bidirectional override characters"
         ));
     }
     Ok(Some(label.to_string()))
+}
+
+fn validate_issue_label(label: &str) -> Result<Option<String>, String> {
+    validate_gh_label("Issue", label)
+}
+
+fn validate_gh_reviewer(reviewer: &str) -> Result<Option<String>, String> {
+    let reviewer = reviewer.trim();
+    if reviewer.is_empty() {
+        return Ok(None);
+    }
+    if reviewer.starts_with('-') {
+        return Err(format!("Reviewer '{reviewer}' must not start with '-'"));
+    }
+    if reviewer.chars().count() > 128 {
+        return Err("Reviewer exceeds the 128 character limit".into());
+    }
+    if reviewer
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || BIDI_OVERRIDE_CHARS.contains(&c))
+    {
+        return Err(format!(
+            "Reviewer '{reviewer}' must not contain whitespace, control, or bidirectional override characters"
+        ));
+    }
+    Ok(Some(reviewer.to_string()))
 }
 
 pub fn validate_issue_payload(title: &str, body: &str, labels: &[String]) -> Result<(), String> {
@@ -3027,6 +3053,10 @@ pub enum PrAction {
         body: String,
         base: String,
         draft: bool,
+        #[serde(default)]
+        reviewers: Vec<String>,
+        #[serde(default)]
+        labels: Vec<String>,
     },
     Review {
         number: u64,
@@ -3040,6 +3070,97 @@ pub enum PrAction {
         delete_branch: bool,
         head_oid: String,
     },
+    /// Marks a draft pull request ready for review, or converts it back to draft (`--undo`).
+    Ready {
+        number: u64,
+        #[serde(default)]
+        undo: bool,
+    },
+    /// Edits pull request metadata, base branch, reviewers, or labels (`gh pr edit`).
+    Edit {
+        number: u64,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        body: Option<String>,
+        #[serde(default)]
+        base: Option<String>,
+        #[serde(default)]
+        add_reviewers: Vec<String>,
+        #[serde(default)]
+        remove_reviewers: Vec<String>,
+        #[serde(default)]
+        add_labels: Vec<String>,
+        #[serde(default)]
+        remove_labels: Vec<String>,
+    },
+    /// Closes a pull request (`gh pr close`).
+    Close {
+        number: u64,
+        #[serde(default)]
+        comment: Option<String>,
+        #[serde(default)]
+        delete_branch: bool,
+    },
+    /// Reopens a closed pull request (`gh pr reopen`).
+    Reopen {
+        number: u64,
+        #[serde(default)]
+        comment: Option<String>,
+    },
+    /// Updates a pull request branch from its base branch (`gh pr update-branch`).
+    UpdateBranch {
+        number: u64,
+        #[serde(default)]
+        rebase: bool,
+    },
+}
+
+const MAX_PR_METADATA_ITEMS: usize = 20;
+
+fn validate_pr_number(number: u64) -> Result<(), CommandError> {
+    if number == 0 {
+        return Err("Invalid pull request number".into());
+    }
+    Ok(())
+}
+
+fn push_validated_reviewers(
+    args: &mut Vec<String>,
+    flag: &str,
+    reviewers: &[String],
+) -> Result<bool, CommandError> {
+    if reviewers.len() > MAX_PR_METADATA_ITEMS {
+        return Err(format!("At most {MAX_PR_METADATA_ITEMS} reviewers may be supplied").into());
+    }
+    let mut added = false;
+    for reviewer in reviewers {
+        if let Some(clean) = validate_gh_reviewer(reviewer)? {
+            args.push(flag.into());
+            args.push(clean);
+            added = true;
+        }
+    }
+    Ok(added)
+}
+
+fn push_validated_labels(
+    args: &mut Vec<String>,
+    flag: &str,
+    labels: &[String],
+) -> Result<bool, CommandError> {
+    if labels.len() > MAX_PR_METADATA_ITEMS {
+        return Err(format!("At most {MAX_PR_METADATA_ITEMS} labels may be supplied").into());
+    }
+    let mut added = false;
+    for label in labels {
+        if let Some(clean) = validate_gh_label("Pull request", label)? {
+            args.push(flag.into());
+            args.push(clean);
+            added = true;
+        }
+    }
+    Ok(added)
 }
 
 /// The exact argv a [`PrAction`] runs, program name included — the single
@@ -3057,6 +3178,8 @@ pub fn pr_action_argv(
             body,
             base,
             draft,
+            reviewers,
+            labels,
         } => {
             validate_gh_title("Pull request", title)?;
             validate_gh_body("Pull request", body)?;
@@ -3086,15 +3209,15 @@ pub fn pr_action_argv(
             if *draft {
                 args.push("--draft".into());
             }
+            push_validated_reviewers(&mut args, "--reviewer", reviewers)?;
+            push_validated_labels(&mut args, "--label", labels)?;
         }
         PrAction::Review {
             number,
             verdict,
             body,
         } => {
-            if *number == 0 {
-                return Err("Invalid pull request number".into());
-            }
+            validate_pr_number(*number)?;
             validate_gh_body("Review", body)?;
             let flag = match verdict {
                 PrReviewVerdict::Approve => "--approve",
@@ -3116,9 +3239,7 @@ pub fn pr_action_argv(
             delete_branch,
             head_oid,
         } => {
-            if *number == 0 {
-                return Err("Invalid pull request number".into());
-            }
+            validate_pr_number(*number)?;
             if !matches!(head_oid.len(), 40 | 64)
                 || !head_oid.chars().all(|c| c.is_ascii_hexdigit())
             {
@@ -3141,6 +3262,92 @@ pub fn pr_action_argv(
             );
             if *delete_branch {
                 args.push("--delete-branch".into());
+            }
+        }
+        PrAction::Ready { number, undo } => {
+            validate_pr_number(*number)?;
+            args.extend(["ready".to_string(), number.to_string()]);
+            if *undo {
+                args.push("--undo".into());
+            }
+        }
+        PrAction::Edit {
+            number,
+            title,
+            body,
+            base,
+            add_reviewers,
+            remove_reviewers,
+            add_labels,
+            remove_labels,
+        } => {
+            validate_pr_number(*number)?;
+            args.extend(["edit".to_string(), number.to_string()]);
+            let mut has_change = false;
+            if let Some(t) = title {
+                validate_gh_title("Pull request", t)?;
+                args.extend(["--title".to_string(), t.trim().to_string()]);
+                has_change = true;
+            }
+            if let Some(b) = body {
+                validate_gh_body("Pull request", b)?;
+                args.extend(["--body".to_string(), b.clone()]);
+                has_change = true;
+            }
+            if let Some(b) = base {
+                crate::engine::git_writer::validate_ref_name(b)
+                    .map_err(|e| e.wrap(|e| format!("Base branch: {e}")))?;
+                args.extend(["--base".to_string(), b.clone()]);
+                has_change = true;
+            }
+            if push_validated_reviewers(&mut args, "--add-reviewer", add_reviewers)? {
+                has_change = true;
+            }
+            if push_validated_reviewers(&mut args, "--remove-reviewer", remove_reviewers)? {
+                has_change = true;
+            }
+            if push_validated_labels(&mut args, "--add-label", add_labels)? {
+                has_change = true;
+            }
+            if push_validated_labels(&mut args, "--remove-label", remove_labels)? {
+                has_change = true;
+            }
+            if !has_change {
+                return Err("Edit requires at least one field to update".into());
+            }
+        }
+        PrAction::Close {
+            number,
+            comment,
+            delete_branch,
+        } => {
+            validate_pr_number(*number)?;
+            args.extend(["close".to_string(), number.to_string()]);
+            if let Some(c) = comment {
+                validate_gh_body("Comment", c)?;
+                if !c.trim().is_empty() {
+                    args.extend(["--comment".to_string(), c.clone()]);
+                }
+            }
+            if *delete_branch {
+                args.push("--delete-branch".into());
+            }
+        }
+        PrAction::Reopen { number, comment } => {
+            validate_pr_number(*number)?;
+            args.extend(["reopen".to_string(), number.to_string()]);
+            if let Some(c) = comment {
+                validate_gh_body("Comment", c)?;
+                if !c.trim().is_empty() {
+                    args.extend(["--comment".to_string(), c.clone()]);
+                }
+            }
+        }
+        PrAction::UpdateBranch { number, rebase } => {
+            validate_pr_number(*number)?;
+            args.extend(["update-branch".to_string(), number.to_string()]);
+            if *rebase {
+                args.push("--rebase".into());
             }
         }
     }
@@ -4160,6 +4367,8 @@ mod tests {
             body: "Body\nline".into(),
             base: "main".into(),
             draft: true,
+            reviewers: vec!["octocat".into(), "acme/core".into()],
+            labels: vec!["enhancement".into(), "stack".into()],
         };
         assert_eq!(
             pr_action_argv(&acme(), &create, Some("feat/search")).unwrap(),
@@ -4176,6 +4385,14 @@ mod tests {
                 "--head",
                 "feat/search",
                 "--draft",
+                "--reviewer",
+                "octocat",
+                "--reviewer",
+                "acme/core",
+                "--label",
+                "enhancement",
+                "--label",
+                "stack",
                 "--repo",
                 "acme/gitpulse"
             ]
@@ -4247,6 +4464,8 @@ mod tests {
             body: String::new(),
             base: base.into(),
             draft: false,
+            reviewers: Vec::new(),
+            labels: Vec::new(),
         };
         assert!(pr_action_argv(&acme(), &create("t", "main"), None)
             .unwrap_err()
@@ -4316,6 +4535,325 @@ mod tests {
                 ..
             }
         ));
+        let create_minimal: PrAction = serde_json::from_str(
+            r#"{"kind":"create","title":"t","body":"","base":"main","draft":false}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            create_minimal,
+            PrAction::Create { reviewers, labels, .. } if reviewers.is_empty() && labels.is_empty()
+        ));
+        let ready: PrAction =
+            serde_json::from_str(r#"{"kind":"ready","number":8,"undo":true}"#).unwrap();
+        assert_eq!(
+            ready,
+            PrAction::Ready {
+                number: 8,
+                undo: true
+            }
+        );
+        let edit: PrAction = serde_json::from_str(
+            r#"{"kind":"edit","number":8,"base":"feat/parent","add_labels":["stack"]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            edit,
+            PrAction::Edit {
+                number: 8,
+                base: Some(ref b),
+                ref add_labels,
+                ..
+            } if b == "feat/parent" && add_labels == &["stack"]
+        ));
+        let close: PrAction = serde_json::from_str(
+            r#"{"kind":"close","number":8,"comment":"Superseded","delete_branch":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            close,
+            PrAction::Close {
+                number: 8,
+                comment: Some("Superseded".into()),
+                delete_branch: true,
+            }
+        );
+        let reopen: PrAction = serde_json::from_str(r#"{"kind":"reopen","number":8}"#).unwrap();
+        assert_eq!(
+            reopen,
+            PrAction::Reopen {
+                number: 8,
+                comment: None
+            }
+        );
+        let update: PrAction =
+            serde_json::from_str(r#"{"kind":"update_branch","number":8,"rebase":true}"#).unwrap();
+        assert_eq!(
+            update,
+            PrAction::UpdateBranch {
+                number: 8,
+                rebase: true
+            }
+        );
+    }
+
+    #[test]
+    fn pr_action_argv_renders_lifecycle_variants_and_validates_inputs() {
+        assert_eq!(
+            pr_action_argv(
+                &acme(),
+                &PrAction::Ready {
+                    number: 14,
+                    undo: false,
+                },
+                None,
+            )
+            .unwrap(),
+            ["gh", "pr", "ready", "14", "--repo", "acme/gitpulse"]
+        );
+        assert_eq!(
+            pr_action_argv(
+                &acme(),
+                &PrAction::Ready {
+                    number: 14,
+                    undo: true,
+                },
+                None,
+            )
+            .unwrap(),
+            [
+                "gh",
+                "pr",
+                "ready",
+                "14",
+                "--undo",
+                "--repo",
+                "acme/gitpulse"
+            ]
+        );
+        assert_eq!(
+            pr_action_argv(
+                &acme(),
+                &PrAction::Edit {
+                    number: 14,
+                    title: Some("  New title ".into()),
+                    body: Some("Updated body".into()),
+                    base: Some("feat/parent".into()),
+                    add_reviewers: vec!["alice".into()],
+                    remove_reviewers: vec!["bob".into()],
+                    add_labels: vec!["ready".into()],
+                    remove_labels: vec!["wip".into()],
+                },
+                None,
+            )
+            .unwrap(),
+            [
+                "gh",
+                "pr",
+                "edit",
+                "14",
+                "--title",
+                "New title",
+                "--body",
+                "Updated body",
+                "--base",
+                "feat/parent",
+                "--add-reviewer",
+                "alice",
+                "--remove-reviewer",
+                "bob",
+                "--add-label",
+                "ready",
+                "--remove-label",
+                "wip",
+                "--repo",
+                "acme/gitpulse"
+            ]
+        );
+        assert_eq!(
+            pr_action_argv(
+                &acme(),
+                &PrAction::Close {
+                    number: 14,
+                    comment: Some("Closing in favor of #15".into()),
+                    delete_branch: true,
+                },
+                None,
+            )
+            .unwrap(),
+            [
+                "gh",
+                "pr",
+                "close",
+                "14",
+                "--comment",
+                "Closing in favor of #15",
+                "--delete-branch",
+                "--repo",
+                "acme/gitpulse"
+            ]
+        );
+        assert_eq!(
+            pr_action_argv(
+                &acme(),
+                &PrAction::Reopen {
+                    number: 14,
+                    comment: Some("Reopening after fix".into()),
+                },
+                None,
+            )
+            .unwrap(),
+            [
+                "gh",
+                "pr",
+                "reopen",
+                "14",
+                "--comment",
+                "Reopening after fix",
+                "--repo",
+                "acme/gitpulse"
+            ]
+        );
+        assert_eq!(
+            pr_action_argv(
+                &acme(),
+                &PrAction::UpdateBranch {
+                    number: 14,
+                    rebase: false,
+                },
+                None,
+            )
+            .unwrap(),
+            ["gh", "pr", "update-branch", "14", "--repo", "acme/gitpulse"]
+        );
+        assert_eq!(
+            pr_action_argv(
+                &acme(),
+                &PrAction::UpdateBranch {
+                    number: 14,
+                    rebase: true,
+                },
+                None,
+            )
+            .unwrap(),
+            [
+                "gh",
+                "pr",
+                "update-branch",
+                "14",
+                "--rebase",
+                "--repo",
+                "acme/gitpulse"
+            ]
+        );
+
+        // Reject invalid inputs across all new variants.
+        assert!(pr_action_argv(
+            &acme(),
+            &PrAction::Ready {
+                number: 0,
+                undo: false,
+            },
+            None,
+        )
+        .is_err());
+        assert!(pr_action_argv(
+            &acme(),
+            &PrAction::Edit {
+                number: 14,
+                title: None,
+                body: None,
+                base: None,
+                add_reviewers: Vec::new(),
+                remove_reviewers: Vec::new(),
+                add_labels: Vec::new(),
+                remove_labels: Vec::new(),
+            },
+            None,
+        )
+        .unwrap_err()
+        .contains("at least one field"));
+        assert!(pr_action_argv(
+            &acme(),
+            &PrAction::Edit {
+                number: 14,
+                title: None,
+                body: None,
+                base: Some("-evil".into()),
+                add_reviewers: Vec::new(),
+                remove_reviewers: Vec::new(),
+                add_labels: Vec::new(),
+                remove_labels: Vec::new(),
+            },
+            None,
+        )
+        .is_err());
+        assert!(pr_action_argv(
+            &acme(),
+            &PrAction::Create {
+                title: "t".into(),
+                body: String::new(),
+                base: "main".into(),
+                draft: false,
+                reviewers: vec!["--flag".into()],
+                labels: Vec::new(),
+            },
+            Some("feat/x"),
+        )
+        .is_err());
+        assert!(pr_action_argv(
+            &acme(),
+            &PrAction::Create {
+                title: "t".into(),
+                body: String::new(),
+                base: "main".into(),
+                draft: false,
+                reviewers: vec!["bad user".into()],
+                labels: Vec::new(),
+            },
+            Some("feat/x"),
+        )
+        .is_err());
+        assert!(pr_action_argv(
+            &acme(),
+            &PrAction::Create {
+                title: "t".into(),
+                body: String::new(),
+                base: "main".into(),
+                draft: false,
+                reviewers: Vec::new(),
+                labels: vec!["-bad-label".into()],
+            },
+            Some("feat/x"),
+        )
+        .is_err());
+        assert!(pr_action_argv(
+            &acme(),
+            &PrAction::Close {
+                number: 0,
+                comment: None,
+                delete_branch: false,
+            },
+            None,
+        )
+        .is_err());
+        assert!(pr_action_argv(
+            &acme(),
+            &PrAction::Reopen {
+                number: 0,
+                comment: None,
+            },
+            None,
+        )
+        .is_err());
+        assert!(pr_action_argv(
+            &acme(),
+            &PrAction::UpdateBranch {
+                number: 0,
+                rebase: false,
+            },
+            None,
+        )
+        .is_err());
     }
 
     #[test]

@@ -24,9 +24,11 @@
 
       const HEAD = "c".repeat(40);
       const LONG_BODY = "word ".repeat(40);
+      const PR_TEMPLATE = "## Summary\n- Support retargeting stacked PR bases\n";
+      const draftState = { 7: false, 8: true, 9: false, 10: false };
       const detail = number => ({
         number, title: number === 7 ? "Add search" : `PR ${number}`, state: number === 9 ? "CLOSED" : "OPEN",
-        url: `https://github.com/acme/gitpulse/pull/${number}`, is_draft: number === 8, author: "ada",
+        url: `https://github.com/acme/gitpulse/pull/${number}`, is_draft: !!draftState[number], author: "ada",
         head_ref: "feat/search", base_ref: "main", head_oid: HEAD,
         body: number === 8 ? LONG_BODY : number === 9 ? "" : "Adds repository search.", body_truncated: number === 8,
         additions: 12, deletions: 3, changed_files: 2, mergeable: "MERGEABLE", merge_state: "CLEAN",
@@ -40,6 +42,9 @@
       let failView10 = true;
       mockIPC((cmd, args) => {
         switch (cmd) {
+          case "cmd_get_file_content":
+            if (args.filePath === ".github/PULL_REQUEST_TEMPLATE.md") return PR_TEMPLATE;
+            throw new Error("File not found");
           case "cmd_github_pr_view":
             views += 1;
             if (args.number === 10 && failView10) { failView10 = false; throw new Error("gh: HTTP 502 from api.github.com"); }
@@ -47,6 +52,9 @@
           case "cmd_github_pr_action":
             if (refuseNext) { const message = refuseNext; refuseNext = null; throw new Error(message); }
             sent.push(args.action);
+            if (args.action.kind === "ready") {
+              draftState[args.action.number] = !!args.action.undo;
+            }
             return { policy: null, output: `done ${args.action.kind}` };
           case "cmd_github_open_pr_worktree":
             sent.push({ kind: "worktree", number: args.number, cowCaches: args.cowCaches, runHooks: args.runHooks });
@@ -124,7 +132,11 @@
             !button(pane(9), "Merge…") && !button(pane(9), "Approve…") && pane(9).textContent.includes("closed"));
           check("a closed pull request can still be opened in a worktree or checked out in place", () =>
             !!button(pane(9), "Open in new worktree") && !!button(pane(9), "Checkout in place"));
-          check("a draft cannot be merged", () => button(pane(8), "Merge…").disabled);
+          check("a closed pull request offers Reopen", () => !!button(pane(9), "Reopen"));
+          check("a draft cannot be merged and offers Mark ready for review", () =>
+            button(pane(8), "Merge…").disabled && !!button(pane(8), "Mark ready for review"));
+          check("an open ready PR offers Convert to draft, Edit, Update branch, and Close", () =>
+            !!button(open, "Convert to draft") && !!button(open, "Edit") && !!button(open, "Update branch") && !!button(open, "Close"));
           check("comment and request-changes wait for review text", () =>
             button(open, "Comment…").disabled && button(open, "Request changes…").disabled && !button(open, "Approve…").disabled);
 
@@ -190,21 +202,67 @@
 
           // --- create ---------------------------------------------------------
           const form = branchCreate();
+          check("create prefills .github/PULL_REQUEST_TEMPLATE.md", () =>
+            form.querySelector('textarea[aria-label="Pull request description"]').value.includes("## Summary"));
           check("create waits for a title", () => button(form, "Open pull request…").disabled);
           await set(form.querySelector('input[aria-label="Base branch"]'), "feat/search");
           await set(form.querySelector('input[aria-label="Pull request title"]'), "Add search");
           check("and refuses a base equal to the head", () => button(form, "Open pull request…").disabled);
           await set(form.querySelector('input[aria-label="Base branch"]'), "main");
+          await set(form.querySelector('input[aria-label="Pull request reviewers"]'), "alice, acme/core");
+          await set(form.querySelector('input[aria-label="Pull request labels"]'), "enhancement, stack");
           button(form, "Open pull request…").click();
           await until(() => !!prompt());
           check("create says it never pushes, before sending", () =>
             prompt().options.message.includes("Waylode does not push") && sent.length === 3);
           completePrompt(true);
           await until(() => sent.length === 4 && created !== null);
-          check("and sends the branch's base and title", () =>
-            sent[3].kind === "create" && sent[3].base === "main" && sent[3].title === "Add search");
+          check("and sends the branch's base, title, reviewers, and labels", () =>
+            sent[3].kind === "create" && sent[3].base === "main" && sent[3].title === "Add search" &&
+            sent[3].reviewers?.join(",") === "alice,acme/core" && sent[3].labels?.join(",") === "enhancement,stack");
           check("a detached HEAD cannot open one", () =>
             detachedCreate().textContent.includes("HEAD is detached") && !button(detachedCreate(), "Open pull request…"));
+
+          // --- draft promotion unlocks Merge ---------------------------------
+          const draft = pane(8);
+          button(draft, "Mark ready for review").click();
+          await until(() => !!prompt());
+          check("mark ready asks before sending", () =>
+            prompt().options.title === "Mark Ready for Review" && sent.length === 4);
+          completePrompt(true);
+          await until(() => sent.length === 5 && !button(draft, "Merge…").disabled);
+          check("marking a draft ready sends ready action and unlocks Merge", () =>
+            sent[4].kind === "ready" && sent[4].number === 8 && sent[4].undo === false &&
+            !button(draft, "Merge…").disabled && !!button(draft, "Convert to draft"));
+
+          // --- inline edit drawer --------------------------------------------
+          button(open, "Edit").click();
+          await tick();
+          const editForm = open.querySelector('[data-pr-edit="7"]');
+          check("Edit opens the inline drawer with current base and title", () =>
+            !!editForm && editForm.querySelector('input[aria-label="Edit base branch for #7"]').value === "main");
+          await set(editForm.querySelector('input[aria-label="Edit base branch for #7"]'), "feat/parent");
+          button(editForm, "Save changes…").click();
+          await until(() => !!prompt());
+          completePrompt(true);
+          await until(() => sent.length === 6);
+          check("saving edit sends only changed fields", () =>
+            sent[5].kind === "edit" && sent[5].number === 7 && sent[5].base === "feat/parent" && sent[5].title === undefined);
+
+          // --- update branch & reopen ----------------------------------------
+          button(open, "Update branch").click();
+          await until(() => !!prompt());
+          completePrompt(true);
+          await until(() => sent.length === 7);
+          check("Update branch sends update_branch action", () =>
+            sent[6].kind === "update_branch" && sent[6].number === 7 && sent[6].rebase === false);
+
+          button(pane(9), "Reopen").click();
+          await until(() => !!prompt());
+          completePrompt(true);
+          await until(() => sent.length === 8);
+          check("Reopen sends reopen action for closed PR", () =>
+            sent[7].kind === "reopen" && sent[7].number === 9);
 
           // --- checkout stays in place; a worktree is a separate action ------
           const sentBeforeCheckout = sent.length;

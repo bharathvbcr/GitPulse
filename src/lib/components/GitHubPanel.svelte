@@ -207,7 +207,11 @@
   /** The pull request whose detail (view, review, merge) is open, if any. */
   let expandedPr = $state<number | null>(null);
   let creatingPr = $state(false);
-  const currentBranch = $derived($repoStore.branches.find((b) => b.is_current)?.name ?? null);
+  const currentBranchInfo = $derived($repoStore.branches.find((b) => b.is_current) ?? null);
+  const currentBranch = $derived(currentBranchInfo?.name ?? null);
+  const headNeedsPush = $derived(
+    !!currentBranchInfo && (!currentBranchInfo.upstream || currentBranchInfo.ahead_count > 0),
+  );
   let actionError = $state<string | null>(null);
 
   /* --- narrowing ----------------------------------------------------------
@@ -952,16 +956,32 @@
       {/if}
     {/snippet}
     {#snippet actions()}
-      {#if prCreateUrl}
+      {#if ctx && !ctx.error}
         <button
           type="button"
           class="gp-btn"
-          onclick={() => prCreateUrl && openExternal(prCreateUrl)}
-          title="Open GitHub's new-pull-request form for {$repoStore.currentBranch} onto {$repoStore.defaultBranch ?? "main"}"
+          data-variant="primary"
+          aria-expanded={creatingPr}
+          onclick={() => (creatingPr = !creatingPr)}
+          title="Open the inline pull request composer"
         >
           <span class="inline-flex items-center gap-1.5">
             <Plus size={13} />
             New pull request
+          </span>
+        </button>
+      {/if}
+      {#if prCreateUrl}
+        <button
+          type="button"
+          class="gp-btn"
+          data-variant="ghost"
+          onclick={() => prCreateUrl && openExternal(prCreateUrl)}
+          title="Open GitHub's new-pull-request form for {$repoStore.currentBranch} onto {$repoStore.defaultBranch ?? "main"}"
+        >
+          <span class="inline-flex items-center gap-1.5">
+            Open on GitHub
+            <ExternalLink size={12} />
           </span>
         </button>
       {/if}
@@ -1193,6 +1213,7 @@
               slug="{ctx.owner}/{ctx.repo}"
               headBranch={currentBranch}
               defaultBase={$repoStore.defaultBranch ?? "main"}
+              {headNeedsPush}
               onCreated={(message) => { creatingPr = false; void reloadThenNotice(message); }}
               onCancel={() => (creatingPr = false)}
             />
