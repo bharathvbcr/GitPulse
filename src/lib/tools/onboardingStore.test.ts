@@ -6,6 +6,7 @@ import {
   cloneSource,
   closeSetupWizard,
   dismissFirstRun,
+  dismissSetupWizard,
   ensureToolsStatus,
   finishSetup,
   markOnboardingComplete,
@@ -13,6 +14,7 @@ import {
   openSetupWizard,
   refreshToolsStatus,
   resetEnsureToolsStatus,
+  resetToolOnboarding,
   retryWizardLoad,
   runInstall,
   runInstallStack,
@@ -535,5 +537,83 @@ describe("bestInstallRung & stack install", () => {
     const installCalls = vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "cmd_external_tool_install");
     expect(installCalls).toHaveLength(1);
     expect(get(onboardingStore.stackInstall).failed).toEqual({ tool: "devmap", reason: "cargo failed" });
+  });
+
+  it("refuses to overwrite tools.json with a fallback config when dismissFirstRun or resetToolOnboarding cannot read config", async () => {
+    onboardingStore.config.set(null);
+    vi.mocked(invoke).mockRejectedValue(new Error("config unreadable"));
+
+    await expect(dismissFirstRun()).rejects.toThrow("first-run dismissal couldn't be recorded");
+    await expect(resetToolOnboarding()).rejects.toThrow("onboarding reset couldn't be recorded");
+
+    const saveCalls = vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "cmd_tool_config_save");
+    expect(saveCalls).toHaveLength(0);
+  });
+
+  it("keeps SetupWizard open and reports actionError when dismissSetupWizard fails to save", async () => {
+    onboardingStore.config.set(null);
+    vi.mocked(invoke).mockRejectedValue(new Error("disk full"));
+    openSetupWizard("devmap");
+    await flush();
+    onboardingStore.actionError.set(null);
+
+    await expect(dismissSetupWizard()).resolves.toBe(false);
+    expect(get(onboardingStore.wizard).open).toBe(true);
+    expect(get(onboardingStore.actionError)).toContain("couldn't be recorded");
+  });
+
+  it("serializes dismissFirstRun and resetToolOnboarding so a late dismissal cannot undo a reset", async () => {
+    const initial = {
+      config: {
+        version: 1,
+        devmap: { binary_path: "/custom/devmap" },
+        manvi: {},
+        onboarding: { skipped_tools: [] as string[], dismissed: false },
+      },
+      path: "/tmp/tools.json",
+      stale: [] as Array<{ field: string; path: string; reason: string; detail: string }>,
+    };
+    onboardingStore.config.set(initial);
+
+    let releaseFirstSave!: (value: unknown) => void;
+    let saveCount = 0;
+    const savedConfigs: Array<{ dismissed: boolean; binary_path?: string }> = [];
+
+    vi.mocked(invoke).mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "cmd_tool_config_save") {
+        saveCount += 1;
+        const cfg = (args as { config: typeof initial.config }).config;
+        savedConfigs.push({
+          dismissed: Boolean(cfg.onboarding.dismissed),
+          binary_path: cfg.devmap.binary_path,
+        });
+        if (saveCount === 1) {
+          return new Promise((resolve) => {
+            releaseFirstSave = resolve;
+          });
+        }
+        return Promise.resolve({ ...initial, config: cfg });
+      }
+      return Promise.resolve(initial);
+    });
+
+    const dismissPromise = dismissFirstRun();
+    const resetPromise = resetToolOnboarding();
+    await flush();
+    // Reset must wait for the in-flight dismissal save before reading/saving.
+    expect(saveCount).toBe(1);
+
+    releaseFirstSave({
+      ...initial,
+      config: { ...initial.config, onboarding: { skipped_tools: [], dismissed: true } },
+    });
+    await Promise.all([dismissPromise, resetPromise]);
+
+    expect(savedConfigs).toEqual([
+      { dismissed: true, binary_path: "/custom/devmap" },
+      { dismissed: false, binary_path: "/custom/devmap" },
+    ]);
+    expect(get(onboardingStore.config)?.config.onboarding.dismissed).toBe(false);
+    expect(get(onboardingStore.config)?.config.devmap.binary_path).toBe("/custom/devmap");
   });
 });

@@ -4,7 +4,6 @@
     X,
     ArrowRight,
     Bell,
-    Download,
     FolderOpen,
     Compass,
     Check,
@@ -19,14 +18,7 @@
   } from "@lucide/svelte";
   import { isTauri } from "../../platform";
   import { productTour, TOUR_STEPS, type ProductTourStore } from "../../tools/productTour";
-  import {
-    cancelInstall,
-    onboardingStore,
-    refreshSuiteStatus,
-    refreshToolsStatus,
-    runInstall,
-    runInstallStack,
-  } from "../../tools/onboardingStore";
+  import { openSetupWizard } from "../../tools/onboardingStore";
   import {
     AGENT_TOOL_HIGHLIGHTS,
     powerTips,
@@ -124,31 +116,7 @@
   let signingSummary = $state<SigningGuidance | null>(null);
   let notificationBadge = $state<PermissionBadge | null>(null);
   let wasSettingsOpen = false;
-  let wasWizardOpen = false;
-  let toolsLoaded = $state(false);
-
-  const toolStatus = onboardingStore.status;
-  const suiteReport = onboardingStore.suite;
-  const wizardState = onboardingStore.wizard;
-  const installingTool = onboardingStore.installing;
-  const installProgress = onboardingStore.progressLine;
-  const stackState = onboardingStore.stackInstall;
-
-  const analysisComponents = $derived(
-    $suiteReport?.suite.components.filter((c) => ["devmap", "dcstore", "dcverify", "dcgrep"].includes(c.id)) ?? [],
-  );
-  const analysisReadyCount = $derived(analysisComponents.filter((c) => c.installed).length);
-  const devcouncilReady = $derived(
-    $suiteReport
-      ? analysisComponents.length === 4 && analysisReadyCount === 4
-      : Boolean($toolStatus?.devmap?.installed),
-  );
-  const manviReady = $derived(Boolean($toolStatus?.manvi?.installed));
-  const stackReady = $derived(devcouncilReady && manviReady);
-  const anyInstallable = $derived(
-    (!devcouncilReady && ($toolStatus?.devmap?.install_ready ?? true)) ||
-      (!manviReady && ($toolStatus?.manvi?.install_ready ?? true)),
-  );
+  let toolsOpened = $state(false);
 
   const step = $derived(TOUR_STEPS[$tour.step] ?? "welcome");
   const chapter = $derived(TOUR_CHAPTERS[step]);
@@ -171,7 +139,7 @@
           : step === "tasks"
             ? tasksOpen
             : step === "agents-setup"
-              ? agentsOpen || stackReady
+              ? agentsOpen || toolsOpened
               : step === "permissions"
                 ? settingsVisited
                 : step === "tips" && tipsVisited,
@@ -229,18 +197,6 @@
 
     const returnedFromSettings = wasSettingsOpen && !settingsOpen;
     wasSettingsOpen = settingsOpen;
-    const returnedFromWizard = wasWizardOpen && !$wizardState.open;
-    wasWizardOpen = $wizardState.open;
-
-    if (step === "agents-setup" || step === "ready") {
-      untrack(() => {
-        if (!toolsLoaded || returnedFromSettings || returnedFromWizard) {
-          toolsLoaded = true;
-          void refreshToolsStatus();
-          void refreshSuiteStatus(repositoryPath);
-        }
-      });
-    }
 
     if (step === "permissions") {
       untrack(() => {
@@ -351,10 +307,16 @@
     }
   }
 
+  function openToolsWizard() {
+    toolsOpened = true;
+    if (onTools) onTools();
+    else openSetupWizard("devmap", "explain");
+  }
+
   async function leaveForTools() {
     if (!tour.dismiss()) return;
     await tick();
-    onTools();
+    openToolsWizard();
   }
 
   function openPermissionsPanel() {
@@ -628,71 +590,28 @@
             Waylode works out of the box and pairs with bundled MCP tools plus optional native CLIs when you want
             deeper automation.
           </p>
-          <div class="tour-tile space-y-2" data-testid="tour-tools-install">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <span class="text-xs font-semibold text-textPrimary">Install DevCouncil &amp; Manvi</span>
-              <div class="flex items-center gap-1.5">
-                {#if $suiteReport}
-                  <span class="gp-chip text-micro" data-tone={devcouncilReady ? "ok" : "warn"}>
-                    DevCouncil {analysisReadyCount}/4
-                  </span>
-                {:else if $toolStatus}
-                  <span class="gp-chip text-micro" data-tone={devcouncilReady ? "ok" : "warn"}>
-                    DevMap {devcouncilReady ? "Ready" : "Missing"}
-                  </span>
-                {/if}
-                {#if $toolStatus}
-                  <span class="gp-chip text-micro" data-tone={manviReady ? "ok" : "warn"}>
-                    manvi {manviReady ? "Ready" : "Missing"}
-                  </span>
-                {/if}
-              </div>
+          <div class="tour-tile space-y-2" data-testid="tour-tools-handoff">
+            <div class="text-xs font-semibold text-textPrimary">Set up DevCouncil &amp; Manvi</div>
+            <p class="text-xs text-textMuted leading-snug">
+              Optional tool installation and verification live in the guided Setup Wizard so prerequisites, presets, and
+              MCP connections stay in one place.
+            </p>
+            <div class="flex flex-wrap items-center gap-2 pt-0.5">
+              <button
+                type="button"
+                class="gp-btn gp-btn-primary"
+                onclick={openToolsWizard}
+              >
+                <Sparkles size={14} /> Open Setup Wizard
+              </button>
+              <button type="button" class="gp-btn" onclick={openAgentSettingsPanel}>
+                <Bot size={14} /> Open Agent Settings
+              </button>
             </div>
-            {#if $installingTool !== null}
-              <div class="flex items-center justify-between gap-2">
-                <span class="text-xs text-textPrimary">
-                  {$stackState.currentLabel ?? `Installing ${$installingTool}…`}
-                </span>
-                <button type="button" class="gp-btn" onclick={() => void cancelInstall()}>Cancel</button>
-              </div>
-              {#if $installProgress}
-                <p class="font-mono text-meta text-textMuted truncate">{$installProgress}</p>
-              {/if}
-            {:else if stackReady}
-              <p role="status" class="tour-success text-xs">
-                <Check size={15} /> DevCouncil and Manvi are installed and ready.
-              </p>
-            {:else}
-              <div class="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  class="gp-btn gp-btn-primary"
-                  disabled={!anyInstallable}
-                  onclick={() => void runInstallStack({ devcouncilPreset: "analysis" })}
-                >
-                  <Download size={14} /> Install DevCouncil &amp; Manvi
-                </button>
-                <button type="button" class="gp-btn" onclick={onTools}>Set up optional tools</button>
-              </div>
-            {/if}
-            {#if $stackState.failed}
-              <p class="text-xs text-warn leading-snug">{$stackState.failed.reason}</p>
-            {/if}
           </div>
           <div class="space-y-2">
             {#each AGENT_TOOL_HIGHLIGHTS as tool (tool.id)}
-              {@const isDevcouncil = tool.id === "devmap"}
               {@const isManvi = tool.id === "manvi"}
-              {@const isReady = isDevcouncil ? devcouncilReady : isManvi ? manviReady : false}
-              {@const canInstallSingle = isDevcouncil
-                ? !devcouncilReady && ($toolStatus?.devmap?.install_ready ?? true)
-                : isManvi
-                  ? !manviReady && ($toolStatus?.manvi?.install_ready ?? true)
-                  : false}
-              {@const blockedSingle =
-                $toolStatus &&
-                ((isDevcouncil && !devcouncilReady && !$toolStatus.devmap.install_ready) ||
-                  (isManvi && !manviReady && !$toolStatus.manvi.install_ready))}
               <div class="tour-tile">
                 <div class="flex items-center justify-between gap-2">
                   <span class="text-xs font-semibold text-textPrimary flex items-center gap-1.5">
@@ -701,37 +620,11 @@
                     {/if}
                     <span>{tool.name}</span>
                   </span>
-                  <div class="flex items-center gap-1.5">
-                    <span class="gp-chip" data-tone={(isDevcouncil || isManvi) && $toolStatus ? (isReady ? "ok" : "warn") : undefined}>
-                      {(isDevcouncil || isManvi) && $toolStatus ? (isReady ? "Ready" : "Not installed") : tool.badge}
-                    </span>
-                    {#if (isDevcouncil || isManvi) && !isReady}
-                      <button
-                        type="button"
-                        class="gp-btn"
-                        data-size="sm"
-                        disabled={$installingTool !== null || !canInstallSingle}
-                        onclick={() => void (isDevcouncil ? runInstall("devmap", null, "analysis") : runInstall("manvi"))}
-                      >
-                        Install
-                      </button>
-                    {/if}
-                  </div>
+                  <span class="gp-chip">{tool.badge}</span>
                 </div>
                 <p class="text-xs text-textMuted mt-0.5 leading-snug">{tool.summary}</p>
-                {#if blockedSingle}
-                  <p class="text-meta text-warn mt-1">
-                    {isDevcouncil ? "Needs Rust/Cargo — open Set up optional tools to review prerequisites." : "Needs Go — open Set up optional tools to review prerequisites."}
-                  </p>
-                {/if}
               </div>
             {/each}
-          </div>
-          <div class="flex flex-wrap gap-2">
-            <button type="button" class="gp-btn" onclick={onTools}>Advanced setup…</button>
-            <button type="button" class="gp-btn" onclick={openAgentSettingsPanel}>
-              <Bot size={14} /> Open Agent Settings
-            </button>
           </div>
         {:else if step === "permissions"}
           <p>{repositoryAccessGuidance($hostPlatform.os)}</p>

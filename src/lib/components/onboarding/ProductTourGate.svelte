@@ -9,22 +9,24 @@
   import { onMount, type ComponentProps } from "svelte";
   import type ProductTour from "./ProductTour.svelte";
   import { productTour } from "../../tools/productTour";
+  import { onboardingCoordinator } from "../../tools/onboardingCoordinator";
   import LazyView from "../LazyView.svelte";
   import { loadProductTour } from "../lazyLoaders";
 
-  /** Everything ProductTour takes, passed through as it is. */
-  let props: ComponentProps<typeof ProductTour> = $props();
+  /** Everything ProductTour takes, passed through as it is, plus opt-in launch auto-open for standalone harnesses. */
+  let {
+    autoOpenOnLaunch = false,
+    ...props
+  }: ComponentProps<typeof ProductTour> & { autoOpenOnLaunch?: boolean } = $props();
   // The store the tour reads: the app's, unless a host (the harness) hands one.
   // Justified: read once on purpose; a tour does not change stores while it is
   // mounted, and `$tour` needs a plain store binding, not a reactive one.
   // svelte-ignore state_referenced_locally
   const tour = props.tour ?? productTour;
-  // The saved progress decides whether the tour opens at launch (first run, or
-  // left mid-way). ProductTour used to read it on its own mount, but it now
-  // mounts only once the tour is open, so the gate reads it, at launch. It is
-  // idempotent, so ProductTour's own call stays harmless. Reading it here also
-  // means Settings' replay resumes from the saved step rather than from step 0.
-  onMount(() => tour.initialize());
+  // Read saved progress at launch without auto-opening over `gp-welcome` on a
+  // brand-new profile; an explicitly started tour left mid-way still resumes.
+  // svelte-ignore state_referenced_locally
+  onMount(() => tour.initialize({ autoOpenOnFirstLaunch: autoOpenOnLaunch }));
 
   // Help → Guided Walkthrough… and the Command Palette trigger this custom
   // window event so App.svelte never statically imports `productTour` or
@@ -36,6 +38,6 @@
   });
 </script>
 
-{#if $tour.open}
+{#if $tour.open && !$onboardingCoordinator.setupWizardOpen}
   <LazyView load={loadProductTour} name="the product tour" {props} />
 {/if}

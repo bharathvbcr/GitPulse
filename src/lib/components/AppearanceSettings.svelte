@@ -887,11 +887,13 @@
       class="flex items-center justify-between gap-3"
     >
       <div class="min-w-0">
-        <div class="text-meta font-medium text-textPrimary">First-run coach marks</div>
-        <div class="text-micro text-textMuted">Bring back the one-time tips shown on a fresh install.</div>
+        <div class="text-meta font-medium text-textPrimary">Onboarding &amp; first-run tips</div>
+        <div class="text-micro text-textMuted">
+          Reset walkthrough progress, first-run coach marks, and the optional tools setup prompt together.
+        </div>
       </div>
       <button type="button" onclick={onResetTips} class="gp-btn shrink-0" data-variant="secondary" data-size="sm">
-        Reset tips
+        Reset onboarding
       </button>
       {#if tipsStatus}<span class="text-micro text-textMuted" role="status">{tipsStatus}</span>{/if}
     </div>
@@ -904,7 +906,7 @@
       <div class="min-w-0">
         <div class="text-meta font-medium text-textPrimary">Guided walkthrough</div>
         <div class="text-micro text-textMuted">
-          Replay the six-step tour. It starts from where you left off, or from the beginning once finished.
+          Replay the 9-step tour. It starts from where you left off, or from the beginning once finished.
         </div>
       </div>
       <button type="button" onclick={onReplayTour} class="gp-btn shrink-0" data-variant="secondary" data-size="sm">

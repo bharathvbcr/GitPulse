@@ -26,8 +26,14 @@ describe("onboarding integration and native permission purposes", () => {
     expect(app).not.toContain("load={loadProductTour}");
     const gate = read("src/lib/components/onboarding/ProductTourGate.svelte");
     expect(gate).toContain('import { loadProductTour } from "../lazyLoaders";');
-    expect(gate).toContain("onMount(() => tour.initialize());");
+    expect(gate).toContain("onMount(() => tour.initialize({ autoOpenOnFirstLaunch: autoOpenOnLaunch }));");
     expect(gate).toContain('window.addEventListener("waylode:open-walkthrough"');
+    expect(gate).toContain("{#if $tour.open && !$onboardingCoordinator.setupWizardOpen}");
+    expect(app).toContain('data-testid="welcome-start-walkthrough"');
+    expect(app).toContain("Start guided walkthrough");
+    expect(app).toMatch(
+      /data-testid="welcome-start-walkthrough"[\s\S]*?onclick=\{\(\) => window\.dispatchEvent\(new CustomEvent\("waylode:open-walkthrough"\)\)\}/,
+    );
     expect(app).toContain("<ProductTour onOpenRepository={() => repoStore.pickAndOpenRepo()}");
     expect(app).toContain("onSettings={() => (isSettingsModalOpen = true)}");
     expect(app).toContain('onTools={() => openSetupWizard("devmap", "explain")}');

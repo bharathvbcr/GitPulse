@@ -189,6 +189,18 @@ export function closeSetupWizard() {
   wizard.update((w) => ({ ...w, open: false }));
 }
 
+export async function dismissSetupWizard(): Promise<boolean> {
+  actionError.set(null);
+  try {
+    await dismissFirstRun();
+  } catch (e) {
+    actionError.set(formatError(e));
+    return false;
+  }
+  closeSetupWizard();
+  return true;
+}
+
 export function setWizardStep(step: WizardStep) {
   actionError.set(null);
   wizard.update((w) => ({ ...w, step }));
@@ -401,22 +413,53 @@ export async function cancelInstall() {
   }
 }
 
+let configMutationQueue: Promise<unknown> = Promise.resolve();
+
+function enqueueConfigMutation<T>(fn: () => Promise<T>): Promise<T> {
+  const next = configMutationQueue.then(fn, fn);
+  configMutationQueue = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  return next;
+}
+
+async function requireLoadedToolConfig(action: string) {
+  const current = get(config)?.config ?? (await refreshToolConfig())?.config;
+  if (!current) {
+    throw new Error(`Tool configuration is not loaded yet, so ${action} couldn't be recorded.`);
+  }
+  return current;
+}
+
 export async function dismissFirstRun() {
-  const current = get(config)?.config ?? {
-    version: 1,
-    devmap: {},
-    manvi: {},
-    onboarding: { skipped_tools: [], dismissed: false },
-  };
-  const next = await saveToolConfig({
-    ...current,
-    onboarding: {
-      ...current.onboarding,
-      dismissed: true,
-      skipped_tools: current.onboarding.skipped_tools ?? [],
-    },
+  return enqueueConfigMutation(async () => {
+    const current = await requireLoadedToolConfig("first-run dismissal");
+    const next = await saveToolConfig({
+      ...current,
+      onboarding: {
+        ...current.onboarding,
+        dismissed: true,
+        skipped_tools: current.onboarding.skipped_tools ?? [],
+      },
+    });
+    config.set(next);
   });
-  config.set(next);
+}
+
+export async function resetToolOnboarding() {
+  return enqueueConfigMutation(async () => {
+    const current = await requireLoadedToolConfig("onboarding reset");
+    const next = await saveToolConfig({
+      ...current,
+      onboarding: {
+        completed_at: null,
+        skipped_tools: [],
+        dismissed: false,
+      },
+    });
+    config.set(next);
+  });
 }
 
 /**
@@ -425,20 +468,19 @@ export async function dismissFirstRun() {
  * nothing and the first-run card came back on the next launch.
  */
 export async function markOnboardingComplete() {
-  const current = get(config)?.config ?? (await refreshToolConfig())?.config;
-  if (!current) {
-    throw new Error("Tool configuration is not loaded yet, so setup completion couldn't be recorded.");
-  }
-  const next = await saveToolConfig({
-    ...current,
-    onboarding: {
-      ...current.onboarding,
-      completed_at: new Date().toISOString(),
-      dismissed: true,
-      skipped_tools: current.onboarding.skipped_tools ?? [],
-    },
+  return enqueueConfigMutation(async () => {
+    const current = await requireLoadedToolConfig("setup completion");
+    const next = await saveToolConfig({
+      ...current,
+      onboarding: {
+        ...current.onboarding,
+        completed_at: new Date().toISOString(),
+        dismissed: true,
+        skipped_tools: current.onboarding.skipped_tools ?? [],
+      },
+    });
+    config.set(next);
   });
-  config.set(next);
 }
 
 /**

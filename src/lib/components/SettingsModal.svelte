@@ -69,6 +69,7 @@
   import { askConfirm } from "../stores/modalStore";
   import { repoStore } from "../stores/repoStore";
   import { productTour } from "../tools/productTour";
+  import { onboardingCoordinator } from "../tools/onboardingCoordinator";
   import {
     SETTINGS_SECTIONS,
     isSettingsSectionId,
@@ -244,9 +245,14 @@
 
   /** Tells the reader the click did something; cleared when Settings closes. */
   let tipsStatus = $state("");
-  function resetTips() {
-    interfaceStore.resetCoachMarks();
-    tipsStatus = "Tips restored";
+  async function resetTips() {
+    tipsStatus = "";
+    try {
+      await onboardingCoordinator.resetAllOnboarding();
+      tipsStatus = "Tips restored";
+    } catch {
+      tipsStatus = "Couldn't reset onboarding";
+    }
   }
   $effect(() => {
     if (!isOpen) tipsStatus = "";

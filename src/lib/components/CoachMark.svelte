@@ -8,6 +8,7 @@
   // Floats over the shell: it is mounted after the status bar in the shell
   // column, so in flow it would push that bar up while it shows.
   import { LAYERS } from "../ui/layers";
+  import { onboardingCoordinator } from "../tools/onboardingCoordinator";
 
   let {
     id,
@@ -31,13 +32,14 @@
   const shownDescription = $derived(shortcutTextLabel(description, $hostPlatform.os));
 
   let isSeen = $derived(Boolean($interfaceStore.seenCoachMarks?.[id]));
+  let isVisible = $derived(!isSeen && $onboardingCoordinator.canShowCoachMark);
 
   function dismiss() {
     interfaceStore.dismissCoachMark(id);
   }
 </script>
 
-{#if !isSeen}
+{#if isVisible}
   <div
     class="gp-pop gp-card fixed rounded-2xl p-3 border border-accent/35 bg-surface shadow-float max-w-xs select-none {extraClass}"
     style="z-index: {LAYERS.TOUR}"
