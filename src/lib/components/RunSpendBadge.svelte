@@ -9,6 +9,7 @@
     type RunSpendSummary,
   } from "../insights/spendHud";
   import { isTauri } from "../platform";
+  import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
 
   const RUN_POLL_INTERVAL_MS = 7_500;
 
@@ -64,11 +65,9 @@
     });
 
     if (!isLive || !isTauri()) return;
-    const timer = setInterval(() => {
-      if (typeof document !== "undefined" && document.hidden) return;
+    return createAdaptiveTimer(() => {
       void refreshRunSpend(repo, ids);
     }, RUN_POLL_INTERVAL_MS);
-    return () => clearInterval(timer);
   });
 
   const badge = $derived(computeRunSpendBadge(summary));

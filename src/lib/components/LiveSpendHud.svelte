@@ -11,6 +11,7 @@
   import { maviStore } from "../mavi/store.svelte";
   import type { MaviSummary } from "../mavi/types";
   import { isTauri } from "../platform";
+  import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
 
   const POLL_INTERVAL_MS = 10_000;
 
@@ -49,11 +50,9 @@
       void refreshSpend(repo);
     });
     if (!isTauri()) return;
-    const timer = setInterval(() => {
-      if (typeof document !== "undefined" && document.hidden) return;
+    return createAdaptiveTimer(() => {
       void refreshSpend(repo);
     }, POLL_INTERVAL_MS);
-    return () => clearInterval(timer);
   });
 
   const maviSummaries = $derived(
