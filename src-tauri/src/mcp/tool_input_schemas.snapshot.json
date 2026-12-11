@@ -3548,6 +3548,54 @@
     ],
     "type": "object"
   },
+  "waylode_tools_manage": {
+    "additionalProperties": false,
+    "properties": {
+      "action": {
+        "description": "Operation: 'list_profiles', 'search', 'describe', 'activate', or 'deactivate'",
+        "enum": [
+          "list_profiles",
+          "search",
+          "describe",
+          "activate",
+          "deactivate"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
+      "profiles": {
+        "description": "Profile names for 'activate' or 'deactivate' (e.g. ['worktrees'], ['tasks', 'git']) (each item at most 64 bytes, UTF-8)",
+        "items": {
+          "maxLength": 64,
+          "type": "string"
+        },
+        "maxItems": 16,
+        "type": "array"
+      },
+      "query": {
+        "description": "Keyword query for 'search' matching tool name, title, description, or profile (at most 256 characters)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Optional repository path (ignored; profile management is session-scoped) (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "tool": {
+        "description": "Canonical or alias tool name for 'describe' to inspect its full input/output schema (at most 128 bytes, UTF-8)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "action"
+    ],
+    "type": "object"
+  },
   "waylode_turn_checkpoints": {
     "additionalProperties": false,
     "properties": {

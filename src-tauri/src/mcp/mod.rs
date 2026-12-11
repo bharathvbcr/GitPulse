@@ -60,6 +60,9 @@ mod merge_conflicts_adv_tests;
 #[cfg(test)]
 mod merge_conflicts_tool_tests;
 pub mod page;
+pub mod profiles;
+#[cfg(test)]
+mod profiles_tests;
 pub mod prompts;
 pub mod resources;
 #[cfg(test)]
@@ -101,6 +104,7 @@ pub use a2a::{
     effective_call_budget_ms, CALL_BUDGET_ENV, DEFAULT_CALL_BUDGET_MS, LEGACY_CALL_BUDGET_ENV,
     MAX_WAIT_CALLS, MAX_WAIT_TIMEOUT_MS,
 };
+pub use profiles::{Profile, ProfileSet, ServerConfig, SessionState};
 use validate::{tool_args, Spec, ToolArgs};
 
 /// Runs `read`, which resolves the calling session from the process environment, so that no
@@ -202,11 +206,12 @@ fn result_meta() -> Value {
 /// legacy `initialize` reply, and by the `gitpulse://server/manifest` document,
 /// so a capability can never be advertised in one place and missing in another.
 pub fn capabilities() -> Value {
-    // Every field is an empty object on purpose: `listChanged` and `subscribe`
-    // would promise notifications this server never sends, and a client that
-    // subscribed would wait forever for one.
+    // `tools.listChanged` is true because `waylode_tools_manage` can activate or
+    // deactivate tool profiles mid-session and emit `notifications/tools/list_changed`.
+    // Resources, prompts, and completions remain empty objects: this server never
+    // emits change notifications for them.
     json!({
-        "tools": {},
+        "tools": { "listChanged": true },
         "resources": {},
         "prompts": {},
         "completions": {}
@@ -2523,6 +2528,43 @@ tool_args! {
     }
 }
 
+const TOOLS_MANAGE_ACTIONS: &[&str] = &[
+    "list_profiles",
+    "search",
+    "describe",
+    "activate",
+    "deactivate",
+];
+
+tool_args! {
+    struct ToolsManageArgs {
+        action: String = Spec::one_of(
+            "Operation: 'list_profiles', 'search', 'describe', 'activate', or 'deactivate'",
+            TOOLS_MANAGE_ACTIONS,
+        ),
+        profiles: Option<Vec<String>> = Spec::bytes_array(
+            "Profile names for 'activate' or 'deactivate' (e.g. ['worktrees'], ['tasks', 'git'])",
+            16,
+            64,
+        ),
+        query: Option<String> = Spec::chars(
+            "Keyword query for 'search' matching tool name, title, description, or profile",
+            1,
+            256,
+        ),
+        tool: Option<String> = Spec::bytes(
+            "Canonical or alias tool name for 'describe' to inspect its full input/output schema",
+            1,
+            128,
+        ),
+        repo_path: Option<String> = Spec::chars(
+            "Optional repository path (ignored; profile management is session-scoped)",
+            1,
+            MAX_ARG_CHARS as usize,
+        ),
+    }
+}
+
 fn awake_sudoers_output_schema() -> Value {
     let mut props = serde_json::Map::new();
     for (k, v) in [
@@ -2901,6 +2943,13 @@ pub fn tools() -> Vec<Value> {
         }
     }
     expanded
+}
+
+/// Wire-projected tools for an explicit [`ServerConfig`], respecting active
+/// profiles, compact descriptions, `outputSchema` gating, platform eligibility,
+/// `WAYLODE_MCP_NO_DEVMAP`, and `tools.json` `McpFamily` gates.
+pub fn tools_for_config(config: &ServerConfig) -> Vec<Value> {
+    profiles::wire_tools(catalog(), config)
 }
 
 /// The catalog itself, borrowed. Callers that only read it should use this and
@@ -5176,6 +5225,35 @@ fn build_tools() -> Vec<Value> {
             awake_snapshot_output_schema(),
             false,
         ),
+        tool(
+            "waylode_tools_manage",
+            "Manage active MCP tool profiles",
+            "List available MCP tool profiles, search inactive tools by keyword, inspect any permitted tool's full schema, or activate/deactivate profiles for this stdio session (emitting notifications/tools/list_changed). Never overrides McpFamily gates disabled in tools.json.",
+            ToolsManageArgs::properties(),
+            &ToolsManageArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string" },
+                    "active_profiles": { "type": "array", "items": { "type": "string" } },
+                    "active_tool_count": { "type": "integer", "minimum": 0 },
+                    "tool_count": { "type": "integer", "minimum": 0 },
+                    "list_changed": { "type": "boolean" },
+                    "profiles": { "type": "array", "items": { "type": "object" } },
+                    "query": { "type": "string" },
+                    "matches": { "type": "array", "items": { "type": "object" } },
+                    "count": { "type": "integer", "minimum": 0 },
+                    "tool": { "type": "object" },
+                    "active": { "type": "boolean" },
+                    "activated": { "type": "array", "items": { "type": "string" } },
+                    "already_active": { "type": "array", "items": { "type": "string" } },
+                    "deactivated": { "type": "array", "items": { "type": "string" } },
+                    "not_active": { "type": "array", "items": { "type": "string" } },
+                    "disabled_notes": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["action"]
+            }),
+        ),
     ];
     tools.extend(devmap_parity::tool_definitions());
     tools
@@ -5192,19 +5270,64 @@ pub fn tool_catalog() -> Vec<McpToolInfo> {
         .collect()
 }
 
-fn discover_result(modern: bool) -> Value {
-    cacheable(
+/// Build concise `server/discover` instructions scoped strictly to the active
+/// profiles and enabled `McpFamily` tools (excluding disabled families and
+/// non-applicable platform tools), plus a short pointer to `waylode_tools_manage`.
+pub(crate) fn discover_instructions(config: &ServerConfig) -> String {
+    let active_tools = tools_for_config(config);
+    let mut reads = Vec::new();
+    let mut writes = Vec::new();
+    for entry in &active_tools {
+        let Some(name) = entry["name"].as_str() else {
+            continue;
+        };
+        if name == profiles::META_TOOL_NAME {
+            continue;
+        }
+        if entry["annotations"]["readOnlyHint"] == true {
+            reads.push(name);
+        } else {
+            writes.push(name);
+        }
+    }
+    let profile_list = config.profiles.names().join(", ");
+    let mut parts = vec![format!(
+        "Waylode MCP (profiles: {profile_list}; {} tools active).",
+        active_tools.len()
+    )];
+    if !reads.is_empty() {
+        parts.push(format!("Read: {}.", reads.join(", ")));
+    }
+    if !writes.is_empty() {
+        parts.push(format!("Write (trust-gated): {}.", writes.join(", ")));
+    }
+    parts.push(format!(
+        "Use {} to list profiles, search/describe inactive tools, or activate profiles ({}). Pass absolute repo_path on repo-scoped calls.",
+        profiles::META_TOOL_NAME,
+        Profile::ALL_NAMES
+            .iter()
+            .copied()
+            .filter(|p| *p != "core")
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
+    parts.join(" ")
+}
+
+fn discover_result(modern: bool, config: &ServerConfig) -> Value {
+    let body = envelope(
         modern,
-        envelope(
-            modern,
-            json!({
-                "supportedVersions": [PROTOCOL_VERSION],
-                "capabilities": capabilities(),
-                "instructions": "Waylode control plane (86 canonical tools by default: 74 waylode_* + 12 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
-            }),
-        ),
-        DISCOVER_TTL_MS,
-    )
+        json!({
+            "supportedVersions": [PROTOCOL_VERSION],
+            "capabilities": capabilities(),
+            "instructions": discover_instructions(config),
+        }),
+    );
+    if config.dynamic_profiles {
+        body
+    } else {
+        cacheable(modern, body, DISCOVER_TTL_MS)
+    }
 }
 
 /// One paginated list result, in whichever era's shape applies.
@@ -5214,7 +5337,7 @@ fn list_result(
     items: Vec<Value>,
     params: &Value,
     list: &'static str,
-    ttl_ms: u64,
+    ttl_ms: Option<u64>,
 ) -> Result<Value, page::CursorError> {
     // A cursor that is present but not a string is malformed, not absent:
     // silently treating `{"cursor": 7}` as page one would restart a listing the
@@ -5229,12 +5352,16 @@ fn list_result(
     if let Some(next) = paged.next_cursor {
         body["nextCursor"] = json!(next);
     }
-    Ok(cacheable(modern, envelope(modern, body), ttl_ms))
+    let enveloped = envelope(modern, body);
+    Ok(match ttl_ms {
+        Some(ttl) => cacheable(modern, enveloped, ttl),
+        None => enveloped,
+    })
 }
 
 /// A tool's successful result, fitted to `budget` bytes on the wire (see
-/// [`budget`]): the payload as `structuredContent` in the modern era, and its
-/// compact serialization in a text block in both.
+/// [`budget`]): the payload as `structuredContent` in the modern era when
+/// `full_schemas` is enabled, and its compact serialization in a text block in both.
 ///
 /// The text is there because the spec asks for it ("a tool that returns
 /// structured content SHOULD also return the serialized JSON in a TextContent
@@ -5242,8 +5369,8 @@ fn list_result(
 /// pretty-printing cost a third again, and bounded in the modern era because
 /// carrying every large payload twice at full size did the rest. A payload too
 /// large to cut is a tool execution error that says so.
-fn complete_tool_result(modern: bool, payload: Value, budget: usize) -> Value {
-    match budget::fit(modern, payload, budget) {
+fn complete_tool_result(modern: bool, full_schemas: bool, payload: Value, budget: usize) -> Value {
+    match budget::fit(modern && full_schemas, payload, budget) {
         Ok(fitted) => {
             let mut body = json!({
                 "content": [{ "type": "text", "text": fitted.text }],
@@ -7395,7 +7522,341 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 owner.awake_session(&req, std::time::Duration::from_secs(25))
             }
         }
+        "waylode_tools_manage" => {
+            let a: ToolsManageArgs = parse(name, arguments)?;
+            handle_tools_manage(a, None).map(|(payload, _)| payload)
+        }
         _ => Err(format!("Unknown tool: {requested}")),
+    }
+}
+
+/// Execute `waylode_tools_manage` against `session` (or a default config when
+/// called statelessly). Returns `(payload, tools_list_changed)`.
+fn handle_tools_manage(
+    a: ToolsManageArgs,
+    session: Option<&SessionState>,
+) -> Result<(Value, bool), String> {
+    let _ = a.repo_path;
+    let current_cfg = || match session {
+        Some(s) => s.snapshot(),
+        None => ServerConfig::from_env().unwrap_or_else(|_| ServerConfig::default_wire()),
+    };
+    let hide_devmap = suppress_devmap_tools();
+    let is_macos = cfg!(target_os = "macos");
+
+    match a.action.as_str() {
+        "list_profiles" => {
+            let cfg = current_cfg();
+            let active_tools = tools_for_config(&cfg);
+            let mut profile_rows = Vec::with_capacity(Profile::ALL.len());
+            for &profile in Profile::ALL {
+                let mut enabled_count = 0usize;
+                let mut disabled_count = 0usize;
+                for entry in catalog() {
+                    let Some(name) = entry["name"].as_str() else {
+                        continue;
+                    };
+                    if name == profiles::META_TOOL_NAME {
+                        continue;
+                    }
+                    if !profiles::is_platform_eligible(
+                        name,
+                        cfg.expose_legacy,
+                        hide_devmap,
+                        is_macos,
+                        profiles::PARSE_FRONTEND_COMPILED,
+                    ) {
+                        continue;
+                    }
+                    if !profile.includes_tool(name) {
+                        continue;
+                    }
+                    if crate::tool_config::mcp_tool_refusal(name).is_some() {
+                        disabled_count += 1;
+                    } else {
+                        enabled_count += 1;
+                    }
+                }
+                let active = cfg.profiles.contains_profile(profile)
+                    || (cfg.profiles.is_full() && profile != Profile::Full);
+                profile_rows.push(json!({
+                    "name": profile.as_str(),
+                    "summary": profile.summary(),
+                    "active": active,
+                    "tool_count": enabled_count,
+                    "disabled_count": disabled_count,
+                }));
+            }
+            Ok((
+                json!({
+                    "action": "list_profiles",
+                    "active_profiles": cfg.profiles.names(),
+                    "active_tool_count": active_tools.len(),
+                    "profiles": profile_rows,
+                }),
+                false,
+            ))
+        }
+        "search" => {
+            let query = a
+                .query
+                .as_deref()
+                .map(str::trim)
+                .filter(|q| !q.is_empty())
+                .ok_or_else(|| {
+                    "waylode_tools_manage action 'search' requires a non-empty 'query'".to_string()
+                })?;
+            let tokens: Vec<String> = query
+                .split_whitespace()
+                .map(|t| t.to_ascii_lowercase())
+                .collect();
+            let cfg = current_cfg();
+            let active_names: std::collections::BTreeSet<String> = tools_for_config(&cfg)
+                .into_iter()
+                .filter_map(|t| t["name"].as_str().map(str::to_owned))
+                .collect();
+            let mut matches = Vec::new();
+            for entry in catalog() {
+                let Some(name) = entry["name"].as_str() else {
+                    continue;
+                };
+                if !profiles::is_platform_eligible(
+                    name,
+                    cfg.expose_legacy,
+                    hide_devmap,
+                    is_macos,
+                    profiles::PARSE_FRONTEND_COMPILED,
+                ) {
+                    continue;
+                }
+                if crate::tool_config::mcp_tool_refusal(name).is_some() {
+                    continue;
+                }
+                let title = entry["title"].as_str().unwrap_or_default();
+                let desc = entry["description"].as_str().unwrap_or_default();
+                let tool_profiles = profiles::profiles_for_tool(name);
+                let haystack = format!(
+                    "{} {} {} {}",
+                    name.to_ascii_lowercase(),
+                    title.to_ascii_lowercase(),
+                    desc.to_ascii_lowercase(),
+                    tool_profiles.join(" "),
+                );
+                if tokens.iter().all(|tok| haystack.contains(tok)) {
+                    matches.push(json!({
+                        "name": name,
+                        "title": title,
+                        "description": profiles::concise_description(name, desc),
+                        "profiles": tool_profiles,
+                        "active": active_names.contains(name),
+                        "read_only": entry["annotations"]["readOnlyHint"] == true,
+                    }));
+                }
+            }
+            Ok((
+                json!({
+                    "action": "search",
+                    "query": query,
+                    "active_profiles": cfg.profiles.names(),
+                    "count": matches.len(),
+                    "matches": matches,
+                }),
+                false,
+            ))
+        }
+        "describe" => {
+            let requested_tool = a
+                .tool
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .ok_or_else(|| {
+                    "waylode_tools_manage action 'describe' requires a non-empty 'tool' name"
+                        .to_string()
+                })?;
+            let canonical = canonical_tool_name(requested_tool);
+            let name = canonical.as_ref();
+            if let Some(refusal) = crate::tool_config::mcp_tool_refusal(name) {
+                return Err(refusal);
+            }
+            let entry = catalog()
+                .iter()
+                .find(|t| t["name"].as_str() == Some(name))
+                .ok_or_else(|| format!("Unknown tool: {requested_tool}"))?;
+            let cfg = current_cfg();
+            let active = tools_for_config(&cfg)
+                .iter()
+                .any(|t| t["name"].as_str() == Some(name));
+            Ok((
+                json!({
+                    "action": "describe",
+                    "tool": entry.clone(),
+                    "profiles": profiles::profiles_for_tool(name),
+                    "active": active,
+                }),
+                false,
+            ))
+        }
+        "activate" => {
+            let raw_profiles = a.profiles.filter(|p| !p.is_empty()).ok_or_else(|| {
+                "waylode_tools_manage action 'activate' requires a non-empty 'profiles' array"
+                    .to_string()
+            })?;
+            let mut parsed = Vec::with_capacity(raw_profiles.len());
+            for raw in &raw_profiles {
+                parsed.push(Profile::parse_one(raw)?);
+            }
+            let cfg_snapshot = current_cfg();
+            let mut disabled_notes: Vec<String> = Vec::new();
+            for &profile in &parsed {
+                if let Some(family) = profile.primary_mcp_family() {
+                    if let Some(refusal) = crate::tool_config::mcp_family_refusal(family) {
+                        return Err(format!(
+                            "Cannot activate profile '{}': {}",
+                            profile.as_str(),
+                            refusal
+                        ));
+                    }
+                }
+                let mut enabled_count = 0usize;
+                let mut refusals: Vec<String> = Vec::new();
+                for entry in catalog() {
+                    let Some(name) = entry["name"].as_str() else {
+                        continue;
+                    };
+                    if name == profiles::META_TOOL_NAME {
+                        continue;
+                    }
+                    if !profiles::is_platform_eligible(
+                        name,
+                        cfg_snapshot.expose_legacy,
+                        hide_devmap,
+                        is_macos,
+                        profiles::PARSE_FRONTEND_COMPILED,
+                    ) {
+                        continue;
+                    }
+                    if !profile.includes_tool(name) {
+                        continue;
+                    }
+                    if let Some(refusal) = crate::tool_config::mcp_tool_refusal(name) {
+                        if !refusals.contains(&refusal) {
+                            refusals.push(refusal);
+                        }
+                    } else {
+                        enabled_count += 1;
+                    }
+                }
+                if enabled_count == 0 && !refusals.is_empty() {
+                    return Err(format!(
+                        "Cannot activate profile '{}': all tools in this profile are disabled in tools.json. {}",
+                        profile.as_str(),
+                        refusals[0]
+                    ));
+                }
+                for note in refusals {
+                    if !disabled_notes.contains(&note) {
+                        disabled_notes.push(note);
+                    }
+                }
+            }
+
+            let apply = |cfg: &mut ServerConfig| {
+                let before_names: Vec<String> = tools_for_config(cfg)
+                    .into_iter()
+                    .filter_map(|t| t["name"].as_str().map(str::to_owned))
+                    .collect();
+                let mut activated = Vec::new();
+                let mut already_active = Vec::new();
+                for &profile in &parsed {
+                    if cfg.profiles.activate(profile) {
+                        activated.push(profile.as_str());
+                    } else {
+                        already_active.push(profile.as_str());
+                    }
+                }
+                let after_names: Vec<String> = tools_for_config(cfg)
+                    .into_iter()
+                    .filter_map(|t| t["name"].as_str().map(str::to_owned))
+                    .collect();
+                let list_changed = before_names != after_names;
+                (
+                    json!({
+                        "action": "activate",
+                        "activated": activated,
+                        "already_active": already_active,
+                        "active_profiles": cfg.profiles.names(),
+                        "tool_count": after_names.len(),
+                        "list_changed": list_changed,
+                        "disabled_notes": disabled_notes,
+                    }),
+                    list_changed,
+                )
+            };
+
+            let (payload, list_changed) = match session {
+                Some(s) => s.with_config_mut(apply),
+                None => {
+                    let mut cfg = cfg_snapshot;
+                    apply(&mut cfg)
+                }
+            };
+            Ok((payload, list_changed))
+        }
+        "deactivate" => {
+            let raw_profiles = a.profiles.filter(|p| !p.is_empty()).ok_or_else(|| {
+                "waylode_tools_manage action 'deactivate' requires a non-empty 'profiles' array"
+                    .to_string()
+            })?;
+            let mut parsed = Vec::with_capacity(raw_profiles.len());
+            for raw in &raw_profiles {
+                parsed.push(Profile::parse_one(raw)?);
+            }
+            let apply = |cfg: &mut ServerConfig| {
+                let before_names: Vec<String> = tools_for_config(cfg)
+                    .into_iter()
+                    .filter_map(|t| t["name"].as_str().map(str::to_owned))
+                    .collect();
+                let mut deactivated = Vec::new();
+                let mut not_active = Vec::new();
+                for &profile in &parsed {
+                    if cfg.profiles.contains_profile(profile) {
+                        if cfg.profiles.deactivate(profile) {
+                            deactivated.push(profile.as_str());
+                        } else {
+                            not_active.push(profile.as_str());
+                        }
+                    } else {
+                        not_active.push(profile.as_str());
+                    }
+                }
+                let after_names: Vec<String> = tools_for_config(cfg)
+                    .into_iter()
+                    .filter_map(|t| t["name"].as_str().map(str::to_owned))
+                    .collect();
+                let list_changed = before_names != after_names;
+                (
+                    json!({
+                        "action": "deactivate",
+                        "deactivated": deactivated,
+                        "not_active": not_active,
+                        "active_profiles": cfg.profiles.names(),
+                        "tool_count": after_names.len(),
+                        "list_changed": list_changed,
+                    }),
+                    list_changed,
+                )
+            };
+            let (payload, list_changed) = match session {
+                Some(s) => s.with_config_mut(apply),
+                None => {
+                    let mut cfg = current_cfg();
+                    apply(&mut cfg)
+                }
+            };
+            Ok((payload, list_changed))
+        }
+        other => Err(format!("Unknown waylode_tools_manage action: {other}")),
     }
 }
 
@@ -8905,9 +9366,42 @@ pub fn accept(req: JsonRpcRequest, era: &mut Era) -> Accepted {
     })
 }
 
-/// Execute an accepted request. This is the half that reads git and SQLite, so
-/// the transport runs it under a deadline and a panic guard.
+/// Result of executing one MCP request inside a stateful session.
+#[derive(Debug, Clone)]
+pub struct RunOutcome {
+    pub response: JsonRpcResponse,
+    /// `true` when the active session tool list changed (e.g. via
+    /// `waylode_tools_manage`) and the transport should emit
+    /// `notifications/tools/list_changed`.
+    pub tools_list_changed: bool,
+}
+
+impl RunOutcome {
+    fn response_only(response: JsonRpcResponse) -> Self {
+        Self {
+            response,
+            tools_list_changed: false,
+        }
+    }
+}
+
+/// Execute an accepted request using the full compatibility configuration.
+///
+/// The `waylode-mcp` binary calls [`run_with_session`] with the per-session
+/// [`SessionState`] (defaulting to `core` compact wire mode with dynamic
+/// profile activation).
 pub fn run(ready: Ready) -> JsonRpcResponse {
+    run_with_config(ready, &ServerConfig::legacy_full_compat())
+}
+
+/// Execute an accepted request under an explicit stateless [`ServerConfig`].
+pub fn run_with_config(ready: Ready, config: &ServerConfig) -> JsonRpcResponse {
+    let session = SessionState::new(config.clone());
+    run_with_session(ready, &session).response
+}
+
+/// Execute an accepted request against a mutable per-session [`SessionState`].
+pub fn run_with_session(ready: Ready, session: &SessionState) -> RunOutcome {
     let Ready {
         id,
         modern,
@@ -8915,82 +9409,116 @@ pub fn run(ready: Ready) -> JsonRpcResponse {
         params,
     } = ready;
     let params = &params;
+    let config = session.snapshot();
 
-    let paged = |key: &str, items: Vec<Value>, list: &'static str, ttl: u64| {
+    let paged = |key: &str, items: Vec<Value>, list: &'static str, ttl: Option<u64>| {
         list_result(modern, key, items, params, list, ttl)
     };
 
     match method.as_str() {
-        "server/discover" => ok(id, discover_result(modern)),
-        "notifications/initialized" => ok(id, envelope(modern, json!({}))),
+        "server/discover" => RunOutcome::response_only(ok(id, discover_result(modern, &config))),
+        "notifications/initialized" => {
+            RunOutcome::response_only(ok(id, envelope(modern, json!({}))))
+        }
         // Not a 2026-07-28 method, but 2025-11-25 and earlier have it and some
         // legacy clients use it as a liveness check. Answering it in the legacy
         // era only keeps those working without inventing a modern method.
-        "ping" if !modern => ok(id, json!({})),
-        "tools/list" => match paged("tools", tools(), "tools", TOOLS_TTL_MS) {
-            Ok(result) => ok(id, result),
-            Err(error) => invalid_params(id, error.message()),
-        },
-        "resources/list" => match paged("resources", resources::list(), "resources", LIST_TTL_MS) {
-            Ok(result) => ok(id, result),
-            Err(error) => invalid_params(id, error.message()),
-        },
-        "resources/templates/list" => match paged(
-            "resourceTemplates",
-            resources::templates(),
-            "resources:templates",
-            LIST_TTL_MS,
-        ) {
-            Ok(result) => ok(id, result),
-            Err(error) => invalid_params(id, error.message()),
-        },
-        "prompts/list" => match paged("prompts", prompts::list(), "prompts", LIST_TTL_MS) {
-            Ok(result) => ok(id, result),
-            Err(error) => invalid_params(id, error.message()),
-        },
-        "resources/read" => match params.get("uri").and_then(Value::as_str) {
-            None => invalid_params(id, "Invalid params: uri must be a string"),
-            Some(target) if target.len() > MAX_URI_BYTES => invalid_params(
-                id,
-                format!(
-                    "Invalid params: uri is {} bytes; the limit is {MAX_URI_BYTES}",
-                    target.len()
+        "ping" if !modern => RunOutcome::response_only(ok(id, json!({}))),
+        "tools/list" => {
+            let ttl = if config.dynamic_profiles {
+                None
+            } else {
+                Some(TOOLS_TTL_MS)
+            };
+            let resp = match paged("tools", tools_for_config(&config), "tools", ttl) {
+                Ok(result) => ok(id, result),
+                Err(error) => invalid_params(id, error.message()),
+            };
+            RunOutcome::response_only(resp)
+        }
+        "resources/list" => {
+            let resp = match paged(
+                "resources",
+                resources::list(),
+                "resources",
+                Some(LIST_TTL_MS),
+            ) {
+                Ok(result) => ok(id, result),
+                Err(error) => invalid_params(id, error.message()),
+            };
+            RunOutcome::response_only(resp)
+        }
+        "resources/templates/list" => {
+            let resp = match paged(
+                "resourceTemplates",
+                resources::templates(),
+                "resources:templates",
+                Some(LIST_TTL_MS),
+            ) {
+                Ok(result) => ok(id, result),
+                Err(error) => invalid_params(id, error.message()),
+            };
+            RunOutcome::response_only(resp)
+        }
+        "prompts/list" => {
+            let resp = match paged("prompts", prompts::list(), "prompts", Some(LIST_TTL_MS)) {
+                Ok(result) => ok(id, result),
+                Err(error) => invalid_params(id, error.message()),
+            };
+            RunOutcome::response_only(resp)
+        }
+        "resources/read" => {
+            let resp = match params.get("uri").and_then(Value::as_str) {
+                None => invalid_params(id, "Invalid params: uri must be a string"),
+                Some(target) if target.len() > MAX_URI_BYTES => invalid_params(
+                    id,
+                    format!(
+                        "Invalid params: uri is {} bytes; the limit is {MAX_URI_BYTES}",
+                        target.len()
+                    ),
                 ),
-            ),
-            Some(target) => match resources::read(target) {
-                Ok(contents) => ok(id, envelope(modern, json!({ "contents": contents }))),
-                // A URI this server does not address is the caller's to fix; a
-                // backend that broke is not. Collapsing them into one code
-                // would send a client to rewrite a URI that was correct.
-                Err(resources::ReadError::NotFound(message)) => {
-                    err(id, -32602, message, Some(json!({ "uri": target })))
+                Some(target) => match resources::read(target) {
+                    Ok(contents) => ok(id, envelope(modern, json!({ "contents": contents }))),
+                    // A URI this server does not address is the caller's to fix; a
+                    // backend that broke is not. Collapsing them into one code
+                    // would send a client to rewrite a URI that was correct.
+                    Err(resources::ReadError::NotFound(message)) => {
+                        err(id, -32602, message, Some(json!({ "uri": target })))
+                    }
+                    Err(resources::ReadError::Internal(message)) => {
+                        err(id, -32603, message, Some(json!({ "uri": target })))
+                    }
+                },
+            };
+            RunOutcome::response_only(resp)
+        }
+        "prompts/get" => {
+            let resp = match params.get("name").and_then(Value::as_str) {
+                None => invalid_params(id, "Invalid params: name must be a string"),
+                Some(name) => {
+                    let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
+                    match prompts::get(name, &arguments) {
+                        Ok(result) => ok(id, envelope(modern, result)),
+                        Err(error) => invalid_params(id, error.message()),
+                    }
                 }
-                Err(resources::ReadError::Internal(message)) => {
-                    err(id, -32603, message, Some(json!({ "uri": target })))
-                }
-            },
-        },
-        "prompts/get" => match params.get("name").and_then(Value::as_str) {
-            None => invalid_params(id, "Invalid params: name must be a string"),
-            Some(name) => {
-                let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
-                match prompts::get(name, &arguments) {
-                    Ok(result) => ok(id, envelope(modern, result)),
-                    Err(error) => invalid_params(id, error.message()),
-                }
-            }
-        },
-        "completion/complete" => match complete::complete(params) {
-            Ok(result) => ok(id, envelope(modern, result)),
-            Err(error) => invalid_params(id, error.message()),
-        },
+            };
+            RunOutcome::response_only(resp)
+        }
+        "completion/complete" => {
+            let resp = match complete::complete(params) {
+                Ok(result) => ok(id, envelope(modern, result)),
+                Err(error) => invalid_params(id, error.message()),
+            };
+            RunOutcome::response_only(resp)
+        }
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or("");
             let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
             // Arguments that are present but not an object are malformed against
             // CallToolRequest itself, which the spec classes as a protocol error.
             if !arguments.is_object() {
-                return invalid_params(
+                return RunOutcome::response_only(invalid_params(
                     id,
                     format!(
                         "Invalid params: arguments must be an object, got {}",
@@ -9000,18 +9528,33 @@ pub fn run(ready: Ready) -> JsonRpcResponse {
                             "a non-object"
                         }
                     ),
-                );
+                ));
             }
             let started = std::time::Instant::now();
             let repo_path_arg = arguments
                 .get("repo_path")
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            match handle_tool_call(name, &arguments) {
-                Ok(payload) => {
+            let canonical = canonical_tool_name(name);
+            let call_outcome: Result<(Value, bool), String> = if canonical.as_ref()
+                == profiles::META_TOOL_NAME
+            {
+                if let Some(refusal) = crate::tool_config::mcp_tool_refusal(canonical.as_ref()) {
+                    Err(refusal)
+                } else {
+                    validate_arguments(canonical.as_ref(), &arguments)
+                        .and_then(|()| parse::<ToolsManageArgs>(canonical.as_ref(), &arguments))
+                        .and_then(|a| handle_tools_manage(a, Some(session)))
+                }
+            } else {
+                handle_tool_call(name, &arguments).map(|payload| (payload, false))
+            };
+            match call_outcome {
+                Ok((payload, tools_list_changed)) => {
                     let flags = inspector::extract_payload_flags(&payload);
                     let room = budget::tool_budget(&id);
-                    let completed = complete_tool_result(modern, payload, room);
+                    let completed =
+                        complete_tool_result(modern, config.full_schemas, payload, room);
                     inspector::record_completed_call(
                         name,
                         repo_path_arg,
@@ -9019,24 +9562,29 @@ pub fn run(ready: Ready) -> JsonRpcResponse {
                         flags,
                         &completed,
                     );
-                    ok(id, completed)
+                    RunOutcome {
+                        response: ok(id, completed),
+                        tools_list_changed,
+                    }
                 }
                 // Unknown tool is a protocol error: no argument the model could
                 // change would make the call succeed.
                 Err(message) if message.starts_with("Unknown tool:") => {
                     inspector::record_failed_call(name, repo_path_arg, started.elapsed(), &message);
-                    err(id, -32602, message, None)
+                    RunOutcome::response_only(err(id, -32602, message, None))
                 }
                 // Everything else — including argument validation — is a tool
                 // execution error, which the spec asks be returned in-band so
                 // the model can correct itself and retry.
                 Err(message) => {
                     inspector::record_failed_call(name, repo_path_arg, started.elapsed(), &message);
-                    ok(id, tool_exec_error(modern, message))
+                    RunOutcome::response_only(ok(id, tool_exec_error(modern, message)))
                 }
             }
         }
-        _ => err(id, -32601, format!("Method not found: {method}"), None),
+        _ => {
+            RunOutcome::response_only(err(id, -32601, format!("Method not found: {method}"), None))
+        }
     }
 }
 
@@ -9208,7 +9756,7 @@ mod tests {
             .collect();
         assert_eq!(names[0], "waylode_insights");
         assert!(names.contains(&"waylode_collision_risk"));
-        let listed = tools();
+        let listed = tools_for_config(&ServerConfig::legacy_full_compat());
         let again: Vec<&str> = listed.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names, again);
     }
@@ -11779,6 +12327,21 @@ mod tests {
                 "the worktree coordination lifecycle",
                 &tool["outputSchema"],
                 handle_tool_call(name, &arguments),
+                &mut validated,
+            );
+        }
+
+        {
+            let tool = tools()
+                .into_iter()
+                .find(|tool| tool["name"] == profiles::META_TOOL_NAME)
+                .unwrap();
+            let arguments = json!({ "action": "list_profiles" });
+            check(
+                profiles::META_TOOL_NAME,
+                "session profile discovery",
+                &tool["outputSchema"],
+                handle_tool_call(profiles::META_TOOL_NAME, &arguments),
                 &mut validated,
             );
         }
@@ -15683,6 +16246,7 @@ mod tests {
             ("waylode_landed", LandedArgs),
             ("waylode_awake_status", AwakeStatusArgs),
             ("waylode_awake_session", AwakeSessionArgs),
+            ("waylode_tools_manage", ToolsManageArgs),
             ("devmap_status", RepoArgs),
             ("devmap_search", dm::SearchArgs),
             ("devmap_dependencies", dm::DependenciesArgs),
@@ -15837,6 +16401,7 @@ mod tests {
                 ("waylode_landed", LandedArgs),
                 ("waylode_awake_status", AwakeStatusArgs),
                 ("waylode_awake_session", AwakeSessionArgs),
+                ("waylode_tools_manage", ToolsManageArgs),
                 ("devmap_status", RepoArgs),
                 ("devmap_search", dm::SearchArgs),
                 ("devmap_dependencies", dm::DependenciesArgs),

@@ -102,6 +102,7 @@ fn hand_arguments(name: &str) -> Option<Value> {
             "pool_id": "pool-probe", "pool_token": "gpst_probe_0123456789abcdef"
         }),
         "waylode_worktree_merge_batch" => json!({ "lanes": [{ "branch": "feat/untrusted" }] }),
+        "waylode_tools_manage" => json!({ "action": "list_profiles" }),
         _ => return None,
     })
 }
@@ -162,6 +163,10 @@ const REPOSITORY_INDEPENDENT_READS: &[(&str, &str)] = &[
     (
         "waylode_host_load",
         "reports this host's load; nothing about any repository",
+    ),
+    (
+        "waylode_tools_manage",
+        "manages session-scoped MCP tool profiles; repo_path is documented as ignored",
     ),
 ];
 
