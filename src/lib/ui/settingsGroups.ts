@@ -30,17 +30,14 @@ export interface SettingsGroup {
 
 export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "appearance", label: "Theme and wallpaper", settings: ["theme", "theme-gallery", "wallpaper", "theme-file"] },
-  { section: "appearance", label: "Brand mark", settings: ["appearance.logoStyle", "appearance.logoPalette"] },
-  { section: "appearance", label: "Colors", settings: ["accent"] },
+  { section: "appearance", label: "Brand & colors", settings: ["appearance.logoStyle", "appearance.logoPalette", "accent"] },
   { section: "appearance", label: "Type", settings: ["ui-scale", "font-ui", "font-mono"] },
-  { section: "appearance", label: "Shape", settings: ["corner-style"] },
   {
     section: "appearance",
-    label: "Material",
-    settings: ["material-intensity", "float-blur", "background-field", "transparency", "native-glass"],
+    label: "Shape & material",
+    settings: ["corner-style", "material-intensity", "float-blur", "background-field", "transparency", "native-glass"],
   },
-  { section: "appearance", label: "Motion", settings: ["motion", "high-refresh"] },
-  { section: "appearance", label: "Density", settings: ["density"] },
+  { section: "appearance", label: "Motion & Density", settings: ["motion", "high-refresh", "density"] },
   {
     section: "appearance",
     label: "Terminal",
@@ -61,8 +58,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
     label: "Background and startup",
     settings: ["status-icon", "hide-dock", "status-icon-counts", "launch-at-login"],
   },
-  { section: "layout", label: "Header", settings: ["header-labels", "diagnostics-button"] },
-  { section: "layout", label: "Status bar", settings: ["status-bar", "language-bar", "harness-badges"] },
+  { section: "layout", label: "Header & status bar", settings: ["header-labels", "diagnostics-button", "status-bar"] },
   {
     section: "layout",
     label: "Repository tabs",
@@ -76,8 +72,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "features", label: "Views", settings: ["features-views"] },
   { section: "features", label: "Sections", settings: ["features-sections"] },
   { section: "features", label: "Surfaces", settings: ["features-surfaces"] },
-  { section: "features", label: "Interface elements", settings: ["features-hide"] },
-  { section: "features", label: "Background work", settings: ["features-background"] },
+  { section: "features", label: "Elements & background", settings: ["features-hide", "features-background"] },
 
   { section: "mods", label: "Installed mods & Safe Mode", settings: ["mods-manager"] },
   { section: "terminal", label: "Dock & new tab", settings: ["terminal-dock"] },
@@ -104,8 +99,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
     settings: ["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads"],
   },
   { section: "agents", label: "Notifications", settings: ["session-alerts", "bell-asks"] },
-  { section: "agents", label: "Settings files and models", settings: ["agent-setting-sources", "agent-models"] },
-  { section: "agents", label: "Custom launchers", settings: ["custom-launchers"] },
+  { section: "agents", label: "Models & launchers", settings: ["agent-setting-sources", "agent-models", "custom-launchers"] },
   { section: "agents", label: "Import and support", settings: ["workspace-importer", "diagnostics-bundle", "crash-reports"] },
   { section: "agents", label: "Manvi", settings: ["manvi-policy", "local-model-servers", "manvi-steward"] },
   { section: "agents", label: "On-device models", settings: ["apple-intelligence", "lappi"] },
@@ -126,19 +120,15 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
       "watch-scope",
     ],
   },
-  { section: "agents", label: "Trust and plugins", settings: ["trusted-folders", "mcp-plugin"] },
-  { section: "agents", label: "DevMap and Manvi", settings: ["external-tools"] },
+  { section: "agents", label: "Trust, plugins & CLIs", settings: ["trusted-folders", "mcp-plugin", "external-tools"] },
 
-  { section: "permissions", label: "Install & signing", settings: ["permissions-environment"] },
-  { section: "permissions", label: "System permissions", settings: ["permissions-macos"] },
-  { section: "permissions", label: "Trusted repositories", settings: ["permissions-repo-trust"] },
-  { section: "permissions", label: "Never requested", settings: ["permissions-privacy-label"] },
+  { section: "permissions", label: "Install & permissions", settings: ["permissions-environment", "permissions-macos"] },
+  { section: "permissions", label: "Trust & privacy", settings: ["permissions-repo-trust", "permissions-privacy-label"] },
 
   { section: "hygiene", label: "Hygiene defaults", settings: ["hygiene-defaults"] },
   { section: "hygiene", label: "Global build cleaner", settings: ["global-cleaner"] },
 
-  { section: "awake", label: "Session status", settings: ["awake-session-control"] },
-  { section: "awake", label: "Lid-closed setup", settings: ["awake-setup"] },
+  { section: "awake", label: "Session & setup", settings: ["awake-session-control", "awake-setup"] },
   {
     section: "awake",
     label: "Session and screen",
@@ -158,8 +148,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
     ],
   },
   { section: "awake", label: "Battery and heat", settings: ["awake-battery-floors", "awake-thermal-rules"] },
-  { section: "awake", label: "Browser throttling", settings: ["awake-browser-throttling"] },
-  { section: "awake", label: "iPhone Hotspot", settings: ["awake-hotspot"] },
+  { section: "awake", label: "Throttling & hotspot", settings: ["awake-browser-throttling", "awake-hotspot"] },
 
   { section: "updates", label: "Releases", settings: ["update-check", "update-betas", "update-now"] },
 ];

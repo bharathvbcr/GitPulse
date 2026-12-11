@@ -25,8 +25,6 @@
   import { describeWatch, watchMarker } from "../repos/watchState";
   import { RadioTower } from "@lucide/svelte";
   import { interfaceStore } from "../stores/interfaceStore";
-  import { featureStore } from "../features/featureStore";
-  import { elementHidden } from "../features/clamp";
   import { resolveStatusBarMode } from "../ui/statusBarMode";
   import { hostLoadPulse, startHostLoad } from "../stores/hostLoadStore";
   import { diagnostics } from "../diagnostics/diagnostics";
@@ -312,7 +310,7 @@
   <div class="hidden sm:flex items-center gap-3 text-micro min-w-0" data-waylode-slot="statusbar:center">
     <!-- The language breakdown used to be its own 32px strip. It is reference
          material, not a control, so it rides here and expands on demand. -->
-    {#if detail === "full" && $interfaceStore.showLanguageBar && $interfaceStore.statusBarWidgets.language}
+    {#if detail === "full" && $interfaceStore.statusBarWidgets.language}
       <LazyMount load={loadLanguageSegment} name="The language mix" />
     {/if}
     <!-- Cadence reads the commits already loaded for the graph, so it costs
@@ -387,7 +385,7 @@
          invisible but focusable Manvi chip beside the title bar's. -->
     {#if $interfaceStore.globalSurface === "repository"}
       <LiveSpendHud variant="statusbar" repoPath={$currentRepoPath} />
-      {#if $interfaceStore.statusBarWidgets.host_load && !elementHidden("host-load", $featureStore.disabled)}
+      {#if $interfaceStore.statusBarWidgets.host_load}
         <!-- Loaded, not imported: the strip and its metrics are about 19 KB, and
              as a static import they pushed the entry chunk past its 640 KB budget.
              Until the chunk lands the bar draws nothing here, as it does before
@@ -398,7 +396,7 @@
           props={{ detail: detail === "full" ? "full" : "minimal" }}
         />
       {/if}
-      {#if $interfaceStore.showHarnessBadges && $interfaceStore.statusBarWidgets.manvi && !elementHidden("manvi", $featureStore.disabled)}
+      {#if $interfaceStore.statusBarWidgets.manvi}
         <HarnessBadge variant="full" />
       {/if}
     {/if}

@@ -285,7 +285,7 @@
   {/if}
 {/snippet}
 
-{#if $interfaceStore.showHarnessBadges}
+{#if $interfaceStore.statusBarWidgets.manvi}
 <div class="flex items-center gap-1.5" data-testid="manvi-status" data-variant={variant}>
   <!-- One chip for Manvi: its tone is the permission mode, so connected,
        unavailable, "a rule fired" and "not probed yet" stay distinct states.
