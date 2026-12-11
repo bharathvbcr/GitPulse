@@ -2194,7 +2194,7 @@ async fn live_tunnel_evicts_revoked_mobile_after_periodic_refresh_without_restar
                 if !mgr_for_driver.lock().unwrap().has_session("mob-iphone-1") {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
         })
         .await;
