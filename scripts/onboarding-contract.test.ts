@@ -61,7 +61,7 @@ describe("onboarding integration and native permission purposes", () => {
     const appearance = read("src/lib/components/AppearanceSettings.svelte");
     expect(appearance).toContain('data-setting="walkthrough-replay"');
     expect(appearance).toContain("onclick={onReplayTour}");
-    expect(settings).toContain("onReplayTour={replayWalkthrough}");
+    expect(settings).toContain("onReplayTour: replayWalkthrough");
     // Settings has to close before the guide opens: the tour renders below
     // this dialog by design, and its live steps point at controls it covers.
     expect(settings).toMatch(

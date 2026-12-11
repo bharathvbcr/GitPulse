@@ -252,11 +252,11 @@ describe("DockConsoleSection source & TerminalPanel wiring invariants", () => {
   });
 
   it("wires DockConsoleSection into TerminalPanel with shell, Mavi, CodeView, and snippet split callbacks", () => {
-    expect(panelSource).toContain("<DockConsoleSection");
-    expect(panelSource).toContain("onOpenInShell={openCommandInShell}");
-    expect(panelSource).toContain("onOpenSnippetSplit={openConsoleSnippetSplit}");
-    expect(panelSource).toContain("{onOpenInCodeView}");
-    expect(panelSource).toContain("onAskMavi={(prompt) => composeMaviThread(prompt)}");
+    expect(panelSource).toContain("load={loadDockConsoleSection}");
+    expect(panelSource).toContain("onOpenInShell: openCommandInShell");
+    expect(panelSource).toContain("onOpenSnippetSplit: openConsoleSnippetSplit");
+    expect(panelSource).toContain("onOpenInCodeView,");
+    expect(panelSource).toContain("onAskMavi: (prompt: string) => composeMaviThread(prompt)");
     expect(panelSource).toContain("setTabInitialCommand(tabState, createdId, cleaned)");
     expect(panelSource).toContain("timeoutSecs = 600");
   });

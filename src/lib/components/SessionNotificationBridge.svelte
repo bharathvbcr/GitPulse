@@ -18,7 +18,6 @@
   import { isTauri } from "../platform";
   import { createListenerTracker } from "../dom/listenerTracker";
   import { sessionByNativeId, terminalSessions } from "../terminal/sessionRegistry";
-  import { adoptDetachedSessions } from "../terminal/detachedSessions";
   import { retryListing } from "../terminal/retryListing";
   import { repoStore } from "../stores/repoStore";
   import { focusTerminalSession } from "../terminal/sessionFocus";
@@ -32,6 +31,12 @@
 
   let missed = $state<string | null>(untrack(() => initialMissed));
   let timer: ReturnType<typeof setTimeout> | null = null;
+
+  /** Load detached-session adoption lazily on mount so it stays out of the entry chunk. */
+  async function adoptDetachedSessions(options: { familyOf?: (path: string) => Promise<string | null> }) {
+    const mod = await import("../terminal/detachedSessions");
+    return mod.adoptDetachedSessions(options);
+  }
 
   /**
    * Through the same owner as the Sessions list's Go to: switch to the

@@ -33,7 +33,6 @@ export const loadMaviBridge: MountLoader = () => import("./mavi/MaviBridge.svelt
 export const loadRepoPanel: MountLoader = () => import("./RepoPanel.svelte");
 export const loadMarkdownBody: MountLoader = () => import("./MarkdownBody.svelte");
 export const loadLanguageLogo: MountLoader = () => import("./LanguageLogo.svelte");
-export const loadSessionNotificationBridge: MountLoader = () => import("./SessionNotificationBridge.svelte");
 export const loadDropOverlay: MountLoader = () => import("./DropOverlay.svelte");
 export const loadCoachMark: MountLoader = () => import("./CoachMark.svelte");
 export const loadCommitComposer: MountLoader = () => import("./CommitComposer.svelte");

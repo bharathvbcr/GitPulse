@@ -69,6 +69,7 @@
   import Tooltip from "./lib/components/Tooltip.svelte";
   import ToastContainer from "./lib/components/ToastContainer.svelte";
   import NativeNotificationBridge from "./lib/components/NativeNotificationBridge.svelte";
+  import SessionNotificationBridge from "./lib/components/SessionNotificationBridge.svelte";
   import StatusBar from "./lib/components/StatusBar.svelte";
   // The gate loads the tour's component only while the tour is open.
   import ProductTour from "./lib/components/onboarding/ProductTourGate.svelte";
@@ -106,7 +107,7 @@
   // The first-run walkthrough is mounted at startup (it decides for itself whether
   // to open) but its code is its own chunk; see lazyLoaders.ts for why the loader
   // lives there.
-  import { loadCoachMark, loadCrashReportDialog, loadDropOverlay, loadInterruptedAgentsNotice, loadMaviBridge, loadSessionNotificationBridge, loadSlotHost, loadWorkspacePresetPicker, warmLazyChunks } from "./lib/components/lazyLoaders";
+  import { loadCoachMark, loadCrashReportDialog, loadDropOverlay, loadInterruptedAgentsNotice, loadMaviBridge, loadSlotHost, loadWorkspacePresetPicker, warmLazyChunks } from "./lib/components/lazyLoaders";
   import { crashDeps } from "./lib/diagnostics/crashIpc";
   import TerminalDock from "./lib/components/TerminalDock.svelte";
   import Splash from "./lib/components/Splash.svelte";
@@ -291,7 +292,7 @@
     await tick();
     window.dispatchEvent(new CustomEvent("waylode:open-settings", { detail: { section } }));
   }
-  let maviTabActive = $derived($repoStore.activeTab === "mavi");
+  let activeViewTab = $derived($repoStore.activeTab);
   $effect(() => {
     if (isRebaseModalOpen) rebaseMounted = true;
     if (isCloneModalOpen) cloneMounted = true;
@@ -300,7 +301,7 @@
     if (isDiagnosticsOpen) diagnosticsMounted = true;
     if (isBranchCleanupOpen) branchCleanupMounted = true;
     if ($setupWizard.open) setupWizardMounted = true;
-    if (maviTabActive || getLoadedMaviStore() !== null) maviBridgeMounted = true;
+    if (activeViewTab === "mavi" || getLoadedMaviStore() !== null) maviBridgeMounted = true;
   });
   let dropActive = $state(false);
   const macos = isMacOS();
@@ -1883,7 +1884,7 @@
     <LazyMount load={loadCrashReportDialog} name="The crash report dialog" />
   {/if}
   <NativeNotificationBridge />
-  <LazyMount load={loadSessionNotificationBridge} />
+  <SessionNotificationBridge />
   {#if maviBridgeMounted}
     <LazyMount load={loadMaviBridge} name="Manvi bridge" />
   {/if}

@@ -29,7 +29,7 @@ describe("agent models", () => {
     }
     // Its own wrapper: nested in another entry's, a search matching only
     // this row hid it along with its parent.
-    expect(modal).toMatch(/data-setting="agent-models"[^>]*>\s*<AgentModelSettings/);
+    expect(modal).toMatch(/data-setting="agent-models"[^>]*>[\s\S]*?load=\{loadAgentModelSettings\}/);
   });
 
   it("derives its launchers and fields from the backend's map, never a literal list", () => {

@@ -127,7 +127,7 @@ describe("No native window.confirm in Settings panels (SO-12)", () => {
     const settings = read("SettingsModal.svelte");
     // The button now lives in AppearanceSettings and is wired to resetTips by SettingsModal.
     expect(read("AppearanceSettings.svelte")).toContain("onclick={onResetTips}");
-    expect(settings).toContain("onResetTips={resetTips}");
+    expect(settings).toContain("onResetTips: resetTips");
     expect(settings).toContain('tipsStatus = "Tips restored"');
     expect(settings).toMatch(/if \(!isOpen\) tipsStatus = ""/);
   });

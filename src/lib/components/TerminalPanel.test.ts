@@ -196,7 +196,7 @@ describe("TerminalPanel dock sections", () => {
   it("hides the strip and the pane canvas in the lenses instead of unmounting them", () => {
     expect(source).toContain('class:hidden={mode !== "shell"}');
     expect(source).not.toMatch(/\{#if (section|mode) === "shell"\}\s*<div class="terminal-strip-row/);
-    expect(source).toContain("<DockAgentsSection");
+    expect(source).toContain("load={loadDockAgentsSection}");
     expect(source).toContain('{#if section === "agents"}');
   });
 
@@ -217,7 +217,7 @@ describe("TerminalPanel dock sections", () => {
     expect(source).toContain("&& !sidebarOwnsTree");
     // File panes' own rails stay closed whichever outer tree shows their
     // checkout, decided per pane so a pane in another worktree keeps its tree.
-    expect(source).toContain("defaultExplorerOpen={outerTreeShows(tab.checkout) ? false : undefined}");
+    expect(source).toContain("defaultExplorerOpen: outerTreeShows(tab.checkout) ? false : undefined");
     expect(source).toContain("function outerTreeShows(checkout: string | null | undefined): boolean {");
     // The dock's Explorer controls go to the sidebar's tree instead.
     const toggle = source.slice(source.indexOf("function toggleExplorerSidebar()"), source.indexOf("terminalExplorerSidebar.toggle();"));
@@ -515,8 +515,8 @@ describe("TerminalPanel session failures are visible in Shell mode", () => {
     expect(source).toContain("style:min-height={`${paneCanvasMinHeight}px`}");
     expect(source).not.toContain('.terminal-pane { min-height: 0; }');
     expect(source).toContain("function sendPathsToPreferredSession(paths: readonly string[])");
-    expect(source).toContain("repoPath={tab.checkout ?? repoPath}");
-    expect(source).toContain("fallbackPath={tab.fallbackPath}");
+    expect(source).toContain("repoPath: tab.checkout ?? repoPath");
+    expect(source).toContain("fallbackPath: tab.fallbackPath");
     expect(source).toContain("!hasPane(splitRoot, draggedTabId) && leafPaneIds(splitRoot).length >= MAX_SPLIT_PANES");
   });
 
@@ -884,7 +884,7 @@ describe("TerminalPanel cross-repo and folderMode split wiring", () => {
     expect(selectFn).toContain("const folderMode = Boolean(current.folderMode);");
     expect(selectFn).toContain("fileTabFor(tabState, filePath, current.checkout, folderMode)");
 
-    expect(source).toContain("folderMode={Boolean(tab.folderMode)}");
+    expect(source).toContain("folderMode: Boolean(tab.folderMode)");
     expect(source).toContain("onOpenExternalInCodeView?: (");
     expect(source).toContain("tab.folderMode || (tab.checkout && repoPath && !sameRepo(tab.checkout, repoPath, pathOpts))");
     expect(source).toContain("onOpenExternalInCodeView(tab.checkout ?? repoPath ?? \"\", fp, line, Boolean(tab.folderMode))");

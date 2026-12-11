@@ -76,7 +76,6 @@ const DEFERRED = [
   "KeybindingsSettings",
   "RepoPanel",
   "CommitComposer",
-  "SessionNotificationBridge",
   "DropOverlay",
   "CoachMark",
 ];
