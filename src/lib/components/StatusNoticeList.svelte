@@ -78,7 +78,7 @@
   role="status"
   aria-live="polite"
   aria-atomic={ariaAtomic ? "true" : "false"}
-  class={visible ? className || undefined : "sr-only"}
+  class={visible ? className || undefined : "status-notice-region-empty"}
   data-testid={regionTestId}
 >
   {#if visible}
@@ -106,6 +106,24 @@
 </div>
 
 <style>
+  /*
+   * Keep the empty live-region container mounted and exposed to assistive
+   * technology without affecting flex/block layout or colliding with
+   * `[role="status"][aria-live="polite"].sr-only` announcement regions.
+   */
+  .status-notice-region-empty {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
+    pointer-events: none;
+  }
+
   .status-notice-list {
     list-style: none;
   }

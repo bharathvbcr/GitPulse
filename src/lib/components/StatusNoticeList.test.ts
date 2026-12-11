@@ -24,7 +24,8 @@ describe("StatusNoticeList", () => {
     expect(html).toContain('aria-live="polite"');
     expect(html).toContain('aria-atomic="true"');
     expect(html).toContain('data-testid="empty-notices-region"');
-    expect(html).toMatch(/class="[^"]*\bsr-only\b[^"]*"/);
+    expect(html).toMatch(/class="[^"]*\bstatus-notice-region-empty\b[^"]*"/);
+    expect(html).not.toMatch(/class="[^"]*\bsr-only\b[^"]*"/);
     expect(html).not.toContain("<ul");
     expect(html).not.toContain('data-testid="empty-notices"');
   });
