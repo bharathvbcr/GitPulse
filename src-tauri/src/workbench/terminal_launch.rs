@@ -651,20 +651,6 @@ fn recorded_model_choice(input: &Preparation, kind: &str) -> Result<Value, Workb
 /// until pressure clears or a person confirms "Admit anyway", before any
 /// worktree, `post_create` hook, or PTY is created. Only launches call this;
 /// stop, cancel, release and reconcile never do (`sysload::Site`).
-pub(super) fn admit_launch(
-    site: crate::sysload::Site,
-    repo_path: &str,
-) -> Result<(), WorkbenchError> {
-    admit_launch_with_options(
-        site,
-        repo_path,
-        None,
-        None,
-        None,
-        crate::sysload::WaitOptions::default(),
-    )
-}
-
 pub(super) fn admit_launch_with_options(
     site: crate::sysload::Site,
     repo_path: &str,

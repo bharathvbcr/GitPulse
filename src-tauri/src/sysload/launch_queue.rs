@@ -334,15 +334,11 @@ impl LaunchQueue {
     pub fn cancel(&self, ticket_id: &str) -> bool {
         let removed = {
             let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(pos) = inner
+            inner
                 .entries
                 .iter()
                 .position(|e| e.req.ticket_id == ticket_id)
-            {
-                Some(inner.entries.remove(pos))
-            } else {
-                None
-            }
+                .map(|pos| inner.entries.remove(pos))
         };
         if let Some(entry) = removed {
             entry.waiter.resolve(TicketResolution::Cancelled);
@@ -452,7 +448,11 @@ impl LaunchQueue {
         req: LaunchQueueRequest,
         opts: WaitOptions,
     ) -> LaunchQueueOutcome {
-        if opts.cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+        if opts
+            .cancel
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
             return LaunchQueueOutcome::Cancelled;
         }
 

@@ -1687,7 +1687,12 @@ mod tests {
         // moving wallpaper reads. A pulse built from a status without its
         // snapshot would carry None and hold the wallpaper still forever,
         // while every test of `room_of` on a hand-built sample passed.
-        let last = *ticks.lock().unwrap().last().expect("a pulse per tick");
+        let last = ticks
+            .lock()
+            .unwrap()
+            .last()
+            .expect("a pulse per tick")
+            .clone();
         #[cfg(target_os = "macos")]
         {
             assert!(last.power.is_some(), "{last:?}");
@@ -2239,7 +2244,7 @@ mod tests {
         let after_off: Vec<_> = guard[disabled_idx..]
             .iter()
             .filter(|(p, _)| p.enabled)
-            .copied()
+            .cloned()
             .collect();
         assert!(
             after_off.len() >= 2,
