@@ -34,7 +34,9 @@
   let lastAuditedRepo: string | null = null;
   let showAuditLog = $state(false);
   let showOrgImport = $state(false);
-  let orgBundleText = $state("");
+  let orgBundlePath = $state("");
+  let orgPubkeyPath = $state("");
+  let orgKeyId = $state("");
   let orgImportSuccess = $state<string | null>(null);
 
   const view = $derived($isolationStore);
@@ -152,15 +154,18 @@
   }
 
   async function submitOrgBundle() {
-    const trimmed = orgBundleText.trim();
-    if (!trimmed) return;
+    const bundlePath = orgBundlePath.trim();
+    const pubkeyPath = orgPubkeyPath.trim();
+    if (!bundlePath || !pubkeyPath) return;
     orgImportSuccess = null;
-    const res = await importOrgFloorBundle(trimmed);
+    const res = await importOrgFloorBundle(bundlePath, pubkeyPath, orgKeyId.trim() || null);
     if (res) {
       orgImportSuccess = res.org_id
         ? `Verified and applied Enterprise floor bundle (${res.org_id}).`
         : "Verified and applied Enterprise floor bundle.";
-      orgBundleText = "";
+      orgBundlePath = "";
+      orgPubkeyPath = "";
+      orgKeyId = "";
       showOrgImport = false;
     }
   }
@@ -171,7 +176,7 @@
     <div>
       <h3 class="gp-label mb-1">Security presets &amp; runtime isolation</h3>
       <p class="text-textMuted text-micro leading-snug">
-        Pick a curated security posture or fine-tune runtime isolation below. Provider sandboxes are never double-wrapped.
+        Pick a curated security preset or fine-tune runtime isolation below. Provider sandboxes are never double-wrapped.
       </p>
     </div>
     {#if view.floor && view.trustLevel === "enterprise_enforced"}
@@ -210,7 +215,7 @@
         aria-pressed={selected}
         class="text-left rounded-xl border p-2.5 transition-colors flex flex-col gap-1 {selected
           ? 'border-accent bg-accent/10'
-          : 'border-edge bg-surfaceHover/35 hover:border-textMuted/40'}"
+          : 'border-edge bg-surfaceHover/35 hover:border-edge/90'}"
       >
         <div class="flex items-center justify-between gap-1.5">
           <span class="text-xs font-semibold text-textPrimary">{preset.name}</span>
@@ -421,7 +426,7 @@
   {/if}
 
   <!-- Optional Org Signer Bundle Import -->
-  <div class="pt-2 border-t border-edge/60 flex flex-col gap-2">
+  <div class="mt-1 rounded-xl bg-surfaceHover/25 p-3 flex flex-col gap-2">
     <div class="flex items-center justify-between gap-2">
       <div class="flex items-center gap-1.5 text-micro text-textMuted">
         <KeyRound size={12} class="shrink-0" />
@@ -449,13 +454,27 @@
 
     {#if showOrgImport}
       <div class="flex flex-col gap-2" data-testid="org-floor-import-panel">
-        <textarea
-          rows="4"
-          class="gp-field gp-field-multi font-mono text-meta"
-          placeholder="Paste signed SignedEnterpriseFloorBundle JSON…"
-          bind:value={orgBundleText}
-          aria-label="Signed enterprise floor bundle JSON"
-        ></textarea>
+        <input
+          type="text"
+          class="gp-field font-mono text-meta"
+          placeholder="Path to signed enterprise-floor.json…"
+          bind:value={orgBundlePath}
+          aria-label="Signed enterprise floor bundle path"
+        />
+        <input
+          type="text"
+          class="gp-field font-mono text-meta"
+          placeholder="Path to Ed25519 verifying key (.pub)…"
+          bind:value={orgPubkeyPath}
+          aria-label="Organization verifying key path"
+        />
+        <input
+          type="text"
+          class="gp-field font-mono text-meta"
+          placeholder="Optional pinned key ID…"
+          bind:value={orgKeyId}
+          aria-label="Optional pinned key ID"
+        />
         <div class="flex items-center justify-end gap-2">
           <button
             type="button"
@@ -463,7 +482,9 @@
             data-size="sm"
             onclick={() => {
               showOrgImport = false;
-              orgBundleText = "";
+              orgBundlePath = "";
+              orgPubkeyPath = "";
+              orgKeyId = "";
             }}
           >
             Cancel
@@ -473,7 +494,7 @@
             class="gp-btn"
             data-variant="primary"
             data-size="sm"
-            disabled={view.saving || !orgBundleText.trim()}
+            disabled={view.saving || !orgBundlePath.trim() || !orgPubkeyPath.trim()}
             onclick={() => void submitOrgBundle()}
             data-testid="submit-org-floor-import"
           >

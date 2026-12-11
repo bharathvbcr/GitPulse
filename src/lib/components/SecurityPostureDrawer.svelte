@@ -15,6 +15,7 @@
   import { trapFocus } from "../ui/focusTrap";
   import { LAYERS } from "../ui/layers";
   import { backdropFade, backdropFadeOut } from "../ui/transitions";
+  import { motionExitMs, motionMs } from "../motion/tokens";
   import { isDialogEscape } from "../keyboard/dialogEscape";
   import { describeError } from "../ui/copy/describeFailure";
   import {
@@ -58,7 +59,9 @@
   let folderFailed = $state(false);
 
   let showOrgImport = $state(false);
-  let orgBundleText = $state("");
+  let orgBundlePath = $state("");
+  let orgPubkeyPath = $state("");
+  let orgKeyId = $state("");
   let orgImportMessage = $state<string | null>(null);
 
   let loadedOnOpen = false;
@@ -147,15 +150,18 @@
   }
 
   async function submitOrgBundle() {
-    const trimmed = orgBundleText.trim();
-    if (!trimmed) return;
+    const bundlePath = orgBundlePath.trim();
+    const pubkeyPath = orgPubkeyPath.trim();
+    if (!bundlePath || !pubkeyPath) return;
     orgImportMessage = null;
-    const res = await importOrgFloorBundle(trimmed);
+    const res = await importOrgFloorBundle(bundlePath, pubkeyPath, orgKeyId.trim() || null);
     if (res) {
       orgImportMessage = res.org_id
         ? `Verified and applied Enterprise floor (${res.org_id}).`
         : "Verified and applied Enterprise floor.";
-      orgBundleText = "";
+      orgBundlePath = "";
+      orgPubkeyPath = "";
+      orgKeyId = "";
       showOrgImport = false;
     }
   }
@@ -179,12 +185,12 @@
   >
     <aside
       use:trapFocus
-      in:fly={{ x: 32, duration: 180 }}
-      out:fly={{ x: 32, duration: 140 }}
+      in:fly={{ x: 32, duration: motionMs("base") }}
+      out:fly={{ x: 32, duration: motionExitMs("base") }}
       class="w-full max-w-md h-full gp-card shadow-float rounded-l-2xl border-l border-edge flex flex-col font-sans text-xs overflow-hidden"
     >
       <!-- Header -->
-      <header class="px-5 pt-5 pb-3.5 border-b border-edge flex items-start justify-between gap-3 shrink-0">
+      <header class="px-5 pt-5 pb-3.5 bg-surfaceHover/20 flex items-start justify-between gap-3 shrink-0">
         <div class="flex items-start gap-2.5 min-w-0">
           <div class="rounded-lg bg-accent/15 text-accent p-1.5 shrink-0 mt-0.5">
             <ShieldCheck size={16} />
@@ -194,7 +200,7 @@
               id="security-posture-drawer-title"
               class="text-sm font-semibold text-textPrimary leading-tight"
             >
-              Security Posture Quickstart
+              Security Setup Quickstart
             </h2>
             <p class="text-meta text-textMuted mt-0.5 leading-snug">
               Choose how Waylode sandboxes agents and terminals. Everything works locally with zero sign-in.
@@ -205,7 +211,7 @@
           type="button"
           class="gp-icon-btn shrink-0"
           data-size="sm"
-          aria-label="Close security posture drawer"
+          aria-label="Close security quickstart drawer"
           onclick={dismiss}
         >
           <X size={15} />
@@ -249,7 +255,7 @@
             <h3 class="gp-label">1. Select security preset</h3>
             <span class="text-meta text-textMuted">Default: Standard Local</span>
           </div>
-          <div class="flex flex-col gap-2" role="radiogroup" aria-label="Security posture presets">
+          <div class="flex flex-col gap-2" role="radiogroup" aria-label="Security presets">
             {#each view.presets as preset (preset.id)}
               {@const checked = selectedPreset === preset.id}
               <button
@@ -260,7 +266,7 @@
                 onclick={() => (selectedPreset = preset.id)}
                 class="text-left rounded-xl border p-3 transition-colors flex flex-col gap-1 {checked
                   ? 'border-accent bg-accent/10'
-                  : 'border-edge bg-surfaceHover/35 hover:border-textMuted/40'}"
+                  : 'border-edge bg-surfaceHover/35 hover:border-edge/90'}"
               >
                 <div class="flex items-center justify-between gap-2">
                   <span class="text-xs font-semibold text-textPrimary">{preset.name}</span>
@@ -284,7 +290,7 @@
             <div class="min-w-0">
               <h3 class="gp-label">2. Trusted code folder (optional)</h3>
               <p class="text-micro text-textMuted mt-0.5 leading-snug">
-                Approve a parent folder once so repositories inside it open without per-repo prompts.
+                Approve a parent folder once so repositories inside it open without per-repository prompts.
               </p>
             </div>
             <button
@@ -343,20 +349,34 @@
             <p class="text-micro text-success" role="status">{orgImportMessage}</p>
           {/if}
           {#if showOrgImport}
-            <textarea
-              rows="3"
-              class="gp-field gp-field-multi font-mono text-meta"
-              placeholder="Paste signed Enterprise floor bundle JSON…"
-              bind:value={orgBundleText}
-              aria-label="Signed enterprise floor bundle JSON"
-            ></textarea>
+            <input
+              type="text"
+              class="gp-field font-mono text-meta"
+              placeholder="Path to signed enterprise-floor.json…"
+              bind:value={orgBundlePath}
+              aria-label="Signed enterprise floor bundle path"
+            />
+            <input
+              type="text"
+              class="gp-field font-mono text-meta"
+              placeholder="Path to Ed25519 verifying key (.pub)…"
+              bind:value={orgPubkeyPath}
+              aria-label="Organization verifying key path"
+            />
+            <input
+              type="text"
+              class="gp-field font-mono text-meta"
+              placeholder="Optional pinned key ID…"
+              bind:value={orgKeyId}
+              aria-label="Optional pinned key ID"
+            />
             <div class="flex justify-end">
               <button
                 type="button"
                 class="gp-btn"
                 data-size="sm"
                 data-variant="primary"
-                disabled={view.saving || !orgBundleText.trim()}
+                disabled={view.saving || !orgBundlePath.trim() || !orgPubkeyPath.trim()}
                 onclick={() => void submitOrgBundle()}
                 data-testid="drawer-submit-org-import"
               >
@@ -372,7 +392,7 @@
       </div>
 
       <!-- Footer -->
-      <footer class="px-5 py-3.5 border-t border-edge flex items-center justify-between gap-2 shrink-0 bg-surfaceHover/20">
+      <footer class="px-5 py-3.5 flex items-center justify-between gap-2 shrink-0 bg-surfaceHover/20">
         <button
           type="button"
           class="text-meta text-textMuted hover:text-textPrimary underline-offset-2 hover:underline"

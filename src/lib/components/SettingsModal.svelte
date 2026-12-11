@@ -1008,13 +1008,13 @@
             class="gp-btn"
             data-size="sm"
             data-testid="open-security-posture-drawer"
-            title="Open the Security Posture quickstart drawer"
+            title="Open the Security Setup quickstart drawer"
             onclick={() => {
               window.dispatchEvent(new CustomEvent("waylode:open-security-drawer"));
             }}
           >
             <ShieldCheck size={13} class="text-accent" />
-            <span>Security Posture</span>
+            <span>Security Setup</span>
           </button>
           <button
             type="button"

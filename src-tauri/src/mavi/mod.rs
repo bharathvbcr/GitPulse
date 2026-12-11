@@ -620,11 +620,15 @@ fn start(
             let mut cfg = crate::acp::AcpLaunchConfig::new(profile.binary, &cwd);
             cfg.args = profile.args;
             cfg.env = profile.env;
-            if let Some(policy) = isolation_policy.as_ref() {
-                session::enforce_isolation_for_acp(&mut cfg, &mode, Path::new(&cwd), policy)
-                    .map_err(CommandError::plain)?;
-            }
-            Session::spawn_acp(id.clone(), target, mode, model, cfg, cwd, emit)?
+            let proxy_guard = if let Some(policy) = isolation_policy.as_ref() {
+                let (_, guard) =
+                    session::enforce_isolation_for_acp(&mut cfg, &mode, Path::new(&cwd), policy)
+                        .map_err(CommandError::plain)?;
+                guard
+            } else {
+                None
+            };
+            Session::spawn_acp(id.clone(), target, mode, model, cfg, cwd, emit, proxy_guard)?
         }
     };
     let summary = session.summary();

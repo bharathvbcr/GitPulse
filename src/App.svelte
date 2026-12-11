@@ -308,15 +308,17 @@
     if (isBranchCleanupOpen) branchCleanupMounted = true;
     if ($setupWizard.open) setupWizardMounted = true;
   });
-  // Auto-open the first-run Security Posture quickstart drawer once on first
+  // Auto-open the first-run Security Setup quickstart drawer once on first
   // repository open when the user has not yet seen or dismissed it.
+  let autoOpenedSecurityDrawer = false;
   $effect(() => {
     if (
+      !autoOpenedSecurityDrawer &&
       !isPopoutMode &&
       $repoStore.currentPath &&
-      !$interfaceStore.securityPosturePrompted &&
-      !isSecurityDrawerOpen
+      !$interfaceStore.securityPosturePrompted
     ) {
+      autoOpenedSecurityDrawer = true;
       isSecurityDrawerOpen = true;
     }
   });

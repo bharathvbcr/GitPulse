@@ -274,11 +274,13 @@ export async function applySecurityPreset(
 }
 
 /**
- * Imports and verifies a signed organization enterprise floor bundle JSON.
+ * Imports and verifies a signed organization enterprise floor bundle from disk.
  * Verification happens in Rust via `ed25519_dalek` before persisting.
  */
 export async function importOrgFloorBundle(
-  bundleJson: string,
+  bundlePath: string,
+  pubkeyPath: string,
+  keyId?: string | null,
 ): Promise<EnforcedIsolationPolicy | null> {
   if (!isTauri()) {
     store.update((s) => ({
@@ -290,7 +292,9 @@ export async function importOrgFloorBundle(
   store.update((s) => ({ ...s, saving: true, error: null }));
   try {
     const result = await invoke<EnforcedIsolationPolicy>("cmd_isolation_import_org_floor", {
-      bundleJson,
+      bundlePath,
+      pubkeyPath,
+      keyId: keyId ?? null,
     });
     store.update((s) => ({
       ...s,

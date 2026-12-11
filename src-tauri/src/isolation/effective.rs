@@ -70,8 +70,7 @@ pub(crate) fn windows_managed_enterprise_dir(program_data: Option<&std::ffi::OsS
 /// Bitmask of NTFS file/directory access rights that allow writing, mutating, deleting,
 /// or taking ownership / changing ACLs on a managed policy file or directory.
 #[cfg(any(windows, test))]
-pub(crate) const WINDOWS_WRITE_OR_MUTATE_MASK: u32 =
-    0x0000_0002 // FILE_WRITE_DATA / FILE_ADD_FILE
+pub(crate) const WINDOWS_WRITE_OR_MUTATE_MASK: u32 = 0x0000_0002 // FILE_WRITE_DATA / FILE_ADD_FILE
     | 0x0000_0004 // FILE_APPEND_DATA / FILE_ADD_SUBDIRECTORY
     | 0x0000_0010 // FILE_WRITE_EA
     | 0x0000_0040 // FILE_DELETE_CHILD
@@ -149,9 +148,8 @@ pub(crate) fn is_admin_owned_non_writable(path: &Path) -> Result<bool, String> {
     use windows_sys::Win32::Security::{
         AclSizeInformation, CreateWellKnownSid, EqualSid, GetAce, GetAclInformation,
         WinBuiltinAdministratorsSid, WinLocalSystemSid, ACCESS_ALLOWED_ACE,
-        ACCESS_ALLOWED_ACE_TYPE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION,
-        DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSID, PSECURITY_DESCRIPTOR,
-        SECURITY_MAX_SID_SIZE,
+        ACCESS_ALLOWED_ACE_TYPE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION,
+        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_MAX_SID_SIZE,
     };
     use windows_sys::Win32::System::Memory::LocalFree;
 
@@ -255,20 +253,14 @@ pub(crate) fn is_admin_owned_non_writable(path: &Path) -> Result<bool, String> {
         )
     };
     if ok == 0 {
-        return Err(format!(
-            "GetAclInformation failed for '{}'",
-            path.display()
-        ));
+        return Err(format!("GetAclInformation failed for '{}'", path.display()));
     }
 
     let mut allow_aces = Vec::with_capacity(size_info.AceCount as usize);
     for idx in 0..size_info.AceCount {
         let mut ace_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
         if unsafe { GetAce(dacl, idx, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
-            return Err(format!(
-                "GetAce({idx}) failed for '{}'",
-                path.display()
-            ));
+            return Err(format!("GetAce({idx}) failed for '{}'", path.display()));
         }
         let header = unsafe { &*(ace_ptr as *const ACE_HEADER) };
         if header.AceType as u32 == ACCESS_ALLOWED_ACE_TYPE {
@@ -471,13 +463,28 @@ mod tests {
     #[test]
     fn windows_managed_enterprise_dir_uses_program_data_or_fallback() {
         let custom = windows_managed_enterprise_dir(Some(OsStr::new(r"D:\ProgramData")));
-        assert_eq!(custom, PathBuf::from(r"D:\ProgramData").join("Waylode").join("managed"));
+        assert_eq!(
+            custom,
+            PathBuf::from(r"D:\ProgramData")
+                .join("Waylode")
+                .join("managed")
+        );
 
         let fallback = windows_managed_enterprise_dir(None);
-        assert_eq!(fallback, PathBuf::from(r"C:\ProgramData").join("Waylode").join("managed"));
+        assert_eq!(
+            fallback,
+            PathBuf::from(r"C:\ProgramData")
+                .join("Waylode")
+                .join("managed")
+        );
 
         let empty = windows_managed_enterprise_dir(Some(OsStr::new("")));
-        assert_eq!(empty, PathBuf::from(r"C:\ProgramData").join("Waylode").join("managed"));
+        assert_eq!(
+            empty,
+            PathBuf::from(r"C:\ProgramData")
+                .join("Waylode")
+                .join("managed")
+        );
     }
 
     #[test]
@@ -510,7 +517,10 @@ mod tests {
         assert!(!evaluate_windows_dacl_policy(
             true,
             true,
-            &[(true, 0x001F_01FF), (false, READ_ONLY_MASK | FILE_WRITE_DATA)],
+            &[
+                (true, 0x001F_01FF),
+                (false, READ_ONLY_MASK | FILE_WRITE_DATA)
+            ],
         ));
         // Non-admin generic write ACE
         assert!(!evaluate_windows_dacl_policy(

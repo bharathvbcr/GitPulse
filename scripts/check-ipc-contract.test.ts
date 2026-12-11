@@ -414,8 +414,11 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // cmd_workspace_import_preview. 416 + 49 = 465.
     // 473 with the crash dialog's eight commands: pending, resolve, preflight,
     // post, comment, bundle, and the two safe-mode ones.
+    // 476 with the three security preset & org floor commands:
+    // cmd_isolation_list_presets, cmd_isolation_apply_preset, and
+    // cmd_isolation_import_org_floor.
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(473);
+    expect(found.size).toBe(476);
     for (const isoCmd of [
       "cmd_isolation_probe_backends",
       "cmd_isolation_audit_devcontainer",
@@ -423,6 +426,9 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
       "cmd_isolation_set_policy",
       "cmd_isolation_enforce_floor",
       "cmd_isolation_reconcile_lanes",
+      "cmd_isolation_list_presets",
+      "cmd_isolation_apply_preset",
+      "cmd_isolation_import_org_floor",
       "cmd_isolation_egress_log",
     ]) {
       expect(found.has(isoCmd)).toBe(true);

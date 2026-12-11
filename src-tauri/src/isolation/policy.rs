@@ -414,9 +414,10 @@ pub enum SecurityPreset {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecurityPresetDescriptor {
     pub id: SecurityPreset,
-    pub label: String,
-    pub summary: String,
-    pub recommended: bool,
+    pub name: String,
+    pub tagline: String,
+    pub description: String,
+    pub offline_capable: bool,
     pub policy: IsolationPolicy,
 }
 
@@ -429,7 +430,7 @@ impl SecurityPreset {
         }
     }
 
-    pub const fn label(self) -> &'static str {
+    pub const fn name(self) -> &'static str {
         match self {
             Self::StandardLocal => "Standard Local",
             Self::StrictEnterprise => "Strict Enterprise",
@@ -437,16 +438,24 @@ impl SecurityPreset {
         }
     }
 
-    pub const fn summary(self) -> &'static str {
+    pub const fn tagline(self) -> &'static str {
+        match self {
+            Self::StandardLocal => "Recommended · Contained sandbox + default allowlist",
+            Self::StrictEnterprise => "Container isolation + allowlist · Org floor ready",
+            Self::LegacyNative => "Direct host execution · Open network",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
         match self {
             Self::StandardLocal => {
-                "Contained OS/provider sandbox with curated AI & package registry egress allowlist. Works offline with no account."
+                "Runs agents inside provider-first sandboxes or Waylode OS sandboxes (Seatbelt/bwrap) with the standard model & package registry egress allowlist. Works offline with zero sign-in."
             }
             Self::StrictEnterprise => {
-                "Ephemeral container or microVM isolation with egress allowlist, ready for signed organization posture floors."
+                "Requires ephemeral OCI container or Apple microVM isolation with egress allowlisting and optional signed Enterprise floor enforcement. Managed runs fail closed with a containerized terminal fallback."
             }
             Self::LegacyNative => {
-                "Host-native execution with open network egress and Waylode trust/command gates only."
+                "Runs agents directly on the host with Waylode repository trust, command, and hook gates only. Switching down to Legacy Native requires an OS confirmation dialog."
             }
         }
     }
@@ -480,9 +489,10 @@ impl SecurityPreset {
         .into_iter()
         .map(|preset| SecurityPresetDescriptor {
             id: preset,
-            label: preset.label().to_owned(),
-            summary: preset.summary().to_owned(),
-            recommended: preset == Self::StandardLocal,
+            name: preset.name().to_owned(),
+            tagline: preset.tagline().to_owned(),
+            description: preset.description().to_owned(),
+            offline_capable: true,
             policy: preset.to_policy(),
         })
         .collect()
@@ -1802,17 +1812,20 @@ mod tests {
         let catalog = SecurityPreset::catalog();
         assert_eq!(catalog.len(), 3);
         assert_eq!(catalog[0].id, SecurityPreset::StandardLocal);
-        assert!(catalog[0].recommended);
+        assert_eq!(catalog[0].name, "Standard Local");
+        assert!(catalog[0].offline_capable);
         assert_eq!(catalog[0].policy.posture, IsolationPosture::Contained);
         assert_eq!(catalog[0].policy.egress.mode, EgressMode::Allowlist);
 
         assert_eq!(catalog[1].id, SecurityPreset::StrictEnterprise);
-        assert!(!catalog[1].recommended);
+        assert_eq!(catalog[1].name, "Strict Enterprise");
+        assert!(catalog[1].offline_capable);
         assert_eq!(catalog[1].policy.posture, IsolationPosture::Container);
         assert_eq!(catalog[1].policy.egress.mode, EgressMode::Allowlist);
 
         assert_eq!(catalog[2].id, SecurityPreset::LegacyNative);
-        assert!(!catalog[2].recommended);
+        assert_eq!(catalog[2].name, "Legacy Native");
+        assert!(catalog[2].offline_capable);
         assert_eq!(catalog[2].policy.posture, IsolationPosture::Native);
         assert_eq!(catalog[2].policy.egress.mode, EgressMode::Open);
     }

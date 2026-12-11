@@ -21,7 +21,7 @@ describe("SecurityPostureDrawer", () => {
       props: { isOpen: true, repoPath: "/tmp/demo-repo" },
     });
     expect(body).toContain('data-testid="security-posture-drawer"');
-    expect(body).toContain("Security Posture Quickstart");
+    expect(body).toContain("Security Setup Quickstart");
     expect(body).toContain('data-testid="drawer-preset-standard_local"');
     expect(body).toContain('data-testid="drawer-preset-strict_enterprise"');
     expect(body).toContain('data-testid="drawer-preset-legacy_native"');

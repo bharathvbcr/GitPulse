@@ -100,12 +100,30 @@ pub(crate) fn is_record_id(id: &str) -> bool {
     is_record_id_within(id, MAX_RECORD_ID_BYTES)
 }
 
+/// Structured remediation metadata attached to a [`WorkbenchError`] when the UI
+/// can offer a one-click recovery path (such as opening a containerized terminal
+/// under `Container` isolation posture).
+#[derive(Debug, Clone, Serialize)]
+pub struct WorkbenchRemediation {
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub posture: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct WorkbenchError {
     pub code: String,
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub remediation: Option<Value>,
+    pub remediation: Option<WorkbenchRemediation>,
 }
 
 impl WorkbenchError {
@@ -120,7 +138,7 @@ impl WorkbenchError {
     pub(crate) fn with_remediation(
         code: &str,
         message: impl Into<String>,
-        remediation: Value,
+        remediation: WorkbenchRemediation,
     ) -> Self {
         Self {
             code: code.into(),

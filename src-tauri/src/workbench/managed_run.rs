@@ -251,15 +251,15 @@ pub(crate) fn enforce_managed_run_isolation(
         }
         IsolationPosture::Container => Err(WorkbenchError::with_remediation(
             "isolation_unsupported",
-            "Managed Manvi runs do not execute inside a Container yet. Launch this task in a containerized terminal adapter instead, or switch runtime isolation to Standard Local (Contained).",
-            json!({
-                "action": "launch_container_terminal",
-                "posture": policy.posture.as_str(),
-                "run_id": run_id,
-                "provider": provider,
-                "repo_path": cwd,
-                "label": "Launch in containerized terminal",
-            }),
+            "Managed Manvi runs do not execute inside a Container yet. Run this task in a containerized terminal adapter instead, or switch runtime isolation to Standard Local (Contained).",
+            super::WorkbenchRemediation {
+                action: "launch_container_terminal".to_owned(),
+                posture: Some(policy.posture.as_str().to_owned()),
+                run_id: Some(run_id.to_owned()),
+                provider: Some(provider.to_owned()),
+                repo_path: Some(cwd.to_owned()),
+                label: Some("Run in containerized terminal".to_owned()),
+            },
         )),
     }
 }
@@ -2155,9 +2155,9 @@ rl.on("line", (line) => {
         let remediation = container_err
             .remediation
             .expect("Container posture error must include remediation metadata");
-        assert_eq!(remediation["action"], "launch_container_terminal");
-        assert_eq!(remediation["run_id"], "run-3");
-        assert_eq!(remediation["provider"], "codex");
-        assert_eq!(remediation["posture"], "container");
+        assert_eq!(remediation.action, "launch_container_terminal");
+        assert_eq!(remediation.run_id.as_deref(), Some("run-3"));
+        assert_eq!(remediation.provider.as_deref(), Some("codex"));
+        assert_eq!(remediation.posture.as_deref(), Some("container"));
     }
 }

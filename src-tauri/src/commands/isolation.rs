@@ -14,14 +14,14 @@ use crate::isolation::reconcile::{current_boot_id, reconcile_managed_lanes, Reco
 use std::collections::HashSet;
 use std::path::Path;
 
-use crate::isolation::effective::{
-    load_active_verified_floor, unix_secs_now, ENTERPRISE_FLOOR_FILE, ENTERPRISE_KEY_ID_FILE,
-    ENTERPRISE_PUBKEY_FILE,
-};
 pub use crate::isolation::effective::{
     effective_isolation_policy, effective_isolation_policy_from_dir,
     effective_isolation_policy_with_floor, global_egress_audit_log, EnforcedIsolationPolicy,
     FloorTrustLevel,
+};
+use crate::isolation::effective::{
+    load_active_verified_floor, unix_secs_now, ENTERPRISE_FLOOR_FILE, ENTERPRISE_KEY_ID_FILE,
+    ENTERPRISE_PUBKEY_FILE,
 };
 
 #[tauri::command(async)]
@@ -418,20 +418,29 @@ fn import_org_floor_in_dir(
     use base64::Engine as _;
     use ed25519_dalek::VerifyingKey;
 
-    let raw_bundle = std::fs::read_to_string(bundle_path)
-        .map_err(|e| format!("failed to read org floor bundle '{}': {e}", bundle_path.display()))?;
+    let raw_bundle = std::fs::read_to_string(bundle_path).map_err(|e| {
+        format!(
+            "failed to read org floor bundle '{}': {e}",
+            bundle_path.display()
+        )
+    })?;
     let bundle: SignedEnterpriseFloorBundle = serde_json::from_str(&raw_bundle)
         .map_err(|e| format!("failed to parse org floor bundle: {e}"))?;
 
-    let raw_pubkey = std::fs::read_to_string(pubkey_path)
-        .map_err(|e| format!("failed to read org verifying key '{}': {e}", pubkey_path.display()))?;
-    let (pinned_id, pubkey_b64) = if let Some(explicit) = key_id.map(str::trim).filter(|s| !s.is_empty()) {
-        (Some(explicit.to_owned()), raw_pubkey.trim().to_owned())
-    } else if let Some((id, b64)) = raw_pubkey.trim().split_once(':') {
-        (Some(id.trim().to_owned()), b64.trim().to_owned())
-    } else {
-        (None, raw_pubkey.trim().to_owned())
-    };
+    let raw_pubkey = std::fs::read_to_string(pubkey_path).map_err(|e| {
+        format!(
+            "failed to read org verifying key '{}': {e}",
+            pubkey_path.display()
+        )
+    })?;
+    let (pinned_id, pubkey_b64) =
+        if let Some(explicit) = key_id.map(str::trim).filter(|s| !s.is_empty()) {
+            (Some(explicit.to_owned()), raw_pubkey.trim().to_owned())
+        } else if let Some((id, b64)) = raw_pubkey.trim().split_once(':') {
+            (Some(id.trim().to_owned()), b64.trim().to_owned())
+        } else {
+            (None, raw_pubkey.trim().to_owned())
+        };
 
     if let Some(expected_id) = &pinned_id {
         if bundle.key_id.trim() != expected_id {
@@ -453,8 +462,7 @@ fn import_org_floor_in_dir(
 
     bundle.verify(&vk, unix_secs_now())?;
 
-    std::fs::create_dir_all(config_dir)
-        .map_err(|e| format!("failed to create config dir: {e}"))?;
+    std::fs::create_dir_all(config_dir).map_err(|e| format!("failed to create config dir: {e}"))?;
     std::fs::write(config_dir.join(ENTERPRISE_FLOOR_FILE), &raw_bundle)
         .map_err(|e| format!("failed to persist org floor bundle: {e}"))?;
     std::fs::write(config_dir.join(ENTERPRISE_PUBKEY_FILE), &pubkey_b64)

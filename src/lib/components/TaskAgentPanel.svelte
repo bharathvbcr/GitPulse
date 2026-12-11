@@ -737,7 +737,7 @@
             disabled={!free}
           >
             <SquareTerminal size={12} />
-            {containerFallback.label ?? "Launch in containerized terminal"}
+            {containerFallback.label ?? "Run in containerized terminal"}
           </button>
         {/if}
         {#if ["prepared", "starting"].includes(run.state) && !expired}<button class="gp-btn" data-size="sm" type="button" onclick={() => resumeManaged(run)} disabled={!mayMutate}>Start or recover managed run</button>{/if}
