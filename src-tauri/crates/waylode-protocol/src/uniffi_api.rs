@@ -69,6 +69,23 @@ pub fn build_approval_signing_bytes(
     )
 }
 
+/// Verifies a JSON-encoded [`SignedRevocationList`] against the Keychain-pinned
+/// 32-byte Account `IdentityKey` Ed25519 public key, enforcing strictly monotonic
+/// `version >= min_revocation_version` and non-expiry at `now_sec`.
+///
+/// Fails closed if `revocations_json` is malformed, forged, expired, or rolled back.
+pub fn verify_revocation_list(
+    revocations_json: &str,
+    identity_pub_ed25519: &[u8],
+    min_revocation_version: u64,
+    now_sec: i64,
+) -> Result<()> {
+    let revocations: SignedRevocationList = serde_json::from_str(revocations_json)
+        .map_err(|e| ProtocolError::Json(format!("revocations_json: {e}")))?;
+    let identity_pub = slice_to_array32(identity_pub_ed25519, "identity_pub_ed25519")?;
+    crypto::verify_revocation_list(&revocations, &identity_pub, min_revocation_version, now_sec)
+}
+
 /// Verifies a JSON-encoded [`SignedApprovalDecision`] against a JSON-encoded
 /// [`DeviceCertificate`], a Keychain-pinned 32-byte Account `IdentityKey` Ed25519
 /// public key, expected ticket binding tuple, a **mandatory** JSON-encoded
@@ -330,4 +347,49 @@ fn slice_to_array32(slice: &[u8], field: &str) -> Result<[u8; 32]> {
     slice
         .try_into()
         .map_err(|_| ProtocolError::InvalidInput(format!("{field} must be exactly 32 bytes")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::{ed25519_public_from_secret, issue_revocation_list};
+
+    #[test]
+    fn verify_revocation_list_enforces_signature_floor_and_expiry() {
+        let seed = [0x42u8; 32];
+        let pubkey = ed25519_public_from_secret(&seed);
+        let now = 1_700_000_000i64;
+
+        let list =
+            issue_revocation_list(&seed, 5, now - 60, now + 3600, vec!["dev-old".into()]).unwrap();
+        let json = serde_json::to_string(&list).unwrap();
+
+        assert!(verify_revocation_list(&json, &pubkey, 0, now).is_ok());
+        assert!(verify_revocation_list(&json, &pubkey, 5, now).is_ok());
+
+        // Rollback rejected
+        assert_eq!(
+            verify_revocation_list(&json, &pubkey, 6, now).unwrap_err(),
+            ProtocolError::RevocationRollback { got: 5, min: 6 }
+        );
+
+        // Wrong identity key / forged signature rejected
+        let wrong_pub = ed25519_public_from_secret(&[0x99u8; 32]);
+        assert!(matches!(
+            verify_revocation_list(&json, &wrong_pub, 0, now),
+            Err(ProtocolError::BadSignature(_))
+        ));
+
+        // Expired list rejected
+        assert!(matches!(
+            verify_revocation_list(&json, &pubkey, 0, now + 3600),
+            Err(ProtocolError::Expired(_))
+        ));
+
+        // Malformed JSON rejected
+        assert!(matches!(
+            verify_revocation_list("{not-json", &pubkey, 0, now),
+            Err(ProtocolError::Json(_))
+        ));
+    }
 }

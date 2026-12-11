@@ -14,6 +14,7 @@ import {
   createNoiseRelayTransport,
   type PairedRelayHost,
 } from "../client/noiseRelayTransport";
+import { defaultRevocationFloorStore } from "./revocationFloorStore";
 import {
   type ApprovalTicket,
   type SessionSnapshot,
@@ -84,6 +85,9 @@ export function ControlPlaneProvider({
         getDeviceId: () => deviceIdRef.current,
         getPairedHost: () => pairedHostRef.current,
         getHostEpoch: () => hostEpochRef.current,
+        revocationFloorStore: defaultRevocationFloorStore,
+        getAccountKey: () =>
+          pairedHostRef.current?.accountId ?? pairedHostRef.current?.hostId ?? "default",
       }),
     [relayWsBaseUrl],
   );
@@ -94,6 +98,9 @@ export function ControlPlaneProvider({
         relayWsBaseUrl,
         deviceId: deviceKeys?.device_id ?? "mobile-pending",
         transport: relayTransport,
+        revocationFloorStore: defaultRevocationFloorStore,
+        getAccountKey: () =>
+          pairedHostRef.current?.accountId ?? pairedHostRef.current?.hostId ?? "default",
       }),
     [relayWsBaseUrl, deviceKeys?.device_id, relayTransport],
   );

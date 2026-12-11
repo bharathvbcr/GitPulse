@@ -14,7 +14,15 @@ import {
   utf8ToBase64,
   type RawCarrierSocketLike,
 } from "../src/client/noiseRelayTransport";
-import type { ApprovalTicket, SessionSnapshot } from "../src/protocol/types";
+import type {
+  ApprovalTicket,
+  SessionSnapshot,
+  SignedRevocationList,
+} from "../src/protocol/types";
+import {
+  createRevocationFloorStore,
+  type RevocationFloorStorageAdapter,
+} from "../src/state/revocationFloorStore";
 
 function makeTicket(id: string): ApprovalTicket {
   return {
@@ -574,5 +582,230 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
     await new Promise((r) => setTimeout(r, 20));
     expect(rawSocketOpened).toBe(false);
     expect(closeReasons[0]).toBe("relay_auth_sign_failed");
+  });
+});
+
+describe("Fail-closed revocation floor & live revocation verification", () => {
+  function makeInMemoryAdapter(): RevocationFloorStorageAdapter & { data: Map<string, string> } {
+    const data = new Map<string, string>();
+    return {
+      data,
+      getItem: (key) => data.get(key) ?? null,
+      setItem: (key, value) => {
+        data.set(key, value);
+      },
+      removeItem: (key) => {
+        data.delete(key);
+      },
+    };
+  }
+
+  function makeSignedRevocationList(
+    overrides: Partial<SignedRevocationList> = {},
+  ): SignedRevocationList {
+    return {
+      version: 5,
+      issued_at: 1_700_000_000,
+      expires_at: 1_700_003_600,
+      revoked_device_ids: [],
+      identity_sig_b64: "validEd25519Sig==",
+      ...overrides,
+    };
+  }
+
+  it("persists monotonic revocation floor per account across simulated restarts", async () => {
+    const backing = makeInMemoryAdapter();
+    const store1 = createRevocationFloorStore(backing);
+    expect(await store1.getFloor("acct-1")).toBe(0);
+
+    expect(await store1.advanceFloor(5, "acct-1")).toBe(5);
+    // Attempting to regress floor must never lower it
+    expect(await store1.advanceFloor(3, "acct-1")).toBe(5);
+    expect(await store1.getFloor("acct-2")).toBe(0);
+
+    // Simulated app restart: brand new store instance reading same backing adapter
+    const store2 = createRevocationFloorStore(backing);
+    expect(await store2.getFloor("acct-1")).toBe(5);
+    expect(await store2.advanceFloor(4, "acct-1")).toBe(5);
+    expect(await store2.advanceFloor(8, "acct-1")).toBe(8);
+  });
+
+  it("noiseRelayTransport passes stored floor to tunnelInitiatorNew, rejects rollbacks/unsigned lists, and advances floor only on success", async () => {
+    const backing = makeInMemoryAdapter();
+    const floorStore = createRevocationFloorStore(backing);
+    await floorStore.advanceFloor(5, "acct-alpha");
+
+    const seenMinVersions: number[] = [];
+    let currentRelayList: SignedRevocationList = makeSignedRevocationList({ version: 7 });
+    let shouldFailInit = false;
+
+    const runHandshake = async () => {
+      let rawWs: RawCarrierSocketLike | null = null;
+      const closeEvents: Array<{ code: number; reason?: string }> = [];
+
+      const transport = createNoiseRelayTransport({
+        relayBaseUrl: "wss://relay.gitpulse.dev/v1/tunnel/ws",
+        getDeviceId: () => "ios-dev-1",
+        getHostEpoch: () => 2,
+        getPairedHost: () => ({
+          hostId: "mac-1",
+          accountId: "acct-alpha",
+          remoteCertJson: '{"version":2,"device_id":"mac-1"}',
+        }),
+        revocationFloorStore: floorStore,
+        now: () => 1_700_000_500_000,
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          json: async () => currentRelayList,
+        }),
+        createRawSocket: () => {
+          rawWs = {
+            send() {},
+            close(code, reason) {
+              closeEvents.push({ code: code ?? 1000, reason });
+              rawWs?.onclose?.({ code: code ?? 1000, reason });
+            },
+            onopen: null,
+            onmessage: null,
+            onclose: null,
+            onerror: null,
+          };
+          return rawWs;
+        },
+        crypto: {
+          async signRelayRequest() {
+            return {
+              "X-GitPulse-Device": "ios-dev-1",
+              "X-GitPulse-Timestamp": "1700000500000",
+              "X-GitPulse-Signature": "sig==",
+            };
+          },
+          async tunnelInitiatorNew(params) {
+            seenMinVersions.push(params.min_revocation_version);
+            if (shouldFailInit) {
+              throw new Error("BadSignature");
+            }
+            return { session_id: "sess-1", handshake_init_b64: "init==" };
+          },
+          async tunnelHandshakeComplete() {
+            return { session_id: "sess-1", handshake_hash_b64: "hash==" };
+          },
+          async tunnelEncrypt(_s, pt) {
+            return pt;
+          },
+          async tunnelDecrypt(_s, ct) {
+            return ct;
+          },
+          async tunnelClose() {},
+        },
+      });
+
+      const sock = transport.connectEncrypted("/v1/tunnel/ws?role=client");
+      sock.onclose = (ev) => closeEvents.push(ev);
+      await new Promise((r) => setTimeout(r, 15));
+      rawWs!.onopen?.();
+      await new Promise((r) => setTimeout(r, 15));
+      return { closeEvents };
+    };
+
+    // 1. Rolled-back list (v4 < stored floor 5) is rejected fail-closed; floor stays 5.
+    currentRelayList = makeSignedRevocationList({ version: 4 });
+    const rollbackRes = await runHandshake();
+    expect(rollbackRes.closeEvents.some((e) => e.reason === "noise_ik_handshake_failed")).toBe(true);
+    expect(seenMinVersions).toEqual([]);
+    expect(await floorStore.getFloor("acct-alpha")).toBe(5);
+
+    // 2. Unsigned list (empty identity_sig_b64) is rejected fail-closed; floor stays 5.
+    currentRelayList = makeSignedRevocationList({ version: 9, identity_sig_b64: "" });
+    const unsignedRes = await runHandshake();
+    expect(unsignedRes.closeEvents.some((e) => e.reason === "noise_ik_handshake_failed")).toBe(true);
+    expect(await floorStore.getFloor("acct-alpha")).toBe(5);
+
+    // 3. Forged list where native tunnelInitiatorNew throws: passes stored floor (5), does NOT advance floor.
+    currentRelayList = makeSignedRevocationList({ version: 8 });
+    shouldFailInit = true;
+    const forgedRes = await runHandshake();
+    expect(forgedRes.closeEvents.some((e) => e.reason === "noise_ik_handshake_failed")).toBe(true);
+    expect(seenMinVersions).toEqual([5]);
+    expect(await floorStore.getFloor("acct-alpha")).toBe(5);
+
+    // 4. Valid list (v8) where tunnelInitiatorNew succeeds: passes stored floor (5) and advances floor to 8.
+    shouldFailInit = false;
+    const okRes = await runHandshake();
+    expect(okRes.closeEvents).toEqual([]);
+    expect(seenMinVersions).toEqual([5, 5]);
+    expect(await floorStore.getFloor("acct-alpha")).toBe(8);
+  });
+
+  it("ControlPlaneClient verifies live revocation_list_update via verifyRevocationList before mutating state or disconnecting", async () => {
+    const backing = makeInMemoryAdapter();
+    const floorStore = createRevocationFloorStore(backing);
+    await floorStore.advanceFloor(5, "acct-beta");
+
+    const verifyCalls: Array<{ json: string; minVersion: number; nowSec: number }> = [];
+    let shouldRejectSignature = false;
+
+    const client = new ControlPlaneClient({
+      relayWsBaseUrl: "wss://relay.gitpulse.dev/v1/tunnel/ws",
+      deviceId: "ios-device-1",
+      now: () => 1_700_000_500_000,
+      revocationFloorStore: floorStore,
+      getAccountKey: () => "acct-beta",
+      crypto: {
+        async verifyRevocationList(json, minVersion, nowSec) {
+          verifyCalls.push({ json, minVersion, nowSec });
+          if (shouldRejectSignature) {
+            throw new Error("BadSignature");
+          }
+        },
+      },
+      transport: {
+        protocol: "noise_ik_gptf_v1",
+        connectEncrypted() {
+          return {
+            sendEncryptedEvent() {},
+            close() {},
+            onopen: null,
+            onmessage: null,
+            onclose: null,
+            onerror: null,
+          };
+        },
+      },
+    });
+
+    client.connect();
+
+    // 1. Rolled-back live update (v4 < floor 5) claiming our device is revoked -> ignored, stays connected, floor stays 5.
+    const appliedRollback = await client.applyRevocationListUpdate(
+      makeSignedRevocationList({ version: 4, revoked_device_ids: ["ios-device-1"] }),
+    );
+    expect(appliedRollback).toBe(false);
+    expect(verifyCalls).toHaveLength(0);
+    expect(client.getState().connectionState).not.toBe("revoked");
+    expect(await floorStore.getFloor("acct-beta")).toBe(5);
+
+    // 2. Forged signature live update (v6) -> verifyRevocationList throws -> ignored, stays connected, floor stays 5.
+    shouldRejectSignature = true;
+    const appliedForged = await client.applyRevocationListUpdate(
+      makeSignedRevocationList({ version: 6, revoked_device_ids: ["ios-device-1"] }),
+    );
+    expect(appliedForged).toBe(false);
+    expect(verifyCalls).toHaveLength(1);
+    expect(verifyCalls[0]).toMatchObject({ minVersion: 5, nowSec: 1_700_000_500 });
+    expect(client.getState().connectionState).not.toBe("revoked");
+    expect(await floorStore.getFloor("acct-beta")).toBe(5);
+
+    // 3. Valid live update (v6) revoking this device -> verifyRevocationList succeeds -> floor advances to 6 and disconnects.
+    shouldRejectSignature = false;
+    const appliedValid = await client.applyRevocationListUpdate(
+      makeSignedRevocationList({ version: 6, revoked_device_ids: ["ios-device-1"] }),
+    );
+    expect(appliedValid).toBe(true);
+    expect(verifyCalls).toHaveLength(2);
+    expect(verifyCalls[1]).toMatchObject({ minVersion: 5, nowSec: 1_700_000_500 });
+    expect(await floorStore.getFloor("acct-beta")).toBe(6);
+    expect(client.getState().connectionState).toBe("revoked");
   });
 });

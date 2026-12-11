@@ -250,6 +250,32 @@ export const WaylodeCrypto = {
   },
 
   /**
+   * Verifies a JSON-encoded `SignedRevocationList` in native Rust against the
+   * Keychain-pinned Account `IdentityKey` Ed25519 public key, enforcing
+   * `version >= minRevocationVersion` and non-expiry at `nowSec`.
+   */
+  async verifyRevocationList(
+    revocationsJson: string,
+    minRevocationVersion: number,
+    nowSec: number,
+  ): Promise<void> {
+    if (!revocationsJson || revocationsJson.trim().length === 0) {
+      throw new Error("verifyRevocationList requires non-empty revocationsJson.");
+    }
+    if (!Number.isSafeInteger(minRevocationVersion) || minRevocationVersion < 0) {
+      throw new Error("verifyRevocationList requires a non-negative integer minRevocationVersion.");
+    }
+    if (!Number.isFinite(nowSec)) {
+      throw new Error("verifyRevocationList requires a finite nowSec timestamp.");
+    }
+    const binding = resolveNativeBinding();
+    if (typeof binding.verifyRevocationList !== "function") {
+      throw new Error("Fail-closed: Native verifyRevocationList unavailable in this build.");
+    }
+    await binding.verifyRevocationList(revocationsJson, minRevocationVersion, Math.floor(nowSec));
+  },
+
+  /**
    * Hardware biometric step-up required before unlocking opt-in `pty.input` (Opus P0-7).
    */
   async authenticateBiometricStepUp(reason: string): Promise<BiometricStepUpResult> {

@@ -4,6 +4,7 @@ import {
   RECONNECT_MIN_MS,
   WS_CLOSE_REVOKED,
 } from "@waylode/core/client";
+import { WaylodeCrypto } from "@waylode/crypto";
 import {
   assertValidSignedApprovalDecision,
   assertValidSignedSteeringConfirm,
@@ -15,11 +16,16 @@ import {
   type PtyConsentGrant,
   type SessionSnapshot,
   type SignedApprovalDecision,
+  type SignedRevocationList,
   type SteeringConfirmReq,
   type SteeringConfirmResp,
   type SteeringPreviewReq,
   type SteeringPreviewResp,
 } from "../protocol/types";
+import {
+  defaultRevocationFloorStore,
+  type RevocationFloorStore,
+} from "../state/revocationFloorStore";
 import { assertSecureRelayUrl } from "./noiseRelayTransport";
 
 export { RECONNECT_MIN_MS, RECONNECT_MAX_MS };
@@ -68,6 +74,8 @@ export interface ControlPlaneTransport {
   revokeDevice?(deviceId: string): Promise<void>;
 }
 
+export type RevocationVerifierFacade = Pick<typeof WaylodeCrypto, "verifyRevocationList">;
+
 export interface ControlPlaneClientOptions {
   readonly relayWsBaseUrl: string;
   readonly deviceId: string;
@@ -76,6 +84,9 @@ export interface ControlPlaneClientOptions {
   readonly random?: () => number;
   readonly scheduleTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
   readonly clearTimer?: (id: ReturnType<typeof setTimeout>) => void;
+  readonly revocationFloorStore?: RevocationFloorStore;
+  readonly getAccountKey?: () => string;
+  readonly crypto?: RevocationVerifierFacade;
 }
 
 /**
@@ -152,6 +163,9 @@ export class ControlPlaneClient {
   private readonly random: () => number;
   private readonly scheduleTimer: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
   private readonly clearTimer: (id: ReturnType<typeof setTimeout>) => void;
+  private readonly revocationFloorStore: RevocationFloorStore;
+  private readonly crypto: RevocationVerifierFacade;
+  private revocationUpdateQueue: Promise<boolean> = Promise.resolve(false);
 
   constructor(private readonly options: ControlPlaneClientOptions) {
     assertSecureRelayUrl(options.relayWsBaseUrl);
@@ -168,6 +182,8 @@ export class ControlPlaneClient {
     this.random = options.random ?? (() => Math.random());
     this.scheduleTimer = options.scheduleTimer ?? ((fn, ms) => setTimeout(fn, ms));
     this.clearTimer = options.clearTimer ?? ((id) => clearTimeout(id));
+    this.revocationFloorStore = options.revocationFloorStore ?? defaultRevocationFloorStore;
+    this.crypto = options.crypto ?? WaylodeCrypto;
   }
 
   getState(): ControlPlaneState {
@@ -555,18 +571,7 @@ export class ControlPlaneClient {
       }
 
       case "revocation_list_update": {
-        const revokedSet = new Set(event.revocation_list.revoked_device_ids);
-        if (revokedSet.has(this.options.deviceId)) {
-          this.handleRevocationOrDowngrade(
-            `This device was revoked (SignedRevocationList v${event.revocation_list.version}).`,
-          );
-        } else {
-          this.setState({
-            pairedDevices: this.state.pairedDevices.map((d) =>
-              revokedSet.has(d.device_id) ? { ...d, revoked: true } : d,
-            ),
-          });
-        }
+        void this.applyRevocationListUpdate(event.revocation_list);
         break;
       }
 
@@ -578,6 +583,62 @@ export class ControlPlaneClient {
       case "pong":
         break;
     }
+  }
+
+  /**
+   * Verifies a live `SignedRevocationList` through native `WaylodeCrypto.verifyRevocationList`
+   * against the stored monotonic floor before mutating state or disconnecting.
+   * Returns `true` if verified and applied, or `false` if rejected (fail-closed).
+   */
+  public applyRevocationListUpdate(list: SignedRevocationList): Promise<boolean> {
+    const task = this.revocationUpdateQueue.then(() => this.verifyAndApplyRevocationList(list));
+    this.revocationUpdateQueue = task.catch(() => false);
+    return task;
+  }
+
+  private async verifyAndApplyRevocationList(list: SignedRevocationList): Promise<boolean> {
+    if (
+      !list ||
+      typeof list !== "object" ||
+      !Number.isSafeInteger(list.version) ||
+      list.version < 0 ||
+      typeof list.issued_at !== "number" ||
+      typeof list.expires_at !== "number" ||
+      !Array.isArray(list.revoked_device_ids) ||
+      typeof list.identity_sig_b64 !== "string" ||
+      list.identity_sig_b64.trim().length === 0
+    ) {
+      return false;
+    }
+
+    const accountKey = this.options.getAccountKey?.();
+    const minRevocationVersion = await this.revocationFloorStore.getFloor(accountKey);
+    if (list.version < minRevocationVersion) {
+      return false;
+    }
+
+    const nowSec = Math.floor(this.now() / 1000);
+    try {
+      await this.crypto.verifyRevocationList(JSON.stringify(list), minRevocationVersion, nowSec);
+    } catch {
+      return false;
+    }
+
+    await this.revocationFloorStore.advanceFloor(list.version, accountKey);
+
+    const revokedSet = new Set(list.revoked_device_ids);
+    if (revokedSet.has(this.options.deviceId)) {
+      this.handleRevocationOrDowngrade(
+        `This device was revoked (SignedRevocationList v${list.version}).`,
+      );
+    } else {
+      this.setState({
+        pairedDevices: this.state.pairedDevices.map((d) =>
+          revokedSet.has(d.device_id) ? { ...d, revoked: true } : d,
+        ),
+      });
+    }
+    return true;
   }
 
   private handleRawMessage(raw: string): void {
