@@ -1481,6 +1481,9 @@ pub struct TurnCheckpointRestore {
     pub op_snapshot_ref: String,
     pub op_snapshot_seq: u64,
     pub forced: bool,
+    pub omissions: Omissions,
+    pub is_partial: bool,
+    pub preserved_untracked_paths: Vec<String>,
 }
 
 fn validate_turn_checkpoint_ref(checkpoint_ref: &str) -> Result<(), String> {
@@ -1571,6 +1574,32 @@ fn working_tree_has_user_changes(worktree: &Path) -> Result<bool, String> {
     Ok(false)
 }
 
+fn list_preserved_untracked_paths(worktree: &Path) -> Result<Vec<String>, String> {
+    let finished = run(
+        worktree,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+    )?;
+    if !finished.success {
+        return Err(format!("git ls-files failed: {}", stderr_text(&finished)));
+    }
+    let mut paths: Vec<String> = finished
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|slice| !slice.is_empty())
+        .filter_map(|slice| std::str::from_utf8(slice).ok())
+        .filter(|path| {
+            !path.ends_with('/')
+                && *path != ".devcouncil"
+                && !path.starts_with(".devcouncil/")
+                && *path != ".devmap"
+                && !path.starts_with(".devmap/")
+        })
+        .map(String::from)
+        .collect();
+    paths.sort_unstable();
+    Ok(paths)
+}
+
 fn ensure_no_parked_op(worktree: &Path) -> Result<(), String> {
     if let Some(parked) =
         crate::engine::repo_op::detect_kind(worktree).map_err(|e| e.message().to_string())?
@@ -1655,11 +1684,26 @@ pub fn restore_turn_checkpoint(
     let commit = resolve_exact_turn_ref(&repo_canon, checkpoint_ref)?;
     let (tree, _) = commit_tree_and_parent(&repo_canon, &commit)?;
     validate_oid(&tree).map_err(|e| e.message().to_string())?;
+    let commit_contents = run_ok(&repo_canon, &["cat-file", "commit", &commit])?;
+    let commit_body = commit_contents
+        .split_once("\n\n")
+        .map_or("", |(_, body)| body);
+    let parsed_message = parse_message(commit_body);
+    let omissions = parsed_message.omissions;
+    let is_partial = omissions.is_partial();
 
     let branch_before = resolve_branch(&wt_canon)?;
     let head_before = resolve_head(&wt_canon)?;
 
     run_ok(&wt_canon, &["read-tree", "--reset", "-u", &tree])?;
+
+    // Collect post-checkpoint untracked files that were NOT part of the restored
+    // checkpoint tree (still tracked in `.git/index` before `reset --mixed HEAD`).
+    let preserved_untracked_paths = list_preserved_untracked_paths(&wt_canon)?;
+
+    if head_before.is_some() {
+        run_ok(&wt_canon, &["reset", "--mixed", "HEAD"])?;
+    }
 
     let branch_after = resolve_branch(&wt_canon)?;
     let head_after = resolve_head(&wt_canon)?;
@@ -1679,6 +1723,9 @@ pub fn restore_turn_checkpoint(
         op_snapshot_ref: op_snapshot.op_ref,
         op_snapshot_seq: op_snapshot.seq,
         forced: force,
+        omissions,
+        is_partial,
+        preserved_untracked_paths,
     })
 }
 
