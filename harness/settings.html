@@ -995,8 +995,8 @@
           check("a page that is one group has no bar", !pillBar());
           tab("terminal").click();
           await wait(400);
-          check("Terminal has a pill per card", pills().map((b) => b.textContent.trim()).join("|") === "Dock & new tab|Font & scrollback|Input & rendering");
-          check("each Terminal card loads into its own row", await until(() => ["terminal-dock", "terminal-type", "terminal-input"].every((id) =>
+          check("Terminal has a pill per card", pills().map((b) => b.textContent.trim()).join("|") === "Dock & new tab|Display & palette|Font & scrollback|Input & rendering");
+          check("each Terminal card loads into its own row", await until(() => ["terminal-dock", "terminal-display", "terminal-type", "terminal-input"].every((id) =>
             [...panel("terminal").querySelectorAll("[data-setting]")].find((el) => el.dataset.setting === id)?.querySelector(".gp-card"))));
           await typeSearch("voiceover");
           check("a search for one Terminal card shows only that card", !panel("terminal").hidden

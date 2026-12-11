@@ -129,13 +129,13 @@
       cyan,
       white: v("--gp-ansi-white", fg),
       brightBlack: v("--gp-ansi-bright-black", muted),
-      brightRed: v("--gp-ansi-bright-red", red),
-      brightGreen: v("--gp-ansi-bright-green", green),
-      brightYellow: v("--gp-ansi-bright-yellow", yellow),
-      brightBlue: v("--gp-ansi-bright-blue", blue),
-      brightMagenta: v("--gp-ansi-bright-magenta", magenta),
-      brightCyan: v("--gp-ansi-bright-cyan", cyan),
-      brightWhite: v("--gp-ansi-bright-white", fg),
+      brightRed: v("--gp-ansi-bright-red", "#fca5a5"),
+      brightGreen: v("--gp-ansi-bright-green", "#6ee7b7"),
+      brightYellow: v("--gp-ansi-bright-yellow", "#fde047"),
+      brightBlue: v("--gp-ansi-bright-blue", "#93c5fd"),
+      brightMagenta: v("--gp-ansi-bright-magenta", "#d8b4fe"),
+      brightCyan: v("--gp-ansi-bright-cyan", "#67e8f9"),
+      brightWhite: v("--gp-ansi-bright-white", "#ffffff"),
     };
   }
 
@@ -466,11 +466,13 @@
   import { renderBlockChip, type BlockChipAction } from "../terminal/blockChip";
   import { formatDroppedPathsForSession } from "../terminal/dropFormatting";
   import {
-    agentPromptKeymap, clampTerminalFontSize, commandJumpChord, hasRenderedBox, macLineEditing, macOptionOptions, spawnGridSize, terminalScrollbackFor,
+    agentPromptKeymap, clampTerminalFontSize, clampTerminalLineHeight, clampTerminalMinimumContrastRatio,
+    commandJumpChord, hasRenderedBox, macLineEditing, macOptionOptions, spawnGridSize, terminalScrollbackFor,
     terminalViewChord, terminalSearchSummary,
     TERMINAL_FONT_DEFAULT, TERMINAL_FONT_MIN, TERMINAL_FONT_MAX,
     SEARCH_HIGHLIGHT_LIMIT, SEARCH_QUERY_LIMIT,
   } from "../terminal/viewControls";
+  import { fontStack, normalizeFamily } from "../ui/appearance/fonts";
 
   /**
    * One interactive PTY: a shell or agent CLI, its xterm, and nothing else.
@@ -877,15 +879,16 @@
     "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace";
 
   function resolvedTermFontFamily(): string {
-    if (typeof document === "undefined" || typeof getComputedStyle !== "function") {
-      return DEFAULT_TERM_FONT_STACK;
+    const custom = normalizeFamily(get(interfaceStore).terminalFontFamily);
+    let base = DEFAULT_TERM_FONT_STACK;
+    if (typeof document !== "undefined" && typeof getComputedStyle === "function") {
+      const css = getComputedStyle(document.documentElement);
+      base =
+        css.getPropertyValue("--gp-font-mono").trim() ||
+        css.getPropertyValue("--font-mono").trim() ||
+        DEFAULT_TERM_FONT_STACK;
     }
-    const css = getComputedStyle(document.documentElement);
-    return (
-      css.getPropertyValue("--gp-font-mono").trim() ||
-      css.getPropertyValue("--font-mono").trim() ||
-      DEFAULT_TERM_FONT_STACK
-    );
+    return custom ? fontStack(custom, base) : base;
   }
 
   function applyTheme() {
@@ -1434,12 +1437,14 @@
     const created = new XTerm({
       fontFamily: resolvedTermFontFamily(),
       fontSize,
-      lineHeight: 1.15,
+      lineHeight: clampTerminalLineHeight(get(interfaceStore).terminalLineHeight),
+      minimumContrastRatio: clampTerminalMinimumContrastRatio(get(interfaceStore).terminalMinimumContrastRatio),
       ...macOptionOptions(get(hostPlatform).os, get(interfaceStore).terminalOptionAsMeta),
       // The official search addon uses xterm's proposed decoration API.
       allowProposedApi: true,
       logger: xtermLogger,
-      cursorBlink: true,
+      cursorStyle: get(interfaceStore).terminalCursorStyle,
+      cursorBlink: get(interfaceStore).terminalCursorBlink,
       convertEol: false,
       theme: termTheme(),
       // Required before `open()` for a non-opaque background, and not
@@ -3382,6 +3387,54 @@
     if (!term) return;
     term.options.macOptionIsMeta = options.macOptionIsMeta;
     term.options.macOptionClickForcesSelection = options.macOptionClickForcesSelection;
+  });
+
+  /** Terminal font family override applies live and refits cell metrics. */
+  $effect(() => {
+    void $interfaceStore.terminalFontFamily;
+    if (!term) return;
+    const nextFont = resolvedTermFontFamily();
+    if (term.options.fontFamily !== nextFont) {
+      term.options.fontFamily = nextFont;
+      gpu?.clearAtlas();
+      refitAfterMetricsChange();
+    }
+  });
+
+  /** Line height applies live and refits vertical cell metrics. */
+  $effect(() => {
+    const height = clampTerminalLineHeight($interfaceStore.terminalLineHeight);
+    if (!term) return;
+    if (term.options.lineHeight !== height) {
+      term.options.lineHeight = height;
+      gpu?.clearAtlas();
+      refitAfterMetricsChange();
+    }
+  });
+
+  /** Minimum contrast ratio applies live and refreshes the glyph atlas. */
+  $effect(() => {
+    const ratio = clampTerminalMinimumContrastRatio($interfaceStore.terminalMinimumContrastRatio);
+    if (!term) return;
+    if (term.options.minimumContrastRatio !== ratio) {
+      term.options.minimumContrastRatio = ratio;
+      gpu?.clearAtlas();
+    }
+  });
+
+  /** Cursor style and blink apply live without restarting the session. */
+  $effect(() => {
+    const style = $interfaceStore.terminalCursorStyle;
+    const blink = $interfaceStore.terminalCursorBlink;
+    if (!term) return;
+    term.options.cursorStyle = style;
+    term.options.cursorBlink = blink;
+  });
+
+  /** ANSI palette override re-resolves the terminal palette immediately. */
+  $effect(() => {
+    void $interfaceStore.terminalAnsiPreset;
+    applyTheme();
   });
 
   /** Keep the cross-repository session record's title and durable backend ledger aligned with live OSC and custom tab titles. */

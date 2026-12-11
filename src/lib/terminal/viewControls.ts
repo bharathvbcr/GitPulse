@@ -5,12 +5,44 @@ import type { LauncherKind } from "./tabs";
 export const TERMINAL_FONT_MIN = 10;
 export const TERMINAL_FONT_MAX = 24;
 export const TERMINAL_FONT_DEFAULT = 12;
+export const TERMINAL_LINE_HEIGHT_MIN = 1.0;
+export const TERMINAL_LINE_HEIGHT_MAX = 2.0;
+export const TERMINAL_LINE_HEIGHT_DEFAULT = 1.15;
+export const TERMINAL_CONTRAST_MIN = 1;
+export const TERMINAL_CONTRAST_MAX = 21;
+export const TERMINAL_CONTRAST_DEFAULT = 1;
+export const TERMINAL_CURSOR_STYLE_DEFAULT = "block" as const;
+export const TERMINAL_CURSOR_BLINK_DEFAULT = true;
+export const TERMINAL_ANSI_PRESET_DEFAULT = "theme" as const;
 export const SEARCH_HIGHLIGHT_LIMIT = 1000;
 export const SEARCH_QUERY_LIMIT = 256;
+
+export type TerminalCursorStyle = "block" | "bar" | "underline";
+export type TerminalAnsiPreset = "theme" | "high-contrast" | "classic";
+
+export function isTerminalCursorStyle(value: unknown): value is TerminalCursorStyle {
+  return value === "block" || value === "bar" || value === "underline";
+}
+
+export function isTerminalAnsiPreset(value: unknown): value is TerminalAnsiPreset {
+  return value === "theme" || value === "high-contrast" || value === "classic";
+}
 
 export function clampTerminalFontSize(size: number): number {
   if (!Number.isFinite(size)) return TERMINAL_FONT_DEFAULT;
   return Math.max(TERMINAL_FONT_MIN, Math.min(TERMINAL_FONT_MAX, Math.round(size)));
+}
+
+export function clampTerminalLineHeight(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return TERMINAL_LINE_HEIGHT_DEFAULT;
+  const clamped = Math.max(TERMINAL_LINE_HEIGHT_MIN, Math.min(TERMINAL_LINE_HEIGHT_MAX, value));
+  return Math.round(clamped * 100) / 100;
+}
+
+export function clampTerminalMinimumContrastRatio(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return TERMINAL_CONTRAST_DEFAULT;
+  const clamped = Math.max(TERMINAL_CONTRAST_MIN, Math.min(TERMINAL_CONTRAST_MAX, value));
+  return Math.round(clamped * 10) / 10;
 }
 
 /**

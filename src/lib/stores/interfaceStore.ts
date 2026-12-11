@@ -2,11 +2,23 @@ import { writable } from "svelte/store";
 import { createDeferredWrite, flushOnPageHide } from "../async/deferredWrite";
 import {
   clampTerminalFontSize,
+  clampTerminalLineHeight,
+  clampTerminalMinimumContrastRatio,
   clampTerminalScrollback,
+  isTerminalAnsiPreset,
+  isTerminalCursorStyle,
   TERMINAL_AGENT_SCROLLBACK_DEFAULT,
+  TERMINAL_ANSI_PRESET_DEFAULT,
+  TERMINAL_CONTRAST_DEFAULT,
+  TERMINAL_CURSOR_BLINK_DEFAULT,
+  TERMINAL_CURSOR_STYLE_DEFAULT,
   TERMINAL_FONT_DEFAULT,
+  TERMINAL_LINE_HEIGHT_DEFAULT,
   TERMINAL_SCROLLBACK_DEFAULT,
+  type TerminalAnsiPreset,
+  type TerminalCursorStyle,
 } from "../terminal/viewControls";
+import { normalizeFamily } from "../ui/appearance/fonts";
 import { SESSION_TYPES, type SessionKind } from "../terminal/tabs";
 import { setSignalledAsksForReader } from "../terminal/sessionActivity";
 import {
@@ -362,6 +374,18 @@ export interface InterfacePrefs extends AppearancePrefs {
   /** Commit details pane height in CSS pixels, clamped on read; the user drags to resize. */
   commitPaneHeight: number;
   terminalFontSize: number;
+  /** Optional terminal-specific font family name, or `""` to inherit the global code font. */
+  terminalFontFamily: string;
+  /** Terminal line height multiplier (1.0–2.0), clamped on read and write. */
+  terminalLineHeight: number;
+  /** xterm minimumContrastRatio (1–21; 1 disables contrast boosting), clamped on read and write. */
+  terminalMinimumContrastRatio: number;
+  /** Active cursor shape inside embedded terminals. */
+  terminalCursorStyle: TerminalCursorStyle;
+  /** Whether the terminal cursor blinks. */
+  terminalCursorBlink: boolean;
+  /** Optional 16-color ANSI palette override ("theme" preserves active theme/preset ANSI). */
+  terminalAnsiPreset: TerminalAnsiPreset;
   /**
    * Rows of history a shell terminal keeps, and the (smaller) amount an agent
    * CLI or task-run terminal keeps. xterm allocates `cols * 12` bytes per row
@@ -721,6 +745,12 @@ const DEFAULTS: InterfacePrefs = {
   terminalDockHeight: TERMINAL_DOCK_DEFAULT_HEIGHT,
   commitPaneHeight: COMMIT_PANE_BOUNDS.fallback,
   terminalFontSize: TERMINAL_FONT_DEFAULT,
+  terminalFontFamily: "",
+  terminalLineHeight: TERMINAL_LINE_HEIGHT_DEFAULT,
+  terminalMinimumContrastRatio: TERMINAL_CONTRAST_DEFAULT,
+  terminalCursorStyle: TERMINAL_CURSOR_STYLE_DEFAULT,
+  terminalCursorBlink: TERMINAL_CURSOR_BLINK_DEFAULT,
+  terminalAnsiPreset: TERMINAL_ANSI_PRESET_DEFAULT,
   terminalScrollback: TERMINAL_SCROLLBACK_DEFAULT,
   terminalAgentScrollback: TERMINAL_AGENT_SCROLLBACK_DEFAULT,
   terminalScreenReader: false,
@@ -986,6 +1016,16 @@ function readPrefs(): InterfacePrefs {
       taskQuickAddAssist: bool(parsed.taskQuickAddAssist, DEFAULTS.taskQuickAddAssist),
       taskHandoff: sanitizeHandoff(parsed.taskHandoff),
       terminalFontSize: typeof parsed.terminalFontSize === "number" ? clampTerminalFontSize(parsed.terminalFontSize) : TERMINAL_FONT_DEFAULT,
+      terminalFontFamily: normalizeFamily(parsed.terminalFontFamily) ?? "",
+      terminalLineHeight: clampTerminalLineHeight(parsed.terminalLineHeight),
+      terminalMinimumContrastRatio: clampTerminalMinimumContrastRatio(parsed.terminalMinimumContrastRatio),
+      terminalCursorStyle: isTerminalCursorStyle(parsed.terminalCursorStyle)
+        ? parsed.terminalCursorStyle
+        : TERMINAL_CURSOR_STYLE_DEFAULT,
+      terminalCursorBlink: bool(parsed.terminalCursorBlink, TERMINAL_CURSOR_BLINK_DEFAULT),
+      terminalAnsiPreset: isTerminalAnsiPreset(parsed.terminalAnsiPreset)
+        ? parsed.terminalAnsiPreset
+        : TERMINAL_ANSI_PRESET_DEFAULT,
       terminalScrollback: clampTerminalScrollback(parsed.terminalScrollback, TERMINAL_SCROLLBACK_DEFAULT),
       terminalAgentScrollback: clampTerminalScrollback(
         parsed.terminalAgentScrollback,
@@ -1378,6 +1418,19 @@ function createInterfaceStore() {
         taskHandoff: defaultHandoff(),
       }),
     setTerminalFontSize: (size: number) => patch({ terminalFontSize: clampTerminalFontSize(size) }),
+    setTerminalFontFamily: (family: string) => {
+      const normalized = normalizeFamily(family);
+      if (normalized !== null) patch({ terminalFontFamily: normalized });
+    },
+    setTerminalLineHeight: (height: number) =>
+      patch({ terminalLineHeight: clampTerminalLineHeight(height) }),
+    setTerminalMinimumContrastRatio: (ratio: number) =>
+      patch({ terminalMinimumContrastRatio: clampTerminalMinimumContrastRatio(ratio) }),
+    setTerminalCursorStyle: (style: TerminalCursorStyle) =>
+      patch({ terminalCursorStyle: isTerminalCursorStyle(style) ? style : TERMINAL_CURSOR_STYLE_DEFAULT }),
+    setTerminalCursorBlink: (blink: boolean) => patch({ terminalCursorBlink: blink }),
+    setTerminalAnsiPreset: (preset: TerminalAnsiPreset) =>
+      patch({ terminalAnsiPreset: isTerminalAnsiPreset(preset) ? preset : TERMINAL_ANSI_PRESET_DEFAULT }),
     setTerminalScrollback: (rows: number) =>
       patch({ terminalScrollback: clampTerminalScrollback(rows, TERMINAL_SCROLLBACK_DEFAULT) }),
     setTerminalAgentScrollback: (rows: number) =>

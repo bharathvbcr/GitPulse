@@ -1137,23 +1137,23 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     --c-syntax-variable: oklch(0.8 0.1 280);
     --c-syntax-punctuation: oklch(0.76 0.03 265);
 
-    /* Terminal ANSI defaults (overridden by `.waylode-theme.json` / mod themes). */
-    --gp-ansi-black: rgb(var(--c-surface));
-    --gp-ansi-red: rgb(var(--c-danger));
-    --gp-ansi-green: rgb(var(--c-ok));
-    --gp-ansi-yellow: rgb(var(--c-warn));
-    --gp-ansi-blue: rgb(var(--c-info));
-    --gp-ansi-magenta: var(--c-syntax-keyword);
-    --gp-ansi-cyan: var(--c-syntax-type);
-    --gp-ansi-white: rgb(var(--c-text));
-    --gp-ansi-bright-black: rgb(var(--c-text-muted));
-    --gp-ansi-bright-red: rgb(var(--c-danger));
-    --gp-ansi-bright-green: rgb(var(--c-ok));
-    --gp-ansi-bright-yellow: rgb(var(--c-warn));
-    --gp-ansi-bright-blue: rgb(var(--c-info));
-    --gp-ansi-bright-magenta: var(--c-syntax-keyword);
-    --gp-ansi-bright-cyan: var(--c-syntax-type);
-    --gp-ansi-bright-white: rgb(var(--c-text));
+    /* Terminal ANSI defaults (overridden by `.waylode-theme.json` / mod themes / presets). */
+    --gp-ansi-black: #1e293b;
+    --gp-ansi-red: #f06a6a;
+    --gp-ansi-green: #38c98a;
+    --gp-ansi-yellow: #eab338;
+    --gp-ansi-blue: #5ca4f6;
+    --gp-ansi-magenta: #c084fc;
+    --gp-ansi-cyan: #2ec4d6;
+    --gp-ansi-white: #d6def0;
+    --gp-ansi-bright-black: #8292ad;
+    --gp-ansi-bright-red: #ff9494;
+    --gp-ansi-bright-green: #6ee7b7;
+    --gp-ansi-bright-yellow: #fde067;
+    --gp-ansi-bright-blue: #93c5fd;
+    --gp-ansi-bright-magenta: #e0b3ff;
+    --gp-ansi-bright-cyan: #72e7f5;
+    --gp-ansi-bright-white: #f8fafc;
 
     /* Elevation. Soft, layered, low-contrast — bubbles, not boxes. */
     /* The drop alone, for a surface whose top edge joins another (the view
@@ -1226,23 +1226,23 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     --c-syntax-variable: oklch(0.475 0.15 280);
     --c-syntax-punctuation: oklch(0.45 0.03 265);
 
-    /* Terminal ANSI defaults (overridden by `.waylode-theme.json` / mod themes). */
-    --gp-ansi-black: rgb(var(--c-surface));
-    --gp-ansi-red: rgb(var(--c-danger));
-    --gp-ansi-green: rgb(var(--c-ok));
-    --gp-ansi-yellow: rgb(var(--c-warn));
-    --gp-ansi-blue: rgb(var(--c-info));
-    --gp-ansi-magenta: var(--c-syntax-keyword);
-    --gp-ansi-cyan: var(--c-syntax-type);
-    --gp-ansi-white: rgb(var(--c-text));
-    --gp-ansi-bright-black: rgb(var(--c-text-muted));
-    --gp-ansi-bright-red: rgb(var(--c-danger));
-    --gp-ansi-bright-green: rgb(var(--c-ok));
-    --gp-ansi-bright-yellow: rgb(var(--c-warn));
-    --gp-ansi-bright-blue: rgb(var(--c-info));
-    --gp-ansi-bright-magenta: var(--c-syntax-keyword);
-    --gp-ansi-bright-cyan: var(--c-syntax-type);
-    --gp-ansi-bright-white: rgb(var(--c-text));
+    /* Terminal ANSI defaults (overridden by `.waylode-theme.json` / mod themes / presets). */
+    --gp-ansi-black: #1e2438;
+    --gp-ansi-red: #9f222d;
+    --gp-ansi-green: #086834;
+    --gp-ansi-yellow: #7c5100;
+    --gp-ansi-blue: #164fa0;
+    --gp-ansi-magenta: #6b2ec4;
+    --gp-ansi-cyan: #0b6175;
+    --gp-ansi-white: #525d77;
+    --gp-ansi-bright-black: #5e6884;
+    --gp-ansi-bright-red: #c42836;
+    --gp-ansi-bright-green: #0b7e40;
+    --gp-ansi-bright-yellow: #966000;
+    --gp-ansi-bright-blue: #2364c4;
+    --gp-ansi-bright-magenta: #8338ec;
+    --gp-ansi-bright-cyan: #0e768a;
+    --gp-ansi-bright-white: #36405c;
 
     --shadow-card-drop: 0 1px 2px rgb(38 46 76 / 0.06), 0 12px 32px -20px rgb(38 46 76 / 0.25);
     --shadow-card: inset 0 1px 0 rgb(255 255 255 / 0.8), var(--shadow-card-drop);

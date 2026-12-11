@@ -6,8 +6,34 @@ import { APPEARANCE_DEFAULTS, planAppearance, type AppearancePrefs } from "./app
 import { isBackdropId } from "./backdrops";
 import { derivedPalette, measureFloor, shippedPalette, worstContrast } from "./materialModel";
 import { THEME_PRESETS, presetById, presetPatch, sameTheme, themeSelectionPatch } from "./presets";
-import { validateTheme } from "./themeSchema";
+import { ANSI_COLOR_KEYS, validateTheme, type AnsiColorKey } from "./themeSchema";
 import { parseHex } from "../color/oklch";
+
+const ANSI_PAIRS: readonly (readonly [AnsiColorKey, AnsiColorKey])[] = [
+  ["black", "brightBlack"],
+  ["red", "brightRed"],
+  ["green", "brightGreen"],
+  ["yellow", "brightYellow"],
+  ["blue", "brightBlue"],
+  ["magenta", "brightMagenta"],
+  ["cyan", "brightCyan"],
+  ["white", "brightWhite"],
+];
+
+const CHROMATIC_ANSI_KEYS: readonly AnsiColorKey[] = [
+  "red",
+  "green",
+  "yellow",
+  "blue",
+  "magenta",
+  "cyan",
+  "brightRed",
+  "brightGreen",
+  "brightYellow",
+  "brightBlue",
+  "brightMagenta",
+  "brightCyan",
+];
 
 /**
  * Every built-in preset, checked the way an imported theme is: it validates,
@@ -117,6 +143,57 @@ describe.each(THEME_PRESETS.map((preset) => [preset.id, preset] as const))("pres
       expect(worstContrast(preset.theme.appearance, intensity, ink, palette).ratio).toBeGreaterThanOrEqual(TEXT_MIN);
     }
     expect(measureFloor(preset.theme.appearance, palette).floor).toBe(plan.materialFloor);
+  });
+
+  it("declares a complete 16-color ANSI table with distinct bright hues and readable contrast", () => {
+    const ansi = preset.theme.ansi;
+    expect(ansi, `${preset.id} is missing theme.ansi`).toBeDefined();
+    if (!ansi) return;
+
+    for (const key of ANSI_COLOR_KEYS) {
+      expect(ansi[key], `${preset.id} missing ansi.${key}`).toMatch(/^#[0-9a-f]{6}$/);
+    }
+
+    for (const [normal, bright] of ANSI_PAIRS) {
+      expect(ansi[bright], `${preset.id} ansi.${bright} duplicates ansi.${normal}`).not.toBe(ansi[normal]);
+    }
+
+    const result = deriveTokens(
+      {
+        base: preset.theme.colors.base,
+        accent: preset.theme.colors.accent,
+        contrast: preset.theme.colors.contrast ?? SHIPPED_CONTRAST,
+      },
+      preset.theme.appearance,
+    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const bg = result.tokens["--c-bg"].split(" ").map(Number) as [number, number, number];
+
+    for (const key of CHROMATIC_ANSI_KEYS) {
+      const rgb = parseHex(ansi[key]!);
+      expect(rgb, `${preset.id} ansi.${key}`).not.toBeNull();
+      expect(contrastRatio(rgb!, bg), `${preset.id} ansi.${key} (${ansi[key]}) contrast`).toBeGreaterThanOrEqual(TEXT_MIN);
+    }
+
+    const brightBlackRgb = parseHex(ansi.brightBlack!)!;
+    expect(
+      contrastRatio(brightBlackRgb, bg),
+      `${preset.id} ansi.brightBlack (${ansi.brightBlack}) contrast`,
+    ).toBeGreaterThanOrEqual(3.0);
+
+    const foregroundNeutrals: readonly AnsiColorKey[] =
+      preset.theme.appearance === "dark" ? ["white", "brightWhite"] : ["black", "white", "brightWhite"];
+    for (const key of foregroundNeutrals) {
+      const rgb = parseHex(ansi[key]!)!;
+      expect(contrastRatio(rgb, bg), `${preset.id} ansi.${key} (${ansi[key]}) contrast`).toBeGreaterThanOrEqual(TEXT_MIN);
+    }
+
+    const plan = planAppearance(applied(preset.id), { theme: preset.theme.appearance, nativeMaterial: true });
+    for (const key of ANSI_COLOR_KEYS) {
+      const varName = `--gp-ansi-${key.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)}`;
+      expect(plan.vars[varName], `${preset.id} plan missing ${varName}`).toBe(ansi[key]);
+    }
   });
 });
 
