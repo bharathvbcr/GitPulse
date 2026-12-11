@@ -883,6 +883,48 @@
           check("a typed release message survives a tag edit, even one starting with Release", () =>
             $('input[aria-label="Release message"]', releases())?.value === "Release notes: login hotfix");
 
+          // ---- Bounded multi-page PR preview & rate-guard notice ----------------------------
+          const F = "/fixture/zeta-large";
+          BRANCH[F] = "main";
+          TRACKING[F] = { upstream: "origin/main", ahead_count: 0, behind_count: 0 };
+          contexts[F] = {
+            available: true, cli_present: true, host: "github.com", owner: "acme", repo: "zeta", html_url: "https://github.com/acme/zeta",
+            pull_requests: Array.from({ length: 500 }, (_, i) => pr(500 - i, {
+              title: i === 0 ? "feat(forge): bounded multi-page PR pagination" : `PR ${500 - i}`,
+              ci_status: i % 7 === 0 ? "failure" : "success",
+              is_draft: i % 11 === 0,
+              first_review_at: i % 3 === 0 ? "" : iso(200),
+            })),
+            prs_truncated: true,
+            prs_total_count: 533,
+            issues: [], issues_truncated: false, issues_error: null,
+            workflow_runs: runsA.slice(0, 4), runs_error: null, runs_truncated: false,
+            releases: [release("v2.4.1", true)], releases_truncated: false, releases_error: null,
+            warnings: [], error: null,
+          };
+          await repoStore.openRepo(F, { activate: true });
+          await until(() => text().includes("feat(forge): bounded multi-page PR pagination"));
+          await settle();
+          const prSection = () => section("Open pull requests");
+          const prToggle = () => $("[data-list-preview-toggle]", prSection());
+          check("large PR backlog renders 50 rows collapsed with 50 of 533 header count", () =>
+            prCards() === 50 && words($("[data-pr-header-count]", prSection())) === "50 of 533");
+          check("large PR backlog shows Show all 500 loaded pull requests toggle and amber rate-guard notice", () =>
+            words(prToggle()) === "Show all 500 loaded pull requests" &&
+            prToggle()?.getAttribute("aria-expanded") === "false" &&
+            words($("[data-pr-truncation-notice]", prSection())).includes("Loaded 500 of 533 open PRs."));
+          prToggle().click();
+          await settle();
+          check("expanding reveals all 500 loaded PRs and changes toggle to Collapse to 50", () =>
+            prCards() === 500 &&
+            words($("[data-pr-header-count]", prSection())) === "500 of 533" &&
+            words(prToggle()) === "Collapse to 50" &&
+            prToggle()?.getAttribute("aria-expanded") === "true");
+          prToggle().click();
+          await settle();
+          check("collapsing returns to 50 rows and 50 of 533", () =>
+            prCards() === 50 && words($("[data-pr-header-count]", prSection())) === "50 of 533");
+
           check("no window.open anywhere", () => windowOpens.length === 0);
           check("every IPC call had a fixture", () => unexpected.length === 0);
           check("no unhandled runtime errors", () => errors.length === 0);

@@ -4,12 +4,16 @@
 //! with `GITLAB_TOKEN` / `GL_TOKEN` environment fallback. Zero proxy/relay coupling.
 
 use super::{
-    forge_http_request, lookup_forge_token, validate_https_api_base, ForgeIssue, ForgeKind,
-    ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgeRepoRef,
+    forge_http_request, forge_rate_provider_key, lookup_forge_token, validate_https_api_base,
+    ForgeHttpResponse, ForgeIssue, ForgeKind, ForgeNoteReceipt, ForgePipelineRun,
+    ForgePrPaginationConfig, ForgeProvider, ForgePullRequest, ForgePullRequestPageResult,
+    ForgeRepoRef,
 };
 use crate::ipc_error::CommandError;
+use crate::workbench::rate_governor::RateGovernor;
 use http::Method;
 use serde::Deserialize;
+use std::time::Instant;
 use url::Url;
 
 pub const GITLAB_KEYCHAIN_SERVICE: &str = "com.gitpulse.desktop.forge.gitlab";
@@ -52,7 +56,11 @@ impl GitLabProvider {
         lookup_forge_token(GITLAB_KEYCHAIN_SERVICE, host, GITLAB_TOKEN_ENVS)
     }
 
-    fn get_json(&self, repo: &ForgeRepoRef, suffix: &str) -> Result<Vec<u8>, CommandError> {
+    fn get_response(
+        &self,
+        repo: &ForgeRepoRef,
+        suffix: &str,
+    ) -> Result<ForgeHttpResponse, CommandError> {
         let url = Self::project_endpoint(repo, suffix)?;
         let token = Self::auth_token(&repo.host);
         let mut headers = Vec::new();
@@ -66,14 +74,135 @@ impl GitLabProvider {
                 repo.host, resp.status
             )));
         }
+        if resp.status == 429 {
+            return Err(CommandError::from(format!(
+                "GitLab API rate limit exceeded (HTTP 429) for {}",
+                repo.full_path
+            )));
+        }
         if !(200..300).contains(&resp.status) {
             return Err(CommandError::from(format!(
                 "GitLab API returned HTTP {} for {}",
                 resp.status, repo.full_path
             )));
         }
-        Ok(resp.body)
+        Ok(resp)
     }
+
+    fn get_json(&self, repo: &ForgeRepoRef, suffix: &str) -> Result<Vec<u8>, CommandError> {
+        Ok(self.get_response(repo, suffix)?.body)
+    }
+
+    /// Fetches open merge requests across pages up to `config` bounds while
+    /// honoring rate-limit headers and shared `RateGovernor` backoffs.
+    pub fn list_pull_requests_with_config(
+        &self,
+        repo: &ForgeRepoRef,
+        config: ForgePrPaginationConfig,
+    ) -> Result<ForgePullRequestPageResult, CommandError> {
+        let base_url = Self::project_endpoint(repo, "merge_requests")?;
+        let provider_key = forge_rate_provider_key(&base_url);
+        collect_gitlab_pr_pages(
+            |page, per_page| {
+                self.get_response(
+                    repo,
+                    &format!("merge_requests?state=opened&per_page={per_page}&page={page}"),
+                )
+            },
+            RateGovernor::shared(),
+            &provider_key,
+            config,
+        )
+    }
+}
+
+/// Drains GitLab open merge-request pages up to `config` ceilings, stopping
+/// early on low `RateLimit-Remaining`, active 429 backoff, or elapsed-time cap.
+pub(crate) fn collect_gitlab_pr_pages<F>(
+    mut fetch_page: F,
+    governor: &RateGovernor,
+    provider_key: &str,
+    config: ForgePrPaginationConfig,
+) -> Result<ForgePullRequestPageResult, CommandError>
+where
+    F: FnMut(u32, usize) -> Result<ForgeHttpResponse, CommandError>,
+{
+    let started = Instant::now();
+    let page_size = config.page_size.max(1);
+    let max_pages = config.max_pages.max(1);
+    let max_items = config.max_items.max(1);
+
+    let mut page: u32 = 1;
+    let mut pages_fetched: usize = 0;
+    let mut pull_requests: Vec<ForgePullRequest> = Vec::new();
+    let mut total_count: Option<u64> = None;
+    let mut truncated = false;
+
+    loop {
+        if pages_fetched > 0 {
+            if pages_fetched >= max_pages
+                || pull_requests.len() >= max_items
+                || started.elapsed() >= config.max_elapsed
+                || governor.backoff_remaining(provider_key).is_some()
+            {
+                truncated = true;
+                break;
+            }
+        }
+
+        let resp = match fetch_page(page, page_size) {
+            Ok(resp) => resp,
+            Err(err) if pages_fetched == 0 => return Err(err),
+            Err(_) => {
+                truncated = true;
+                break;
+            }
+        };
+        pages_fetched += 1;
+
+        if let Some(total) = resp.headers.total {
+            total_count = Some(total);
+        }
+
+        let mut page_prs = parse_gitlab_mrs(&resp.body)?;
+        let remaining_cap = max_items.saturating_sub(pull_requests.len());
+        if page_prs.len() > remaining_cap {
+            page_prs.truncate(remaining_cap);
+            pull_requests.extend(page_prs);
+            truncated = true;
+            break;
+        }
+        pull_requests.extend(page_prs);
+
+        let Some(next_page) = resp.headers.next_page else {
+            if total_count.is_some_and(|total| (pull_requests.len() as u64) < total) {
+                truncated = true;
+            }
+            break;
+        };
+
+        if next_page <= page {
+            break;
+        }
+
+        if pages_fetched >= max_pages
+            || pull_requests.len() >= max_items
+            || started.elapsed() >= config.max_elapsed
+            || resp.headers.is_rate_limit_low(config.rate_limit_floor)
+            || governor.backoff_remaining(provider_key).is_some()
+        {
+            truncated = true;
+            break;
+        }
+
+        page = next_page;
+    }
+
+    Ok(ForgePullRequestPageResult {
+        pull_requests,
+        truncated,
+        total_count,
+    })
 }
 
 impl ForgeProvider for GitLabProvider {
@@ -84,9 +213,8 @@ impl ForgeProvider for GitLabProvider {
     fn list_pull_requests(
         &self,
         repo: &ForgeRepoRef,
-    ) -> Result<Vec<ForgePullRequest>, CommandError> {
-        let body = self.get_json(repo, "merge_requests?state=opened&per_page=30")?;
-        parse_gitlab_mrs(&body)
+    ) -> Result<ForgePullRequestPageResult, CommandError> {
+        self.list_pull_requests_with_config(repo, ForgePrPaginationConfig::default())
     }
 
     fn list_pipelines(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgePipelineRun>, CommandError> {
@@ -381,5 +509,153 @@ mod tests {
         let note = parse_gitlab_note(br#"{"id": 555, "body": "LGTM"}"#).unwrap();
         assert_eq!(note.id, "555");
         assert_eq!(note.body, "LGTM");
+    }
+
+    fn make_gitlab_page_body(start_iid: u64, count: usize) -> Vec<u8> {
+        let items: Vec<serde_json::Value> = (0..count)
+            .map(|i| {
+                let iid = start_iid + i as u64;
+                serde_json::json!({
+                    "iid": iid,
+                    "title": format!("MR #{iid}"),
+                    "state": "opened",
+                    "source_branch": format!("feat/{iid}"),
+                    "target_branch": "main",
+                    "web_url": format!("https://gitlab.com/acme/app/-/merge_requests/{iid}"),
+                    "draft": false,
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "updated_at": "2026-01-02T00:00:00Z",
+                    "author": {"username": "ada"},
+                    "detailed_merge_status": "mergeable"
+                })
+            })
+            .collect();
+        serde_json::to_vec(&items).unwrap()
+    }
+
+    #[test]
+    fn drains_multiple_gitlab_pages_and_reports_exact_total_without_truncation() {
+        let gov = RateGovernor::default();
+        let mut requested_pages = Vec::new();
+        let result = collect_gitlab_pr_pages(
+            |page, per_page| {
+                assert_eq!(per_page, 50);
+                requested_pages.push(page);
+                let next_page = (page < 6).then_some(page + 1);
+                Ok(ForgeHttpResponse {
+                    status: 200,
+                    body: make_gitlab_page_body(u64::from((page - 1) * 50) + 1, 50),
+                    headers: super::super::ForgeResponseHeaders {
+                        next_page,
+                        total: Some(300),
+                        rate_limit_remaining: Some(1500),
+                        rate_limit_reset: None,
+                        retry_after_secs: None,
+                    },
+                })
+            },
+            &gov,
+            "forge:gitlab",
+            ForgePrPaginationConfig::default(),
+        )
+        .unwrap();
+
+        assert_eq!(requested_pages, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(result.pull_requests.len(), 300);
+        assert!(!result.truncated);
+        assert_eq!(result.total_count, Some(300));
+    }
+
+    #[test]
+    fn stops_gitlab_pagination_at_500_pr_ceiling_and_sets_truncated_with_total() {
+        let gov = RateGovernor::default();
+        let mut calls = 0usize;
+        let result = collect_gitlab_pr_pages(
+            |page, _per_page| {
+                calls += 1;
+                Ok(ForgeHttpResponse {
+                    status: 200,
+                    body: make_gitlab_page_body(u64::from((page - 1) * 50) + 1, 50),
+                    headers: super::super::ForgeResponseHeaders {
+                        next_page: Some(page + 1),
+                        total: Some(533),
+                        rate_limit_remaining: Some(1500),
+                        rate_limit_reset: None,
+                        retry_after_secs: None,
+                    },
+                })
+            },
+            &gov,
+            "forge:gitlab",
+            ForgePrPaginationConfig::default(),
+        )
+        .unwrap();
+
+        assert_eq!(calls, 10);
+        assert_eq!(result.pull_requests.len(), 500);
+        assert!(result.truncated);
+        assert_eq!(result.total_count, Some(533));
+    }
+
+    #[test]
+    fn halts_gitlab_pagination_early_when_rate_limit_remaining_is_low() {
+        let gov = RateGovernor::default();
+        let mut calls = 0usize;
+        let result = collect_gitlab_pr_pages(
+            |page, _per_page| {
+                calls += 1;
+                Ok(ForgeHttpResponse {
+                    status: 200,
+                    body: make_gitlab_page_body(u64::from((page - 1) * 50) + 1, 50),
+                    headers: super::super::ForgeResponseHeaders {
+                        next_page: Some(page + 1),
+                        total: Some(250),
+                        rate_limit_remaining: Some(5),
+                        rate_limit_reset: Some(1_700_000_000),
+                        retry_after_secs: None,
+                    },
+                })
+            },
+            &gov,
+            "forge:gitlab",
+            ForgePrPaginationConfig::default(),
+        )
+        .unwrap();
+
+        assert_eq!(calls, 1);
+        assert_eq!(result.pull_requests.len(), 50);
+        assert!(result.truncated);
+        assert_eq!(result.total_count, Some(250));
+    }
+
+    #[test]
+    fn halts_gitlab_pagination_early_when_rate_governor_backoff_is_active() {
+        let gov = RateGovernor::default();
+        gov.record_rate_limit("forge:gitlab", Some(std::time::Duration::from_secs(30)));
+        let mut calls = 0usize;
+        let result = collect_gitlab_pr_pages(
+            |page, _per_page| {
+                calls += 1;
+                Ok(ForgeHttpResponse {
+                    status: 200,
+                    body: make_gitlab_page_body(u64::from((page - 1) * 50) + 1, 50),
+                    headers: super::super::ForgeResponseHeaders {
+                        next_page: Some(page + 1),
+                        total: Some(200),
+                        rate_limit_remaining: Some(500),
+                        rate_limit_reset: None,
+                        retry_after_secs: None,
+                    },
+                })
+            },
+            &gov,
+            "forge:gitlab",
+            ForgePrPaginationConfig::default(),
+        )
+        .unwrap();
+
+        assert_eq!(calls, 1);
+        assert_eq!(result.pull_requests.len(), 50);
+        assert!(result.truncated);
     }
 }

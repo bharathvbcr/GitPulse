@@ -14,7 +14,8 @@ use crate::github::{
     is_github_host, outcome, GitHubContext, IssueInfo, PullRequestInfo, WorkflowRunInfo,
 };
 use crate::ipc_error::CommandError;
-use http::{header, HeaderValue, Method};
+use crate::workbench::rate_governor::RateGovernor;
+use http::{header, HeaderMap, HeaderValue, Method};
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
@@ -28,6 +29,54 @@ pub(crate) const FORGE_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const FORGE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_TOKEN_LEN: usize = 512;
 const MAX_COMPONENT_LEN: usize = 128;
+
+/// Individual page size kept at 50 items so each response stays safely under
+/// [`MAX_FORGE_RESPONSE_BYTES`] (512 KiB).
+pub(crate) const FORGE_PR_PAGE_SIZE: usize = 50;
+/// Default page ceiling per context fetch (10 pages × 50 items = 500 PRs).
+pub(crate) const FORGE_PR_DEFAULT_MAX_PAGES: usize = 10;
+/// Default item ceiling per context fetch.
+pub(crate) const FORGE_PR_DEFAULT_MAX_ITEMS: usize = 500;
+/// Wall-clock ceiling for multi-page PR draining so a slow forge never stalls
+/// context loads indefinitely.
+pub(crate) const FORGE_PR_MAX_ELAPSED: Duration = Duration::from_secs(20);
+/// Remaining API quota threshold below which multi-page loops stop early to
+/// preserve headroom for interactive actions.
+pub(crate) const FORGE_RATE_LIMIT_SAFETY_FLOOR: u64 = 10;
+/// Maximum wait for a shared [`RateGovernor`] concurrency permit before failing
+/// fast so concurrent refreshes do not pile up indefinitely.
+pub(crate) const FORGE_GOVERNOR_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Bounded pagination & rate-budget configuration shared across GitHub, GitLab,
+/// and Bitbucket open pull-request listings.
+#[derive(Debug, Clone, Copy)]
+pub struct ForgePrPaginationConfig {
+    pub page_size: usize,
+    pub max_pages: usize,
+    pub max_items: usize,
+    pub max_elapsed: Duration,
+    pub rate_limit_floor: u64,
+}
+
+impl Default for ForgePrPaginationConfig {
+    fn default() -> Self {
+        Self {
+            page_size: FORGE_PR_PAGE_SIZE,
+            max_pages: FORGE_PR_DEFAULT_MAX_PAGES,
+            max_items: FORGE_PR_DEFAULT_MAX_ITEMS,
+            max_elapsed: FORGE_PR_MAX_ELAPSED,
+            rate_limit_floor: FORGE_RATE_LIMIT_SAFETY_FLOOR,
+        }
+    }
+}
+
+/// Result of a bounded multi-page pull-request fetch from a forge provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForgePullRequestPageResult {
+    pub pull_requests: Vec<ForgePullRequest>,
+    pub truncated: bool,
+    pub total_count: Option<u64>,
+}
 
 /// Supported Git hosting forges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -197,7 +246,7 @@ pub trait ForgeProvider: Send + Sync {
     fn list_pull_requests(
         &self,
         repo: &ForgeRepoRef,
-    ) -> Result<Vec<ForgePullRequest>, CommandError>;
+    ) -> Result<ForgePullRequestPageResult, CommandError>;
     fn list_pipelines(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgePipelineRun>, CommandError>;
     fn list_issues(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgeIssue>, CommandError>;
     fn post_note(
@@ -395,6 +444,7 @@ pub fn load_non_github_forge_context(repo: &ForgeRepoRef) -> GitHubContext {
                 html_url: repo.html_url(),
                 pull_requests: Vec::new(),
                 prs_truncated: false,
+                prs_total_count: None,
                 prs_error: None,
                 issues: Vec::new(),
                 issues_truncated: false,
@@ -412,14 +462,23 @@ pub fn load_non_github_forge_context(repo: &ForgeRepoRef) -> GitHubContext {
     };
 
     let mut warnings = Vec::new();
-    let (pull_requests, prs_error) = match provider.list_pull_requests(repo) {
-        Ok(prs) => (prs.into_iter().map(PullRequestInfo::from).collect(), None),
-        Err(err) => {
-            let msg = err.into_message();
-            warnings.push(format!("{} pull requests: {msg}", repo.kind.label()));
-            (Vec::new(), Some(msg))
-        }
-    };
+    let (pull_requests, prs_truncated, prs_total_count, prs_error) =
+        match provider.list_pull_requests(repo) {
+            Ok(page) => (
+                page.pull_requests
+                    .into_iter()
+                    .map(PullRequestInfo::from)
+                    .collect(),
+                page.truncated,
+                page.total_count,
+                None,
+            ),
+            Err(err) => {
+                let msg = err.into_message();
+                warnings.push(format!("{} pull requests: {msg}", repo.kind.label()));
+                (Vec::new(), false, None, Some(msg))
+            }
+        };
     let (issues, issues_error) = match provider.list_issues(repo) {
         Ok(list) => (list.into_iter().map(IssueInfo::from).collect(), None),
         Err(err) => {
@@ -452,7 +511,8 @@ pub fn load_non_github_forge_context(repo: &ForgeRepoRef) -> GitHubContext {
         repo: repo.name.clone(),
         html_url: repo.html_url(),
         pull_requests,
-        prs_truncated: false,
+        prs_truncated,
+        prs_total_count,
         prs_error,
         issues,
         issues_truncated: false,
@@ -596,12 +656,77 @@ pub(crate) fn lookup_forge_token(
     None
 }
 
+/// Pagination and rate-limit response headers extracted from a forge HTTP reply.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ForgeResponseHeaders {
+    pub next_page: Option<u32>,
+    pub total: Option<u64>,
+    pub rate_limit_remaining: Option<u64>,
+    pub rate_limit_reset: Option<u64>,
+    pub retry_after_secs: Option<u64>,
+}
+
+impl ForgeResponseHeaders {
+    pub(crate) fn from_header_map(headers: &HeaderMap) -> Self {
+        let parse_u64 = |name: &str| -> Option<u64> {
+            headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|s| s.parse::<u64>().ok())
+        };
+        let next_page = headers
+            .get("x-next-page")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|&p| p > 0);
+        let total = parse_u64("x-total");
+        let rate_limit_remaining =
+            parse_u64("ratelimit-remaining").or_else(|| parse_u64("x-ratelimit-remaining"));
+        let rate_limit_reset =
+            parse_u64("ratelimit-reset").or_else(|| parse_u64("x-ratelimit-reset"));
+        let retry_after_secs = parse_u64("retry-after");
+
+        Self {
+            next_page,
+            total,
+            rate_limit_remaining,
+            rate_limit_reset,
+            retry_after_secs,
+        }
+    }
+
+    /// True when the forge reported a remaining quota strictly below `floor`.
+    pub(crate) fn is_rate_limit_low(&self, floor: u64) -> bool {
+        self.rate_limit_remaining.is_some_and(|rem| rem < floor)
+    }
+}
+
+/// Maps a forge API URL to a canonical [`RateGovernor`] provider key so
+/// concurrent refreshes share concurrency caps and 429 backoffs per forge host.
+pub(crate) fn forge_rate_provider_key(url: &Url) -> String {
+    let host = url.host_str().unwrap_or("unknown").to_ascii_lowercase();
+    if host == "api.bitbucket.org" || host.ends_with(".bitbucket.org") || host == "bitbucket.org" {
+        "forge:bitbucket".to_string()
+    } else if host == "gitlab.com" || host.ends_with(".gitlab.com") || host.starts_with("gitlab.") {
+        "forge:gitlab".to_string()
+    } else if is_github_host(&host) || host == "api.github.com" {
+        "forge:github".to_string()
+    } else {
+        format!("forge:{host}")
+    }
+}
+
 /// Bounded HTTP request helper reusing `reqwest` with no redirects, no proxy, strict timeouts,
 /// and a hard response-body cap. TLS is the relay's rustls config (ring provider, OS roots,
 /// verification never disabled), so the forge client and the relay share one TLS stack.
 pub(crate) struct ForgeHttpResponse {
     pub status: u16,
     pub body: Vec<u8>,
+    pub headers: ForgeResponseHeaders,
 }
 
 pub(crate) fn forge_http_request(
@@ -610,6 +735,11 @@ pub(crate) fn forge_http_request(
     headers: &[(&str, &str, bool)],
     json_body: Option<&serde_json::Value>,
 ) -> Result<ForgeHttpResponse, CommandError> {
+    let provider_key = forge_rate_provider_key(&url);
+    let _permit = RateGovernor::shared()
+        .acquire_within(&provider_key, FORGE_GOVERNOR_ACQUIRE_TIMEOUT)
+        .map_err(|wait| CommandError::from(format!("Forge rate guard paused request: {wait}")))?;
+
     let client = forge_http_client()?;
 
     let mut req = client
@@ -637,6 +767,7 @@ pub(crate) fn forge_http_request(
             .await
             .map_err(|_| CommandError::from("Forge network request failed or timed out"))?;
         let status = resp.status().as_u16();
+        let resp_headers = ForgeResponseHeaders::from_header_map(resp.headers());
         let mut buf = Vec::new();
         while let Some(chunk) = resp
             .chunk()
@@ -650,10 +781,14 @@ pub(crate) fn forge_http_request(
             }
             buf.extend_from_slice(&chunk);
         }
-        Ok(ForgeHttpResponse { status, body: buf })
+        Ok(ForgeHttpResponse {
+            status,
+            body: buf,
+            headers: resp_headers,
+        })
     };
 
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+    let result = if let Ok(handle) = tokio::runtime::Handle::try_current() {
         tokio::task::block_in_place(|| handle.block_on(run))
     } else {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -661,7 +796,22 @@ pub(crate) fn forge_http_request(
             .build()
             .map_err(|e| CommandError::from(format!("Cannot create async runtime: {e}")))?;
         rt.block_on(run)
+    };
+
+    if let Ok(ref resp) = result {
+        if resp.status == 429
+            || (resp.status == 403 && resp.headers.rate_limit_remaining == Some(0))
+        {
+            RateGovernor::shared().record_rate_limit(
+                &provider_key,
+                resp.headers.retry_after_secs.map(Duration::from_secs),
+            );
+        } else if (200..300).contains(&resp.status) {
+            RateGovernor::shared().record_success(&provider_key);
+        }
     }
+
+    result
 }
 
 /// The forge HTTP client: no redirects, no proxy, bounded timeouts, and the relay's rustls
@@ -764,5 +914,48 @@ origin\thttps://github.com/attacker/fake.git (push)
         assert!(validate_https_api_base("https://localhost/api/v4").is_err());
         assert!(validate_https_api_base("https://[::1]/api/v4").is_err());
         assert!(validate_https_api_base("https://user:pass@gitlab.com/api/v4").is_err());
+    }
+
+    #[test]
+    fn parses_pagination_and_rate_limit_headers() {
+        let mut map = HeaderMap::new();
+        map.insert("X-Next-Page", HeaderValue::from_static("3"));
+        map.insert("X-Total", HeaderValue::from_static("533"));
+        map.insert("RateLimit-Remaining", HeaderValue::from_static("7"));
+        map.insert("RateLimit-Reset", HeaderValue::from_static("1700000123"));
+        map.insert("Retry-After", HeaderValue::from_static("45"));
+
+        let parsed = ForgeResponseHeaders::from_header_map(&map);
+        assert_eq!(parsed.next_page, Some(3));
+        assert_eq!(parsed.total, Some(533));
+        assert_eq!(parsed.rate_limit_remaining, Some(7));
+        assert_eq!(parsed.rate_limit_reset, Some(1_700_000_123));
+        assert_eq!(parsed.retry_after_secs, Some(45));
+        assert!(parsed.is_rate_limit_low(10));
+        assert!(!parsed.is_rate_limit_low(5));
+    }
+
+    #[test]
+    fn maps_forge_urls_to_rate_governor_provider_keys() {
+        assert_eq!(
+            forge_rate_provider_key(&Url::parse("https://gitlab.com/api/v4/projects").unwrap()),
+            "forge:gitlab"
+        );
+        assert_eq!(
+            forge_rate_provider_key(
+                &Url::parse("https://api.bitbucket.org/2.0/repositories").unwrap()
+            ),
+            "forge:bitbucket"
+        );
+        assert_eq!(
+            forge_rate_provider_key(&Url::parse("https://api.github.com/graphql").unwrap()),
+            "forge:github"
+        );
+        assert_eq!(
+            forge_rate_provider_key(
+                &Url::parse("https://git.corp.example/api/v4/projects").unwrap()
+            ),
+            "forge:git.corp.example"
+        );
     }
 }

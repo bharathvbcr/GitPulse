@@ -97,6 +97,11 @@
     runsOnBranch,
     type PrFacet,
   } from "../github/remoteFilter";
+  import {
+    PR_PREVIEW_ROWS,
+    prHeaderCount,
+    prTruncationNotice,
+  } from "../github/prPagination";
   import { formatError } from "../ui/formatError";
   import { describeFailure } from "../ui/copy/describeFailure";
   import { reportPanelError } from "../diagnostics/report";
@@ -237,11 +242,14 @@
    */
   let workflowsExpanded = $state(false);
   let runsExpanded = $state(false);
+  /** Reveals all loaded pull requests beyond the 50-row collapsed preview. */
+  let prsExpanded = $state(false);
   /** Collapses the CI:local report without discarding it. */
   let ciReportOpen = $state(true);
 
   const prCounts = $derived(prFacetCounts(ctx?.pull_requests ?? []));
   const visiblePrs = $derived(filterPullRequests(ctx?.pull_requests ?? [], prFacet, prQuery));
+  const previewedPrs = $derived(previewSlice(visiblePrs, prsExpanded, PR_PREVIEW_ROWS));
   const visibleIssues = $derived(filterIssues(ctx?.issues ?? [], issueQuery));
   /**
    * The canonical run list for everything on screen.
@@ -304,6 +312,15 @@
     (ctx?.releases.length ?? 0) > 0 && visibleReleases.length === 0,
   );
   const prFilterOn = $derived(prFacet !== "all" || prQuery.trim() !== "");
+  const prCountLabel = $derived(
+    prHeaderCount(
+      previewedPrs.length,
+      visiblePrs.length,
+      ctx?.pull_requests.length ?? 0,
+      ctx?.prs_total_count,
+      prFilterOn,
+    ),
+  );
 
   /** When the context on screen was fetched; drives the staleness stamp. */
   let fetchedAt = $state<number | null>(null);
@@ -669,6 +686,7 @@
       latestReleaseOnly = true;
       workflowsExpanded = false;
       runsExpanded = false;
+      prsExpanded = false;
       ciReportOpen = true;
       checkingOut.clear();
       ciReport = null;
@@ -1171,13 +1189,15 @@
       <div class="@4xl:col-span-2 space-y-5 min-w-0">
         <section>
           <div class="flex items-center justify-between gap-3 mb-2">
-            <h3 class="gp-label">Open pull requests</h3>
-            <div class="flex items-center gap-2">
-              {#if prFilterOn}
-                <span class="text-meta text-textMuted font-mono">
-                  {visiblePrs.length} of {ctx.pull_requests.length}
+            <div class="flex items-baseline gap-2">
+              <h3 class="gp-label">Open pull requests</h3>
+              {#if prCountLabel}
+                <span class="text-meta text-textMuted font-mono tabular-nums" data-pr-header-count>
+                  {prCountLabel}
                 </span>
               {/if}
+            </div>
+            <div class="flex items-center gap-2">
               <button
                 type="button"
                 class="gp-btn flex items-center gap-1"
@@ -1276,7 +1296,7 @@
               />
             {:else}
               <div class="space-y-2">
-                {#each visiblePrs as pr (pr.number)}
+                {#each previewedPrs as pr (pr.number)}
                   <div class="gp-card p-3.5 transition-colors hover:border-accent/35">
                   <div class="flex items-start justify-between gap-3">
                     <div class="min-w-0">
@@ -1360,9 +1380,19 @@
                   </div>
                 {/each}
               </div>
+              <ListPreviewToggle
+                total={visiblePrs.length}
+                noun={ctx.prs_truncated ? "loaded pull requests" : "pull requests"}
+                previewRows={PR_PREVIEW_ROWS}
+                collapseLabel={`Collapse to ${PR_PREVIEW_ROWS}`}
+                bind:expanded={prsExpanded}
+                class="mt-2"
+              />
             {/if}
             {#if ctx.prs_truncated}
-              <div class="mt-2 text-warn text-meta">Showing {ctx.pull_requests.length} pull requests; more open PRs exist. This is not complete coverage.</div>
+              <div class="gp-notice mt-2" data-tone="warn" role="status" data-pr-truncation-notice>
+                {prTruncationNotice(ctx.pull_requests.length, ctx.prs_total_count)}
+              </div>
             {/if}
           {/if}
         </section>

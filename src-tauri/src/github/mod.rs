@@ -4,6 +4,7 @@ use crate::engine::process::{
     capture_command, classify_tool_probe, run_command_in, CapturedOutput, RunError, ToolProbe,
 };
 use crate::ipc_error::CommandError;
+use crate::workbench::rate_governor::RateGovernor;
 pub mod actions;
 pub mod avatars;
 pub mod ci_watch_playbook;
@@ -144,6 +145,11 @@ pub struct GitHubContext {
     /// True when more open pull requests exist than the display cap kept.
     #[serde(default)]
     pub prs_truncated: bool,
+    /// Total open pull requests reported by the forge, when known (e.g. GitHub
+    /// GraphQL `totalCount`, GitLab `X-Total`, Bitbucket `size`). Absent from
+    /// JSON when unknown so existing consumers see no required shape change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prs_total_count: Option<u64>,
     /// Set when the `gh pr list` listing could not run or be parsed, while the
     /// rest of the context is still usable. An empty `pull_requests` with this
     /// set is "could not check", not "no open pull requests".
@@ -875,15 +881,44 @@ fn bounded_error(message: String) -> String {
     crate::engine::process::byte_tail(message.as_bytes(), MAX_GH_ERROR_BYTES)
 }
 
+const GITHUB_RATE_PROVIDER: &str = "forge:github";
+
+fn record_gh_rate_outcome(governor: &RateGovernor, ok: bool, error_text: &str) {
+    if ok {
+        governor.record_success(GITHUB_RATE_PROVIDER);
+        return;
+    }
+    let http_429 = http_status_from_gh_text(error_text) == Some(429);
+    let signal = RateGovernor::detect_rate_limit_signal(error_text);
+    if http_429 || is_rate_limit_message(error_text) || signal.is_some() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let retry_hint = rate_limit_wait_secs(error_text, now)
+            .map(Duration::from_secs)
+            .or(signal.filter(|d| !d.is_zero()));
+        governor.record_rate_limit(GITHUB_RATE_PROVIDER, retry_hint);
+    }
+}
+
 fn run_gh(
     remote: &GitHubRepoRef,
     leading: &[&str],
     timeout: Duration,
     cwd: Option<&Path>,
 ) -> Result<Vec<u8>, CommandError> {
+    let _permit = RateGovernor::shared()
+        .acquire_within(GITHUB_RATE_PROVIDER, forge::FORGE_GOVERNOR_ACQUIRE_TIMEOUT)
+        .map_err(|wait| CommandError::from(format!("GitHub rate guard paused request: {wait}")))?;
     let args = gh_argv(remote, leading);
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    run_command_in("gh", &refs, timeout, cwd).map_err(|e| e.wrap(|e| bounded_error(e.to_string())))
+    let result = run_command_in("gh", &refs, timeout, cwd)
+        .map_err(|e| e.wrap(|e| bounded_error(e.to_string())));
+    match &result {
+        Ok(_) => record_gh_rate_outcome(RateGovernor::shared(), true, ""),
+        Err(err) => record_gh_rate_outcome(RateGovernor::shared(), false, err.message()),
+    }
+    result
 }
 
 #[derive(Debug, Deserialize)]
@@ -1125,33 +1160,292 @@ fn validate_outbox_idempotency_key(key: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Display cap for the open-PR list. One extra row is fetched so a capped
-/// result is flagged instead of silently looking complete.
+/// Legacy single-page display cap kept for `parse_pr_list` unit tests.
+#[cfg_attr(not(test), allow(dead_code))]
 const PR_DISPLAY_LIMIT: usize = 50;
+
+#[derive(Debug, Clone)]
+struct GitHubPrGraphqlPage {
+    pull_requests: Vec<PullRequestInfo>,
+    total_count: Option<u64>,
+    has_next_page: bool,
+    end_cursor: Option<String>,
+    rate_limit_remaining: Option<u64>,
+}
+
+fn github_open_prs_graphql_query(page_size: usize) -> String {
+    format!(
+        "query($owner: String!, $name: String!, $after: String) {{ \
+          repository(owner: $owner, name: $name) {{ \
+            pullRequests(states: OPEN, first: {page_size}, after: $after, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{ \
+              totalCount \
+              pageInfo {{ hasNextPage endCursor }} \
+              nodes {{ \
+                number \
+                title \
+                state \
+                headRefName \
+                baseRefName \
+                url \
+                isDraft \
+                createdAt \
+                updatedAt \
+                reviewDecision \
+                isCrossRepository \
+                headRepositoryOwner {{ login }} \
+                reviews(first: 20) {{ nodes {{ submittedAt state }} }} \
+                commits(last: 1) {{ \
+                  nodes {{ \
+                    commit {{ \
+                      statusCheckRollup {{ \
+                        contexts(first: 100) {{ \
+                          nodes {{ \
+                            __typename \
+                            ... on CheckRun {{ status conclusion }} \
+                            ... on StatusContext {{ state }} \
+                          }} \
+                        }} \
+                      }} \
+                    }} \
+                  }} \
+                }} \
+              }} \
+            }} \
+          }} \
+          rateLimit {{ remaining resetAt }} \
+        }}"
+    )
+}
+
+fn parse_github_graphql_pr_page(bytes: &[u8]) -> Result<GitHubPrGraphqlPage, String> {
+    let root: Value = serde_json::from_slice(bytes)
+        .map_err(|e| format!("could not parse gh pull-request GraphQL output: {e}"))?;
+    let pr_conn = json_path(&root, &["data", "repository", "pullRequests"])
+        .ok_or_else(|| "gh pull-request GraphQL response missing pullRequests".to_string())?;
+    let total_count = pr_conn.get("totalCount").and_then(Value::as_u64);
+    let has_next_page = json_path(pr_conn, &["pageInfo", "hasNextPage"])
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let end_cursor = json_path(pr_conn, &["pageInfo", "endCursor"])
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let rate_limit_remaining =
+        json_path(&root, &["data", "rateLimit", "remaining"]).and_then(Value::as_u64);
+
+    let nodes = pr_conn
+        .get("nodes")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "gh pull-request GraphQL response missing nodes array".to_string())?;
+
+    let mut pull_requests = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        let Some(number) = node.get("number").and_then(Value::as_u64) else {
+            continue;
+        };
+        let title = sanitize_gh_title(node.get("title").and_then(Value::as_str).unwrap_or(""));
+        let state = node
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("OPEN")
+            .to_string();
+        let head_ref = node
+            .get("headRefName")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let base_ref = node
+            .get("baseRefName")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let url = node
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let is_draft = node
+            .get("isDraft")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let created_at = node
+            .get("createdAt")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let updated_at = node
+            .get("updatedAt")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let review_decision = node
+            .get("reviewDecision")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let is_cross_repository = node
+            .get("isCrossRepository")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let head_owner = json_path(node, &["headRepositoryOwner", "login"])
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+
+        let reviews: Option<Vec<GhReview>> = json_path(node, &["reviews", "nodes"])
+            .and_then(|v| serde_json::from_value(v.clone()).ok());
+        let first_review_at = earliest_review(&reviews);
+
+        let rollup_contexts = json_path(node, &["commits", "nodes"])
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.last())
+            .and_then(|c| json_path(c, &["commit", "statusCheckRollup", "contexts", "nodes"]))
+            .cloned();
+        let ci_status = summarize_checks(&rollup_contexts);
+
+        pull_requests.push(PullRequestInfo {
+            number,
+            title,
+            state,
+            head_ref,
+            base_ref,
+            url,
+            is_draft,
+            ci_status,
+            created_at,
+            updated_at,
+            review_decision,
+            first_review_at,
+            is_cross_repository,
+            head_owner,
+        });
+    }
+
+    Ok(GitHubPrGraphqlPage {
+        pull_requests,
+        total_count,
+        has_next_page,
+        end_cursor,
+        rate_limit_remaining,
+    })
+}
+
+/// Drains GitHub open PR GraphQL pages up to `config` ceilings, stopping early
+/// on low remaining rate-limit quota, active 429 backoff, or elapsed-time cap.
+fn collect_github_pr_pages<F>(
+    mut fetch_page: F,
+    governor: &RateGovernor,
+    provider_key: &str,
+    config: forge::ForgePrPaginationConfig,
+) -> Result<(Vec<PullRequestInfo>, bool, Option<u64>), CommandError>
+where
+    F: FnMut(Option<&str>, usize, Duration) -> Result<GitHubPrGraphqlPage, CommandError>,
+{
+    let started = Instant::now();
+    let page_size = config.page_size.max(1);
+    let max_pages = config.max_pages.max(1);
+    let max_items = config.max_items.max(1);
+
+    let mut cursor: Option<String> = None;
+    let mut pages_fetched: usize = 0;
+    let mut pull_requests: Vec<PullRequestInfo> = Vec::new();
+    let mut total_count: Option<u64> = None;
+    let mut truncated = false;
+
+    loop {
+        if pages_fetched > 0 {
+            if pages_fetched >= max_pages
+                || pull_requests.len() >= max_items
+                || started.elapsed() >= config.max_elapsed
+                || governor.backoff_remaining(provider_key).is_some()
+            {
+                truncated = true;
+                break;
+            }
+        }
+
+        let remaining_budget = config
+            .max_elapsed
+            .saturating_sub(started.elapsed())
+            .max(Duration::from_secs(1));
+        let page = match fetch_page(cursor.as_deref(), page_size, remaining_budget) {
+            Ok(page) => page,
+            Err(err) if pages_fetched == 0 => return Err(err),
+            Err(_) => {
+                truncated = true;
+                break;
+            }
+        };
+        pages_fetched += 1;
+
+        if let Some(total) = page.total_count {
+            total_count = Some(total);
+        }
+
+        let mut page_prs = page.pull_requests;
+        let remaining_cap = max_items.saturating_sub(pull_requests.len());
+        if page_prs.len() > remaining_cap {
+            page_prs.truncate(remaining_cap);
+            pull_requests.extend(page_prs);
+            truncated = true;
+            break;
+        }
+        pull_requests.extend(page_prs);
+
+        if !page.has_next_page {
+            if total_count.is_some_and(|total| (pull_requests.len() as u64) < total) {
+                truncated = true;
+            }
+            break;
+        }
+
+        let Some(next_cursor) = page.end_cursor else {
+            truncated = true;
+            break;
+        };
+
+        let low_quota = page
+            .rate_limit_remaining
+            .is_some_and(|rem| rem < config.rate_limit_floor);
+        if pages_fetched >= max_pages
+            || pull_requests.len() >= max_items
+            || started.elapsed() >= config.max_elapsed
+            || low_quota
+            || governor.backoff_remaining(provider_key).is_some()
+        {
+            truncated = true;
+            break;
+        }
+
+        cursor = Some(next_cursor);
+    }
+
+    Ok((pull_requests, truncated, total_count))
+}
 
 fn list_pull_requests(
     remote: &GitHubRepoRef,
-) -> Result<(Vec<PullRequestInfo>, bool), CommandError> {
-    let fetch_limit = (PR_DISPLAY_LIMIT + 1).to_string();
-    let stdout = run_gh(
-        remote,
-        &[
-            "pr",
-            "list",
-            "--state",
-            "open",
-            "--limit",
-            &fetch_limit,
-            "--json",
-            // Every name here is verified against `gh pr list --json` with no
-            // arguments, which prints the valid set. A field gh does not know
-            // fails the WHOLE listing, not just that column.
-            "number,title,state,headRefName,baseRefName,url,isDraft,statusCheckRollup,createdAt,updatedAt,reviewDecision,reviews,isCrossRepository,headRepositoryOwner",
-        ],
-        Duration::from_secs(45),
-        None,
-    )?;
-    parse_pr_list(&stdout, PR_DISPLAY_LIMIT).map_err(CommandError::from)
+) -> Result<(Vec<PullRequestInfo>, bool, Option<u64>), CommandError> {
+    let config = forge::ForgePrPaginationConfig::default();
+    collect_github_pr_pages(
+        |cursor, page_size, timeout| {
+            let query = github_open_prs_graphql_query(page_size);
+            let mut args = gh_graphql_args(remote, &query);
+            if let Some(after) = cursor {
+                args.push("-f".to_string());
+                args.push(format!("after={after}"));
+            }
+            let output = capture_gh_args(&args, timeout)?;
+            if !output.success {
+                return Err(gh_api_error_message(&output).into());
+            }
+            parse_github_graphql_pr_page(&output.stdout).map_err(CommandError::from)
+        },
+        RateGovernor::shared(),
+        GITHUB_RATE_PROVIDER,
+        config,
+    )
 }
 
 #[derive(Debug, Deserialize)]
@@ -1205,6 +1499,7 @@ fn list_workflow_runs(
     parse_workflow_runs(&stdout, RUN_DISPLAY_LIMIT).map_err(CommandError::from)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn parse_pr_list(
     stdout: &[u8],
     display_limit: usize,
@@ -1749,8 +2044,20 @@ fn capture_gh_graphql(
 }
 
 fn capture_gh_args(args: &[String], timeout: Duration) -> Result<CapturedOutput, CommandError> {
+    let _permit = RateGovernor::shared()
+        .acquire_within(GITHUB_RATE_PROVIDER, forge::FORGE_GOVERNOR_ACQUIRE_TIMEOUT)
+        .map_err(|wait| CommandError::from(format!("GitHub rate guard paused request: {wait}")))?;
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    capture_command("gh", &refs, None, timeout, &[])
+    let result = capture_command("gh", &refs, None, timeout, &[]);
+    if let Ok(ref output) = result {
+        if output.success {
+            record_gh_rate_outcome(RateGovernor::shared(), true, "");
+        } else {
+            let combined = format!("{} {}", output.stderr_text(), output.stdout_text());
+            record_gh_rate_outcome(RateGovernor::shared(), false, &combined);
+        }
+    }
+    result
 }
 
 /// HTTP status printed by `gh` (`gh: HTTP 404`), never the process exit code.
@@ -3181,6 +3488,7 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
                 html_url: String::new(),
                 pull_requests: Vec::new(),
                 prs_truncated: false,
+                prs_total_count: None,
                 prs_error: None,
                 issues: Vec::new(),
                 issues_truncated: false,
@@ -3205,6 +3513,7 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
                 html_url: String::new(),
                 pull_requests: Vec::new(),
                 prs_truncated: false,
+                prs_total_count: None,
                 prs_error: None,
                 issues: Vec::new(),
                 issues_truncated: false,
@@ -3231,6 +3540,7 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
             html_url: remote.html_url(),
             pull_requests: Vec::new(),
             prs_truncated: false,
+            prs_total_count: None,
             prs_error: None,
             issues: Vec::new(),
             issues_truncated: false,
@@ -3289,6 +3599,7 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
 }
 
 type ListingOutcome<T> = Result<(Vec<T>, bool), CommandError>;
+type PrListingOutcome = Result<(Vec<PullRequestInfo>, bool, Option<u64>), CommandError>;
 
 /// Folds the four section listings into one context. Pure, so the degradation
 /// rules are testable without spawning `gh`.
@@ -3296,16 +3607,16 @@ fn assemble_github_context(
     remote: GitHubRepoRef,
     (issues, issues_truncated, issues_error): (Vec<IssueInfo>, bool, Option<CommandError>),
     (releases, releases_truncated, releases_error): (Vec<ReleaseInfo>, bool, Option<CommandError>),
-    pr_outcome: ListingOutcome<PullRequestInfo>,
+    pr_outcome: PrListingOutcome,
     run_outcome: ListingOutcome<WorkflowRunInfo>,
 ) -> GitHubContext {
     let html_url = remote.html_url();
     // Degrade each section independently: a fetch/parse failure keeps the
     // repository facts and carries its reason in both the structured field
     // and `warnings`, never masquerading as an empty-but-complete list.
-    let (pull_requests, prs_truncated, pr_error) = match pr_outcome {
-        Ok((prs, truncated)) => (prs, truncated, None),
-        Err(e) => (Vec::new(), false, Some(e)),
+    let (pull_requests, prs_truncated, prs_total_count, pr_error) = match pr_outcome {
+        Ok((prs, truncated, total_count)) => (prs, truncated, total_count, None),
+        Err(e) => (Vec::new(), false, None, Some(e)),
     };
     let (workflow_runs, runs_truncated, runs_error) = match run_outcome {
         Ok((runs, truncated)) => (runs, truncated, None),
@@ -3371,6 +3682,7 @@ fn assemble_github_context(
         html_url,
         pull_requests,
         prs_truncated,
+        prs_total_count,
         prs_error: pr_error.map(CommandError::into_message),
         issues,
         issues_truncated,
@@ -3503,7 +3815,7 @@ mod tests {
             assembly_remote(),
             (Vec::new(), false, issues_error),
             (Vec::new(), false, None),
-            pr_outcome,
+            pr_outcome.map(|(prs, truncated)| (prs, truncated, None)),
             Ok((Vec::new(), false)),
         )
     }
@@ -5548,13 +5860,20 @@ mod tests {
         let log_dir = dir.join("argv-logs");
         std::fs::create_dir_all(&log_dir).unwrap();
         let unix_log = log_dir.join("unix.log");
+        let empty_graphql = r#"{"data":{"repository":{"pullRequests":{"totalCount":0,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}},"rateLimit":{"remaining":5000}}}"#;
         let unix_sh = format!(
             "#!/bin/sh\n\
              echo \"$*\" >> {log}\n\
              case \"$1\" in --version) echo 'gh version 2.102.0'; exit 0;; esac\n\
+             if [ \"$1\" = api ]; then\n\
+               for a in \"$@\"; do [ \"$a\" = --repo ] && {{ echo 'unknown flag: --repo' >&2; exit 1; }}; done\n\
+               echo '{graphql}'\n\
+               exit 0\n\
+             fi\n\
              for a in \"$@\"; do [ \"$a\" = --hostname ] && {{ echo 'unknown flag: --hostname' >&2; exit 1; }}; done\n\
              echo '[]'\n",
-            log = crate::test_support::sh_quote(&unix_log)
+            log = crate::test_support::sh_quote(&unix_log),
+            graphql = empty_graphql,
         );
         let windows_cmd = format!(
             "@echo off\r\n\
@@ -5569,11 +5888,22 @@ mod tests {
              )\r\n\
              set \"LINE=\"\r\n\
              set \"BAD=0\"\r\n\
+             set \"BAD_FLAG=\"\r\n\
              :loop\r\n\
              set \"RAW=%1\"\r\n\
              if not defined RAW goto done\r\n\
              set \"ARG=%~1\"\r\n\
-             if \"!ARG!\"==\"--hostname\" set \"BAD=1\"\r\n\
+             if \"!FIRST!\"==\"api\" (\r\n\
+               if \"!ARG!\"==\"--repo\" (\r\n\
+                 set \"BAD=1\"\r\n\
+                 set \"BAD_FLAG=--repo\"\r\n\
+               )\r\n\
+             ) else (\r\n\
+               if \"!ARG!\"==\"--hostname\" (\r\n\
+                 set \"BAD=1\"\r\n\
+                 set \"BAD_FLAG=--hostname\"\r\n\
+               )\r\n\
+             )\r\n\
              if defined LINE (\r\n\
                set \"LINE=!LINE! !ARG!\"\r\n\
              ) else (\r\n\
@@ -5584,11 +5914,16 @@ mod tests {
              :done\r\n\
              >> \"!LOGDIR!\\!FIRST!_!SECOND!.log\" echo(!LINE!\r\n\
              if \"!BAD!\"==\"1\" (\r\n\
-               echo unknown flag: --hostname 1>&2\r\n\
+               echo unknown flag: !BAD_FLAG! 1>&2\r\n\
                exit /b 1\r\n\
              )\r\n\
+             if \"!FIRST!\"==\"api\" (\r\n\
+               echo {graphql}\r\n\
+               exit /b 0\r\n\
+             )\r\n\
              echo []\r\n",
-            log_dir = crate::test_support::plain_git_path(&log_dir).display()
+            log_dir = crate::test_support::plain_git_path(&log_dir).display(),
+            graphql = empty_graphql,
         );
         let bin = dir.join("bin");
         let stub = crate::test_support::write_path_stub(&bin, "gh", &unix_sh, &windows_cmd);
@@ -5613,9 +5948,10 @@ mod tests {
         combined
     }
 
-    /// Every repo-context call against a GHES remote must pin the host through
-    /// `--repo HOST/OWNER/REPO`; `gh pr/issue/run/release` have no
-    /// `--hostname` flag, so one in the argv fails the whole panel.
+    /// Every repo-context call against a GHES remote must pin the host using
+    /// the flag its `gh` subcommand supports: `--repo HOST/OWNER/REPO` for
+    /// `gh pr/issue/run/release` (which have no `--hostname` flag), and
+    /// `--hostname HOST` for `gh api graphql` (which has no `--repo` flag).
     #[test]
     fn ghes_remote_calls_pin_the_host_inside_repo_and_never_pass_hostname() {
         let serial = crate::harness::sidecar::test_serial();
@@ -5642,21 +5978,20 @@ mod tests {
         .expect("checkout must not be rejected for --hostname");
 
         let calls = read_fake_gh_logs(&log_dir);
-        for sub in [
-            "pr list",
-            "issue list",
-            "run list",
-            "release list",
-            "pr checkout",
-        ] {
+        for sub in ["issue list", "run list", "release list", "pr checkout"] {
             assert!(
-                calls
-                    .lines()
-                    .any(|l| l.starts_with(sub) && l.contains("--repo acme.ghe.com/o/r")),
+                calls.lines().any(|l| l.starts_with(sub)
+                    && l.contains("--repo acme.ghe.com/o/r")
+                    && !l.contains("--hostname")),
                 "`gh {sub}` was not pinned with --repo acme.ghe.com/o/r:\n{calls}"
             );
         }
-        assert!(!calls.contains("--hostname"), "{calls}");
+        assert!(
+            calls.lines().any(|l| l.starts_with("api graphql")
+                && l.contains("--hostname acme.ghe.com")
+                && !l.contains("--repo")),
+            "`gh api graphql` was not pinned with --hostname acme.ghe.com:\n{calls}"
+        );
     }
 
     #[test]
@@ -6430,5 +6765,170 @@ mod non_ascii_tail_tests {
         assert_eq!(capped.total_bytes, huge.len());
         assert!(capped.patch.len() <= MAX_PR_DIFF_BYTES);
         assert!(capped.patch.ends_with('é'));
+    }
+
+    fn make_github_graphql_page(
+        start_num: u64,
+        count: usize,
+        total_count: u64,
+        has_next_page: bool,
+        end_cursor: Option<&str>,
+        remaining: u64,
+    ) -> GitHubPrGraphqlPage {
+        let nodes: Vec<serde_json::Value> = (0..count)
+            .map(|i| {
+                let n = start_num + i as u64;
+                serde_json::json!({
+                    "number": n,
+                    "title": format!("PR #{n}"),
+                    "state": "OPEN",
+                    "headRefName": format!("feat/{n}"),
+                    "baseRefName": "main",
+                    "url": format!("https://github.com/acme/alpha/pull/{n}"),
+                    "isDraft": false,
+                    "createdAt": "2026-01-01T00:00:00Z",
+                    "updatedAt": "2026-01-02T00:00:00Z",
+                    "reviewDecision": "APPROVED",
+                    "isCrossRepository": false,
+                    "headRepositoryOwner": { "login": "acme" },
+                    "reviews": { "nodes": [{ "submittedAt": "2026-01-01T02:00:00Z", "state": "APPROVED" }] },
+                    "commits": { "nodes": [{ "commit": { "statusCheckRollup": { "contexts": { "nodes": [{ "__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS" }] } } } }] }
+                })
+            })
+            .collect();
+        let payload = serde_json::json!({
+            "data": {
+                "repository": {
+                    "pullRequests": {
+                        "totalCount": total_count,
+                        "pageInfo": {
+                            "hasNextPage": has_next_page,
+                            "endCursor": end_cursor
+                        },
+                        "nodes": nodes
+                    }
+                },
+                "rateLimit": {
+                    "remaining": remaining,
+                    "resetAt": "2026-01-02T01:00:00Z"
+                }
+            }
+        });
+        parse_github_graphql_pr_page(&serde_json::to_vec(&payload).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn github_pr_pagination_drains_300_prs_without_truncation() {
+        let gov = RateGovernor::default();
+        let mut page_idx = 0u64;
+        let (prs, truncated, total) = collect_github_pr_pages(
+            |_cursor, page_size, _timeout| {
+                assert_eq!(page_size, 50);
+                page_idx += 1;
+                let has_next = page_idx < 6;
+                let next_cursor = has_next.then(|| format!("cursor-{page_idx}"));
+                Ok(make_github_graphql_page(
+                    (page_idx - 1) * 50 + 1,
+                    50,
+                    300,
+                    has_next,
+                    next_cursor.as_deref(),
+                    4900,
+                ))
+            },
+            &gov,
+            GITHUB_RATE_PROVIDER,
+            forge::ForgePrPaginationConfig::default(),
+        )
+        .unwrap();
+
+        assert_eq!(page_idx, 6);
+        assert_eq!(prs.len(), 300);
+        assert!(!truncated);
+        assert_eq!(total, Some(300));
+        assert_eq!(prs[0].ci_status, "success");
+        assert_eq!(prs[0].first_review_at, "2026-01-01T02:00:00Z");
+    }
+
+    #[test]
+    fn github_pr_pagination_caps_at_500_of_533_and_marks_truncated() {
+        let gov = RateGovernor::default();
+        let mut page_idx = 0u64;
+        let (prs, truncated, total) = collect_github_pr_pages(
+            |_cursor, _page_size, _timeout| {
+                page_idx += 1;
+                let next_cursor = format!("cursor-{page_idx}");
+                Ok(make_github_graphql_page(
+                    (page_idx - 1) * 50 + 1,
+                    50,
+                    533,
+                    true,
+                    Some(&next_cursor),
+                    4800,
+                ))
+            },
+            &gov,
+            GITHUB_RATE_PROVIDER,
+            forge::ForgePrPaginationConfig::default(),
+        )
+        .unwrap();
+
+        assert_eq!(page_idx, 10);
+        assert_eq!(prs.len(), 500);
+        assert!(truncated);
+        assert_eq!(total, Some(533));
+    }
+
+    #[test]
+    fn github_pr_pagination_stops_early_on_low_rate_limit_or_active_backoff() {
+        let gov = RateGovernor::default();
+        let mut calls = 0usize;
+        let (prs, truncated, total) = collect_github_pr_pages(
+            |_cursor, _page_size, _timeout| {
+                calls += 1;
+                Ok(make_github_graphql_page(
+                    1,
+                    50,
+                    240,
+                    true,
+                    Some("cursor-1"),
+                    3,
+                ))
+            },
+            &gov,
+            GITHUB_RATE_PROVIDER,
+            forge::ForgePrPaginationConfig::default(),
+        )
+        .unwrap();
+
+        assert_eq!(calls, 1);
+        assert_eq!(prs.len(), 50);
+        assert!(truncated);
+        assert_eq!(total, Some(240));
+
+        // Active 429 backoff in RateGovernor also halts draining after page 1.
+        gov.record_rate_limit(GITHUB_RATE_PROVIDER, Some(Duration::from_secs(30)));
+        let mut calls_backoff = 0usize;
+        let (prs_b, truncated_b, _) = collect_github_pr_pages(
+            |_cursor, _page_size, _timeout| {
+                calls_backoff += 1;
+                Ok(make_github_graphql_page(
+                    1,
+                    50,
+                    240,
+                    true,
+                    Some("cursor-1"),
+                    4500,
+                ))
+            },
+            &gov,
+            GITHUB_RATE_PROVIDER,
+            forge::ForgePrPaginationConfig::default(),
+        )
+        .unwrap();
+
+        assert_eq!(calls_backoff, 1);
+        assert_eq!(prs_b.len(), 50);
+        assert!(truncated_b);
     }
 }
