@@ -3040,6 +3040,8 @@ pub enum PrAction {
         delete_branch: bool,
         head_oid: String,
     },
+    /// Retargets the pull request's base branch (`gh pr edit <number> --base <branch>`).
+    EditBase { number: u64, base: String },
 }
 
 /// The exact argv a [`PrAction`] runs, program name included — the single
@@ -3142,6 +3144,19 @@ pub fn pr_action_argv(
             if *delete_branch {
                 args.push("--delete-branch".into());
             }
+        }
+        PrAction::EditBase { number, base } => {
+            if *number == 0 {
+                return Err("Invalid pull request number".into());
+            }
+            crate::engine::git_writer::validate_ref_name(base)
+                .map_err(|e| e.wrap(|e| format!("Base branch: {e}")))?;
+            args.extend([
+                "edit".to_string(),
+                number.to_string(),
+                "--base".to_string(),
+                base.clone(),
+            ]);
         }
     }
     args.extend(gh_repo_flags(remote));
@@ -4238,6 +4253,23 @@ mod tests {
                 "acme/gitpulse"
             ]
         );
+        let edit_base = PrAction::EditBase {
+            number: 17,
+            base: "release/1.0".into(),
+        };
+        assert_eq!(
+            pr_action_argv(&acme(), &edit_base, None).unwrap(),
+            [
+                "gh",
+                "pr",
+                "edit",
+                "17",
+                "--base",
+                "release/1.0",
+                "--repo",
+                "acme/gitpulse"
+            ]
+        );
     }
 
     #[test]
@@ -4271,6 +4303,33 @@ mod tests {
             body: String::new(),
         };
         assert!(pr_action_argv(&acme(), &zero, None).is_err());
+        assert!(pr_action_argv(
+            &acme(),
+            &PrAction::EditBase {
+                number: 0,
+                base: "main".into(),
+            },
+            None
+        )
+        .is_err());
+        assert!(pr_action_argv(
+            &acme(),
+            &PrAction::EditBase {
+                number: 7,
+                base: "-evil".into(),
+            },
+            None
+        )
+        .is_err());
+        assert!(pr_action_argv(
+            &acme(),
+            &PrAction::EditBase {
+                number: 7,
+                base: String::new(),
+            },
+            None
+        )
+        .is_err());
         for head_oid in ["", "HEAD", &"g".repeat(40), &"a".repeat(39)] {
             let merge = PrAction::Merge {
                 number: 1,
@@ -4315,6 +4374,15 @@ mod tests {
                 verdict: PrReviewVerdict::RequestChanges,
                 ..
             }
+        ));
+        let edit_base: PrAction =
+            serde_json::from_str(r#"{"kind":"edit_base","number":14,"base":"main"}"#).unwrap();
+        assert!(matches!(
+            edit_base,
+            PrAction::EditBase {
+                number: 14,
+                ref base,
+            } if base == "main"
         ));
     }
 
