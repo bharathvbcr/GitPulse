@@ -211,15 +211,24 @@ export async function getMapPreviewViz(repoPath: string): Promise<GraphVizLoad> 
   return invoke<GraphVizLoad>("cmd_devmap_map_preview", { repoPath });
 }
 
+export interface DevmapPreviewBatchOptions {
+  chunk_size?: number;
+  offset?: number;
+  paginate_all?: boolean;
+  max_files?: number;
+}
+
 export async function previewDevmapEdits(
   repoPath: string,
   files: Array<[string, string]>,
   cancelToken?: string,
+  options?: DevmapPreviewBatchOptions,
 ): Promise<DevmapPreviewOutcome> {
   return invoke<DevmapPreviewOutcome>("cmd_devmap_preview_many", {
     repoPath,
     files,
     ...(cancelToken ? { cancelToken } : {}),
+    ...(options ? { options } : {}),
   });
 }
 

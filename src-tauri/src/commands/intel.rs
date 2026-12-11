@@ -215,20 +215,32 @@ pub async fn cmd_devmap_preview_many(
     repo_path: String,
     files: Vec<(String, String)>,
     cancel_token: Option<String>,
+    options: Option<crate::devmap::PreviewBatchOptions>,
 ) -> Result<crate::devmap::PreviewOutcome, IpcError> {
     super::payload::check_preview_batch(&files)?;
-    off_thread(move || Ok(preview_many_cancellable(&repo_path, &files, cancel_token))).await
+    off_thread(move || {
+        Ok(preview_many_cancellable(
+            &repo_path,
+            &files,
+            cancel_token,
+            options.unwrap_or_default(),
+        ))
+    })
+    .await
 }
 
-/// [`crate::devmap::preview_many`] with its cancel flag bound to `cancel_token`
+/// [`crate::devmap::preview_many_with_options`] with its cancel flag bound to `cancel_token`
 /// in the shared query registry.
 fn preview_many_cancellable(
     repo_path: &str,
     files: &[(String, String)],
     cancel_token: Option<String>,
+    options: crate::devmap::PreviewBatchOptions,
 ) -> crate::devmap::PreviewOutcome {
     let cancel = crate::codeintel::begin_cancellable_query(cancel_token.as_deref());
-    let outcome = crate::devmap::preview_many(repo_path, files, || cancel.is_cancelled());
+    let outcome = crate::devmap::preview_many_with_options(repo_path, files, options, || {
+        cancel.is_cancelled()
+    });
     crate::codeintel::finish_cancellable_query(cancel_token.as_deref());
     outcome
 }
@@ -448,6 +460,7 @@ mod payload_cap_tests {
             "/no/such/repo".into(),
             files,
             None,
+            None,
         ))
         .expect_err("over the cap");
         assert!(err.contains("too large"), "{err}");
@@ -511,7 +524,12 @@ exit 2
 
         let outcome = std::thread::scope(|scope| {
             let worker = scope.spawn(|| {
-                preview_many_cancellable(&repo_path, &files, Some("preview-cancel-test".into()))
+                preview_many_cancellable(
+                    &repo_path,
+                    &files,
+                    Some("preview-cancel-test".into()),
+                    crate::devmap::PreviewBatchOptions::default(),
+                )
             });
             // The first file is running once its call is logged; the token is
             // registered before that.

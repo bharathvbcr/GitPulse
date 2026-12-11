@@ -276,12 +276,59 @@ pub struct PreviewOutcome {
     pub files_total: usize,
     #[serde(default)]
     pub files_omitted: usize,
+    /// Zero-based eligible-file offset this batch started from.
+    #[serde(default)]
+    pub page_offset: usize,
+    /// Next eligible-file offset when more eligible files remain, or `None`
+    /// when this batch reached the end of the eligible list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<usize>,
+    /// Number of bounded chunks processed during this call.
+    #[serde(default)]
+    pub chunks_processed: usize,
 }
 
 /// Keep in sync with `codeintel::MAX_NEIGHBOR_TARGETS` and TS `CODEINTEL_FANOUT_CAP`.
 pub const MAX_PREVIEW_FILES: usize = 16;
+/// Upper bound on total eligible files processed across bounded chunks in a
+/// single paginated `preview_many_with_options` call.
+pub const MAX_PREVIEW_PAGINATED_FILES: usize = 16 * MAX_PREVIEW_FILES;
 pub const PREVIEW_FANOUT_OMITTED_REASON: &str =
     "preview fan-out capped; this file was not previewed";
+
+fn default_preview_chunk_size() -> usize {
+    MAX_PREVIEW_FILES
+}
+
+/// Configurable batch pagination options for [`preview_many_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewBatchOptions {
+    /// Maximum eligible files previewed per bounded chunk (clamped to `1..=MAX_PREVIEW_FILES`).
+    #[serde(default = "default_preview_chunk_size")]
+    pub chunk_size: usize,
+    /// Zero-based offset into the eligible file list.
+    #[serde(default)]
+    pub offset: usize,
+    /// When `true`, walk all eligible files from `offset` in bounded `chunk_size`
+    /// chunks (up to `max_files`, default [`MAX_PREVIEW_PAGINATED_FILES`]).
+    #[serde(default)]
+    pub paginate_all: bool,
+    /// Optional upper bound on total eligible files walked when `paginate_all` is `true`
+    /// (clamped to `1..=MAX_PREVIEW_PAGINATED_FILES`).
+    #[serde(default)]
+    pub max_files: Option<usize>,
+}
+
+impl Default for PreviewBatchOptions {
+    fn default() -> Self {
+        Self {
+            chunk_size: MAX_PREVIEW_FILES,
+            offset: 0,
+            paginate_all: false,
+            max_files: None,
+        }
+    }
+}
 
 fn build_guards() -> &'static Mutex<HashSet<String>> {
     static GUARDS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
@@ -1707,10 +1754,28 @@ pub fn preview(repo_path: &str, file_path: &str, content: &str) -> PreviewFileRe
 /// *before* the fan-out cap so a staged fixture storm cannot consume the
 /// [`MAX_PREVIEW_FILES`] budget and starve real source. Walks at most
 /// [`MAX_PREVIEW_FILES`] eligible files; omitted and ineligible files are
-/// unavailable, not silent.
+/// unavailable, not silent. For pull requests larger than
+/// [`MAX_PREVIEW_FILES`], use [`preview_many_with_options`].
 pub fn preview_many(
     repo_path: &str,
     files: &[(String, String)],
+    cancel: impl FnMut() -> bool,
+) -> PreviewOutcome {
+    preview_many_with_options(repo_path, files, PreviewBatchOptions::default(), cancel)
+}
+
+/// Preview many changed files in bounded chunks with configurable pagination.
+///
+/// When `options.paginate_all` is `true`, walks eligible source files past
+/// [`MAX_PREVIEW_FILES`] in bounded chunks of `options.chunk_size` (clamped to
+/// `1..=MAX_PREVIEW_FILES`) up to `options.max_files` (default
+/// [`MAX_PREVIEW_PAGINATED_FILES`]). `cancel` is polled before every file and
+/// chunk; on cancellation every unwalked file is counted in `files_omitted`
+/// and marked unavailable rather than silently dropped.
+pub fn preview_many_with_options(
+    repo_path: &str,
+    files: &[(String, String)],
+    options: PreviewBatchOptions,
     mut cancel: impl FnMut() -> bool,
 ) -> PreviewOutcome {
     let files_total = files.len();
@@ -1727,6 +1792,9 @@ pub fn preview_many(
                 truncated: false,
                 files_total,
                 files_omitted: 0,
+                page_offset: options.offset,
+                next_offset: None,
+                chunks_processed: 0,
             }
         }
     };
@@ -1739,39 +1807,115 @@ pub fn preview_many(
             ineligible.push(skipped_preview_file(path, PREVIEW_SKIP_NON_SOURCE));
         }
     }
-    let cap = MAX_PREVIEW_FILES.min(eligible.len());
-    let (walk, omitted) = eligible.split_at(cap);
-    let files_omitted = omitted.len() + ineligible.len();
-    let truncated = !omitted.is_empty();
+    let chunk_size = options.chunk_size.clamp(1, MAX_PREVIEW_FILES);
+    let start = options.offset.min(eligible.len());
+    let budget = if options.paginate_all {
+        options
+            .max_files
+            .unwrap_or(MAX_PREVIEW_PAGINATED_FILES)
+            .clamp(1, MAX_PREVIEW_PAGINATED_FILES)
+    } else {
+        chunk_size
+    };
+    let end = start.saturating_add(budget).min(eligible.len());
+    let walk = &eligible[start..end];
+    let omitted_before = &eligible[..start];
+    let omitted_after = &eligible[end..];
+    let truncated = !omitted_after.is_empty();
+    let next_offset = if truncated { Some(end) } else { None };
     let mut out = Vec::with_capacity(files.len());
-    for (path, content) in walk {
+    let mut walked_count = 0usize;
+    let mut chunks_processed = 0usize;
+
+    for chunk in walk.chunks(chunk_size) {
         if cancel() {
-            out.extend(omitted.iter().map(|(path, _)| omitted_preview_file(path)));
+            let unwalked = &walk[walked_count..];
+            let cancelled_omitted =
+                omitted_before.len() + unwalked.len() + omitted_after.len() + ineligible.len();
+            out.extend(
+                unwalked
+                    .iter()
+                    .map(|(path, _)| cancelled_preview_file(path)),
+            );
+            out.extend(
+                omitted_after
+                    .iter()
+                    .map(|(path, _)| omitted_preview_file(path)),
+            );
             out.extend(ineligible);
             return PreviewOutcome {
                 available: true,
                 binary: Some(binary.path),
                 lookup: Some(binary.lookup),
-                reason: Some("preview cancelled before all files finished".into()),
+                reason: Some(format!(
+                    "preview cancelled before all files finished; {cancelled_omitted} file(s) not previewed"
+                )),
                 files: out,
                 cancelled: true,
-                truncated,
+                truncated: truncated || !unwalked.is_empty(),
                 files_total,
-                files_omitted,
+                files_omitted: cancelled_omitted,
+                page_offset: start,
+                next_offset: Some(start + walked_count),
+                chunks_processed,
             };
         }
-        out.push(preview(repo_path, path, content));
+        chunks_processed += 1;
+        for (path, content) in chunk {
+            if cancel() {
+                let unwalked = &walk[walked_count..];
+                let cancelled_omitted =
+                    omitted_before.len() + unwalked.len() + omitted_after.len() + ineligible.len();
+                out.extend(
+                    unwalked
+                        .iter()
+                        .map(|(path, _)| cancelled_preview_file(path)),
+                );
+                out.extend(
+                    omitted_after
+                        .iter()
+                        .map(|(path, _)| omitted_preview_file(path)),
+                );
+                out.extend(ineligible);
+                return PreviewOutcome {
+                    available: true,
+                    binary: Some(binary.path),
+                    lookup: Some(binary.lookup),
+                    reason: Some(format!(
+                        "preview cancelled before all files finished; {cancelled_omitted} file(s) not previewed"
+                    )),
+                    files: out,
+                    cancelled: true,
+                    truncated: truncated || !unwalked.is_empty(),
+                    files_total,
+                    files_omitted: cancelled_omitted,
+                    page_offset: start,
+                    next_offset: Some(start + walked_count),
+                    chunks_processed,
+                };
+            }
+            out.push(preview(repo_path, path, content));
+            walked_count += 1;
+        }
     }
-    out.extend(omitted.iter().map(|(path, _)| omitted_preview_file(path)));
+
+    let files_omitted = omitted_before.len() + omitted_after.len() + ineligible.len();
+    out.extend(
+        omitted_after
+            .iter()
+            .map(|(path, _)| omitted_preview_file(path)),
+    );
     out.extend(ineligible);
-    let skipped_non_source = files_omitted.saturating_sub(omitted.len());
+    let skipped_non_source = files_omitted
+        .saturating_sub(omitted_before.len())
+        .saturating_sub(omitted_after.len());
     PreviewOutcome {
         available: true,
         binary: Some(binary.path),
         lookup: Some(binary.lookup),
         reason: if truncated {
             Some(format!(
-                "preview fan-out capped at {MAX_PREVIEW_FILES} files; {files_omitted} file(s) not previewed"
+                "preview fan-out capped at {budget} files; {files_omitted} file(s) not previewed"
             ))
         } else if skipped_non_source > 0 && walk.is_empty() {
             Some(format!(
@@ -1785,6 +1929,18 @@ pub fn preview_many(
         truncated,
         files_total,
         files_omitted,
+        page_offset: start,
+        next_offset,
+        chunks_processed,
+    }
+}
+
+fn cancelled_preview_file(path: &str) -> PreviewFileResult {
+    PreviewFileResult {
+        file_path: path.to_string(),
+        available: false,
+        reason: Some("preview cancelled before this file was processed".into()),
+        report: None,
     }
 }
 
@@ -2371,6 +2527,66 @@ exit 2
         assert!(out.truncated);
         assert_eq!(out.files_omitted, 4);
         assert_eq!(out.files_total, 20);
+        assert_eq!(out.next_offset, Some(16));
+        assert_eq!(out.chunks_processed, 1);
+    }
+
+    #[test]
+    fn preview_many_with_options_paginates_past_16_files_and_counts_omitted_on_cancel() {
+        let _lock = crate::harness::sidecar::test_serial();
+        clear_preview_debounces();
+        let repo = git_repo();
+        let bin_dir = tempfile::TempDir::new().expect("bindir");
+        let bin = write_fake_devmap(bin_dir.path());
+        let _bound = bind_test_binary(bin.to_string_lossy().into_owned());
+        let files: Vec<(String, String)> = (0..22)
+            .map(|i| (format!("src/p{i}.rs"), "fn x() {}\n".into()))
+            .collect();
+
+        // Full pagination across bounded chunks processes all 22 files (> MAX_PREVIEW_FILES).
+        let out = preview_many_with_options(
+            &repo.path().to_string_lossy(),
+            &files,
+            PreviewBatchOptions {
+                chunk_size: 8,
+                offset: 0,
+                paginate_all: true,
+                max_files: None,
+            },
+            || false,
+        );
+        clear_preview_debounces();
+        let walked = out.files.iter().filter(|f| f.available).count();
+        assert_eq!(walked, 22, "paginated preview should walk all 22 files");
+        assert!(!out.truncated);
+        assert_eq!(out.files_omitted, 0);
+        assert_eq!(out.next_offset, None);
+        assert_eq!(out.chunks_processed, 3);
+
+        // Cancellation mid-batch reports exact omitted count and next_offset.
+        let mut polls = 0usize;
+        let cancelled = preview_many_with_options(
+            &repo.path().to_string_lossy(),
+            &files,
+            PreviewBatchOptions {
+                chunk_size: 8,
+                offset: 0,
+                paginate_all: true,
+                max_files: None,
+            },
+            || {
+                polls += 1;
+                // Poll 1: chunk 1 start, Polls 2..=6: files 0..5, Poll 7: cancel before file 5
+                polls >= 7
+            },
+        );
+        clear_preview_debounces();
+        assert!(cancelled.cancelled);
+        assert!(cancelled.truncated);
+        let walked_before_cancel = cancelled.files.iter().filter(|f| f.available).count();
+        assert_eq!(walked_before_cancel, 5);
+        assert_eq!(cancelled.files_omitted, 17);
+        assert_eq!(cancelled.next_offset, Some(5));
     }
 
     #[test]

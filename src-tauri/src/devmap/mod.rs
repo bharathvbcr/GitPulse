@@ -12,14 +12,16 @@ pub mod diagnostics;
 pub mod init;
 pub mod integrate;
 pub mod live;
+pub mod pr_gate;
 pub mod repo_map;
 pub mod serve;
 pub mod viz;
 
 pub use cli::{
-    build, doctor, is_build_in_flight, preview, preview_many, preview_path_eligible, refresh,
-    resolve_binary, status as cli_status, BuildOutcome, CliStatus, DevmapLookup, DoctorReport,
-    PreviewFileResult, PreviewOutcome, PREVIEW_DEBOUNCE,
+    build, doctor, is_build_in_flight, preview, preview_many, preview_many_with_options,
+    preview_path_eligible, refresh, resolve_binary, status as cli_status, BuildOutcome, CliStatus,
+    DevmapLookup, DoctorReport, PreviewBatchOptions, PreviewFileResult, PreviewOutcome,
+    MAX_PREVIEW_FILES, MAX_PREVIEW_PAGINATED_FILES, PREVIEW_DEBOUNCE,
 };
 #[cfg(feature = "gui")]
 pub use diagnostics::set_app_handle as set_build_progress_handle;
@@ -36,6 +38,10 @@ pub use live::{
     clear_live_echo_cooldown, decide_live_refresh, freshness_from_cli_status, maybe_refresh,
     missing_artifacts, LiveRefreshDecision, LiveRefreshFacts, LiveRefreshFactsDto,
     LiveRefreshOutcome,
+};
+pub use pr_gate::{
+    ensure_outside_repo, resolve_devcouncil_binary, run_pr_gate, PrGateDegraded, PrGateFinding,
+    PrGateReport, PrGateVerdict,
 };
 pub use repo_map::{
     load_repo_map, parse_repo_map, repo_map_path, CapMeta, LivenessMeta, PreferredDeadLists,

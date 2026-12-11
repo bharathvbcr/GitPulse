@@ -100,6 +100,16 @@ pub(crate) fn fallback_note() -> String {
 /// commit, and may reject it before the target ref moves.
 pub(crate) type CandidateVerifier<'a> = dyn FnMut(&Path, &str) -> Result<(), String> + 'a;
 
+/// Builds a [`CandidateVerifier`] backed by local `devcouncil pr-gate --format json`.
+/// Fails closed when `pr-gate` returns exit code 1 (blocking findings) or
+/// exit code 2 (degraded/error).
+#[allow(dead_code)]
+pub(crate) fn pr_gate_candidate_verifier<'a>() -> Box<CandidateVerifier<'a>> {
+    Box::new(|scratch: &Path, candidate: &str| {
+        crate::devmap::pr_gate::verify_candidate_with_pr_gate(scratch, candidate)
+    })
+}
+
 /// Why a checkout that has the target branch checked out cannot be moved with
 /// it. Typed, so the wave can hold the task instead of halting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
