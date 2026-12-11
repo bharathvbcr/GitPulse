@@ -56,6 +56,7 @@ fn notify_wake() {
 /// immediately to restore the activity token and normal cadence.
 pub fn set_app_hibernated(hibernated: bool) {
     let prev = APP_HIBERNATED.swap(hibernated, Ordering::SeqCst);
+    crate::lifecycle::global().set_hibernated(hibernated);
     if prev != hibernated {
         notify_wake();
     }
@@ -430,6 +431,9 @@ pub struct SamplerOptions {
     /// [`start_app`] turns it on: the ring is process-wide, so a sampler a
     /// test starts must not write to it.
     pub watch_webcontent: bool,
+    /// Whether each tick pushes `active_work` transitions into the shared
+    /// [`crate::lifecycle::global`] coordinator. Only [`start_app`] turns it on.
+    pub publish_lifecycle: bool,
     /// Makes the pressure relief (`sysload::relief`) this sampler ticks while
     /// it holds the writer election. `None` (the default) is no relief: a
     /// sampler a test or the soak starts must never stop or slow the agents
@@ -461,6 +465,7 @@ impl SamplerOptions {
             #[cfg(test)]
             sensor_factory: None,
             watch_webcontent: false,
+            publish_lifecycle: false,
             relief: None,
         }
     }
@@ -555,6 +560,7 @@ pub fn start_app(mut options: SamplerOptions) -> Result<StopHandle, String> {
     // 15 s, which a sampler started by a test or a second process must not.
     let probe = super::exec_probe::start();
     options.watch_webcontent = true;
+    options.publish_lifecycle = true;
     let relief_dir = options.dir.clone();
     options.relief = Some(Box::new(move || {
         super::relief::Relief::os(relief_dir.clone())
@@ -897,6 +903,10 @@ fn run(shared: &Shared, options: &SamplerOptions) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = trace::previous_boot(&shared.dir);
 
+    let _lifecycle_wake = options
+        .publish_lifecycle
+        .then(|| crate::lifecycle::global().register_wake_listener_static(Arc::new(notify_wake)));
+
     while !shared.stop.load(Ordering::Acquire) {
         let began = Instant::now();
         let mut tick_problems = problems.clone();
@@ -992,6 +1002,9 @@ fn run(shared: &Shared, options: &SamplerOptions) {
                     snap.disk_fill_sustained = Reading::Unavailable(Why::Disabled);
                 }
                 let active_work = (options.active_work)(procs.as_ref());
+                if options.publish_lifecycle {
+                    crate::lifecycle::global().set_active_work(active_work);
+                }
                 hibernated_idle = hibernated_requested && !active_work && !awake_active;
                 let nap_allowed = hibernated_idle && last_governor_clear;
                 if !activity_checked {
@@ -1039,6 +1052,9 @@ fn run(shared: &Shared, options: &SamplerOptions) {
             }
             None => {
                 let active_work = (options.active_work)(None);
+                if options.publish_lifecycle {
+                    crate::lifecycle::global().set_active_work(active_work);
+                }
                 hibernated_idle = hibernated_requested && !active_work && !awake_active;
                 let nap_allowed = hibernated_idle && last_governor_clear;
                 if !activity_checked {

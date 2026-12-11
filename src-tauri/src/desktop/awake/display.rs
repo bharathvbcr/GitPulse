@@ -203,6 +203,13 @@ impl BrightnessSampler {
         Self::default()
     }
 
+    /// Time remaining until a scheduled post-wake brightness re-assertion, or
+    /// `None` when no re-assertion is pending.
+    pub fn next_reassert_in(&self, now: Instant) -> Option<Duration> {
+        self.post_wake_reassert_at
+            .map(|at| at.saturating_duration_since(now))
+    }
+
     /// Samples open-lid display and keyboard brightness at most every 30 seconds.
     /// Does not overwrite baselines while dimmed by us.
     pub fn sample_open_lid(

@@ -899,6 +899,7 @@ pub fn finalize_hibernate_destroy<R: Runtime>(
         }
     }
 
+    crate::lifecycle::global().set_window_on_screen(false);
     crate::workbench::external_changes::note_main_window_on_screen(false);
     desktop.hibernation.set_main_ready(false);
     super::exit::disarm(app, "the main window is hibernating");
@@ -926,6 +927,8 @@ pub fn complete_hibernated_transition<R: Runtime>(app: &AppHandle<R>) {
     if !desktop.hibernation.record_hibernate(now_ms()) {
         return;
     }
+    crate::lifecycle::global().set_window_on_screen(false);
+    crate::lifecycle::global().set_hibernated(true);
     crate::workbench::external_changes::note_main_window_on_screen(false);
     crate::sysload::sampler::set_app_hibernated(true);
 
@@ -1031,6 +1034,8 @@ pub fn main_ready<R: Runtime>(app: &AppHandle<R>) -> WakePayload {
         .try_state::<super::DesktopState>()
         .map(|desktop| desktop.hibernation.finish_wake(!tray_hidden))
         .unwrap_or_default();
+    crate::lifecycle::global().set_hibernated(false);
+    crate::lifecycle::global().set_window_on_screen(on_screen);
     crate::sysload::sampler::set_app_hibernated(false);
     crate::workbench::external_changes::note_main_window_on_screen(on_screen);
 

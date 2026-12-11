@@ -2247,29 +2247,96 @@ impl Mailbox {
     where
         F: Fn(&EnvelopeProvenance) -> bool,
     {
+        self.wait_with_cap_impl(session, limit, pool, pool_cap, accept, true, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn wait_with_cap_impl<F>(
+        &self,
+        session: &str,
+        limit: Duration,
+        pool: WaitPool,
+        pool_cap: usize,
+        accept: F,
+        use_notify: bool,
+        mut on_scan: Option<&mut dyn FnMut()>,
+    ) -> Result<EnvelopeWait, MailboxError>
+    where
+        F: Fn(&EnvelopeProvenance) -> bool,
+    {
         let started = Instant::now();
         let key = session_key(session)?;
         let dir = self.ensure_session(&key, SystemTime::now())?;
+        let epochs_dir = self.root.join(".epochs");
+        let _ = private_dir(&epochs_dir);
         let mut waiter = match Waiter::register_in_pool_with_cap(self, &dir, &key, pool, pool_cap) {
             Ok(waiter) => waiter,
             Err(MailboxError::Full(why)) => return Ok(EnvelopeWait::Declined(why)),
             Err(other) => return Err(other),
         };
+
+        // Set up an OS filesystem watcher on both the session directory and
+        // `.epochs` *before* the initial claim pass so no deposit or epoch bump
+        // can fall into a race window. Falls back automatically to bounded
+        // `POLL` polling if watcher creation fails or hits OS watch limits.
+        let mut watcher_state = if use_notify && !limit.is_zero() {
+            match build_mailbox_watcher(&dir, &epochs_dir) {
+                Ok(state) => Some(state),
+                Err(error) => {
+                    log::debug!(
+                        target: "mailbox",
+                        "notify watcher unavailable for {}; falling back to bounded polling: {error}",
+                        dir.display()
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         let mut last_beat = Instant::now();
+        let mut need_scan = true;
         loop {
-            if let Some(reason) = waiter.displaced_reason()? {
-                return Ok(EnvelopeWait::Declined(reason));
+            let mut refused = false;
+            if need_scan {
+                if let Some(cb) = on_scan.as_deref_mut() {
+                    cb();
+                }
+                if let Some(reason) = waiter.displaced_reason()? {
+                    return Ok(EnvelopeWait::Declined(reason));
+                }
+                // One lock acquisition both claims the first acceptable envelope (skipping any
+                // `accept` refuses, such as a peer message at its hop limit) and notes whether a
+                // refused one is pending, so the two cannot disagree.
+                let (mut claimed, saw_refused) =
+                    self.claim_batch_reporting_refused(&key, 1, SystemTime::now(), &accept)?;
+                if let Some(envelope) = claimed.pop() {
+                    return Ok(EnvelopeWait::Message(envelope));
+                }
+                refused = saw_refused;
+                need_scan = false;
             }
-            // One lock acquisition both claims the first acceptable envelope (skipping any
-            // `accept` refuses, such as a peer message at its hop limit) and notes whether a
-            // refused one is pending, so the two cannot disagree.
-            let (mut claimed, refused) =
-                self.claim_batch_reporting_refused(&key, 1, SystemTime::now(), &accept)?;
-            if let Some(envelope) = claimed.pop() {
-                return Ok(EnvelopeWait::Message(envelope));
-            }
+
             let spent = started.elapsed();
             if spent >= limit {
+                // Before returning on timeout, run one final check if we haven't
+                // scanned since the last wakeup so an OS event drop cannot miss
+                // a landed message or turn-epoch displacement.
+                if watcher_state.is_some() {
+                    if let Some(cb) = on_scan.as_deref_mut() {
+                        cb();
+                    }
+                    if let Some(reason) = waiter.displaced_reason()? {
+                        return Ok(EnvelopeWait::Declined(reason));
+                    }
+                    let (mut claimed, saw_refused) =
+                        self.claim_batch_reporting_refused(&key, 1, SystemTime::now(), &accept)?;
+                    if let Some(envelope) = claimed.pop() {
+                        return Ok(EnvelopeWait::Message(envelope));
+                    }
+                    refused = saw_refused;
+                }
                 // Refused envelopes do not end the wait early (an acceptable one may still
                 // arrive), but one still pending at the limit is reported as paused.
                 return Ok(if refused {
@@ -2278,13 +2345,92 @@ impl Mailbox {
                     EnvelopeWait::TimedOut
                 });
             }
+
             if last_beat.elapsed() >= HEARTBEAT {
                 waiter.beat();
                 last_beat = Instant::now();
             }
-            std::thread::sleep(POLL.min(limit - spent));
+
+            let remaining = limit.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                continue;
+            }
+
+            if let Some((_, ref rx)) = watcher_state {
+                let until_beat = HEARTBEAT.saturating_sub(last_beat.elapsed());
+                let wait_for = remaining.min(until_beat);
+                match rx.recv_timeout(wait_for) {
+                    Ok(first) => {
+                        let mut relevant = is_relevant_mailbox_event(&first, &waiter.name);
+                        // Coalesce burst events (e.g. macOS FSEvents or tmp+rename)
+                        // before acquiring the session lock.
+                        while let Ok(more) = rx.try_recv() {
+                            if is_relevant_mailbox_event(&more, &waiter.name) {
+                                relevant = true;
+                            }
+                        }
+                        if relevant {
+                            need_scan = true;
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        // Heartbeat or wait limit tick; do not scan the directory
+                        // unless the wait limit has elapsed (handled at top of loop).
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        watcher_state = None;
+                        need_scan = true;
+                    }
+                }
+            } else {
+                std::thread::sleep(POLL.min(remaining));
+                need_scan = true;
+            }
         }
     }
+}
+
+fn build_mailbox_watcher(
+    session_dir: &Path,
+    epochs_dir: &Path,
+) -> Result<
+    (
+        notify::RecommendedWatcher,
+        std::sync::mpsc::Receiver<notify::Event>,
+    ),
+    notify::Error,
+> {
+    use notify::{RecursiveMode, Watcher as _};
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut watcher =
+        notify::recommended_watcher(move |res: Result<notify::Event, notify::Error>| {
+            if let Ok(event) = res {
+                let _ = tx.send(event);
+            }
+        })?;
+    watcher.watch(session_dir, RecursiveMode::NonRecursive)?;
+    watcher.watch(epochs_dir, RecursiveMode::NonRecursive)?;
+    Ok((watcher, rx))
+}
+
+/// Filters out read-only access events and self-heartbeat mtime updates on our
+/// own waiter registration file (`waiter_name`), while passing through message
+/// deposits, peer waiter creations, epoch bumps, and rescan/unknown events.
+fn is_relevant_mailbox_event(event: &notify::Event, waiter_name: &str) -> bool {
+    use notify::EventKind;
+    if matches!(event.kind, EventKind::Access(_)) {
+        return false;
+    }
+    if !matches!(event.kind, EventKind::Create(_) | EventKind::Remove(_))
+        && !event.paths.is_empty()
+        && event
+            .paths
+            .iter()
+            .all(|p| p.file_name() == Some(std::ffi::OsStr::new(waiter_name)))
+    {
+        return false;
+    }
+    true
 }
 
 /// Renames one pending `p-*` file to its `c-*` name. `Ok(false)` means the file
@@ -2799,3 +2945,6 @@ fn read_message(path: &Path) -> Result<String, MailboxError> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod notify_waiter_tests;

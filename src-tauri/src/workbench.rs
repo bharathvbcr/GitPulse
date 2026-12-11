@@ -431,6 +431,14 @@ impl WorkbenchState {
 
     pub(crate) fn shutdown(&self) {
         let repeat = self.0.closed.swap(true, Ordering::AcqRel);
+        // Wake all background workers subscribed to the shared coordinator.
+        // Only the app's own default profile host sets process-wide shutdown so
+        // isolated test profiles (`for_profile`) do not poison global state.
+        if self.0.path.is_none() {
+            crate::lifecycle::global().set_shutting_down();
+        } else {
+            crate::lifecycle::global().wake_all();
+        }
         // The external-changes loop may be waiting out a hidden window.
         external_changes::wake();
         // Waiting requests are refused now rather than at their deadline.
@@ -777,7 +785,9 @@ impl WorkbenchState {
         // the stored record), so a down sidecar cannot block or fake a verdict.
         if method == "verifications.start" {
             let params = verification_gate::start_params(input)?;
-            return self.worker_call_current("work.verify.task", params);
+            let answer = self.worker_call_current("work.verify.task", params)?;
+            crate::lifecycle::global().wake_verification();
+            return Ok(answer);
         }
         if method == "verifications.get" {
             let params = verification_gate::get_params(input)?;
@@ -1458,8 +1468,46 @@ fn worker_error(profile: &Path, error: crate::harness::HarnessError) -> Workbenc
 
 pub(super) fn query(store: &Store, method: &str, input: &str) -> Result<Value, WorkbenchError> {
     let response = store.workbench_request(method, input)?;
-    serde_json::from_str(&response)
-        .map_err(|e| WorkbenchError::new("protocol_error", e.to_string()))
+    let parsed: Value = serde_json::from_str(&response)
+        .map_err(|e| WorkbenchError::new("protocol_error", e.to_string()))?;
+    notify_lifecycle_on_write(method, &parsed);
+    Ok(parsed)
+}
+
+/// Signals the shared lifecycle coordinator when a workbench store call mutates
+/// profile state, transitions a task into `review`, or registers/updates a run
+/// or CI attempt branch.
+fn notify_lifecycle_on_write(method: &str, parsed: &Value) {
+    let is_write = parsed.get("sequence").and_then(Value::as_u64).is_some();
+    let is_run_mutation = matches!(
+        method,
+        "runs.prepare"
+            | "runs.started"
+            | "runs.finish"
+            | "runs.claim"
+            | "runs.cancel"
+            | "runs.reconcile"
+            | "runs.bind_thread"
+            | "runs.managed.prepare"
+            | "runs.managed.activate"
+    );
+    let is_review_transition = matches!(method, "items.put" | "items.create" | "items.update")
+        && parsed
+            .get("item")
+            .and_then(|item| item.get("status"))
+            .and_then(Value::as_str)
+            == Some("review");
+
+    if is_run_mutation {
+        crate::lifecycle::global().wake_ci_watch();
+        crate::lifecycle::global().notify_work_changed();
+    }
+    if is_review_transition {
+        crate::lifecycle::global().wake_verification();
+    }
+    if is_write {
+        crate::lifecycle::global().wake_workbench();
+    }
 }
 
 #[cfg(feature = "gui")]
