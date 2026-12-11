@@ -180,6 +180,36 @@ pub trait OrgPolicyKeyStore: Send + Sync {
 /// OS Keychain implementation of [`OrgPolicyKeyStore`].
 pub struct KeychainOrgPolicyKeyStore;
 
+#[cfg(target_os = "linux")]
+const SECRET_TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+#[cfg(target_os = "linux")]
+const SECRET_TOOL_OUTPUT_CAP: usize = 64 * 1024;
+
+#[cfg(target_os = "linux")]
+fn run_secret_tool(
+    args: &[&str],
+    stdin_bytes: Option<&[u8]>,
+) -> Result<crate::engine::process::BoundedRun, String> {
+    let path_var = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME");
+    let cmd = crate::engine::process::build_capture_command(
+        "secret-tool",
+        args,
+        None,
+        &[],
+        path_var.as_deref(),
+        home.as_deref(),
+    );
+    crate::engine::process::run_bounded_capped(
+        cmd,
+        "secret-tool",
+        SECRET_TOOL_TIMEOUT,
+        stdin_bytes,
+        SECRET_TOOL_OUTPUT_CAP,
+    )
+    .map_err(|e| e.into_message())
+}
+
 impl KeychainOrgPolicyKeyStore {
     pub fn system_non_interactive() -> Result<Self, String> {
         Ok(Self)
@@ -201,17 +231,20 @@ impl KeychainOrgPolicyKeyStore {
         }
         #[cfg(target_os = "linux")]
         {
-            let output = std::process::Command::new("secret-tool")
-                .args([
+            match run_secret_tool(
+                &[
                     "lookup",
                     "service",
                     ORG_POLICY_KEY_SERVICE,
                     "account",
                     account,
-                ])
-                .output();
-            match output {
-                Ok(out) if out.status.success() => {
+                ],
+                None,
+            ) {
+                Ok(out) if out.success => {
+                    if out.incomplete.is_some() {
+                        return Err("Keychain org policy record exceeded output cap.".into());
+                    }
                     let s = String::from_utf8(out.stdout).map_err(|_| {
                         "Keychain org policy record is not valid UTF-8.".to_string()
                     })?;
@@ -223,12 +256,12 @@ impl KeychainOrgPolicyKeyStore {
                     }
                 }
                 // Exit code 1 from secret-tool means item not found (or no secret service).
-                Ok(out) if out.status.code() == Some(1) => Ok(None),
+                Ok(out) if out.status_code == 1 => Ok(None),
                 Ok(out) => Err(format!(
-                    "secret-tool lookup failed (exit {:?})",
-                    out.status.code()
+                    "secret-tool lookup failed (exit {})",
+                    out.status_code
                 )),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) if crate::engine::process::is_spawn_not_found(&e) => Ok(None),
                 Err(e) => Err(format!("Could not invoke secret-tool: {e}")),
             }
         }
@@ -248,10 +281,8 @@ impl KeychainOrgPolicyKeyStore {
         }
         #[cfg(target_os = "linux")]
         {
-            use std::io::Write;
-            use std::process::Stdio;
-            let mut child = std::process::Command::new("secret-tool")
-                .args([
+            let out = run_secret_tool(
+                &[
                     "store",
                     "--label",
                     "Waylode Org Policy",
@@ -259,26 +290,16 @@ impl KeychainOrgPolicyKeyStore {
                     ORG_POLICY_KEY_SERVICE,
                     "account",
                     account,
-                ])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()
-                .map_err(|e| format!("Could not invoke secret-tool store: {e}"))?;
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin
-                    .write_all(value.as_bytes())
-                    .map_err(|e| format!("Could not write to secret-tool stdin: {e}"))?;
-            }
-            let out = child
-                .wait_with_output()
-                .map_err(|e| format!("Could not wait for secret-tool store: {e}"))?;
-            if out.status.success() {
+                ],
+                Some(value.as_bytes()),
+            )
+            .map_err(|e| format!("Could not invoke secret-tool store: {e}"))?;
+            if out.success {
                 Ok(())
             } else {
                 Err(format!(
-                    "secret-tool store failed (exit {:?})",
-                    out.status.code()
+                    "secret-tool store failed (exit {})",
+                    out.status_code
                 ))
             }
         }
@@ -297,15 +318,16 @@ impl KeychainOrgPolicyKeyStore {
         }
         #[cfg(target_os = "linux")]
         {
-            let _ = std::process::Command::new("secret-tool")
-                .args([
+            let _ = run_secret_tool(
+                &[
                     "clear",
                     "service",
                     ORG_POLICY_KEY_SERVICE,
                     "account",
                     account,
-                ])
-                .output();
+                ],
+                None,
+            );
             Ok(())
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
