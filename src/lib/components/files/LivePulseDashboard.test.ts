@@ -76,6 +76,27 @@ describe("LivePulseDashboard", () => {
     expect(source).not.toContain("max-h-64");
   });
 
+  it("caps Active changes with previewSlice and ListPreviewToggle while keeping full summary counts", () => {
+    expect(source).toContain('import { LIST_PREVIEW_ROWS, previewSlice } from "../../ui/previewList";');
+    expect(source).toContain('import ListPreviewToggle from "../ListPreviewToggle.svelte";');
+    expect(source).toContain("uniqueRowKeys");
+    expect(source).toContain("let showAllChanges = $state(false);");
+    expect(source).toContain("previewSlice(statuses, showAllChanges, LIST_PREVIEW_ROWS)");
+    expect(source).toContain("uniqueRowKeys(visibleStatuses.map((s) => s.path))");
+    expect(source).toContain("{#each visibleStatuses as s, i (visibleStatusKeys[i])}");
+    expect(source).toContain(
+      '<ListPreviewToggle total={statuses.length} noun="changes" bind:expanded={showAllChanges} class="mt-2" />',
+    );
+    expect(source).toContain("showAllChanges = false");
+    // Exact totals remain derived from the full statuses array, not the sliced preview.
+    expect(source).toContain("let dash = $derived(summarizeStatuses(statuses));");
+    expect(source).toContain('let stagedFiles = $derived(statuses.filter((s) => classifyFileChange(s) === "staged"));');
+    expect(source).toContain('let unstagedFiles = $derived(statuses.filter((s) => classifyFileChange(s) === "unstaged"));');
+    expect(source).toContain('let untrackedFiles = $derived(statuses.filter((s) => classifyFileChange(s) === "untracked"));');
+    expect(source).toContain('let conflictedFiles = $derived(statuses.filter((s) => classifyFileChange(s) === "conflict"));');
+    expect(source).toContain("Active changes ({statuses.length})");
+  });
+
 
   /**
    * The selection effect reads `$repoStore`, which publishes on every draft
