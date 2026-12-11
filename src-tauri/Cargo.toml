@@ -27,6 +27,9 @@ gui = [
     "dep:rfd",
     "dep:wry",
 ]
+# Opt-in external task tracker adapters (`src/task_source/`). Excluded from
+# default GUI and headless builds until wired into runtime commands.
+task-sources = []
 
 [lib]
 name = "waylode_lib"
