@@ -11,7 +11,7 @@ metadata:
 
 # Waylode insights
 
-Waylode's `waylode-mcp` server exposes **86 canonical tools** (**74 `waylode_*`** + **12 `devmap_*`**) and **4 MCP Prompts** (**46** read-only tools with `readOnlyHint: true`, and **40** mutating tools — **33** non-destructive and **7** destructive). Set `WAYLODE_MCP_NO_DEVMAP=1` (legacy `GITPULSE_MCP_NO_DEVMAP=1`) when standalone `devmap mcp` is already loaded to suppress the 12 embedded `devmap_*` tools and expose only the **74 `waylode_*`** tools without tool-name collisions. Legacy `gitpulse_*` tool aliases are accepted silently (or advertised when `WAYLODE_MCP_EXPOSE_LEGACY=1`).
+Waylode's `waylode-mcp` server exposes **87 canonical tools** (**75 `waylode_*`** + **12 `devmap_*`**) and **4 MCP Prompts** (**47** read-only tools with `readOnlyHint: true`, and **40** mutating tools — **33** non-destructive and **7** destructive). Set `WAYLODE_MCP_NO_DEVMAP=1` (legacy `GITPULSE_MCP_NO_DEVMAP=1`) when standalone `devmap mcp` is already loaded to suppress the 12 embedded `devmap_*` tools and expose only the **75 `waylode_*`** tools without tool-name collisions. Legacy `gitpulse_*` tool aliases are accepted silently (or advertised when `WAYLODE_MCP_EXPOSE_LEGACY=1`).
 
 Read-only tools never touch git or task state: they create and migrate nothing. All mutating and destructive tools except the host-wide `waylode_awake_session` require the repository to be **trusted** in Waylode, and git mutations additionally run through `harness::guard_command`. `waylode_awake_session` has no repository to trust; instead it is refused until the person turns on the `awake` tool family (`"mcp": {"awake": true}` in `tools.json`), which starts off. Read-only tools also answer a repository that is *inert* (its own Git setup runs no program), except the agent-to-agent reads (`waylode_agent_peers`, `waylode_agent_peek`, `waylode_agent_status`) and the task board's reads (`waylode_list_tasks`, `waylode_get_task`), which need trust. A trust refusal (`REPOSITORY_TRUST_REQUIRED` or `untrusted_repository`) is the person's step: relay its text, do not retry, and never run `waylode-mcp trust` yourself. Destructive tools (`waylode_delete_task`, `waylode_merge_tasks`, `waylode_worktree_prune`, `waylode_worktree_merge`, `waylode_worktree_merge_batch`, `waylode_checkpoint_restore`, `waylode_session_teardown`) are marked `destructiveHint: true`.
 
@@ -43,6 +43,7 @@ It surfaces Waylode-owned facts and selected **DevCouncil** modules (in-process 
 | `waylode_turn_checkpoints` | Read-only list of per-turn worktree snapshots or bounded patch by `id` |
 | `waylode_host_load` | Host load tier, binding resource, `defer_background`, `recommended_max_workers`, and governor relief state (see `waylode:load`) |
 | `waylode_awake_status` | Host-wide Keep Awake state (macOS): session, lid/battery/thermal readings, sudoers and LaunchAgent backstop readiness, waiting audio outputs, throttled browsers; `repo_path` optional and ignored |
+| `waylode_list_refs` | Paginated local branches, remote-tracking branches, tags, configured remotes, and exact ref counts (`kind`, `remote`, `prefix`, `limit`, `cursor`) |
 | `waylode_campaign_audit` | Multi-lane campaign health, convergence, and stalled-lane audit (see `waylode:worktrees`) |
 
 ### Code intelligence (`waylode_codeintel_*` & embedded `devmap_*`)
@@ -106,9 +107,9 @@ waylode-mcp call waylode_collision_risk repo_path=/abs/repo path=src/lib.rs --co
 waylode-mcp call waylode_agent_send --write repo_path=/abs/repo from_peer=claude:coord to_peers='["codex-1","agy-1"]' body='Ready'
 printf '{"repo_path":"/abs/repo","from_peer":"claude:coord","to_peers":["codex-1"],"body":"Ready"}\n' | waylode-mcp call waylode_agent_send --write --json -
 waylode-mcp read waylode://server/manifest    # resources and URI templates
-waylode-mcp read waylode://status/abs/repo    # repo facets: status, peers, threads, handoffs, radar, blast
+waylode-mcp read waylode://status/abs/repo    # repo facets: status, peers, threads, handoffs, radar, blast, refs
 # Also: waylode://peers{+repo_path}, waylode://threads{+repo_path}, waylode://handoffs{+repo_path},
-#       waylode://radar{+repo_path}, waylode://blast{+repo_path}
+#       waylode://radar{+repo_path}, waylode://blast{+repo_path}, waylode://refs{+repo_path}
 ```
 
 `call` runs the server's own in-process validation, trust, and policy gates. Non-read-only tools require `--write`. Pass `repo_path` explicitly as a literal absolute path (never `$PWD`), pass array arguments as JSON-quoted values (e.g. `to_peers='[...]'`), or pass a full JSON object via `--json -` on stdin.
