@@ -49,7 +49,7 @@ async function fixture() {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "gitpulse-vendor-regression-")));
   const upstream = path.join(root, "upstream");
   for (const dir of ["scripts", "src-tauri/vendored", "upstream/rust/dc-redact/src"]) mkdirSync(path.join(root, dir), { recursive: true });
-  for (const file of ["vendor-crates.mjs", "usage.mjs", "columns.mjs"]) cpSync(new URL(file, import.meta.url), path.join(root, "scripts", file));
+  for (const file of ["vendor-crates.mjs", "generate-dcgrep-wire.mjs", "usage.mjs", "columns.mjs"]) cpSync(new URL(file, import.meta.url), path.join(root, "scripts", file));
   writeFileSync(path.join(upstream, "rust/Cargo.toml"), '[workspace]\n[workspace.package]\nversion = "1.0.0"\n');
   writeFileSync(path.join(upstream, "rust/dc-redact/Cargo.toml"), '[package]\nname = "dc-redact"\nversion.workspace = true\n');
   writeFileSync(path.join(upstream, "rust/dc-redact/src/lib.rs"), "pub const VALUE: u8 = 7;\n");
@@ -257,7 +257,7 @@ it("updates one crate without reading or rewriting unrelated upstreams", async (
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "gitpulse-vendor-scope-")));
   try {
     for (const dir of ["scripts", "src-tauri/vendored/untouched", "upstream/rust/dc-redact/src"]) mkdirSync(path.join(root, dir), { recursive: true });
-    for (const file of ["vendor-crates.mjs", "usage.mjs", "columns.mjs"]) cpSync(new URL(file, import.meta.url), path.join(root, "scripts", file));
+    for (const file of ["vendor-crates.mjs", "generate-dcgrep-wire.mjs", "usage.mjs", "columns.mjs"]) cpSync(new URL(file, import.meta.url), path.join(root, "scripts", file));
     writeFileSync(path.join(root, "upstream/rust/Cargo.toml"), "[workspace]\n[workspace.package]\nversion = \"1.0.0\"\n");
     writeFileSync(path.join(root, "upstream/rust/dc-redact/Cargo.toml"), "[package]\nname = \"dc-redact\"\nversion.workspace = true\n");
     writeFileSync(path.join(root, "upstream/rust/dc-redact/src/lib.rs"), "pub const VALUE: u8 = 7;\n");

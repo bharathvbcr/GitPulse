@@ -20,7 +20,10 @@ const REPO = path.resolve(HERE, "..");
 export const DEFAULT_SCHEMA_PATH = path.join(REPO, "contracts", "dcgrep.schema.json");
 export const DEFAULT_OUTPUT_PATH = path.join(REPO, "src-tauri", "src", "engine", "dcgrep_wire.rs");
 
-/** Map canonical schema $defs names to Waylode's idiomatic Rust wire names. */
+/**
+ * Map canonical schema $defs names to Waylode's idiomatic Rust wire names.
+ * @type {Readonly<Record<string, string>>}
+ */
 const RUST_TYPE_NAME = Object.freeze({
   ErrorResponse: "ErrorResponse",
   HealthCapabilities: "HealthCapabilities",
