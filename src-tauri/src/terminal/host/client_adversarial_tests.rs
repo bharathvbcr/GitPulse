@@ -1049,7 +1049,7 @@ fn a_spawn_confirmed_between_the_two_reads_of_an_adoption_is_not_ended() {
     app.sessions.connect_host().unwrap();
 
     assert!(
-        lock(&host.inner.proxies).contains_key("term-9-race"),
+        read_lock(&host.inner.proxies).contains_key("term-9-race"),
         "the spawn the host confirmed during the adoption lost its proxy"
     );
     assert!(
@@ -1374,7 +1374,7 @@ fn vouched_and_proxies_name_the_same_sessions_after_a_clean_restart() {
     });
     std::thread::sleep(Duration::from_millis(500));
 
-    let mut proxies: Vec<String> = lock(&client.inner.proxies).keys().cloned().collect();
+    let mut proxies: Vec<String> = read_lock(&client.inner.proxies).keys().cloned().collect();
     proxies.sort();
     let mut vouched: Vec<String> = lock(&client.inner.vouched).held.iter().cloned().collect();
     vouched.sort();
@@ -1405,7 +1405,7 @@ fn proxies_do_not_keep_a_session_vouched_does_not_hold() {
     std::thread::sleep(Duration::from_millis(500));
 
     assert!(!app.host.knows("term-old"), "the answer `knows` gives");
-    let mut proxies: Vec<String> = lock(&client.inner.proxies).keys().cloned().collect();
+    let mut proxies: Vec<String> = read_lock(&client.inner.proxies).keys().cloned().collect();
     proxies.sort();
     assert_eq!(
         proxies,

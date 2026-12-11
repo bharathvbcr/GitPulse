@@ -356,13 +356,10 @@ pub type Spawned = TerminalSpawned;
 /// What `context` answers.
 pub type Context = TerminalContext;
 
-/// Writes one frame in a single `write_all`, so frames written by different
-/// threads under one lock never interleave.
-pub fn write_frame(
-    out: &mut impl Write,
-    header: &impl Serialize,
-    payload: &[u8],
-) -> io::Result<()> {
+/// Encodes one frame into its length-prefixed wire representation without
+/// writing to a stream, so queued writers can batch multiple frames into a
+/// single socket write without changing the wire format.
+pub fn encode_frame(header: &impl Serialize, payload: &[u8]) -> io::Result<Vec<u8>> {
     let header = serde_json::to_vec(header).map_err(io::Error::other)?;
     if header.len() > MAX_HEADER_BYTES || payload.len() > MAX_PAYLOAD_BYTES {
         return Err(io::Error::new(
@@ -379,6 +376,17 @@ pub fn write_frame(
     frame.extend_from_slice(&header);
     frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
     frame.extend_from_slice(payload);
+    Ok(frame)
+}
+
+/// Writes one frame in a single `write_all`, so frames written by different
+/// threads under one lock never interleave.
+pub fn write_frame(
+    out: &mut impl Write,
+    header: &impl Serialize,
+    payload: &[u8],
+) -> io::Result<()> {
+    let frame = encode_frame(header, payload)?;
     out.write_all(&frame)?;
     out.flush()
 }

@@ -413,13 +413,13 @@ fn delivered_exits_are_not_vouched_for_while_their_recording_is_pending() {
     app.sessions.connect_host().unwrap();
     let client = app.sessions.host.clone();
     let conn = client.inner.current().unwrap();
-    let before = *lock(&conn.delivered);
+    let before = conn.delivered_total();
 
     for id in &ids {
         fake.end(id);
     }
     let deadline = Instant::now() + Duration::from_secs(10);
-    while *lock(&conn.delivered) < before + ids.len() as u64 {
+    while conn.delivered_total() < before + ids.len() as u64 {
         assert!(Instant::now() < deadline, "the exits were not delivered");
         std::thread::sleep(Duration::from_millis(1));
     }
