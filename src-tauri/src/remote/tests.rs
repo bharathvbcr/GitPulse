@@ -1290,8 +1290,10 @@ fn manvi_tickets_enforce_single_use_hash_binding_hard_deny_and_enterprise_policy
                          action_sha256: &str,
                          kind: ApprovalDecisionKind,
                          cache_requested: bool,
-                         step_up: bool,
-                         nonce: &str| {
+                         step_up: bool| {
+        let mut nonce_bytes = [0u8; 16];
+        getrandom::fill(&mut nonce_bytes).expect("CSPRNG nonce");
+        let nonce = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(nonce_bytes);
         let signed = sign_approval_decision_software(
             &mob_p256_secret,
             "mob-iphone-1",
@@ -1299,7 +1301,7 @@ fn manvi_tickets_enforce_single_use_hash_binding_hard_deny_and_enterprise_policy
             ticket_id,
             action_sha256,
             kind,
-            nonce,
+            &nonce,
             now,
             now + 60,
         )
@@ -1319,7 +1321,6 @@ fn manvi_tickets_enforce_single_use_hash_binding_hard_deny_and_enterprise_policy
                 ApprovalDecisionKind::AllowOnce,
                 true,
                 true,
-                "mn-1",
             ),
             &mob_cert,
             &rev_cache,
@@ -1335,7 +1336,6 @@ fn manvi_tickets_enforce_single_use_hash_binding_hard_deny_and_enterprise_policy
                 ApprovalDecisionKind::AllowOnce,
                 false,
                 false,
-                "mn-2",
             ),
             &mob_cert,
             &rev_cache,
@@ -1352,7 +1352,6 @@ fn manvi_tickets_enforce_single_use_hash_binding_hard_deny_and_enterprise_policy
                 ApprovalDecisionKind::AllowOnce,
                 false,
                 true,
-                "mn-2b",
             ),
             &mob_cert,
             &rev_cache,
@@ -1378,7 +1377,6 @@ fn manvi_tickets_enforce_single_use_hash_binding_hard_deny_and_enterprise_policy
                     ApprovalDecisionKind::Deny,
                     false,
                     false,
-                    "mn-deny-1",
                 ),
                 &mob_cert,
                 &rev_cache,
@@ -1410,7 +1408,6 @@ fn manvi_tickets_enforce_single_use_hash_binding_hard_deny_and_enterprise_policy
                     ApprovalDecisionKind::DenyAndInterrupt,
                     false,
                     false,
-                    "mn-deny-stop-1",
                 ),
                 &mob_cert,
                 &rev_cache,
@@ -1445,7 +1442,6 @@ fn manvi_tickets_enforce_single_use_hash_binding_hard_deny_and_enterprise_policy
                 ApprovalDecisionKind::AllowOnce,
                 false,
                 false,
-                "mn-3",
             ),
             &mob_cert,
             &rev_cache,
