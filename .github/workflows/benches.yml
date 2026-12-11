@@ -1,38 +1,50 @@
 name: Benchmarks
 
-# Runs the benches in src-tauri/benches in smoke mode (3 samples per row) on
-# each runner class, uploads their JSON reports, and fails when a work counter
-# changes or a row's min-of-N time regresses past the ratio documented in
-# docs/PERFORMANCE.md ("Benchmark harness"), against the committed baseline for
-# that runner class (src-tauri/benches/baselines/<runner>.json).
+# Runs all 21 shared-harness benches in src-tauri/benches in smoke mode (3
+# samples per row) on each runner class, uploads their JSON reports, and fails
+# when a work counter changes or a row's min-of-N time regresses past the ratio
+# documented in docs/PERFORMANCE.md ("Benchmark harness"), against the latest
+# green `bench-<os>` artifact from `main`.
 #
 # Scheduled and manual only, never on a pull request: a wall-clock comparison on
 # a shared runner is a trend, not a gate for a change that did not touch the
 # measured code, and a flaky required check is worse than none. A separate
 # workflow so a red result here is its own check, as deep-checks.yml is.
 #
-# Seeding a baseline: a runner class with no committed baseline does not fail
-# the job and does not compare. Smoke still has to pass. The `bench-<runner>`
-# artifact is that run's measurements. Commit one with:
-#   node scripts/bench-compare.mjs --results <unzipped dir> \
-#        --write-baseline src-tauri/benches/baselines/<runner>.json
-# After that file exists, this job fails on a work-counter change or a
-# regression. Invoking bench-compare without a baseline still exits 2; only
-# this workflow treats "no file yet" as bootstrap.
+# Bootstrapping or recovering after artifact retention expires: scheduled runs
+# fail closed with exit code 2 when no valid prior `bench-<os>` artifact exists
+# on `main`. To seed a fresh baseline artifact, trigger this workflow via
+# `workflow_dispatch` with `bootstrap_baseline: true` on `main`. That manual
+# run executes all benches in smoke mode, uploads `bench-<os>`, and skips
+# comparison only for that dispatch.
 on:
   schedule:
     # Nightly, off the hour and off the other scheduled runs (03:17, 04:41).
     - cron: "37 5 * * *"
   # Run by hand on a branch, so a fix is verified before its PR exists.
+  # Set bootstrap_baseline=true only when seeding the first artifact on main or
+  # recovering after artifact retention expires.
   workflow_dispatch:
+    inputs:
+      bootstrap_baseline:
+        description: "Skip comparison against prior green artifacts to seed a fresh baseline"
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-# Fail closed: this job only checks out, builds and measures.
+# Fail closed: this job only checks out, builds, measures, and reads prior
+# workflow artifacts for comparison. Never grant contents: write.
 permissions:
   contents: read
+  actions: read
+
+env:
+  # The DevCouncil commit `devmap` is built from for `worktree_create`, matching
+  # ci.yml and the vendored devmap-* crates (store schema 30).
+  DEVMAP_REV: 50c59247868fa3ffa0a9958ffefe97ce8e29e918
 
 jobs:
   benches:
@@ -90,6 +102,34 @@ jobs:
       - name: Frontend Vite Build
         run: bun run build
 
+      # `worktree_create` drives the real `devmap` CLI to build its fixture's
+      # anchor store; cached and schema-checked exactly as in ci.yml.
+      - name: Cache devmap
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/devmap
+          key: devmap-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
+
+      - name: Install devmap
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$HOME/.cache/gitpulse-ci/devmap"
+          if [ ! -x "$root/bin/devmap" ]; then
+            cargo install --git https://github.com/bharathvbcr/DevCouncil --rev "$DEVMAP_REV" devmap-cli --locked --root "$root"
+          fi
+          echo "$root/bin" >> "$GITHUB_PATH"
+          "$root/bin/devmap" --version
+
+      - name: Installed devmap matches the vendored schema
+        run: bun run check:vendor-schema
+
+      - name: Keep the verified devmap build
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/devmap
+          key: devmap-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
+
       # terminal_pty and idle_wakeups spawn the real PTY daemon next to the
       # bench binary's release target directory; `cargo bench` does not
       # build crate `[[bin]]` targets on its own.
@@ -116,7 +156,7 @@ jobs:
           done
           exit "$failed"
         env:
-          BENCHES: graph_diff watcher repo_read command_timings mcp_protocol terminal_pty idle_wakeups live_index worktree_teardown alerts_worker_throughput notify_stdin_bench leak_scan
+          BENCHES: admission alerts_worker_throughput analyzer_scans churn_spawns command_timings commit_graph_history git_inprocess_reads graph_diff graph_hit_path graph_spawns graph_window idle_wakeups leak_scan live_index mcp_protocol notify_stdin_bench repo_read terminal_pty watcher worktree_create worktree_teardown
 
       - name: Upload bench reports
         if: always()
@@ -126,17 +166,73 @@ jobs:
           path: bench-results/*.json
           if-no-files-found: error
 
-      # No committed baseline yet: the artifact from the step above is the
-      # measurement. Comparing would exit 2 (bench-compare refuses to call a
-      # missing file a pass). Say so and let smoke stand. A committed baseline
-      # is compared, and a regression fails the job.
-      - name: Compare against the committed baseline
+      - name: Bootstrap baseline notice
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.bootstrap_baseline == true }}
+        shell: bash
+        run: |
+          echo "::notice title=Bootstrap baseline run::Skipped comparison because workflow_dispatch was invoked with bootstrap_baseline=true. The uploaded bench-${{ matrix.os }} artifact seeds the rolling baseline for subsequent runs on main."
+
+      # Locate the latest successful benches.yml run on main that still has a
+      # non-expired bench-<os> artifact, unzip it, and validate/convert its
+      # JSON reports into a schema-1 baseline file. Fail closed with exit 2 if
+      # no valid prior artifact exists or if validation fails.
+      - name: Fetch prior green baseline
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.bootstrap_baseline == true) }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: bench-${{ matrix.os }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          run_ids="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/benches.yml/runs?branch=main&status=success&per_page=20" \
+            | jq -r --argjson current_id "$CURRENT_RUN_ID" '.workflow_runs[] | select(.id != $current_id) | .id')" || {
+              echo "::error title=Failed to query prior runs::Could not query prior successful benches.yml runs on main."
+              exit 2
+            }
+
+          artifact_id=""
+          source_run_id=""
+          for run_id in $run_ids; do
+            artifact_id="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/artifacts?per_page=100" \
+              | jq -r --arg name "$ARTIFACT_NAME" '[.artifacts[] | select(.name == $name and (.expired | not)) | .id][0] // empty')" || {
+                echo "::error title=Failed to list artifacts::Could not list artifacts for benches.yml run ${run_id}."
+                exit 2
+              }
+            if [[ -n "$artifact_id" ]]; then
+              source_run_id="$run_id"
+              break
+            fi
+          done
+
+          if [[ -z "$artifact_id" ]]; then
+            echo "::error title=No prior green bench artifact::No non-expired ${ARTIFACT_NAME} artifact was found from a successful benches.yml run on main. Trigger benches.yml via workflow_dispatch with bootstrap_baseline=true on main to seed a fresh baseline."
+            exit 2
+          fi
+
+          prior_dir="/tmp/prior-bench-results"
+          rm -rf "$prior_dir" /tmp/prior-bench.zip /tmp/prior-baseline.json
+          mkdir -p "$prior_dir"
+          gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}/zip" > /tmp/prior-bench.zip || {
+            echo "::error title=Artifact download failed::Could not download ${ARTIFACT_NAME} (artifact ${artifact_id}) from run ${source_run_id}."
+            exit 2
+          }
+          unzip -q -o /tmp/prior-bench.zip -d "$prior_dir" || {
+            echo "::error title=Artifact unzip failed::Could not unzip ${ARTIFACT_NAME} (artifact ${artifact_id}) from run ${source_run_id}."
+            exit 2
+          }
+
+          echo "Fetched ${ARTIFACT_NAME} (artifact ${artifact_id}) from green run ${source_run_id}"
+          node scripts/bench-compare.mjs --results "$prior_dir" --write-baseline /tmp/prior-baseline.json
+
+      # Strict comparison against the temporary baseline generated from the
+      # prior green artifact. scripts/bench-compare.mjs exits 2 on missing or
+      # cross-runner baselines and exits 1 on work-counter changes or gated
+      # timing regressions.
+      - name: Compare against prior green baseline
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.bootstrap_baseline == true) }}
         shell: bash
         run: |
           set -euo pipefail
-          baseline="src-tauri/benches/baselines/${{ matrix.os }}.json"
-          if [[ ! -f "$baseline" ]]; then
-            echo "::notice title=Bench baseline not committed::No ${baseline} in the tree. Smoke passed and the bench-${{ matrix.os }} artifact holds this run's measurements. Nothing was compared. Commit a baseline with: node scripts/bench-compare.mjs --results <unzipped artifact> --write-baseline ${baseline}"
-            exit 0
-          fi
-          node scripts/bench-compare.mjs --results bench-results --baseline "$baseline"
+          node scripts/bench-compare.mjs --results bench-results --baseline /tmp/prior-baseline.json
+
