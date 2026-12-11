@@ -100,6 +100,7 @@
     "allow-cmd-codeintel-suspects",
     "allow-cmd-codeintel-symbols-for-file",
     "allow-cmd-collision-risk",
+    "allow-cmd-collision-radar-state",
     "allow-cmd-commit",
     "allow-cmd-commit-graph-write",
     "allow-cmd-commit-graph-write-cancel",

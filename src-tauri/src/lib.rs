@@ -347,6 +347,7 @@ pub fn run() {
         .manage(workbench::WorkbenchState::default())
         .manage(mavi::MaviState::default())
         .manage(mods::ModsState::load_default())
+        .manage(insights::collision_radar::CollisionRadarState::default())
         .setup(|app| {
             use tauri::Manager as _;
             // On Windows/Linux, `tauri_plugin_single_instance` establishes
@@ -1017,6 +1018,7 @@ pub fn run() {
             cmd_workspace_link_candidates,
             cmd_insights_snapshot,
             cmd_collision_risk,
+            cmd_collision_radar_state,
             cmd_fleet_snapshot,
             cmd_fleet_record_metrics,
             cmd_markdown_render,

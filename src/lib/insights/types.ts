@@ -173,7 +173,12 @@ export interface CollisionParty {
   agent_kind: string;
 }
 
-export type EntityCollisionKind = "shared_symbol" | "contended_line" | "disjoint_symbols" | "file_level";
+export type EntityCollisionKind =
+  | "shared_symbol"
+  | "structural_duplicate"
+  | "contended_line"
+  | "disjoint_symbols"
+  | "file_level";
 
 export interface EntityCollisionVerdict {
   path: string;
@@ -182,6 +187,19 @@ export interface EntityCollisionVerdict {
   shared_symbols: string[];
   /** Closed [start, end] line-boundary intervals where the parties' edits touch or overlap. */
   contended_lines?: [number, number][];
+  /** Common git merge-base commit SHA verified against, when resolved. */
+  merge_base?: string;
+  /** Classification backend (`"ast"` or `"devmap"`). */
+  source?: string;
+}
+
+/** One 1-hop local cross-file dependent affected by a colliding file or symbol. */
+export interface LocalBlastEntry {
+  source_file: string;
+  target_file: string;
+  target_symbol: string;
+  caller_symbol: string;
+  confidence_bps: number;
 }
 
 export interface CollisionItem {
@@ -253,6 +271,17 @@ export interface CollisionRisk {
   claims_truncated?: boolean;
   /** Worktrees whose uncommitted-path scan stopped at `MAX_CHANGED_PATHS`. Omitted when empty. */
   truncated_worktrees?: string[];
+  /** Local 1-hop cross-file dependents computed via `devmap-query` when a code graph is present. Omitted when empty. */
+  local_blast?: LocalBlastEntry[];
+}
+
+/** Snapshot returned by `cmd_collision_radar_state` and streamed via `collision-radar-updated`. */
+export interface CollisionRadarSnapshot {
+  repo_path: string;
+  generation: number;
+  scanning: boolean;
+  risk: CollisionRisk;
+  updated_at_ms: number;
 }
 
 /**

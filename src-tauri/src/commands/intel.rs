@@ -396,6 +396,44 @@ pub async fn cmd_collision_risk(
     off_thread(move || Ok(crate::insights::collision_risk(&repo_path))).await
 }
 
+/// Pulls the current Collision Radar snapshot for `repo_path` and schedules a
+/// background AST structural fingerprinting + 1-hop blast-radius scan off the
+/// main IPC thread when stale or switching repositories.
+#[tauri::command(async)]
+pub async fn cmd_collision_radar_state(
+    repo_path: String,
+    refresh: Option<bool>,
+    state: tauri::State<'_, crate::insights::collision_radar::CollisionRadarState>,
+    app: tauri::AppHandle,
+) -> Result<crate::insights::collision_radar::CollisionRadarSnapshot, IpcError> {
+    use tauri::Emitter as _;
+    let trimmed = repo_path.trim().to_string();
+    if trimmed.is_empty() {
+        state.clear();
+        return Ok(crate::insights::collision_radar::CollisionRadarSnapshot {
+            repo_path: String::new(),
+            generation: 0,
+            scanning: false,
+            risk: crate::insights::empty_collisions(""),
+            updated_at_ms: 0,
+        });
+    }
+    let (snapshot, scheduled) = state.prepare_scan(&trimmed, refresh.unwrap_or(false));
+    if let Some((generation, cancel)) = scheduled {
+        let coordinator = state.inner().clone();
+        let target_repo = trimmed;
+        tauri::async_runtime::spawn_blocking(move || {
+            if let Some(updated) = coordinator.run_scan(&target_repo, generation, &cancel) {
+                let _ = app.emit(
+                    crate::insights::collision_radar::COLLISION_RADAR_UPDATED_EVENT,
+                    &updated,
+                );
+            }
+        });
+    }
+    Ok(snapshot)
+}
+
 /// The cheap facet for a whole workspace of repositories, in one round trip.
 ///
 /// Two `git` spawns per repository plus a read-only look at each repository's

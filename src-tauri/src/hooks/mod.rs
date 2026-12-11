@@ -1254,7 +1254,11 @@ pub fn collision_decision_with_claims(facts: &CollisionFacts, claims: &ClaimNoti
     // an Ask would turn an edit that cannot conflict into a refusal, because a
     // headless agent's Ask is a deny. The agent is told instead.
     if facts.entity.as_ref().is_some_and(|e| {
-        e.kind == crate::insights::EntityCollisionKind::DisjointSymbols || e.index_stale()
+        matches!(
+            e.kind,
+            crate::insights::EntityCollisionKind::DisjointSymbols
+                | crate::insights::EntityCollisionKind::StructuralDuplicate
+        ) || e.index_stale()
     }) {
         let summary = format!(
             "GitPulse: {} is also changed in another worktree, but this edit is not known to conflict.",
@@ -1458,6 +1462,17 @@ fn shared_checkout_guard_decision(
 /// promise — and must never borrow the collision sentence.
 fn entity_collision_tail(facts: &CollisionFacts) -> String {
     match facts.entity.as_ref() {
+        Some(entity)
+            if matches!(
+                entity.kind,
+                crate::insights::EntityCollisionKind::StructuralDuplicate
+            ) =>
+        {
+            format!(
+                "Same symbol(s), but the AST edits are structurally identical (formatting-only or equivalent refactor). {}",
+                entity.reason
+            )
+        }
         Some(entity)
             if matches!(
                 entity.kind,
@@ -2309,6 +2324,8 @@ fn classify_incoming_edit(
         reason: "the symbol check for this edit did not finish in time".into(),
         shared_symbols: Vec::new(),
         contended_lines: Vec::new(),
+        merge_base: None,
+        source: None,
         stale: false,
     })
 }
@@ -7552,6 +7569,7 @@ mod tests {
             claims_total: 0,
             claims_truncated: false,
             truncated_worktrees: Vec::new(),
+            local_blast: Vec::new(),
         }
     }
 
@@ -8030,6 +8048,8 @@ mod tests {
                 reason: "src/lib.rs is dirty in multiple worktrees, but no shared symbol was seen on the old-side ranges — file overlap, not a merge promise".into(),
                 shared_symbols: Vec::new(),
                 contended_lines: Vec::new(),
+                merge_base: None,
+                source: None,
                 stale: false,
             }),
         });
@@ -8066,6 +8086,8 @@ mod tests {
                 reason: "indexed generation head_sha abc is not the requested def".into(),
                 shared_symbols: Vec::new(),
                 contended_lines: Vec::new(),
+                merge_base: None,
+                source: None,
                 stale: true,
             }),
         });
@@ -8214,6 +8236,7 @@ mod tests {
             claims_total: 0,
             claims_truncated: false,
             truncated_worktrees: Vec::new(),
+            local_blast: Vec::new(),
         };
         let facts = collision_facts(&risk, Path::new("/repo"), "a.txt", &|_| String::new());
         assert!(facts.ok, "one worktree was read, so the scan ran");
@@ -8282,6 +8305,7 @@ mod tests {
             claims_total: 0,
             claims_truncated: false,
             truncated_worktrees: Vec::new(),
+            local_blast: Vec::new(),
         };
         let facts = collision_facts(&risk, Path::new("/repo"), "src/lib.rs", &no_sessions);
         assert!(!facts.ok);
@@ -11524,6 +11548,7 @@ done
             claims_total: 0,
             claims_truncated: false,
             truncated_worktrees: Vec::new(),
+            local_blast: Vec::new(),
         };
         snapshot.ledger.recording = false;
         snapshot.ledger.recording_state = "unknown".to_string();

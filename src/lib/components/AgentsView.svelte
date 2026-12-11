@@ -17,6 +17,7 @@
    * and an attempt's task by `openTaskForRun`.
    */
   import { get } from "svelte/store";
+  import { collisionRadarStore } from "../stores/collisionRadarStore";
   import {
     AlertCircle,
     Bell,
@@ -1176,6 +1177,17 @@
                     >
                       <span>{row.attentionLabel || "—"}</span>
                     </span>
+                    {#if row.attention.includes("collision") && row.repoPath}
+                      <button
+                        type="button"
+                        class="gp-btn"
+                        data-size="sm"
+                        data-testid="agents-open-collision-radar"
+                        onclick={() => collisionRadarStore.openDrawer(row.repoPath)}
+                      >
+                        Collision Radar
+                      </button>
+                    {/if}
                     {#if attTs !== null}
                       <time class="text-micro text-textMuted tabular-nums shrink-0" datetime={safeIsoDatetime(attTs)}>
                         {formatAge(attTs, now)}
@@ -1535,6 +1547,17 @@
                         {/if}
                         <span>{row.attentionLabel || "—"}</span>
                       </span>
+                      {#if row.attention.includes("collision") && row.repoPath}
+                        <button
+                          type="button"
+                          class="gp-btn"
+                          data-size="sm"
+                          data-testid="agents-row-collision-radar"
+                          onclick={() => collisionRadarStore.openDrawer(row.repoPath)}
+                        >
+                          Collision Radar
+                        </button>
+                      {/if}
                       {#if attTs !== null}
                         <time
                           class="text-micro text-textMuted tabular-nums shrink-0"

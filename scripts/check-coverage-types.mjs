@@ -13,8 +13,8 @@
  *   (c) a shared field whose normalized wire type or backend-required
  *       presence no longer agrees.
  *
- * SCOPE: see CONTRACTS below for exactly what is checked — 178 contracts over
- * 460 structs, spanning both wire surfaces: command returns and event payloads.
+ * SCOPE: see CONTRACTS below for exactly what is checked — 179 contracts over
+ * 462 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -205,9 +205,10 @@ export const CONTRACTS = Object.freeze([
   { label: "insights", rustPath: rust("insights", "mod.rs"), tsPath: ts("insights", "types.ts"), structs: [
     "WorktreeSummary", "AgentKindCount", "AgentSummary", "WorktreeFacet", "ChangesFacet",
     "LiveSession", "LiveSessionNode", "LiveWorktree", "LiveKindStatus", "LiveSessionFacet", "SharedWorktree",
-    "CollisionParty", "CollisionItem", "CollisionRisk", "InsightsSnapshot", "StageTimings",
+    "CollisionParty", "CollisionItem", "LocalBlastEntry", "CollisionRisk", "InsightsSnapshot", "StageTimings",
     "ChangedFile", "ActiveChanges", "ChangeContext", "McpToolInfo", "McpInfo",
   ] },
+  { label: "collision-radar", rustPath: rust("insights", "collision_radar.rs"), tsPath: ts("insights", "types.ts"), structs: ["CollisionRadarSnapshot"] },
   // `gitpulse_merge_conflicts`: an agent branches on `ok`, `truncated` and the
   // counts to tell a floor from the whole, so a renamed field would read as a
   // clean, complete answer. `MergeCandidate` (the `verdict` of each pair) is an

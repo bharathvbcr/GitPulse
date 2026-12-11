@@ -6,6 +6,8 @@
   import { invoke } from "./lib/ipc/invoke";
   import { listen } from "@tauri-apps/api/event";
   import { currentRepoPath, repoStore, pathsTrustedForBackground } from "./lib/stores/repoStore";
+  import { collisionRadarStore } from "./lib/stores/collisionRadarStore";
+  import type { CollisionParty } from "./lib/insights/types";
   import { repoMetrics } from "./lib/metrics/repoMetrics";
   import { liveIndex } from "./lib/codeintel/liveIndex";
   import { autoInit } from "./lib/codeintel/autoInit";
@@ -170,6 +172,7 @@
   const loadCommandPalette = () => import("./lib/components/CommandPalette.svelte");
   const loadDiagnosticsModal = () => import("./lib/components/DiagnosticsModal.svelte");
   const loadBranchCleanupModal = () => import("./lib/components/BranchCleanupModal.svelte");
+  const loadCollisionRadarDrawer = () => import("./lib/components/CollisionRadarDrawer.svelte");
   // Opened from the first-run card, the tools panels and the palette, never
   // at startup; it renders nothing until `onboardingStore.wizard.open`.
   const loadSetupWizard = () => import("./lib/components/onboarding/SetupWizard.svelte");
@@ -1746,10 +1749,11 @@
   $effect(() => {
     // Only a genuine repo switch closes the Rebase modal; a status poll or a
     // stats batch must not dismiss a modal the user is working in.
-    void $currentRepoPath;
+    const path = $currentRepoPath;
     untrack(() => {
       isRebaseModalOpen = false;
       isBranchCleanupOpen = false;
+      collisionRadarStore.syncRepo(path);
     });
   });
 </script>
@@ -2145,6 +2149,39 @@
     {/if}
     {#if branchCleanupMounted}
       <LazyMount load={loadBranchCleanupModal} name="Branch cleanup" props={{ isOpen: isBranchCleanupOpen, onClose: () => (isBranchCleanupOpen = false) }} />
+    {/if}
+    {#if $collisionRadarStore.open}
+      <LazyMount
+        load={loadCollisionRadarDrawer}
+        name="Collision Radar"
+        props={{
+          onInspectDiff: (filePath: string, worktreePath?: string) => {
+            collisionRadarStore.closeDrawer();
+            interfaceStore.setGlobalSurface("repository");
+            const openAndDiff = () => {
+              repoStore.setActiveTab("code");
+              void repoStore.selectFileDiff(filePath);
+            };
+            if (worktreePath && worktreePath !== $repoStore.currentPath) {
+              void repoStore.openRepo(worktreePath, { onReady: openAndDiff });
+            } else {
+              openAndDiff();
+            }
+          },
+          onFocusWorktree: (worktreePath: string) => {
+            collisionRadarStore.closeDrawer();
+            interfaceStore.setGlobalSurface("repository");
+            void repoStore.openRepo(worktreePath);
+          },
+          onJumpToAgent: (party: CollisionParty) => {
+            collisionRadarStore.closeDrawer();
+            if (party.path && party.path !== $repoStore.currentPath) {
+              void repoStore.openRepo(party.path);
+            }
+            interfaceStore.setAgentsOpen(true);
+          },
+        }}
+      />
     {/if}
     <LeaderHud />
     <Tooltip />
