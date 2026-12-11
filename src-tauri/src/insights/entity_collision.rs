@@ -912,7 +912,13 @@ pub fn enrich_item(
 ) -> crate::insights::CollisionRisk {
     let index = focus
         .and_then(|path| risk.items.iter().position(|item| item.path == path))
-        .filter(|&index| risk.items[index].worktrees.len() > 1);
+        .filter(|&index| {
+            risk.items[index].worktrees.len() > 1
+                && risk.items[index]
+                    .worktrees
+                    .iter()
+                    .all(|party| !party.change_kind.has_committed())
+        });
     if let Some(index) = index {
         let verdict = classify_overlapping_path(&risk.items[index]);
         risk.items[index].entity = Some(verdict);
@@ -1170,6 +1176,7 @@ mod tests {
                             path: (*path).to_string(),
                             branch: None,
                             agent_kind: String::new(),
+                            change_kind: crate::insights::CollisionChangeKind::Uncommitted,
                         })
                         .collect(),
                     entity: None,
@@ -1326,6 +1333,7 @@ class C:
             path: dir.path().to_string_lossy().into_owned(),
             branch: None,
             agent_kind: "claude".into(),
+            change_kind: crate::insights::CollisionChangeKind::Uncommitted,
         };
         classify_overlapping_path(&CollisionItem {
             path: FILE.into(),
@@ -1343,6 +1351,7 @@ class C:
             path: dir.path().to_string_lossy().into_owned(),
             branch: None,
             agent_kind: "claude".into(),
+            change_kind: crate::insights::CollisionChangeKind::Uncommitted,
         }
     }
 
@@ -1451,6 +1460,7 @@ class C:
             path: "/nonexistent/gp-write".into(),
             branch: None,
             agent_kind: String::new(),
+            change_kind: crate::insights::CollisionChangeKind::Uncommitted,
         };
         let v = classify_incoming(
             FILE,
@@ -1680,6 +1690,7 @@ class C:
                 branch: String::new(),
                 session: String::new(),
                 agent_kind: String::new(),
+                change_kind: crate::insights::CollisionChangeKind::Uncommitted,
             }],
             partial: String::new(),
             entity: Some(v.clone()),
@@ -1733,6 +1744,7 @@ class C:
                     path: dir.path().to_string_lossy().into_owned(),
                     branch: None,
                     agent_kind: "claude".into(),
+                    change_kind: crate::insights::CollisionChangeKind::Uncommitted,
                 })
                 .collect(),
             entity: None,

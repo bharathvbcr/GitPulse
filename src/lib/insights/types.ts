@@ -167,10 +167,13 @@ export interface ChangesFacet {
   truncated: boolean;
 }
 
+export type CollisionChangeKind = "uncommitted" | "committed" | "both";
+
 export interface CollisionParty {
   path: string;
   branch: string | null;
   agent_kind: string;
+  change_kind?: CollisionChangeKind;
 }
 
 export type EntityCollisionKind = "shared_symbol" | "contended_line" | "disjoint_symbols" | "file_level";

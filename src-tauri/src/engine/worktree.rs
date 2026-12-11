@@ -2039,6 +2039,133 @@ pub fn changed_paths_only(
     Ok((paths, truncated))
 }
 
+/// True when `oid` is a full-length commit object id (40 or 64 hex chars) and
+/// not the all-zeros sentinel Git prints for an unborn `HEAD`.
+pub fn is_valid_commit_oid(oid: &str) -> bool {
+    crate::engine::git_writer::is_full_oid(oid) && !oid.bytes().all(|b| b == b'0')
+}
+
+/// Read-only object-database check: did `sibling_head` modify `path` relative
+/// to the merge-base with `current_head`?
+///
+/// Returns `Ok(false)` when `sibling_head` is equal to or already an ancestor
+/// of `current_head`, or when `path` was untouched between the merge-base and
+/// `sibling_head`. Never mutates Git refs, indexes, or working trees, and runs
+/// under `without_lazy_fetch` so missing promisor objects fail instead of
+/// triggering network fetches.
+pub fn committed_path_changed_since_merge_base(
+    repo_path: &str,
+    current_head: &str,
+    sibling_head: &str,
+    path: &str,
+    deadline: Option<&ScanDeadline>,
+) -> Result<bool, CommandError> {
+    if !is_valid_commit_oid(current_head) || !is_valid_commit_oid(sibling_head) {
+        return Ok(false);
+    }
+    if current_head == sibling_head {
+        return Ok(false);
+    }
+    if deadline.is_some_and(ScanDeadline::expired) {
+        return Err(DEADLINE_PASSED.to_string().into());
+    }
+    let repo = validate_repo_git_safe(repo_path)?;
+    if !repo.is_dir() {
+        return Err(format!("worktree path is not a directory: {}", repo.display()).into());
+    }
+
+    let run_git = |args: &[&str]| -> Result<crate::engine::process::BoundedRun, CommandError> {
+        if let Some(dl) = deadline {
+            if dl.expired() {
+                return Err(DEADLINE_PASSED.to_string().into());
+            }
+            crate::engine::git_cli::git_captured_with_timeout(
+                &repo,
+                args,
+                dl.remaining().max(STATUS_GRACE),
+            )
+        } else {
+            crate::engine::git_cli::git_captured(&repo, args)
+        }
+    };
+
+    let pathspec = if volume_ignores_case(&repo) {
+        format!(":(literal,icase){path}")
+    } else {
+        format!(":(literal){path}")
+    };
+
+    crate::engine::git_cli::without_lazy_fetch(|| {
+        // One `merge-base` call answers both ancestry and the base OID:
+        // `merge-base(current, sibling) == sibling` iff `sibling` is already
+        // an ancestor of `current`.
+        let mb = run_git(&["merge-base", current_head, sibling_head])?
+            .require_complete("git merge-base")?;
+        let base_oid = if mb.success {
+            let trimmed = String::from_utf8_lossy(&mb.stdout).trim().to_string();
+            if !is_valid_commit_oid(&trimmed) {
+                return Err(
+                    format!("git merge-base returned unexpected output: {trimmed:?}").into(),
+                );
+            }
+            if trimmed == sibling_head {
+                return Ok(false);
+            }
+            Some(trimmed)
+        } else if mb.status_code == 1 && mb.stderr.is_empty() && !mb.cancelled {
+            // Unrelated histories (orphan branch): no merge-base exists, so
+            // any occurrence of `path` in `sibling_head` is a diverged change.
+            None
+        } else {
+            let stderr = String::from_utf8_lossy(&mb.stderr);
+            return Err(format!(
+                "git merge-base failed (exit {}): {}",
+                mb.status_code,
+                stderr.trim()
+            )
+            .into());
+        };
+
+        let diff_run = match base_oid.as_deref() {
+            Some(base) => run_git(&[
+                "diff-tree",
+                "-r",
+                "--no-commit-id",
+                "--name-only",
+                "--no-renames",
+                "-z",
+                base,
+                sibling_head,
+                "--",
+                &pathspec,
+            ])?
+            .require_complete("git diff-tree")?,
+            None => run_git(&[
+                "ls-tree",
+                "-r",
+                "--name-only",
+                "-z",
+                sibling_head,
+                "--",
+                &pathspec,
+            ])?
+            .require_complete("git ls-tree")?,
+        };
+
+        if !diff_run.success {
+            let stderr = String::from_utf8_lossy(&diff_run.stderr);
+            return Err(format!(
+                "committed sibling diff failed (exit {}): {}",
+                diff_run.status_code,
+                stderr.trim()
+            )
+            .into());
+        }
+
+        Ok(!diff_run.stdout.is_empty())
+    })
+}
+
 /// The changed paths of one status read, cut at [`MAX_CHANGED_PATHS`], and
 /// whether anything was cut. Stops parsing at the cap, so a worktree that
 /// dirtied a hundred thousand files costs 257 strings, not a hundred thousand.

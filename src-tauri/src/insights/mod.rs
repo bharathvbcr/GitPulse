@@ -314,11 +314,49 @@ pub struct ChangesFacet {
     pub truncated: bool,
 }
 
+/// Whether a collision party holds uncommitted working-tree changes, committed
+/// branch changes ahead of the caller's `HEAD`, or both.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CollisionChangeKind {
+    #[default]
+    Uncommitted,
+    Committed,
+    Both,
+}
+
+impl CollisionChangeKind {
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    pub fn is_uncommitted(&self) -> bool {
+        matches!(self, Self::Uncommitted)
+    }
+
+    pub fn has_committed(self) -> bool {
+        matches!(self, Self::Committed | Self::Both)
+    }
+
+    pub fn has_uncommitted(self) -> bool {
+        matches!(self, Self::Uncommitted | Self::Both)
+    }
+
+    pub fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Uncommitted, Self::Uncommitted) => Self::Uncommitted,
+            (Self::Committed, Self::Committed) => Self::Committed,
+            _ => Self::Both,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CollisionParty {
     pub path: String,
     pub branch: Option<String>,
     pub agent_kind: String,
+    /// Whether this worktree holds uncommitted changes, committed branch
+    /// changes relative to the caller's `HEAD`, or both.
+    #[serde(default, skip_serializing_if = "CollisionChangeKind::is_uncommitted")]
+    pub change_kind: CollisionChangeKind,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2214,6 +2252,7 @@ fn collision_from_list_reading(
                     path: wt.path.clone(),
                     branch: wt.branch.clone(),
                     agent_kind: agent_labels(&wt.path).0,
+                    change_kind: CollisionChangeKind::Uncommitted,
                 };
                 for path in paths {
                     by_path.entry(path).or_default().push(party.clone());
@@ -2539,7 +2578,7 @@ fn scan_holders_observed(
             let read = |worktree: &str, deadline: Option<&worktree::ScanDeadline>| -> PathsRead {
                 worktree::changed_paths_only(worktree, path, deadline)
             };
-            collision_from_list_reading(
+            let mut risk = collision_from_list_reading(
                 &list,
                 &live_in(observation, &list),
                 deadline,
@@ -2548,10 +2587,226 @@ fn scan_holders_observed(
                     focus: Some(path),
                     involving: None,
                 },
-            )
+            );
+            enrich_committed_sibling_diffs(repo_path, path, &list, &mut risk, deadline);
+            risk
         }
         Err(error) => empty_collisions(error.into_message()),
     }
+}
+
+fn append_scan_error(target: &mut String, reason: &str) {
+    if reason.is_empty() {
+        return;
+    }
+    if target.is_empty() {
+        target.push_str(reason);
+    } else {
+        target.push_str("; ");
+        target.push_str(reason);
+    }
+}
+
+/// Extends a path-scoped [`CollisionRisk`] with committed sibling branch diffs
+/// against `repo_path`'s `HEAD`.
+///
+/// Reuses the already-fetched `list` from `list_worktrees_lite`, skips the
+/// current worktree, bare/unborn/prunable-missing worktrees, and siblings on
+/// the same `HEAD` or already-merged ancestors. Respects `MAX_COLLISION_SCANS`,
+/// `ScanDeadline`, and partial-clone safety (refusing object-database diffs on
+/// partial clones rather than triggering network blob fetches). Any failure or
+/// deadline cutoff marks `risk.ok = false`, `risk.truncated = true`, and
+/// updates `failed_worktrees` / `unscanned_worktrees` so callers never treat an
+/// incomplete check as a clean pass.
+pub(super) fn enrich_committed_sibling_diffs(
+    repo_path: &str,
+    path: &str,
+    list: &[WorktreeInfo],
+    risk: &mut CollisionRisk,
+    deadline: Option<&worktree::ScanDeadline>,
+) {
+    let Some(current) = list.iter().find(|wt| same_path(&wt.path, repo_path)) else {
+        return;
+    };
+    if current.is_bare || !worktree::is_valid_commit_oid(&current.head) {
+        return;
+    }
+    let current_head = current.head.as_str();
+
+    let candidates: Vec<&WorktreeInfo> = list
+        .iter()
+        .filter(|wt| {
+            !same_path(&wt.path, repo_path)
+                && !wt.is_bare
+                && !(wt.is_prunable && !wt.is_locked)
+                && worktree::is_valid_commit_oid(&wt.head)
+                && wt.head != current_head
+        })
+        .collect();
+    if candidates.is_empty() {
+        return;
+    }
+
+    let over_cap = candidates.len().saturating_sub(MAX_COLLISION_SCANS) as u32;
+    if over_cap > 0 {
+        risk.unscanned_worktrees = risk.unscanned_worktrees.max(over_cap);
+        risk.truncated = true;
+    }
+    let bounded = &candidates[..candidates.len().min(MAX_COLLISION_SCANS)];
+
+    // Group candidate siblings by HEAD OID so siblings pointing at the same
+    // commit only trigger one object-database check.
+    let mut by_head: Vec<(&str, Vec<&WorktreeInfo>)> = Vec::new();
+    for &wt in bounded {
+        if let Some((_, group)) = by_head.iter_mut().find(|(h, _)| *h == wt.head.as_str()) {
+            group.push(wt);
+        } else {
+            by_head.push((wt.head.as_str(), vec![wt]));
+        }
+    }
+
+    if deadline.is_some_and(worktree::ScanDeadline::expired) {
+        let cut = bounded.len() as u32;
+        risk.ok = false;
+        risk.truncated = true;
+        risk.unscanned_worktrees = risk.unscanned_worktrees.saturating_add(cut);
+        append_scan_error(
+            &mut risk.error,
+            &format!(
+                "{cut} worktree(s) had committed branch diffs skipped because the scan deadline passed"
+            ),
+        );
+        return;
+    }
+
+    // Refuse object-database diffs on partial clones so pre-edit checks never
+    // trigger network fetches from a promisor remote.
+    match validate_repo_git_safe(repo_path)
+        .and_then(|repo| crate::engine::object_quarantine::is_partial_clone(&repo))
+    {
+        Ok(false) => {}
+        Ok(true) => {
+            risk.ok = false;
+            risk.truncated = true;
+            risk.failed_worktrees = risk.failed_worktrees.saturating_add(bounded.len() as u32);
+            append_scan_error(
+                &mut risk.error,
+                "committed sibling branch diff check skipped on partial clone to avoid network fetches",
+            );
+            return;
+        }
+        Err(error) => {
+            risk.ok = false;
+            risk.truncated = true;
+            risk.failed_worktrees = risk.failed_worktrees.saturating_add(bounded.len() as u32);
+            append_scan_error(&mut risk.error, &error.into_message());
+            return;
+        }
+    }
+
+    let mut matched_siblings: Vec<&WorktreeInfo> = Vec::new();
+    let mut cut_off = 0u32;
+    let mut failed = 0u32;
+    let mut first_error = String::new();
+
+    for (sibling_head, group) in by_head {
+        if deadline.is_some_and(worktree::ScanDeadline::expired) {
+            cut_off = cut_off.saturating_add(group.len() as u32);
+            continue;
+        }
+        match worktree::committed_path_changed_since_merge_base(
+            repo_path,
+            current_head,
+            sibling_head,
+            path,
+            deadline,
+        ) {
+            Ok(true) => matched_siblings.extend(group),
+            Ok(false) => {}
+            Err(error) => {
+                failed = failed.saturating_add(group.len() as u32);
+                if first_error.is_empty() {
+                    first_error = error.into_message();
+                }
+            }
+        }
+    }
+
+    if failed > 0 {
+        risk.ok = false;
+        risk.truncated = true;
+        risk.failed_worktrees = risk.failed_worktrees.saturating_add(failed);
+        if !first_error.is_empty() {
+            append_scan_error(&mut risk.error, &first_error);
+        }
+    }
+    if cut_off > 0 {
+        risk.ok = false;
+        risk.truncated = true;
+        risk.unscanned_worktrees = risk.unscanned_worktrees.saturating_add(cut_off);
+        append_scan_error(
+            &mut risk.error,
+            &format!(
+                "{cut_off} worktree(s) had committed branch diffs skipped because the scan deadline passed"
+            ),
+        );
+    }
+
+    if matched_siblings.is_empty() {
+        return;
+    }
+
+    let item = if let Some(existing) = risk.items.iter_mut().find(|item| item.path == path) {
+        existing
+    } else {
+        let new_item = CollisionItem {
+            path: path.to_string(),
+            worktrees: Vec::new(),
+            entity: None,
+        };
+        if risk.items.len() >= MAX_COLLISION_ITEMS {
+            risk.items.insert(0, new_item);
+            risk.items.truncate(MAX_COLLISION_ITEMS);
+            &mut risk.items[0]
+        } else {
+            risk.items.push(new_item);
+            risk.items.sort_by(|a, b| a.path.cmp(&b.path));
+            risk.items
+                .iter_mut()
+                .find(|item| item.path == path)
+                .expect("just inserted focus item")
+        }
+    };
+
+    for wt in matched_siblings {
+        if let Some(party) = item
+            .worktrees
+            .iter_mut()
+            .find(|party| same_path(&party.path, &wt.path))
+        {
+            party.change_kind = party.change_kind.merge(CollisionChangeKind::Committed);
+        } else {
+            item.worktrees.push(CollisionParty {
+                path: wt.path.clone(),
+                branch: wt.branch.clone(),
+                agent_kind: agent_labels(&wt.path).0,
+                change_kind: CollisionChangeKind::Committed,
+            });
+        }
+    }
+
+    risk.overlapping_files = risk
+        .items
+        .iter()
+        .filter(|item| item.worktrees.len() > 1)
+        .count() as u32;
+    let mut involved = std::collections::BTreeSet::new();
+    for item in &risk.items {
+        for party in &item.worktrees {
+            involved.insert(party.path.clone());
+        }
+    }
+    risk.worktrees_involved = involved.len() as u32;
 }
 
 /// Overlapping dirty files across worktrees of `repo_path`, and dirty files
@@ -4176,6 +4431,157 @@ mod tests {
 
         let untouched = collision_for_path(repo, "not-held.txt", None);
         assert!(untouched.ok && untouched.items.is_empty(), "{untouched:?}");
+    }
+
+    #[test]
+    fn committed_sibling_branch_edit_is_detected_by_scan_holders_of_path() {
+        let (main, wt) = repo_with_one_worktree("committed");
+        let repo = main.path().to_str().unwrap();
+        fs::write(wt.join("shared.txt"), "committed-change\n").unwrap();
+        git_in(&wt, &["add", "shared.txt"]);
+        git_in(&wt, &["commit", "-m", "sibling checkpoint"]);
+
+        let risk = scan_holders_of_path(repo, "shared.txt", None);
+        assert!(risk.ok, "{risk:?}");
+        let row = risk
+            .items
+            .iter()
+            .find(|item| item.path == "shared.txt")
+            .expect("committed sibling edit should produce a row");
+        assert_eq!(row.worktrees.len(), 1, "{row:?}");
+        assert!(same_path(&row.worktrees[0].path, &wt), "{row:?}");
+        assert_eq!(row.worktrees[0].branch.as_deref(), Some("agent/committed"));
+        assert_eq!(row.worktrees[0].change_kind, CollisionChangeKind::Committed);
+
+        let untouched = scan_holders_of_path(repo, "untouched.txt", None);
+        assert!(untouched.ok && untouched.items.is_empty(), "{untouched:?}");
+    }
+
+    #[test]
+    fn already_merged_sibling_commit_is_not_reported_as_a_collision() {
+        let (main, wt) = repo_with_one_worktree("merged");
+        let repo = main.path().to_str().unwrap();
+        fs::write(wt.join("shared.txt"), "merged-change\n").unwrap();
+        git_in(&wt, &["add", "shared.txt"]);
+        git_in(&wt, &["commit", "-m", "sibling commit"]);
+
+        // Merge sibling branch into main so sibling HEAD is an ancestor of main HEAD.
+        git_in(main.path(), &["merge", "--no-edit", "agent/merged"]);
+
+        let risk = scan_holders_of_path(repo, "shared.txt", None);
+        assert!(risk.ok, "{risk:?}");
+        assert!(
+            risk.items.is_empty(),
+            "already-merged sibling commit must not be reported: {risk:?}"
+        );
+    }
+
+    #[test]
+    fn sibling_with_both_committed_and_uncommitted_edits_is_listed_once_as_both() {
+        let (main, wt) = repo_with_one_worktree("both");
+        let repo = main.path().to_str().unwrap();
+        fs::write(wt.join("shared.txt"), "committed-v1\n").unwrap();
+        git_in(&wt, &["add", "shared.txt"]);
+        git_in(&wt, &["commit", "-m", "committed edit"]);
+        fs::write(wt.join("shared.txt"), "committed-v1\ndirty-v2\n").unwrap();
+
+        let risk = scan_holders_of_path(repo, "shared.txt", None);
+        assert!(risk.ok, "{risk:?}");
+        let row = risk
+            .items
+            .iter()
+            .find(|item| item.path == "shared.txt")
+            .expect("row for shared.txt");
+        assert_eq!(row.worktrees.len(), 1, "sibling must appear once: {row:?}");
+        assert!(same_path(&row.worktrees[0].path, &wt), "{row:?}");
+        assert_eq!(row.worktrees[0].change_kind, CollisionChangeKind::Both);
+    }
+
+    #[test]
+    fn detached_head_sibling_with_committed_edit_is_detected_cleanly() {
+        let (main, wt) = repo_with_one_worktree("detached");
+        let repo = main.path().to_str().unwrap();
+        fs::write(wt.join("shared.txt"), "detached-change\n").unwrap();
+        git_in(&wt, &["add", "shared.txt"]);
+        git_in(&wt, &["commit", "-m", "detached commit"]);
+        git_in(&wt, &["checkout", "--detach", "HEAD"]);
+
+        let risk = scan_holders_of_path(repo, "shared.txt", None);
+        assert!(risk.ok, "{risk:?}");
+        let row = risk
+            .items
+            .iter()
+            .find(|item| item.path == "shared.txt")
+            .expect("detached sibling committed edit should be detected");
+        assert_eq!(row.worktrees.len(), 1, "{row:?}");
+        assert!(same_path(&row.worktrees[0].path, &wt), "{row:?}");
+        assert_eq!(row.worktrees[0].branch, None);
+        assert_eq!(row.worktrees[0].change_kind, CollisionChangeKind::Committed);
+    }
+
+    #[test]
+    fn expired_deadline_during_committed_diff_marks_scan_partial_never_clean() {
+        let (main, wt) = repo_with_one_worktree("timeout");
+        let repo = main.path().to_str().unwrap();
+        fs::write(wt.join("shared.txt"), "timeout-change\n").unwrap();
+        git_in(&wt, &["add", "shared.txt"]);
+        git_in(&wt, &["commit", "-m", "sibling commit"]);
+
+        let list = worktree::list_worktrees_lite(repo).expect("list worktrees");
+        let mut risk = CollisionRisk {
+            ok: true,
+            error: String::new(),
+            overlapping_files: 0,
+            worktrees_involved: 0,
+            scanned_worktrees: 2,
+            unscanned_worktrees: 0,
+            failed_worktrees: 0,
+            missing_worktrees: Vec::new(),
+            truncated: false,
+            items: Vec::new(),
+            shared_worktree_files: 0,
+            shared_worktrees: Vec::new(),
+            sessions_ok: true,
+            sessions_error: String::new(),
+            file_claims: Vec::new(),
+            claims_error: String::new(),
+            claims_total: 0,
+            claims_truncated: false,
+            truncated_worktrees: Vec::new(),
+        };
+        let expired = worktree::ScanDeadline::after(Instant::now(), Duration::ZERO);
+        enrich_committed_sibling_diffs(repo, "shared.txt", &list, &mut risk, Some(&expired));
+
+        assert!(!risk.ok, "expired committed diff must clear ok: {risk:?}");
+        assert!(risk.truncated, "expired committed diff must set truncated");
+        assert!(
+            risk.unscanned_worktrees > 0,
+            "expired committed diff must count unscanned worktrees: {risk:?}"
+        );
+        assert!(
+            !risk.error.is_empty(),
+            "expired committed diff must record an error reason"
+        );
+    }
+
+    #[test]
+    fn partial_clone_skips_committed_diff_without_fetching_and_marks_partial() {
+        let (main, wt) = repo_with_one_worktree("partial");
+        let repo = main.path().to_str().unwrap();
+        fs::write(wt.join("shared.txt"), "partial-change\n").unwrap();
+        git_in(&wt, &["add", "shared.txt"]);
+        git_in(&wt, &["commit", "-m", "sibling commit"]);
+        git_in(main.path(), &["config", "remote.origin.promisor", "true"]);
+
+        let risk = scan_holders_of_path(repo, "shared.txt", None);
+        assert!(!risk.ok, "partial clone must not return clean ok: {risk:?}");
+        assert!(risk.truncated);
+        assert!(risk.failed_worktrees > 0, "{risk:?}");
+        assert!(
+            risk.error.contains("partial clone"),
+            "error should explain partial clone skip: {}",
+            risk.error
+        );
     }
 
     /// S3-01/S3-08. A new file in a new directory, untracked in the holder and
