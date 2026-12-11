@@ -43,6 +43,15 @@ const MESSAGE_CAP: usize = 600;
 pub enum ConnectActionKind {
     Link,
     Register,
+    WireHooks,
+}
+
+/// Optional filters for [`build_plan_with_options`] and [`apply_with_options`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ConnectOptions {
+    /// Wire collision/lifecycle hooks (and hook binary links) without
+    /// registering or modifying MCP servers.
+    pub hooks_only: bool,
 }
 
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -1562,9 +1571,182 @@ fn cursor_local_plugin_state(cursor_dir: &Path) -> (PluginServer, Option<Connect
     (plugin, legacy_action)
 }
 
+fn claude_settings_path(home: &Path) -> PathBuf {
+    home.join(".claude").join("settings.json")
+}
+
+fn inspect_claude_hooks(
+    settings_path: &Path,
+    hook_binary: &Path,
+    plugin: &PluginServer,
+) -> (ConnectActionState, String, Vec<String>) {
+    match plugin {
+        PluginServer::Provided(id) => {
+            return (
+                ConnectActionState::Done,
+                format!(
+                    "Provided by the {id} plugin, which already wires Waylode's collision and \
+                     lifecycle hooks. Not duplicated in {}.",
+                    settings_path.display()
+                ),
+                Vec::new(),
+            );
+        }
+        PluginServer::Unknown(why) => {
+            return (
+                ConnectActionState::Blocked,
+                format!(
+                    "Could not check whether Waylode's Claude Code plugin already provides hooks \
+                     ({why}), so {} was left alone to avoid duplicate hooks.",
+                    settings_path.display()
+                ),
+                Vec::new(),
+            );
+        }
+        PluginServer::Legacy { .. } | PluginServer::None => {}
+    }
+
+    let desired =
+        match crate::workbench::claude_hook::settings_hooks_for(hook_binary, cfg!(windows)) {
+            Ok(hooks) => hooks,
+            Err(why) => {
+                return (
+                    ConnectActionState::Blocked,
+                    format!("Could not prepare Claude Code hook entries: {why}"),
+                    Vec::new(),
+                );
+            }
+        };
+
+    if let Some(parent) = settings_path.parent() {
+        if let Ok(meta) = std::fs::symlink_metadata(parent) {
+            if meta.file_type().is_symlink() {
+                return (
+                    ConnectActionState::Blocked,
+                    format!(
+                        "Left alone: refusing to write under symlinked directory {}.",
+                        parent.display()
+                    ),
+                    Vec::new(),
+                );
+            }
+            if !meta.is_dir() {
+                return (
+                    ConnectActionState::Blocked,
+                    format!("Left alone: {} is not a directory.", parent.display()),
+                    Vec::new(),
+                );
+            }
+        }
+    }
+
+    match std::fs::symlink_metadata(settings_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
+            ConnectActionState::Todo,
+            format!(
+                "Writes Waylode collision and lifecycle hooks into {}. {CLAUDE_PROFILE_NOTE}",
+                settings_path.display()
+            ),
+            Vec::new(),
+        ),
+        Err(e) => (
+            ConnectActionState::Blocked,
+            format!("Could not inspect {}: {e}", settings_path.display()),
+            Vec::new(),
+        ),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return (
+                    ConnectActionState::Blocked,
+                    format!(
+                        "Left alone: {} is not a regular file.",
+                        settings_path.display()
+                    ),
+                    Vec::new(),
+                );
+            }
+            let raw = match std::fs::read_to_string(settings_path) {
+                Ok(raw) => raw,
+                Err(e) => {
+                    return (
+                        ConnectActionState::Blocked,
+                        format!("Could not read {}: {e}", settings_path.display()),
+                        Vec::new(),
+                    );
+                }
+            };
+            let root = match serde_json::from_str::<serde_json::Value>(&raw) {
+                Ok(serde_json::Value::Object(map)) => map,
+                Ok(_) => {
+                    return (
+                        ConnectActionState::Blocked,
+                        format!(
+                            "Left alone: {} is not a JSON object.",
+                            settings_path.display()
+                        ),
+                        Vec::new(),
+                    );
+                }
+                Err(e) => {
+                    return (
+                        ConnectActionState::Blocked,
+                        format!(
+                            "Left alone: {} is not valid JSON: {e}",
+                            settings_path.display()
+                        ),
+                        Vec::new(),
+                    );
+                }
+            };
+            let existing_hooks = match root.get("hooks") {
+                None => None,
+                Some(v @ serde_json::Value::Object(_)) => Some(v),
+                Some(_) => {
+                    return (
+                        ConnectActionState::Blocked,
+                        format!(
+                            "Left alone: {} has a non-object `hooks` field.",
+                            settings_path.display()
+                        ),
+                        Vec::new(),
+                    );
+                }
+            };
+            let merged = crate::workbench::claude_hook::merge_hooks(existing_hooks, desired);
+            if existing_hooks == Some(&merged) {
+                (
+                    ConnectActionState::Done,
+                    format!(
+                        "Waylode collision and lifecycle hooks are already wired in {}. \
+                         {CLAUDE_PROFILE_NOTE}",
+                        settings_path.display()
+                    ),
+                    Vec::new(),
+                )
+            } else {
+                (
+                    ConnectActionState::Todo,
+                    format!(
+                        "Merges Waylode collision and lifecycle hooks into {} without overwriting \
+                         existing settings or hooks. {CLAUDE_PROFILE_NOTE}",
+                        settings_path.display()
+                    ),
+                    Vec::new(),
+                )
+            }
+        }
+    }
+}
+
 /// Builds the plan. Reads the filesystem and runs the agents' read-only
 /// `mcp get`; changes nothing.
 pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
+    build_plan_with_options(env, ConnectOptions::default())
+}
+
+/// Builds the plan with optional filtering (such as [`ConnectOptions::hooks_only`]).
+/// Read-only: changes nothing on disk.
+pub fn build_plan_with_options(env: &ConnectEnv, options: ConnectOptions) -> ConnectPlan {
     let mut plan = ConnectPlan {
         available: false,
         reason: String::new(),
@@ -1585,8 +1767,14 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
     // A quarantined macOS app (App Translocation) or Linux AppImage FUSE mount
     // (`/tmp/.mount_*`) disappears after quit; links and registrations pointing
     // there would break on the next launch.
-    if let Some(moved) = [&env.mcp, &env.hook]
-        .into_iter()
+    let ephemeral_sources: &[&Result<PathBuf, String>] = if options.hooks_only {
+        &[&env.hook]
+    } else {
+        &[&env.mcp, &env.hook]
+    };
+    if let Some(moved) = ephemeral_sources
+        .iter()
+        .copied()
         .flatten()
         .find(|path| is_ephemeral_mount(path))
     {
@@ -1606,12 +1794,20 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
         return plan;
     }
     let mut notes: Vec<String> = Vec::new();
-    for (name, found, legacy_alias) in [
-        ("waylode-mcp", &env.mcp, false),
-        ("waylode-hook", &env.hook, false),
-        ("gitpulse-mcp", &env.mcp, true),
-        ("gitpulse-hook", &env.hook, true),
-    ] {
+    let link_specs: Vec<(&str, &Result<PathBuf, String>, bool)> = if options.hooks_only {
+        vec![
+            ("waylode-hook", &env.hook, false),
+            ("gitpulse-hook", &env.hook, true),
+        ]
+    } else {
+        vec![
+            ("waylode-mcp", &env.mcp, false),
+            ("waylode-hook", &env.hook, false),
+            ("gitpulse-mcp", &env.mcp, true),
+            ("gitpulse-hook", &env.hook, true),
+        ]
+    };
+    for (name, found, legacy_alias) in link_specs {
         let dest = link_path(&env.home, name);
         match found {
             Ok(source) => {
@@ -1660,44 +1856,64 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
         );
         return plan;
     }
-    if let Ok(mcp) = &env.mcp {
-        let command = mcp.to_string_lossy().into_owned();
-        let cli_statuses = probe_host_clis_with(env.find_tool);
-        let mut devmap_checks: Vec<(Agent, String, Option<Vec<serde_json::Value>>)> = Vec::new();
-        for agent in AGENTS {
-            match agent {
-                IntegrationHost::Claude | IntegrationHost::Codex => {
-                    plan.agent_commands.push(AgentCommand {
-                        agent: agent.key().to_string(),
-                        label: agent.label().to_string(),
-                        add: shell_words(agent.cli_program(), &agent.add_args(&command)),
-                        verify: format!("{} mcp list", agent.cli_program()),
-                    });
-                    let Some(program) = host_cli_program(&cli_statuses, agent).map(str::to_string)
-                    else {
-                        continue;
-                    };
-                    plan.agents_found.push(agent.key().to_string());
-                    let add_line = shell_words(agent.cli_program(), &agent.add_args(&command));
-                    let registered =
-                        registration_for(agent, SERVER_NAME, &program, env.runner, &command);
-                    // The plugin list is read once: it answers both whether a plugin
-                    // already provides the server and whether one serves devmap.
-                    let mut claude_plugins = None;
-                    let plugin = match agent {
-                        IntegrationHost::Claude => match claude_plugin_list(&program, env.runner) {
-                            Ok(plugins) => {
-                                let provided = claude_plugin_server_from_list(&plugins);
-                                claude_plugins = Some(plugins);
-                                provided
+    let mut claude_plugin_for_hooks: Option<PluginServer> = None;
+    if !options.hooks_only {
+        if let Ok(mcp) = &env.mcp {
+            let command = mcp.to_string_lossy().into_owned();
+            let cli_statuses = probe_host_clis_with(env.find_tool);
+            let mut devmap_checks: Vec<(Agent, String, Option<Vec<serde_json::Value>>)> =
+                Vec::new();
+            for agent in AGENTS {
+                match agent {
+                    IntegrationHost::Claude | IntegrationHost::Codex => {
+                        plan.agent_commands.push(AgentCommand {
+                            agent: agent.key().to_string(),
+                            label: agent.label().to_string(),
+                            add: shell_words(agent.cli_program(), &agent.add_args(&command)),
+                            verify: format!("{} mcp list", agent.cli_program()),
+                        });
+                        let Some(program) =
+                            host_cli_program(&cli_statuses, agent).map(str::to_string)
+                        else {
+                            continue;
+                        };
+                        plan.agents_found.push(agent.key().to_string());
+                        let add_line = shell_words(agent.cli_program(), &agent.add_args(&command));
+                        let registered =
+                            registration_for(agent, SERVER_NAME, &program, env.runner, &command);
+                        // The plugin list is read once: it answers both whether a plugin
+                        // already provides the server and whether one serves devmap.
+                        let mut claude_plugins = None;
+                        let plugin = match agent {
+                            IntegrationHost::Claude => {
+                                match claude_plugin_list(&program, env.runner) {
+                                    Ok(plugins) => {
+                                        let provided = claude_plugin_server_from_list(&plugins);
+                                        claude_plugins = Some(plugins);
+                                        provided
+                                    }
+                                    Err(why) => PluginServer::Unknown(why),
+                                }
                             }
-                            Err(why) => PluginServer::Unknown(why),
-                        },
-                        _ => PluginServer::None,
-                    };
-                    devmap_checks.push((agent, program.clone(), claude_plugins));
-                    let label = agent.label();
-                    let (state, mut detail, commands) = match (registered, plugin) {
+                            _ => PluginServer::None,
+                        };
+                        if matches!(agent, IntegrationHost::Claude) {
+                            claude_plugin_for_hooks = Some(match &plugin {
+                                PluginServer::None => PluginServer::None,
+                                PluginServer::Provided(id) => PluginServer::Provided(id.clone()),
+                                PluginServer::Legacy {
+                                    id,
+                                    has_waylode_plugin,
+                                } => PluginServer::Legacy {
+                                    id: id.clone(),
+                                    has_waylode_plugin: *has_waylode_plugin,
+                                },
+                                PluginServer::Unknown(why) => PluginServer::Unknown(why.clone()),
+                            });
+                        }
+                        devmap_checks.push((agent, program.clone(), claude_plugins));
+                        let label = agent.label();
+                        let (state, mut detail, commands) = match (registered, plugin) {
                         (Registration::Unknown(why), _) => (
                             ConnectActionState::Blocked,
                             format!("Could not check {label}'s registry: {why}"),
@@ -1807,26 +2023,31 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                             vec![agent.remove_line(scope), add_line.clone()],
                         ),
                     };
-                    if matches!(agent, IntegrationHost::Claude) {
-                        detail.push(' ');
-                        detail.push_str(CLAUDE_PROFILE_NOTE);
-                    }
-                    plan.actions.push(ConnectAction {
-                        id: format!("register:{}", agent.key()),
-                        kind: ConnectActionKind::Register,
-                        agent: Some(agent.key().to_string()),
-                        title: format!("Register with {}", agent.label()),
-                        target: add_line,
-                        state,
-                        detail,
-                        commands,
-                    });
-                    let legacy =
-                        registration_for(agent, LEGACY_SERVER_NAME, &program, env.runner, &command);
-                    match legacy {
-                        Registration::Current { scope } => {
-                            let remove_cmd = agent.remove_line_for(LEGACY_SERVER_NAME, scope);
-                            plan.actions.push(ConnectAction {
+                        if matches!(agent, IntegrationHost::Claude) {
+                            detail.push(' ');
+                            detail.push_str(CLAUDE_PROFILE_NOTE);
+                        }
+                        plan.actions.push(ConnectAction {
+                            id: format!("register:{}", agent.key()),
+                            kind: ConnectActionKind::Register,
+                            agent: Some(agent.key().to_string()),
+                            title: format!("Register with {}", agent.label()),
+                            target: add_line,
+                            state,
+                            detail,
+                            commands,
+                        });
+                        let legacy = registration_for(
+                            agent,
+                            LEGACY_SERVER_NAME,
+                            &program,
+                            env.runner,
+                            &command,
+                        );
+                        match legacy {
+                            Registration::Current { scope } => {
+                                let remove_cmd = agent.remove_line_for(LEGACY_SERVER_NAME, scope);
+                                plan.actions.push(ConnectAction {
                                 id: format!("cleanup-legacy:{}", agent.key()),
                                 kind: ConnectActionKind::Register,
                                 agent: Some(agent.key().to_string()),
@@ -1842,14 +2063,14 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                                 ),
                                 commands: Vec::new(),
                             });
-                        }
-                        Registration::Different {
-                            command: found,
-                            scope,
-                        } => {
-                            let remove_cmd = agent.remove_line_for(LEGACY_SERVER_NAME, scope);
-                            if is_legacy_mcp_command(&found) {
-                                plan.actions.push(ConnectAction {
+                            }
+                            Registration::Different {
+                                command: found,
+                                scope,
+                            } => {
+                                let remove_cmd = agent.remove_line_for(LEGACY_SERVER_NAME, scope);
+                                if is_legacy_mcp_command(&found) {
+                                    plan.actions.push(ConnectAction {
                                     id: format!("cleanup-legacy:{}", agent.key()),
                                     kind: ConnectActionKind::Register,
                                     agent: Some(agent.key().to_string()),
@@ -1865,8 +2086,8 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                                     ),
                                     commands: Vec::new(),
                                 });
-                            } else {
-                                plan.actions.push(ConnectAction {
+                                } else {
+                                    plan.actions.push(ConnectAction {
                                     id: format!("cleanup-legacy:{}", agent.key()),
                                     kind: ConnectActionKind::Register,
                                     agent: Some(agent.key().to_string()),
@@ -1882,79 +2103,82 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                                     ),
                                     commands: vec![remove_cmd],
                                 });
+                                }
                             }
+                            Registration::Absent | Registration::Unknown(_) => {}
                         }
-                        Registration::Absent | Registration::Unknown(_) => {}
                     }
-                }
-                IntegrationHost::Antigravity => {
-                    let add_line = shell_words(agent.cli_program(), &agent.add_args(&command));
-                    plan.agent_commands.push(AgentCommand {
-                        agent: agent.key().to_string(),
-                        label: agent.label().to_string(),
-                        add: add_line.clone(),
-                        verify: format!("{} mcp list", agent.cli_program()),
-                    });
-                    let agy_program = host_cli_program(&cli_statuses, agent).map(str::to_string);
-                    let gemini_config =
-                        crate::workbench::agy_plugin::resolve_antigravity_config_dir(
-                            Some(&env.home),
-                            env.antigravity_home.as_deref(),
-                        );
-                    let agy_present = agy_program.is_some()
-                        || env.antigravity_home.is_some()
-                        || gemini_config.as_ref().is_ok_and(|cfg| {
-                            cfg.exists()
-                                || cfg.parent().is_some_and(|p| {
-                                    p.join("antigravity").exists()
-                                        || p.join("antigravity-cli").exists()
-                                        || p.join("antigravity-ide").exists()
-                                })
+                    IntegrationHost::Antigravity => {
+                        let add_line = shell_words(agent.cli_program(), &agent.add_args(&command));
+                        plan.agent_commands.push(AgentCommand {
+                            agent: agent.key().to_string(),
+                            label: agent.label().to_string(),
+                            add: add_line.clone(),
+                            verify: format!("{} mcp list", agent.cli_program()),
                         });
-                    if !agy_present {
-                        continue;
-                    }
-                    plan.agents_found.push(agent.key().to_string());
-                    let cfg_dir = match gemini_config {
-                        Ok(dir) => dir,
-                        Err(why) => {
-                            plan.actions.push(ConnectAction {
-                                id: "register:antigravity".into(),
-                                kind: ConnectActionKind::Register,
-                                agent: Some("antigravity".into()),
-                                title: "Register with Antigravity".into(),
-                                target: add_line,
-                                state: ConnectActionState::Blocked,
-                                detail: format!("Invalid ANTIGRAVITY_HOME configuration: {why}"),
-                                commands: Vec::new(),
+                        let agy_program =
+                            host_cli_program(&cli_statuses, agent).map(str::to_string);
+                        let gemini_config =
+                            crate::workbench::agy_plugin::resolve_antigravity_config_dir(
+                                Some(&env.home),
+                                env.antigravity_home.as_deref(),
+                            );
+                        let agy_present = agy_program.is_some()
+                            || env.antigravity_home.is_some()
+                            || gemini_config.as_ref().is_ok_and(|cfg| {
+                                cfg.exists()
+                                    || cfg.parent().is_some_and(|p| {
+                                        p.join("antigravity").exists()
+                                            || p.join("antigravity-cli").exists()
+                                            || p.join("antigravity-ide").exists()
+                                    })
                             });
+                        if !agy_present {
                             continue;
                         }
-                    };
-                    let mcp_config_path = cfg_dir.join("mcp_config.json");
-                    let plugins_dir = cfg_dir.join("plugins");
-                    let waylode_plugin_dir = plugins_dir.join("waylode");
-                    let legacy_plugin_dir = plugins_dir.join("gitpulse");
+                        plan.agents_found.push(agent.key().to_string());
+                        let cfg_dir = match gemini_config {
+                            Ok(dir) => dir,
+                            Err(why) => {
+                                plan.actions.push(ConnectAction {
+                                    id: "register:antigravity".into(),
+                                    kind: ConnectActionKind::Register,
+                                    agent: Some("antigravity".into()),
+                                    title: "Register with Antigravity".into(),
+                                    target: add_line,
+                                    state: ConnectActionState::Blocked,
+                                    detail: format!(
+                                        "Invalid ANTIGRAVITY_HOME configuration: {why}"
+                                    ),
+                                    commands: Vec::new(),
+                                });
+                                continue;
+                            }
+                        };
+                        let mcp_config_path = cfg_dir.join("mcp_config.json");
+                        let plugins_dir = cfg_dir.join("plugins");
+                        let waylode_plugin_dir = plugins_dir.join("waylode");
+                        let legacy_plugin_dir = plugins_dir.join("gitpulse");
 
-                    let (plugin_state, legacy_plugin_action) = probe_agy_plugin(
-                        agy_program.as_deref(),
-                        &waylode_plugin_dir,
-                        &legacy_plugin_dir,
-                        env.runner,
-                    );
-                    let registered = agy_registration_for(
-                        SERVER_NAME,
-                        &mcp_config_path,
-                        agy_program.as_deref(),
-                        env.runner,
-                        &command,
-                    );
-                    let target = if agy_program.is_some() {
-                        add_line.clone()
-                    } else {
-                        mcp_config_path.to_string_lossy().into_owned()
-                    };
-                    let (state, detail, commands) = match (registered, plugin_state) {
+                        let (plugin_state, legacy_plugin_action) = probe_agy_plugin(
+                            agy_program.as_deref(),
+                            &waylode_plugin_dir,
+                            &legacy_plugin_dir,
+                            env.runner,
+                        );
+                        let registered = agy_registration_for(
+                            SERVER_NAME,
+                            &mcp_config_path,
+                            agy_program.as_deref(),
+                            env.runner,
+                            &command,
+                        );
+                        let target = if agy_program.is_some() {
+                            add_line.clone()
+                        } else {
+                            mcp_config_path.to_string_lossy().into_owned()
+                        };
+                        let (state, detail, commands) = match (registered, plugin_state) {
                         (Registration::Unknown(why), _) => (
                             ConnectActionState::Blocked,
                             format!("Could not check Antigravity's MCP registry: {why}"),
@@ -2021,41 +2245,41 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                             vec![agent.remove_line(None), add_line.clone()],
                         ),
                     };
-                    plan.actions.push(ConnectAction {
-                        id: "register:antigravity".into(),
-                        kind: ConnectActionKind::Register,
-                        agent: Some("antigravity".into()),
-                        title: "Register with Antigravity".into(),
-                        target,
-                        state,
-                        detail,
-                        commands,
-                    });
-
-                    if let Some((leg_state, leg_detail, leg_cmds)) = legacy_plugin_action {
                         plan.actions.push(ConnectAction {
-                            id: "cleanup-legacy:antigravity-plugin".into(),
+                            id: "register:antigravity".into(),
                             kind: ConnectActionKind::Register,
                             agent: Some("antigravity".into()),
-                            title: "Remove legacy 'gitpulse' plugin from Antigravity".into(),
-                            target: legacy_plugin_dir.to_string_lossy().into_owned(),
-                            state: leg_state,
-                            detail: leg_detail,
-                            commands: leg_cmds,
+                            title: "Register with Antigravity".into(),
+                            target,
+                            state,
+                            detail,
+                            commands,
                         });
-                    }
 
-                    let legacy_mcp = agy_registration_for(
-                        LEGACY_SERVER_NAME,
-                        &mcp_config_path,
-                        agy_program.as_deref(),
-                        env.runner,
-                        &command,
-                    );
-                    match legacy_mcp {
-                        Registration::Current { .. } => {
-                            let remove_cmd = agent.remove_line_for(LEGACY_SERVER_NAME, None);
+                        if let Some((leg_state, leg_detail, leg_cmds)) = legacy_plugin_action {
                             plan.actions.push(ConnectAction {
+                                id: "cleanup-legacy:antigravity-plugin".into(),
+                                kind: ConnectActionKind::Register,
+                                agent: Some("antigravity".into()),
+                                title: "Remove legacy 'gitpulse' plugin from Antigravity".into(),
+                                target: legacy_plugin_dir.to_string_lossy().into_owned(),
+                                state: leg_state,
+                                detail: leg_detail,
+                                commands: leg_cmds,
+                            });
+                        }
+
+                        let legacy_mcp = agy_registration_for(
+                            LEGACY_SERVER_NAME,
+                            &mcp_config_path,
+                            agy_program.as_deref(),
+                            env.runner,
+                            &command,
+                        );
+                        match legacy_mcp {
+                            Registration::Current { .. } => {
+                                let remove_cmd = agent.remove_line_for(LEGACY_SERVER_NAME, None);
+                                plan.actions.push(ConnectAction {
                                 id: "cleanup-legacy:antigravity".into(),
                                 kind: ConnectActionKind::Register,
                                 agent: Some("antigravity".into()),
@@ -2069,11 +2293,11 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                                 ),
                                 commands: Vec::new(),
                             });
-                        }
-                        Registration::Different { command: found, .. } => {
-                            let remove_cmd = agent.remove_line_for(LEGACY_SERVER_NAME, None);
-                            if is_legacy_mcp_command(&found) {
-                                plan.actions.push(ConnectAction {
+                            }
+                            Registration::Different { command: found, .. } => {
+                                let remove_cmd = agent.remove_line_for(LEGACY_SERVER_NAME, None);
+                                if is_legacy_mcp_command(&found) {
+                                    plan.actions.push(ConnectAction {
                                     id: "cleanup-legacy:antigravity".into(),
                                     kind: ConnectActionKind::Register,
                                     agent: Some("antigravity".into()),
@@ -2087,8 +2311,8 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                                     ),
                                     commands: Vec::new(),
                                 });
-                            } else {
-                                plan.actions.push(ConnectAction {
+                                } else {
+                                    plan.actions.push(ConnectAction {
                                     id: "cleanup-legacy:antigravity".into(),
                                     kind: ConnectActionKind::Register,
                                     agent: Some("antigravity".into()),
@@ -2102,37 +2326,37 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                                     ),
                                     commands: vec![remove_cmd],
                                 });
+                                }
                             }
+                            Registration::Absent | Registration::Unknown(_) => {}
                         }
-                        Registration::Absent | Registration::Unknown(_) => {}
                     }
-                }
-                IntegrationHost::Cursor => {
-                    plan.agent_commands.push(AgentCommand {
-                        agent: "cursor".into(),
-                        label: "Cursor".into(),
-                        add: devmap_integrate_shell_line("cursor", &command, true),
-                        verify: devmap_integrate_shell_line("cursor", &command, false),
-                    });
-                    let cursor_program = host_cli_program(&cli_statuses, agent);
-                    let cursor_dir = env.home.join(".cursor");
-                    if cursor_program.is_none() && !cursor_dir.is_dir() {
-                        continue;
-                    }
-                    plan.agents_found.push("cursor".into());
-                    let cursor_mcp_path = cursor_dir.join("mcp.json");
-                    let (plugin, legacy_plugin_action) = cursor_local_plugin_state(&cursor_dir);
-                    let registered =
-                        inspect_mcp_servers_json(&cursor_mcp_path, SERVER_NAME, &command);
-                    // Co-installed standalone devmap mcp: the entry carries
-                    // WAYLODE_MCP_NO_DEVMAP=1 so Cursor sees one set of devmap_* tools.
-                    let cursor_no_devmap = cursor_has_devmap(env, &cursor_mcp_path);
-                    let cursor_env_missing = cursor_no_devmap
-                        && !json_file_servers(&cursor_mcp_path)
-                            .as_ref()
-                            .and_then(|s| s.get(SERVER_NAME))
-                            .is_some_and(json_server_has_no_devmap_env);
-                    let (state, detail, commands) = match (registered, plugin) {
+                    IntegrationHost::Cursor => {
+                        plan.agent_commands.push(AgentCommand {
+                            agent: "cursor".into(),
+                            label: "Cursor".into(),
+                            add: devmap_integrate_shell_line("cursor", &command, true),
+                            verify: devmap_integrate_shell_line("cursor", &command, false),
+                        });
+                        let cursor_program = host_cli_program(&cli_statuses, agent);
+                        let cursor_dir = env.home.join(".cursor");
+                        if cursor_program.is_none() && !cursor_dir.is_dir() {
+                            continue;
+                        }
+                        plan.agents_found.push("cursor".into());
+                        let cursor_mcp_path = cursor_dir.join("mcp.json");
+                        let (plugin, legacy_plugin_action) = cursor_local_plugin_state(&cursor_dir);
+                        let registered =
+                            inspect_mcp_servers_json(&cursor_mcp_path, SERVER_NAME, &command);
+                        // Co-installed standalone devmap mcp: the entry carries
+                        // WAYLODE_MCP_NO_DEVMAP=1 so Cursor sees one set of devmap_* tools.
+                        let cursor_no_devmap = cursor_has_devmap(env, &cursor_mcp_path);
+                        let cursor_env_missing = cursor_no_devmap
+                            && !json_file_servers(&cursor_mcp_path)
+                                .as_ref()
+                                .and_then(|s| s.get(SERVER_NAME))
+                                .is_some_and(json_server_has_no_devmap_env);
+                        let (state, detail, commands) = match (registered, plugin) {
                         (Registration::Unknown(why), _) => (
                             ConnectActionState::Blocked,
                             format!("Could not check Cursor's MCP config: {why}"),
@@ -2200,40 +2424,44 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                             unreachable!("cursor_local_plugin_state only returns Provided or None")
                         }
                     };
-                    plan.actions.push(ConnectAction {
-                        id: "register:cursor".into(),
-                        kind: ConnectActionKind::Register,
-                        agent: Some("cursor".into()),
-                        title: "Register with Cursor".into(),
-                        target: cursor_mcp_path.to_string_lossy().into_owned(),
-                        state,
-                        detail,
-                        commands,
-                    });
-                    if let Some(leg_action) = legacy_plugin_action {
-                        plan.actions.push(leg_action);
-                    }
-                    match inspect_mcp_servers_json(&cursor_mcp_path, LEGACY_SERVER_NAME, &command) {
-                        Registration::Current { .. } => {
-                            plan.actions.push(ConnectAction {
-                                id: "cleanup-legacy:cursor".into(),
-                                kind: ConnectActionKind::Register,
-                                agent: Some("cursor".into()),
-                                title: format!(
-                                    "Remove legacy '{LEGACY_SERVER_NAME}' server from Cursor"
-                                ),
-                                target: cursor_mcp_path.to_string_lossy().into_owned(),
-                                state: ConnectActionState::Todo,
-                                detail: format!(
-                                    "Removes the legacy `{LEGACY_SERVER_NAME}` entry from {}.",
-                                    cursor_mcp_path.display()
-                                ),
-                                commands: Vec::new(),
-                            });
+                        plan.actions.push(ConnectAction {
+                            id: "register:cursor".into(),
+                            kind: ConnectActionKind::Register,
+                            agent: Some("cursor".into()),
+                            title: "Register with Cursor".into(),
+                            target: cursor_mcp_path.to_string_lossy().into_owned(),
+                            state,
+                            detail,
+                            commands,
+                        });
+                        if let Some(leg_action) = legacy_plugin_action {
+                            plan.actions.push(leg_action);
                         }
-                        Registration::Different { command: found, .. } => {
-                            if is_legacy_mcp_command(&found) {
+                        match inspect_mcp_servers_json(
+                            &cursor_mcp_path,
+                            LEGACY_SERVER_NAME,
+                            &command,
+                        ) {
+                            Registration::Current { .. } => {
                                 plan.actions.push(ConnectAction {
+                                    id: "cleanup-legacy:cursor".into(),
+                                    kind: ConnectActionKind::Register,
+                                    agent: Some("cursor".into()),
+                                    title: format!(
+                                        "Remove legacy '{LEGACY_SERVER_NAME}' server from Cursor"
+                                    ),
+                                    target: cursor_mcp_path.to_string_lossy().into_owned(),
+                                    state: ConnectActionState::Todo,
+                                    detail: format!(
+                                        "Removes the legacy `{LEGACY_SERVER_NAME}` entry from {}.",
+                                        cursor_mcp_path.display()
+                                    ),
+                                    commands: Vec::new(),
+                                });
+                            }
+                            Registration::Different { command: found, .. } => {
+                                if is_legacy_mcp_command(&found) {
+                                    plan.actions.push(ConnectAction {
                                     id: "cleanup-legacy:cursor".into(),
                                     kind: ConnectActionKind::Register,
                                     agent: Some("cursor".into()),
@@ -2248,8 +2476,8 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                                     ),
                                     commands: Vec::new(),
                                 });
-                            } else {
-                                plan.actions.push(ConnectAction {
+                                } else {
+                                    plan.actions.push(ConnectAction {
                                     id: "cleanup-legacy:cursor".into(),
                                     kind: ConnectActionKind::Register,
                                     agent: Some("cursor".into()),
@@ -2264,51 +2492,88 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                                     ),
                                     commands: vec![agent.remove_line_for(LEGACY_SERVER_NAME, None)],
                                 });
+                                }
                             }
+                            Registration::Absent | Registration::Unknown(_) => {}
                         }
-                        Registration::Absent | Registration::Unknown(_) => {}
                     }
                 }
             }
-        }
-        for (agent, program, claude_plugins) in devmap_checks {
-            if !has_coinstalled_devmap(env, agent, &program, claude_plugins.as_deref()) {
-                continue;
-            }
-            let plain_add = shell_words(agent.cli_program(), &agent.add_args(&command));
-            let env_add = shell_words(
-                agent.cli_program(),
-                &agent.add_args_with_env(&command, true),
-            );
-            if let Some(cmd_entry) = plan
-                .agent_commands
-                .iter_mut()
-                .find(|entry| entry.agent == agent.key())
-            {
-                cmd_entry.add = env_add.clone();
-            }
-            let action_id = format!("register:{}", agent.key());
-            if let Some(action) = plan.actions.iter_mut().find(|a| a.id == action_id) {
-                action.target = env_add.clone();
-                for cmd in &mut action.commands {
-                    if *cmd == plain_add {
-                        *cmd = env_add.clone();
-                    }
+            for (agent, program, claude_plugins) in devmap_checks {
+                if !has_coinstalled_devmap(env, agent, &program, claude_plugins.as_deref()) {
+                    continue;
                 }
-                action.detail.push_str(
+                let plain_add = shell_words(agent.cli_program(), &agent.add_args(&command));
+                let env_add = shell_words(
+                    agent.cli_program(),
+                    &agent.add_args_with_env(&command, true),
+                );
+                if let Some(cmd_entry) = plan
+                    .agent_commands
+                    .iter_mut()
+                    .find(|entry| entry.agent == agent.key())
+                {
+                    cmd_entry.add = env_add.clone();
+                }
+                let action_id = format!("register:{}", agent.key());
+                if let Some(action) = plan.actions.iter_mut().find(|a| a.id == action_id) {
+                    action.target = env_add.clone();
+                    for cmd in &mut action.commands {
+                        if *cmd == plain_add {
+                            *cmd = env_add.clone();
+                        }
+                    }
+                    action.detail.push_str(
                     " Sets WAYLODE_MCP_NO_DEVMAP=1 because co-installed devmap mcp was detected.",
                 );
+                }
+            }
+            inspect_antigravity_mcp(env, &mut plan.actions);
+            // Additional MCP hosts delegated to DevCouncil's `devmap integrate`
+            // (`OV-INTEGRATE-01`), keeping a single config-writer owner.
+            for (host, label) in DEVMAP_INTEGRATE_HOSTS {
+                plan.agent_commands.push(AgentCommand {
+                    agent: host.to_string(),
+                    label: label.to_string(),
+                    add: devmap_integrate_shell_line(host, &command, true),
+                    verify: devmap_integrate_shell_line(host, &command, false),
+                });
             }
         }
-        inspect_antigravity_mcp(env, &mut plan.actions);
-        // Additional MCP hosts delegated to DevCouncil's `devmap integrate`
-        // (`OV-INTEGRATE-01`), keeping a single config-writer owner.
-        for (host, label) in DEVMAP_INTEGRATE_HOSTS {
-            plan.agent_commands.push(AgentCommand {
-                agent: host.to_string(),
-                label: label.to_string(),
-                add: devmap_integrate_shell_line(host, &command, true),
-                verify: devmap_integrate_shell_line(host, &command, false),
+    }
+    if let Ok(hook) = &env.hook {
+        let claude_hooks_plugin = if let Some(plugin) = claude_plugin_for_hooks {
+            Some(plugin)
+        } else if let Some(program) =
+            crate::devmap::probe_host_cli_with(IntegrationHost::Claude, env.find_tool).program
+        {
+            if !plan.agents_found.iter().any(|a| a == "claude") {
+                plan.agents_found.push("claude".to_string());
+            }
+            Some(match claude_plugin_list(&program, env.runner) {
+                Ok(plugins) => claude_plugin_server_from_list(&plugins),
+                Err(why) => PluginServer::Unknown(why),
+            })
+        } else if env.home.join(".claude").exists() {
+            if !plan.agents_found.iter().any(|a| a == "claude") {
+                plan.agents_found.push("claude".to_string());
+            }
+            Some(PluginServer::None)
+        } else {
+            None
+        };
+        if let Some(plugin) = claude_hooks_plugin {
+            let settings_path = claude_settings_path(&env.home);
+            let (state, detail, commands) = inspect_claude_hooks(&settings_path, hook, &plugin);
+            plan.actions.push(ConnectAction {
+                id: "wire_hooks:claude".into(),
+                kind: ConnectActionKind::WireHooks,
+                agent: Some("claude".into()),
+                title: "Wire Claude Code collision & lifecycle hooks".into(),
+                target: settings_path.to_string_lossy().into_owned(),
+                state,
+                detail,
+                commands,
             });
         }
     }
@@ -2398,7 +2663,12 @@ fn apply_link(dest: &Path, source: &Path) -> Result<(), String> {
 /// checked a moment ago, and a state that changed since the preview is
 /// respected.
 pub fn apply(env: &ConnectEnv) -> ConnectOutcome {
-    let plan = build_plan(env);
+    apply_with_options(env, ConnectOptions::default())
+}
+
+/// Applies the plan with optional filtering (such as [`ConnectOptions::hooks_only`]).
+pub fn apply_with_options(env: &ConnectEnv, options: ConnectOptions) -> ConnectOutcome {
+    let plan = build_plan_with_options(env, options);
     let mut results = Vec::new();
     for action in &plan.actions {
         let result = match action.state {
@@ -2435,6 +2705,7 @@ pub fn apply(env: &ConnectEnv) -> ConnectOutcome {
                             apply_register(env, action)
                         }
                     }
+                    ConnectActionKind::WireHooks => apply_wire_hooks(env, action),
                 };
                 match outcome {
                     Ok(()) => ActionResult {
@@ -2454,8 +2725,31 @@ pub fn apply(env: &ConnectEnv) -> ConnectOutcome {
     }
     ConnectOutcome {
         results,
-        plan: build_plan(env),
+        plan: build_plan_with_options(env, options),
     }
+}
+
+fn apply_wire_hooks(env: &ConnectEnv, action: &ConnectAction) -> Result<(), String> {
+    let key = action.agent.as_deref().unwrap_or_default();
+    if key != IntegrationHost::Claude.key() {
+        return Err(format!("hook wiring is not supported for agent {key}"));
+    }
+    let hook = env.hook.as_ref().map_err(Clone::clone)?;
+    let desired = crate::workbench::claude_hook::settings_hooks_for(hook, cfg!(windows))?;
+    let settings_path = claude_settings_path(&env.home);
+    let mut root = read_json_object_for_write(&settings_path)?;
+    match root.get("hooks") {
+        None | Some(serde_json::Value::Object(_)) => {}
+        Some(_) => {
+            return Err(format!(
+                "{} has a non-object `hooks` field",
+                settings_path.display()
+            ));
+        }
+    }
+    let merged = crate::workbench::claude_hook::merge_hooks(root.get("hooks"), desired);
+    root.insert("hooks".into(), merged);
+    write_json_atomic(&settings_path, &root)
 }
 
 fn apply_cleanup_legacy(env: &ConnectEnv, action: &ConnectAction) -> Result<(), String> {
@@ -2587,12 +2881,282 @@ fn apply_register(env: &ConnectEnv, action: &ConnectAction) -> Result<(), String
 
 /// The plan for this machine and this running app.
 pub fn plan_for_this_app() -> ConnectPlan {
-    with_real_env(build_plan)
+    plan_for_this_app_with_options(ConnectOptions::default())
+}
+
+/// The plan for this machine and this running app, with optional filtering.
+pub fn plan_for_this_app_with_options(options: ConnectOptions) -> ConnectPlan {
+    with_real_env(|env| build_plan_with_options(env, options))
 }
 
 /// Applies the plan for this machine and this running app.
 pub fn apply_for_this_app() -> ConnectOutcome {
-    with_real_env(apply)
+    apply_for_this_app_with_options(ConnectOptions::default())
+}
+
+/// Applies the plan for this machine and this running app, with optional filtering.
+pub fn apply_for_this_app_with_options(options: ConnectOptions) -> ConnectOutcome {
+    with_real_env(|env| apply_with_options(env, options))
+}
+
+/// Structured result of [`run_collision_demo`].
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct DemoReport {
+    pub file: String,
+    pub worktree_a_branch: String,
+    pub worktree_b_branch: String,
+    pub hook_runner: String,
+    pub decision: String,
+    pub analysis_fidelity: String,
+    pub warning: String,
+    pub temp_dir_cleaned: bool,
+}
+
+struct DemoTempDir(PathBuf);
+
+impl DemoTempDir {
+    fn create() -> Result<Self, String> {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("waylode-demo-{}-{nanos}-{seq}", std::process::id()));
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("could not create temporary demo directory: {e}"))?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for DemoTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn run_demo_git(repo: &Path, args: &[&str]) -> Result<(), String> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(repo).args(args);
+    let run = process::run_bounded_capped(cmd, "git", CLI_DEADLINE, None, CLI_OUTPUT_CAP)
+        .map_err(|e| e.message().to_string())?
+        .require_complete("git")
+        .map_err(|e| e.message().to_string())?;
+    if run.success {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        Err(format!(
+            "git {} failed: {}{}",
+            args.join(" "),
+            stderr.trim(),
+            stdout.trim()
+        ))
+    }
+}
+
+fn infer_demo_fidelity(warning: &str) -> &'static str {
+    if warning.contains("Symbol check stayed at file level") {
+        "FileLevel"
+    } else if warning.contains("distinct symbols") {
+        "DisjointSymbols"
+    } else if warning.contains("compute_total")
+        || warning.contains("same symbol")
+        || warning.contains("symbol ")
+    {
+        "SharedSymbol"
+    } else if warning.contains("contended line") || warning.contains("same line") {
+        "ContendedLine"
+    } else {
+        "FileLevel"
+    }
+}
+
+/// Stages two temporary Git worktrees, runs `waylode-hook collision-guard`
+/// against a conflicting edit, reports the warning and analysis fidelity, and
+/// removes the temporary repository. Never touches user repositories or
+/// requires repository trust grants.
+pub fn run_collision_demo() -> Result<DemoReport, String> {
+    let tmp = DemoTempDir::create()?;
+    let tmp_path = tmp.path().to_path_buf();
+    let repo = tmp_path.join("repo");
+    let wt_a = tmp_path.join("wt-a");
+    let wt_b = tmp_path.join("wt-b");
+    std::fs::create_dir_all(repo.join("src"))
+        .map_err(|e| format!("could not prepare demo repo: {e}"))?;
+
+    run_demo_git(&repo, &["init", "-b", "main"])?;
+
+    let rel_file = "src/checkout.rs";
+    let base_source = "pub fn compute_total(price: i64, tax: i64) -> i64 {\n    price + tax\n}\n";
+    std::fs::write(repo.join(rel_file), base_source)
+        .map_err(|e| format!("could not write demo file: {e}"))?;
+    run_demo_git(&repo, &["add", rel_file])?;
+    // Pass author and gpgsign overrides on the command line rather than
+    // writing `commit.gpgsign` into `.git/config`, so the temporary repository
+    // remains inert and never requires a repository trust grant.
+    run_demo_git(
+        &repo,
+        &[
+            "-c",
+            "user.name=Waylode Demo",
+            "-c",
+            "user.email=demo@waylode.local",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "initial checkout",
+        ],
+    )?;
+
+    let wt_a_str = wt_a.to_string_lossy().into_owned();
+    let wt_b_str = wt_b.to_string_lossy().into_owned();
+    run_demo_git(
+        &repo,
+        &["worktree", "add", "-b", "lane-a", &wt_a_str, "main"],
+    )?;
+    run_demo_git(
+        &repo,
+        &["worktree", "add", "-b", "lane-b", &wt_b_str, "main"],
+    )?;
+
+    // Uncommitted conflicting edit in lane-a.
+    let lane_a_source =
+        "pub fn compute_total(price: i64, tax: i64) -> i64 {\n    let subtotal = price.max(0);\n    subtotal + tax\n}\n";
+    std::fs::write(wt_a.join(rel_file), lane_a_source)
+        .map_err(|e| format!("could not edit lane-a demo file: {e}"))?;
+
+    let target_file = wt_b.join(rel_file);
+    let target_file_str = target_file.to_string_lossy().into_owned();
+    let payload = serde_json::json!({
+        "hook_event_name": "PreToolUse",
+        "session_id": "waylode-demo",
+        "cwd": wt_b_str,
+        "tool_name": "Edit",
+        "tool_input": {
+            "file_path": target_file_str,
+            "old_string": "price + tax",
+            "new_string": "(price + tax).max(0)"
+        }
+    });
+
+    let hook_bin = crate::insights::bundled_binary_compat(
+        "WAYLODE_HOOK_PATH",
+        "GITPULSE_HOOK_PATH",
+        "waylode-hook",
+    )
+    .ok()
+    .or_else(|| process::find_external_tool("waylode-hook").map(PathBuf::from));
+
+    let (hook_runner, decision, warning) = if let Some(bin) = hook_bin {
+        let mut cmd = Command::new(&bin);
+        // Run outside the temporary repository so the process-spawn trust gate
+        // does not demand a trust grant; `collision-guard` reads `cwd` from the
+        // hook JSON payload on stdin.
+        cmd.arg("collision-guard").current_dir(std::env::temp_dir());
+        let payload_bytes = serde_json::to_vec(&payload)
+            .map_err(|e| format!("could not serialize demo hook input: {e}"))?;
+        let run = process::run_bounded_capped(
+            cmd,
+            "waylode-hook",
+            CLI_DEADLINE,
+            Some(&payload_bytes),
+            CLI_OUTPUT_CAP,
+        )
+        .map_err(|e| e.message().to_string())?
+        .require_complete("waylode-hook")
+        .map_err(|e| e.message().to_string())?;
+        let stdout = String::from_utf8_lossy(&run.stdout).trim().to_string();
+        if stdout.is_empty() {
+            return Err("waylode-hook collision-guard produced no warning output".into());
+        }
+        let parsed: serde_json::Value = serde_json::from_str(&stdout)
+            .map_err(|e| format!("waylode-hook collision-guard returned non-JSON: {e}"))?;
+        let decision = parsed
+            .pointer("/hookSpecificOutput/permissionDecision")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("notice")
+            .to_string();
+        let warning = parsed
+            .pointer("/hookSpecificOutput/permissionDecisionReason")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| {
+                parsed
+                    .get("systemMessage")
+                    .and_then(serde_json::Value::as_str)
+            })
+            .unwrap_or("")
+            .to_string();
+        (
+            format!("{} collision-guard", bin.display()),
+            decision,
+            warning,
+        )
+    } else {
+        let input = crate::hooks::HookInput {
+            hook_event_name: "PreToolUse".into(),
+            session_id: "waylode-demo".into(),
+            cwd: wt_b_str.clone(),
+            tool_name: "Edit".into(),
+            file_path: target_file_str.clone(),
+            incoming: Some(crate::insights::IncomingEdit::Replacing(vec![
+                "price + tax".into(),
+            ])),
+            ..Default::default()
+        };
+        let output = crate::hooks::run_collision_guard(&input);
+        let decision = output
+            .hook_specific_output
+            .as_ref()
+            .and_then(|s| s.permission_decision)
+            .map(|d| format!("{d:?}").to_lowercase())
+            .unwrap_or_else(|| "notice".into());
+        let warning = output
+            .hook_specific_output
+            .as_ref()
+            .and_then(|s| s.permission_decision_reason.clone())
+            .or(output.system_message)
+            .unwrap_or_default();
+        (
+            "waylode-hook collision-guard (in-process fallback)".into(),
+            decision,
+            warning,
+        )
+    };
+
+    drop(tmp);
+    let temp_dir_cleaned = !tmp_path.exists();
+
+    if warning.is_empty() {
+        return Err("collision-guard did not emit a collision warning".into());
+    }
+    if warning.contains("collision check did NOT run")
+        || warning.contains(crate::repository_trust::REQUIRED)
+    {
+        return Err(format!(
+            "collision-guard could not run demo check: {warning}"
+        ));
+    }
+
+    let analysis_fidelity = infer_demo_fidelity(&warning).to_string();
+
+    Ok(DemoReport {
+        file: rel_file.to_string(),
+        worktree_a_branch: "lane-a".to_string(),
+        worktree_b_branch: "lane-b".to_string(),
+        hook_runner,
+        decision,
+        analysis_fidelity,
+        warning,
+        temp_dir_cleaned,
+    })
 }
 
 fn with_real_env<T>(f: impl FnOnce(&ConnectEnv) -> T) -> T {

@@ -194,12 +194,20 @@ describe("plan wording", () => {
         actions: [
           action({}),
           action({ id: "register:claude", title: "Register with Claude Code", target: "claude mcp add x" }),
+          action({
+            id: "wire_hooks:claude",
+            kind: "wire_hooks",
+            agent: "claude",
+            title: "Wire Claude Code collision & lifecycle hooks",
+            target: "/Users/me/.claude/settings.json",
+          }),
           action({ id: "link:waylode-hook", title: "Link hook", target: "/h", state: "blocked" }),
         ],
       }),
     );
     expect(text).toContain("/Users/me/.local/bin/waylode-mcp");
     expect(text).toContain("claude mcp add x");
+    expect(text).toContain("/Users/me/.claude/settings.json");
     expect(text).not.toContain("Link hook");
   });
 });

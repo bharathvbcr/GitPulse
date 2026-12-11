@@ -623,7 +623,7 @@ export async function probeHook(binPath, timeoutMs = DEFAULT_TIMEOUT_MS) {
  * connection is missing. Pinned to `CLI_COMMANDS` in
  * `src-tauri/src/bin/gitpulse-mcp.rs` by a contract test.
  */
-export const SERVER_COMMANDS = ["call", "describe", "read", "tools", "trust"];
+export const SERVER_COMMANDS = ["call", "connect", "demo", "describe", "read", "tools", "trust"];
 
 /**
  * Ask the server which one-shot commands it answers, from the `commands:` line

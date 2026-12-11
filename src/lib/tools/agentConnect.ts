@@ -9,7 +9,7 @@
 import { invoke } from "../ipc/invoke";
 import { buildDevcouncilInstallCommand } from "./devcouncilInstall";
 
-export type ConnectActionKind = "link" | "register";
+export type ConnectActionKind = "link" | "register" | "wire_hooks";
 export type ConnectActionState = "todo" | "done" | "blocked";
 
 export interface ConnectAction {
@@ -89,7 +89,7 @@ export function connectConfirmText(plan: ConnectPlan): string {
   }
   lines.push(
     "",
-    "Links go in ~/.local/bin; agents are registered through their own CLI or host config. Nothing else is touched.",
+    "Links go in ~/.local/bin; agents and hooks are configured through their own CLI or host config. Nothing else is touched.",
   );
   return lines.join("\n");
 }
