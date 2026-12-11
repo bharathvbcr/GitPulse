@@ -761,7 +761,7 @@ jobs:
           const triple = process.env.TRIPLE;
           const expected = { "aarch64-apple-darwin": "arm64", "x86_64-apple-darwin": "x86_64" }[triple];
           if (!expected) throw new Error(`Unknown macOS target: ${triple}`);
-          const dir = path.join("src-tauri", "target", triple, "release");
+          const dir = path.join("target", triple, "release");
           const names = declaredBinaryNames(readFileSync("src-tauri/Cargo.toml", "utf8"));
           if (names.length === 0) throw new Error("Cargo.toml declares no binaries");
           for (const name of names) {

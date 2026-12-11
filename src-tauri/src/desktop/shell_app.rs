@@ -1,8 +1,4 @@
-use super::{
-    actions, awake, confirm, diagnostics, editor, exit, hibernate, identity_migration,
-    launch_agent, menu, peer_wake, permissions, popover, pressure, shell, state, tray,
-    webview_perf,
-};
+use super::{actions, awake, exit, hibernate, menu, peer_wake, popover, pressure, state, tray};
 #[cfg(target_os = "macos")]
 use super::{instance, launch, terminate, webcrash};
 
@@ -32,13 +28,13 @@ pub const AGENT_KICKOFF_EVENT: &str = "gitpulse-agent-kickoff";
 
 #[derive(Default)]
 pub struct DesktopState {
-    recents: Mutex<Vec<String>>,
-    menu_state: Mutex<MenuState>,
-    menu_slot: std::sync::Arc<MenuStateSlot>,
-    pending_open: Mutex<Option<String>>,
-    exit: exit::ExitGate,
-    tray_glyph: Mutex<Option<GlyphVariant>>,
-    popover: popover::Presence,
+    pub(super) recents: Mutex<Vec<String>>,
+    pub(super) menu_state: Mutex<MenuState>,
+    pub(super) menu_slot: std::sync::Arc<MenuStateSlot>,
+    pub(super) pending_open: Mutex<Option<String>>,
+    pub(super) exit: exit::ExitGate,
+    pub(super) tray_glyph: Mutex<Option<GlyphVariant>>,
+    pub(super) popover: popover::Presence,
     pub hibernation: hibernate::HibernationState,
     pub peer_wakes: peer_wake::PeerWakeQueue,
 }
