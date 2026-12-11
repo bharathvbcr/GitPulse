@@ -548,6 +548,22 @@
   }
 </script>
 
+{#snippet copyButtonContent(target: CopyTarget, idleLabel: string)}
+  {#if copied === target}
+    <Check size={13} class="text-ok" />
+    <span>Copied</span>
+  {:else if copyFailed === target}
+    <TriangleAlert size={13} class="text-danger" />
+    <span class="text-danger">Copy failed</span>
+  {:else if copying === target}
+    <Activity size={13} class="animate-spin" />
+    <span>Preparing…</span>
+  {:else}
+    <ClipboardCopy size={13} />
+    <span>{idleLabel}</span>
+  {/if}
+{/snippet}
+
 <Dialog
   open={isOpen}
   bare
@@ -876,22 +892,6 @@
           </div>
         </details>
       </div>
-
-      {#snippet copyButtonContent(target: CopyTarget, idleLabel: string)}
-        {#if copied === target}
-          <Check size={13} class="text-ok" />
-          <span>Copied</span>
-        {:else if copyFailed === target}
-          <TriangleAlert size={13} class="text-danger" />
-          <span class="text-danger">Copy failed</span>
-        {:else if copying === target}
-          <Activity size={13} class="animate-spin" />
-          <span>Preparing…</span>
-        {:else}
-          <ClipboardCopy size={13} />
-          <span>{idleLabel}</span>
-        {/if}
-      {/snippet}
 
       <div class="p-3 gp-section-edge bg-surfaceHover/30 shrink-0 space-y-2">
         <p class="text-micro leading-relaxed text-textMuted">

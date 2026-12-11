@@ -7,6 +7,7 @@
   import { displayName } from "../repos/paths";
   import Dialog from "./Dialog.svelte";
   import { reportPanelError } from "../diagnostics/report";
+  import { LAYERS } from "../ui/layers";
   import { describeFailure } from "../ui/copy/describeFailure";
   import { plural } from "../format";
   import Checkbox from "./Checkbox.svelte";

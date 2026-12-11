@@ -69,7 +69,7 @@
     };
     // The step's own forward button lives in the tour's footer; a step body can hold primary
     // buttons of its own (the Tools step's "Install DevCouncil & Manvi").
-    const next = () => click(get(tour).step === 0 ? "Start tour" : body().querySelector("footer .gp-btn-primary").textContent.trim());
+    const next = () => click(get(tour).step === 0 ? "Start tour" : body().querySelector('footer .gp-btn[data-variant="primary"]').textContent.trim());
     const spot = () => document.querySelector('.tour-spotlight');
     try {
       check("first launch opens", () => body());
