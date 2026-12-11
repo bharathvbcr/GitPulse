@@ -91,6 +91,9 @@ let progressListener: Promise<UnlistenFn> | null = null;
 // Bumped on every ladder/preflight load so a reply for a tool the user has
 // since switched away from is dropped instead of installed against.
 let ladderTicket = 0;
+// Bumped on every config write so an in-flight startup read cannot overwrite
+// a newer dismissal or completion.
+let configGeneration = 0;
 
 export const onboardingStore = {
   wizard,
@@ -166,12 +169,17 @@ export async function refreshSuiteStatus(repoPath: string | null = null): Promis
 }
 
 export async function refreshToolConfig(): Promise<ToolConfigView | null> {
+  const generation = configGeneration;
   try {
     const next = await getToolConfig();
-    config.set(next);
+    if (generation === configGeneration) {
+      config.set(next);
+    }
     return next;
   } catch (e) {
-    loadError.set(describeError(e, "setup"));
+    if (generation === configGeneration) {
+      loadError.set(describeError(e, "setup"));
+    }
     return null;
   }
 }
@@ -415,6 +423,7 @@ export async function dismissFirstRun() {
     manvi: {},
     onboarding: { skipped_tools: [], dismissed: false },
   };
+  const generation = ++configGeneration;
   const next = await saveToolConfig({
     ...current,
     onboarding: {
@@ -423,7 +432,9 @@ export async function dismissFirstRun() {
       skipped_tools: current.onboarding.skipped_tools ?? [],
     },
   });
-  config.set(next);
+  if (generation === configGeneration) {
+    config.set(next);
+  }
 }
 
 /**
@@ -436,6 +447,7 @@ export async function markOnboardingComplete() {
   if (!current) {
     throw new Error("Tool configuration is not loaded yet, so setup completion couldn't be recorded.");
   }
+  const generation = ++configGeneration;
   const next = await saveToolConfig({
     ...current,
     onboarding: {
@@ -445,7 +457,9 @@ export async function markOnboardingComplete() {
       skipped_tools: current.onboarding.skipped_tools ?? [],
     },
   });
-  config.set(next);
+  if (generation === configGeneration) {
+    config.set(next);
+  }
 }
 
 /**

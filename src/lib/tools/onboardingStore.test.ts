@@ -594,4 +594,28 @@ describe("firstRunPending & showFirstRunCard", () => {
     onboardingStore.config.set(makeConfig({ dismissed: false, completed_at: "2026-01-01T00:00:00.000Z" }));
     expect(get(onboardingStore.firstRunPending)).toBe(false);
   });
+
+  it("ignores a stale refreshToolConfig response that resolves after dismissFirstRun", async () => {
+    const { refreshToolConfig } = await import("./onboardingStore");
+    let releaseRead!: (value: unknown) => void;
+    vi.mocked(invoke).mockImplementation((cmd: string) => {
+      if (cmd === "cmd_tool_config_get") {
+        return new Promise((resolve) => {
+          releaseRead = resolve;
+        }) as never;
+      }
+      if (cmd === "cmd_tool_config_save") {
+        return Promise.resolve(makeConfig({ dismissed: true })) as never;
+      }
+      return Promise.resolve({}) as never;
+    });
+
+    const staleRead = refreshToolConfig();
+    await dismissFirstRun();
+    expect(get(onboardingStore.firstRunPending)).toBe(false);
+
+    releaseRead(makeConfig({ dismissed: false }));
+    await staleRead;
+    expect(get(onboardingStore.firstRunPending)).toBe(false);
+  });
 });

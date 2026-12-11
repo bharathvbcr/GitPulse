@@ -20,6 +20,15 @@ describe("WorkspacePresetPicker onboarding readiness and mounting", () => {
     expect(loadIdx).toBeGreaterThan(-1);
     expect(saveIdx).toBeGreaterThan(loadIdx);
     expect(patchIdx).toBeGreaterThan(saveIdx);
+
+    // Ensure a failed load aborts with an inline error before save or prefsPatch runs.
+    const betweenLoadAndSave = body.slice(loadIdx, saveIdx);
+    expect(betweenLoadAndSave).toMatch(
+      /if\s*\(!\$featureStore\.loaded\)\s*\{[^}]*error\s*=[^;]+;\s*return;\s*\}/s,
+    );
+    // Ensure a refused save aborts with an inline error before prefsPatch runs.
+    const betweenSaveAndPatch = body.slice(saveIdx, patchIdx);
+    expect(betweenSaveAndPatch).toMatch(/error\s*=[^;]+;\s*return;/s);
     expect(pickerSource).toContain('role="alert"');
   });
 
