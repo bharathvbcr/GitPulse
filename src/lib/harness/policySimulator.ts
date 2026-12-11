@@ -26,8 +26,8 @@ export interface ActiveBundleSignerMeta {
 export interface ActivePolicyBundleInspector {
   active: boolean;
   sha256?: string;
-  bundle?: ActivePolicyBundleSpec | null;
-  signer?: ActiveBundleSignerMeta | null;
+  bundle?: ActivePolicyBundleSpec;
+  signer?: ActiveBundleSignerMeta;
 }
 
 export interface CapabilityGrantMatch {

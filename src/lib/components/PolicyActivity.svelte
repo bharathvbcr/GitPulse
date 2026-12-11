@@ -440,7 +440,7 @@
           </button>
         </form>
 
-        <div class="grid grid-cols-1 {bundleDrawerOpen ? 'lg:grid-cols-2' : ''} gap-3 items-start">
+        <div class="grid grid-cols-1 {bundleDrawerOpen ? '@2xl:grid-cols-2' : ''} gap-3 items-start">
           <div class="space-y-3 min-w-0">
             {#if simError}
               <div class="gp-notice" data-tone="danger" role="alert" data-testid="policy-dry-run-error">{simError}</div>

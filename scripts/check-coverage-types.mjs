@@ -13,8 +13,8 @@
  *   (c) a shared field whose normalized wire type or backend-required
  *       presence no longer agrees.
  *
- * SCOPE: see CONTRACTS below for exactly what is checked — 178 contracts over
- * 460 structs, spanning both wire surfaces: command returns and event payloads.
+ * SCOPE: see CONTRACTS below for exactly what is checked — 179 contracts over
+ * 463 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -427,6 +427,7 @@ export const CONTRACTS = Object.freeze([
   // The policy dry-run and scoped capability grants: a renamed `status` or
   // `expires_at` would read as no verdict or a grant that never ends.
   { label: "policy-dry-run", rustPath: rust("harness", "policy.rs"), tsPath: ts("harness", "policySimulator.ts"), structs: ["PolicyDryRunResult"] },
+  { label: "active-policy-bundle", rustPath: rust("commands", "policy.rs"), tsPath: ts("harness", "policySimulator.ts"), structs: ["ActivePolicyBundleSpec", "ActiveBundleSignerMeta", "ActivePolicyBundleInspector"] },
   { label: "capability-grants", rustPath: rust("grants", "capability.rs"), tsPath: ts("harness", "policySimulator.ts"), structs: ["CapabilityGrant"] },
   { label: "custom-launchers", rustPath: rust("tool_config.rs"), tsPath: ts("settings", "platformOps.ts"), structs: ["CustomLauncherProfile"] },
   { label: "diagnostics-bundle", rustPath: rust("desktop", "diagnostics.rs"), tsPath: ts("settings", "platformOps.ts"), structs: ["DiagnosticsBundleReceipt"] },
