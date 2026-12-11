@@ -20,13 +20,21 @@ describe("InsightsSearchInspector", () => {
     const { body } = render(InsightsSearchInspector, { props: { initialTab: "mcp" } });
     expect(body).toContain('data-testid="mcp-inspector-filter"');
     expect(body).toContain('data-testid="mcp-inspector-refresh"');
+    expect(body).toContain('data-testid="mcp-inspector-live-toggle"');
   });
 
-  it("renders deadline_expired, walk_incomplete, and truncated badges safely without @html", () => {
+  it("renders latency stats chips, per-tool metrics panel, and safe plain-text error details without @html", () => {
     expect(source).not.toContain("{@html");
     expect(source).toContain("parseHighlightedSnippet");
+    expect(source).toContain("getMcpInspectorStats");
     expect(source).toContain('data-testid="badge-deadline-expired"');
     expect(source).toContain('data-testid="badge-walk-incomplete"');
     expect(source).toContain('data-testid="badge-truncated"');
+    expect(source).toContain('data-testid="mcp-inspector-avg-latency"');
+    expect(source).toContain('data-testid="mcp-inspector-p95-latency"');
+    expect(source).toContain('data-testid="mcp-inspector-tools-toggle"');
+    expect(source).toContain('data-testid="mcp-inspector-by-tool"');
+    expect(source).toContain('data-testid="mcp-inspector-error-detail"');
+    expect(source).toContain("{entry.error}");
   });
 });
