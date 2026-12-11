@@ -21,10 +21,10 @@ use crate::engine::turn_checkpoint::TurnEvent;
 
 /// How long a hook waits for the app's answer. Short: the agent is waiting. A
 /// capture that outlasts it finishes in the app and is recorded there.
-pub(super) const TURN_CHECKPOINT_APP_DEADLINE: Duration = Duration::from_millis(1000);
+pub(super) const TURN_CHECKPOINT_APP_DEADLINE: Duration =
+    crate::broker::TURN_CHECKPOINT_APP_DEADLINE;
 
 /// The longest label sent to the app.
-#[cfg(target_os = "macos")]
 const MAX_LABEL_BYTES: usize = 1000;
 
 /// What one boundary call came to.
@@ -32,15 +32,14 @@ const MAX_LABEL_BYTES: usize = 1000;
 pub(super) enum Outcome {
     /// The setting is off (or unreadable): nothing was attempted.
     Disabled,
-    /// The app answered: `captured`, `unchanged`, `coalesced`, `skipped` or
-    /// `failed`, with its reason. Built only where the app-side recorder exists.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    /// The app broker answered: `captured`, `unchanged`, `coalesced`, `skipped`
+    /// or `failed`, with its reason.
     Answered {
         outcome: String,
         reason: Option<String>,
     },
-    /// The request did not reach a checkpoint: no app, no deadline met, an
-    /// older app, an unsupported platform. The reason says which.
+    /// The request did not reach a checkpoint: no app, no deadline met, or an
+    /// older app. The reason says which.
     NotCaptured(String),
 }
 
@@ -101,64 +100,73 @@ where
     let Some(dir) = dir else {
         return Outcome::Disabled;
     };
-    if !crate::tool_config::turn_checkpoint_settings_in(&dir).enabled {
+    if !crate::tool_config::turn_checkpoint_enabled_in(&dir, Path::new(root)) {
         return Outcome::Disabled;
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (root, input, event, deadline, reach);
-        Outcome::NotCaptured("not captured: the app-side recorder is unavailable off macOS".into())
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let label = (event == TurnEvent::TurnEnd).then(|| label_of(&input.last_assistant_message));
-        let request = crate::desktop::instance::Request::RecordTurnCheckpoint {
-            id: super::mailbox_id("turn"),
-            cwd: root.to_string(),
-            session_id: (!input.session_id.trim().is_empty()).then(|| input.session_id.clone()),
-            event: event.as_str().to_string(),
-            label: label.filter(|l| !l.is_empty()),
-        };
-        let answer = super::within_budget(deadline + Duration::from_millis(100), move || {
-            reach(dir, request, deadline)
-        });
-        match answer {
-            Some(Ok(reply)) => answered(&reply),
-            Some(Err(why)) => Outcome::NotCaptured(not_captured_reason(&why)),
-            None => Outcome::NotCaptured("not captured: the app missed its deadline".into()),
-        }
+    let label = (event == TurnEvent::TurnEnd).then(|| label_of(&input.last_assistant_message));
+    let runtime = match input.host {
+        super::HostKind::Claude => "claude",
+        super::HostKind::Cursor => "cursor",
+        super::HostKind::Antigravity => "antigravity",
+    };
+    let request = crate::broker::BrokerRequest::RecordTurnCheckpoint {
+        id: crate::broker::next_request_id("turn"),
+        cwd: root.to_string(),
+        session_id: (!input.session_id.trim().is_empty()).then(|| input.session_id.clone()),
+        event: event.as_str().to_string(),
+        label: label.filter(|l| !l.is_empty()),
+        runtime: Some(runtime.to_string()),
+    };
+    let answer = super::within_budget(deadline + Duration::from_millis(100), move || {
+        reach(dir, request, deadline)
+    });
+    match answer {
+        Some(Ok(reply)) => answered(&reply),
+        Some(Err(why)) => Outcome::NotCaptured(not_captured_reason(&why)),
+        None => Outcome::NotCaptured("not captured: the app missed its deadline".into()),
     }
 }
 
-/// What the hook sends the app. `desktop::instance` exists on macOS only, so
-/// elsewhere there is no request to build, and this says so in the type.
-#[cfg(target_os = "macos")]
-type AppRequest = crate::desktop::instance::Request;
-#[cfg(not(target_os = "macos"))]
-type AppRequest = std::convert::Infallible;
+/// Cross-platform broker request sent by hooks on macOS, Linux, and Windows.
+type AppRequest = crate::broker::BrokerRequest;
 
-#[cfg(target_os = "macos")]
 fn reach_app(
     dir: PathBuf,
     request: AppRequest,
     deadline: Duration,
 ) -> Result<serde_json::Value, String> {
-    crate::desktop::instance::reach_owner(&dir, deadline)
-        .ok_or_else(|| "no GitPulse app is answering".to_string())?
-        .record_turn_checkpoint(&request, deadline)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn reach_app(
-    _dir: PathBuf,
-    _request: AppRequest,
-    _deadline: Duration,
-) -> Result<serde_json::Value, String> {
-    Err("the app-side recorder is unavailable off macOS".into())
+    match crate::broker::client::send_request(&dir, &request, deadline) {
+        Ok(reply) => Ok(reply),
+        Err(broker_err) => {
+            #[cfg(target_os = "macos")]
+            {
+                if let crate::broker::BrokerRequest::RecordTurnCheckpoint {
+                    id,
+                    cwd,
+                    session_id,
+                    event,
+                    label,
+                    ..
+                } = request
+                {
+                    let legacy = crate::desktop::instance::Request::RecordTurnCheckpoint {
+                        id,
+                        cwd,
+                        session_id,
+                        event,
+                        label,
+                    };
+                    if let Some(owner) = crate::desktop::instance::reach_owner(&dir, deadline) {
+                        return owner.record_turn_checkpoint(&legacy, deadline);
+                    }
+                }
+            }
+            Err(broker_err)
+        }
+    }
 }
 
 /// One redacted, control-free line of the agent's last words, bounded.
-#[cfg(target_os = "macos")]
 fn label_of(text: &str) -> String {
     let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
     let clean: String = crate::ledger::redact::text(line)
@@ -172,7 +180,6 @@ fn label_of(text: &str) -> String {
     clean[..end].to_string()
 }
 
-#[cfg(target_os = "macos")]
 fn answered(reply: &serde_json::Value) -> Outcome {
     match reply.get("outcome").and_then(serde_json::Value::as_str) {
         Some(outcome) => Outcome::Answered {
@@ -188,7 +195,6 @@ fn answered(reply: &serde_json::Value) -> Outcome {
 
 /// An owner that predates the request refuses its `kind` as a malformed
 /// frame; say that, rather than a parser's wording.
-#[cfg(target_os = "macos")]
 fn not_captured_reason(why: &str) -> String {
     if why.contains("unknown variant") {
         "not captured: app does not support checkpoints".to_string()

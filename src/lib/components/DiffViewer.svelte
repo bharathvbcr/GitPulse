@@ -2869,6 +2869,18 @@
     </div>
   {/if}
   <div class="relative flex min-h-0 flex-1 overflow-hidden">
+    {#if turnsShowing}
+      <div class="flex min-h-0 flex-1 flex-col overflow-hidden">
+        <LazyMount
+          load={loadTurnCheckpointsPanel}
+          name="Agent turn checkpoints"
+          props={{
+            repoPath: $repoStore.currentPath,
+            onClose: () => (railTab = "files"),
+          }}
+        />
+      </div>
+    {:else}
     {#if railOpen && hasRail}
       <DiffFileRail
         {rail}
@@ -3080,6 +3092,7 @@
         {/if}
       </div>
     </div>
+    {/if}
   </div>
 
   <!-- Anchored comment composer -->

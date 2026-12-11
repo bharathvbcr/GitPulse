@@ -2601,8 +2601,138 @@ fn gate_decision(judged: &ScopedVerdict, what: Judged) -> HookOutput {
 /// refusal there is final, and anything else is combined with the harness's
 /// answer. Bypass mode waives both, and says what each found
 /// ([`under_bypass`]).
+/// Structured result returned by [`evaluate_command_for_broker`] for
+/// `PolicyAndCheckpointBroker` callers (Mavi, CLI hooks, MCP).
+pub(crate) struct BrokerCommandEval {
+    pub decision: String,
+    pub rule: Option<String>,
+    pub reason: Option<String>,
+    pub detail_code: Option<String>,
+    pub source: String,
+}
+
+/// Evaluates `input` through the unified command safety pipeline
+/// (`signal_guard` -> `load_gate` -> `harness::check_command_in_scope`) and
+/// extracts a structured verdict for `PolicyAndCheckpointBroker`.
+pub(crate) fn evaluate_command_for_broker(input: &HookInput) -> BrokerCommandEval {
+    let guard = under_bypass(input, signal_guard::run(input));
+    if signal_guard::refuses(&guard) {
+        let reason = guard
+            .hook_specific_output
+            .as_ref()
+            .and_then(|o| o.permission_decision_reason.clone())
+            .or(guard.system_message.clone());
+        return BrokerCommandEval {
+            decision: "deny".to_string(),
+            rule: Some("signal_guard".to_string()),
+            reason,
+            detail_code: Some("signal_guard".to_string()),
+            source: "signal_guard".to_string(),
+        };
+    }
+
+    let load = load_gate::judge_with_steward(
+        input,
+        || load_gate::gather_live(&input.cwd),
+        || load_gate::live_steward_throttle(&input.cwd),
+    );
+    let cwd = input.cwd.clone();
+    let command = input.command.clone();
+    let judged = within_budget(
+        BUDGET,
+        Box::new(move || judge_command(harness::Lane::Hook, &cwd, &command)),
+    );
+    let gate = match judged.as_ref() {
+        Some(sv) => under_bypass(input, command_gate_decision(sv)),
+        None => HookOutput::notice("The MANVI harness did not answer within budget."),
+    };
+    let combined = load_gate::fold(signal_guard::combine(guard, gate), load);
+
+    let (decision, reason) = match combined
+        .hook_specific_output
+        .as_ref()
+        .and_then(|o| o.permission_decision)
+    {
+        Some(PermissionDecision::Deny) => (
+            "deny".to_string(),
+            combined
+                .hook_specific_output
+                .as_ref()
+                .and_then(|o| o.permission_decision_reason.clone())
+                .or(combined.system_message.clone()),
+        ),
+        Some(PermissionDecision::Ask) => (
+            "ask".to_string(),
+            combined
+                .hook_specific_output
+                .as_ref()
+                .and_then(|o| o.permission_decision_reason.clone())
+                .or(combined.system_message.clone()),
+        ),
+        None => ("allow".to_string(), combined.system_message.clone()),
+    };
+
+    let (rule, detail_code, source) = if let Some(sv) = judged.as_ref() {
+        let r = (!sv.verdict.rule.trim().is_empty()).then(|| sv.verdict.rule.clone());
+        let dc =
+            (!sv.verdict.detail_code.trim().is_empty()).then(|| sv.verdict.detail_code.clone());
+        let src = if decision == "deny" && r.is_none() {
+            "load_gate".to_string()
+        } else {
+            "policy".to_string()
+        };
+        (r, dc, src)
+    } else if decision == "deny" {
+        (Some("load_gate".to_string()), None, "load_gate".to_string())
+    } else {
+        (None, None, "policy".to_string())
+    };
+
+    BrokerCommandEval {
+        decision,
+        rule,
+        reason,
+        detail_code,
+        source,
+    }
+}
+
 pub fn run_command_gate(input: &HookInput) -> HookOutput {
-    command_gate_call(input, |job| within_budget(BUDGET, job))
+    let output = command_gate_call(input, |job| within_budget(BUDGET, job));
+    if !input.command.trim().is_empty() && !input.cwd.trim().is_empty() {
+        let decision = match output
+            .hook_specific_output
+            .as_ref()
+            .and_then(|o| o.permission_decision)
+        {
+            Some(PermissionDecision::Deny) => "deny",
+            Some(PermissionDecision::Ask) => "ask",
+            None => "allow",
+        };
+        let reason = output
+            .hook_specific_output
+            .as_ref()
+            .and_then(|o| o.permission_decision_reason.as_deref())
+            .or(output.system_message.as_deref());
+        let runtime = match input.host {
+            HostKind::Claude => "claude",
+            HostKind::Cursor => "cursor",
+            HostKind::Antigravity => "antigravity",
+        };
+        let sid = (!input.session_id.trim().is_empty()).then_some(input.session_id.as_str());
+        crate::broker::record_verdict_if_trusted(
+            &input.cwd,
+            sid,
+            runtime,
+            &input.command,
+            decision,
+            None,
+            reason,
+            "hook",
+            None,
+        );
+    }
+    output
 }
 
 /// Judges a command an orchestrated child terminal is about to run (`spawn`
@@ -2784,15 +2914,11 @@ pub fn serve_gate(cwd: &str, command: &str) -> Result<Value, String> {
     .map_err(|error| error.to_string())
 }
 
-/// How long a hook gives the app to judge one command before judging it itself.
+/// How long a hook gives the app broker to judge one command before judging it itself.
 ///
 /// Well under the host's hook timeout and under [`BUDGET`]: a hook that finds
-/// the app wedged pays this once and then does what it always did. It is long
-/// enough for the app's hook-lane sidecar to start cold, which the first
-/// verdict after the app launches pays.
-///
-/// Only the macOS app answers a hook's gate request (`judged_by_app`).
-#[cfg(target_os = "macos")]
+/// the app wedged pays this once and then does what it always did. Works across
+/// macOS, Linux, and Windows via `PolicyAndCheckpointBroker`.
 const GATE_APP_DEADLINE: Duration = Duration::from_millis(750);
 
 /// An id no other request of this machine carries, for the app to echo back.
@@ -2811,26 +2937,40 @@ fn mailbox_id(kind: &str) -> String {
     )
 }
 
-#[cfg(target_os = "macos")]
 fn judged_by_app(cwd: &str, command: &str) -> Option<ScopedVerdict> {
     judged_by_app_in(crate::tool_config::default_config_dir()?, cwd, command)
 }
 
-/// [`judged_by_app`] against the app that owns profile directory `dir`.
-#[cfg(target_os = "macos")]
+/// [`judged_by_app`] against the app broker that owns profile directory `dir`.
 fn judged_by_app_in(dir: PathBuf, cwd: &str, command: &str) -> Option<ScopedVerdict> {
-    use crate::desktop::instance::{reach_owner, Request};
-
-    let request = Request::GateCommand {
-        id: mailbox_id("gate"),
-        cwd: cwd.to_string(),
-        command: command.to_string(),
-    };
+    let cwd_owned = cwd.to_string();
+    let cmd_owned = command.to_string();
+    let dir_for_broker = dir.clone();
     // Detached at the deadline, like every other wait on another process here.
     let answer = within_budget(GATE_APP_DEADLINE + Duration::from_millis(100), move || {
-        reach_owner(&dir, GATE_APP_DEADLINE)
-            .ok_or_else(|| "no GitPulse is answering".to_string())?
-            .gate(&request, GATE_APP_DEADLINE)
+        match crate::broker::client::gate_command(
+            &dir_for_broker,
+            &cwd_owned,
+            &cmd_owned,
+            GATE_APP_DEADLINE,
+        ) {
+            Ok(reply) => Ok(reply),
+            Err(broker_err) => {
+                #[cfg(target_os = "macos")]
+                {
+                    use crate::desktop::instance::{reach_owner, Request};
+                    let request = Request::GateCommand {
+                        id: mailbox_id("gate"),
+                        cwd: cwd_owned,
+                        command: cmd_owned,
+                    };
+                    if let Some(owner) = reach_owner(&dir_for_broker, GATE_APP_DEADLINE) {
+                        return owner.gate(&request, GATE_APP_DEADLINE);
+                    }
+                }
+                Err(broker_err)
+            }
+        }
     });
     let reply = match answer {
         Some(Ok(reply)) => reply,
@@ -2861,12 +3001,6 @@ fn judged_by_app_in(dir: PathBuf, cwd: &str, command: &str) -> Option<ScopedVerd
         bound: reply.bound,
         unscoped: reply.untrusted.then_some(harness::UNSCOPED_UNTRUSTED),
     })
-}
-
-/// There is no mailbox off macOS; the hook judges the command itself.
-#[cfg(not(target_os = "macos"))]
-fn judged_by_app(_cwd: &str, _command: &str) -> Option<ScopedVerdict> {
-    None
 }
 
 /* ── the collision scan, asked of the app first ───────────────────────────── */

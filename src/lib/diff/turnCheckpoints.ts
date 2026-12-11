@@ -2,6 +2,8 @@
  * IPC helpers and pure formatters for `refs/gitpulse/turns/` checkpoint browsing.
  */
 import { invoke } from "../ipc/invoke";
+import type { LedgerEvent } from "../ledger/types";
+import type { OpSnapshotList } from "../types";
 
 /** Mirrors `Omissions` in src-tauri/src/engine/turn_checkpoint.rs: what a checkpoint left out. */
 export interface Omissions {
@@ -67,6 +69,42 @@ export interface TurnCheckpointRestore {
   forced: boolean;
 }
 
+export interface TurnCheckpointSettingsView {
+  global_enabled: boolean;
+  repo_override: boolean | null;
+  effective_enabled: boolean;
+  repositories: Record<string, boolean>;
+}
+
+export interface TurnCheckpointUndoOutcome {
+  op_snapshot_ref: string;
+  op_snapshot_seq: number;
+  restored_from_stash: boolean;
+  head_before: string | null;
+  head_after: string | null;
+}
+
+export interface CommandSafetyVerdictEntry {
+  id: string;
+  ts: number;
+  session_id: string | null;
+  runtime: string;
+  command: string;
+  decision: "allow" | "ask" | "deny";
+  rule: string | null;
+  reason: string | null;
+  source: string;
+  target: string | null;
+}
+
+export interface RecentRestoreSnapshot {
+  seq: number;
+  op_ref: string;
+  label: string;
+  created_at: number;
+  has_stash: boolean;
+}
+
 export async function listTurnCheckpoints(
   repoPath: string,
   limit = 50,
@@ -93,6 +131,179 @@ export async function restoreTurnCheckpoint(
     checkpointRef,
     force: options.force ?? false,
   });
+}
+
+export async function undoTurnCheckpointRestore(
+  repoPath: string,
+  opSnapshotRef: string,
+  options: { worktreePath?: string | null } = {},
+): Promise<TurnCheckpointUndoOutcome> {
+  return invoke<TurnCheckpointUndoOutcome>("cmd_undo_turn_checkpoint_restore", {
+    repoPath,
+    worktreePath: options.worktreePath ?? null,
+    opSnapshotRef,
+  });
+}
+
+export async function getTurnCheckpointSettings(
+  repoPath: string | null,
+): Promise<TurnCheckpointSettingsView> {
+  return invoke<TurnCheckpointSettingsView>("cmd_turn_checkpoint_settings", {
+    repoPath,
+  });
+}
+
+export async function saveTurnCheckpointSettings(
+  repoPath: string | null,
+  enabled: boolean | null,
+): Promise<TurnCheckpointSettingsView> {
+  return invoke<TurnCheckpointSettingsView>("cmd_turn_checkpoint_settings_save", {
+    repoPath,
+    enabled,
+  });
+}
+
+export async function listCommandSafetyVerdicts(
+  repoPath: string,
+  limit = 200,
+): Promise<CommandSafetyVerdictEntry[]> {
+  const rows = await invoke<LedgerEvent[]>("cmd_ledger_tail", {
+    repoPath,
+    cursor: 0,
+    limit,
+    newest: true,
+    sessionIds: null,
+    action: "command.safety.verdict",
+  });
+  const parsed: CommandSafetyVerdictEntry[] = [];
+  for (const row of rows) {
+    const entry = parseCommandSafetyVerdict(row);
+    if (entry) parsed.push(entry);
+  }
+  return parsed;
+}
+
+export async function listRecentRestoreSnapshots(
+  repoPath: string,
+  limit = 15,
+): Promise<RecentRestoreSnapshot[]> {
+  const list = await invoke<OpSnapshotList>("cmd_list_op_snapshots", {
+    repoPath,
+    limit,
+  });
+  return list.entries
+    .filter((entry) => entry.op_kind === "turn_checkpoint_restore")
+    .map((entry) => ({
+      seq: entry.seq,
+      op_ref: entry.op_ref,
+      label: entry.label,
+      created_at: entry.timestamp,
+      has_stash: entry.stash_oid !== null,
+    }));
+}
+
+export function parseCommandSafetyVerdict(event: LedgerEvent): CommandSafetyVerdictEntry | null {
+  if (!event.detail) return null;
+  let data: Record<string, unknown>;
+  try {
+    const raw = JSON.parse(event.detail);
+    if (!raw || typeof raw !== "object") return null;
+    data = raw as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+  const command = typeof data.command === "string" ? data.command : "";
+  if (!command) return null;
+  const rawDecision = typeof data.decision === "string" ? data.decision.toLowerCase() : "allow";
+  const decision: "allow" | "ask" | "deny" =
+    rawDecision === "deny" ? "deny" : rawDecision === "ask" ? "ask" : "allow";
+  return {
+    id: event.id,
+    ts: Math.floor(event.ts > 1e11 ? event.ts / 1000 : event.ts),
+    session_id: event.session_id ?? null,
+    runtime: typeof data.runtime === "string" && data.runtime ? data.runtime : "hook",
+    command,
+    decision,
+    rule: typeof data.rule === "string" && data.rule ? data.rule : null,
+    reason: typeof data.reason === "string" && data.reason ? data.reason : null,
+    source: typeof data.source === "string" && data.source ? data.source : "broker",
+    target: typeof data.target === "string" && data.target ? data.target : null,
+  };
+}
+
+/**
+ * Links durable command safety verdicts to a specific turn checkpoint.
+ * Matches by `session_id` when present (bounded to the turn's window when a
+ * previous turn timestamp is provided), falling back to a timestamp window
+ * when a checkpoint has no `session_id`.
+ */
+export function verdictsForTurn(
+  turn: TurnCheckpointSummary,
+  verdicts: readonly CommandSafetyVerdictEntry[],
+  previousTurnCreatedAt: number | null = null,
+): CommandSafetyVerdictEntry[] {
+  const upperBound = turn.created_at + 10;
+  const lowerBound =
+    previousTurnCreatedAt !== null && previousTurnCreatedAt < turn.created_at
+      ? previousTurnCreatedAt - 2
+      : turn.created_at - 3600;
+
+  return verdicts
+    .filter((v) => {
+      if (turn.session_id && v.session_id) {
+        if (v.session_id !== turn.session_id) return false;
+        if (previousTurnCreatedAt !== null && previousTurnCreatedAt < turn.created_at) {
+          return v.ts >= lowerBound && v.ts <= upperBound;
+        }
+        return v.ts <= upperBound;
+      }
+      return v.ts >= lowerBound && v.ts <= upperBound;
+    })
+    .sort((a, b) => {
+      if (a.decision === "deny" && b.decision !== "deny") return -1;
+      if (b.decision === "deny" && a.decision !== "deny") return 1;
+      return b.ts - a.ts;
+    });
+}
+
+export function formatRuntimeBadge(runtime: string | null | undefined): string {
+  if (!runtime) return "Agent";
+  const lower = runtime.trim().toLowerCase();
+  if (!lower) return "Agent";
+  if (lower.includes("codex")) return "Codex";
+  if (lower.includes("claude")) return "Claude";
+  if (lower === "acp" || lower.includes("acp")) return "ACP";
+  if (lower.includes("cursor")) return "Cursor";
+  if (lower.includes("antigravity") || lower === "agy") return "Antigravity";
+  if (lower === "mcp") return "MCP";
+  return runtime.charAt(0).toUpperCase() + runtime.slice(1);
+}
+
+export function inferTurnRuntime(
+  turn: TurnCheckpointSummary,
+  turnVerdicts: readonly CommandSafetyVerdictEntry[],
+): string {
+  for (const v of turnVerdicts) {
+    if (v.runtime && v.runtime !== "hook" && v.runtime !== "unknown") {
+      return formatRuntimeBadge(v.runtime);
+    }
+  }
+  const sid = (turn.session_id ?? "").toLowerCase();
+  if (sid.includes("codex")) return "Codex";
+  if (sid.includes("claude")) return "Claude";
+  if (sid.includes("acp")) return "ACP";
+  if (sid.includes("cursor")) return "Cursor";
+  return "Agent";
+}
+
+export function isDirtyWorktreeError(message: string): boolean {
+  const lower = message.toLowerCase();
+  return (
+    lower.includes("uncommitted") ||
+    lower.includes("dirty") ||
+    lower.includes("force") ||
+    lower.includes("local changes")
+  );
 }
 
 export function totalOmittedFiles(omissions: Omissions): number {

@@ -19,6 +19,7 @@ mod agent_mailbox;
 pub mod ai;
 pub mod alerts;
 pub mod analyzer;
+pub mod broker;
 pub mod browser;
 pub mod campaigns;
 pub mod ci_local;
@@ -349,6 +350,9 @@ pub fn run() {
         .manage(mods::ModsState::load_default())
         .setup(|app| {
             use tauri::Manager as _;
+            // Start the cross-platform PolicyAndCheckpointBroker local IPC server
+            // (Unix domain sockets on macOS/Linux, user-SID named pipes on Windows).
+            broker::start_global();
             // On Windows/Linux, `tauri_plugin_single_instance` establishes
             // single-instance ownership before `setup` runs. Migrate legacy
             // profile data here (gated on the shipped bundle identifier) before
@@ -762,6 +766,7 @@ pub fn run() {
             cmd_list_turn_checkpoints,
             cmd_diff_turn_checkpoint,
             cmd_restore_turn_checkpoint,
+            cmd_undo_turn_checkpoint_restore,
             cmd_non_standard_ref_inventory,
             cmd_reset_preview,
             cmd_search_content,
@@ -1064,6 +1069,8 @@ pub fn run() {
             cmd_attempt_review,
             cmd_attempt_review_record,
             cmd_review_gate_save,
+            cmd_turn_checkpoint_settings,
+            cmd_turn_checkpoint_settings_save,
             cmd_features,
             cmd_features_save,
             cmd_verify_status_enabled,
@@ -1152,6 +1159,7 @@ pub fn run() {
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
                 use tauri::Manager;
+                broker::stop_global();
                 teardown::run(&app.state::<terminal::TerminalSessions>());
                 // No Mavi agent outlives the app that shows it.
                 mavi::stop_all(&app.state::<mavi::MaviState>());

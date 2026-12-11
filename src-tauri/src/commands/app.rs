@@ -597,6 +597,55 @@ pub async fn cmd_review_gate_save(repo_path: String, enabled: bool) -> Result<()
     .await
 }
 
+/// Reads global and per-repository turn-checkpoint settings (`tools.json`).
+#[tauri::command(async)]
+pub async fn cmd_turn_checkpoint_settings(
+    repo_path: Option<String>,
+) -> Result<crate::tool_config::TurnCheckpointSettingsView, IpcError> {
+    off_thread(move || {
+        let path = repo_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(std::path::Path::new);
+        Ok(crate::tool_config::turn_checkpoint_settings_view(path))
+    })
+    .await
+}
+
+/// Updates the global default (`repo_path: None`) or a per-repository override
+/// (`repo_path: Some(path)`) for turn checkpoints. Passing `enabled: None` with
+/// `repo_path: Some(path)` clears that repository's override so the global
+/// default applies again.
+#[tauri::command(async)]
+pub async fn cmd_turn_checkpoint_settings_save(
+    repo_path: Option<String>,
+    enabled: Option<bool>,
+) -> Result<crate::tool_config::TurnCheckpointSettingsView, IpcError> {
+    off_thread(move || {
+        let trimmed = repo_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(rp) = trimmed {
+            let key = crate::tool_config::turn_checkpoint_repo_key(std::path::Path::new(rp))
+                .ok_or_else(|| {
+                    CommandError::from(format!("could not resolve repository path '{rp}'"))
+                })?;
+            crate::tool_config::set_turn_checkpoint_override(Some(&key), enabled)
+                .map_err(CommandError::from)?;
+            Ok(crate::tool_config::turn_checkpoint_settings_view(Some(
+                std::path::Path::new(rp),
+            )))
+        } else {
+            crate::tool_config::set_turn_checkpoint_override(None, enabled)
+                .map_err(CommandError::from)?;
+            Ok(crate::tool_config::turn_checkpoint_settings_view(None))
+        }
+    })
+    .await
+}
+
 /// The features turned off in Settings → Features (`tools.json` `features`).
 #[tauri::command(async)]
 pub async fn cmd_features() -> Result<crate::tool_config::FeaturesView, IpcError> {
