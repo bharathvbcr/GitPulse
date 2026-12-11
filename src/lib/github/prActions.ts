@@ -1,4 +1,12 @@
-import type { PrAction, PullRequestDetail } from "./types";
+import type {
+  BulkMergeItem,
+  BulkMergeResult,
+  PrAction,
+  PrMergeMethod,
+  PrMutationApproval,
+  PrMutationTarget,
+  PullRequestDetail,
+} from "./types";
 import { shortHash } from "../format";
 import { invoke } from "../ipc/invoke";
 import { invalidateGitHubContext } from "../ipc/githubContext";
@@ -94,14 +102,23 @@ export async function confirmAndRunPrAction(
   repoPath: string,
   action: PrAction,
   slug: string,
-  context: { pr?: PullRequestDetail | null; headBranch?: string | null },
+  context: { pr?: PullRequestDetail | null; headBranch?: string | null; approvalId?: string | null },
 ): Promise<Guarded<string> | null> {
   const confirmation = describePrAction(action, slug, context);
   const confirmed = await askConfirm(confirmation);
   if (!confirmed) return null;
-  const label = action.kind === "create" ? `pr create ${action.base}` : `pr ${action.kind} #${action.number}`;
+  const label =
+    action.kind === "create"
+      ? `pr create ${action.base}`
+      : action.kind === "bulk_merge"
+        ? `pr bulk_merge (${action.items.length})`
+        : `pr ${action.kind} #${action.number}`;
   try {
-    const result = await invoke<Guarded<string>>("cmd_github_pr_action", { repoPath, action });
+    const payload: Record<string, unknown> = { repoPath, action };
+    if (context.approvalId) {
+      payload.approvalId = context.approvalId;
+    }
+    const result = await invoke<Guarded<string>>("cmd_github_pr_action", payload);
     harnessStore.recordVerdict(result.policy, repoPath);
     harnessStore.recordAction({ repoPath, kind: `pr-${action.kind}`, label, ok: true });
     return result;
@@ -113,6 +130,53 @@ export async function confirmAndRunPrAction(
     // (Work, the GitHub panel, the MANVI panel) must see it, not a read taken
     // before the action.
     invalidateGitHubContext(repoPath);
+  }
+}
+
+/**
+ * Records a short-lived host `pr_mutation_approval` in the workbench ledger
+ * bound to the exact repository, action kind, PR numbers, and head OIDs.
+ */
+export async function approvePrMutation(
+  repoPath: string,
+  actionKind: "merge" | "close" | "bulk_merge",
+  targets: PrMutationTarget[],
+  options?: { note?: string; ttlSecs?: number },
+): Promise<PrMutationApproval> {
+  return invoke<PrMutationApproval>("cmd_github_approve_pr_mutation", {
+    repoPath,
+    actionKind,
+    targets,
+    note: options?.note ?? null,
+    ttlSecs: options?.ttlSecs ?? null,
+  });
+}
+
+/**
+ * Previews (`dryRun: true`, zero remote writes) or executes a rate-limited
+ * bulk merge of pull requests using a host `approvalId`.
+ */
+export async function runBulkPrMerge(
+  repoPath: string,
+  items: BulkMergeItem[],
+  method: PrMergeMethod,
+  deleteBranch: boolean,
+  dryRun: boolean,
+  approvalId?: string | null,
+): Promise<BulkMergeResult> {
+  try {
+    return await invoke<BulkMergeResult>("cmd_github_pr_bulk_merge", {
+      repoPath,
+      items,
+      method,
+      deleteBranch,
+      dryRun,
+      approvalId: approvalId ?? null,
+    });
+  } finally {
+    if (!dryRun) {
+      invalidateGitHubContext(repoPath);
+    }
   }
 }
 
@@ -193,6 +257,43 @@ export function describePrAction(
         message: lines.join("\n\n"),
         confirmLabel: "Merge",
         destructive: true,
+      };
+    }
+    case "close": {
+      const pr = context.pr;
+      const lines = [
+        `Close #${action.number}${pr ? ` ${pr.title}` : ""}?`,
+        `Pinned to head commit ${shortHash(action.head_oid)}.`,
+      ];
+      if (action.comment?.trim()) {
+        lines.push(`Comment:\n${action.comment.trim()}`);
+      }
+      if (action.delete_branch) {
+        lines.push(`The branch${pr ? ` ${pr.head_ref}` : ""} will also be deleted.`);
+      }
+      lines.push(published);
+      return {
+        title: "Close Pull Request",
+        message: lines.join("\n\n"),
+        confirmLabel: "Close",
+        destructive: true,
+      };
+    }
+    case "bulk_merge": {
+      const list = action.items
+        .map((item) => `#${item.number} (${shortHash(item.head_oid)})`)
+        .join(", ");
+      const lines = [
+        `${action.dry_run ? "Preview" : "Bulk merge"} ${action.items.length} pull request(s) as ${METHOD_LABEL[action.method]}: ${list}.`,
+      ];
+      if (!action.dry_run) {
+        lines.push(`${published} Merges cannot be undone from here.`);
+      }
+      return {
+        title: action.dry_run ? "Preview Bulk Merge" : "Bulk Merge Pull Requests",
+        message: lines.join("\n\n"),
+        confirmLabel: action.dry_run ? "Preview" : "Bulk Merge",
+        destructive: !action.dry_run,
       };
     }
   }

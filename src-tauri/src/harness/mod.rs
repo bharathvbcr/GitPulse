@@ -97,6 +97,20 @@ pub fn guard_command(repo_path: &str, argv: &[&str]) -> Result<PolicyVerdict, St
     guard_command_allowing(repo_path, argv, &[])
 }
 
+/// Guards a remote PR mutation command with an explicit host approval ID and
+/// expected head commit OID. Verifies the approval in `review::gate_with_approval`,
+/// forwards a digest-bound `HostApprovalRef` to Manvi's `policy.check.command`,
+/// records the verdict in the durable ledger, and fails closed on `Demoted`.
+pub fn guard_command_with_approval(
+    repo_path: &str,
+    argv: &[&str],
+    approval_id: Option<&str>,
+    expected_head_oid: Option<&str>,
+) -> Result<PolicyVerdict, String> {
+    judge_command_with_approval(repo_path, argv, &[], approval_id, expected_head_oid)
+        .and_then(gated)
+}
+
 /// Guards a command while declaring an allowlist for it.
 ///
 /// The local CI runner is the caller this exists for. It used to bypass the
@@ -135,24 +149,55 @@ fn judge_command_allowing(
     argv: &[&str],
     allowed: &[String],
 ) -> Result<PolicyVerdict, String> {
+    judge_command_with_approval(repo_path, argv, allowed, None, None)
+}
+
+fn judge_command_with_approval(
+    repo_path: &str,
+    argv: &[&str],
+    allowed: &[String],
+    approval_id: Option<&str>,
+    expected_head_oid: Option<&str>,
+) -> Result<PolicyVerdict, String> {
     let command = render_command(argv);
     // Resolved once: the scope this action is judged under and the ledger row
     // that records the judgement are addressed by the same answer.
     let address = settled(|| crate::ledger::bindings::repository_address(repo_path));
-    if let Err(refused) = review::gate(repo_path, argv) {
-        let action = crate::ledger::action_for_argv(argv);
-        record_gate(
-            repo_path,
-            address.as_ref().ok(),
-            &action,
-            &command,
-            serde_json::to_string(argv).ok(),
-            &refused,
-        );
-        return Ok(*refused);
-    }
+    let verified_approval =
+        match review::gate_with_approval(repo_path, argv, approval_id, expected_head_oid) {
+            Ok(approval) => approval,
+            Err(refused) => {
+                let action = crate::ledger::action_for_argv(argv);
+                record_gate(
+                    repo_path,
+                    address.as_ref().ok(),
+                    &action,
+                    &command,
+                    serde_json::to_string(argv).ok(),
+                    &refused,
+                );
+                return Ok(*refused);
+            }
+        };
+    let host_approval = match verified_approval {
+        Some(approval) => {
+            let digest = policy::command_digest(&command)?;
+            Some(policy::HostApprovalRef {
+                approval_id: approval.id,
+                command_digest: digest,
+                approved_by: Some("waylode-host".to_string()),
+            })
+        }
+        None => None,
+    };
     let verdict = match scope_at(&address) {
-        Ok(scope) => check_command_allowing(repo_path, &command, scope.as_ref(), allowed),
+        Ok(scope) => policy::check_command_with_approval(
+            repo_path,
+            &command,
+            scope.as_ref(),
+            allowed,
+            host_approval.as_ref(),
+        ),
         Err(failure) if failure.kind == ScopeFailureKind::Missing => {
             return Err(failure.missing_checkout(&command));
         }
@@ -2342,12 +2387,109 @@ fn record_gate(
 /// merely "unguarded" — the check that could not run reporting exactly what a
 /// check that ran and passed reports. See [`PolicyVerdict::gate_failed`] for
 /// why a missing harness is the only unchecked verdict that may proceed.
+/// Returns true when `command` targets a remote PR mutation (`gh pr merge`,
+/// `gh pr close`, `gh pr ready`, `gh pr reopen`, or a mutating `gh api` PR
+/// endpoint). Used by [`gated`] so `PolicyStatus::Demoted` verdicts from an
+/// older sidecar binary fail closed rather than allowing an unapproved remote
+/// mutation.
+pub(crate) fn is_remote_pr_mutation_command(command: &str) -> bool {
+    let tokens: Vec<String> = command
+        .split_whitespace()
+        .map(|t| {
+            t.trim_matches(|c| c == '\'' || c == '"')
+                .to_ascii_lowercase()
+        })
+        .collect();
+    if tokens.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    while i < tokens.len() && tokens[i].contains('=') && !tokens[i].starts_with('-') {
+        i += 1;
+    }
+    let Some(bin) = tokens.get(i) else {
+        return false;
+    };
+    let base = bin.rsplit(['/', '\\']).next().unwrap_or(bin.as_str());
+    if base != "gh" && base != "gh.exe" {
+        return false;
+    }
+    i += 1;
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        if tok == "-r" || tok == "--repo" {
+            i += 2;
+            continue;
+        }
+        if tok.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    match tokens.get(i).map(String::as_str) {
+        Some("pr") => {
+            let mut j = i + 1;
+            while j < tokens.len() {
+                let tok = tokens[j].as_str();
+                if tok == "-r" || tok == "--repo" {
+                    j += 2;
+                    continue;
+                }
+                if tok.starts_with('-') {
+                    j += 1;
+                    continue;
+                }
+                return matches!(tok, "merge" | "close" | "ready" | "reopen");
+            }
+            false
+        }
+        Some("api") => {
+            let rest = &tokens[i + 1..];
+            let has_pr_endpoint = rest.iter().any(|t| {
+                t.contains("/pulls") || t.starts_with("pulls/") || t == "pulls" || t == "graphql"
+            });
+            let mutating = rest.iter().enumerate().any(|(idx, t)| {
+                matches!(t.as_str(), "-f" | "--field" | "--raw-field" | "--input")
+                    || t.starts_with("--field=")
+                    || t.starts_with("--raw-field=")
+                    || t.starts_with("--input=")
+                    || ((t == "-x" || t == "--method")
+                        && rest.get(idx + 1).is_some_and(|m| {
+                            matches!(m.as_str(), "post" | "put" | "patch" | "delete")
+                        }))
+                    || t.starts_with("--method=post")
+                    || t.starts_with("--method=put")
+                    || t.starts_with("--method=patch")
+                    || t.starts_with("--method=delete")
+            });
+            has_pr_endpoint && mutating
+        }
+        _ => false,
+    }
+}
+
 fn gated(verdict: PolicyVerdict) -> Result<PolicyVerdict, String> {
     if verdict.blocks() {
         return Err(verdict.refusal());
     }
     if verdict.gate_failed() {
         return Err(verdict.gate_failure());
+    }
+    if verdict.status == PolicyStatus::Demoted
+        && (verdict.rule == "command.remote_pr_mutation"
+            || is_remote_pr_mutation_command(&verdict.target))
+    {
+        return Err(format!(
+            "Blocked by GitPulse: remote PR mutation command received a demoted verdict ({}) \
+             from the harness and failed closed; upgrade the harness or supply a verified host approval.\n  target: {}",
+            if verdict.demoted.is_empty() {
+                "demoted"
+            } else {
+                &verdict.demoted
+            },
+            verdict.target
+        ));
     }
     Ok(verdict)
 }
@@ -4061,5 +4203,87 @@ mod security_hardening_tests {
                 "read command {read_cmd:?} must not be treated as protected write"
             );
         }
+    }
+
+    #[test]
+    fn gated_fails_closed_on_demoted_remote_pr_mutations() {
+        let make_verdict = |status: PolicyStatus, target: &str, rule: &str| PolicyVerdict {
+            status,
+            checked: true,
+            target: target.to_string(),
+            rule: rule.to_string(),
+            severity: "soft".to_string(),
+            reason: "demoted by older sidecar".to_string(),
+            demoted: "command.remote_pr_mutation".to_string(),
+            grant_id: String::new(),
+            granted_by: String::new(),
+            widened: String::new(),
+            degraded: Vec::new(),
+            task_id: String::new(),
+            detail: String::new(),
+            detail_code: String::new(),
+        };
+
+        for cmd in [
+            "gh pr merge 42 --squash",
+            "gh pr close 42 --delete-branch",
+            "gh pr ready 42",
+            "gh pr reopen 42",
+            "gh api -X PUT repos/acme/demo/pulls/42/merge",
+            "gh api --method PATCH repos/acme/demo/pulls/42",
+        ] {
+            let err = gated(make_verdict(
+                PolicyStatus::Demoted,
+                cmd,
+                "command.not_allowed",
+            ))
+            .expect_err(&format!(
+                "expected Demoted remote PR mutation {cmd:?} to fail closed"
+            ));
+            assert!(
+                err.contains("remote PR mutation") && err.contains("failed closed"),
+                "unexpected error for {cmd:?}: {err}"
+            );
+        }
+
+        // Also fail closed when rule itself is command.remote_pr_mutation even if target is wrapped.
+        let err = gated(make_verdict(
+            PolicyStatus::Demoted,
+            "env gh pr merge 99",
+            "command.remote_pr_mutation",
+        ))
+        .expect_err("expected Demoted command.remote_pr_mutation rule to fail closed");
+        assert!(err.contains("failed closed"), "unexpected error: {err}");
+
+        // Non-PR Demoted commands still pass through gated as before.
+        assert!(
+            gated(make_verdict(
+                PolicyStatus::Demoted,
+                "gh pr view 42 --json state",
+                "command.not_allowed",
+            ))
+            .is_ok(),
+            "read-only gh pr view should not fail closed on Demoted"
+        );
+        assert!(
+            gated(make_verdict(
+                PolicyStatus::Demoted,
+                "git status",
+                "command.not_allowed",
+            ))
+            .is_ok(),
+            "non-PR Demoted verdict should pass gated"
+        );
+
+        // Granted/Allowed remote PR mutations pass gated.
+        assert!(
+            gated(make_verdict(
+                PolicyStatus::Granted,
+                "gh pr merge 42 --squash",
+                "command.remote_pr_mutation",
+            ))
+            .is_ok(),
+            "Granted remote PR mutation should pass gated"
+        );
     }
 }

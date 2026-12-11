@@ -337,6 +337,23 @@ pub struct HostScope {
     pub allowed_commands: Vec<String>,
 }
 
+/// Host-verified operator approval reference forwarded to Manvi's
+/// `policy.check.command` to clear `command.remote_pr_mutation` for one exact
+/// rendered command digest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostApprovalRef {
+    pub approval_id: String,
+    pub command_digest: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approved_by: Option<String>,
+}
+
+/// Computes the lowercase SHA-256 hex digest of a rendered command string,
+/// matching Manvi's `serve.CommandDigest`.
+pub(crate) fn command_digest(command: &str) -> Result<String, String> {
+    crate::tool_install::release::bytes_sha256_hex(command.as_bytes()).map_err(|e| e.into_message())
+}
+
 pub fn check_command(root: &str, command: &str, scope: Option<&HostScope>) -> PolicyVerdict {
     check_command_allowing(root, command, scope, &[])
 }
@@ -361,6 +378,18 @@ pub fn check_command_allowing(
     check_command_on(Lane::Shared, root, command, scope, allowed)
 }
 
+/// Evaluates a command on the shared lane with an optional host-verified
+/// approval reference for `command.remote_pr_mutation`.
+pub(crate) fn check_command_with_approval(
+    root: &str,
+    command: &str,
+    scope: Option<&HostScope>,
+    allowed: &[String],
+    approval: Option<&HostApprovalRef>,
+) -> PolicyVerdict {
+    check_command_on_with_approval(Lane::Shared, root, command, scope, allowed, approval)
+}
+
 /// [`check_command_allowing`] asked of `lane`'s sidecar. The hook lane has a
 /// shorter ceiling than [`POLICY_TIMEOUT`]: its caller is a hook with a
 /// deadline of its own, and a verdict that outlasts it is of no use to anyone.
@@ -370,6 +399,17 @@ pub(crate) fn check_command_on(
     command: &str,
     scope: Option<&HostScope>,
     allowed: &[String],
+) -> PolicyVerdict {
+    check_command_on_with_approval(lane, root, command, scope, allowed, None)
+}
+
+fn check_command_on_with_approval(
+    lane: Lane,
+    root: &str,
+    command: &str,
+    scope: Option<&HostScope>,
+    allowed: &[String],
+    approval: Option<&HostApprovalRef>,
 ) -> PolicyVerdict {
     let timeout = match lane {
         Lane::Shared => POLICY_TIMEOUT,
@@ -382,6 +422,9 @@ pub(crate) fn check_command_on(
     if !allowed.is_empty() {
         params["allowed_commands"] =
             serde_json::to_value(allowed).unwrap_or(serde_json::Value::Null);
+    }
+    if let Some(approval) = approval {
+        params["approval"] = serde_json::to_value(approval).unwrap_or(serde_json::Value::Null);
     }
     match sidecar::call_policy_on::<RawDecision>(lane, OP_POLICY_CHECK_COMMAND, params, timeout) {
         Ok(d) => {

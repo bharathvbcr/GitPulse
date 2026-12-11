@@ -238,11 +238,59 @@ export interface PullRequestDiff {
 export type PrReviewVerdict = "approve" | "request_changes" | "comment";
 export type PrMergeMethod = "merge" | "squash" | "rebase";
 
+/** Mirrors `BulkMergeItem` in src-tauri/src/github/mod.rs. */
+export interface BulkMergeItem {
+  number: number;
+  head_oid: string;
+}
+
 /** Mirrors the `PrAction` enum `cmd_github_pr_action` takes. */
 export type PrAction =
   | { kind: "create"; title: string; body: string; base: string; draft: boolean }
   | { kind: "review"; number: number; verdict: PrReviewVerdict; body: string }
-  | { kind: "merge"; number: number; method: PrMergeMethod; delete_branch: boolean; head_oid: string };
+  | { kind: "merge"; number: number; method: PrMergeMethod; delete_branch: boolean; head_oid: string }
+  | { kind: "close"; number: number; head_oid: string; comment?: string | null; delete_branch?: boolean }
+  | { kind: "bulk_merge"; items: BulkMergeItem[]; method: PrMergeMethod; delete_branch: boolean; dry_run: boolean };
+
+/** Mirrors `PrMutationTarget` in src-tauri/src/workbench/review.rs. */
+export interface PrMutationTarget {
+  number: number;
+  head_oid: string;
+}
+
+/** Mirrors `PrMutationApproval` in src-tauri/src/workbench/review.rs. */
+export interface PrMutationApproval {
+  id: string;
+  kind: string;
+  repository: string;
+  action_kind: string;
+  targets: PrMutationTarget[];
+  payload_digest: string;
+  note: string | null;
+  created_at: number;
+  expires_at: number;
+}
+
+/** Mirrors `BulkMergeItemOutcome` in src-tauri/src/commands/forge.rs. */
+export interface BulkMergeItemOutcome {
+  number: number;
+  head_oid: string;
+  method: PrMergeMethod;
+  status: string;
+  output: string | null;
+  error: string | null;
+  policy: import("../stores/harnessStore").PolicyVerdict | null;
+}
+
+/** Mirrors `BulkMergeResult` in src-tauri/src/commands/forge.rs. */
+export interface BulkMergeResult {
+  dry_run: boolean;
+  method: PrMergeMethod;
+  delete_branch: boolean;
+  approval_id: string | null;
+  items: BulkMergeItemOutcome[];
+  aborted_due_to_rate_limit: boolean;
+}
 
 /**
  * The full context payload. Declared inside GitHubPanel until `check:types`
