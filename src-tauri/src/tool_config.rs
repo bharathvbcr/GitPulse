@@ -1626,6 +1626,121 @@ pub struct FeaturesView {
     pub known_background: Vec<String>,
 }
 
+const AUTOMATION_DEFAULT_AUTO_SCAN_GITHUB_ALERTS: bool = true;
+const AUTOMATION_DEFAULT_AUTO_RUN_COVERAGE: bool = false;
+const AUTOMATION_DEFAULT_CHECK_FOR_UPDATES: bool = false;
+
+fn automation_default_auto_scan_github_alerts() -> bool {
+    AUTOMATION_DEFAULT_AUTO_SCAN_GITHUB_ALERTS
+}
+
+fn automation_default_auto_run_coverage() -> bool {
+    AUTOMATION_DEFAULT_AUTO_RUN_COVERAGE
+}
+
+fn automation_default_check_for_updates() -> bool {
+    AUTOMATION_DEFAULT_CHECK_FOR_UPDATES
+}
+
+/// Optional webview automation toggles stored in `tools.json` (`automation`).
+///
+/// Read leniently like [`FeatureSettings`]: an unreadable block falls back to
+/// safe defaults (`auto_scan_github_alerts: true`, `auto_run_coverage: false`,
+/// `check_for_updates: false`), sets `unreadable`, and writes back the raw JSON
+/// verbatim so saving an unrelated setting cannot clobber it. [`set_automation`]
+/// refuses while it is unreadable. Unknown keys are preserved in `extra`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AutomationSettings {
+    #[serde(default = "automation_default_auto_scan_github_alerts")]
+    pub auto_scan_github_alerts: bool,
+    #[serde(default = "automation_default_auto_run_coverage")]
+    pub auto_run_coverage: bool,
+    #[serde(default = "automation_default_check_for_updates")]
+    pub check_for_updates: bool,
+    /// Other keys of the block, kept so a newer build's settings survive.
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
+    #[serde(skip)]
+    pub present: bool,
+    #[serde(skip)]
+    pub unreadable: bool,
+    #[serde(skip)]
+    pub raw: Option<serde_json::Value>,
+}
+
+impl Default for AutomationSettings {
+    fn default() -> Self {
+        Self {
+            auto_scan_github_alerts: AUTOMATION_DEFAULT_AUTO_SCAN_GITHUB_ALERTS,
+            auto_run_coverage: AUTOMATION_DEFAULT_AUTO_RUN_COVERAGE,
+            check_for_updates: AUTOMATION_DEFAULT_CHECK_FOR_UPDATES,
+            extra: serde_json::Map::new(),
+            present: false,
+            unreadable: false,
+            raw: None,
+        }
+    }
+}
+
+impl AutomationSettings {
+    pub fn is_default(&self) -> bool {
+        self.auto_scan_github_alerts == AUTOMATION_DEFAULT_AUTO_SCAN_GITHUB_ALERTS
+            && self.auto_run_coverage == AUTOMATION_DEFAULT_AUTO_RUN_COVERAGE
+            && self.check_for_updates == AUTOMATION_DEFAULT_CHECK_FOR_UPDATES
+            && self.extra.is_empty()
+            && !self.unreadable
+            && self.raw.is_none()
+    }
+}
+
+fn write_automation<S>(settings: &AutomationSettings, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match (&settings.raw, settings.unreadable) {
+        (Some(raw), true) => raw.serialize(serializer),
+        _ => settings.serialize(serializer),
+    }
+}
+
+fn lenient_automation<'de, D>(deserializer: D) -> Result<AutomationSettings, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    let parsed = serde_json::from_value::<AutomationSettings>(raw.clone());
+    Ok(match parsed {
+        Ok(mut settings) => {
+            settings.present = true;
+            settings
+        }
+        Err(error) => {
+            log::warn!(
+                target: "tool_config",
+                "unreadable automation block; safe defaults remain active until it is fixed: {error}"
+            );
+            AutomationSettings {
+                present: true,
+                unreadable: true,
+                raw: Some(raw),
+                ..AutomationSettings::default()
+            }
+        }
+    })
+}
+
+/// What the frontend automation bridge reads (`cmd_automation_get` / `cmd_automation_save`).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomationView {
+    pub auto_scan_github_alerts: bool,
+    pub auto_run_coverage: bool,
+    pub check_for_updates: bool,
+    pub present: bool,
+    pub unreadable: bool,
+    pub error: Option<String>,
+}
+
 /// Which repositories have turned on posting a verification result to GitHub
 /// as a commit status, keyed by the canonical common Git directory like
 /// [`ReviewGateSettings`]. Off for every repository until the person turns it
@@ -2002,6 +2117,14 @@ pub struct ToolConfig {
         skip_serializing_if = "FeatureSettings::is_default"
     )]
     pub features: FeatureSettings,
+    /// Optional webview automation toggles. Absent means safe defaults.
+    #[serde(
+        default,
+        deserialize_with = "lenient_automation",
+        serialize_with = "write_automation",
+        skip_serializing_if = "AutomationSettings::is_default"
+    )]
+    pub automation: AutomationSettings,
     /// Repositories that post verification results to GitHub. Off by default.
     #[serde(
         default,
@@ -2227,6 +2350,7 @@ impl Default for ToolConfig {
             lappi: LappiSettings::default(),
             review_gate: ReviewGateSettings::default(),
             features: FeatureSettings::default(),
+            automation: AutomationSettings::default(),
             verify_status: VerifyStatusSettings::default(),
             host_load: HostLoadSettings::default(),
             host_load_thresholds: crate::sysload::Thresholds::default(),
@@ -4084,6 +4208,65 @@ pub fn set_features(disabled: Vec<String>) -> Result<(), String> {
     })
 }
 
+/// The webview automation toggles as the store bridge and MCP read them.
+/// An absent or unreadable block always resolves to safe defaults
+/// (`auto_scan_github_alerts: true`, `auto_run_coverage: false`,
+/// `check_for_updates: false`).
+pub fn automation_view() -> AutomationView {
+    match load() {
+        Ok(cfg) if cfg.automation.unreadable => AutomationView {
+            auto_scan_github_alerts: AUTOMATION_DEFAULT_AUTO_SCAN_GITHUB_ALERTS,
+            auto_run_coverage: AUTOMATION_DEFAULT_AUTO_RUN_COVERAGE,
+            check_for_updates: AUTOMATION_DEFAULT_CHECK_FOR_UPDATES,
+            present: true,
+            unreadable: true,
+            error: Some(
+                "the automation block in tools.json could not be read; safe defaults remain active until it is fixed"
+                    .into(),
+            ),
+        },
+        Ok(cfg) => AutomationView {
+            auto_scan_github_alerts: cfg.automation.auto_scan_github_alerts,
+            auto_run_coverage: cfg.automation.auto_run_coverage,
+            check_for_updates: cfg.automation.check_for_updates,
+            present: cfg.automation.present,
+            unreadable: false,
+            error: None,
+        },
+        Err(error) => AutomationView {
+            auto_scan_github_alerts: AUTOMATION_DEFAULT_AUTO_SCAN_GITHUB_ALERTS,
+            auto_run_coverage: AUTOMATION_DEFAULT_AUTO_RUN_COVERAGE,
+            check_for_updates: AUTOMATION_DEFAULT_CHECK_FOR_UPDATES,
+            present: false,
+            unreadable: true,
+            error: Some(error),
+        },
+    }
+}
+
+/// Replaces the webview automation toggles. Refused while the stored block is
+/// unreadable. Preserves unknown keys in `extra` and omits the `automation`
+/// key on save when all fields equal their defaults and `extra` is empty.
+pub fn set_automation(
+    auto_scan_github_alerts: bool,
+    auto_run_coverage: bool,
+    check_for_updates: bool,
+) -> Result<(), String> {
+    update(|cfg| {
+        if cfg.automation.unreadable {
+            return Err(
+                "the automation block in tools.json could not be read; fix or remove it first"
+                    .into(),
+            );
+        }
+        cfg.automation.auto_scan_github_alerts = auto_scan_github_alerts;
+        cfg.automation.auto_run_coverage = auto_run_coverage;
+        cfg.automation.check_for_updates = check_for_updates;
+        cfg.automation.present = !cfg.automation.is_default();
+        Ok(())
+    })
+}
+
 /// Whether the repository whose canonical common Git directory is `common_dir`
 /// has opted in to posting verification results to GitHub.
 pub fn verify_status_enabled(common_dir: &str) -> Result<bool, String> {
@@ -5043,6 +5226,116 @@ mod tests {
             ] {
                 assert!(set_features(vec![bad.to_string()]).is_err(), "{bad}");
             }
+        });
+    }
+
+    #[test]
+    fn automation_defaults_when_block_is_absent() {
+        with_temp_config(|path| {
+            write_raw(path, r#"{"version":1}"#);
+            let view = automation_view();
+            assert!(view.auto_scan_github_alerts);
+            assert!(!view.auto_run_coverage);
+            assert!(!view.check_for_updates);
+            assert!(!view.present);
+            assert!(!view.unreadable);
+            assert!(view.error.is_none());
+        });
+    }
+
+    #[test]
+    fn automation_round_trips_and_omits_default_block_on_reset() {
+        with_temp_config(|path| {
+            write_raw(path, r#"{"version":1}"#);
+            set_automation(false, true, true).unwrap();
+            let view = automation_view();
+            assert!(!view.auto_scan_github_alerts);
+            assert!(view.auto_run_coverage);
+            assert!(view.check_for_updates);
+            assert!(view.present);
+            assert!(!view.unreadable);
+
+            invalidate_cache();
+            let stored: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+            assert_eq!(
+                stored["automation"],
+                serde_json::json!({
+                    "auto_scan_github_alerts": false,
+                    "auto_run_coverage": true,
+                    "check_for_updates": true,
+                })
+            );
+
+            // Resetting all three fields back to defaults omits the block.
+            set_automation(true, false, false).unwrap();
+            let reset_stored: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+            assert!(
+                reset_stored.get("automation").is_none(),
+                "default automation values must omit the automation key"
+            );
+            invalidate_cache();
+            let reset_view = automation_view();
+            assert!(reset_view.auto_scan_github_alerts);
+            assert!(!reset_view.auto_run_coverage);
+            assert!(!reset_view.check_for_updates);
+            assert!(!reset_view.present);
+            assert!(!reset_view.unreadable);
+        });
+    }
+
+    #[test]
+    fn automation_preserves_unknown_keys_across_saves() {
+        with_temp_config(|path| {
+            write_raw(
+                path,
+                r#"{"version":1,"automation":{"auto_run_coverage":true,"future_flag":"keep"}}"#,
+            );
+            set_automation(true, false, false).unwrap();
+            let stored: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+            assert_eq!(stored["automation"]["future_flag"], "keep");
+            assert_eq!(stored["automation"]["auto_run_coverage"], false);
+        });
+    }
+
+    #[test]
+    fn automation_malformed_block_uses_safe_defaults_preserves_raw_and_refuses_saves() {
+        with_temp_config(|path| {
+            write_raw(
+                path,
+                r#"{"version":1,"devmap":{"binary":"/opt/devmap"},"automation":{"auto_run_coverage":"yes"}}"#,
+            );
+            assert_eq!(
+                load().unwrap().devmap.binary.as_deref(),
+                Some("/opt/devmap")
+            );
+            let view = automation_view();
+            assert!(view.auto_scan_github_alerts);
+            assert!(!view.auto_run_coverage);
+            assert!(!view.check_for_updates);
+            assert!(view.present);
+            assert!(view.unreadable);
+            assert!(view.error.is_some());
+
+            // Saving automation is refused while unreadable.
+            assert!(set_automation(false, true, true).is_err());
+
+            // Saving an unrelated setting preserves the raw malformed block verbatim.
+            set_lappi_settings(LappiSettings {
+                ask_on_ambiguous_commit_type: true,
+                record_caller_data: false,
+            })
+            .unwrap();
+            invalidate_cache();
+            let stored: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+            assert_eq!(
+                stored["automation"],
+                serde_json::json!({"auto_run_coverage": "yes"})
+            );
+            assert!(automation_view().unreadable);
         });
     }
 

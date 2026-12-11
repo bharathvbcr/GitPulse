@@ -1498,10 +1498,13 @@
     // (Settings → Features). It waits for Rust's answer so a stale last-known
     // copy cannot start a request the user turned off.
     void featureStore.load();
+    void interfaceStore.loadAutomation();
     const githubScanWanted = () => {
+      const prefs = get(interfaceStore);
       const features = get(featureStore);
       return (
-        get(interfaceStore).autoScanGithubAlerts &&
+        prefs.automationLoaded &&
+        prefs.autoScanGithubAlerts &&
         (features.loaded || features.error !== null) &&
         !sectionDisabled("insights", "health", features.disabled)
       );
@@ -1556,12 +1559,13 @@
     const runBackgroundUpdateCheck = (bypassThrottle = false) => {
       if (listeners.disposed) return;
       const prefs = get(interfaceStore);
+      if (!prefs.automationLoaded) return;
       const expectedChannel = prefs.includeBetaUpdates ? "beta" : "stable";
       const stillValid = () => {
         if (listeners.disposed) return false;
         const current = get(interfaceStore);
         const currentChannel = current.includeBetaUpdates ? "beta" : "stable";
-        return current.checkForUpdates && currentChannel === expectedChannel;
+        return current.automationLoaded && current.checkForUpdates && currentChannel === expectedChannel;
       };
       void maybeNotifyUpdate({
         prefs: {
@@ -1603,14 +1607,15 @@
 
     runBackgroundUpdateCheck();
 
-    let prevCheckForUpdates = $interfaceStore.checkForUpdates;
+    let prevCheckForUpdates = $interfaceStore.automationLoaded && $interfaceStore.checkForUpdates;
     let prevIncludeBetaUpdates = $interfaceStore.includeBetaUpdates;
     track(
       interfaceStore.subscribe((prefs) => {
-        const turnedOn = prefs.checkForUpdates && !prevCheckForUpdates;
+        const effectiveCheck = prefs.automationLoaded && prefs.checkForUpdates;
+        const turnedOn = effectiveCheck && !prevCheckForUpdates;
         const channelChanged =
-          prefs.checkForUpdates && prefs.includeBetaUpdates !== prevIncludeBetaUpdates;
-        prevCheckForUpdates = prefs.checkForUpdates;
+          effectiveCheck && prefs.includeBetaUpdates !== prevIncludeBetaUpdates;
+        prevCheckForUpdates = effectiveCheck;
         prevIncludeBetaUpdates = prefs.includeBetaUpdates;
         if (turnedOn || channelChanged) {
           runBackgroundUpdateCheck(channelChanged);

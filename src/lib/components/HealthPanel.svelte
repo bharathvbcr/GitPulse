@@ -1143,7 +1143,9 @@
     }
     // Launch also fetches these; this call joins that in-flight request or
     // hydrates from its cache so opening Health after a warning is not empty.
-    if ($interfaceStore.autoScanGithubAlerts && !github) void scanDependabot(path);
+    if ($interfaceStore.automationLoaded && $interfaceStore.autoScanGithubAlerts && !github) {
+      void scanDependabot(path);
+    }
   }
 
   // Declared last: the first call runs synchronously, during this script.

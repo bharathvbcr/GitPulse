@@ -1519,3 +1519,228 @@ describe("interfaceStore schema versioning and forward compatibility", () => {
     }
   });
 });
+
+describe("interfaceStore automation bridge", () => {
+  function withStorage(initial: Record<string, unknown>) {
+    const restore = Object.getOwnPropertyDescriptor(globalThis, "window");
+    const storage = memoryStorage({
+      gitpulse_interface_prefs: JSON.stringify(initial),
+    });
+    Object.defineProperty(globalThis, "window", {
+      value: { localStorage: storage },
+      configurable: true,
+      writable: true,
+    });
+    return {
+      storage,
+      restore: () => {
+        if (restore) Object.defineProperty(globalThis, "window", restore);
+        else Reflect.deleteProperty(globalThis, "window");
+      },
+    };
+  }
+
+  it("migrates non-default localStorage toggles once into cmd_automation_save and retires legacy keys", async () => {
+    const env = withStorage({
+      autoScanGithubAlerts: false,
+      autoRunCoverage: true,
+      checkForUpdates: true,
+      lastUpdateCheckAt: 1_700_000_000_000,
+      dismissedUpdateVersion: "2.0.0",
+      includeBetaUpdates: true,
+    });
+    try {
+      const { createInterfaceStore } = await import("../interfaceStore");
+      const calls: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+      const invoke = vi.fn(async <T,>(cmd: string, args?: Record<string, unknown>): Promise<T> => {
+        calls.push({ cmd, args });
+        if (cmd === "cmd_automation_get") {
+          return {
+            autoScanGithubAlerts: true,
+            autoRunCoverage: false,
+            checkForUpdates: false,
+            present: false,
+            unreadable: false,
+            error: null,
+          } as T;
+        }
+        if (cmd === "cmd_automation_save") {
+          return {
+            autoScanGithubAlerts: Boolean(args?.autoScanGithubAlerts),
+            autoRunCoverage: Boolean(args?.autoRunCoverage),
+            checkForUpdates: Boolean(args?.checkForUpdates),
+            present: true,
+            unreadable: false,
+            error: null,
+          } as T;
+        }
+        throw new Error(`unexpected cmd: ${cmd}`);
+      });
+
+      const store = createInterfaceStore({ invoke });
+      expect(get(store).automationLoaded).toBe(false);
+
+      await store.loadAutomation();
+
+      expect(calls).toEqual([
+        { cmd: "cmd_automation_get", args: undefined },
+        {
+          cmd: "cmd_automation_save",
+          args: {
+            autoScanGithubAlerts: false,
+            autoRunCoverage: true,
+            checkForUpdates: true,
+          },
+        },
+      ]);
+      const state = get(store);
+      expect(state.automationLoaded).toBe(true);
+      expect(state.automationUnreadable).toBe(false);
+      expect(state.autoScanGithubAlerts).toBe(false);
+      expect(state.autoRunCoverage).toBe(true);
+      expect(state.checkForUpdates).toBe(true);
+
+      // Retired keys are removed from localStorage, while sibling update metadata stays.
+      const persisted = JSON.parse(
+        env.storage.getItem("gitpulse_interface_prefs") ?? "{}",
+      ) as Record<string, unknown>;
+      expect(persisted).not.toHaveProperty("autoScanGithubAlerts");
+      expect(persisted).not.toHaveProperty("autoRunCoverage");
+      expect(persisted).not.toHaveProperty("checkForUpdates");
+      expect(persisted).not.toHaveProperty("automationLoaded");
+      expect(persisted).not.toHaveProperty("automationUnreadable");
+      expect(persisted).not.toHaveProperty("automationError");
+      expect(persisted.lastUpdateCheckAt).toBe(1_700_000_000_000);
+      expect(persisted.dismissedUpdateVersion).toBe("2.0.0");
+      expect(persisted.includeBetaUpdates).toBe(true);
+
+      // A second loadAutomation() does not re-run migration.
+      calls.length = 0;
+      await store.loadAutomation();
+      expect(calls).toEqual([{ cmd: "cmd_automation_get", args: undefined }]);
+    } finally {
+      env.restore();
+    }
+  });
+
+  it("refuses to migrate or save when tools.json automation block is unreadable", async () => {
+    const env = withStorage({
+      autoScanGithubAlerts: false,
+      autoRunCoverage: true,
+      checkForUpdates: true,
+    });
+    try {
+      const { createInterfaceStore } = await import("../interfaceStore");
+      const invoke = vi.fn(async <T,>(cmd: string): Promise<T> => {
+        if (cmd === "cmd_automation_get") {
+          return {
+            autoScanGithubAlerts: true,
+            autoRunCoverage: false,
+            checkForUpdates: false,
+            present: true,
+            unreadable: true,
+            error: "unreadable automation block",
+          } as T;
+        }
+        throw new Error(`unexpected cmd: ${cmd}`);
+      });
+
+      const store = createInterfaceStore({ invoke });
+      await store.loadAutomation();
+
+      expect(invoke).toHaveBeenCalledTimes(1);
+      expect(invoke).toHaveBeenCalledWith("cmd_automation_get");
+      expect(get(store)).toMatchObject({
+        automationLoaded: true,
+        automationUnreadable: true,
+        automationError: "unreadable automation block",
+        autoScanGithubAlerts: true,
+        autoRunCoverage: false,
+        checkForUpdates: false,
+      });
+
+      // Setters refuse writes while unreadable.
+      store.setAutoScanGithubAlerts(false);
+      store.setAutoRunCoverage(true);
+      store.setCheckForUpdates(true);
+      await Promise.resolve();
+      expect(invoke).toHaveBeenCalledTimes(1);
+      expect(get(store)).toMatchObject({
+        autoScanGithubAlerts: true,
+        autoRunCoverage: false,
+        checkForUpdates: false,
+      });
+    } finally {
+      env.restore();
+    }
+  });
+
+  it("backs reactive setters with cmd_automation_save and strips retired keys on localStorage save", async () => {
+    const env = withStorage({
+      autoScanGithubAlerts: false,
+      autoRunCoverage: true,
+      checkForUpdates: true,
+    });
+    try {
+      const { createInterfaceStore } = await import("../interfaceStore");
+      const savedPayloads: Array<Record<string, unknown>> = [];
+      const invoke = vi.fn(async <T,>(cmd: string, args?: Record<string, unknown>): Promise<T> => {
+        if (cmd === "cmd_automation_get") {
+          return {
+            autoScanGithubAlerts: true,
+            autoRunCoverage: false,
+            checkForUpdates: false,
+            present: true,
+            unreadable: false,
+            error: null,
+          } as T;
+        }
+        if (cmd === "cmd_automation_save") {
+          savedPayloads.push(args ?? {});
+          return {
+            autoScanGithubAlerts: Boolean(args?.autoScanGithubAlerts),
+            autoRunCoverage: Boolean(args?.autoRunCoverage),
+            checkForUpdates: Boolean(args?.checkForUpdates),
+            present: true,
+            unreadable: false,
+            error: null,
+          } as T;
+        }
+        throw new Error(`unexpected cmd: ${cmd}`);
+      });
+
+      const store = createInterfaceStore({ invoke });
+      await store.loadAutomation();
+      // present: true means tools.json already owns the settings; no migration save.
+      expect(savedPayloads).toEqual([]);
+
+      store.setAutoRunCoverage(true);
+      store.setAutoScanGithubAlerts(false);
+      store.setCheckForUpdates(true);
+      store.flush();
+      // Wait for serialized IPC queue to drain.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      expect(savedPayloads).toEqual([
+        { autoScanGithubAlerts: true, autoRunCoverage: true, checkForUpdates: false },
+        { autoScanGithubAlerts: false, autoRunCoverage: true, checkForUpdates: false },
+        { autoScanGithubAlerts: false, autoRunCoverage: true, checkForUpdates: true },
+      ]);
+      expect(get(store)).toMatchObject({
+        autoScanGithubAlerts: false,
+        autoRunCoverage: true,
+        checkForUpdates: true,
+      });
+
+      const persisted = JSON.parse(
+        env.storage.getItem("gitpulse_interface_prefs") ?? "{}",
+      ) as Record<string, unknown>;
+      expect(persisted).not.toHaveProperty("autoScanGithubAlerts");
+      expect(persisted).not.toHaveProperty("autoRunCoverage");
+      expect(persisted).not.toHaveProperty("checkForUpdates");
+    } finally {
+      env.restore();
+    }
+  });
+});
+

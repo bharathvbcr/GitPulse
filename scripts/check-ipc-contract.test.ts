@@ -414,8 +414,12 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // cmd_workspace_import_preview. 416 + 49 = 465.
     // 473 with the crash dialog's eight commands: pending, resolve, preflight,
     // post, comment, bundle, and the two safe-mode ones.
+    // 475 with cmd_automation_get and cmd_automation_save (webview automation
+    // toggles stored in tools.json, spec 005 T-18).
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(473);
+    expect(found.size).toBe(475);
+    expect(found.has("cmd_automation_get")).toBe(true);
+    expect(found.has("cmd_automation_save")).toBe(true);
     for (const isoCmd of [
       "cmd_isolation_probe_backends",
       "cmd_isolation_audit_devcontainer",

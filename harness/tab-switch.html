@@ -207,6 +207,15 @@
         // Settings -> Features as the backend reads an untouched tools.json: nothing turned off,
         // and the background features this build knows (tool_config::KNOWN_BACKGROUND_FEATURES).
         cmd_features: () => ({ disabled: [], unreadable: false, error: null, knownBackground: ["bg:ci-watch", "bg:devmap-live-refresh"] }),
+        cmd_automation_get: () => ({ autoScanGithubAlerts: true, autoRunCoverage: false, checkForUpdates: false, present: false, unreadable: false, error: null }),
+        cmd_automation_save: (a) => ({
+          autoScanGithubAlerts: a.autoScanGithubAlerts ?? true,
+          autoRunCoverage: a.autoRunCoverage ?? false,
+          checkForUpdates: a.checkForUpdates ?? false,
+          present: true,
+          unreadable: false,
+          error: null,
+        }),
         // No mods installed, Safe Mode off (mods::registry::ModsSnapshot, camelCase on the wire).
         cmd_mods_list: () => ({ safeMode: false, safeModeReason: null, modsDir: "/fixture/home/.waylode/mods", stateError: null, mods: [] }),
         // The terminal dock and the agents surface read the A2A peer listing: no peers, no handoffs.
