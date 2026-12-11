@@ -662,3 +662,15 @@ async fn tunnel_and_reqwest_enforce_custom_ca_mtls_and_http_connect_proxy() {
         "both HTTPS and WSS must traverse the HTTP CONNECT proxy"
     );
 }
+
+#[test]
+fn transport_does_not_log_native_cert_loader_output() {
+    let src = include_str!("transport.rs");
+    for stmt in src.split("log::").skip(1) {
+        let call = stmt.split(';').next().unwrap_or(stmt);
+        assert!(
+            !call.contains("loaded.errors") && !call.contains("loaded.certs"),
+            "transport.rs must not pass load_native_certs() fields into log calls: {call}"
+        );
+    }
+}

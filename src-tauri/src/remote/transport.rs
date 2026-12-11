@@ -279,9 +279,7 @@ pub fn build_rustls_client_config(
     if !loaded.errors.is_empty() {
         log::warn!(
             target: "wayloded",
-            "relay tls: {} native root certificate load error(s): {:?}",
-            loaded.errors.len(),
-            loaded.errors
+            "relay tls: failed to load one or more native root certificates from the OS trust store"
         );
     }
     build_rustls_client_config_from_roots(
