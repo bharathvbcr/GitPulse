@@ -31,17 +31,20 @@
   }
 
   let targetBranch = $state(untrack(() => defaultBranchFor(review)));
-  let lastReviewId = $state(untrack(() => review.id));
+  let lastReviewId = untrack(() => review.id);
   let busy = $state<"accept" | "discard" | null>(null);
   let actionError = $state<string | null>(null);
   let diffExpanded = $state(true);
 
   $effect(() => {
-    if (review.id !== lastReviewId) {
-      lastReviewId = review.id;
-      targetBranch = defaultBranchFor(review);
-      actionError = null;
-      busy = null;
+    const id = review.id;
+    if (id !== lastReviewId) {
+      lastReviewId = id;
+      untrack(() => {
+        targetBranch = defaultBranchFor(review);
+        actionError = null;
+        busy = null;
+      });
     }
   });
 
