@@ -38,7 +38,7 @@ fn fcall(second: u32, name: &str, arguments: serde_json::Value) -> String {
     envelope(
         second,
         "response_item",
-        serde_json::json!({"type":"function_call","name":name,"arguments":arguments,"call_id":"c"}),
+        serde_json::json!({"type":"function_call","name":name,"arguments":arguments}),
     )
 }
 
