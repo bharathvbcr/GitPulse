@@ -234,6 +234,23 @@ impl ModRegistry {
         self.save_state()
     }
 
+    /// Returns true if at least one non-hidden mod directory with a manifest
+    /// currently exists under `root_dir`.
+    pub fn has_installed_mods(&self) -> bool {
+        let Ok(entries) = fs::read_dir(&self.root_dir) else {
+            return false;
+        };
+        entries
+            .filter_map(|e| e.ok().map(|entry| entry.path()))
+            .any(|p| {
+                p.is_dir()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| !n.starts_with('.'))
+                    && p.join("manifest.json").exists()
+            })
+    }
+
     pub fn snapshot(&self, disabled_features: &[String]) -> ModsSnapshot {
         let safe_mode = super::is_safe_mode();
         let safe_mode_reason = super::safe_mode_reason();

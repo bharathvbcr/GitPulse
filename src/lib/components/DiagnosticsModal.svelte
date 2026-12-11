@@ -1,5 +1,5 @@
 <script module lang="ts">
-  import type { DaemonStatus, Degraded, PersistedLog as PersistedLogShape } from "../diagnostics/types";
+  import type { DaemonStatus, Degraded, PersistedLog as PersistedLogShape, WorkerStatus } from "../diagnostics/types";
   import type { DiagnosticEntry, DiagnosticGroup, DiagnosticSeverity } from "../diagnostics/diagnostics";
 
   export type BackendDiagnosticStatus =
@@ -148,6 +148,7 @@
   let memoryReadError = $state<string | null>(null);
   let daemonNotice = $state<string | null>(null);
   let degradedSubsystems = $state<{ subsystem: string; reason: string; panics: number; stopped: boolean }[]>([]);
+  let supervisorWorkers = $state<WorkerStatus[]>([]);
   let backendLoadGeneration = 0;
   let backendLoad: Promise<void> | null = null;
   const diagnosticHealth = diagnostics.health;
@@ -219,10 +220,11 @@
   }
 
   async function loadBackendContext(generation: number): Promise<void> {
-    const [memoryResult, persistedResult, degradedResult, daemonResult] = await Promise.allSettled([
+    const [memoryResult, persistedResult, degradedResult, workersResult, daemonResult] = await Promise.allSettled([
       invoke<string[]>("cmd_diagnostic_log_tail", {}),
       invoke<PersistedLog>("cmd_diagnostic_persisted_log", {}),
       invoke<Degraded[]>("cmd_degraded_subsystems", {}),
+      invoke<WorkerStatus[]>("cmd_supervisor_workers", {}),
       invoke<DaemonStatus>("cmd_daemon_status", {}),
     ]);
     if (!isCurrentBackendLoad(generation, backendLoadGeneration, isOpen)) return;
@@ -256,6 +258,14 @@
             stopped: d.stopped === true,
           }))
         : [];
+    supervisorWorkers =
+      workersResult.status === "fulfilled" && Array.isArray(workersResult.value)
+        ? workersResult.value.map((w) => ({
+            name: redactDiagnosticText(String(w.name)),
+            state: w.state === "Running" || w.state === "TurnedOff" || w.state === "Degraded" ? w.state : "Degraded",
+            reason: w.reason ? redactDiagnosticText(String(w.reason)) : null,
+          }))
+        : [];
     daemonNotice =
       daemonResult.status === "fulfilled" ? daemonNoticeFor(daemonResult.value) : null;
     backendStatus = classifyBackendDiagnostics(memoryReadError, backendLines, persistedLog);
@@ -268,6 +278,7 @@
     persistedLog = null;
     memoryReadError = null;
     degradedSubsystems = [];
+    supervisorWorkers = [];
     daemonNotice = null;
     const request = loadBackendContext(generation);
     backendLoad = request;
@@ -656,6 +667,33 @@
               {degraded.subsystem} hit an internal error{degraded.panics > 1 ? ` ${degraded.panics} times` : ""} and {degraded.stopped ? "has stopped; restart Waylode to bring it back" : "is retrying"}: {degraded.reason}
             </p>
           {/each}
+          {#if supervisorWorkers.length > 0}
+            <div class="pt-1 space-y-1" data-testid="diagnostics-workers">
+              <div class="text-micro font-medium text-textMuted">Optional background workers</div>
+              {#each supervisorWorkers as worker (worker.name)}
+                <div class="flex items-center gap-2 text-meta" data-worker={worker.name} data-worker-state={worker.state}>
+                  <span
+                    class="h-2 w-2 rounded-full shrink-0 {worker.state === 'Running'
+                      ? 'bg-ok'
+                      : worker.state === 'TurnedOff'
+                        ? 'bg-textMuted'
+                        : 'bg-warn'}"
+                  ></span>
+                  <span class="font-mono text-textPrimary">{worker.name}</span>
+                  <span class="text-textMuted">
+                    {worker.state === "Running"
+                      ? "running"
+                      : worker.state === "TurnedOff"
+                        ? "turned off"
+                        : "degraded"}
+                  </span>
+                  {#if worker.reason}
+                    <span class="text-textMuted truncate">— {worker.reason}</span>
+                  {/if}
+                </div>
+              {/each}
+            </div>
+          {/if}
           {#if persistedLog?.degraded}
             <p class="text-meta text-warn wrap-break-word">Durable log is incomplete: {persistedLog.degraded}</p>
           {/if}

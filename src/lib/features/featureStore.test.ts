@@ -130,4 +130,19 @@ describe("featureStore", () => {
     expect(await store.save(["view:mavi"])).toBe(false);
     expect(get(store)).toMatchObject({ disabled: ["view:code"], error: "too many ids" });
   });
+
+  it("adopts live backend feature-change views via adoptView", () => {
+    const storage = memoryStorage();
+    const store = createFeatureStore({ invoke: vi.fn(), storage });
+    store.adoptView(answer({ disabled: ["bg:verification-sweep", "view:code"] }));
+    expect(get(store)).toMatchObject({
+      disabled: ["bg:verification-sweep", "view:code"],
+      loaded: true,
+      unreadable: false,
+    });
+    expect(JSON.parse(storage.getItem(FEATURES_CACHE_KEY) ?? "null")).toEqual([
+      "bg:verification-sweep",
+      "view:code",
+    ]);
+  });
 });

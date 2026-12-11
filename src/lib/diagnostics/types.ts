@@ -41,6 +41,22 @@ export interface Degraded {
 }
 
 /**
+ * Lifecycle state of an optional supervised worker. Mirrors `WorkerState` in
+ * src-tauri/src/supervisor.rs.
+ */
+export type WorkerState = "Running" | "TurnedOff" | "Degraded";
+
+/**
+ * Unified optional worker status returned by `cmd_supervisor_workers`. Mirrors
+ * `WorkerStatus` in src-tauri/src/supervisor.rs.
+ */
+export interface WorkerStatus {
+  name: string;
+  state: WorkerState;
+  reason: string | null;
+}
+
+/**
  * The attribution daemon, as `cmd_daemon_status` returns it. Mirrors
  * `DaemonStatus` in src-tauri/src/daemon_lock.rs.
  */

@@ -15,8 +15,10 @@
   } from "../workbench/verifyStatus";
   import Toggle from "./Toggle.svelte";
   import VerificationChip from "./VerificationChip.svelte";
+  import { featureStore } from "../features/featureStore";
 
   let { taskId, revision, repositoryPath = "" }: { taskId: string; revision: number; repositoryPath?: string } = $props();
+  const verificationSweepOff = $derived($featureStore.disabled.includes("bg:verification-sweep"));
   // The repository's opt-in, as the app read it. `null` is "not read yet": the
   // action stays disabled until a read says `true`.
   let optedIn = $state<boolean | null>(null);
@@ -118,6 +120,9 @@
 
 <section class="verification" data-testid="task-verification">
   {#if verification}<VerificationChip {verification} />{/if}
+  {#if verificationSweepOff && (!verification || verification.state === "none")}
+    <span class="gp-chip font-semibold border-dashed" data-tone="unknown" data-testid="task-verification-off" title="Automatic verification sweep is turned off in Settings → Features.">Verification sweep turned off</span>
+  {/if}
   <button type="button" class="gp-btn" data-testid="task-verify" disabled={busy || verification?.state === "running"} onclick={() => void verify()}>
     {busy ? "Starting…" : "Verify"}
   </button>

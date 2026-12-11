@@ -179,24 +179,34 @@ impl Presence {
     }
 }
 
-/// Start the watcher. A thread that fails to start costs live updates only:
-/// focus and reload still refresh, so this logs rather than failing setup.
+/// Registers the external-change watcher with the supervisor optional-worker
+/// registry. Runs only when at least one task board surface (`surface:tasks` or
+/// `section:work:tasks`) is enabled.
 pub(crate) fn install(app: &tauri::AppHandle) {
     let host = app.state::<WorkbenchState>().inner().clone();
     let app = app.clone();
-    if let Err(error) = crate::supervisor::spawn_service("workbench-external-changes", move || {
-        drive(
-            &mut Live {
-                host: host.clone(),
-                app: app.clone(),
-                watcher: Watcher::default(),
-                retention: super::retention::Retention::new(),
-            },
-            &BEACON,
-        )
-    }) {
-        log::warn!(target: "workbench", "external change watcher did not start: {error}");
-    }
+    crate::supervisor::register_optional_worker(
+        "workbench-external-changes",
+        "workbench-external-changes",
+        "Turned off in Settings -> Features (task surfaces disabled)",
+        || {
+            crate::tool_config::feature_enabled("surface:tasks")
+                || crate::tool_config::feature_enabled("section:work:tasks")
+        },
+        move |stop| {
+            stop.on_stop(wake);
+            drive(
+                &mut Live {
+                    host: host.clone(),
+                    app: app.clone(),
+                    watcher: Watcher::default(),
+                    retention: super::retention::Retention::new(),
+                    stop,
+                },
+                &BEACON,
+            )
+        },
+    );
 }
 
 /// What the loop needs from the world. The loop is the schedule; this is every
@@ -277,11 +287,12 @@ struct Live {
     app: tauri::AppHandle,
     watcher: Watcher,
     retention: super::retention::Retention,
+    stop: crate::supervisor::StopToken,
 }
 
 impl Env for Live {
     fn is_open(&self) -> bool {
-        self.host.check_open().is_ok()
+        !self.stop.is_stopped() && self.host.check_open().is_ok()
     }
     fn now(&self) -> Instant {
         Instant::now()

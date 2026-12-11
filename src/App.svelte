@@ -63,7 +63,7 @@
   import { activeSectionFor } from "./lib/views/viewRegistry";
   import { isImeComposition } from "./lib/keyboard/imeGuard";
   import { sectionForChord } from "./lib/views/viewShortcuts";
-  import { featureStore } from "./lib/features/featureStore";
+  import { featureStore, type FeaturesView } from "./lib/features/featureStore";
   import { elementHidden, featureReason, sectionDisabled, surfaceDisabled, viewDisabled } from "./lib/features/clamp";
   import { VIEW_PANE_ID } from "./lib/views/viewRegistry";
   import Tooltip from "./lib/components/Tooltip.svelte";
@@ -741,8 +741,9 @@
 
     track(installBackgroundScope({
       subscribe: repoStore.subscribe,
+      subscribeFeatures: featureStore.subscribe,
       target: document,
-      apply: (scope) => {
+      apply: (scope, disabled) => {
         const trusted = pathsTrustedForBackground(
           get(repoStore).openTabs,
           scope.activeKey,
@@ -752,12 +753,27 @@
           retainedKeys: trusted.retainedKeys,
           visible: scope.visible,
         };
-        liveIndex.setScope(background);
-        autoInit.setScope(background);
-        setDocsVaultRefreshScope(background);
-        repoMetrics.setScope(background);
+        const empty = { activeKey: null, retainedKeys: [] as string[], visible: false };
+        const codeMapOn =
+          !viewDisabled("code", disabled) && !sectionDisabled("code", "map", disabled);
+        const insightsOn = !viewDisabled("insights", disabled);
+        liveIndex.setScope(codeMapOn ? background : empty);
+        autoInit.setScope(codeMapOn ? background : empty);
+        setDocsVaultRefreshScope(codeMapOn ? background : empty);
+        repoMetrics.setScope(insightsOn ? background : empty);
       },
     }));
+
+    void listen<FeaturesView>("waylode:features-changed", (event) => {
+      if (event.payload && Array.isArray(event.payload.disabled)) {
+        featureStore.adoptView(event.payload);
+      } else {
+        void featureStore.load();
+      }
+    }).then(
+      (unlisten) => track(unlisten),
+      (error) => diagnostics.warn("boot:features-listener", error),
+    );
 
     const guardBrowserUnload = (event: BeforeUnloadEvent) => {
       flushBeforeExit();
@@ -1363,11 +1379,29 @@
     // the status poll, which sees the nested edits the non-recursive worktree
     // watch cannot.
     const fileDerivedTargets = {
-      metrics: (repo: string, touched: RepoChange | null) => repoMetrics.invalidate(repo, touched),
+      metrics: (repo: string, touched: RepoChange | null) => {
+        if (!viewDisabled("insights", get(featureStore).disabled)) {
+          repoMetrics.invalidate(repo, touched);
+        }
+      },
       // Live index: gated incremental `devmap build` when the map is stale
       // (or the watcher dirty signal forces it) and no build is in flight.
-      codeIndex: (repo: string) => liveIndex.onRepoChanged(repo),
-      docs: (repo: string) => onDocsRepoChanged(repo),
+      codeIndex: (repo: string) => {
+        const disabled = get(featureStore).disabled;
+        if (
+          !viewDisabled("code", disabled) &&
+          !sectionDisabled("code", "map", disabled) &&
+          !disabled.includes("bg:devmap-live-refresh")
+        ) {
+          liveIndex.onRepoChanged(repo);
+        }
+      },
+      docs: (repo: string) => {
+        const disabled = get(featureStore).disabled;
+        if (!viewDisabled("code", disabled) && !sectionDisabled("code", "map", disabled)) {
+          onDocsRepoChanged(repo);
+        }
+      },
     };
     track(
       repoStore.onPolledChange((repo, polled) => {

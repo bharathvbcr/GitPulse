@@ -115,6 +115,7 @@
     "allow-cmd-deadbranch-restore",
     "allow-cmd-deadbranch-scan",
     "allow-cmd-degraded-subsystems",
+    "allow-cmd-supervisor-workers",
     "allow-cmd-delete-branch",
     "allow-cmd-delete-path",
     "allow-cmd-delete-tag",

@@ -58,6 +58,8 @@ export interface FeatureStore extends Readable<FeatureState> {
    * runs, so quick toggles in different panes never drop one another.
    */
   setFeature(id: string, on: boolean): Promise<boolean>;
+  /** Applies a `FeaturesView` pushed by the backend (`waylode:features-changed`). */
+  adoptView(view: FeaturesView): void;
 }
 
 export function createFeatureStore(deps: FeatureStoreDeps = {}): FeatureStore {
@@ -113,6 +115,7 @@ export function createFeatureStore(deps: FeatureStoreDeps = {}): FeatureStore {
     save: (disabled) => serial(() => saveNow(() => disabled)),
     setFeature: (id, on) =>
       serial(() => saveNow((current) => withFeatureState(current, id, on))),
+    adoptView: (view) => adopt(view),
   };
 
   async function saveNow(pick: (current: readonly string[]) => readonly string[]): Promise<boolean> {

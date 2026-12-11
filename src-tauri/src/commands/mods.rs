@@ -47,6 +47,7 @@ pub async fn cmd_mods_install(
         Ok(reg.snapshot(&disabled))
     })
     .await?;
+    crate::supervisor::reconcile_optional_workers();
     let _ = app.emit(EVENT_MODS_CHANGED, ());
     Ok(snap)
 }
@@ -92,6 +93,7 @@ pub async fn cmd_mods_uninstall(
         Ok(reg.snapshot(&disabled))
     })
     .await?;
+    crate::supervisor::reconcile_optional_workers();
     let _ = app.emit(EVENT_MODS_CHANGED, ());
     Ok(snap)
 }
@@ -143,6 +145,7 @@ pub async fn cmd_mods_safe_mode(
     })
     .await?;
     if changed {
+        crate::supervisor::reconcile_optional_workers();
         let _ = app.emit(EVENT_MODS_CHANGED, ());
     }
     Ok(snap)

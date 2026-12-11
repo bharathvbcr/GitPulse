@@ -698,6 +698,7 @@ pub fn status_document(repo: &str) -> Result<Value, String> {
         "codeintel": codeintel_status,
         "worktrees": worktrees,
         "features": features_facet(),
+        "workers": crate::supervisor::optional_worker_statuses(),
     }))
 }
 
