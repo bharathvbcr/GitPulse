@@ -3803,3 +3803,175 @@ fn a_forged_environment_session_id_cannot_claim_or_send_as_a_peer() {
     )
     .expect("the owner sends as itself");
 }
+
+#[test]
+fn cloud_a2a_teammate_envelope_preserves_provenance_and_stays_anchored_to_local_workspace() {
+    let (_dir_a, repo_a) = trusted_git_repo();
+    let (_dir_b, repo_b) = trusted_git_repo();
+    let sid = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb01";
+    register_inbox_peer(&repo_a, sid, "cloud-anchor-peer");
+
+    let mb = Mailbox::at_default().expect("mailbox");
+    let now = SystemTime::now();
+
+    // 1. A Cloud A2A envelope anchored to repo_a is visible in repo_a with full provenance.
+    mb.deposit_with_provenance(
+        sid,
+        "cloud-msg-a",
+        "teammate handoff for repo A",
+        crate::agent_mailbox::EnvelopeProvenance::TeammatePeerAgent {
+            msg_id: "cloud-msg-a".into(),
+            space_id: "space-eng-1".into(),
+            from_member: "alice".into(),
+            from_device: "macbook-pro".into(),
+            from_peer: "claude:alice".into(),
+            provider: "claude".into(),
+            branch: "feat/a2a".into(),
+            thread_key: "thread-cloud-1".into(),
+            hop: 1,
+            max_hops: 6,
+            repo_root: repo_a.clone(),
+            handoff_id: "handoff-42".into(),
+            allow_auto_wake: false,
+        },
+        now,
+    )
+    .expect("deposit cloud envelope for repo A");
+
+    // 2. A Cloud A2A envelope for repo_b must NOT leak into repo_a.
+    mb.deposit_with_provenance(
+        sid,
+        "cloud-msg-b",
+        "teammate handoff for repo B",
+        crate::agent_mailbox::EnvelopeProvenance::TeammatePeerAgent {
+            msg_id: "cloud-msg-b".into(),
+            space_id: "space-eng-1".into(),
+            from_member: "bob".into(),
+            from_device: "studio".into(),
+            from_peer: "codex:bob".into(),
+            provider: "codex".into(),
+            branch: "main".into(),
+            thread_key: "thread-cloud-2".into(),
+            hop: 1,
+            max_hops: 6,
+            repo_root: repo_b.clone(),
+            handoff_id: "handoff-99".into(),
+            allow_auto_wake: false,
+        },
+        now + Duration::from_secs(1),
+    )
+    .expect("deposit cloud envelope for repo B");
+
+    // 3. An unscoped Cloud A2A envelope (empty repo_root) must NOT leak into a repo-scoped inbox.
+    mb.deposit_with_provenance(
+        sid,
+        "cloud-msg-unscoped",
+        "unscoped cloud handoff",
+        crate::agent_mailbox::EnvelopeProvenance::TeammatePeerAgent {
+            msg_id: "cloud-msg-unscoped".into(),
+            space_id: "space-eng-1".into(),
+            from_member: "carol".into(),
+            from_device: "air".into(),
+            from_peer: "claude:carol".into(),
+            provider: "claude".into(),
+            branch: String::new(),
+            thread_key: String::new(),
+            hop: 1,
+            max_hops: 6,
+            repo_root: String::new(),
+            handoff_id: String::new(),
+            allow_auto_wake: false,
+        },
+        now + Duration::from_secs(2),
+    )
+    .expect("deposit unscoped cloud envelope");
+
+    let inbox = handle_tool_call(
+        "waylode_agent_inbox",
+        &json!({ "repo_path": repo_a, "for_peer": "cloud-anchor-peer" }),
+    )
+    .expect("inbox read");
+    let msgs = inbox["messages"].as_array().expect("messages array");
+    assert_eq!(
+        msgs.len(),
+        1,
+        "only the repo_a-anchored cloud envelope should appear: {inbox}"
+    );
+    let msg = &msgs[0];
+    assert_eq!(msg["msg_id"], "cloud-msg-a");
+    assert_eq!(msg["provenance"]["scope"], "cloud");
+    assert_eq!(msg["provenance"]["trust"], "untrusted_teammate_agent");
+    assert_eq!(msg["provenance"]["space_id"], "space-eng-1");
+    assert_eq!(msg["provenance"]["from_member"], "alice");
+    assert_eq!(msg["provenance"]["from_device"], "macbook-pro");
+    assert_eq!(msg["provenance"]["handoff_id"], "handoff-42");
+
+    if let Ok(session_dir) = mb.session_path(sid) {
+        let _ = std::fs::remove_dir_all(session_dir);
+    }
+}
+
+#[test]
+fn to_peers_fanout_deduplicates_aliases_resolving_to_same_peer_and_enforces_max_hops() {
+    let (_dir, repo) = trusted_git_repo();
+    let sid = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb02";
+    let reg = handle_tool_call(
+        "waylode_agent_register",
+        &json!({
+            "repo_path": repo,
+            "provider": "claude",
+            "surface": "terminal",
+            "provider_session_id": sid,
+            "role": "dedup-reviewer",
+            "pid": std::process::id(),
+        }),
+    )
+    .expect("register peer");
+    let peer_id = reg["peer"]["peer_id"]
+        .as_str()
+        .expect("peer_id")
+        .to_string();
+
+    // Send with both role and canonical peer_id in to_peers: should deliver only once.
+    let fanout = handle_tool_call(
+        "waylode_agent_send",
+        &json!({
+            "repo_path": repo,
+            "from_peer": "agy:lead",
+            "to_peers": ["dedup-reviewer", peer_id],
+            "body": "single delivery please",
+        }),
+    )
+    .expect("fanout send");
+    let deliveries = fanout["deliveries"].as_array().expect("deliveries");
+    assert_eq!(
+        deliveries.len(),
+        1,
+        "aliases resolving to the same peer must be deduplicated: {fanout}"
+    );
+
+    // Out-of-bounds max_hops must be refused.
+    let zero_hops = handle_tool_call(
+        "waylode_agent_send",
+        &json!({
+            "repo_path": repo,
+            "from_peer": "agy:lead",
+            "to_peer": "dedup-reviewer",
+            "body": "zero hops",
+            "max_hops": 0,
+        }),
+    );
+    assert!(zero_hops.is_err(), "max_hops=0 must be rejected");
+
+    let huge_hops = handle_tool_call(
+        "waylode_agent_send",
+        &json!({
+            "repo_path": repo,
+            "from_peer": "agy:lead",
+            "to_peer": "dedup-reviewer",
+            "body": "too many hops",
+            "max_hops": 999,
+        }),
+    );
+    assert!(huge_hops.is_err(), "max_hops=999 must be rejected");
+}

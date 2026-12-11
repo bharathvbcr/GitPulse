@@ -687,6 +687,24 @@ impl PeerResolutionError {
     }
 }
 
+/// Origin and trust-boundary metadata carried on synthesized or relayed A2A messages.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MessageProvenance {
+    /// Routing scope: `"local"`, `"cloud"`, `"human"`, or `"steward"`.
+    pub scope: String,
+    /// Trust boundary label: `"unverified_peer_agent"`, `"untrusted_teammate_agent"`,
+    /// `"human_confirmed"`, or `"system_steward"`.
+    pub trust: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_member: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_device: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_id: Option<String>,
+}
+
 /// Structured agent-to-agent coordination message stored under `<git-common-dir>/gitpulse/lanes/`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentBusMessage {
@@ -707,6 +725,8 @@ pub struct AgentBusMessage {
     pub hop: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_hops: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<MessageProvenance>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3131,6 +3151,7 @@ fn append_bus_message_in_lock(
         read_by: Vec::new(),
         hop: Some(stored_hop),
         max_hops: Some(ceiling),
+        provenance: None,
     };
     state.messages.push(msg.clone());
     let bytes = compact_messages_for_write(&mut state, &messages_path, Some(seq))?;
@@ -9151,6 +9172,7 @@ mod tests {
             read_by: Vec::new(),
             hop: Some(1),
             max_hops: Some(6),
+            provenance: None,
         }
     }
 

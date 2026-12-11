@@ -2210,3 +2210,174 @@ fn teammate_peer_agent_never_promotes_to_human_and_respects_peer_overflow_and_ma
         .iter()
         .any(|c| c.claim.text.contains("waylode_agent_inbox")));
 }
+
+#[test]
+fn provenance_validation_rejects_spoofed_mismatched_and_out_of_range_envelopes() {
+    let (_dir, mailbox) = mailbox();
+    let now = SystemTime::now();
+
+    // 1. msg_id mismatch against envelope request_id is rejected on deposit.
+    let mismatched = EnvelopeProvenance::PeerAgent {
+        msg_id: "other-id".into(),
+        from_peer: "claude:coder".into(),
+        provider: "claude".into(),
+        branch: String::new(),
+        thread_key: String::new(),
+        hop: 1,
+        max_hops: DEFAULT_MAX_HOPS,
+        truncated_in_bus: false,
+        repo_root: "/tmp/repo".into(),
+    };
+    assert!(
+        mailbox
+            .deposit_with_provenance(SESSION, "req-mismatch", "payload", mismatched, now)
+            .is_err(),
+        "msg_id != request_id must be refused"
+    );
+
+    // 2. Reserved human/steward impersonation in from_peer is rejected.
+    for forged in [
+        "human",
+        "user",
+        "HumanConfirmed",
+        "system-steward",
+        "steward",
+    ] {
+        let spoofed = EnvelopeProvenance::PeerAgent {
+            msg_id: "req-spoof".into(),
+            from_peer: forged.into(),
+            provider: "claude".into(),
+            branch: String::new(),
+            thread_key: String::new(),
+            hop: 1,
+            max_hops: DEFAULT_MAX_HOPS,
+            truncated_in_bus: false,
+            repo_root: "/tmp/repo".into(),
+        };
+        assert!(
+            mailbox
+                .deposit_with_provenance(SESSION, "req-spoof", "payload", spoofed, now)
+                .is_err(),
+            "reserved sender {forged:?} must be refused"
+        );
+    }
+
+    // 3. max_hops == 0 or > MAX_A2A_HOPS is rejected.
+    for bad_max in [0, MAX_A2A_HOPS + 1] {
+        let bad_hops = EnvelopeProvenance::PeerAgent {
+            msg_id: "req-hops".into(),
+            from_peer: "claude:coder".into(),
+            provider: "claude".into(),
+            branch: String::new(),
+            thread_key: String::new(),
+            hop: 1,
+            max_hops: bad_max,
+            truncated_in_bus: false,
+            repo_root: "/tmp/repo".into(),
+        };
+        assert!(
+            mailbox
+                .deposit_with_provenance(SESSION, "req-hops", "payload", bad_hops, now)
+                .is_err(),
+            "max_hops={bad_max} must be refused"
+        );
+    }
+
+    // 4. Cloud A2A TeammatePeerAgent requires non-empty, control-char-free space_id/from_member/from_device.
+    let missing_space = EnvelopeProvenance::TeammatePeerAgent {
+        msg_id: "req-cloud-bad".into(),
+        space_id: "   ".into(),
+        from_member: "alice".into(),
+        from_device: "macbook".into(),
+        from_peer: "claude:alice".into(),
+        provider: "claude".into(),
+        branch: String::new(),
+        thread_key: String::new(),
+        hop: 1,
+        max_hops: DEFAULT_MAX_HOPS,
+        repo_root: "/tmp/repo".into(),
+        handoff_id: String::new(),
+        allow_auto_wake: false,
+    };
+    assert!(
+        mailbox
+            .deposit_with_provenance(SESSION, "req-cloud-bad", "payload", missing_space, now)
+            .is_err(),
+        "blank space_id on TeammatePeerAgent must be refused"
+    );
+
+    let ctrl_member = EnvelopeProvenance::TeammatePeerAgent {
+        msg_id: "req-cloud-ctrl".into(),
+        space_id: "space-1".into(),
+        from_member: "alice\ninjected".into(),
+        from_device: "macbook".into(),
+        from_peer: "claude:alice".into(),
+        provider: "claude".into(),
+        branch: String::new(),
+        thread_key: String::new(),
+        hop: 1,
+        max_hops: DEFAULT_MAX_HOPS,
+        repo_root: "/tmp/repo".into(),
+        handoff_id: String::new(),
+        allow_auto_wake: false,
+    };
+    assert!(
+        mailbox
+            .deposit_with_provenance(SESSION, "req-cloud-ctrl", "payload", ctrl_member, now)
+            .is_err(),
+        "control characters in from_member must be refused"
+    );
+}
+
+#[test]
+fn tampered_envelope_body_fails_body_sha256_integrity_check_on_peek_and_claim() {
+    let (_dir, mailbox) = mailbox();
+    let now = SystemTime::now();
+    mailbox
+        .deposit_with_provenance(
+            SESSION,
+            "integrity-1",
+            "original peer message",
+            peer_provenance("integrity-1", 1, DEFAULT_MAX_HOPS),
+            now,
+        )
+        .unwrap();
+
+    // Verify the sidecar recorded body_sha256 and normal peek succeeds.
+    let key = session_key(SESSION).unwrap();
+    let meta_raw = std::fs::read_to_string(mailbox.meta_path(&key, "integrity-1")).unwrap();
+    assert!(
+        meta_raw.contains("\"body_sha256\""),
+        "sidecar should record body_sha256: {meta_raw}"
+    );
+    assert_eq!(mailbox.peek_pending(SESSION, 8, now).unwrap().len(), 1);
+
+    // Tamper with the on-disk pending envelope body without updating the sidecar digest.
+    let session_dir = mailbox.root.join(&key);
+    let pending_file = std::fs::read_dir(&session_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("p-"))
+        })
+        .expect("pending envelope file");
+    let raw = std::fs::read_to_string(&pending_file).unwrap();
+    let tampered = raw.replace("original peer message", "tampered peer message");
+    assert_ne!(raw, tampered);
+    std::fs::write(&pending_file, tampered).unwrap();
+
+    // Peek skips the tampered envelope fail-closed; claim never delivers it.
+    let peeked = mailbox.peek_pending(SESSION, 8, now).unwrap();
+    assert!(
+        peeked.is_empty(),
+        "tampered envelope must not be returned by peek_pending: {peeked:?}"
+    );
+    let claimed = mailbox.try_claim_batch(SESSION, 8, now).unwrap();
+    assert!(
+        claimed.is_empty(),
+        "tampered envelope must not be delivered by try_claim_batch: {claimed:?}"
+    );
+}

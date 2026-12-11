@@ -1669,6 +1669,12 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
     let origin = agent_bus::MessageOrigin::Agent;
     let hop = origin.effective_hop(a.hop.unwrap_or(1).max(1));
     let max_hops = a.max_hops.unwrap_or(agent_bus::DEFAULT_MAX_HOPS);
+    if max_hops == 0 || max_hops > crate::agent_mailbox::MAX_A2A_HOPS {
+        return Err(format!(
+            "invalid_max_hops: max_hops ({max_hops}) must be between 1 and {}",
+            crate::agent_mailbox::MAX_A2A_HOPS
+        ));
+    }
     let kind = a.kind.as_deref().unwrap_or("note");
 
     let root_repo = crate::engine::git_cli::find_git_root(Path::new(&a.repo_path))
@@ -1946,23 +1952,39 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
         if unique_selectors.is_empty() {
             return Err("to_peers must contain at least one non-empty peer selector".to_string());
         }
+        let mut seen_peer_ids = BTreeSet::new();
         for selector in unique_selectors {
-            let res = resolve_send_target(&a.repo_path, &selector).and_then(|target| {
-                let sub_msg_id = fanout_msg_id(a.msg_id.as_deref(), &target.peer_id);
-                deliver_to_target(
-                    &a.repo_path,
-                    &root_repo,
-                    &a.from_peer,
-                    target,
-                    &a.body,
-                    kind,
-                    thread_key.as_deref(),
-                    sub_msg_id.as_deref(),
-                    a.in_reply_to.as_deref(),
-                    hop,
-                    max_hops,
-                )
-            });
+            let target = match resolve_send_target(&a.repo_path, &selector) {
+                Ok(t) => t,
+                Err(err) => {
+                    failed_count += 1;
+                    deliveries.push(json!({
+                        "ok": false,
+                        "to_peer": selector,
+                        "error": err,
+                    }));
+                    continue;
+                }
+            };
+            // Deduplicate after selector resolution so two aliases (e.g. role + peer_id)
+            // naming the same peer never double-deliver.
+            if !seen_peer_ids.insert(target.peer_id.clone()) {
+                continue;
+            }
+            let sub_msg_id = fanout_msg_id(a.msg_id.as_deref(), &target.peer_id);
+            let res = deliver_to_target(
+                &a.repo_path,
+                &root_repo,
+                &a.from_peer,
+                target,
+                &a.body,
+                kind,
+                thread_key.as_deref(),
+                sub_msg_id.as_deref(),
+                a.in_reply_to.as_deref(),
+                hop,
+                max_hops,
+            );
             match res {
                 Ok(val) => {
                     delivered_count += 1;
@@ -2340,6 +2362,14 @@ fn collect_deduped_peer_inbox(
             .peek_pending(sid, crate::agent_mailbox::MAX_PENDING, now)
             .map_err(|e| format!("mailbox_read_failed: {e}"))?;
         for env in envelopes {
+            // Cloud A2A (`TeammatePeerAgent`) envelopes must stay anchored to a matching local
+            // workspace repository when one is known — an unscoped cloud envelope never leaks
+            // across unrelated repositories.
+            if let EnvelopeProvenance::TeammatePeerAgent { ref repo_root, .. } = env.provenance {
+                if caller_common.is_some() && repo_root.trim().is_empty() {
+                    continue;
+                }
+            }
             let env_repo_root = match &env.provenance {
                 EnvelopeProvenance::PeerAgent { repo_root, .. }
                 | EnvelopeProvenance::TeammatePeerAgent { repo_root, .. }
@@ -2359,6 +2389,8 @@ fn collect_deduped_peer_inbox(
                 }
             }
 
+            let env_scope = env.provenance.scope().to_string();
+            let env_trust = env.provenance.trust_label().to_string();
             let env_id = match &env.provenance {
                 EnvelopeProvenance::PeerAgent { msg_id, .. }
                 | EnvelopeProvenance::TeammatePeerAgent { msg_id, .. }
@@ -2373,15 +2405,6 @@ fn collect_deduped_peer_inbox(
             if !seen_ids.contains(&env_id) {
                 let (synthesized, from_bus, has_bus_seq) = match env.provenance {
                     EnvelopeProvenance::PeerAgent {
-                        ref msg_id,
-                        ref from_peer,
-                        ref branch,
-                        ref thread_key,
-                        hop,
-                        max_hops,
-                        ..
-                    }
-                    | EnvelopeProvenance::TeammatePeerAgent {
                         ref msg_id,
                         ref from_peer,
                         ref branch,
@@ -2409,6 +2432,66 @@ fn collect_deduped_peer_inbox(
                                     read_by: Vec::new(),
                                     hop: Some(hop),
                                     max_hops: Some(max_hops),
+                                    provenance: Some(agent_bus::MessageProvenance {
+                                        scope: env_scope,
+                                        trust: env_trust,
+                                        space_id: None,
+                                        from_member: None,
+                                        from_device: None,
+                                        handoff_id: None,
+                                    }),
+                                },
+                                false,
+                                false,
+                            ),
+                        }
+                    }
+                    EnvelopeProvenance::TeammatePeerAgent {
+                        ref msg_id,
+                        ref space_id,
+                        ref from_member,
+                        ref from_device,
+                        ref from_peer,
+                        ref branch,
+                        ref thread_key,
+                        hop,
+                        max_hops,
+                        ref handoff_id,
+                        ..
+                    } => {
+                        let cloud_prov = agent_bus::MessageProvenance {
+                            scope: env_scope,
+                            trust: env_trust,
+                            space_id: (!space_id.is_empty()).then(|| space_id.clone()),
+                            from_member: (!from_member.is_empty()).then(|| from_member.clone()),
+                            from_device: (!from_device.is_empty()).then(|| from_device.clone()),
+                            handoff_id: (!handoff_id.is_empty()).then(|| handoff_id.clone()),
+                        };
+                        match agent_bus::get_message_by_id(repo_path, msg_id)
+                            .map_err(CommandError::into_message)?
+                        {
+                            Some(mut bus_msg) => {
+                                if bus_msg.provenance.is_none() {
+                                    bus_msg.provenance = Some(cloud_prov);
+                                }
+                                (bus_msg, true, true)
+                            }
+                            None => (
+                                AgentBusMessage {
+                                    seq: bus_page.latest_seq,
+                                    from_agent: from_peer.clone(),
+                                    to_agent: Some(canonical_reader.clone()),
+                                    kind: "note".to_string(),
+                                    body: env.claim.text,
+                                    branch: (!branch.is_empty()).then(|| branch.clone()),
+                                    created_at_ms: env_created_ms,
+                                    thread_key: (!thread_key.is_empty())
+                                        .then(|| thread_key.clone()),
+                                    msg_id: Some(env_id.clone()),
+                                    read_by: Vec::new(),
+                                    hop: Some(hop),
+                                    max_hops: Some(max_hops),
+                                    provenance: Some(cloud_prov),
                                 },
                                 false,
                                 false,
@@ -2442,6 +2525,14 @@ fn collect_deduped_peer_inbox(
                                     read_by: Vec::new(),
                                     hop: Some(0),
                                     max_hops: Some(1),
+                                    provenance: Some(agent_bus::MessageProvenance {
+                                        scope: env_scope,
+                                        trust: env_trust,
+                                        space_id: None,
+                                        from_member: None,
+                                        from_device: None,
+                                        handoff_id: None,
+                                    }),
                                 },
                                 false,
                                 bus_seq > 0,
@@ -2462,6 +2553,14 @@ fn collect_deduped_peer_inbox(
                             read_by: Vec::new(),
                             hop: Some(0),
                             max_hops: Some(agent_bus::DEFAULT_MAX_HOPS),
+                            provenance: Some(agent_bus::MessageProvenance {
+                                scope: env_scope,
+                                trust: env_trust,
+                                space_id: None,
+                                from_member: None,
+                                from_device: None,
+                                handoff_id: None,
+                            }),
                         },
                         false,
                         false,
