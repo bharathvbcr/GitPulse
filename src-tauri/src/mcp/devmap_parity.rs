@@ -851,11 +851,12 @@ where
         Err(e) => return preview_unavailable(file, e.into_message()),
     };
     let repo_str = repo.to_string_lossy().into_owned();
+    let normalized_file = devmap_query::query_match::normalize_target(Some(&repo_str), file);
     let budget_str = budget.map(|b| b.to_string());
     let mut args: Vec<&str> = vec![
         "preview",
         "--file",
-        file,
+        normalized_file.as_ref(),
         "--content",
         "-",
         "--root",
@@ -1619,6 +1620,66 @@ mod tests {
         );
         assert_eq!(refused["available"], false);
         assert_eq!(refused["delta_available"], false);
+    }
+
+    #[test]
+    fn preview_proxy_normalizes_dot_slash_and_in_root_absolute_file_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::test_support::git_in(dir.path(), &["init", "-q", "-b", "main"]);
+        crate::test_support::trust_repo(dir.path());
+        let canonical_repo = dir.path().canonicalize().unwrap();
+        let repo = canonical_repo.to_string_lossy().into_owned();
+        let abs_file = canonical_repo
+            .join("src/lib.rs")
+            .to_string_lossy()
+            .into_owned();
+
+        for input in ["./src/lib.rs", r".\src\lib.rs", abs_file.as_str()] {
+            let mut seen_file = None;
+            let out = proxy_devmap_preview_with(
+                "/fake/bin/devmap",
+                &repo,
+                input,
+                "pub fn f() {}",
+                None,
+                |_, _, args, _| {
+                    seen_file = args
+                        .windows(2)
+                        .find(|w| w[0] == "--file")
+                        .map(|w| w[1].to_string());
+                    Ok((
+                        true,
+                        0,
+                        br#"{"delta_available":true,"file_path":"src/lib.rs","broken_callers":{"items":[]}}"#.to_vec(),
+                        Vec::new(),
+                    ))
+                },
+            );
+            assert_eq!(out["available"], true, "input {input}: {out}");
+            assert_eq!(
+                seen_file.as_deref(),
+                Some("src/lib.rs"),
+                "proxy must normalize --file for {input}"
+            );
+        }
+
+        // Escaping paths pass through untouched so `devmap preview` rejects them.
+        let mut seen_escape = None;
+        let _ = proxy_devmap_preview_with(
+            "/fake/bin/devmap",
+            &repo,
+            "../outside.rs",
+            "pub fn f() {}",
+            None,
+            |_, _, args, _| {
+                seen_escape = args
+                    .windows(2)
+                    .find(|w| w[0] == "--file")
+                    .map(|w| w[1].to_string());
+                Ok((false, 1, Vec::new(), b"outside repo".to_vec()))
+            },
+        );
+        assert_eq!(seen_escape.as_deref(), Some("../outside.rs"));
     }
 
     #[test]

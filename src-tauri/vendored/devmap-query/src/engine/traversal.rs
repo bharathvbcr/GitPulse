@@ -410,6 +410,8 @@ pub fn traversal_starts(
     target: &str,
     reverse: bool,
 ) -> Vec<(String, String)> {
+    let normalized = crate::query_match::normalize_target(None, target);
+    let target = normalized.as_ref();
     edges
         .iter()
         .filter(|edge| {
