@@ -134,7 +134,7 @@
             <div class="summary">
               <strong>{item.title}</strong>
               {#if item.signal}
-                <span data-notice-signal>{item.signal.workflow} · {item.signal.branch} · {item.signal.conclusion}{item.signal.source === "ci_local" ? " (local)" : ""}</span>
+                <span data-notice-signal>{item.signal.workflow} · {item.signal.branch} · {item.signal.conclusion}{item.signal.source === "ci_local" ? " (local)" : item.signal.source === "gitlab" ? " (GitLab)" : item.signal.source === "bitbucket" ? " (Bitbucket)" : ""}</span>
               {/if}
               <span>{formatRelativeTime(item.created_at)}</span>
             </div>

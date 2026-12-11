@@ -74,6 +74,30 @@ impl GitLabProvider {
         }
         Ok(resp.body)
     }
+
+    /// Fetches the bounded trace log of the first failed job in a GitLab
+    /// pipeline (capped by [`super::MAX_FORGE_RESPONSE_BYTES`]).
+    pub fn fetch_failed_pipeline_log(
+        &self,
+        repo: &ForgeRepoRef,
+        pipeline_id: u64,
+    ) -> Result<String, CommandError> {
+        #[derive(Deserialize)]
+        struct GitLabJobId {
+            id: u64,
+        }
+        let jobs_body = self.get_json(
+            repo,
+            &format!("pipelines/{pipeline_id}/jobs?scope[]=failed&per_page=5"),
+        )?;
+        let jobs: Vec<GitLabJobId> = serde_json::from_slice(&jobs_body)
+            .map_err(|e| CommandError::from(format!("Invalid GitLab jobs JSON: {e}")))?;
+        let Some(job) = jobs.first() else {
+            return Ok(String::new());
+        };
+        let trace_bytes = self.get_json(repo, &format!("jobs/{}/trace", job.id))?;
+        Ok(String::from_utf8_lossy(&trace_bytes).into_owned())
+    }
 }
 
 impl ForgeProvider for GitLabProvider {

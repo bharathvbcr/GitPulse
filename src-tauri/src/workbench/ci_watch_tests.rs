@@ -45,8 +45,29 @@ fn listing(runs: Vec<WorkflowRunInfo>) -> GitHubRunsReport {
         available: true,
         checked: true,
         cli_present: true,
+        host: "github.com".into(),
         owner: "acme".into(),
         repo: "app".into(),
+        runs,
+        truncated: false,
+        error: None,
+        went_red: Vec::new(),
+    }
+}
+
+fn listing_for(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    runs: Vec<WorkflowRunInfo>,
+) -> GitHubRunsReport {
+    GitHubRunsReport {
+        available: true,
+        checked: true,
+        cli_present: true,
+        host: host.into(),
+        owner: owner.into(),
+        repo: repo.into(),
         runs,
         truncated: false,
         error: None,
@@ -59,6 +80,7 @@ fn unreadable(why: &str) -> GitHubRunsReport {
         available: false,
         checked: false,
         cli_present: false,
+        host: "github.com".into(),
         owner: "acme".into(),
         repo: "app".into(),
         runs: Vec::new(),
@@ -68,13 +90,27 @@ fn unreadable(why: &str) -> GitHubRunsReport {
     }
 }
 
-/// GitHub as the watcher sees it: a script of listings, the shared baseline
+fn forge_ref(kind: ForgeKind, host: &str, owner: &str, name: &str) -> ForgeRepoRef {
+    ForgeRepoRef {
+        kind,
+        host: host.into(),
+        owner: owner.into(),
+        name: name.into(),
+        full_path: format!("{owner}/{name}"),
+    }
+}
+
+/// Forge as the watcher sees it: a script of listings, the shared baseline
 /// the real loader would fold each into, and a clock the test moves.
 struct Fake {
     trusted: RefCell<Result<bool, String>>,
-    /// What git says the checkout's remote is, and how often it was asked.
-    remote: RefCell<Result<Option<String>, String>>,
+    /// What git says the checkout's forge remote is, and how often it was asked.
+    remote: RefCell<Result<Option<ForgeRepoRef>, String>>,
     remote_asked: Cell<usize>,
+    repo_config: RefCell<RepoWatchConfig>,
+    pushed: RefCell<Vec<String>>,
+    failure_log: RefCell<String>,
+    proposals: RefCell<Vec<CiFixLaneLaunchSpec>>,
     script: RefCell<VecDeque<GitHubRunsReport>>,
     last: RefCell<Option<GitHubRunsReport>>,
     observer: RefCell<Observer>,
@@ -83,6 +119,7 @@ struct Fake {
     asked: Cell<usize>,
     wakes: Cell<usize>,
     clock: Cell<Duration>,
+    unix_clock: Cell<Option<i64>>,
     epoch: Instant,
     cancelled: Cell<bool>,
 }
@@ -91,8 +128,17 @@ impl Fake {
     fn new() -> Self {
         Self {
             trusted: RefCell::new(Ok(true)),
-            remote: RefCell::new(Ok(Some(outcome::repository_key("acme", "app")))),
+            remote: RefCell::new(Ok(Some(forge_ref(
+                ForgeKind::GitHub,
+                "github.com",
+                "acme",
+                "app",
+            )))),
             remote_asked: Cell::new(0),
+            repo_config: RefCell::new(RepoWatchConfig::default()),
+            pushed: RefCell::new(Vec::new()),
+            failure_log: RefCell::new(String::new()),
+            proposals: RefCell::new(Vec::new()),
             script: RefCell::new(VecDeque::new()),
             last: RefCell::new(None),
             observer: RefCell::new(Observer::default()),
@@ -100,6 +146,7 @@ impl Fake {
             asked: Cell::new(0),
             wakes: Cell::new(0),
             clock: Cell::new(Duration::ZERO),
+            unix_clock: Cell::new(None),
             epoch: Instant::now(),
             cancelled: Cell::new(false),
         }
@@ -109,6 +156,12 @@ impl Fake {
     }
     fn advance(&self, by: Duration) {
         self.clock.set(self.clock.get() + by);
+        if let Some(ts) = self.unix_clock.get() {
+            self.unix_clock.set(Some(ts + by.as_secs() as i64));
+        }
+    }
+    fn push_repo(&self, checkout: &str) {
+        self.pushed.borrow_mut().push(checkout.to_owned());
     }
 }
 
@@ -116,11 +169,11 @@ impl Backend for Fake {
     fn trusted(&self, _: &str) -> Result<bool, String> {
         self.trusted.borrow().clone()
     }
-    fn remote(&self, _: &str) -> Result<Option<String>, String> {
+    fn remote(&self, _: &str) -> Result<Option<ForgeRepoRef>, String> {
         self.remote_asked.set(self.remote_asked.get() + 1);
         self.remote.borrow().clone()
     }
-    fn runs(&self, _: &str) -> GitHubRunsReport {
+    fn runs(&self, _: &str, _remote: Option<&ForgeRepoRef>) -> GitHubRunsReport {
         self.asked.set(self.asked.get() + 1);
         let report = match self.script.borrow_mut().pop_front() {
             Some(next) => next,
@@ -128,7 +181,7 @@ impl Backend for Fake {
         };
         if report.checked {
             self.observer.borrow_mut().observe(
-                &outcome::repository_key(&report.owner, &report.repo),
+                &outcome::repository_key_parts(&report.host, &report.owner, &report.repo),
                 &report.runs,
                 report.truncated,
                 self.now(),
@@ -136,6 +189,23 @@ impl Backend for Fake {
         }
         *self.last.borrow_mut() = Some(report.clone());
         report
+    }
+    fn repo_config(&self, _: &str) -> RepoWatchConfig {
+        self.repo_config.borrow().clone()
+    }
+    fn take_pushed_repos(&self) -> Vec<String> {
+        std::mem::take(&mut *self.pushed.borrow_mut())
+    }
+    fn failure_log(
+        &self,
+        _: &str,
+        _: Option<&ForgeRepoRef>,
+        _: &crate::github::WorkflowRunInfo,
+    ) -> String {
+        self.failure_log.borrow().clone()
+    }
+    fn emit_playbook_proposal(&self, _: &Candidate, spec: &CiFixLaneLaunchSpec) {
+        self.proposals.borrow_mut().push(spec.clone());
     }
     fn take_finished(&self, max: usize) -> Vec<Finished> {
         let mut all = self.observer.borrow_mut().take_pending(max);
@@ -152,7 +222,9 @@ impl Backend for Fake {
         self.epoch + self.clock.get()
     }
     fn unix_now(&self) -> i64 {
-        intake::now_millis() / 1000
+        self.unix_clock
+            .get()
+            .unwrap_or_else(|| intake::now_millis() / 1000)
     }
     fn cancelled(&self) -> bool {
         self.cancelled.get()
@@ -373,17 +445,17 @@ fn a_signal_never_names_a_branch_the_run_was_not_on() {
         candidate_of(&run_row(json!({"id":"run-a","task_id":"task-a"})), 1_000).unwrap();
 
     let elsewhere = ci_run(41, "completed", "failure", "main");
-    let refused = record(&world.store, &candidate, &elsewhere).unwrap();
+    let refused = record(&world.store, &candidate, &elsewhere, ForgeKind::GitHub).unwrap();
     assert!(matches!(refused, Recorded::Unrecordable(_)), "{refused:?}");
     let unnamed = ci_run(42, "completed", "failure", "");
-    let refused = record(&world.store, &candidate, &unnamed).unwrap();
+    let refused = record(&world.store, &candidate, &unnamed, ForgeKind::GitHub).unwrap();
     assert!(matches!(refused, Recorded::Unrecordable(_)), "{refused:?}");
     assert!(world.inbox().is_empty());
     assert!(world.logs("a").is_empty());
 
     let on_branch = ended(43, "failure");
     assert_eq!(
-        record(&world.store, &candidate, &on_branch).unwrap(),
+        record(&world.store, &candidate, &on_branch, ForgeKind::GitHub).unwrap(),
         Recorded::New
     );
     assert_eq!(world.inbox()[0]["signal"]["branch"], BRANCH);
@@ -513,7 +585,7 @@ fn a_repoll_that_hands_the_same_finish_again_records_and_logs_nothing_more() {
     // The panel's poll and this one both saw the finish; the second delivery
     // reaches the store with a new request id and is a repeat.
     fake.replay.borrow_mut().push(Finished {
-        repository: "acme/app".into(),
+        repository: outcome::repository_key("github.com", "acme/app"),
         run: ended(77, "failure"),
     });
     let repeat = sweep(&mut watcher, &world, &fake);
@@ -560,10 +632,10 @@ fn a_finish_the_panel_saw_first_is_recorded_before_the_watcher_has_asked_that_re
     let _repo = world.attempt("a", Some(BRANCH));
     let fake = Fake::new();
     fake.say(listing(vec![moving(77)]));
-    fake.runs("the panel's own poll");
+    fake.runs("the panel's own poll", None);
     fake.advance(ACTIVE_POLL);
     fake.say(listing(vec![ended(77, "failure")]));
-    fake.runs("the panel's own poll");
+    fake.runs("the panel's own poll", None);
     fake.advance(ACTIVE_POLL);
 
     let mut watcher = Watcher::default();
@@ -589,7 +661,7 @@ fn the_panel_still_hears_of_a_red_finish_the_watcher_saw_first() {
     let _repo = world.attempt("a", Some(BRANCH));
     let fake = Fake::new();
     let mut watcher = Watcher::default();
-    let key = outcome::repository_key("acme", "app");
+    let key = outcome::repository_key("github.com", "acme/app");
     let panel = |runs: Vec<WorkflowRunInfo>, fake: &Fake| {
         fake.observer
             .borrow_mut()
@@ -638,11 +710,17 @@ fn a_repository_with_no_github_remote_is_its_own_state_and_is_looked_up_rarely()
     let status = watcher.repos.values().next().unwrap().status.clone();
     assert_eq!(status.state, WatchState::NoRemote);
     assert!(
-        status.reason.contains("no GitHub remote"),
+        status
+            .reason
+            .contains("no supported GitHub, GitLab, or Bitbucket remote"),
         "{}",
         status.reason
     );
-    assert_eq!(watcher.fault(), None, "not being on GitHub is not a fault");
+    assert_eq!(
+        watcher.fault(),
+        None,
+        "not having a supported forge is not a fault"
+    );
 
     fake.advance(IDLE_POLL);
     watcher.sweep(&world.store, &fake);
@@ -653,7 +731,12 @@ fn a_repository_with_no_github_remote_is_its_own_state_and_is_looked_up_rarely()
     );
 
     // The remote appears: it is found at the next look and the repository is asked.
-    *fake.remote.borrow_mut() = Ok(Some(outcome::repository_key("acme", "app")));
+    *fake.remote.borrow_mut() = Ok(Some(forge_ref(
+        ForgeKind::GitHub,
+        "github.com",
+        "acme",
+        "app",
+    )));
     fake.say(listing(vec![moving(1)]));
     fake.advance(IDLE_POLL + Duration::from_secs(1));
     assert_eq!(watcher.sweep(&world.store, &fake).polled, 1);
@@ -709,10 +792,10 @@ fn a_finish_in_a_repository_that_is_not_trusted_is_never_recorded() {
     let fake = Fake::new();
     *fake.trusted.borrow_mut() = Ok(false);
     fake.say(listing(vec![moving(77)]));
-    fake.runs("the panel's own poll");
+    fake.runs("the panel's own poll", None);
     fake.advance(ACTIVE_POLL);
     fake.say(listing(vec![ended(77, "failure")]));
-    fake.runs("the panel's own poll");
+    fake.runs("the panel's own poll", None);
     fake.advance(ACTIVE_POLL);
     let mut watcher = Watcher::default();
     let report = watcher.sweep(&world.store, &fake);
@@ -969,7 +1052,7 @@ fn a_result_for_a_deleted_task_is_retried_a_bounded_number_of_times_then_given_u
 fn the_failure_block_names_the_run_and_never_carries_output_or_control_characters() {
     let mut run = ended(5, "failure");
     run.name = "CI\nINJECTED: yes".into();
-    let block = failure_block("gitpulse/x\r", &run.name, &run, 0);
+    let block = failure_block("gitpulse/x\r", &run.name, &run, ForgeKind::GitHub, 0);
     assert_eq!(
         block.matches('\n').count(),
         5,
@@ -1128,4 +1211,266 @@ fn an_enabled_watcher_still_sweeps() {
     assert!(watcher
         .sweep_if_enabled(true, &world.store, &fake)
         .is_some());
+}
+
+// --- multi-forge, standard branches, push wake, and playbooks ---------------
+
+#[test]
+fn gitlab_and_bitbucket_repos_transition_from_no_remote_to_watching_with_accurate_sources() {
+    for (kind, host, expected_source, expected_label) in [
+        (ForgeKind::GitLab, "gitlab.com", "gitlab", "GitLab"),
+        (
+            ForgeKind::Bitbucket,
+            "bitbucket.org",
+            "bitbucket",
+            "Bitbucket",
+        ),
+    ] {
+        for (conclusion, expected_kind) in [
+            ("success", "run_ci_passed"),
+            ("failure", "run_ci_failed"),
+            ("cancelled", "run_ci_cancelled"),
+        ] {
+            let world = world();
+            let _repo = world.attempt("a", Some(BRANCH));
+            let fake = Fake::new();
+            *fake.remote.borrow_mut() = Ok(None);
+            let mut watcher = Watcher::default();
+
+            watcher.sweep(&world.store, &fake);
+            assert_eq!(
+                watcher.repos.values().next().unwrap().status.state,
+                WatchState::NoRemote
+            );
+
+            // Configure the forge remote and advance past remote retry.
+            *fake.remote.borrow_mut() = Ok(Some(forge_ref(kind, host, "acme", "app")));
+            fake.advance(IDLE_POLL + Duration::from_secs(1));
+            let mut m = moving(101);
+            m.url = format!("https://{host}/acme/app/pipelines/101");
+            fake.say(listing_for(host, "acme", "app", vec![m]));
+            assert_eq!(watcher.sweep(&world.store, &fake).polled, 1);
+            assert_eq!(
+                watcher.repos.values().next().unwrap().status.state,
+                WatchState::Watching
+            );
+
+            fake.advance(ACTIVE_POLL + Duration::from_secs(1));
+            let mut done = ended(101, conclusion);
+            done.url = format!("https://{host}/acme/app/pipelines/101");
+            fake.say(listing_for(host, "acme", "app", vec![done]));
+            let report = watcher.sweep(&world.store, &fake);
+            assert_eq!(report.recorded, 1, "{report:?}");
+
+            let inbox = world.inbox();
+            assert_eq!(inbox.len(), 1);
+            assert_eq!(inbox[0]["kind"], expected_kind);
+            assert_eq!(inbox[0]["signal"]["source"], expected_source);
+
+            if conclusion == "failure" {
+                let logs = world.logs("a");
+                assert!(
+                    logs.contains(&format!("This is {expected_label}'s result")),
+                    "expected {expected_label} label in {logs}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn standard_branch_watching_records_matching_feature_branch_and_rejects_mismatched_branches() {
+    let world = world();
+    let _repo = world.attempt("a", Some("feature/login-flow"));
+    let fake = Fake::new();
+    fake.repo_config.borrow_mut().watch_standard_branches = true;
+    let mut watcher = Watcher::default();
+
+    // Base branch CI at the attempt's starting commit must still be rejected.
+    let mut base_moving = ci_run(50, "in_progress", "", "main");
+    base_moving.head_sha = sha('c');
+    let mut feat_moving = ci_run(51, "in_progress", "", "feature/login-flow");
+    feat_moving.head_sha = sha('d');
+    fake.say(listing(vec![feat_moving, base_moving]));
+    assert_eq!(sweep(&mut watcher, &world, &fake).polled, 1);
+
+    let mut base_failed = ci_run(50, "completed", "failure", "main");
+    base_failed.head_sha = sha('c');
+    let mut feat_passed = ci_run(51, "completed", "success", "feature/login-flow");
+    feat_passed.head_sha = sha('d');
+    fake.say(listing(vec![feat_passed, base_failed]));
+    let report = sweep(&mut watcher, &world, &fake);
+    assert_eq!((report.recorded, report.unmatched), (1, 1), "{report:?}");
+    let inbox = world.inbox();
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0]["kind"], "run_ci_passed");
+    assert_eq!(inbox[0]["signal"]["branch"], "feature/login-flow");
+}
+
+#[test]
+fn local_push_wakes_repository_immediately_while_respecting_backoff_and_call_budget() {
+    let world = world();
+    let repo = world.attempt("a", Some(BRANCH));
+    let checkout = repo
+        .path()
+        .canonicalize()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let fake = Fake::new();
+    let mut watcher = Watcher::default();
+
+    // Initial settled poll sets next_due to now + IDLE_POLL (120s).
+    fake.say(listing(vec![ended(1, "success")]));
+    assert_eq!(watcher.sweep(&world.store, &fake).polled, 1);
+
+    // 5 seconds later (well before IDLE_POLL), no poll without a push.
+    fake.advance(Duration::from_secs(5));
+    assert_eq!(watcher.sweep(&world.store, &fake).polled, 0);
+
+    // Local git push resets next_due and triggers an immediate poll on next sweep.
+    fake.push_repo(&checkout);
+    fake.say(listing(vec![moving(2), ended(1, "success")]));
+    assert_eq!(watcher.sweep(&world.store, &fake).polled, 1);
+
+    // Respects MAX_CALLS even when pushed.
+    for _ in 0..MAX_CALLS {
+        watcher.calls.push_back(fake.now());
+    }
+    fake.advance(Duration::from_secs(5));
+    fake.push_repo(&checkout);
+    assert_eq!(watcher.sweep(&world.store, &fake).polled, 0);
+    assert_eq!(
+        watcher.repos.get(&checkout).unwrap().status.state,
+        WatchState::Throttled
+    );
+
+    // Clear budget, trigger a failure to enter backoff, and verify push does NOT bypass backoff.
+    watcher.calls.clear();
+    fake.advance(ACTIVE_POLL + Duration::from_secs(1));
+    fake.say(unreadable("rate limited"));
+    assert_eq!(watcher.sweep(&world.store, &fake).polled, 1);
+    assert_eq!(
+        watcher.repos.get(&checkout).unwrap().status.state,
+        WatchState::Unavailable
+    );
+    fake.advance(Duration::from_secs(5));
+    fake.push_repo(&checkout);
+    assert_eq!(
+        watcher.sweep(&world.store, &fake).polled,
+        0,
+        "a push must not bypass failure backoff"
+    );
+}
+
+#[test]
+fn opt_in_playbook_emits_sanitized_proposal_honors_budget_and_never_auto_launches() {
+    let world = world();
+    let _repo = world.attempt("a", Some(BRANCH));
+    let fake = Fake::new();
+    fake.unix_clock.set(Some(10_000));
+    fake.repo_config.borrow_mut().playbooks = vec![CiAutoFixPlaybook {
+        id: "rust-tests".into(),
+        name: "Fix Rust Tests".into(),
+        enabled: true,
+        workflow_pattern: "CI".into(),
+        check_pattern: "*".into(),
+        branch_prefix: "gitpulse/".into(),
+        launcher: "claude".into(),
+        instruction_template: "Diagnose and fix the failing test.".into(),
+        max_retries: 2,
+        cooldown_secs: 300,
+        labels: vec!["rust".into()],
+    }];
+    let secret = format!("{}_{}", "ghp", "abcdefghijklmnopqrstuvwxyz0123456789");
+    *fake.failure_log.borrow_mut() = format!(
+        "running tests...\n\x1b[31merror[E0425]\x1b[0m: missing \u{202E}symbol\nTOKEN={secret}\ntest auth ... FAILED"
+    );
+    let mut watcher = Watcher::default();
+
+    // First failure -> emits 1 sanitized proposal, attaches framed snippet, zero auto-launched runs.
+    let mut run1_m = moving(200);
+    run1_m.head_sha = sha('1');
+    fake.say(listing(vec![run1_m]));
+    sweep(&mut watcher, &world, &fake);
+    let mut run1_f = ended(200, "failure");
+    run1_f.head_sha = sha('1');
+    fake.say(listing(vec![run1_f]));
+    let r1 = sweep(&mut watcher, &world, &fake);
+    assert_eq!((r1.recorded, r1.proposals), (1, 1), "{r1:?}");
+    assert_eq!(fake.proposals.borrow().len(), 1);
+    let spec = fake.proposals.borrow()[0].clone();
+    assert_eq!(spec.playbook_id, "rust-tests");
+    assert_eq!(spec.attempt_number, 1);
+    assert_eq!(spec.remaining_retries, 1);
+    assert!(!spec.prompt.contains(&secret), "secret must be redacted");
+    assert!(
+        !spec.prompt.contains('\u{202E}'),
+        "bidi override must be stripped"
+    );
+    assert!(spec
+        .snippet
+        .framed_text
+        .contains(crate::github::ci_watch_playbook::UNTRUSTED_CI_LOG_BEGIN));
+    assert!(spec
+        .snippet
+        .framed_text
+        .contains(crate::github::ci_watch_playbook::UNTRUSTED_CI_LOG_END));
+
+    let logs = world.logs("a");
+    assert!(logs.contains("CI auto-fix proposal"));
+    assert!(logs.contains("awaiting_approval"));
+    assert!(!logs.contains(&secret));
+
+    // Verify zero new agent runs were auto-launched (only the original run-a exists).
+    let runs_page = query(&world.store, "runs.list", r#"{"newest":true,"limit":20}"#).unwrap();
+    assert_eq!(runs_page["items"].as_array().unwrap().len(), 1);
+
+    // Second failure within cooldown (121s < 300s) with new SHA -> recorded signal, 0 proposals.
+    let mut run2_m = moving(201);
+    run2_m.head_sha = sha('2');
+    fake.say(listing(vec![run2_m]));
+    sweep(&mut watcher, &world, &fake);
+    let mut run2_f = ended(201, "failure");
+    run2_f.head_sha = sha('2');
+    fake.say(listing(vec![run2_f]));
+    let r2 = watcher.sweep(&world.store, &fake);
+    assert_eq!(
+        (r2.recorded, r2.proposals),
+        (1, 0),
+        "cooldown must suppress proposal"
+    );
+
+    // Third failure after cooldown with new SHA -> attempt 2 of 2 succeeds.
+    fake.advance(Duration::from_secs(400));
+    let mut run3_m = moving(202);
+    run3_m.head_sha = sha('3');
+    fake.say(listing(vec![run3_m]));
+    sweep(&mut watcher, &world, &fake);
+    let mut run3_f = ended(202, "failure");
+    run3_f.head_sha = sha('3');
+    fake.say(listing(vec![run3_f]));
+    let r3 = sweep(&mut watcher, &world, &fake);
+    assert_eq!((r3.recorded, r3.proposals), (1, 1));
+    assert_eq!(fake.proposals.borrow().len(), 2);
+    assert_eq!(fake.proposals.borrow()[1].attempt_number, 2);
+    assert_eq!(fake.proposals.borrow()[1].remaining_retries, 0);
+
+    // Fourth failure after cooldown with new SHA -> retry budget exhausted (max_retries = 2).
+    fake.advance(Duration::from_secs(400));
+    let mut run4_m = moving(203);
+    run4_m.head_sha = sha('4');
+    fake.say(listing(vec![run4_m]));
+    sweep(&mut watcher, &world, &fake);
+    let mut run4_f = ended(203, "failure");
+    run4_f.head_sha = sha('4');
+    fake.say(listing(vec![run4_f]));
+    let r4 = sweep(&mut watcher, &world, &fake);
+    assert_eq!(
+        (r4.recorded, r4.proposals),
+        (1, 0),
+        "retry budget must cap proposals"
+    );
+    assert_eq!(fake.proposals.borrow().len(), 2);
 }

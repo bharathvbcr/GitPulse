@@ -52,6 +52,7 @@ pub async fn cmd_github_runs(repo_path: String) -> crate::github::GitHubRunsRepo
         available: false,
         checked: false,
         cli_present: false,
+        host: String::new(),
         owner: String::new(),
         repo: String::new(),
         runs: Vec::new(),
