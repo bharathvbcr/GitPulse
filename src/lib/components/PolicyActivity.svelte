@@ -33,6 +33,8 @@
   } from "../harness/policySimulator";
   import { LAYERS } from "../ui/layers";
   import { trapFocus } from "../ui/focusTrap";
+  import { nativeModalDialog } from "../ui/modalDialog";
+  import { isDialogEscape } from "../keyboard/dialogEscape";
 
   /**
    * Policy activity, as a disclosure on Work → Overview: the grant ledger and
@@ -663,14 +665,25 @@
 </section>
 
 {#if grantModalOpen}
-  <div
-    class="fixed inset-0 gp-scrim flex items-center justify-center p-4"
+  <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
+  <dialog
+    class="fixed inset-0 gp-scrim bg-black/50 flex items-center justify-center p-4"
     style:z-index={LAYERS.MODAL}
-    role="dialog"
     aria-modal="true"
     aria-label="Grant scoped capability"
+    tabindex="-1"
     data-testid="policy-grant-modal"
     use:trapFocus
+    use:nativeModalDialog={{ dismissable: !grantSubmitting, onCancel: () => (grantModalOpen = false) }}
+    onkeydown={(event) => {
+      if (grantSubmitting || !isDialogEscape(event)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      grantModalOpen = false;
+    }}
+    onclick={(event) => {
+      if (!grantSubmitting && event.target === event.currentTarget) grantModalOpen = false;
+    }}
   >
     <form
       class="gp-card w-full max-w-md p-4 space-y-3 bg-surface shadow-float"
@@ -755,5 +768,5 @@
         </button>
       </div>
     </form>
-  </div>
+  </dialog>
 {/if}

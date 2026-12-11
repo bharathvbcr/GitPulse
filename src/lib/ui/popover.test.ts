@@ -574,3 +574,103 @@ describe("popover outside a browser", () => {
     expect(() => handle.destroy()).not.toThrow();
   });
 });
+
+describe("native Popover API integration", () => {
+  function fakeNativePopoverNode(size = { width: 140, height: 80 }) {
+    const style: Record<string, string> = {};
+    const listeners = new Map<string, Set<EventListener>>();
+    let open = false;
+    const node = {
+      nodeType: 1,
+      offsetWidth: size.width,
+      offsetHeight: size.height,
+      style,
+      hasAttribute: (name: string) => name === "popover",
+      matches: (selector: string) => selector === ":popover-open" && open,
+      showPopover: vi.fn(() => {
+        open = true;
+      }),
+      hidePopover: vi.fn(() => {
+        open = false;
+      }),
+      contains: () => false,
+      closest: () => null,
+      addEventListener(type: string, fn: EventListener) {
+        let set = listeners.get(type);
+        if (!set) {
+          set = new Set();
+          listeners.set(type, set);
+        }
+        set.add(fn);
+      },
+      removeEventListener(type: string, fn: EventListener) {
+        listeners.get(type)?.delete(fn);
+      },
+      dispatchToggle(newState: "open" | "closed") {
+        open = newState === "open";
+        for (const fn of listeners.get("toggle") ?? []) {
+          fn({ type: "toggle", newState } as unknown as Event);
+        }
+      },
+    };
+    return node;
+  }
+
+  it("calls showPopover() on mount and hidePopover() on destroy", () => {
+    fakeWindow();
+    const node = fakeNativePopoverNode();
+    const handle = popover(node as unknown as HTMLElement, {
+      anchor: { kind: "point", x: 20, y: 30 },
+    });
+    expect(node.showPopover).toHaveBeenCalledTimes(1);
+    expect(node.style.left).toBe("20px");
+    expect(node.style.top).toBe("30px");
+
+    handle.destroy();
+    expect(node.hidePopover).toHaveBeenCalledTimes(1);
+  });
+
+  it("syncs browser native light-dismiss toggle events back to onDismiss", () => {
+    fakeWindow();
+    const node = fakeNativePopoverNode();
+    const seen: string[] = [];
+    const handle = popover(node as unknown as HTMLElement, {
+      onDismiss: (reason) => seen.push(reason),
+    });
+    node.dispatchToggle("closed");
+    expect(seen).toEqual(["pointer"]);
+    handle.destroy();
+    expect(node.hidePopover).not.toHaveBeenCalled();
+  });
+
+  it("does not double-dismiss when the trigger itself is clicked before light-dismiss", () => {
+    const win = fakeWindow();
+    const node = fakeNativePopoverNode();
+    const seen: string[] = [];
+    const handle = popover(node as unknown as HTMLElement, {
+      dismiss: { inside: "[data-trigger]" },
+      onDismiss: (reason) => seen.push(reason),
+    });
+    const triggerTarget = target("[data-trigger]");
+    win.dispatch("pointerdown", { target: triggerTarget }, true);
+    win.dispatch("pointerup", { target: triggerTarget }, true);
+    node.dispatchToggle("closed");
+    expect(seen).toEqual([]);
+    handle.destroy();
+  });
+
+  it("ignores Escape during IME composition", () => {
+    const win = fakeWindow();
+    const seen: string[] = [];
+    const handle = popover(fakeNode(), {
+      dismiss: { escape: "capture" },
+      onDismiss: (reason) => seen.push(reason),
+    });
+    win.dispatch("keydown", { key: "Escape", isComposing: true, preventDefault() {}, stopPropagation() {} }, true);
+    win.dispatch("keydown", { key: "Escape", keyCode: 229, preventDefault() {}, stopPropagation() {} }, true);
+    expect(seen).toEqual([]);
+    win.dispatch("keydown", { key: "Escape", preventDefault() {}, stopPropagation() {} }, true);
+    expect(seen).toEqual(["escape"]);
+    handle.destroy();
+  });
+});

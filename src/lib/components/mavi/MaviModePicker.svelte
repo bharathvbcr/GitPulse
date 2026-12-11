@@ -19,7 +19,6 @@
     Sparkles,
   } from "@lucide/svelte";
   import { MAVI_MODES, MAVI_SSH_MODE_NOTE, maviModesFor, type MaviModeId } from "../../mavi/client";
-  import { portal } from "../../dom/portal";
   import { LAYERS } from "../../ui/layers";
   import { popupEnter } from "../../ui/headerMotion";
   import { popover, popoverExit, restoreFocusTo, type PopoverOptions } from "../../ui/popover";
@@ -174,7 +173,7 @@
 
   {#if open}
     <div
-      use:portal={"body"}
+      popover="auto"
       use:popover={popoverOptions}
       in:popupEnter
       out:popoverExit

@@ -2088,7 +2088,7 @@ if (params.has("check")) {
       check("the due calendar opens on the due month, and forgets the browsing once closed",
         openedOn === september && browsedTo !== september && month() === september);
       duePopup()?.querySelector('[data-testid="task-due-phrase"]')?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
-      await settle(60);
+      await untilGone(duePopup);
       check("Escape in the due picker closes it and leaves the sheet open", !duePopup() && Boolean(editor()));
       // The popover and the save both land on the engine's own time, which a
       // software-rendered WebKitGTK stretches past a fixed pause: wait for the
@@ -2096,7 +2096,7 @@ if (params.has("check")) {
       dueTrigger().click(); await settle(80); await untilGone(() => !duePopup());
       const clearButton = duePopup()?.querySelector('[data-testid="task-due-clear"]');
       const clearWas = clearButton ? (clearButton.disabled ? "off" : "on") : "absent";
-      clearButton?.click(); await settle(60);
+      clearButton?.click(); await untilGone(duePopup);
       const clearAfter = duePopup()?.querySelector('[data-testid="task-due-clear"]');
       document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true })); await settle(60);
       await click("Save task"); await settle(100);

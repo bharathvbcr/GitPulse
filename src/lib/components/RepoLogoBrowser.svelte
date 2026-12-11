@@ -195,7 +195,7 @@
   }
 </script>
 
-<Dialog bind:open size="lg" title={`Choose a logo for ${subject.name}`} onclose={close} initialFocus={() => searchEl}>
+<Dialog bind:open size="lg" title={`Choose a logo for ${subject.name}`} onclose={close} initialFocus={() => searchEl} {returnFocus}>
   <div class="flex flex-col gap-2" data-logo-browser>
     <div class="flex flex-wrap items-center gap-2">
       <nav

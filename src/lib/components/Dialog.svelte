@@ -76,6 +76,7 @@
   import { X } from "@lucide/svelte";
   import { backdropFade, backdropFadeOut } from "../ui/transitions";
   import { trapFocus } from "../ui/focusTrap";
+  import { nativeModalDialog } from "../ui/modalDialog";
   import { LAYERS } from "../ui/layers";
 
   /**
@@ -106,6 +107,7 @@
     dismissable = true,
     onclose,
     initialFocus,
+    returnFocus = null,
   }: {
     open?: boolean;
     /** Plain text, or a snippet for a title with an icon. */
@@ -121,6 +123,8 @@
     onclose?: () => void;
     /** Preferred element to focus on open; the first focusable otherwise. */
     initialFocus?: () => HTMLElement | null;
+    /** Explicit element to restore focus to after close lifts top-layer inertness. */
+    returnFocus?: HTMLElement | null;
   } = $props();
 
   const uid = $props.id();
@@ -152,6 +156,15 @@
     if (hit) close();
   }
 
+  let cardEl: HTMLDivElement | undefined = $state();
+
+  function resolveInitialFocus(card: HTMLElement): HTMLElement {
+    const requested = initialFocus ? initialFocus() : null;
+    if (requested) return requested;
+    const preferred = preferredFocus(card);
+    return preferred instanceof HTMLElement ? preferred : card;
+  }
+
   function trapped(card: HTMLElement) {
     return trapFocus(card, {
       initial: () => {
@@ -175,13 +188,21 @@
        default, and the card sits in a nested `{#if sheet}` block, so a local
        outro would be skipped when `open` (the outer block) goes false and the
        card would vanish with the scrim's fade as its only exit. -->
-  <!-- Justified: the scrim is a pointer-only dismiss target. Keyboard users
-       close the dialog with Escape on the card (role="dialog", which owns the
-       key handler), so a key handler here would be a second, unreachable path. -->
-  <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-  <div
-    role="presentation"
+  <!-- Justified: the <dialog> scrim area is a pointer-only dismiss target;
+       keyboard users dismiss via native cancel / Escape on onkeydown. -->
+  <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
+  <dialog
     data-dialog-scrim
+    aria-modal="true"
+    aria-labelledby={titleId}
+    data-dialog-size={size}
+    use:nativeModalDialog={{
+      dismissable,
+      onCancel: close,
+      initialFocus: () => (cardEl ? resolveInitialFocus(cardEl) : null),
+      returnFocus,
+    }}
+    onkeydown={onKeydown}
     onpointerdown={onScrimPointerDown}
     onclick={onScrimClick}
     in:fade={backdropFade()}
@@ -195,13 +216,11 @@
   >
     {#if sheet}
       <div
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={titleId}
+        bind:this={cardEl}
+        data-dialog-card
         tabindex="-1"
         data-dialog-size={size}
         use:trapped
-        onkeydown={onKeydown}
         in:sheetSlide|global={{ edge }}
         out:sheetSlide|global={{ edge, outro: true }}
         class="gp-card gp-gpu flex h-full w-full max-w-120 select-text flex-col overflow-hidden shadow-float"
@@ -211,13 +230,11 @@
       </div>
     {:else}
       <div
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={titleId}
+        bind:this={cardEl}
+        data-dialog-card
         tabindex="-1"
         data-dialog-size={size}
         use:trapped
-        onkeydown={onKeydown}
         in:scale|global={cardScale()}
         out:scale|global={cardScaleOut()}
         class="gp-card gp-gpu flex max-h-[85vh] w-full select-text flex-col overflow-hidden shadow-float {size === 'lg'
@@ -228,7 +245,7 @@
         {@render shell()}
       </div>
     {/if}
-  </div>
+  </dialog>
 {/if}
 
 {#snippet shell()}

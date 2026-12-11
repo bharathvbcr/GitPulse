@@ -30,13 +30,14 @@ describe("Dialog markup", () => {
   });
 
   it("renders nothing while closed", () => {
-    expect(dialog({ open: false })).not.toContain("role=\"dialog\"");
+    expect(dialog({ open: false })).not.toContain("<dialog");
   });
 
-  it("is a modal dialog named by its title", () => {
+  it("is a native modal dialog named by its title", () => {
     const html = dialog();
-    expect(html).toContain('role="dialog"');
+    expect(html).toContain("<dialog");
     expect(html).toContain('aria-modal="true"');
+    expect(source).toContain("use:nativeModalDialog");
     const labelledBy = /aria-labelledby="([^"]+)"/.exec(html)?.[1];
     expect(labelledBy).toBeTruthy();
     // Svelte's server output brackets dynamic text in <!--[0--> comments.

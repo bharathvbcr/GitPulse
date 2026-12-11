@@ -61,15 +61,16 @@ describe("TaskDuePicker", () => {
   });
 
   it("closes without also closing the task sheet behind it", () => {
-    expect(source).toContain('event.key === "Escape"');
-    expect(source).toContain("event.stopPropagation()");
-    expect(source).toContain("shouldDismissOverlay");
+    expect(source).toContain("use:popover={dismissal}");
+    expect(source).toContain('escape: "capture"');
     expect(source).toContain("[data-task-due-picker], [data-task-due-popup]");
+    expect(source).toContain("restoreFocusTo(triggerEl)");
   });
 
-  it("is portaled, because the sheet body it lives in is a scroller", () => {
-    expect(source).toContain('use:portal={"body"}');
-    expect(source).toContain("clampMenuPosition");
+  it("renders in the browser top layer via popover=\"auto\" without portaling out of DOM order", () => {
+    expect(source).toContain('popover="auto"');
+    expect(source).toContain("out:popoverExit");
+    expect(source).not.toContain("use:portal");
     expect(source).toContain("LAYERS.MENU");
   });
 

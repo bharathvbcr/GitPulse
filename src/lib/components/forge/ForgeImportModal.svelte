@@ -20,6 +20,8 @@
   import { currentRepoPath } from "../../stores/repoStore";
   import { LAYERS } from "../../ui/layers";
   import { trapFocus } from "../../ui/focusTrap";
+  import { nativeModalDialog } from "../../ui/modalDialog";
+  import { isDialogEscape } from "../../keyboard/dialogEscape";
   import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../../ui/transitions";
   import { formatError } from "../../ui/formatError";
   import { openExternal } from "../../desktop/openExternal";
@@ -213,17 +215,28 @@
 </script>
 
 {#if isOpen}
-  <div
+  <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
+  <dialog
     class="gp-scrim bg-black/50 flex items-center justify-center p-4 gp-gpu"
     style:z-index={LAYERS.MODAL}
+    aria-modal="true"
+    aria-labelledby="forge-import-modal-title"
+    use:nativeModalDialog={{ dismissable: true, onCancel: () => onClose?.() }}
+    onkeydown={(event) => {
+      if (!isDialogEscape(event)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      onClose?.();
+    }}
+    onclick={(event) => {
+      if (event.target === event.currentTarget) onClose?.();
+    }}
     in:fade={backdropFade()}
     out:fade={backdropFadeOut()}
   >
     <div
       use:trapFocus
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="forge-import-modal-title"
+      tabindex="-1"
       class="gp-card w-full max-w-3xl max-h-[85vh] flex flex-col bg-surface shadow-float overflow-hidden"
       in:scale={cardScale()}
       out:scale={cardScaleOut()}
@@ -475,5 +488,5 @@
         {/if}
       </div>
     </div>
-  </div>
+  </dialog>
 {/if}

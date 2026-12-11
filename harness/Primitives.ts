@@ -58,7 +58,8 @@ export async function checkPrimitives() {
   const { results, check, stopped } = createChecks();
   const state = () => q('[data-testid="state"]').dataset;
   const active = () => document.activeElement as HTMLElement | null;
-  const dialog = () => document.querySelector<HTMLElement>('[role="dialog"]');
+  const dialog = () => document.querySelector<HTMLElement>('dialog[data-dialog-scrim], [role="dialog"]');
+  const dialogCard = () => document.querySelector<HTMLElement>('[data-dialog-card], [role="dialog"]');
   const scrim = () => document.querySelector<HTMLElement>("[data-dialog-scrim]");
 
   try {
@@ -198,11 +199,11 @@ export async function checkPrimitives() {
       opener.click();
       await waitFor(`the dialog opened by ${openerId}`, dialog);
       await idle();
-      return { opener, card: q('[role="dialog"]') };
+      return { opener, card: q('[data-dialog-card], [role="dialog"]') };
     }
     /** Run `action`, then report which surfaces ran a real outro and wait for the dialog to leave. */
     async function closeBy(action: () => void) {
-      const card = dialog();
+      const card = dialogCard();
       const backdrop = scrim();
       action();
       await tick();
@@ -229,9 +230,11 @@ export async function checkPrimitives() {
     ] as const) {
       const closesBefore = Number(state().closes);
       let { opener, card } = await open(openerId);
-      check(`${name}: it is a modal dialog of size ${sizeAttr}, named by its title`, () =>
-        card.getAttribute("aria-modal") === "true" && card.dataset.dialogSize === sizeAttr && !!card.getAttribute("aria-labelledby")
-        && document.getElementById(card.getAttribute("aria-labelledby") ?? "")?.tagName === "H2");
+      const modal = dialog()!;
+      check(`${name}: it is a native modal dialog of size ${sizeAttr}, named by its title`, () =>
+        modal instanceof HTMLDialogElement && modal.open && modal.getAttribute("aria-modal") === "true"
+        && card.dataset.dialogSize === sizeAttr && !!modal.getAttribute("aria-labelledby")
+        && document.getElementById(modal.getAttribute("aria-labelledby") ?? "")?.tagName === "H2");
       check(`${name}: initial focus lands inside the dialog, on a control and not the Close button`, () =>
         card.contains(active()) && active()?.getAttribute("aria-label") !== "Close" && active() !== card);
       const items = focusables(card);

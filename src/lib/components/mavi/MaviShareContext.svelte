@@ -6,7 +6,6 @@
    * Nothing is sent from here; the reader still reads and sends the message.
    */
   import { Share2 } from "@lucide/svelte";
-  import { portal } from "../../dom/portal";
   import { LAYERS } from "../../ui/layers";
   import { popupEnter } from "../../ui/headerMotion";
   import { popover, popoverExit, restoreFocusTo, type PopoverOptions } from "../../ui/popover";
@@ -82,7 +81,7 @@
 
   {#if open}
     <div
-      use:portal={"body"}
+      popover="auto"
       use:popover={dismissal}
       in:popupEnter
       out:popoverExit

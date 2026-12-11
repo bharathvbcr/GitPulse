@@ -23,6 +23,8 @@ export const FLOATING_LAYER_SELECTOR = [
   ".gp-menu",
   ".gp-pop",
   ".gp-scrim",
+  "dialog",
+  "[popover]",
   '[role="menu"]',
   '[role="listbox"]',
   '[role="dialog"]',

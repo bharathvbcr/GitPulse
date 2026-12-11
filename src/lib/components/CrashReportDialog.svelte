@@ -17,7 +17,8 @@
   import { crashDeps as deps } from "../diagnostics/crashIpc";
   import { describeError } from "../ui/copy/describeFailure";
   import { trapFocus } from "../ui/focusTrap";
-  import { portal } from "../dom/portal";
+  import { nativeModalDialog } from "../ui/modalDialog";
+  import { isDialogEscape } from "../keyboard/dialogEscape";
   import { LAYERS } from "../ui/layers";
   import Checkbox from "./Checkbox.svelte";
   import {
@@ -261,18 +262,28 @@
 {/if}
 
 {#if view && open}
-  <div
-    use:portal={"body"}
-    role="dialog"
+  <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
+  <dialog
     aria-modal="true"
     aria-labelledby="crash-report-title"
     aria-describedby="crash-report-description"
     class="gp-scrim bg-black/40 flex items-center justify-center p-4"
     style="z-index: {LAYERS.MODAL}"
     data-testid="crash-report-dialog"
+    use:nativeModalDialog={{ dismissable: !busy, onCancel: () => resolve(false) }}
+    onkeydown={(event) => {
+      if (busy || !isDialogEscape(event)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      void resolve(false);
+    }}
+    onclick={(event) => {
+      if (!busy && event.target === event.currentTarget) void resolve(false);
+    }}
   >
     <div
-      use:trapFocus={{ autofocus: false }}
+      use:trapFocus
+      tabindex="-1"
       class="gp-card w-full max-w-2xl max-h-[90vh] rounded-2xl shadow-float flex flex-col overflow-hidden text-textPrimary text-xs"
     >
       <div class="p-5 pb-3 flex items-start justify-between gap-3">
@@ -400,5 +411,5 @@
         </div>
       </div>
     </div>
-  </div>
+  </dialog>
 {/if}
