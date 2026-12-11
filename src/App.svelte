@@ -114,6 +114,7 @@
   import { crashDeps } from "./lib/diagnostics/crashIpc";
   import TerminalDock from "./lib/components/TerminalDock.svelte";
   import Splash from "./lib/components/Splash.svelte";
+  import { SPLASH_ID, handOffSplash } from "./lib/components/Splash.svelte";
   import Skeleton from "./lib/components/Skeleton.svelte";
   import { clearWakeSkeletonHint, idleStage } from "./lib/runtime/idleShedder";
   import { createAdaptiveTimer } from "./lib/runtime/adaptiveTimer";
@@ -241,9 +242,10 @@
   import "./lib/diff/conflictSession";
   import { flushPendingWrites } from "./lib/async/deferredWrite";
   import { isSettingsSectionId, type SettingsSectionId } from "./lib/ui/settingsSections";
+  import { parsePopoutQuery } from "./lib/windowing/popout";
 
   const isPopoutMode =
-    typeof window !== "undefined" && /[?&]popout=(diff|terminal)\b/.test(window.location.search);
+    typeof window !== "undefined" && parsePopoutQuery(window.location.search) !== null;
 
   let isRebaseModalOpen = $state(false);
   let isCloneModalOpen = $state(false);
@@ -296,6 +298,7 @@
     window.dispatchEvent(new CustomEvent("waylode:open-settings", { detail: { section } }));
   }
   $effect(() => {
+    if (isPopoutMode) return;
     if (isRebaseModalOpen) rebaseMounted = true;
     if (isCloneModalOpen) cloneMounted = true;
     if (isSettingsModalOpen) settingsMounted = true;
@@ -350,6 +353,7 @@
   let tasksMounted = $state(false);
   // A surface turned off in Settings → Features cannot stay the one on screen.
   $effect(() => {
+    if (isPopoutMode) return;
     const surface = $interfaceStore.globalSurface;
     if (surface !== "repository" && surfaceDisabled(surface, $featureStore.disabled)) {
       interfaceStore.setGlobalSurface("repository");
@@ -363,6 +367,7 @@
   // read and written under untrack: the effect re-runs on the surface and the
   // idle stage only, never on a flag it just wrote.
   $effect(() => {
+    if (isPopoutMode) return;
     const open = $interfaceStore.globalSurface === "tasks";
     const shedNow = shouldShedInactiveSurfaces;
     return untrack(() => {
@@ -381,6 +386,7 @@
     });
   });
   $effect(() => {
+    if (isPopoutMode) return;
     const open = fleetOpen;
     const shedNow = shouldShedInactiveSurfaces;
     return untrack(() => {
@@ -399,6 +405,7 @@
     });
   });
   $effect(() => {
+    if (isPopoutMode) return;
     const open = $interfaceStore.globalSurface === "agents";
     const shedNow = shouldShedInactiveSurfaces;
     return untrack(() => {
@@ -699,6 +706,13 @@
 
   onMount(() => {
     applyPlatformClass();
+    // Detached diff/terminal popouts only host PopoutShell plus shared toasts
+    // and prompts. Skip main-window boot, idle shedding, exit-guard ownership,
+    // native menu sync, auto-fetch, and update checks.
+    if (isPopoutMode) {
+      handOffSplash(document.getElementById(SPLASH_ID), 0);
+      return;
+    }
     // HMR/unmount can tear the component down while the async subscription
     // chain is still awaiting; listeners tracked after dispose unlisten
     // immediately instead of leaking past the component.
@@ -1663,6 +1677,7 @@
 
   const trustRequired = $derived($repoStore.trustRequired);
   $effect(() => {
+    if (isPopoutMode) return;
     graphScheduler.sync({
       path: trustRequired ? null : $currentRepoPath,
       query: $filterStore.searchQuery,
@@ -1721,6 +1736,7 @@
 
   const currentBranch = $derived($repoStore.currentBranch);
   $effect(() => {
+    if (isPopoutMode) return;
     void syncWindowChrome(repoWindowTitle($currentRepoPath, currentBranch), conflictedCount);
   });
 
@@ -1735,6 +1751,7 @@
   // effect_update_depth_exceeded once any of those writes repoStore. Only a
   // genuine path change, or trust arriving for it, may switch.
   $effect(() => {
+    if (isPopoutMode) return;
     const path = $currentRepoPath;
     if (trustRequired) return;
     untrack(() => {
@@ -1744,6 +1761,7 @@
   });
 
   $effect(() => {
+    if (isPopoutMode) return;
     // Only a genuine repo switch closes the Rebase modal; a status poll or a
     // stats batch must not dismiss a modal the user is working in.
     void $currentRepoPath;
@@ -1863,12 +1881,8 @@
   {/if}
   </svelte:boundary>
 
-  <!-- Global Toast Notification Queue -->
-  <ToastContainer />
   <LazyMount load={loadInterruptedAgentsNotice} name="The interrupted-agents notice" />
-  {#if !isPopoutMode}
-    <LazyMount load={loadCrashReportDialog} name="The crash report dialog" />
-  {/if}
+  <LazyMount load={loadCrashReportDialog} name="The crash report dialog" />
   <NativeNotificationBridge />
   <SessionNotificationBridge />
   <MaviBridge />
@@ -2149,11 +2163,6 @@
     <LeaderHud />
     <Tooltip />
   </svelte:boundary>
-  <div data-waylode-protected="true" class="contents">
-    <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("prompt", error)}>
-      <PromptModal />
-    </svelte:boundary>
-  </div>
   <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("diagnostics", error)}>
     {#if diagnosticsMounted}
       <LazyMount load={loadDiagnosticsModal} name="Diagnostics" props={{ isOpen: isDiagnosticsOpen, onClose: () => (isDiagnosticsOpen = false), onReportIssue: () => openHelpPage("issues/new/choose") }} />
@@ -2163,4 +2172,12 @@
   {:else}
     <LazyView load={loadPopoutShell} name="Detached Window" />
   {/if}
+
+  <!-- Shared overlay UI mounted in both main and detached popout windows. -->
+  <ToastContainer />
+  <div data-waylode-protected="true" class="contents">
+    <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("prompt", error)}>
+      <PromptModal />
+    </svelte:boundary>
+  </div>
 </div>

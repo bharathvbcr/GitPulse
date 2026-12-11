@@ -573,3 +573,149 @@ describe("title-bar overflow", () => {
     expect(gate.indexOf("blockedWhilePrompting")).toBeLessThan(gate.indexOf("canDispatchMenuEvent("));
   });
 });
+
+describe("Popout window gating", () => {
+  const { script, template } = scriptAndTemplate(source);
+  const mainSource = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "main.ts"), "utf8");
+  const popoutCapabilities = JSON.parse(
+    readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), "..", "src-tauri", "capabilities", "popout.json"),
+      "utf8",
+    ),
+  ) as { permissions: string[] };
+
+  function extractBraceBlock(text: string, marker: string): string {
+    const start = text.indexOf(marker);
+    expect(start, `marker not found: ${marker}`).toBeGreaterThan(-1);
+    const open = text.indexOf("{", start);
+    expect(open, `opening brace not found for: ${marker}`).toBeGreaterThan(-1);
+    let depth = 0;
+    for (let i = open; i < text.length; i += 1) {
+      if (text[i] === "{") depth += 1;
+      else if (text[i] === "}") {
+        depth -= 1;
+        if (depth === 0) return text.slice(open, i + 1);
+      }
+    }
+    throw new Error(`unterminated block for: ${marker}`);
+  }
+
+  it("gates main-only boot listeners and navigation diagnostics in main.ts", () => {
+    expect(mainSource).toContain('import { parsePopoutQuery } from "./lib/windowing/popout"');
+    expect(mainSource).toContain("parsePopoutQuery(window.location.search)");
+
+    const navBlock = extractBraceBlock(mainSource, "if (!isPopoutMode)");
+    expect(navBlock).toContain("installNavigationDiagnostics(diagnostics)");
+
+    const bootListenersBlock = extractBraceBlock(mainSource, "if (isTauri() && !isPopoutMode)");
+    expect(bootListenersBlock).toContain("installBrowseRequests()");
+    expect(bootListenersBlock).toContain("installAgentKickoffRequests()");
+    expect(bootListenersBlock).toContain("installChildSpawnListener()");
+    expect(bootListenersBlock).toContain("registerBootListenersPromise(");
+  });
+
+  it("exits App.svelte onMount early in popout mode after dismissing #gp-boot", () => {
+    expect(script).toContain('import { parsePopoutQuery } from "./lib/windowing/popout"');
+    expect(script).toContain("parsePopoutQuery(window.location.search) !== null");
+
+    const mountStart = script.indexOf("onMount(() => {");
+    const mountBody = script.slice(mountStart);
+    const popoutBranchEnd = mountBody.indexOf("return;\n    }");
+    expect(popoutBranchEnd).toBeGreaterThan(-1);
+
+    const earlyBranch = mountBody.slice(0, popoutBranchEnd + "return;\n    }".length);
+    expect(earlyBranch).toContain("applyPlatformClass();");
+    expect(earlyBranch).toContain("if (isPopoutMode) {");
+    expect(earlyBranch).not.toContain("clearWakeSkeletonHint()");
+    expect(earlyBranch).toContain("handOffSplash(document.getElementById(SPLASH_ID), 0);");
+
+    const mainOnlyBoot = mountBody.slice(popoutBranchEnd);
+    for (const sideEffect of [
+      "warmLazyChunks()",
+      "startIdleShedder(",
+      "installBackgroundScope(",
+      'listen<void>("gitpulse-exit-requested"',
+      'invoke("cmd_set_exit_guard_ready")',
+      "createMenuSync(",
+      "runBootSequence(",
+      'invoke<WakePayload>("cmd_main_ready")',
+      "repoStore.startAutoFetch()",
+      "runBackgroundUpdateCheck()",
+    ]) {
+      expect(earlyBranch, `${sideEffect} must not run in popout onMount`).not.toContain(sideEffect);
+      expect(mainOnlyBoot, `${sideEffect} must remain in main onMount`).toContain(sideEffect);
+    }
+  });
+
+  it("disables repoStore workspace persistence in popout windows", () => {
+    const repoStoreSource = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), "lib", "stores", "repoStore.ts"),
+      "utf8",
+    );
+    expect(repoStoreSource).toContain('import { parsePopoutQuery } from "../windowing/popout"');
+    expect(repoStoreSource).toContain("createRepoStore({ persistWorkspace: !isPopoutWindow })");
+  });
+
+  it("guards main-only reactive effects on !isPopoutMode while keeping display preferences active", () => {
+    for (const marker of [
+      "graphScheduler.sync({",
+      "syncWindowChrome(repoWindowTitle(",
+      "harnessStore.activateRepository(path);",
+      "isRebaseModalOpen = false;",
+    ]) {
+      const idx = script.indexOf(marker);
+      expect(idx, `${marker} not found`).toBeGreaterThan(-1);
+      const effectStart = script.lastIndexOf("$effect(() => {", idx);
+      expect(effectStart).toBeGreaterThan(-1);
+      const header = script.slice(effectStart, idx);
+      expect(header, `effect containing ${marker} must guard on isPopoutMode`).toContain(
+        "if (isPopoutMode) return;",
+      );
+    }
+
+    for (const marker of [
+      "applyUiScale(scale",
+      "applyAccent($interfaceStore.accent, $themeStore)",
+      "applyReduceMotion($interfaceStore.reduceMotion)",
+      "applyTabWidth($interfaceStore.tabWidth)",
+    ]) {
+      const idx = script.indexOf(marker);
+      expect(idx, `${marker} not found`).toBeGreaterThan(-1);
+      const effectStart = script.lastIndexOf("$effect(() => {", idx);
+      expect(effectStart).toBeGreaterThan(-1);
+      const header = script.slice(effectStart, idx);
+      expect(header, `display preference ${marker} must stay active in popouts`).not.toContain(
+        "isPopoutMode",
+      );
+    }
+    expect(script).toContain("void installTransparencyPreference();");
+  });
+
+  it("mounts ToastContainer and PromptModal outside the !isPopoutMode template branch", () => {
+    const elsePopoutIdx = template.indexOf("<LazyView load={loadPopoutShell}");
+    expect(elsePopoutIdx).toBeGreaterThan(-1);
+    const popoutIfCloseIdx = template.indexOf("{/if}", elsePopoutIdx);
+    expect(popoutIfCloseIdx).toBeGreaterThan(elsePopoutIdx);
+
+    const sharedTail = template.slice(popoutIfCloseIdx);
+    expect(sharedTail).toContain("<ToastContainer />");
+    expect(sharedTail).toContain("<PromptModal />");
+  });
+
+  it("revokes main-only exit, hibernation, and menu permissions from popout.json", () => {
+    const forbidden = [
+      "allow-cmd-exit-app",
+      "allow-cmd-exit-request-answer",
+      "allow-cmd-set-exit-guard-ready",
+      "allow-cmd-main-hibernate",
+      "allow-cmd-main-ready",
+      "allow-cmd-webview-idle-hint",
+      "allow-cmd-set-menu-state",
+      "allow-cmd-set-recent-menu",
+      "allow-cmd-take-pending-open",
+    ];
+    for (const perm of forbidden) {
+      expect(popoutCapabilities.permissions).not.toContain(perm);
+    }
+  });
+});
