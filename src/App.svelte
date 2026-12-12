@@ -96,10 +96,9 @@
   import DropOverlay from "./lib/components/DropOverlay.svelte";
   import {
     dismissFirstRun,
+    initToolOnboarding,
     onboardingStore,
     openSetupWizard,
-    refreshToolConfig,
-    refreshToolsStatus,
   } from "./lib/tools/onboardingStore";
 
   const showFirstRunCard = onboardingStore.showFirstRunCard;
@@ -187,6 +186,7 @@
     createGraphFetchScheduler,
   } from "./lib/graph/graphFetchScheduler";
   import {
+    completeBootReadiness,
     runBootSequence,
     type NativeShellHandlers,
   } from "./lib/boot/bootSequence";
@@ -852,8 +852,7 @@
     const openToolsSetup = () => openSetupWizard("devmap", "explain");
     window.addEventListener("gitpulse:setup-tools", openToolsSetup);
     track(() => window.removeEventListener("gitpulse:setup-tools", openToolsSetup));
-    void refreshToolsStatus();
-    void refreshToolConfig();
+    void initToolOnboarding();
 
     let appBracketPrefix: "[" | "]" | null = null;
     let appBracketTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1463,9 +1462,11 @@
 
     // Signal main-window readiness only after every boot/event listener is
     // attached so Rust's emit_to("main", ...) replay never drops an event.
-    if (isTauri()) {
-      void Promise.allSettled([
-        bootPromise,
+    track(() => repoStore.cancelBackgroundHydration());
+    void completeBootReadiness({
+      isTauri: isTauri(),
+      bootPromise,
+      readyPromises: [
         waitForBootListeners(),
         exitListenReady,
         incidentsListenReady,
@@ -1474,21 +1475,13 @@
         ledgerListenReady,
         awakeOpenSettingsListenReady,
         tick(),
-      ])
-        .then(() => {
-          if (listeners.disposed) return;
-          return invoke<WakePayload>("cmd_main_ready");
-        })
-        .then(() => {
-          clearWakeSkeletonHint();
-        })
-        .catch((error) => {
-          clearWakeSkeletonHint();
-          diagnostics.warn("boot:main-ready", error);
-        });
-    } else {
-      clearWakeSkeletonHint();
-    }
+      ],
+      isDisposed: () => listeners.disposed,
+      signalMainReady: () => invoke<WakePayload>("cmd_main_ready"),
+      clearWakeSkeletonHint,
+      hydrateBackgroundTabs: () => repoStore.hydrateBackgroundTabs(),
+      onError: (step, error) => diagnostics.warn(`boot:${step}`, error),
+    });
 
     // GitHub Dependabot / code scanning at repository open. Detached from
     // boot the same way as the release check: a slow `gh api` must not delay

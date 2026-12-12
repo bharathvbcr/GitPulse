@@ -116,9 +116,11 @@ export const onboardingStore = {
   }),
 };
 
-export async function refreshToolsStatus(): Promise<ToolsStatus | null> {
+async function readToolsStatus(invalidateCache: boolean): Promise<ToolsStatus | null> {
   try {
-    await refreshToolCapability();
+    if (invalidateCache) {
+      await refreshToolCapability();
+    }
     const next = await getExternalToolsStatus();
     status.set(next);
     loadError.set(null);
@@ -129,18 +131,42 @@ export async function refreshToolsStatus(): Promise<ToolsStatus | null> {
   }
 }
 
+export async function refreshToolsStatus(): Promise<ToolsStatus | null> {
+  return readToolsStatus(true);
+}
+
 let toolsStatusFirstRead: Promise<ToolsStatus | null> | null = null;
 
 /**
  * The tools status for a surface that only needs it to exist: one read for
- * every caller, attempted once. A failed read is not retried from here (its
- * error is in `loadError`); `refreshToolsStatus` is what asks again.
+ * every caller, attempted once without invalidating a valid capability cache.
+ * A failed read is not retried from here (its error is in `loadError`);
+ * `refreshToolsStatus` is what invalidates and asks again.
  */
 export function ensureToolsStatus(): Promise<ToolsStatus | null> {
   const known = get(status);
   if (known) return Promise.resolve(known);
-  toolsStatusFirstRead ??= refreshToolsStatus();
+  toolsStatusFirstRead ??= readToolsStatus(false);
   return toolsStatusFirstRead;
+}
+
+/** True when startup should probe external tools for the first-run card. */
+export function onboardingNeedsToolProbe(view: ToolConfigView | null): boolean {
+  if (!view) return false;
+  if (view.config.onboarding.dismissed) return false;
+  if (view.config.onboarding.completed_at) return false;
+  return true;
+}
+
+/**
+ * Cold-start tool onboarding check: reads saved tool config first and only
+ * probes external tool status when onboarding is neither dismissed nor
+ * completed.
+ */
+export async function initToolOnboarding(): Promise<ToolsStatus | null> {
+  const view = await refreshToolConfig();
+  if (!onboardingNeedsToolProbe(view)) return null;
+  return ensureToolsStatus();
 }
 
 /** Test seam: forget the once-only first read. */

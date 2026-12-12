@@ -251,7 +251,8 @@ describe("a family learned after the first open", () => {
     expect(atFirstRead!.paths).toEqual([wt("a"), OTHER, MAIN]);
     expect(atFirstRead!.families[0]).toBeTruthy();
     expect(atFirstRead!.families[0]).toBe(atFirstRead!.families[2]);
-    expect(reads[0]).toBe(MAIN);
+    expect(reads).toEqual([MAIN]);
+    await store.hydrateBackgroundTabs();
     expect(new Set(reads)).toEqual(new Set([MAIN, wt("a"), OTHER]));
     expect(get(store).openTabs.find((t) => t.isActive)?.path).toBe(MAIN);
   });

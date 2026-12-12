@@ -97,3 +97,45 @@ export async function runBootSequence(
     );
   });
 }
+
+export interface BootReadinessDeps {
+  isTauri: boolean;
+  bootPromise: Promise<unknown>;
+  readyPromises: readonly Promise<unknown>[];
+  isDisposed(): boolean;
+  signalMainReady(): Promise<unknown>;
+  clearWakeSkeletonHint(): void;
+  hydrateBackgroundTabs(): Promise<void>;
+  onError(step: "main-ready" | "background-hydrate", err: unknown): void;
+}
+
+/**
+ * Coordinates the handoff from boot listeners and foreground workspace restore
+ * to native main-window readiness and post-boot background tab hydration.
+ *
+ * Extracted from App.svelte so boot tests can exercise the real
+ * readiness-to-hydration ordering, disposal guard, and error reporting.
+ */
+export async function completeBootReadiness(deps: BootReadinessDeps): Promise<void> {
+  if (deps.isTauri) {
+    await Promise.allSettled([deps.bootPromise, ...deps.readyPromises]);
+    if (!deps.isDisposed()) {
+      try {
+        await deps.signalMainReady();
+      } catch (error) {
+        deps.onError("main-ready", error);
+      } finally {
+        deps.clearWakeSkeletonHint();
+      }
+    }
+  } else {
+    deps.clearWakeSkeletonHint();
+    await Promise.allSettled([deps.bootPromise]);
+  }
+  if (deps.isDisposed()) return;
+  try {
+    await deps.hydrateBackgroundTabs();
+  } catch (error) {
+    deps.onError("background-hydrate", error);
+  }
+}
