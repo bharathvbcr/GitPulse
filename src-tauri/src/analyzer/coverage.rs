@@ -243,6 +243,7 @@ pub struct CoverageTotals {
 }
 
 impl CoverageTotals {
+    #[cfg(test)]
     fn from_counts(found: usize, hit: usize) -> Self {
         Self::from_all_counts(found, hit, 0, 0, 0, 0)
     }
@@ -276,6 +277,7 @@ impl CoverageTotals {
         }
     }
 
+    #[cfg(test)]
     fn from_map(lines: &BTreeMap<usize, u64>) -> Self {
         Self::from_map_and_counters(lines, FileMetricCounters::default())
     }
@@ -9590,6 +9592,17 @@ mod mapping_tests {
 
     #[test]
     fn parse_lcov_extracts_authoritative_and_fallback_branch_function_counters() {
+        let repo = git_repo();
+        write(
+            repo.path(),
+            "src/authoritative.ts",
+            "export const a = 1;\nexport const b = 2;\n",
+        );
+        write(
+            repo.path(),
+            "src/fallback.ts",
+            "export const a = 1;\nexport const b = 2;\n",
+        );
         // Record 1: authoritative BRF/BRH and FNF/FNH take precedence over raw BRDA/FNDA
         // (matches scripts/check-coverage-floor.mjs).
         // Record 2: no summary tags — falls back to BRDA and FN/FNDA.
@@ -9621,8 +9634,7 @@ BRDA:2,0,1,-
 BRDA:2,0,2,0
 end_of_record
 ";
-        let parsed =
-            parse_lcov_with_counters(lcov, Path::new("/repo"), &mut EntryBudget::new(1024));
+        let parsed = parse_lcov_with_counters(lcov, repo.path(), &mut EntryBudget::new(1024));
         let auth = parsed.counters.get("src/authoritative.ts").expect("auth");
         assert_eq!(auth.branches_found, 4);
         assert_eq!(auth.branches_hit, 3);
@@ -9638,6 +9650,8 @@ end_of_record
 
     #[test]
     fn parse_cobertura_extracts_branch_conditions_and_methods() {
+        let repo = git_repo();
+        write(repo.path(), "src/service.py", "def init():\n    pass\n");
         let xml = r#"<?xml version="1.0" ?>
 <coverage version="7.6">
   <packages>
@@ -9662,8 +9676,7 @@ end_of_record
     </package>
   </packages>
 </coverage>"#;
-        let parsed =
-            parse_cobertura_with_counters(xml, Path::new("/repo"), &mut EntryBudget::new(1024));
+        let parsed = parse_cobertura_with_counters(xml, repo.path(), &mut EntryBudget::new(1024));
         let c = parsed.counters.get("src/service.py").expect("service.py");
         assert_eq!(c.branches_found, 4);
         assert_eq!(c.branches_hit, 1);
@@ -9673,6 +9686,12 @@ end_of_record
 
     #[test]
     fn parse_istanbul_extracts_branch_and_function_maps() {
+        let repo = git_repo();
+        write(
+            repo.path(),
+            "src/app.ts",
+            "export const ok = 1;\nexport const miss = 2;\n",
+        );
         let json = r#"{
           "src/app.ts": {
             "path": "src/app.ts",
@@ -9685,12 +9704,9 @@ end_of_record
           }
         }"#;
         let value: serde_json::Value = serde_json::from_str(json).unwrap();
-        let parsed = parse_istanbul_value_with_counters(
-            &value,
-            Path::new("/repo"),
-            &mut EntryBudget::new(1024),
-        )
-        .expect("istanbul");
+        let parsed =
+            parse_istanbul_value_with_counters(&value, repo.path(), &mut EntryBudget::new(1024))
+                .expect("istanbul");
         let c = parsed.counters.get("src/app.ts").expect("app.ts");
         assert_eq!(c.branches_found, 3);
         assert_eq!(c.branches_hit, 2);
@@ -9700,6 +9716,8 @@ end_of_record
 
     #[test]
     fn parse_jacoco_extracts_sourcefile_branch_and_method_counters_without_package_leak() {
+        let repo = git_repo();
+        write(repo.path(), "com/example/Calc.java", "class Calc {}\n");
         let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <report name="demo">
   <package name="com/example">
@@ -9714,8 +9732,7 @@ end_of_record
   </package>
   <counter type="BRANCH" missed="500" covered="0"/>
 </report>"#;
-        let parsed =
-            parse_jacoco_with_counters(xml, Path::new("/repo"), &mut EntryBudget::new(1024));
+        let parsed = parse_jacoco_with_counters(xml, repo.path(), &mut EntryBudget::new(1024));
         let c = parsed
             .counters
             .get("com/example/Calc.java")
