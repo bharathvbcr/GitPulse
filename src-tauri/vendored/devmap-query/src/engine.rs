@@ -13,6 +13,7 @@ use crate::model::*;
 // The engine's helpers, by area. Each item keeps the path it had when it was
 // defined in this file: public ones are re-exported below, and private ones are
 // `pub(super)` there and imported here, so `engine::` names are unchanged.
+mod access;
 mod budget;
 mod dependencies;
 mod gaps;
@@ -23,6 +24,8 @@ pub(crate) mod traversal;
 mod verdict;
 mod workspace;
 
+use self::access::build_access_response;
+pub use self::access::MAX_ACCESS_EDGES;
 use self::budget::{
     affected_test_tokens, atomic_budget_take, blast_layer_tokens, budget_page_size,
     edges_per_direction, explore_budget, explore_definition_tokens, record_test_hit,
@@ -763,6 +766,236 @@ impl<'a> StoreQueryEngine<'a> {
 
     pub fn impact(&self, req: Request<String>) -> anyhow::Result<Response<ResolvedEdge>> {
         self.impact_at_rung(req, None)
+    }
+
+    /// Bi-directional symbol access query (`targets`, `accessors`, `both`) from
+    /// a single generation snapshot.
+    ///
+    /// - `targets`: outgoing `EdgeKind::References` edges from a function or symbol.
+    /// - `accessors`: incoming `EdgeKind::References` edges reaching a symbol.
+    /// - `both`: both halves answered from one [`GenerationEdges`] snapshot, with
+    ///   `token_budget` split evenly between halves and any `walk_incomplete`
+    ///   reason propagated to both.
+    ///
+    /// Every returned `Response<ResolvedEdge>` enforces `shown + hidden == total`,
+    /// attaches pre-filter [`AccessAccounting`] (keeping `unrecorded` strictly
+    /// distinct from `read`), and sets `walk_incomplete` when a cap, coverage gap,
+    /// or failed parse makes the answer partial.
+    pub fn accesses(&self, req: AccessQuery) -> anyhow::Result<AccessResult> {
+        self.exit(|| self.accesses_inner(req))
+    }
+
+    fn accesses_inner(&self, req: AccessQuery) -> anyhow::Result<AccessResult> {
+        let min_confidence = devmap_store::checked_min_confidence(req.min_confidence)?;
+        let target_label = req.target.clone();
+        let direction = req.direction;
+
+        let make_unavailable = |reason: String| {
+            let unavail = || {
+                unavailable_response(ResolutionAvailability::Unavailable {
+                    reason: reason.clone(),
+                })
+            };
+            AccessResult {
+                target: target_label.clone(),
+                direction,
+                targets: matches!(direction, AccessDirection::Targets | AccessDirection::Both)
+                    .then(unavail),
+                accessors: matches!(
+                    direction,
+                    AccessDirection::Accessors | AccessDirection::Both
+                )
+                .then(unavail),
+            }
+        };
+
+        let Some((_generation, index)) = self.generation_edges_with_id()? else {
+            return Ok(make_unavailable(
+                "no persisted generation is available".to_string(),
+            ));
+        };
+
+        let target = req.target.trim();
+        let outbound_starts =
+            indexed_traversal_starts(&index, target, false, min_confidence, &self.cancel)?;
+        let inbound_starts =
+            indexed_traversal_starts(&index, target, true, min_confidence, &self.cancel)?;
+        let named: BTreeSet<(String, String)> = outbound_starts
+            .iter()
+            .chain(inbound_starts.iter())
+            .cloned()
+            .collect();
+
+        let pure_scoped_symbol = matches!(
+            crate::query_match::classify(target),
+            crate::query_match::StartQuery::Qualified { .. }
+        ) && !named.iter().any(|(sym, file)| {
+            crate::query_match::qualified_file_or_module_matches(target, sym, file)
+        });
+        if pure_scoped_symbol
+            || matches!(
+                crate::query_match::classify(target),
+                crate::query_match::StartQuery::Symbol(_)
+            )
+        {
+            traversal::refuse_ambiguous(target, &named.iter().cloned().collect::<Vec<_>>())?;
+        }
+
+        if named.is_empty() {
+            return Ok(make_unavailable(format!("{} is not indexed", req.target)));
+        }
+
+        self.cancel.check()?;
+        let call_blind = self.call_blind_starts(named.iter().map(|(_, file)| file.as_str()))?;
+
+        let (targets_budget, accessors_budget) = match direction {
+            AccessDirection::Targets => (req.token_budget, 0),
+            AccessDirection::Accessors => (0, req.token_budget),
+            AccessDirection::Both => {
+                let half = req.token_budget / 2;
+                (half, req.token_budget.saturating_sub(half))
+            }
+        };
+
+        let want_targets = matches!(direction, AccessDirection::Targets | AccessDirection::Both);
+        let want_accessors = matches!(
+            direction,
+            AccessDirection::Accessors | AccessDirection::Both
+        );
+
+        let mut targets_resp = if want_targets {
+            let mut ids: Vec<u32> = Vec::new();
+            let mut cap_truncated = false;
+            let sources: BTreeSet<&(String, String)> = outbound_starts.iter().collect();
+            'outer_out: for (symbol, file) in sources {
+                for id in index.from_source_symbol(symbol) {
+                    if index.kind(*id) == EdgeKind::References
+                        && index.source_file(*id) == file
+                        && index.admits(*id, min_confidence)
+                        && index.confidence(*id) >= min_confidence
+                    {
+                        if ids.len() >= MAX_ACCESS_EDGES {
+                            cap_truncated = true;
+                            break 'outer_out;
+                        }
+                        ids.push(*id);
+                    }
+                }
+            }
+            ids.sort_unstable();
+            ids.dedup();
+            let mut edges = Vec::with_capacity(ids.len());
+            for (checked, id) in ids.into_iter().enumerate() {
+                self.cancel.check_every(checked)?;
+                edges.push(stored_edge_to_resolved(index.stored_edge(id))?);
+            }
+            let mut resp = build_access_response(
+                edges,
+                req.modes.as_deref(),
+                req.min_rung,
+                targets_budget,
+                cap_truncated,
+            );
+            let coverage_gap = devmap_analyze::combine_reasons(
+                self.radius_corpus_gap(
+                    index.generation(),
+                    index.analysis(),
+                    &named,
+                    RadiusSide::Callees,
+                    analysis_status_gap(index.analysis()),
+                )?,
+                self.radius_attribution_gap(
+                    index.generation(),
+                    index.analysis(),
+                    &named,
+                    RadiusSide::Callees,
+                )?,
+            );
+            resp.walk_incomplete = devmap_analyze::combine_reasons(
+                devmap_analyze::combine_reasons(resp.walk_incomplete.take(), coverage_gap),
+                call_blind.reason(),
+            );
+            self.note_failed_parses(&mut resp)?;
+            Some(resp)
+        } else {
+            None
+        };
+
+        let mut accessors_resp = if want_accessors {
+            let mut ids: Vec<u32> = Vec::new();
+            let mut cap_truncated = false;
+            let targets_set: BTreeSet<&(String, String)> = inbound_starts.iter().collect();
+            'outer_in: for (symbol, file) in targets_set {
+                for id in index.into_target_symbol(symbol) {
+                    if index.kind(*id) == EdgeKind::References
+                        && index.target_file(*id) == file
+                        && index.admits(*id, min_confidence)
+                        && index.confidence(*id) >= min_confidence
+                    {
+                        if ids.len() >= MAX_ACCESS_EDGES {
+                            cap_truncated = true;
+                            break 'outer_in;
+                        }
+                        ids.push(*id);
+                    }
+                }
+            }
+            ids.sort_unstable();
+            ids.dedup();
+            let mut edges = Vec::with_capacity(ids.len());
+            for (checked, id) in ids.into_iter().enumerate() {
+                self.cancel.check_every(checked)?;
+                edges.push(stored_edge_to_resolved(index.stored_edge(id))?);
+            }
+            let mut resp = build_access_response(
+                edges,
+                req.modes.as_deref(),
+                req.min_rung,
+                accessors_budget,
+                cap_truncated,
+            );
+            let coverage_gap = devmap_analyze::combine_reasons(
+                self.radius_corpus_gap(
+                    index.generation(),
+                    index.analysis(),
+                    &named,
+                    RadiusSide::Callers,
+                    analysis_status_gap(index.analysis()),
+                )?,
+                self.radius_attribution_gap(
+                    index.generation(),
+                    index.analysis(),
+                    &named,
+                    RadiusSide::Callers,
+                )?,
+            );
+            resp.walk_incomplete = devmap_analyze::combine_reasons(
+                devmap_analyze::combine_reasons(resp.walk_incomplete.take(), coverage_gap),
+                call_blind.reason(),
+            );
+            self.note_failed_parses(&mut resp)?;
+            Some(resp)
+        } else {
+            None
+        };
+
+        // For `both`, propagate any `walk_incomplete` reason across halves so
+        // neither half can read as complete when the shared snapshot was partial.
+        if let (Some(t), Some(a)) = (targets_resp.as_mut(), accessors_resp.as_mut()) {
+            let combined = devmap_analyze::combine_reasons(
+                t.walk_incomplete.clone(),
+                a.walk_incomplete.clone(),
+            );
+            t.walk_incomplete = combined.clone();
+            a.walk_incomplete = combined;
+        }
+
+        Ok(AccessResult {
+            target: target_label,
+            direction,
+            targets: targets_resp,
+            accessors: accessors_resp,
+        })
     }
 
     /// [`Self::impact`], narrowed to a named rung. See
@@ -3898,6 +4131,7 @@ impl<'a> StoreQueryEngine<'a> {
                 unresolved_namesakes: None,
                 note: None,
                 scope: None,
+                access_accounting: None,
             };
 
             // `Skipped` is here for the same reason `Failed` is, and the reason is
@@ -4557,6 +4791,7 @@ fn stored_edge_to_resolved(edge: StoredEdge) -> anyhow::Result<ResolvedEdge> {
         resolution: None,
         evidence: Some(evidence),
         details: None,
+        access_mode: None,
     })
 }
 

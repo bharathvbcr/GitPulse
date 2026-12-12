@@ -36,6 +36,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "devmap_impact",
     "devmap_trace",
     "devmap_neighbors",
+    "devmap_access",
     "devmap_dead_symbols",
     "devmap_clones",
     "devmap_preview",
@@ -119,6 +120,28 @@ tool_args! {
         budget: Option<u32> = budget_spec(),
         depth: Option<usize> = depth_spec(),
         min_confidence: Option<f32> = confidence_spec(),
+    }
+}
+
+tool_args! {
+    pub(super) struct AccessArgs {
+        repo_path: String = repo_spec(),
+        target: String = path_spec("Symbol or file whose accesses to inspect"),
+        direction: Option<String> = Spec::Enum {
+            desc: "Query direction: targets (outbound), accessors (inbound), or both (default: both)",
+            values: &["targets", "accessors", "both"],
+        },
+        modes: Option<Vec<String>> = Spec::StrArray {
+            desc: "Optional access-mode filter (read, write, read_write, unrecorded); omitted returns all modes with pre-filter accounting",
+            min_items: 1,
+            max_items: 4,
+            item_min: 1,
+            item_max: 16,
+            unit: Unit::Chars,
+        },
+        budget: Option<u32> = budget_spec(),
+        min_confidence: Option<f32> = confidence_spec(),
+        min_rung: Option<String> = min_rung_spec(),
     }
 }
 
@@ -249,7 +272,8 @@ fn envelope_schema(item: Value) -> Value {
             "truncated": { "type": "boolean" },
             "walk_incomplete": { "type": "string" },
             "rungs": { "type": "object" },
-            "scope": { "type": "object" }
+            "scope": { "type": "object" },
+            "access_accounting": { "type": "object" }
         },
         "required": ["source_freshness", "available", "items", "total", "shown", "truncated"]
     })
@@ -263,7 +287,8 @@ fn edge_schema() -> Value {
             "target_file": { "type": "string" },
             "source_symbol": { "type": "string" },
             "target_symbol": { "type": "string" },
-            "confidence": { "type": "number" }
+            "confidence": { "type": "number" },
+            "access_mode": { "type": "string" }
         },
         "required": ["source_file", "target_file", "source_symbol", "target_symbol", "confidence"]
     })
@@ -305,6 +330,18 @@ fn neighbors_output_schema() -> Value {
         },
         "required": ["target", "callers", "callees"]
     }))
+}
+
+fn access_output_schema() -> Value {
+    composite_schema(
+        json!({
+            "target": { "type": "string" },
+            "direction": { "type": "string", "enum": ["targets", "accessors", "both"] },
+            "targets": envelope_schema(edge_schema()),
+            "accessors": envelope_schema(edge_schema())
+        }),
+        &["target", "direction"],
+    )
 }
 
 fn status_output_schema() -> Value {
@@ -563,6 +600,14 @@ pub fn tool_definitions() -> Vec<Value> {
             neighbors_output_schema(),
         ),
         tool(
+            "devmap_access",
+            "DevMap symbol access",
+            "Bi-directional symbol access query (`targets`, `accessors`, `both`) with optional access-mode filtering (`read`, `write`, `read_write`, `unrecorded`) and explicit pre-filter access accounting.",
+            AccessArgs::properties(),
+            &AccessArgs::required(),
+            access_output_schema(),
+        ),
+        tool(
             "devmap_dead_symbols",
             "DevMap dead symbols",
             "Unreferenced symbols. Unavailable is reported; an empty list never means the check did not run.",
@@ -693,6 +738,19 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
                     None,
                     bounds(a.depth, a.min_confidence)
                 )
+            )))
+        }
+        "devmap_access" => {
+            let a: AccessArgs = parse(name, arguments)?;
+            Ok(json!(crate::codeintel::accesses(
+                &a.repo_path,
+                &a.target,
+                a.direction.as_deref(),
+                a.modes.as_deref(),
+                a.budget,
+                a.min_rung.as_deref(),
+                bounds(None, a.min_confidence),
+                None,
             )))
         }
         "devmap_dead_symbols" => {
@@ -917,7 +975,7 @@ mod tests {
             .map(|t| t["name"].as_str().unwrap())
             .collect();
         assert_eq!(advertised, TOOL_NAMES);
-        assert_eq!(TOOL_NAMES.len(), 12);
+        assert_eq!(TOOL_NAMES.len(), 13);
     }
 
     /// A two-hop chain behind one indexed generation: `probe_caller` calls

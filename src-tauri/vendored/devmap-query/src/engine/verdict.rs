@@ -85,3 +85,14 @@ impl StoreVerdict for crate::model::PreviewReport {
         self.broken_callers.stamp(verdict);
     }
 }
+
+impl StoreVerdict for crate::model::AccessResult {
+    fn stamp(&mut self, verdict: &SourceFreshness) {
+        if let Some(targets) = &mut self.targets {
+            targets.stamp(verdict);
+        }
+        if let Some(accessors) = &mut self.accessors {
+            accessors.stamp(verdict);
+        }
+    }
+}

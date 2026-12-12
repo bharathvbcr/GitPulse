@@ -1,3 +1,4 @@
+use super::access::{build_access_response, MAX_ACCESS_EDGES};
 use super::dependencies::{
     dependency_note, dependency_order, shadowed_symbol_count, DependencyFacts, InboundTarget,
 };
@@ -7,9 +8,12 @@ use super::{
     empty_result_gap, file_edge_coverage_gap, reached_by, search_coverage_gap,
     traversed_resolution_edges, unavailable_response, QueryEngine, RadiusSide, MAX_TRAVERSAL_DEPTH,
 };
-use crate::model::{Request, ResolutionAvailability, Response, SymbolHit};
+use crate::model::{
+    AccessDirection, AccessQuery, AccessResult, Request, ResolutionAvailability, Response,
+    SymbolHit,
+};
 use devmap_analyze::traversal::{traverse_graph_indexed, AdjacencyIndex, TraversalOptions};
-use devmap_extract::model::{Extraction, ParseOutcome};
+use devmap_extract::model::{EdgeKind, Extraction, ParseOutcome};
 use devmap_resolve::model::{ResolutionResult, ResolvedEdge};
 use std::collections::BTreeSet;
 
@@ -53,6 +57,7 @@ impl<'a> QueryEngine<'a> {
                 unresolved_namesakes: None,
                 note: None,
                 scope: None,
+                access_accounting: None,
             };
         }
         let q_lower = req.query.to_lowercase();
@@ -467,5 +472,139 @@ impl<'a> QueryEngine<'a> {
             devmap_analyze::combine_reasons(self.coverage_gap.clone(), radius),
         );
         response
+    }
+
+    /// In-memory bi-directional symbol access query sharing the same
+    /// accounting, mode-filtering, ordering, and budgeting logic as
+    /// [`crate::StoreQueryEngine::accesses`].
+    pub fn accesses(&self, req: AccessQuery) -> AccessResult {
+        let target = req.target.trim();
+        let direction = req.direction;
+
+        let outbound_starts: BTreeSet<(String, String)> =
+            super::traversal_starts(&self.resolution.edges, target, false)
+                .into_iter()
+                .collect();
+        let inbound_starts: BTreeSet<(String, String)> =
+            super::traversal_starts(&self.resolution.edges, target, true)
+                .into_iter()
+                .collect();
+        let named: BTreeSet<(String, String)> = outbound_starts
+            .iter()
+            .chain(inbound_starts.iter())
+            .cloned()
+            .collect();
+
+        if named.is_empty() {
+            let reason = format!("{} is not indexed", req.target);
+            let unavail = || {
+                unavailable_response(ResolutionAvailability::Unavailable {
+                    reason: reason.clone(),
+                })
+            };
+            return AccessResult {
+                target: req.target,
+                direction,
+                targets: matches!(direction, AccessDirection::Targets | AccessDirection::Both)
+                    .then(unavail),
+                accessors: matches!(
+                    direction,
+                    AccessDirection::Accessors | AccessDirection::Both
+                )
+                .then(unavail),
+            };
+        }
+
+        let (targets_budget, accessors_budget) = match direction {
+            AccessDirection::Targets => (req.token_budget, 0),
+            AccessDirection::Accessors => (0, req.token_budget),
+            AccessDirection::Both => {
+                let half = req.token_budget / 2;
+                (half, req.token_budget.saturating_sub(half))
+            }
+        };
+
+        let targets_resp = matches!(direction, AccessDirection::Targets | AccessDirection::Both)
+            .then(|| {
+                let mut edges = Vec::new();
+                let mut cap_truncated = false;
+                for edge in &self.resolution.edges {
+                    if edge.edge_kind == EdgeKind::References
+                        && edge.confidence.0 >= req.min_confidence
+                        && outbound_starts
+                            .contains(&(edge.source_symbol.clone(), edge.source_file.clone()))
+                    {
+                        if edges.len() >= MAX_ACCESS_EDGES {
+                            cap_truncated = true;
+                            break;
+                        }
+                        edges.push(edge.clone());
+                    }
+                }
+                let mut resp = build_access_response(
+                    edges,
+                    req.modes.as_deref(),
+                    req.min_rung,
+                    targets_budget,
+                    cap_truncated,
+                );
+                resp.walk_incomplete = devmap_analyze::combine_reasons(
+                    resp.walk_incomplete.take(),
+                    self.coverage_gap.clone(),
+                );
+                resp
+            });
+
+        let accessors_resp = matches!(
+            direction,
+            AccessDirection::Accessors | AccessDirection::Both
+        )
+        .then(|| {
+            let mut edges = Vec::new();
+            let mut cap_truncated = false;
+            for edge in &self.resolution.edges {
+                if edge.edge_kind == EdgeKind::References
+                    && edge.confidence.0 >= req.min_confidence
+                    && inbound_starts
+                        .contains(&(edge.target_symbol.clone(), edge.target_file.clone()))
+                {
+                    if edges.len() >= MAX_ACCESS_EDGES {
+                        cap_truncated = true;
+                        break;
+                    }
+                    edges.push(edge.clone());
+                }
+            }
+            let mut resp = build_access_response(
+                edges,
+                req.modes.as_deref(),
+                req.min_rung,
+                accessors_budget,
+                cap_truncated,
+            );
+            resp.walk_incomplete = devmap_analyze::combine_reasons(
+                resp.walk_incomplete.take(),
+                self.coverage_gap.clone(),
+            );
+            resp
+        });
+
+        let mut targets_resp = targets_resp;
+        let mut accessors_resp = accessors_resp;
+        if let (Some(t), Some(a)) = (targets_resp.as_mut(), accessors_resp.as_mut()) {
+            let combined = devmap_analyze::combine_reasons(
+                t.walk_incomplete.clone(),
+                a.walk_incomplete.clone(),
+            );
+            t.walk_incomplete = combined.clone();
+            a.walk_incomplete = combined;
+        }
+
+        AccessResult {
+            target: req.target,
+            direction,
+            targets: targets_resp,
+            accessors: accessors_resp,
+        }
     }
 }

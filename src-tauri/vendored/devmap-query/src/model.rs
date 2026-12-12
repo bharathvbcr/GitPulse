@@ -1,3 +1,4 @@
+pub use devmap_resolve::model::AccessMode;
 use devmap_resolve::model::ResolvedEdge;
 use serde::{Deserialize, Serialize};
 
@@ -6,6 +7,7 @@ pub struct Budget;
 impl Budget {
     pub const SEARCH: u32 = 2000;
     pub const DEPS: u32 = 2000;
+    pub const ACCESS: u32 = 2000;
     pub const DEAD: u32 = 2000;
     pub const MANIFEST: u32 = 2000;
     /// `explore` is four answers in one — ranked definitions with their source,
@@ -305,6 +307,131 @@ pub struct Response<T> {
     /// know, and answers unscoped without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<crate::scope::ScopeReport>,
+    /// Access-mode accounting for symbol access queries (`access`).
+    ///
+    /// Reports total `read`, `write`, `read_write`, and `unrecorded` counts
+    /// before mode filtering and budget trimming, plus omitted-site and
+    /// cap-truncation flags. Strictly separates `unrecorded` from `read` so
+    /// legacy generations or unextracted sites never masquerade as verified
+    /// reads. `None` on non-access queries and omitted from the wire form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_accounting: Option<AccessAccounting>,
+}
+
+/// Direction of a bi-directional symbol access query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessDirection {
+    /// Outgoing accesses from a function or symbol to the state targets it reads/writes.
+    Targets,
+    /// Incoming readers, writers, and mutators accessing a target symbol.
+    Accessors,
+    /// Both halves answered from a single generation snapshot.
+    Both,
+}
+
+impl AccessDirection {
+    /// Every direction in canonical order.
+    pub const ALL: [AccessDirection; 3] = [
+        AccessDirection::Targets,
+        AccessDirection::Accessors,
+        AccessDirection::Both,
+    ];
+
+    /// Canonical wire label (`targets`, `accessors`, `both`).
+    pub fn label(self) -> &'static str {
+        match self {
+            AccessDirection::Targets => "targets",
+            AccessDirection::Accessors => "accessors",
+            AccessDirection::Both => "both",
+        }
+    }
+
+    /// Parse a canonical direction label (case-insensitive, trimmed).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "targets" => Some(AccessDirection::Targets),
+            "accessors" => Some(AccessDirection::Accessors),
+            "both" => Some(AccessDirection::Both),
+            _ => None,
+        }
+    }
+}
+
+/// Accounting for symbol access sites returned by an access query.
+///
+/// Counts `read`, `write`, `read_write`, and `unrecorded` over the full
+/// matched population *before* mode filtering and token-budget trimming, so a
+/// caller filtering for `write,read_write` still learns how many `unrecorded`
+/// sites exist for that symbol.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AccessAccounting {
+    /// Total `read` access sites matched before mode filtering and budget trimming.
+    pub read: usize,
+    /// Total `write` access sites matched before mode filtering and budget trimming.
+    pub write: usize,
+    /// Total `read_write` access sites matched before mode filtering and budget trimming.
+    pub read_write: usize,
+    /// Total `unrecorded` access sites matched before mode filtering and budget trimming.
+    /// Kept strictly distinct from `read`.
+    pub unrecorded: usize,
+    /// Sites excluded by an explicit `modes` filter.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub filtered_out: usize,
+    /// Sites omitted because they did not fit the caller's token budget.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub sites_omitted: usize,
+    /// True when an internal scan cap cut collection before all access sites
+    /// were examined.
+    pub truncated: bool,
+}
+
+impl AccessAccounting {
+    /// Record one access edge's mode into the pre-filter totals.
+    pub fn record(&mut self, mode: AccessMode) {
+        match mode {
+            AccessMode::Read => self.read += 1,
+            AccessMode::Write => self.write += 1,
+            AccessMode::ReadWrite => self.read_write += 1,
+            AccessMode::Unrecorded => self.unrecorded += 1,
+        }
+    }
+
+    /// Total access sites across all four modes before mode filtering.
+    pub fn total_sites(&self) -> usize {
+        self.read + self.write + self.read_write + self.unrecorded
+    }
+}
+
+/// Request parameters for [`crate::StoreQueryEngine::accesses`] and
+/// [`crate::QueryEngine::accesses`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccessQuery {
+    pub target: String,
+    pub direction: AccessDirection,
+    /// Optional filter restricting returned items to these access modes.
+    /// `None` or empty means no mode filter (all modes returned).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modes: Option<Vec<AccessMode>>,
+    pub token_budget: u32,
+    pub min_confidence: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_rung: Option<crate::rung::Rung>,
+}
+
+/// Answer to a bi-directional symbol access query.
+///
+/// Populates `targets` when `direction` is `targets` or `both`, and `accessors`
+/// when `direction` is `accessors` or `both`. Both halves come from one
+/// generation snapshot when `direction` is `both`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccessResult {
+    pub target: String,
+    pub direction: AccessDirection,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub targets: Option<Response<ResolvedEdge>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accessors: Option<Response<ResolvedEdge>>,
 }
 
 /// The unresolved call sites that name an `impact` target. See

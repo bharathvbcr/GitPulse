@@ -553,6 +553,52 @@ impl Resolution {
     }
 }
 
+/// How a symbol access edge interacts with its target symbol.
+///
+/// Kept strictly separate from [`EdgeKind`] so adding access-mode metadata never
+/// introduces breaking edge kinds or overloads `TaintFlow`. Legacy generations
+/// or unextracted sites that carry no recorded mode MUST be represented as
+/// [`AccessMode::Unrecorded`], never coerced to [`AccessMode::Read`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessMode {
+    Read,
+    Write,
+    ReadWrite,
+    Unrecorded,
+}
+
+impl AccessMode {
+    /// Every access mode in canonical order.
+    pub const ALL: [AccessMode; 4] = [
+        AccessMode::Read,
+        AccessMode::Write,
+        AccessMode::ReadWrite,
+        AccessMode::Unrecorded,
+    ];
+
+    /// Canonical wire label (`read`, `write`, `read_write`, `unrecorded`).
+    pub fn label(self) -> &'static str {
+        match self {
+            AccessMode::Read => "read",
+            AccessMode::Write => "write",
+            AccessMode::ReadWrite => "read_write",
+            AccessMode::Unrecorded => "unrecorded",
+        }
+    }
+
+    /// Parse a canonical access-mode label (case-insensitive, trimmed).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "read" => Some(AccessMode::Read),
+            "write" => Some(AccessMode::Write),
+            "read_write" => Some(AccessMode::ReadWrite),
+            "unrecorded" => Some(AccessMode::Unrecorded),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResolvedEdge {
     pub source_file: String,
@@ -580,6 +626,10 @@ pub struct ResolvedEdge {
     #[serde(default)]
     pub evidence: Option<Evidence>,
     pub details: Option<String>,
+    /// Additive symbol access mode (`read`, `write`, `read_write`, `unrecorded`).
+    /// Omitted on wire when `None` so existing consumers see unchanged output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_mode: Option<AccessMode>,
 }
 
 impl ResolvedEdge {
@@ -617,6 +667,7 @@ impl ResolvedEdge {
             }),
             resolution: Some(resolution),
             details,
+            access_mode: None,
         }
     }
 }

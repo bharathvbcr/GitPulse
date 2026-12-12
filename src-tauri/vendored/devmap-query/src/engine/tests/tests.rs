@@ -144,6 +144,7 @@ fn path_edge(source: &str, target: &str, confidence: f32) -> ResolvedEdge {
         resolution: None,
         details: None,
         evidence: None,
+        access_mode: None,
     }
 }
 

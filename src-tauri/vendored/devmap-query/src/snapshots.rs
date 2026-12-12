@@ -148,6 +148,7 @@ pub fn semantic_snapshots(
         unresolved_namesakes: None,
         note: None,
         scope: None,
+        access_accounting: None,
     }
 }
 

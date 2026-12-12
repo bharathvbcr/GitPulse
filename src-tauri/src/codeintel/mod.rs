@@ -7,8 +7,9 @@
 use crate::engine::git_cli::validate_repo_git_safe;
 use crate::ipc_error::CommandError;
 use devmap_query::{
-    Cancel, NameQueryFilter, Request, ResolutionAvailability, Response, Rung, RungHistogram,
-    ScopeReport, SourceFreshness, StoreQueryEngine,
+    AccessAccounting, AccessDirection, AccessMode, AccessQuery, Cancel, NameQueryFilter, Request,
+    ResolutionAvailability, Response, Rung, RungHistogram, ScopeReport, SourceFreshness,
+    StoreQueryEngine,
 };
 use devmap_resolve::model::ResolvedEdge;
 use devmap_store::{Store, CURRENT_SCHEMA_VERSION};
@@ -139,6 +140,46 @@ pub struct CodeintelEdge {
     pub source_symbol: String,
     pub target_symbol: String,
     pub confidence: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_mode: Option<AccessMode>,
+}
+
+/// Bi-directional symbol access query response carrying explicit pre-filter
+/// access accounting (`read`, `write`, `read_write`, `unrecorded`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodeintelAccessResult {
+    pub available: bool,
+    pub reason: Option<String>,
+    pub target: String,
+    pub direction: AccessDirection,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub targets: Option<CodeintelResponse<CodeintelEdge>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accessors: Option<CodeintelResponse<CodeintelEdge>>,
+}
+
+impl CodeintelAccessResult {
+    pub fn unavailable(
+        target: impl Into<String>,
+        direction: AccessDirection,
+        reason: impl Into<String>,
+    ) -> Self {
+        let reason = reason.into();
+        let make_side = || CodeintelResponse::unavailable(reason.clone());
+        Self {
+            available: false,
+            reason: Some(reason.clone()),
+            target: target.into(),
+            direction,
+            targets: matches!(direction, AccessDirection::Targets | AccessDirection::Both)
+                .then(make_side),
+            accessors: matches!(
+                direction,
+                AccessDirection::Accessors | AccessDirection::Both
+            )
+            .then(make_side),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -196,6 +237,10 @@ pub struct CodeintelResponse<T> {
     /// the scoped and whole corpus sizes. Absent when nothing was narrowed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<ScopeReport>,
+    /// Pre-filter access-mode accounting (`read`, `write`, `read_write`,
+    /// `unrecorded`) populated on symbol-access queries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_accounting: Option<AccessAccounting>,
 }
 
 impl<T> CodeintelResponse<T> {
@@ -218,6 +263,7 @@ impl<T> CodeintelResponse<T> {
             overlay_note: None,
             rungs: None,
             scope: None,
+            access_accounting: None,
         }
     }
 
@@ -234,6 +280,7 @@ impl<T> CodeintelResponse<T> {
             overlay_note: None,
             rungs: None,
             scope: None,
+            access_accounting: None,
         }
     }
 }
@@ -545,6 +592,7 @@ fn from_engine<S, T>(response: Response<S>, map: impl Fn(S) -> T) -> CodeintelRe
         rungs,
         source_freshness,
         scope,
+        access_accounting,
         ..
     } = response;
     let mut out = match resolution {
@@ -562,6 +610,7 @@ fn from_engine<S, T>(response: Response<S>, map: impl Fn(S) -> T) -> CodeintelRe
     out.rungs = rungs.map(CodeintelRungHistogram::from);
     out.source_freshness = source_freshness;
     out.scope = scope;
+    out.access_accounting = access_accounting;
     out
 }
 
@@ -584,6 +633,7 @@ fn map_edge(edge: ResolvedEdge) -> CodeintelEdge {
         source_symbol: edge.source_symbol,
         target_symbol: edge.target_symbol,
         confidence: edge.confidence.0,
+        access_mode: edge.access_mode,
     }
 }
 
@@ -1932,6 +1982,114 @@ pub fn dependencies_at_rung(
         },
         |engine, req, rung| engine.dependencies_at_rung(req, rung),
     )
+}
+
+/// Bi-directional symbol access query (`targets`, `accessors`, or `both`)
+/// with optional access-mode filtering (`read`, `write`, `read_write`,
+/// `unrecorded`) and explicit pre-filter access accounting.
+#[allow(clippy::too_many_arguments)]
+pub fn accesses(
+    repo_path: &str,
+    target: &str,
+    direction: Option<&str>,
+    modes: Option<&[String]>,
+    token_budget: Option<u32>,
+    min_rung: Option<&str>,
+    bounds: WalkBounds,
+    cancel: Option<Cancel>,
+) -> CodeintelAccessResult {
+    let parsed_direction = match direction.map(str::trim).filter(|s| !s.is_empty()) {
+        None => AccessDirection::Both,
+        Some(raw) => match AccessDirection::parse(raw) {
+            Some(dir) => dir,
+            None => {
+                return CodeintelAccessResult::unavailable(
+                    target,
+                    AccessDirection::Both,
+                    format!("direction must be one of targets|accessors|both, got {raw:?}"),
+                )
+            }
+        },
+    };
+    if let Err(e) = require_argument("target", target) {
+        return CodeintelAccessResult::unavailable(target, parsed_direction, e);
+    }
+    let parsed_modes = match modes {
+        None | Some([]) => None,
+        Some(list) => {
+            let mut out = Vec::with_capacity(list.len());
+            for raw in list {
+                match AccessMode::parse(raw) {
+                    Some(m) => out.push(m),
+                    None => {
+                        return CodeintelAccessResult::unavailable(
+                            target,
+                            parsed_direction,
+                            format!(
+                                "mode must be one of read|write|read_write|unrecorded, got {raw:?}"
+                            ),
+                        );
+                    }
+                }
+            }
+            Some(out)
+        }
+    };
+    let rung = match parse_min_rung(min_rung) {
+        Ok(r) => r,
+        Err(e) => return CodeintelAccessResult::unavailable(target, parsed_direction, e),
+    };
+    let (min_confidence, _) = match bounds.resolve() {
+        Ok(b) => b,
+        Err(e) => return CodeintelAccessResult::unavailable(target, parsed_direction, e),
+    };
+    let (store, stacked) = match open_repo_map_with_stacked(repo_path) {
+        Ok(pair) => pair,
+        Err(e) => {
+            return CodeintelAccessResult::unavailable(target, parsed_direction, e.into_message())
+        }
+    };
+    let mut engine = StoreQueryEngine::new(&store).with_stacked(stacked.as_ref());
+    if let Some(cancel) = cancel {
+        engine = engine.with_cancel(cancel);
+    }
+    let query = AccessQuery {
+        target: target.to_string(),
+        direction: parsed_direction,
+        modes: parsed_modes,
+        token_budget: token_budget.unwrap_or(DEFAULT_CODEINTEL_BUDGET),
+        min_confidence,
+        min_rung: rung,
+    };
+    match engine.accesses(query) {
+        Ok(res) => {
+            let targets = res.targets.map(|r| from_engine(r, map_edge));
+            let accessors = res.accessors.map(|r| from_engine(r, map_edge));
+            let available = targets.as_ref().is_none_or(|r| r.available)
+                && accessors.as_ref().is_none_or(|r| r.available);
+            let reason = if available {
+                None
+            } else {
+                targets
+                    .as_ref()
+                    .and_then(|r| r.reason.clone())
+                    .or_else(|| accessors.as_ref().and_then(|r| r.reason.clone()))
+            };
+            CodeintelAccessResult {
+                available,
+                reason,
+                target: res.target,
+                direction: res.direction,
+                targets,
+                accessors,
+            }
+        }
+        Err(e) => CodeintelAccessResult::unavailable(
+            target,
+            parsed_direction,
+            format!("Access lookup failed: {e}"),
+        ),
+    }
 }
 
 /// The arguments one rung-narrowed edge query shares: what is asked, of which

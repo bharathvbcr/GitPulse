@@ -1,4 +1,65 @@
 {
+  "devmap_access": {
+    "additionalProperties": false,
+    "properties": {
+      "budget": {
+        "description": "Maximum tokens of results",
+        "maximum": 200000,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "direction": {
+        "description": "Query direction: targets (outbound), accessors (inbound), or both (default: both)",
+        "enum": [
+          "targets",
+          "accessors",
+          "both"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
+      "min_confidence": {
+        "description": "Minimum edge confidence in [0,1] (default 0.0)",
+        "maximum": 1,
+        "minimum": 0,
+        "type": "number"
+      },
+      "min_rung": {
+        "description": "Optional minimum resolution rung (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "modes": {
+        "description": "Optional access-mode filter (read, write, read_write, unrecorded); omitted returns all modes with pre-filter accounting (each item at most 16 characters)",
+        "items": {
+          "maxLength": 16,
+          "minLength": 1,
+          "type": "string"
+        },
+        "maxItems": 4,
+        "minItems": 1,
+        "type": "array"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "target": {
+        "description": "Symbol or file whose accesses to inspect (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "target"
+    ],
+    "type": "object"
+  },
   "devmap_affected_tests": {
     "additionalProperties": false,
     "properties": {
@@ -16,8 +77,8 @@
       },
       "min_confidence": {
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1.0,
-        "minimum": 0.0,
+        "maximum": 1,
+        "minimum": 0,
         "type": "number"
       },
       "repo_path": {
@@ -64,8 +125,8 @@
       },
       "min_confidence": {
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1.0,
-        "minimum": 0.0,
+        "maximum": 1,
+        "minimum": 0,
         "type": "number"
       },
       "paths": {
@@ -149,8 +210,8 @@
       },
       "min_confidence": {
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1.0,
-        "minimum": 0.0,
+        "maximum": 1,
+        "minimum": 0,
         "type": "number"
       },
       "min_rung": {
@@ -231,8 +292,8 @@
       },
       "min_confidence": {
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1.0,
-        "minimum": 0.0,
+        "maximum": 1,
+        "minimum": 0,
         "type": "number"
       },
       "path": {
@@ -286,8 +347,8 @@
       },
       "min_confidence": {
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1.0,
-        "minimum": 0.0,
+        "maximum": 1,
+        "minimum": 0,
         "type": "number"
       },
       "min_rung": {
@@ -332,8 +393,8 @@
       },
       "min_confidence": {
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1.0,
-        "minimum": 0.0,
+        "maximum": 1,
+        "minimum": 0,
         "type": "number"
       },
       "repo_path": {
@@ -505,8 +566,8 @@
       },
       "min_confidence": {
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1.0,
-        "minimum": 0.0,
+        "maximum": 1,
+        "minimum": 0,
         "type": "number"
       },
       "min_rung": {
@@ -2569,7 +2630,7 @@
       },
       "cursor": {
         "description": "Where to continue. Oldest first (the default): return events with an id greater than this; 0 (the default) starts at the beginning of history. With order \"desc\": return events with an id less than this; omit it to start at the newest event.",
-        "maximum": 9223372036854775807,
+        "maximum": 9223372036854776000,
         "minimum": 0,
         "type": "integer"
       },
