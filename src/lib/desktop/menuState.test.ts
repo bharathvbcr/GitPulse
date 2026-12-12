@@ -162,6 +162,9 @@ describe("native menu projection", () => {
     ]));
     expect(statusShortcuts(state).some((item) => item.id === "copy-branch")).toBe(true);
     expect(model({ ...loaded(), stashFailed: true }).status.stashes).toBeNull();
+    const paged = model({ ...loaded(), stashEntries: parked.stashEntries, stashTotalCount: 615, stashTruncated: true });
+    expect(paged.status.stashes).toBe(615);
+    expect(paged.trayDetails).toContain("615 listed stashes");
   });
   it("routes compact status keys without mutating Git", () => {
     const snapshot = model({ ...loaded(), statuses: [{ path: "a", is_staged: true, is_conflicted: false,

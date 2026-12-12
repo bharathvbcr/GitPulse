@@ -74,7 +74,7 @@ fn a_remote_with_a_slash_in_its_name_owns_its_branches() {
         .expect("remote decoration");
     assert_eq!(decoration.remote.as_deref(), Some("team/fork"));
 
-    let listed = remotes::list(path(dir.path())).expect("remotes");
+    let listed = remotes::list(path(dir.path()), None, None).expect("remotes");
     let count = |name: &str| {
         listed
             .remotes

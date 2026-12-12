@@ -4333,7 +4333,7 @@ mod tests {
                 GitReader::list_branches(&path).expect("branches");
                 GitReader::list_tags(&path).expect("tags");
                 GitReader::branch_stats(&path).expect("stats");
-                crate::engine::stash::list(&path).expect("stash");
+                crate::engine::stash::list(&path, None, None).expect("stash");
                 crate::engine::repo_op::detect(&root).expect("operation");
                 GitReader::head_id(&path).expect("head");
                 GitReader::default_branch_name(&path).expect("default branch");
@@ -6649,7 +6649,7 @@ mod tests {
                 GitReader::list_branches(path).expect("branches");
                 GitReader::list_tags(path).expect("tags");
                 GitReader::branch_stats(path).expect("stats");
-                crate::engine::stash::list(path).expect("stash");
+                crate::engine::stash::list(path, None, None).expect("stash");
                 GitReader::head_id(path).expect("head");
                 poll(state, path);
             }

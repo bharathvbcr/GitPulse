@@ -1246,7 +1246,7 @@ mod tests {
             for _ in 0..3 {
                 crate::engine::GitReader::list_branches(path).unwrap();
                 crate::engine::GitReader::list_tags(path).unwrap();
-                crate::engine::stash::list(path).unwrap();
+                crate::engine::stash::list(path, None, None).unwrap();
                 crate::graph::refs::list_ref_decorations(path, crate::graph::RefScope::Named)
                     .unwrap();
                 crate::graph::refs::list_ref_decorations(path, crate::graph::RefScope::All)

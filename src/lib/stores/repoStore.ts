@@ -42,7 +42,14 @@ import { autoInit } from "../codeintel/autoInit";
 import { liveIndex } from "../codeintel/liveIndex";
 import { familyFromCommonDir } from "../repos/repoFamily";
 import { noteActiveCheckout } from "../repos/stackState";
-import { type StashAction, type StashEntry, type StashSaveOptions } from "../repos/stash";
+import {
+  isStaleStackError,
+  parseStashList,
+  stashEntryKey,
+  type StashAction,
+  type StashEntry,
+  type StashSaveOptions,
+} from "../repos/stash";
 import type { MergeMode } from "../branches/mergeSelection";
 import {
   parseGitPreflight,
@@ -946,34 +953,103 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         (path) => invokeFn("cmd_reset", { repoPath: path, mode, target }),
         { target: repository },
       ),
-    listRemotes: async (): Promise<{ remotes: RemoteInfo[]; truncated: boolean }> => {
+    loadMoreStashes: async (): Promise<{ ok: boolean; error?: string; cause?: unknown }> => {
       const session = activeSession();
-      if (!session) return { remotes: [], truncated: false };
-      const raw = await invokeFn<unknown>("cmd_list_remotes", { repoPath: session.path });
+      if (!session) return { ok: true as const };
+      const id = session.id;
+      const generation = session.generation;
+      const path = session.path;
+      const offset = session.stashEntries.length;
+      try {
+        const raw = await invokeFn<unknown>("cmd_stash_list", { repoPath: path, offset });
+        const parsed = parseStashList(raw);
+        applyToSession(id, generation, (current) => {
+          const seen = new Set(current.stashEntries.map(stashEntryKey));
+          const merged = [...current.stashEntries];
+          for (const entry of parsed.entries) {
+            const key = stashEntryKey(entry);
+            if (!seen.has(key)) {
+              seen.add(key);
+              merged.push(entry);
+            }
+          }
+          return {
+            stashEntries: merged,
+            stashTotalCount: Math.max(parsed.total_count, merged.length),
+            stashTruncated: parsed.truncated,
+            stashFailed: false,
+          };
+        });
+        return { ok: true as const };
+      } catch (cause) {
+        if (isStaleStackError(cause)) {
+          try {
+            const freshRaw = await invokeFn<unknown>("cmd_stash_list", { repoPath: path });
+            const fresh = parseStashList(freshRaw);
+            applyToSession(id, generation, {
+              stashEntries: fresh.entries,
+              stashTotalCount: fresh.total_count,
+              stashTruncated: fresh.truncated,
+              stashFailed: false,
+            });
+          } catch {
+            // Preserve the original stale error for the caller.
+          }
+        }
+        return { ok: false as const, error: formatErrorRaw(cause), cause };
+      }
+    },
+    listRemotes: async (options?: {
+      offset?: number;
+      limit?: number;
+    }): Promise<{ remotes: RemoteInfo[]; truncated: boolean; total_count: number }> => {
+      const session = activeSession();
+      if (!session) return { remotes: [], truncated: false, total_count: 0 };
+      const args: { repoPath: string; offset?: number; limit?: number } = {
+        repoPath: session.path,
+      };
+      if (options?.offset !== undefined) args.offset = options.offset;
+      if (options?.limit !== undefined) args.limit = options.limit;
+      const raw = await invokeFn<unknown>("cmd_list_remotes", args);
       const parsed = parseRemoteList(raw);
       if (parsed.failed) {
         throw new Error("The remote list was not readable.");
       }
-      return { remotes: parsed.remotes, truncated: parsed.truncated };
+      return {
+        remotes: parsed.remotes,
+        truncated: parsed.truncated,
+        total_count: parsed.total_count,
+      };
     },
     remoteChange: async (change: RemoteChange) =>
       runMutating(`remote-${change.kind}`, change.name, (path) =>
         invokeFn("cmd_remote_change", { repoPath: path, change }),
       ),
-    listSubmodules: async (): Promise<{
+    listSubmodules: async (options?: {
+      offset?: number;
+      limit?: number;
+    }): Promise<{
       submodules: SubmoduleInfo[];
       truncated: boolean;
+      total_count: number;
     }> => {
       const session = activeSession();
-      if (!session) return { submodules: [], truncated: false };
-      const raw = await invokeFn<unknown>("cmd_list_submodules", {
+      if (!session) return { submodules: [], truncated: false, total_count: 0 };
+      const args: { repoPath: string; offset?: number; limit?: number } = {
         repoPath: session.path,
-      });
+      };
+      if (options?.offset !== undefined) args.offset = options.offset;
+      if (options?.limit !== undefined) args.limit = options.limit;
+      const raw = await invokeFn<unknown>("cmd_list_submodules", args);
       const parsed = parseSubmoduleList(raw);
       if (parsed.failed) {
         throw new Error("The submodule list was not readable.");
       }
-      return { submodules: parsed.submodules, truncated: parsed.truncated };
+      return {
+        submodules: parsed.submodules,
+        truncated: parsed.truncated,
+        total_count: parsed.total_count,
+      };
     },
     submoduleChange: async (change: SubmoduleChange) =>
       runMutating(

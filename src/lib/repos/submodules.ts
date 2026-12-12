@@ -36,6 +36,7 @@ export type SubmoduleChange =
 export interface SubmoduleList {
   submodules: SubmoduleInfo[];
   truncated: boolean;
+  total_count: number;
 }
 
 const SUBMODULE_STATES: ReadonlySet<string> = new Set([
@@ -48,26 +49,33 @@ const SUBMODULE_STATES: ReadonlySet<string> = new Set([
 /**
  * Unwraps a `cmd_list_submodules` payload.
  *
- * A bare array or a missing `truncated` flag is a failed read, not "no
- * submodules". Folding those into an empty list is how a truncated
+ * A bare array or a missing `truncated` / `total_count` field is a failed read,
+ * not "no submodules". Folding those into an empty list is how a truncated
  * `.gitmodules` comes to look like a repository with nothing embedded.
  */
 export function parseSubmoduleList(value: unknown): {
   submodules: SubmoduleInfo[];
   truncated: boolean;
+  total_count: number;
   failed: boolean;
 } {
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
-    return { submodules: [], truncated: false, failed: true };
+    return { submodules: [], truncated: false, total_count: 0, failed: true };
   }
-  const rec = value as { submodules?: unknown; truncated?: unknown };
-  if (!Array.isArray(rec.submodules) || typeof rec.truncated !== "boolean") {
-    return { submodules: [], truncated: false, failed: true };
+  const rec = value as { submodules?: unknown; truncated?: unknown; total_count?: unknown };
+  if (
+    !Array.isArray(rec.submodules) ||
+    typeof rec.truncated !== "boolean" ||
+    typeof rec.total_count !== "number" ||
+    !Number.isSafeInteger(rec.total_count) ||
+    rec.total_count < rec.submodules.length
+  ) {
+    return { submodules: [], truncated: false, total_count: 0, failed: true };
   }
   const submodules: SubmoduleInfo[] = [];
   for (const item of rec.submodules) {
     if (!item || typeof item !== "object" || Array.isArray(item)) {
-      return { submodules: [], truncated: false, failed: true };
+      return { submodules: [], truncated: false, total_count: 0, failed: true };
     }
     const s = item as {
       name?: unknown;
@@ -85,7 +93,7 @@ export function parseSubmoduleList(value: unknown): {
       typeof s.state !== "string" ||
       !SUBMODULE_STATES.has(s.state)
     ) {
-      return { submodules: [], truncated: false, failed: true };
+      return { submodules: [], truncated: false, total_count: 0, failed: true };
     }
     submodules.push({
       name: s.name,
@@ -97,7 +105,7 @@ export function parseSubmoduleList(value: unknown): {
       orphaned: s.orphaned,
     });
   }
-  return { submodules, truncated: rec.truncated, failed: false };
+  return { submodules, truncated: rec.truncated, total_count: rec.total_count, failed: false };
 }
 
 /** Short state word for a badge. */
@@ -201,20 +209,27 @@ export function submoduleChangeConsequence(change: SubmoduleChange): string {
  * Leads with what is broken. A repository with no submodules says so plainly
  * rather than rendering an empty list with no explanation.
  */
-export function describeSubmodules(subs: readonly SubmoduleInfo[]): string {
-  if (subs.length === 0) return "This repository has no submodules.";
+export function describeSubmodules(
+  subs: readonly SubmoduleInfo[],
+  totalCount = subs.length,
+): string {
+  const total = Math.max(totalCount, subs.length);
+  if (total === 0) return "This repository has no submodules.";
   const needing = subs.filter(needsAttention);
   if (needing.length === 0) {
-    return subs.length === 1
+    if (total > subs.length) {
+      return `${total} submodules (${subs.length} loaded, all up to date).`;
+    }
+    return total === 1
       ? "1 submodule, up to date."
-      : `${subs.length} submodules, all up to date.`;
+      : `${total} submodules, all up to date.`;
   }
   const uninitialized = needing.filter((s) => s.state === "Uninitialized").length;
   if (uninitialized === needing.length) {
-    return `${uninitialized} of ${subs.length} submodule${subs.length === 1 ? "" : "s"} not initialized.`;
+    return `${uninitialized} of ${total} submodule${total === 1 ? "" : "s"} not initialized.`;
   }
   const verb = needing.length === 1 ? "needs" : "need";
-  return `${needing.length} of ${subs.length} submodule${subs.length === 1 ? "" : "s"} ${verb} attention.`;
+  return `${needing.length} of ${total} submodule${total === 1 ? "" : "s"} ${verb} attention.`;
 }
 
 /**

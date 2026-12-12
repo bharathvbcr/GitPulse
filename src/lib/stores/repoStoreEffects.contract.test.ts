@@ -89,7 +89,7 @@ describe("file tree array identity", () => {
         case "cmd_list_branches": return [] as never;
         case "cmd_get_status": return statuses as never;
         case "cmd_list_tags": return { tags: [], truncated: false } as never;
-        case "cmd_stash_list": return { entries: [], truncated: false } as never;
+        case "cmd_stash_list": return { entries: [], total_count: 0, truncated: false } as never;
         case "cmd_repo_operation": return null as never;
         case "cmd_watch_repo": return String(args?.repoPath) as never;
         case "cmd_unwatch_repo": case "cmd_note_tab_activated": case "cmd_set_recent_menu": return undefined as never;

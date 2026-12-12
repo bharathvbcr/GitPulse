@@ -11,6 +11,7 @@ interface RepoFacts {
   currentPath: string | null;
   currentBranch: string | null;
   stashEntries: unknown[];
+  stashTotalCount: number;
   stashTruncated: boolean;
   stashFailed: boolean;
   fetchedAt: number | null;
@@ -18,7 +19,7 @@ interface RepoFacts {
 const { repo, plane } = await vi.hoisted(async () => {
   const { writable } = await import("svelte/store");
   const facts: RepoFacts = {
-    currentPath: "/r/glance", currentBranch: "feat/cache", stashEntries: [], stashTruncated: false, stashFailed: false, fetchedAt: null,
+    currentPath: "/r/glance", currentBranch: "feat/cache", stashEntries: [], stashTotalCount: 0, stashTruncated: false, stashFailed: false, fetchedAt: null,
   };
   const probes: { probes: unknown[]; scanning: boolean; readAt: number | null } = { probes: [], scanning: false, readAt: null };
   return { repo: writable(facts), plane: writable(probes) };
@@ -44,7 +45,7 @@ function context(prs: GitHubContext["pull_requests"]): GitHubContext {
 }
 
 beforeEach(() => {
-  repo.update((s) => ({ ...s, currentPath: "/r/glance", currentBranch: "feat/cache", stashEntries: [], stashTruncated: false, stashFailed: false, fetchedAt: null }));
+  repo.update((s) => ({ ...s, currentPath: "/r/glance", currentBranch: "feat/cache", stashEntries: [], stashTotalCount: 0, stashTruncated: false, stashFailed: false, fetchedAt: null }));
   plane.set({ probes: [], scanning: false, readAt: null });
 });
 
@@ -66,10 +67,10 @@ describe("ViewBarGlance", () => {
   });
 
   it("shows the stash count with its sentence for screen readers, and the fetch age as a button that fetches", () => {
-    repo.update((s) => ({ ...s, stashEntries: [{}, {}], fetchedAt: Date.now() - 3 * 3_600_000 }));
+    repo.update((s) => ({ ...s, stashEntries: [{}, {}], stashTotalCount: 512, stashTruncated: true, fetchedAt: Date.now() - 3 * 3_600_000 }));
     const body = glance();
     expect(chip(body, "stash")).toMatch(/^<span/);
-    expect(body).toContain("2 stash entries");
+    expect(body).toContain("512 stash entries");
     expect(chip(body, "fetch")).toMatch(/^<button/);
     expect(chip(body, "fetch")).toContain('aria-label="Last fetched 3h ago. Fetch now"');
     expect(source).toContain("onclick={() => void repoStore.fetch()}");

@@ -104,7 +104,9 @@ fn lists_the_stash_stack_newest_first_with_branches_and_messages() {
     fs::write(dir.join("f.txt"), "second\n").unwrap();
     run_git(dir, &["stash", "push", "-u", "-m", "second WIP"]);
 
-    let entries = stash::list(&dir.to_string_lossy()).unwrap().entries;
+    let entries = stash::list(&dir.to_string_lossy(), None, None)
+        .unwrap()
+        .entries;
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[0].index, 0);
     assert_eq!(entries[0].message, "second WIP");
@@ -119,7 +121,7 @@ fn lists_the_stash_stack_newest_first_with_branches_and_messages() {
 fn an_empty_stack_lists_as_empty() {
     let repo = init_repo();
     commit(repo.path(), "f.txt", "a\n", "c1");
-    assert!(stash::list(&repo.path().to_string_lossy())
+    assert!(stash::list(&repo.path().to_string_lossy(), None, None)
         .unwrap()
         .entries
         .is_empty());
@@ -133,7 +135,9 @@ fn applying_a_stash_restores_the_changes_and_keeps_the_entry() {
     fs::write(dir.join("f.txt"), "stashed\n").unwrap();
     run_git(dir, &["stash", "push", "-u", "-m", "wip"]);
 
-    let entries = stash::list(&dir.to_string_lossy()).unwrap().entries;
+    let entries = stash::list(&dir.to_string_lossy(), None, None)
+        .unwrap()
+        .entries;
     let entry = &entries[0];
     stash::run_action_with(
         &dir.to_string_lossy(),
@@ -146,7 +150,10 @@ fn applying_a_stash_restores_the_changes_and_keeps_the_entry() {
 
     assert_eq!(fs::read_to_string(dir.join("f.txt")).unwrap(), "stashed\n");
     assert_eq!(
-        stash::list(&dir.to_string_lossy()).unwrap().entries.len(),
+        stash::list(&dir.to_string_lossy(), None, None)
+            .unwrap()
+            .entries
+            .len(),
         1,
         "apply must leave the entry on the stack"
     );
@@ -160,7 +167,10 @@ fn popping_a_stash_restores_the_changes_and_removes_the_entry() {
     fs::write(dir.join("f.txt"), "stashed\n").unwrap();
     run_git(dir, &["stash", "push", "-u", "-m", "wip"]);
 
-    let entry = stash::list(&dir.to_string_lossy()).unwrap().entries[0].clone();
+    let entry = stash::list(&dir.to_string_lossy(), None, None)
+        .unwrap()
+        .entries[0]
+        .clone();
     stash::run_action_with(
         &dir.to_string_lossy(),
         StashAction::Pop,
@@ -171,7 +181,7 @@ fn popping_a_stash_restores_the_changes_and_removes_the_entry() {
     .unwrap();
 
     assert_eq!(fs::read_to_string(dir.join("f.txt")).unwrap(), "stashed\n");
-    assert!(stash::list(&dir.to_string_lossy())
+    assert!(stash::list(&dir.to_string_lossy(), None, None)
         .unwrap()
         .entries
         .is_empty());
@@ -188,7 +198,10 @@ fn a_stale_index_is_refused_rather_than_dropping_the_wrong_entry() {
 
     fs::write(dir.join("f.txt"), "original\n").unwrap();
     run_git(dir, &["stash", "push", "-u", "-m", "the one the user saw"]);
-    let stale = stash::list(&dir.to_string_lossy()).unwrap().entries[0].clone();
+    let stale = stash::list(&dir.to_string_lossy(), None, None)
+        .unwrap()
+        .entries[0]
+        .clone();
     assert_eq!(stale.index, 0);
 
     // Something else pushes a stash: every index shifts by one.
@@ -210,7 +223,9 @@ fn a_stale_index_is_refused_rather_than_dropping_the_wrong_entry() {
     );
 
     // Both entries survive: nothing was destroyed.
-    let after = stash::list(&dir.to_string_lossy()).unwrap().entries;
+    let after = stash::list(&dir.to_string_lossy(), None, None)
+        .unwrap()
+        .entries;
     assert_eq!(after.len(), 2);
     assert!(after.iter().any(|e| e.oid == stale.oid));
 }
@@ -222,7 +237,10 @@ fn an_index_past_the_end_of_the_stack_is_refused() {
     commit(dir, "f.txt", "base\n", "base");
     fs::write(dir.join("f.txt"), "x\n").unwrap();
     run_git(dir, &["stash", "push", "-u", "-m", "only"]);
-    let entry = stash::list(&dir.to_string_lossy()).unwrap().entries[0].clone();
+    let entry = stash::list(&dir.to_string_lossy(), None, None)
+        .unwrap()
+        .entries[0]
+        .clone();
 
     let err = stash::run_action_with(
         &dir.to_string_lossy(),
@@ -238,7 +256,10 @@ fn an_index_past_the_end_of_the_stack_is_refused() {
         err = err.message()
     );
     assert_eq!(
-        stash::list(&dir.to_string_lossy()).unwrap().entries.len(),
+        stash::list(&dir.to_string_lossy(), None, None)
+            .unwrap()
+            .entries
+            .len(),
         1
     );
 }
@@ -250,7 +271,10 @@ fn a_refused_gate_leaves_the_stash_stack_untouched() {
     commit(dir, "f.txt", "base\n", "base");
     fs::write(dir.join("f.txt"), "x\n").unwrap();
     run_git(dir, &["stash", "push", "-u", "-m", "only"]);
-    let entry = stash::list(&dir.to_string_lossy()).unwrap().entries[0].clone();
+    let entry = stash::list(&dir.to_string_lossy(), None, None)
+        .unwrap()
+        .entries[0]
+        .clone();
 
     let err = stash::run_action_with(
         &dir.to_string_lossy(),
@@ -262,7 +286,10 @@ fn a_refused_gate_leaves_the_stash_stack_untouched() {
     .unwrap_err();
     assert_eq!(err, "blocked by policy");
     assert_eq!(
-        stash::list(&dir.to_string_lossy()).unwrap().entries.len(),
+        stash::list(&dir.to_string_lossy(), None, None)
+            .unwrap()
+            .entries
+            .len(),
         1
     );
 }
@@ -274,7 +301,10 @@ fn the_gate_sees_the_selector_for_destructive_verbs_and_the_oid_for_apply() {
     commit(dir, "f.txt", "base\n", "base");
     fs::write(dir.join("f.txt"), "x\n").unwrap();
     run_git(dir, &["stash", "push", "-u", "-m", "only"]);
-    let entry = stash::list(&dir.to_string_lossy()).unwrap().entries[0].clone();
+    let entry = stash::list(&dir.to_string_lossy(), None, None)
+        .unwrap()
+        .entries[0]
+        .clone();
 
     let (seen, _) = stash::run_action_with(
         &dir.to_string_lossy(),
@@ -304,7 +334,10 @@ fn showing_a_stash_renders_its_diff() {
     commit(dir, "f.txt", "base\n", "base");
     fs::write(dir.join("f.txt"), "changed\n").unwrap();
     run_git(dir, &["stash", "push", "-u", "-m", "wip"]);
-    let entry = stash::list(&dir.to_string_lossy()).unwrap().entries[0].clone();
+    let entry = stash::list(&dir.to_string_lossy(), None, None)
+        .unwrap()
+        .entries[0]
+        .clone();
 
     let diff = stash::show(&dir.to_string_lossy(), &entry.oid)
         .unwrap()
@@ -327,7 +360,8 @@ fn release_stash_listing_reports_when_older_entries_are_omitted() {
     let log = dir.join(".git/logs/refs/stash");
     let record = fs::read_to_string(&log).unwrap();
     fs::write(log, record.repeat(501)).unwrap();
-    let payload = serde_json::to_value(stash::list(&dir.to_string_lossy()).unwrap()).unwrap();
+    let payload =
+        serde_json::to_value(stash::list(&dir.to_string_lossy(), None, None).unwrap()).unwrap();
     assert_eq!(
         payload.get("truncated"),
         Some(&serde_json::Value::Bool(true)),
@@ -376,7 +410,7 @@ fn showing_a_stash_refuses_anything_that_is_not_an_object_id() {
 fn a_repository_with_no_remotes_lists_empty_rather_than_erroring() {
     let repo = init_repo();
     commit(repo.path(), "f.txt", "a\n", "c1");
-    assert!(remotes::list(&repo.path().to_string_lossy())
+    assert!(remotes::list(&repo.path().to_string_lossy(), None, None)
         .unwrap()
         .remotes
         .is_empty());
@@ -399,7 +433,7 @@ fn adds_lists_renames_and_removes_a_remote() {
     )
     .unwrap();
 
-    let listed = remotes::list(&path).unwrap();
+    let listed = remotes::list(&path, None, None).unwrap();
     assert!(!listed.truncated);
     assert_eq!(listed.remotes.len(), 1);
     assert_eq!(listed.remotes[0].name, "origin");
@@ -419,7 +453,10 @@ fn adds_lists_renames_and_removes_a_remote() {
         allow,
     )
     .unwrap();
-    assert_eq!(remotes::list(&path).unwrap().remotes[0].name, "upstream");
+    assert_eq!(
+        remotes::list(&path, None, None).unwrap().remotes[0].name,
+        "upstream"
+    );
 
     remotes::apply_with(
         &path,
@@ -429,7 +466,7 @@ fn adds_lists_renames_and_removes_a_remote() {
         allow,
     )
     .unwrap();
-    assert!(remotes::list(&path).unwrap().remotes.is_empty());
+    assert!(remotes::list(&path, None, None).unwrap().remotes.is_empty());
 }
 
 #[test]
@@ -455,7 +492,7 @@ fn a_separate_push_url_is_reported_alongside_the_fetch_url() {
     )
     .unwrap();
 
-    let listed = remotes::list(&path).unwrap();
+    let listed = remotes::list(&path, None, None).unwrap();
     assert_eq!(
         listed.remotes[0].fetch_url.as_deref(),
         Some("https://example.test/a.git")
@@ -493,7 +530,7 @@ fn adding_a_remote_that_already_exists_is_refused_by_name() {
     );
     // The original URL survives the refusal.
     assert_eq!(
-        remotes::list(&path).unwrap().remotes[0]
+        remotes::list(&path, None, None).unwrap().remotes[0]
             .fetch_url
             .as_deref(),
         Some("https://example.test/a.git")
@@ -546,7 +583,7 @@ fn a_hostile_remote_url_never_reaches_git() {
         );
     }
     assert!(!Path::new("/tmp/gitpulse-remote-pwn").exists());
-    assert!(remotes::list(&path).unwrap().remotes.is_empty());
+    assert!(remotes::list(&path, None, None).unwrap().remotes.is_empty());
 }
 
 #[test]
@@ -567,7 +604,7 @@ fn tracking_branch_counts_reflect_real_remote_refs() {
     );
 
     common::trust_repo(&target);
-    let listed = remotes::list(&target.to_string_lossy()).unwrap();
+    let listed = remotes::list(&target.to_string_lossy(), None, None).unwrap();
     assert_eq!(listed.remotes.len(), 1);
     assert_eq!(listed.remotes[0].name, "origin");
     assert!(
@@ -606,7 +643,7 @@ fn repo_with_submodule() -> (TempDir, TempDir) {
 fn a_repository_without_submodules_lists_empty() {
     let repo = init_repo();
     commit(repo.path(), "f.txt", "a\n", "c1");
-    assert!(submodules::list(&repo.path().to_string_lossy())
+    assert!(submodules::list(&repo.path().to_string_lossy(), None, None)
         .unwrap()
         .submodules
         .is_empty());
@@ -615,7 +652,7 @@ fn a_repository_without_submodules_lists_empty() {
 #[test]
 fn lists_a_submodule_with_its_configured_url_and_state() {
     let (main, lib) = repo_with_submodule();
-    let listed = submodules::list(&main.path().to_string_lossy()).unwrap();
+    let listed = submodules::list(&main.path().to_string_lossy(), None, None).unwrap();
     assert_eq!(listed.submodules.len(), 1);
     assert_eq!(listed.submodules[0].path, "vendor/lib");
     assert_eq!(listed.submodules[0].state, SubmoduleState::UpToDate);
@@ -645,7 +682,7 @@ fn a_fresh_clone_reports_its_submodule_as_uninitialized() {
     );
 
     common::trust_repo(&target);
-    let listed = submodules::list(&target.to_string_lossy()).unwrap();
+    let listed = submodules::list(&target.to_string_lossy(), None, None).unwrap();
     assert_eq!(listed.submodules.len(), 1);
     assert_eq!(listed.submodules[0].state, SubmoduleState::Uninitialized);
     assert!(listed.submodules[0].state.needs_attention());
@@ -686,7 +723,7 @@ fn detection_follows_a_submodule_across_initialization() {
     common::trust_repo(&target);
     let path = target.to_string_lossy().into_owned();
     assert_eq!(
-        submodules::list(&path).unwrap().submodules[0].state,
+        submodules::list(&path, None, None).unwrap().submodules[0].state,
         SubmoduleState::Uninitialized
     );
 
@@ -701,7 +738,7 @@ fn detection_follows_a_submodule_across_initialization() {
         ],
     );
 
-    let listed = submodules::list(&path).unwrap();
+    let listed = submodules::list(&path, None, None).unwrap();
     assert_eq!(listed.submodules[0].state, SubmoduleState::UpToDate);
     assert!(!listed.submodules[0].state.needs_attention());
     assert!(target.join("vendor/lib/l.txt").exists());
@@ -743,7 +780,7 @@ fn a_refused_submodule_transport_is_reported_rather_than_swallowed() {
     );
     // And the submodule is still honestly reported as uninitialized.
     assert_eq!(
-        submodules::list(&path).unwrap().submodules[0].state,
+        submodules::list(&path, None, None).unwrap().submodules[0].state,
         SubmoduleState::Uninitialized
     );
 }
@@ -754,7 +791,7 @@ fn a_submodule_checked_out_elsewhere_reports_as_moved() {
     let sub_dir = main.path().join("vendor/lib");
     commit(&sub_dir, "l.txt", "moved\n", "moved");
 
-    let listed = submodules::list(&main.path().to_string_lossy()).unwrap();
+    let listed = submodules::list(&main.path().to_string_lossy(), None, None).unwrap();
     assert_eq!(listed.submodules[0].state, SubmoduleState::CommitDiffers);
     assert!(listed.submodules[0].state.needs_attention());
 }

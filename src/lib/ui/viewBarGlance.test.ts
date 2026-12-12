@@ -68,13 +68,15 @@ describe("fetchGlance", () => {
 
 describe("stashGlance", () => {
   it("shows nothing for an empty stash or one whose read failed", () => {
-    expect(stashGlance({ entries: 0, truncated: false, failed: false })).toBeNull();
-    expect(stashGlance({ entries: 3, truncated: false, failed: true })).toBeNull();
+    expect(stashGlance({ entries: 0, totalCount: 0, truncated: false, failed: false })).toBeNull();
+    expect(stashGlance({ entries: 3, totalCount: 3, truncated: false, failed: true })).toBeNull();
   });
 
-  it("counts entries, and a capped list as a floor", () => {
-    expect(stashGlance({ entries: 1, truncated: false, failed: false })).toMatchObject({ text: "1", label: "1 stash entry" });
-    expect(stashGlance({ entries: 3, truncated: false, failed: false })?.label).toBe("3 stash entries");
+  it("renders exact totalCount when available and falls back to a floor when totalCount is absent", () => {
+    expect(stashGlance({ entries: 1, totalCount: 1, truncated: false, failed: false })).toMatchObject({ text: "1", label: "1 stash entry" });
+    expect(stashGlance({ entries: 3, totalCount: 3, truncated: false, failed: false })?.label).toBe("3 stash entries");
+    const exactPaged = stashGlance({ entries: 500, totalCount: 642, truncated: true, failed: false });
+    expect(exactPaged).toMatchObject({ text: "642", label: "642 stash entries" });
     const capped = stashGlance({ entries: 50, truncated: true, failed: false });
     expect(capped?.text).toBe("50+");
     expect(capped?.label).toContain("At least 50 stash entries");

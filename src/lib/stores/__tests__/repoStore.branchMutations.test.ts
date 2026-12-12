@@ -79,7 +79,7 @@ function makeBranchHarness(config: BranchFixtureConfig) {
         return { tags: [], truncated: false } as never;
 
       case "cmd_stash_list":
-        return { entries: [], truncated: false } as never;
+        return { entries: [], total_count: 0, truncated: false } as never;
 
       case "cmd_repo_operation":
         return null as never;

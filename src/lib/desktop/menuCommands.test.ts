@@ -9,7 +9,7 @@ function harness() {
   const deps: MenuCommandDeps = {
     repo: { fetch: ok(), pull: ok(), push: ok(), stashSave: ok(), stashPop: ok(), stageAll: ok(), unstageAll: ok(),
       createBranch: ok(), renameBranch: ok(), operationAction: ok(),
-      listRemotes: vi.fn(async () => ({ remotes: [], truncated: false })), clearRecents: vi.fn(), activateTab: vi.fn() },
+      listRemotes: vi.fn(async () => ({ remotes: [], total_count: 0, truncated: false })), clearRecents: vi.fn(), activateTab: vi.fn() },
     state: () => state, enabled: () => true, ready: () => true, quickCommit: ok(), askText: vi.fn(async () => "new-name"),
     askConfirm: vi.fn(async () => true), copy: vi.fn(async () => true), reveal: vi.fn(), open: vi.fn(),
     commitId: vi.fn(async () => "a".repeat(40)), error: vi.fn(), success: vi.fn(), activity: vi.fn(),
@@ -101,7 +101,7 @@ describe("native repository commands", () => {
   it("opens the default remote website without credentials and surfaces handoff errors", async () => {
     const h = harness();
     h.deps.repo.listRemotes = async () => ({ remotes: [{ name: "origin", fetch_url: "https://user:secret@example.com/team/app.git",
-      push_url: null, has_credentials: false, is_default: true, tracking_branches: 0 }], truncated: false });
+      push_url: null, has_credentials: false, is_default: true, tracking_branches: 0 }], total_count: 1, truncated: false });
     await h.commands.openRemote();
     expect(h.deps.open).toHaveBeenCalledExactlyOnceWith("https://example.com/team/app");
     h.deps.open = async () => { throw new Error("Browser refused"); };
@@ -111,7 +111,7 @@ describe("native repository commands", () => {
   it("does not infer a sole remote from a capped list", async () => {
     const h = harness();
     h.deps.repo.listRemotes = async () => ({ remotes: [{ name: "other", fetch_url: "git@example.com:team/app.git",
-      push_url: null, has_credentials: false, is_default: false, tracking_branches: 0 }], truncated: true });
+      push_url: null, has_credentials: false, is_default: false, tracking_branches: 0 }], total_count: 250, truncated: true });
     await h.commands.openRemote();
     expect(h.deps.open).not.toHaveBeenCalled();
     expect(h.deps.error).toHaveBeenCalled();

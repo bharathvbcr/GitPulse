@@ -21,7 +21,7 @@ const invoke: InvokeFn = async (cmd, args) => {
   switch (cmd) {
     case "cmd_resolve_repo": return { path, name: path.split("/").pop(), is_bare: false, common_dir: `${path}/.git` } as never;
     case "cmd_list_tags": return { tags: [], truncated: false } as never;
-    case "cmd_stash_list": return { entries: [], truncated: false } as never;
+    case "cmd_stash_list": return { entries: [], total_count: 0, truncated: false } as never;
     case "cmd_get_status": case "cmd_list_branches": return [] as never;
     case "cmd_watch_repo": return path as never;
     default: return undefined as never;

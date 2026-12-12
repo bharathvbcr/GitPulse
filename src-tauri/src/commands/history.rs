@@ -131,8 +131,10 @@ pub async fn cmd_stash_save(
 #[tauri::command(async)]
 pub async fn cmd_stash_list(
     repo_path: String,
+    offset: Option<usize>,
+    limit: Option<usize>,
 ) -> Result<crate::engine::stash::StashList, IpcError> {
-    off_thread(move || crate::engine::stash::list(&repo_path)).await
+    off_thread(move || crate::engine::stash::list(&repo_path, offset, limit)).await
 }
 
 /// Renders the diff a stash entry holds, addressed by object id.

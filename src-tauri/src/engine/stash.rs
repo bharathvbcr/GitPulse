@@ -45,6 +45,8 @@ pub struct StashList {
     pub entries: Vec<StashEntry>,
     /// More entries exist, or a byte/record limit prevented a complete read.
     pub truncated: bool,
+    /// Total number of entries on the stash stack.
+    pub total_count: usize,
 }
 
 /// One entry on the stash stack.
@@ -117,13 +119,14 @@ fn split_subject(subject: &str) -> (Option<String>, String) {
 /// (a truncated read) is dropped rather than filled with defaults: half an
 /// entry addressed by index is precisely the hazard this module exists to
 /// prevent.
-fn parse_stash_list(raw: &str) -> StashList {
+fn parse_stash_list(raw: &str, offset: usize, limit: usize, total_count: usize) -> StashList {
+    let effective_limit = limit.min(MAX_STASH_ENTRIES);
     let fields: Vec<&str> = raw.split('\0').collect();
     let mut entries = Vec::new();
     let (groups, remainder) = fields.as_chunks::<4>();
-    let mut truncated = groups.len() > MAX_STASH_ENTRIES || remainder.iter().any(|s| !s.is_empty());
+    let mut truncated = groups.len() > effective_limit || remainder.iter().any(|s| !s.is_empty());
     for (position, group) in groups.iter().enumerate() {
-        if entries.len() >= MAX_STASH_ENTRIES {
+        if entries.len() >= effective_limit {
             break;
         }
         let (selector, oid, timestamp, subject) = (group[0], group[1], group[2], group[3]);
@@ -133,16 +136,17 @@ fn parse_stash_list(raw: &str) -> StashList {
             truncated = true;
             continue;
         }
-        if selector != format!("stash@{{{position}}}") || validate_oid(oid).is_err() {
+        let expected_index = offset.saturating_add(position);
+        if selector != format!("stash@{{{expected_index}}}") || validate_oid(oid).is_err() {
             truncated = true;
             continue;
         }
         let (branch, message) = split_subject(subject);
         entries.push(StashEntry {
             // Git lists newest first and `stash@{n}` counts the same way, so
-            // the position in this stream IS the index. Parsing it out of the
-            // selector instead would trust a string git already told us.
-            index: position,
+            // offset + position in this stream IS the index. Parsing it out of
+            // the selector instead would trust a string git already told us.
+            index: expected_index,
             selector: selector.to_string(),
             oid: oid.to_string(),
             subject: subject.trim().to_string(),
@@ -151,7 +155,13 @@ fn parse_stash_list(raw: &str) -> StashList {
             timestamp: timestamp.trim().parse::<i64>().unwrap_or(0),
         });
     }
-    StashList { entries, truncated }
+    let total_count = total_count.max(offset.saturating_add(entries.len()));
+    truncated |= offset.saturating_add(entries.len()) < total_count;
+    StashList {
+        entries,
+        truncated,
+        total_count,
+    }
 }
 
 /// Recorded reason a `stash::apply_oid_with_gate` call did not leave the target
@@ -195,10 +205,16 @@ impl From<StashApplyError> for CommandError {
     }
 }
 
-/// Lists the stash stack, newest first.
-pub fn list(repo_path: &str) -> Result<StashList, CommandError> {
+/// Lists the stash stack, newest first, with optional pagination.
+pub fn list(
+    repo_path: &str,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> Result<StashList, CommandError> {
     let repo = validate_repo(repo_path)?;
-    list_in(&repo)
+    let offset = offset.unwrap_or(0);
+    let limit = limit.unwrap_or(MAX_STASH_ENTRIES).min(MAX_STASH_ENTRIES);
+    list_in(&repo, offset, limit)
 }
 
 /// Records an anonymous `git stash create` commit capturing tracked working-tree
@@ -334,7 +350,66 @@ pub fn stash_create_in(repo: &Path) -> Result<Option<String>, CommandError> {
     Ok(Some(oid.to_string()))
 }
 
-fn list_in(repo: &Path) -> Result<StashList, CommandError> {
+fn count_stashes_in(repo: &Path) -> Result<usize, CommandError> {
+    let raw = crate::engine::ref_cache::through(
+        repo,
+        &["refs/stash", "logs/refs/stash"],
+        &["rev-list", "--walk-reflogs", "--count", "refs/stash"],
+        || {
+            let run = crate::engine::git_cli::git_captured(
+                repo,
+                &["rev-list", "--walk-reflogs", "--count", "refs/stash"],
+            )?;
+            if run.success && run.incomplete.is_none() {
+                let text = String::from_utf8_lossy(&run.stdout).trim().to_string();
+                if text.parse::<usize>().is_ok() {
+                    return Ok((text, true));
+                }
+                return Err(format!("Could not parse stash count: {text:?}").into());
+            }
+            if run.incomplete.is_none() {
+                let verify = crate::engine::git_cli::git_captured(
+                    repo,
+                    &["rev-parse", "--verify", "--quiet", "refs/stash"],
+                )?;
+                if !verify.success && verify.incomplete.is_none() && verify.stderr.is_empty() {
+                    return Ok(("0".to_string(), true));
+                }
+            }
+            Err(format!(
+                "Could not count stash entries: {}",
+                match &run.incomplete {
+                    Some(reason) => format!("git rev-list {}", reason.describe()),
+                    None => String::from_utf8_lossy(&run.stderr).trim().to_string(),
+                }
+            )
+            .into())
+        },
+    )?;
+    raw.trim()
+        .parse::<usize>()
+        .map_err(|e| format!("Could not parse stash count {raw:?}: {e}").into())
+}
+
+fn list_in(repo: &Path, offset: usize, limit: usize) -> Result<StashList, CommandError> {
+    let effective_limit = limit.min(MAX_STASH_ENTRIES);
+    let total_count = count_stashes_in(repo)?;
+    if total_count == 0 {
+        return Ok(StashList {
+            entries: Vec::new(),
+            truncated: false,
+            total_count: 0,
+        });
+    }
+    if offset >= total_count {
+        return Ok(StashList {
+            entries: Vec::new(),
+            truncated: false,
+            total_count,
+        });
+    }
+    let skip_arg = format!("--skip={offset}");
+    let count_arg = (effective_limit + 1).to_string();
     let (raw, incomplete) = crate::engine::ref_cache::git_text_capped(
         repo,
         &["refs/stash", "logs/refs/stash"],
@@ -342,13 +417,14 @@ fn list_in(repo: &Path) -> Result<StashList, CommandError> {
             "stash",
             "list",
             "-z",
+            &skip_arg,
             "-n",
-            &(MAX_STASH_ENTRIES + 1).to_string(),
+            &count_arg,
             "--format=%gd%x00%H%x00%ct%x00%gs",
         ],
         MAX_STASH_LIST_BYTES,
     )?;
-    let mut report = parse_stash_list(&raw);
+    let mut report = parse_stash_list(&raw, offset, effective_limit, total_count);
     report.truncated |= incomplete.is_some();
     Ok(report)
 }
@@ -417,19 +493,15 @@ where
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-    // Re-read the stack under the lock. Anything the caller believed about it
-    // is a claim from before it took the lock.
-    let entries = list_in(&repo)?;
+    // Re-read the targeted entry under the lock. Addressing `index` directly
+    // works past the first page without pulling the whole stack.
+    let entries = list_in(&repo, index, 1)?;
     let Some(entry) = entries.entries.iter().find(|e| e.index == index) else {
         return Err(stale(format!(
             "Stash entry {index} no longer exists — the stash stack now holds {} entr{}. \
              {STALE_STACK_HINT}",
-            entries.entries.len(),
-            if entries.entries.len() == 1 {
-                "y"
-            } else {
-                "ies"
-            }
+            entries.total_count,
+            if entries.total_count == 1 { "y" } else { "ies" }
         )));
     };
     if !entry.oid.eq_ignore_ascii_case(expected_oid) {
@@ -589,7 +661,7 @@ mod tests {
             ),
         ]
         .join("\0");
-        let entries = parse_stash_list(&raw).entries;
+        let entries = parse_stash_list(&raw, 0, MAX_STASH_ENTRIES, 2).entries;
         assert_eq!(entries.len(), 2);
 
         assert_eq!(entries[0].index, 0);
@@ -606,8 +678,12 @@ mod tests {
 
     #[test]
     fn an_empty_stack_lists_as_empty_rather_than_erroring() {
-        assert!(parse_stash_list("").entries.is_empty());
-        assert!(parse_stash_list("\0").entries.is_empty());
+        assert!(parse_stash_list("", 0, MAX_STASH_ENTRIES, 0)
+            .entries
+            .is_empty());
+        assert!(parse_stash_list("\0", 0, MAX_STASH_ENTRIES, 0)
+            .entries
+            .is_empty());
     }
 
     #[test]
@@ -619,9 +695,11 @@ mod tests {
             record("stash@{0}", "aaaa1111", "1700000200", "On main: kept"),
             "stash@{1}\0bbbb2222"
         );
-        let entries = parse_stash_list(&raw).entries;
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].oid, "aaaa1111");
+        let parsed = parse_stash_list(&raw, 0, MAX_STASH_ENTRIES, 2);
+        assert_eq!(parsed.entries.len(), 1);
+        assert_eq!(parsed.entries[0].oid, "aaaa1111");
+        assert!(parsed.truncated);
+        assert_eq!(parsed.total_count, 2);
     }
 
     #[test]
@@ -654,7 +732,7 @@ mod tests {
     #[test]
     fn an_unparseable_timestamp_reads_as_zero_rather_than_failing_the_listing() {
         let raw = record("stash@{0}", "aaaa1111", "not-a-time", "On main: x");
-        let entries = parse_stash_list(&raw).entries;
+        let entries = parse_stash_list(&raw, 0, MAX_STASH_ENTRIES, 1).entries;
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].timestamp, 0);
     }
@@ -665,7 +743,27 @@ mod tests {
             .map(|i| record(&format!("stash@{{{i}}}"), "aaaa1111", "1", "On main: x"))
             .collect::<Vec<_>>()
             .join("\0");
-        assert_eq!(parse_stash_list(&raw).entries.len(), MAX_STASH_ENTRIES);
+        let parsed = parse_stash_list(&raw, 0, MAX_STASH_ENTRIES, MAX_STASH_ENTRIES + 50);
+        assert_eq!(parsed.entries.len(), MAX_STASH_ENTRIES);
+        assert_eq!(parsed.total_count, MAX_STASH_ENTRIES + 50);
+        assert!(parsed.truncated);
+    }
+
+    #[test]
+    fn parse_stash_list_validates_offset_selectors() {
+        let raw = [
+            record("stash@{500}", "aaaa1111", "1700000200", "On main: page2-a"),
+            record("stash@{501}", "bbbb2222", "1700000100", "On main: page2-b"),
+        ]
+        .join("\0");
+        let parsed = parse_stash_list(&raw, 500, 2, 502);
+        assert_eq!(parsed.entries.len(), 2);
+        assert_eq!(parsed.entries[0].index, 500);
+        assert_eq!(parsed.entries[0].selector, "stash@{500}");
+        assert_eq!(parsed.entries[1].index, 501);
+        assert_eq!(parsed.entries[1].selector, "stash@{501}");
+        assert_eq!(parsed.total_count, 502);
+        assert!(!parsed.truncated);
     }
 
     const OID_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -772,7 +870,9 @@ mod tests {
             );
             assert!(message.contains("restored"), "{message}");
 
-            let listed = list(dir.path().to_str().unwrap()).unwrap().entries;
+            let listed = list(dir.path().to_str().unwrap(), None, None)
+                .unwrap()
+                .entries;
             let oids: Vec<&str> = listed.iter().map(|e| e.oid.as_str()).collect();
             assert_eq!(oids, vec![intruder.as_str(), confirmed.as_str()]);
             assert_eq!(
@@ -785,7 +885,9 @@ mod tests {
         fn a_raced_pop_is_reported_and_the_popped_entry_restored() {
             let (dir, confirmed, intruder, error) = raced_action(StashAction::Pop);
             assert!(error.message().contains("applied"), "{}", error.message());
-            let listed = list(dir.path().to_str().unwrap()).unwrap().entries;
+            let listed = list(dir.path().to_str().unwrap(), None, None)
+                .unwrap()
+                .entries;
             let oids: Vec<&str> = listed.iter().map(|e| e.oid.as_str()).collect();
             assert_eq!(oids, vec![intruder.as_str(), confirmed.as_str()]);
         }
@@ -803,7 +905,7 @@ mod tests {
         }
 
         fn oids(path: &Path) -> Vec<String> {
-            list(path.to_str().unwrap())
+            list(path.to_str().unwrap(), None, None)
                 .unwrap()
                 .entries
                 .into_iter()
@@ -905,7 +1007,7 @@ mod tests {
                 },
             )
             .unwrap_err();
-            let listed = list(path.to_str().unwrap()).unwrap().entries;
+            let listed = list(path.to_str().unwrap(), None, None).unwrap().entries;
             assert_eq!(listed[0].oid, seen.into_inner());
             assert!(
                 listed[0].message.starts_with("-rf weird"),
@@ -1008,7 +1110,108 @@ mod tests {
             )
             .expect("drop");
             assert!(output.contains(&oid), "{output}");
-            assert!(list(path.to_str().unwrap()).unwrap().entries.is_empty());
+            assert!(list(path.to_str().unwrap(), None, None)
+                .unwrap()
+                .entries
+                .is_empty());
+        }
+
+        #[test]
+        fn empty_repo_returns_zero_total_count_and_pagination_slices_correctly() {
+            let dir = repo_with_base();
+            let path = dir.path();
+            let repo_str = path.to_str().unwrap();
+
+            let empty = list(repo_str, None, None).expect("empty repo has 0 stashes");
+            assert!(empty.entries.is_empty());
+            assert_eq!(empty.total_count, 0);
+            assert!(!empty.truncated);
+
+            for i in 0..5 {
+                stash_of(path, &format!("v{i}"), &format!("stash-{i}"));
+            }
+
+            let page1 = list(repo_str, Some(0), Some(2)).expect("page 1");
+            assert_eq!(page1.total_count, 5);
+            assert!(page1.truncated);
+            assert_eq!(page1.entries.len(), 2);
+            assert_eq!(page1.entries[0].index, 0);
+            assert_eq!(page1.entries[0].message, "stash-4");
+            assert_eq!(page1.entries[1].index, 1);
+            assert_eq!(page1.entries[1].message, "stash-3");
+
+            let page2 = list(repo_str, Some(2), Some(2)).expect("page 2");
+            assert_eq!(page2.total_count, 5);
+            assert!(page2.truncated);
+            assert_eq!(page2.entries.len(), 2);
+            assert_eq!(page2.entries[0].index, 2);
+            assert_eq!(page2.entries[0].selector, "stash@{2}");
+            assert_eq!(page2.entries[0].message, "stash-2");
+
+            let page3 = list(repo_str, Some(4), Some(2)).expect("page 3");
+            assert_eq!(page3.total_count, 5);
+            assert!(!page3.truncated);
+            assert_eq!(page3.entries.len(), 1);
+            assert_eq!(page3.entries[0].index, 4);
+            assert_eq!(page3.entries[0].message, "stash-0");
+
+            // Drop an entry addressed by a non-zero offset index.
+            let target = &page3.entries[0];
+            run_action_with(
+                repo_str,
+                StashAction::Drop,
+                target.index,
+                &target.oid,
+                |_| Ok(()),
+            )
+            .expect("drop at non-zero index");
+            let after = list(repo_str, None, None).expect("after drop");
+            assert_eq!(after.total_count, 4);
+        }
+
+        #[test]
+        fn list_and_run_action_work_past_index_500() {
+            let dir = repo_with_base();
+            let path = dir.path();
+            let repo_str = path.to_str().unwrap();
+
+            // Create one real stash commit and append 502 reflog entries via
+            // `git stash store` (fast: no working-tree diff per entry).
+            stash_of(path, "seed", "seed-0");
+            let seed_oid = git(path, &["rev-parse", "refs/stash"]);
+            let total = MAX_STASH_ENTRIES + 2;
+            for i in 1..total {
+                git(
+                    path,
+                    &["stash", "store", "-m", &format!("entry-{i}"), &seed_oid],
+                );
+            }
+
+            let first = list(repo_str, None, None).expect("first page");
+            assert_eq!(first.entries.len(), MAX_STASH_ENTRIES);
+            assert_eq!(first.total_count, total);
+            assert!(first.truncated);
+
+            let second = list(repo_str, Some(MAX_STASH_ENTRIES), None).expect("second page");
+            assert_eq!(second.entries.len(), 2);
+            assert_eq!(second.total_count, total);
+            assert!(!second.truncated);
+            assert_eq!(second.entries[0].index, MAX_STASH_ENTRIES);
+            assert_eq!(
+                second.entries[0].selector,
+                format!("stash@{{{MAX_STASH_ENTRIES}}}")
+            );
+
+            // Drop the entry at index 501 (past MAX_STASH_ENTRIES).
+            let deep = &second.entries[1];
+            run_action_with(repo_str, StashAction::Drop, deep.index, &deep.oid, |_| {
+                Ok(())
+            })
+            .expect("drop past index 500 must succeed");
+
+            let after = list(repo_str, Some(MAX_STASH_ENTRIES), None).expect("after deep drop");
+            assert_eq!(after.total_count, total - 1);
+            assert_eq!(after.entries.len(), 1);
         }
 
         #[test]
@@ -1020,7 +1223,7 @@ mod tests {
             let cfg_before = std::fs::read(path.join(".git/config")).unwrap();
 
             assert_eq!(stash_create(repo_str).unwrap(), None);
-            assert!(list(repo_str).unwrap().entries.is_empty());
+            assert!(list(repo_str, None, None).unwrap().entries.is_empty());
 
             std::fs::write(path.join("a.txt"), "dirty tracked edit\n").unwrap();
             let oid = stash_create(repo_str)
@@ -1035,7 +1238,7 @@ mod tests {
             );
             assert_eq!(git(path, &["status", "--porcelain"]), "M a.txt");
             assert!(
-                list(repo_str).unwrap().entries.is_empty(),
+                list(repo_str, None, None).unwrap().entries.is_empty(),
                 "git stash list must remain empty"
             );
             assert_eq!(

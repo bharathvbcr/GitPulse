@@ -28,6 +28,7 @@ export interface StashEntry {
 export interface StashList {
   entries: StashEntry[];
   truncated: boolean;
+  total_count: number;
 }
 
 export interface StashSaveOptions {
@@ -45,7 +46,9 @@ export function stashEntryKey(entry: StashEntry): string {
 /** Refuse malformed IPC rather than turning an unavailable stack into empty. */
 export function parseStashList(value: unknown): StashList {
   if (!value || typeof value !== "object" || !("entries" in value) || !Array.isArray(value.entries)
-      || value.entries.length > 500 || !("truncated" in value) || typeof value.truncated !== "boolean") {
+      || value.entries.length > 500 || !("truncated" in value) || typeof value.truncated !== "boolean"
+      || !("total_count" in value) || typeof value.total_count !== "number"
+      || !Number.isSafeInteger(value.total_count) || value.total_count < value.entries.length) {
     throw new Error("Invalid stash listing");
   }
   const indices = new Set<number>();
@@ -63,7 +66,7 @@ export function parseStashList(value: unknown): StashList {
     return { index: entry.index, selector: entry.selector, oid: entry.oid, subject: entry.subject,
       message: entry.message, branch: entry.branch, timestamp: entry.timestamp };
   });
-  return { entries, truncated: value.truncated };
+  return { entries, truncated: value.truncated, total_count: value.total_count };
 }
 
 /** Mirrors the Rust `StashAction` under `rename_all = "lowercase"`. */

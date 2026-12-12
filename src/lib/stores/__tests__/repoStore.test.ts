@@ -176,7 +176,7 @@ function makeInvoke(overrides: Partial<Record<string, InvokeFn>> = {}): InvokeFn
     if (cmd === "cmd_list_tags") return { tags: [], truncated: false } as never;
     // Idle by default; suites that care park an operation via overrides.
     if (cmd === "cmd_repo_operation") return null as never;
-    if (cmd === "cmd_stash_list") return { entries: [], truncated: false } as never;
+    if (cmd === "cmd_stash_list") return { entries: [], total_count: 0, truncated: false } as never;
     if (cmd === "cmd_branch_stats") return statsFor(String(args?.repoPath)) as never;
     if (cmd === "cmd_watch_repo") return String(args?.repoPath) as never;
     if (cmd === "cmd_unwatch_repo") return undefined as never;
@@ -3899,7 +3899,7 @@ describe("repoStore workspace work-in-progress", () => {
               branch: "main",
               timestamp: 1,
             },
-          ], truncated: false }) as never,
+          ], total_count: 1, truncated: false }) as never,
       }),
     );
     await store.openRepo("/r/stashed");
@@ -4093,7 +4093,7 @@ describe("repoStore stash actions", () => {
               branch: "main",
               timestamp: 1,
             },
-          ], truncated: false }) as never,
+          ], total_count: 1, truncated: false }) as never,
         cmd_stash_action: async (_cmd, args) => {
           calls.push(args ?? {});
           return { policy: null, output: "Dropped refs/stash@{0}" } as never;

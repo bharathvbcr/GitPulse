@@ -59,7 +59,7 @@ function makeInvoke(overrides: Partial<Record<string, InvokeFn>> = {}): InvokeFn
       case "cmd_repo_operation":
         return null as never;
       case "cmd_stash_list":
-        return { entries: [], truncated: false } as never;
+        return { entries: [], total_count: 0, truncated: false } as never;
       case "cmd_watch_repo":
         return String(args?.repoPath) as never;
       case "cmd_branch_stats":

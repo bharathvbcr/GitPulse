@@ -157,7 +157,7 @@ async function withMockedConflictedAndCleanRepos(
       case "cmd_list_tags":
         return { tags: [], truncated: false };
       case "cmd_stash_list":
-        return { entries: [], truncated: false };
+        return { entries: [], total_count: 0, truncated: false };
       case "cmd_list_worktrees":
         return [];
       case "cmd_get_commit_graph":

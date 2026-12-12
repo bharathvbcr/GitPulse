@@ -495,7 +495,7 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
             return { tags, truncated: false } as never;
           case "cmd_stash_list":
             if (options.failMetadata) throw new Error("MetadataFacet failed: cmd_stash_list error");
-            return { entries: stashEntries, truncated: false } as never;
+            return { entries: stashEntries, total_count: stashEntries.length, truncated: false } as never;
           case "cmd_repo_operation":
             if (options.failMetadata) throw new Error("MetadataFacet failed: cmd_repo_operation error");
             return null as never;
@@ -1020,7 +1020,7 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
           case "cmd_list_tags":
             return { tags: [], truncated: false } as never;
           case "cmd_stash_list":
-            return { entries: [], truncated: false } as never;
+            return { entries: [], total_count: 0, truncated: false } as never;
           case "cmd_branch_stats":
             return { compared_to: null, updates: [], computed: 0, cached: 0, capped: false } as never;
           case "cmd_watch_repo":

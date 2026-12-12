@@ -84,9 +84,10 @@ describe("remotes stress", () => {
 
   it("parses a 200-remote listing without dropping the truncated flag", () => {
     const remotes = Array.from({ length: 200 }, (_, i) => remote(`r${String(i).padStart(3, "0")}`));
-    const parsed = parseRemoteList({ remotes, truncated: true });
+    const parsed = parseRemoteList({ remotes, truncated: true, total_count: 250 });
     expect(parsed.failed).toBe(false);
     expect(parsed.truncated).toBe(true);
+    expect(parsed.total_count).toBe(250);
     expect(parsed.remotes).toHaveLength(200);
     expect(parsed.remotes[0].name).toBe("r000");
     expect(parsed.remotes[199].name).toBe("r199");

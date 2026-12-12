@@ -641,7 +641,9 @@ export function buildMenuState(
     repo.watch.status === "watching" ? "Live updates" : "Live updates pending";
   const details = hasRepo ? [`Repository: ${repo.currentPath}`, `Branch: ${branch}`,
     ...(!loaded ? [status] : [`${changes} changed · ${staged} staged · ${conflicts} conflicts`,
-      repo.stashFailed ? "Stashes unavailable" : `${repo.stashEntries.length} listed stashes`,
+      repo.stashFailed
+        ? "Stashes unavailable"
+        : `${Math.max(repo.stashTotalCount, repo.stashEntries.length)} listed stashes`,
       tracking ? `${tracking.ahead_count} ahead · ${tracking.behind_count} behind ${tracking.upstream} (${
         repo.fetchedAt == null ? "never fetched" : `fetched ${formatFetchAge(repo.fetchedAt)}`
       })`
@@ -785,7 +787,10 @@ export function buildMenuState(
       watchStatus: (MENU_WATCH_STATUSES as readonly string[]).includes(repo.watch.status)
         ? repo.watch.status : "unknown",
       reduceMotion: prefs.reduceMotion,
-      stashes: loaded && !repo.isBare && !repo.stashFailed ? repo.stashEntries.length : null,
+      stashes:
+        loaded && !repo.isBare && !repo.stashFailed
+          ? Math.max(repo.stashTotalCount, repo.stashEntries.length)
+          : null,
       operation: operation ? menuText(headline(operation), 120) : null,
       activity: gitBusy.length
         ? menuText(labelText(gitBusy[0] === "unstash" ? "stash-pop" : gitBusy[0])

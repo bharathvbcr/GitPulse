@@ -87,6 +87,7 @@ pub struct SubmoduleInfo {
 pub struct SubmoduleList {
     pub submodules: Vec<SubmoduleInfo>,
     pub truncated: bool,
+    pub total_count: usize,
 }
 
 /// Parses one `git submodule status` line.
@@ -155,8 +156,8 @@ fn parse_gitmodules(raw: &str) -> BTreeMap<String, (Option<String>, Option<Strin
     by_name
 }
 
-/// Joins the two sources into the reported list.
-fn assemble(status_raw: &str, gitmodules_raw: &str) -> SubmoduleList {
+/// Joins the two sources into the reported list, slicing by `offset` and `limit`.
+fn assemble(status_raw: &str, gitmodules_raw: &str, offset: usize, limit: usize) -> SubmoduleList {
     let configured = parse_gitmodules(gitmodules_raw);
     // Index by path: it is the only field both sources share.
     let by_path: BTreeMap<&str, (&String, Option<&String>)> = configured
@@ -164,19 +165,21 @@ fn assemble(status_raw: &str, gitmodules_raw: &str) -> SubmoduleList {
         .filter_map(|(name, (path, url))| path.as_deref().map(|p| (p, (name, url.as_ref()))))
         .collect();
 
+    let effective_limit = limit.min(MAX_SUBMODULES);
     let mut out = Vec::new();
-    let mut truncated = false;
+    let mut total_count = 0usize;
     for line in status_raw.lines() {
         if line.is_empty() {
             continue;
         }
-        if out.len() >= MAX_SUBMODULES {
-            truncated = true;
-            break;
-        }
         let Some((state, oid, path, described)) = parse_status_line(line) else {
             continue;
         };
+        let index = total_count;
+        total_count += 1;
+        if index < offset || out.len() >= effective_limit {
+            continue;
+        }
         let matched = by_path.get(path.as_str());
         out.push(SubmoduleInfo {
             name: matched
@@ -193,19 +196,36 @@ fn assemble(status_raw: &str, gitmodules_raw: &str) -> SubmoduleList {
             state,
         });
     }
+    let truncated = offset.saturating_add(out.len()) < total_count;
     SubmoduleList {
         submodules: out,
         truncated,
+        total_count,
     }
 }
 
-/// Lists the superproject's submodules and their states.
-pub fn list(repo_path: &str) -> Result<SubmoduleList, CommandError> {
-    let repo = validate_repo(repo_path)?;
-    list_in(&repo)
+/// Checks whether `target` exists in `status_raw`, regardless of page bounds.
+fn status_contains_path(status_raw: &str, target: &str) -> bool {
+    status_raw
+        .lines()
+        .filter(|line| !line.is_empty())
+        .filter_map(parse_status_line)
+        .any(|(_, _, path, _)| path == target)
 }
 
-fn list_in(repo: &Path) -> Result<SubmoduleList, CommandError> {
+/// Lists the superproject's submodules and their states.
+pub fn list(
+    repo_path: &str,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> Result<SubmoduleList, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    let offset = offset.unwrap_or(0);
+    let limit = limit.unwrap_or(MAX_SUBMODULES).min(MAX_SUBMODULES);
+    list_in(&repo, offset, limit)
+}
+
+fn list_in(repo: &Path, offset: usize, limit: usize) -> Result<SubmoduleList, CommandError> {
     // `submodule status` succeeds with no output on a repository without
     // submodules, so a failure is a read that did not happen (a refused or
     // timed-out spawn, a broken `.gitmodules`) and is reported: it used to
@@ -220,7 +240,7 @@ fn list_in(repo: &Path) -> Result<SubmoduleList, CommandError> {
     } else {
         String::new()
     };
-    Ok(assemble(&status, &gitmodules))
+    Ok(assemble(&status, &gitmodules, offset, limit))
 }
 
 /// What may be done to submodules.
@@ -361,12 +381,12 @@ where
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-    // A named path must actually be a submodule. Without this, a typo becomes
-    // git's "pathspec did not match" — which reads as a missing file rather
-    // than a missing submodule.
+    // A named path must actually be a submodule. Checked against every parsed
+    // status entry so submodules past index 499 remain actionable.
     if let Some(path) = change.target_path() {
-        let known = list_in(&repo)?;
-        if !known.submodules.iter().any(|s| s.path == path) {
+        let status = git_text(&repo, &["submodule", "status"])
+            .map_err(|e| e.wrap(|e| format!("Could not read the submodule status: {e}")))?;
+        if !status_contains_path(&status, path) {
             return Err(format!("No submodule at '{path}'").into());
         }
     }
@@ -456,7 +476,7 @@ mod tests {
         let status = " abc123 vendor/lib (heads/main)\n";
         let gitmodules =
             "submodule.the-lib.path\nvendor/lib\0submodule.the-lib.url\nhttps://example.test/l.git\0";
-        let out = assemble(status, gitmodules).submodules;
+        let out = assemble(status, gitmodules, 0, MAX_SUBMODULES).submodules;
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].name, "the-lib", "the section name, not the path");
         assert_eq!(out[0].url.as_deref(), Some("https://example.test/l.git"));
@@ -468,7 +488,7 @@ mod tests {
     fn an_entry_missing_from_gitmodules_is_reported_as_orphaned() {
         // It cannot be initialized — there is no URL — and hiding it would
         // leave the user with an empty directory and no explanation.
-        let out = assemble("-abc123 vendor/ghost\n", "").submodules;
+        let out = assemble("-abc123 vendor/ghost\n", "", 0, MAX_SUBMODULES).submodules;
         assert_eq!(out.len(), 1);
         assert!(out[0].orphaned);
         assert_eq!(out[0].url, None);
@@ -477,8 +497,10 @@ mod tests {
 
     #[test]
     fn a_repository_with_no_submodules_lists_empty() {
-        assert!(assemble("", "").submodules.is_empty());
-        assert!(!assemble("", "").truncated);
+        let empty = assemble("", "", 0, MAX_SUBMODULES);
+        assert!(empty.submodules.is_empty());
+        assert_eq!(empty.total_count, 0);
+        assert!(!empty.truncated);
     }
 
     #[test]
@@ -486,12 +508,29 @@ mod tests {
         let status: String = (0..MAX_SUBMODULES + 25)
             .map(|i| format!(" abc123 vendor/lib{i} (heads/main)\n"))
             .collect();
-        let list = assemble(&status, "");
+        let list = assemble(&status, "", 0, MAX_SUBMODULES);
         assert_eq!(list.submodules.len(), MAX_SUBMODULES);
+        assert_eq!(list.total_count, MAX_SUBMODULES + 25);
         assert!(
             list.truncated,
             "a cap that hid submodules must say so, not look like the whole tree"
         );
+
+        let page2 = assemble(&status, "", MAX_SUBMODULES, MAX_SUBMODULES);
+        assert_eq!(page2.submodules.len(), 25);
+        assert_eq!(page2.total_count, MAX_SUBMODULES + 25);
+        assert!(!page2.truncated);
+        assert_eq!(
+            page2.submodules[0].path,
+            format!("vendor/lib{MAX_SUBMODULES}")
+        );
+
+        // Full path validation must find entries past index 499.
+        assert!(status_contains_path(
+            &status,
+            &format!("vendor/lib{}", MAX_SUBMODULES + 24)
+        ));
+        assert!(!status_contains_path(&status, "vendor/nonexistent"));
     }
 
     #[test]
@@ -595,11 +634,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         crate::test_support::git_in(dir.path(), &["init", "-q", "-b", "main"]);
         let path = dir.path().to_str().unwrap();
-        let none = list(path).expect("no submodules is an empty list");
+        let none = list(path, None, None).expect("no submodules is an empty list");
         assert!(none.submodules.is_empty());
+        assert_eq!(none.total_count, 0);
 
-        let refused =
-            crate::engine::process::with_forced_spawn_failure_of("submodule", || list(path));
+        let refused = crate::engine::process::with_forced_spawn_failure_of("submodule", || {
+            list(path, None, None)
+        });
         assert!(refused.is_err(), "a refused status read listed {refused:?}");
 
         std::fs::write(
@@ -607,7 +648,7 @@ mod tests {
             "[submodule \"x\"\n\tpath = x\n",
         )
         .unwrap();
-        let broken = list(path);
+        let broken = list(path, None, None);
         assert!(broken.is_err(), "a malformed .gitmodules listed {broken:?}");
     }
 }
