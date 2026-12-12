@@ -616,13 +616,16 @@ fn non_fast_forward_push_rejection_classifier_handles_edge_cases() {
 #[test]
 fn push_planned_classifies_non_fast_forward_only_when_not_forced() {
     use crate::engine::git_writer::GitWriter;
+    use crate::procguard::LockedSpawn;
     use std::process::Command;
 
     let run_git = |dir: &std::path::Path, args: &[&str]| {
-        let out = Command::new("git")
+        let mut cmd = Command::new("git");
+        crate::test_support::pin_git(&mut cmd);
+        let out = cmd
             .args(args)
             .current_dir(dir)
-            .output()
+            .output_locked()
             .expect("git runs");
         assert!(
             out.status.success(),
@@ -636,6 +639,9 @@ fn push_planned_classifies_non_fast_forward_only_when_not_forced() {
     run_git(bare.path(), &["init", "--bare", "-b", "main"]);
 
     let repo_a = crate::test_support::git_repo();
+    std::fs::write(repo_a.path().join("base.txt"), "base\n").unwrap();
+    run_git(repo_a.path(), &["add", "base.txt"]);
+    run_git(repo_a.path(), &["commit", "-m", "initial commit"]);
     run_git(
         repo_a.path(),
         &["remote", "add", "origin", bare.path().to_str().unwrap()],

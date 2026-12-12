@@ -221,19 +221,30 @@ describe("CodeStackViewer cascade contracts", () => {
     expect(source).toMatch(/only while it sits on its parent's current tip/);
   });
 
-  it("wires Submit Stack force-with-lease checkbox (default false) with target capture and confirmation", () => {
+  it("wires Submit Stack force-with-lease checkbox (default false) with snapshot, target capture, cancellation guard, and remote resolution", () => {
     expect(source).toContain("let forcePushWithLease = $state(false);");
     expect(source).toContain('label="Force-push rewritten branches (--force-with-lease)"');
+    expect(source).toContain("disabled={submitSyncing}");
+    expect(source).toContain("disabled={submitSyncing || !pushBeforeCreate}");
     const submitFn = source.slice(
       source.indexOf("async function executeSubmitStack"),
       source.indexOf("async function loadStack"),
     );
+    const snapshotPushIdx = submitFn.indexOf("const shouldPush = pushBeforeCreate;");
+    const snapshotForceIdx = submitFn.indexOf("const forcePush = forcePushWithLease;");
     const captureIdx = submitFn.indexOf("repoStore.captureTarget()");
     const confirmIdx = submitFn.indexOf("askConfirm(");
-    const pushIdx = submitFn.indexOf("repoStore.push(undefined, item.branch, forcePushWithLease, target)");
-    expect(captureIdx).toBeGreaterThan(-1);
+    const cancelGuardIdx = submitFn.indexOf("if (!ok) return;", confirmIdx);
+    const syncStartIdx = submitFn.indexOf("submitSyncing = true;", confirmIdx);
+    const pushIdx = submitFn.indexOf("repoStore.push(remote, item.branch, forcePush, target)");
+    expect(snapshotPushIdx).toBeGreaterThan(-1);
+    expect(snapshotForceIdx).toBeGreaterThan(snapshotPushIdx);
+    expect(captureIdx).toBeGreaterThan(snapshotForceIdx);
     expect(confirmIdx).toBeGreaterThan(captureIdx);
-    expect(pushIdx).toBeGreaterThan(confirmIdx);
+    expect(cancelGuardIdx).toBeGreaterThan(confirmIdx);
+    expect(syncStartIdx).toBeGreaterThan(cancelGuardIdx);
+    expect(pushIdx).toBeGreaterThan(syncStartIdx);
     expect(submitFn).toContain("destructive: true");
+    expect(submitFn).toContain("resolveBranchRemote(item.branch, $repoStore.branches)");
   });
 });

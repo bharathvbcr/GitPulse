@@ -49,6 +49,8 @@
 
 <script lang="ts">
   import { currentRepoPath, repoStore } from "../stores/repoStore";
+  import { reportFailure } from "../stores/mutationOutcome";
+  import { formatPushTarget, resolveBranchRemote } from "../branches/pushTarget";
   import { LAYERS } from "../ui/layers";
   import { displayName } from "../repos/paths";
   import { repoScope } from "../repos/repoScope.svelte";
@@ -257,15 +259,19 @@
 
   async function runForcePush() {
     const target = repoStore.captureTarget();
-    const branchLabel = $repoStore.currentBranch || "current branch";
+    const branch = $repoStore.currentBranch;
+    if (!branch) return;
+    const remote = resolveBranchRemote(branch, $repoStore.branches);
+    const destLabel = formatPushTarget(remote, branch);
     const ok = await askConfirm({
       title: "Force push with lease",
-      message: `Force-push ${branchLabel} using --force-with-lease --force-if-includes?\n\nThis overwrites remote history only if no unseen commits were pushed to the remote.`,
+      message: `Force-push ${destLabel} using --force-with-lease --force-if-includes?\n\nThis overwrites remote history only if no unseen commits were pushed to the remote.`,
       confirmLabel: "Force Push with Lease",
       destructive: true,
     });
     if (!ok) return;
-    void repoStore.push(undefined, undefined, true, target);
+    const outcome = await repoStore.push(remote, branch, true, target);
+    reportFailure(outcome, "Couldn't force-push the branch");
   }
 
   /** The floating panel rises out of the rail's edge: transform and opacity only. */

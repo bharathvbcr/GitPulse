@@ -26,6 +26,7 @@
   import { reportFailure } from "../stores/mutationOutcome";
   import { harnessStore, type Guarded } from "../stores/harnessStore";
   import { askConfirm } from "../stores/modalStore";
+  import { resolveBranchRemote } from "../branches/pushTarget";
   import Checkbox from "./Checkbox.svelte";
   import { invoke } from "../ipc/invoke";
   import {
@@ -171,9 +172,13 @@
     const repoPath = $repoStore.currentPath;
     const plan = stackPrPlan;
     if (!repoPath || !plan || submitSyncing) return;
+    // Snapshot options at submit start so toggling checkboxes while a push is
+    // pending cannot switch subsequent branches into unconfirmed force pushes.
+    const shouldPush = pushBeforeCreate;
+    const forcePush = forcePushWithLease;
     // Pushes go to the repository this started on, even if the tab changes mid-run.
     const target = repoStore.captureTarget() ?? undefined;
-    if (pushBeforeCreate && forcePushWithLease && plan.items.some((item) => item.needsPush)) {
+    if (shouldPush && forcePush && plan.items.some((item) => item.needsPush)) {
       const ok = await askConfirm({
         title: "Force push stack branches",
         message:
@@ -192,11 +197,12 @@
 
     try {
       for (const item of plan.items) {
-        if (pushBeforeCreate && item.needsPush) {
+        if (shouldPush && item.needsPush) {
           submitProgress = `Pushing ${item.branch}…`;
+          const remote = resolveBranchRemote(item.branch, $repoStore.branches);
           // Through the store, which files the policy verdict and the action
           // with the harness and offers a push past a secret-scan refusal.
-          const pushed = await repoStore.push(undefined, item.branch, forcePushWithLease, target);
+          const pushed = await repoStore.push(remote, item.branch, forcePush, target);
           if (!pushed.ok) throw pushed.cause ?? new Error(pushed.error ?? `Failed to push ${item.branch}.`);
           pushedCount += 1;
         }
@@ -754,12 +760,13 @@
           <Checkbox
             checked={pushBeforeCreate}
             onchange={(next) => (pushBeforeCreate = next)}
+            disabled={submitSyncing}
             label="Push unpushed branches first"
           />
           <Checkbox
             checked={forcePushWithLease}
             onchange={(next) => (forcePushWithLease = next)}
-            disabled={!pushBeforeCreate}
+            disabled={submitSyncing || !pushBeforeCreate}
             testId="stack-submit-force-push-checkbox"
             label="Force-push rewritten branches (--force-with-lease)"
           />

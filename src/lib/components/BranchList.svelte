@@ -33,6 +33,7 @@
   } from "../branches/flattenRows";
   import type { BranchFilterTab, BranchSection } from "../branches/types";
   import { escalateDeleteDecision } from "../branches/deleteEscalation";
+  import { formatPushTarget, resolveRemoteFromUpstream } from "../branches/pushTarget";
   import { branchTooltip, tagTooltip } from "../branches/branchTooltip";
   import { interfaceStore } from "../stores/interfaceStore";
   import { LAYERS } from "../ui/layers";
@@ -766,14 +767,16 @@
   async function runForcePush(branch: BranchInfo) {
     closeMenu();
     const target = repoStore.captureTarget();
+    const remote = resolveRemoteFromUpstream(branch.upstream, $repoStore.branches);
+    const destLabel = formatPushTarget(remote, branch.name);
     const ok = await askConfirm({
       title: "Force push with lease",
-      message: `Force-push ${branch.name} using --force-with-lease --force-if-includes?\n\nThis overwrites remote history only if no unseen commits were pushed to the remote.`,
+      message: `Force-push ${destLabel} using --force-with-lease --force-if-includes?\n\nThis overwrites remote history only if no unseen commits were pushed to the remote.`,
       confirmLabel: "Force Push with Lease",
       destructive: true,
     });
     if (!ok) return;
-    const outcome = await repoStore.push(undefined, branch.name, true, target);
+    const outcome = await repoStore.push(remote, branch.name, true, target);
     reportFailure(outcome, "Couldn't force-push the branch");
   }
 

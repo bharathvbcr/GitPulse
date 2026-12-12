@@ -4,6 +4,7 @@ import { repoStore, type MutationTarget, type RepoState } from "../stores/repoSt
 import { themeStore } from "../stores/themeStore";
 import { interfaceStore } from "../stores/interfaceStore";
 import { askConfirm, askText } from "../stores/modalStore";
+import { formatPushTarget, resolveBranchRemote } from "../branches/pushTarget";
 import { promptQuickCommit } from "../commit/quickCommit";
 import { VIEW_REGISTRY, describeDestination } from "../views/viewRegistry";
 import { featureReasonForItem } from "../features/clamp";
@@ -376,15 +377,18 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
     { id: "pull-rebase", label: "Pull (rebase local commits)", description: "git pull --rebase: replay your unpushed commits on top of the upstream instead of merging", category: "Git actions", icon: Download, disabledReason: worktree ?? (!state.currentBranch ? "Check out a branch first." : undefined), action: () => repoStore.pull(undefined, undefined, true, target) },
     { id: "push", label: "Push current branch", category: "Git actions", icon: Upload, disabledReason: unavailable ?? (!state.currentBranch ? "Check out a branch first." : undefined), action: () => repoStore.push(undefined, undefined, false, target) },
     { id: "push-force-lease", label: "Force push current branch (with lease)…", description: "git push --force-with-lease --force-if-includes: safely overwrite remote history after a rebase or amend", category: "Git actions", icon: Upload, closeBefore: true, disabledReason: unavailable ?? (!state.currentBranch ? "Check out a branch first." : undefined), action: async () => {
-      const branchLabel = state.currentBranch ?? "current branch";
+      const branch = state.currentBranch;
+      if (!branch) return { ok: false };
+      const remote = resolveBranchRemote(branch, state.branches);
+      const destLabel = formatPushTarget(remote, branch);
       const ok = await askConfirm({
         title: "Force push with lease",
-        message: `Force-push ${branchLabel} using --force-with-lease --force-if-includes?\n\nThis overwrites remote history only if no unseen commits were pushed to the remote.`,
+        message: `Force-push ${destLabel} using --force-with-lease --force-if-includes?\n\nThis overwrites remote history only if no unseen commits were pushed to the remote.`,
         confirmLabel: "Force Push with Lease",
         destructive: true,
       });
       if (!ok) return { ok: false };
-      return repoStore.push(undefined, undefined, true, target);
+      return repoStore.push(remote, branch, true, target);
     } },
     { id: "rebase", label: "Interactive rebase…", description: "Open the rebase planner to review commits before applying changes", category: "Git actions", icon: GitBranch, closeBefore: true, disabledReason: worktree ?? (!state.currentBranch ? "Check out a branch first." : !host.onRebase ? "The rebase planner is unavailable in this window." : undefined), action: () => host.onRebase?.() },
     { id: "clean_branches", label: "Clean stale / dead branches…", description: "Identify and safely prune merged and stale branches with deadbranch", category: "Git actions", icon: Trash2, closeBefore: true, disabledReason: unavailable, action: () => dispatch("gitpulse:branch-cleanup") },
