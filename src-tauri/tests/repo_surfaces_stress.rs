@@ -71,7 +71,9 @@ fn a_deep_stash_stack_lists_coherently() {
         push_stash(dir, &format!("wip {i}"), &format!("content {i}\n"));
     }
 
-    let entries = stash::list(&dir.to_string_lossy()).unwrap().entries;
+    let entries = stash::list(&dir.to_string_lossy(), None, None)
+        .unwrap()
+        .entries;
     assert_eq!(entries.len(), DEPTH);
 
     let mut indices = HashSet::new();
@@ -109,7 +111,9 @@ fn concurrent_drops_never_destroy_an_unselected_entry() {
         push_stash(dir, &format!("wip {i}"), &format!("content {i}\n"));
     }
 
-    let snapshot = stash::list(&dir.to_string_lossy()).unwrap().entries;
+    let snapshot = stash::list(&dir.to_string_lossy(), None, None)
+        .unwrap()
+        .entries;
     let path = dir.to_string_lossy().into_owned();
     // Every thread targets a DIFFERENT index from the same snapshot. Only the
     // ones whose index still holds their oid may succeed.
@@ -136,7 +140,9 @@ fn concurrent_drops_never_destroy_an_unselected_entry() {
         .filter_map(|r| r.as_ref().ok())
         .cloned()
         .collect();
-    let remaining = stash::list(&dir.to_string_lossy()).unwrap().entries;
+    let remaining = stash::list(&dir.to_string_lossy(), None, None)
+        .unwrap()
+        .entries;
     let remaining_oids: HashSet<String> = remaining.iter().map(|e| e.oid.clone()).collect();
 
     // Conservation: every original entry is either dropped or still present,
@@ -181,10 +187,10 @@ fn repeated_push_and_pop_cycles_return_to_an_empty_stack() {
             &format!("round {round}"),
             &format!("content {round}\n"),
         );
-        let entry = stash::list(&path).unwrap().entries[0].clone();
+        let entry = stash::list(&path, None, None).unwrap().entries[0].clone();
         stash::run_action_with(&path, StashAction::Pop, entry.index, &entry.oid, allow).unwrap();
         assert!(
-            stash::list(&path).unwrap().entries.is_empty(),
+            stash::list(&path, None, None).unwrap().entries.is_empty(),
             "round {round}: pop left an entry behind"
         );
         // The popped content is back in the working tree; reset for the next
@@ -201,7 +207,9 @@ fn concurrent_listing_is_consistent_and_side_effect_free() {
     for i in 0..8 {
         push_stash(dir, &format!("wip {i}"), &format!("content {i}\n"));
     }
-    let expected = stash::list(&dir.to_string_lossy()).unwrap().entries;
+    let expected = stash::list(&dir.to_string_lossy(), None, None)
+        .unwrap()
+        .entries;
     let path = dir.to_string_lossy().into_owned();
 
     let handles: Vec<_> = (0..10)
@@ -210,7 +218,7 @@ fn concurrent_listing_is_consistent_and_side_effect_free() {
             let expected = expected.clone();
             std::thread::spawn(move || {
                 for _ in 0..20 {
-                    assert_eq!(stash::list(&path).unwrap().entries, expected);
+                    assert_eq!(stash::list(&path, None, None).unwrap().entries, expected);
                 }
             })
         })
@@ -218,7 +226,7 @@ fn concurrent_listing_is_consistent_and_side_effect_free() {
     for handle in handles {
         handle.join().expect("no listing thread may panic");
     }
-    assert_eq!(stash::list(&path).unwrap().entries, expected);
+    assert_eq!(stash::list(&path, None, None).unwrap().entries, expected);
 }
 
 /// Messages that break naive parsing must survive listing intact.
@@ -239,7 +247,9 @@ fn adversarial_stash_messages_survive_listing() {
         push_stash(dir, message, &format!("content {i}\n"));
     }
 
-    let entries = stash::list(&dir.to_string_lossy()).unwrap().entries;
+    let entries = stash::list(&dir.to_string_lossy(), None, None)
+        .unwrap()
+        .entries;
     assert_eq!(entries.len(), messages.len());
     // Every entry keeps a non-empty message and a distinct object id; none
     // collapsed into another's identity.
@@ -260,7 +270,9 @@ fn a_branch_name_with_separators_is_attributed_correctly() {
     run_git(dir, &["checkout", "-b", "feature/auth.v2/oauth"]);
     push_stash(dir, "half-done", "x\n");
 
-    let entries = stash::list(&dir.to_string_lossy()).unwrap().entries;
+    let entries = stash::list(&dir.to_string_lossy(), None, None)
+        .unwrap()
+        .entries;
     assert_eq!(entries[0].branch.as_deref(), Some("feature/auth.v2/oauth"));
     assert_eq!(entries[0].message, "half-done");
 }
@@ -285,7 +297,7 @@ fn many_remotes_list_without_cross_contamination() {
         .unwrap();
     }
 
-    let listed = remotes::list(&path).unwrap();
+    let listed = remotes::list(&path, None, None).unwrap();
     assert!(!listed.truncated);
     assert_eq!(listed.remotes.len(), COUNT);
     let names: HashSet<&str> = listed.remotes.iter().map(|r| r.name.as_str()).collect();
@@ -345,7 +357,7 @@ fn a_remote_name_that_prefixes_another_keeps_its_own_refs() {
         &["update-ref", "refs/remotes/origin-mirror/main", &head],
     );
 
-    let listed = remotes::list(&path).unwrap();
+    let listed = remotes::list(&path, None, None).unwrap();
     let origin = listed.remotes.iter().find(|r| r.name == "origin").unwrap();
     let mirror = listed
         .remotes
@@ -387,7 +399,7 @@ fn awkward_but_legal_remote_urls_round_trip() {
         .unwrap_or_else(|e| panic!("{name} ({url}) was refused: {e}", e = e.message()));
     }
 
-    let listed = remotes::list(&path).unwrap();
+    let listed = remotes::list(&path, None, None).unwrap();
     for (name, url) in cases {
         let found = listed
             .remotes
@@ -441,7 +453,7 @@ fn renaming_onto_an_existing_name_is_refused_and_leaves_both() {
         err = err.message()
     );
 
-    let listed = remotes::list(&path).unwrap();
+    let listed = remotes::list(&path, None, None).unwrap();
     let names: HashSet<&str> = listed.remotes.iter().map(|r| r.name.as_str()).collect();
     assert_eq!(names, HashSet::from(["origin", "upstream"]));
 }
@@ -485,7 +497,7 @@ fn renaming_moves_tracking_refs_with_the_remote() {
     )
     .unwrap();
 
-    let listed = remotes::list(&path).unwrap();
+    let listed = remotes::list(&path, None, None).unwrap();
     assert_eq!(listed.remotes.len(), 1);
     assert_eq!(listed.remotes[0].name, "upstream");
     assert_eq!(
@@ -575,7 +587,7 @@ fn sync_rewrites_urls_from_gitmodules_without_cloning() {
     )
     .unwrap();
 
-    let listed = submodules::list(&path).unwrap();
+    let listed = submodules::list(&path, None, None).unwrap();
     assert_eq!(listed.submodules.len(), 1);
     assert_eq!(listed.submodules[0].url.as_deref(), Some(new_url.as_str()));
 }

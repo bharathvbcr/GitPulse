@@ -23,7 +23,7 @@ fn base_repo() -> tempfile::TempDir {
 }
 
 fn oids(path: &Path) -> Vec<String> {
-    list(path.to_str().unwrap())
+    list(path.to_str().unwrap(), None, None)
         .unwrap()
         .entries
         .into_iter()
