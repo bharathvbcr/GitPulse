@@ -249,14 +249,6 @@ const NO_TS_MIRROR = new Map<string, string>([
     "rides in PlatformInfo inside the DiagnosticsBundle that desktop/diagnostics.rs serializes into the receipt's bundle_json string; the frontend copies or downloads that text and never parses it",
   ],
   [
-    "PlaybookSkipReason",
-    "internal to github/ci_watch_playbook.rs: no command or event returns it, so no frontend code can see the variant",
-  ],
-  [
-    "PlaybookEvaluation",
-    "internal to github/ci_watch_playbook.rs: no command or event returns it, so no frontend code can see the variant",
-  ],
-  [
     "SecretCopyCategory",
     "produced by leak_scan/worktree_include.rs scan_worktree_include, which only tests call; no command returns it to the frontend",
   ],
@@ -311,10 +303,6 @@ const NO_TS_MIRROR = new Map<string, string>([
   [
     "AttemptTarget",
     "declared in runner/types.rs but not carried by any command or event payload, so the frontend cannot see it",
-  ],
-  [
-    "TaskSourceKind",
-    "lives in the task_source module (NormalizedExternalTask, SourceSyncReport), which nothing outside task_source/ references, so no command or event carries it",
   ],
   [
     "Workspace",
