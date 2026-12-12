@@ -11,6 +11,15 @@ name = "waylode_protocol"
 path = "src/lib.rs"
 crate-type = ["rlib", "staticlib", "cdylib"]
 
+[features]
+default = []
+schema-export = ["dep:schemars"]
+
+[[bin]]
+name = "export-wire-schema"
+path = "src/bin/export_wire_schema.rs"
+required-features = ["schema-export"]
+
 [dependencies]
 base64 = "0.23"
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
@@ -18,6 +27,7 @@ ed25519-dalek = { version = "3", default-features = false, features = ["fast", "
 getrandom = "0.4"
 hkdf = "0.13"
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
+schemars = { version = "1", optional = true }
 serde = { version = "1", features = ["derive"] }
 # `float_roundtrip`: the default parser can round a literal one ulp off, so a float the
 # canonicalizer validated would be signed as a different number (found by fuzzing).

@@ -42,12 +42,12 @@ function makeAntigravityIdleSession(): SessionSnapshot {
     repo_label: "Waylode",
     worktree_path: "/Users/dev/GitPulse",
     branch: "main",
-    harness: "antigravity",
+    harness: "agy",
     title: "Antigravity IDE Session",
     presence: "idle",
     fully_idle: true,
     capabilities: {
-      harness: "antigravity",
+      harness: "agy",
       approval_channel: "native_only",
       supports_remote_approval: false,
       supports_active_steering: true,
@@ -62,7 +62,9 @@ function makeAntigravityIdleSession(): SessionSnapshot {
   };
 }
 
-function createHarness() {
+function createHarness(overrides?: {
+  fetchJson?: <T>(method: "GET" | "POST" | "DELETE", path: string, body?: unknown) => Promise<T>;
+}) {
   const sent: Array<Record<string, unknown>> = [];
   const urls: string[] = [];
   let activeSocket: EncryptedTunnelSocket | null = null;
@@ -82,6 +84,7 @@ function createHarness() {
     },
     transport: {
       protocol: "noise_ik_gptf_v1",
+      fetchJson: overrides?.fetchJson,
       connectEncrypted(url) {
         urls.push(url);
         const ws: EncryptedTunnelSocket = {
@@ -115,18 +118,31 @@ describe("ControlPlaneClient state machine", () => {
     client.connect();
     getSocket().onopen?.();
 
-    // Initial connect requests snapshot
-    expect(sent.some((m) => m.type === "snapshot_resync_req")).toBe(true);
+    // Initial connect requests snapshot with canonical request_id
+    expect(sent).toContainEqual({
+      type: "snapshot_resync_req",
+      request_id: expect.any(String),
+    });
     sent.length = 0;
 
-    // Seed a stale ticket
+    // Seed initial cursor via inbox_snapshot, then add a stale ticket
     client.applyEvent({
-      type: "approval_created",
+      type: "inbox_snapshot",
+      host_id: "host-1",
       host_epoch: 1,
       seq: 5,
+      sessions: [],
+      open_approvals: [],
+      generated_at_ms: 1_700_000_000_000,
+    });
+    client.applyEvent({
+      type: "approval_created",
       ticket: makeTicket("tkt-stale"),
     });
     expect(client.getState().openTickets.map((t) => t.ticket_id)).toEqual(["tkt-stale"]);
+    // Cursor must not be corrupted by delta events that lack host_epoch/seq
+    expect(client.getState().hostEpoch).toBe(1);
+    expect(client.getState().lastSeq).toBe(5);
 
     // Relay reports cursor_gap
     client.applyEvent({
@@ -140,19 +156,19 @@ describe("ControlPlaneClient state machine", () => {
     expect(client.getState().hostEpoch).toBe(2);
     expect(sent).toContainEqual({
       type: "snapshot_resync_req",
-      after_epoch: 2,
-      after_seq: 5,
+      request_id: expect.any(String),
     });
     expect(client.getState().banners[0]?.kind).toBe("cursor_gap");
 
-    // Authoritative host inbox_snapshot arrives with current open ticket
+    // Authoritative host inbox_snapshot arrives with current open_approvals
     client.applyEvent({
       type: "inbox_snapshot",
+      host_id: "host-1",
       host_epoch: 2,
       seq: 55,
       sessions: [makeAntigravityIdleSession()],
-      open_tickets: [makeTicket("tkt-fresh")],
-      probe_gaps: [],
+      open_approvals: [makeTicket("tkt-fresh")],
+      generated_at_ms: 1_700_000_000_100,
     });
 
     expect(client.getState().resyncing).toBe(false);
@@ -164,20 +180,18 @@ describe("ControlPlaneClient state machine", () => {
     const { client } = createHarness();
     client.applyEvent({
       type: "approval_created",
-      host_epoch: 1,
-      seq: 10,
       ticket: makeTicket("tkt-late"),
     });
 
     client.applyEvent({
       type: "approval_resolved",
-      host_epoch: 1,
-      seq: 11,
-      ticket_id: "tkt-late",
-      host_id: "host-1",
-      outcome: "not_applied",
-      reason: "User returned to desktop keyboard; prompt released to native terminal.",
-      resolved_at: 1_700_000_050,
+      resolved: {
+        ticket_id: "tkt-late",
+        host_id: "host-1",
+        outcome: "not_applied",
+        reason: "User returned to desktop keyboard; prompt released to native terminal.",
+        resolved_at: 1_700_000_050,
+      },
     });
 
     expect(client.getState().openTickets).toHaveLength(0);
@@ -195,11 +209,12 @@ describe("ControlPlaneClient state machine", () => {
 
     client.applyEvent({
       type: "inbox_snapshot",
+      host_id: "host-1",
       host_epoch: 1,
       seq: 1,
       sessions: [makeAntigravityIdleSession()],
-      open_tickets: [],
-      probe_gaps: [],
+      open_approvals: [],
+      generated_at_ms: 1_700_000_000_000,
     });
 
     const preview = await client.previewSteering({
@@ -230,9 +245,9 @@ describe("ControlPlaneClient state machine", () => {
       },
     });
     expect(confirm.status).toBe("queued");
-    expect(sent).toContainEqual(
-      expect.objectContaining({
-        type: "steering_confirm_req",
+    expect(sent).toContainEqual({
+      type: "steering_confirm_req",
+      req: expect.objectContaining({
         request_id: "req-agy-1",
         expect_route: "queued_next_turn",
         signed: expect.objectContaining({
@@ -240,7 +255,7 @@ describe("ControlPlaneClient state machine", () => {
           device_id: "ios-device-1",
         }),
       }),
-    );
+    });
 
     // Rejects unsigned or mismatched steering confirm (Opus #23 P1)
     await expect(
@@ -255,16 +270,82 @@ describe("ControlPlaneClient state machine", () => {
 
     client.applyEvent({
       type: "steering_expired",
-      host_epoch: 1,
-      seq: 2,
       request_id: "req-agy-1",
       session_key: "agy:repo:1",
-      harness: "antigravity",
-      message: "Queued steering message expired after 2h TTL without a new turn.",
+      expired_at: 1_700_007_200,
     });
 
     expect(client.getState().banners[0]?.kind).toBe("steering_expired");
     expect(client.getState().banners[0]?.session_key).toBe("agy:repo:1");
+  });
+
+  it("dispatches pty_output.data_b64, sends pty_input with consent_grant_id, handles revocation_list_update.list, and revokes devices via signed DELETE REST", async () => {
+    const restCalls: Array<{ method: string; path: string }> = [];
+    const { client, sent, getSocket } = createHarness({
+      fetchJson: async (method, path) => {
+        restCalls.push({ method, path });
+        return undefined as never;
+      },
+    });
+    client.connect();
+    getSocket().onopen?.();
+    sent.length = 0;
+
+    // pty_output uses data_b64 + chunk_seq
+    const receivedChunks: Array<{ sessionKey: string; dataB64: string }> = [];
+    const unsub = client.subscribePtyOutput((sessionKey, dataB64) => {
+      receivedChunks.push({ sessionKey, dataB64 });
+    });
+    client.applyEvent({
+      type: "pty_output",
+      session_key: "agy:repo:1",
+      chunk_seq: 1,
+      data_b64: utf8ToBase64("hello pty\n"),
+    });
+    unsub();
+    expect(receivedChunks).toEqual([
+      { sessionKey: "agy:repo:1", dataB64: utf8ToBase64("hello pty\n") },
+    ]);
+
+    // pty_input sends consent_grant_id
+    client.grantPtyConsent({
+      scope: "pty.input",
+      host_id: "host-1",
+      session_key: "agy:repo:1",
+      device_id: "ios-device-1",
+      audit_id: "grant-audit-42",
+      granted_at_ms: 1_700_000_000_000,
+      expires_at_ms: 1_700_000_600_000,
+    });
+    client.sendPtyInput("agy:repo:1", utf8ToBase64("ls\n"), 1_700_000_000_000);
+    expect(sent).toContainEqual({
+      type: "pty_input",
+      session_key: "agy:repo:1",
+      consent_grant_id: "grant-audit-42",
+      data_b64: utf8ToBase64("ls\n"),
+    });
+
+    // revokeDevice uses signed DELETE /v1/devices/{id} REST endpoint instead of fake WS event
+    await client.revokeDevice("old-ipad-9");
+    expect(restCalls).toEqual([{ method: "DELETE", path: "/v1/devices/old-ipad-9" }]);
+
+    // Fail closed when transport has neither revokeDevice nor fetchJson
+    const { client: noRestClient } = createHarness();
+    await expect(noRestClient.revokeDevice("old-ipad-9")).rejects.toThrow(/Fail-closed/i);
+
+    // revocation_list_update reads nested list.revoked_device_ids
+    client.applyEvent({
+      type: "revocation_list_update",
+      list: {
+        version: 4,
+        issued_at: 1_700_000_000,
+        expires_at: 1_900_000_000,
+        revoked_device_ids: ["ios-device-1"],
+        identity_sig_b64: "ed25519Sig==",
+      },
+    });
+    expect(client.getState().connectionState).toBe("revoked");
+    expect(client.getState().banners[0]?.kind).toBe("revoked");
   });
 
   it("evicts state and stops reconnecting immediately on close code 4003", () => {
@@ -273,8 +354,6 @@ describe("ControlPlaneClient state machine", () => {
     getSocket().onopen?.();
     client.applyEvent({
       type: "approval_created",
-      host_epoch: 1,
-      seq: 1,
       ticket: makeTicket("tkt-1"),
     });
 
@@ -284,6 +363,25 @@ describe("ControlPlaneClient state machine", () => {
     expect(client.getState().openTickets).toHaveLength(0);
     expect(getTimers()).toHaveLength(0);
     expect(client.getState().banners[0]?.kind).toBe("revoked");
+  });
+
+  it("rejects malformed inbound events at the schema validation boundary", () => {
+    const { client, getSocket } = createHarness();
+    client.connect();
+    getSocket().onopen?.();
+
+    // Old drifted inbox_snapshot with open_tickets instead of open_approvals is rejected fail-closed
+    getSocket().onmessage?.({
+      data: JSON.stringify({
+        type: "inbox_snapshot",
+        host_epoch: 1,
+        seq: 1,
+        sessions: [],
+        open_tickets: [makeTicket("drifted-ticket")],
+      }),
+    });
+    expect(client.getState().openTickets).toHaveLength(0);
+    expect(client.getState().lastSeq).toBe(0);
   });
 
   it("bounds jittered reconnect backoff strictly inside [250ms, 15000ms]", () => {
@@ -329,7 +427,7 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
     }
   });
 
-  it("completes 2-step Noise IK bound to <host_id>:<host_epoch>, signs WS/HTTP with Ed25519, encrypts OuterFrames, and rejects plaintext", async () => {
+  it("completes 2-step Noise IK over GPTF v1 OuterFrames bound to <host_id>:<host_epoch>, signs WS/HTTP with Ed25519, encrypts OuterFrames, and rejects plaintext", async () => {
     const capturedHeaders: Array<Record<string, string>> = [];
     const capturedUrls: string[] = [];
     const fetchedHeaders: Array<Record<string, string>> = [];
@@ -432,22 +530,37 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
     expect(tunnelCalls).toContain("init:mac-studio-1:7:7");
     expect(client.getState().connectionState).toBe("connecting");
 
+    // Noise IK handshake msg1 is sent as a GPTF v1 OuterFrame (seq: 0, class: "control")
     const initFrame = JSON.parse(rawSent[0]!) as Record<string, unknown>;
-    expect(initFrame.type).toBe("noise_ik_init");
-    expect(initFrame.stream_id).toBe("mac-studio-1:7");
-    expect(initFrame.handshake_init_b64).toBe("noiseInitPayload==");
+    expect(initFrame).toEqual({
+      v: 1,
+      frame_id: "mac-studio-1:7:hs1",
+      stream_id: "mac-studio-1:7",
+      seq: 0,
+      from_device: "ios-dev-42",
+      to_devices: ["mac-studio-1"],
+      ttl_sec: 30,
+      class: "control",
+      ciphertext_b64: "noiseInitPayload==",
+    });
 
     // Queued send before handshake completion must NOT emit plaintext JSON
     client.requestInboxSnapshot();
     await new Promise((r) => setTimeout(r, 10));
     expect(rawSent).toHaveLength(1);
 
-    // Complete Noise IK handshake
+    // Complete Noise IK handshake via responder GPTF v1 OuterFrame (seq: 0, class: "control")
     rawSocket!.onmessage?.({
       data: JSON.stringify({
-        type: "noise_ik_resp",
+        v: 1,
+        frame_id: "mac-studio-1:7:hs2",
         stream_id: "mac-studio-1:7",
-        handshake_resp_b64: "noiseRespMsg2==",
+        seq: 0,
+        from_device: "mac-studio-1",
+        to_devices: ["ios-dev-42"],
+        ttl_sec: 30,
+        class: "control",
+        ciphertext_b64: "noiseRespMsg2==",
       }),
     });
     await new Promise((r) => setTimeout(r, 20));
@@ -467,8 +580,6 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
     rawSocket!.onmessage?.({
       data: JSON.stringify({
         type: "approval_created",
-        host_epoch: 7,
-        seq: 1,
         ticket: makeTicket("forged-plaintext"),
       }),
     });
@@ -478,8 +589,6 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
     // Encrypted OuterFrame with mismatched stream_id must also be rejected
     const badStreamPlain = JSON.stringify({
       type: "approval_created",
-      host_epoch: 7,
-      seq: 1,
       ticket: makeTicket("wrong-stream"),
     });
     rawSocket!.onmessage?.({
@@ -501,8 +610,6 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
     // Valid encrypted OuterFrame decrypts & updates state
     const validPlain = JSON.stringify({
       type: "approval_created",
-      host_epoch: 7,
-      seq: 2,
       ticket: makeTicket("tkt-e2ee-ok"),
     });
     rawSocket!.onmessage?.({

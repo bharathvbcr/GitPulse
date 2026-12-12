@@ -15,6 +15,7 @@
 import {
   assertCleanSignedApprovalDecision,
   assertCleanSignedSteeringConfirm,
+  parseControlPlaneEvent,
   type ApprovalResolvedEvent,
   type ApprovalTicket,
   type ControlPlaneEvent,
@@ -276,7 +277,8 @@ export class ControlPlaneClient {
     if (event.type === "steering_confirm_req" && event.req.signed !== undefined) {
       assertCleanSignedSteeringConfirm(event.req.signed);
     }
-    this.ws.send(JSON.stringify(event));
+    const validated = parseControlPlaneEvent(event);
+    this.ws.send(JSON.stringify(validated));
   }
 
   /** Submits a hardware-signed P-256 `SignedApprovalDecision` (enforces Opus P0-4). */
@@ -417,10 +419,8 @@ export class ControlPlaneClient {
     socket.onMessage((raw) => {
       if (this.ws !== socket) return;
       try {
-        const parsed = JSON.parse(raw) as ControlPlaneEvent;
-        if (parsed && typeof parsed === "object" && typeof parsed.type === "string") {
-          this.handleEvent(parsed);
-        }
+        const parsed = parseControlPlaneEvent(JSON.parse(raw));
+        this.handleEvent(parsed);
       } catch (err) {
         this.lastError = err instanceof Error ? err.message : String(err);
         this.emitState();

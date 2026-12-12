@@ -43,9 +43,9 @@ describe("Honest capability badges across harnesses", () => {
   it("labels Antigravity honestly as Ungated / Native Only + Queued — Next Turn", () => {
     const badges = deriveCapabilityBadges(
       makeSession({
-        harness: "antigravity",
+        harness: "agy",
         capabilities: {
-          harness: "antigravity",
+          harness: "agy",
           approval_channel: "native_only",
           supports_remote_approval: false,
           supports_active_steering: true,
