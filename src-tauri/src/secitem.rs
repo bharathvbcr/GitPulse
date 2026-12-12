@@ -23,6 +23,12 @@ pub trait GenericPasswords: Send + Sync {
     fn exists(&self, service: &str, account: &str) -> Result<bool, String>;
     /// Creates the item; an item already there is an error, never an update.
     fn add(&self, service: &str, account: &str, secret: &[u8]) -> Result<(), String>;
+    /// Creates or atomically replaces the item without deleting the previous
+    /// secret before the replacement is persisted when the backend supports it.
+    fn upsert(&self, service: &str, account: &str, secret: &[u8]) -> Result<(), String> {
+        self.delete(service, account)?;
+        self.add(service, account, secret)
+    }
     /// Removes the item. Removing one that is not there succeeds.
     fn delete(&self, service: &str, account: &str) -> Result<(), String>;
 }
@@ -98,6 +104,19 @@ impl GenericPasswords for MemGenericPasswords {
         }
         if !self.drop_add.load(Ordering::SeqCst) {
             items.insert(id, secret.to_vec());
+        }
+        Ok(())
+    }
+    fn upsert(&self, service: &str, account: &str, secret: &[u8]) -> Result<(), String> {
+        self.ops.lock().unwrap().push(format!("upsert {service}"));
+        if self.fail_add.load(Ordering::SeqCst) {
+            return Err("add refused".into());
+        }
+        if !self.drop_add.load(Ordering::SeqCst) {
+            self.items
+                .lock()
+                .unwrap()
+                .insert((service.to_string(), account.to_string()), secret.to_vec());
         }
         Ok(())
     }
@@ -399,6 +418,10 @@ mod macos {
             }
         }
 
+        fn upsert(&self, service: &str, account: &str, secret: &[u8]) -> Result<(), String> {
+            SecItems::upsert(self, service, account, secret)
+        }
+
         fn delete(&self, service: &str, account: &str) -> Result<(), String> {
             let service = cf_str(service)?;
             let account = cf_str(account)?;
@@ -660,6 +683,10 @@ mod linux {
             self.create_item(&conn, service, account, secret, false)
         }
 
+        fn upsert(&self, service: &str, account: &str, secret: &[u8]) -> Result<(), String> {
+            SecItems::upsert(self, service, account, secret)
+        }
+
         fn delete(&self, service: &str, account: &str) -> Result<(), String> {
             let conn = connect_unlocked()?;
             let (unlocked, locked) = search_items(&conn, service, account)?;
@@ -692,10 +719,49 @@ mod linux {
     }
 }
 
+/// Case-preserving Windows Credential Manager target name.
+///
+/// Windows Credential Manager compares `TargetName` case-insensitively, so
+/// distinct case-sensitive `service`/`account` pairs (e.g. access groups
+/// `prod` vs `Prod`) must include a case-sensitive SHA-256 disambiguator so
+/// provisioning and lookup never collide across groups.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn windows_target_name(service: &str, account: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"waylode-win-cred-target/v1\0");
+    hasher.update(service.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(account.as_bytes());
+    let digest = hasher.finalize();
+    let mut tag = String::with_capacity(16);
+    for b in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut tag, "{b:02x}");
+    }
+    format!("waylode:{service}:{account}:{tag}")
+}
+
+/// Generation-scoped Windows Credential Manager chunk target name so replacing
+/// a chunked secret writes the new generation before retiring the old one.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn windows_chunk_target_name(
+    service: &str,
+    account: &str,
+    generation: u64,
+    idx: u32,
+) -> String {
+    format!(
+        "{}#g:{generation:016x}:c:{idx}",
+        windows_target_name(service, account)
+    )
+}
+
 #[cfg(target_os = "windows")]
 mod windows {
-    use super::GenericPasswords;
+    use super::{windows_chunk_target_name, windows_target_name, GenericPasswords};
     use crate::remote::config::KeychainStatus;
+    use sha2::{Digest, Sha256};
     use windows_sys::Win32::Foundation::{
         GetLastError, ERROR_LOGON_FAILURE, ERROR_NOT_FOUND, ERROR_NO_SUCH_LOGON_SESSION, FILETIME,
     };
@@ -709,7 +775,7 @@ mod windows {
     /// Payloads larger than `SINGLE_BLOB_LIMIT` are split transparently across indexed chunks
     /// so workspace `.env` payloads up to 256 KiB fit cleanly in Credential Manager.
     const SINGLE_BLOB_LIMIT: usize = 2048;
-    const CHUNK_MAGIC: &[u8; 8] = b"WLCHKV1\0";
+    const CHUNK_MAGIC_V2: &[u8; 8] = b"WLCHKV2\0";
 
     struct CredGuard(*mut CREDENTIALW);
 
@@ -724,14 +790,6 @@ mod windows {
 
     fn encode_wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
-    fn target_name(service: &str, account: &str) -> String {
-        format!("waylode:{service}:{account}")
-    }
-
-    fn chunk_target_name(service: &str, account: &str, idx: u32) -> String {
-        format!("waylode:{service}:{account}#chunk:{idx}")
     }
 
     fn map_win_err(op: &str, code: u32) -> String {
@@ -823,17 +881,39 @@ mod windows {
         Ok(())
     }
 
-    fn parse_chunk_header(raw: &[u8]) -> Option<u32> {
-        if raw.len() == 12 && &raw[..8] == CHUNK_MAGIC {
-            Some(u32::from_be_bytes([raw[8], raw[9], raw[10], raw[11]]))
+    fn parse_chunk_header(raw: &[u8]) -> Option<(u64, u32)> {
+        if raw.len() == 20 && &raw[..8] == CHUNK_MAGIC_V2 {
+            let gen_tag = u64::from_be_bytes([
+                raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+            ]);
+            let count = u32::from_be_bytes([raw[16], raw[17], raw[18], raw[19]]);
+            Some((gen_tag, count))
         } else {
             None
         }
     }
 
+    fn next_generation(service: &str, account: &str, secret: &[u8], previous: Option<u64>) -> u64 {
+        let mut hasher = Sha256::new();
+        hasher.update(b"waylode-win-cred-gen/v2\0");
+        hasher.update(service.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(account.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(secret);
+        let digest = hasher.finalize();
+        let candidate = u64::from_be_bytes([
+            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+        ]);
+        match previous {
+            Some(prev) if prev == candidate => prev.wrapping_add(1),
+            _ => candidate,
+        }
+    }
+
     /// Non-blocking probe of Windows Credential Manager availability.
     pub(crate) fn probe_keychain_status(access_group: &str) -> KeychainStatus {
-        let probe_target = format!("waylode:probe:{access_group}");
+        let probe_target = windows_target_name("probe", access_group);
         let wide_target = encode_wide(&probe_target);
         let mut ptr: *mut CREDENTIALW = std::ptr::null_mut();
         // SAFETY: `wide_target` is null-terminated UTF-16 and `ptr` is a valid out-pointer.
@@ -873,36 +953,74 @@ mod windows {
             account: &str,
             secret: &[u8],
         ) -> Result<(), String> {
-            // Clear any previous chunked representation before writing.
-            self.delete(service, account)?;
-            let primary = target_name(service, account);
+            let primary = windows_target_name(service, account);
+            let prev_chunks = match read_raw(&primary)? {
+                Some(mut raw) => {
+                    let parsed = parse_chunk_header(&raw);
+                    raw.zeroize();
+                    parsed
+                }
+                None => None,
+            };
+
             if secret.len() <= SINGLE_BLOB_LIMIT && parse_chunk_header(secret).is_none() {
-                return write_raw(&primary, account, secret);
+                // Atomic replacement via `CredWriteW`: never delete the current
+                // credential before the replacement is persisted.
+                write_raw(&primary, account, secret)?;
+                if let Some((old_gen, old_count)) = prev_chunks {
+                    for idx in 0..old_count {
+                        let target = windows_chunk_target_name(service, account, old_gen, idx);
+                        let _ = delete_raw(&target);
+                    }
+                }
+                return Ok(());
             }
+
             let chunks: Vec<&[u8]> = secret.chunks(SINGLE_BLOB_LIMIT).collect();
             let count = u32::try_from(chunks.len())
                 .map_err(|_| "secret chunk count overflow".to_string())?;
+            let generation = next_generation(service, account, secret, prev_chunks.map(|(g, _)| g));
+            let mut written_targets = Vec::with_capacity(chunks.len());
             for (idx, chunk) in chunks.iter().enumerate() {
-                let target = chunk_target_name(service, account, idx as u32);
-                write_raw(&target, account, chunk)?;
+                let target = windows_chunk_target_name(service, account, generation, idx as u32);
+                if let Err(err) = write_raw(&target, account, chunk) {
+                    for written in &written_targets {
+                        let _ = delete_raw(written);
+                    }
+                    return Err(err);
+                }
+                written_targets.push(target);
             }
-            let mut header = [0u8; 12];
-            header[..8].copy_from_slice(CHUNK_MAGIC);
-            header[8..12].copy_from_slice(&count.to_be_bytes());
-            write_raw(&primary, account, &header)
+            let mut header = [0u8; 20];
+            header[..8].copy_from_slice(CHUNK_MAGIC_V2);
+            header[8..16].copy_from_slice(&generation.to_be_bytes());
+            header[16..20].copy_from_slice(&count.to_be_bytes());
+            if let Err(err) = write_raw(&primary, account, &header) {
+                for written in &written_targets {
+                    let _ = delete_raw(written);
+                }
+                return Err(err);
+            }
+            if let Some((old_gen, old_count)) = prev_chunks {
+                for idx in 0..old_count {
+                    let target = windows_chunk_target_name(service, account, old_gen, idx);
+                    let _ = delete_raw(&target);
+                }
+            }
+            Ok(())
         }
     }
 
     impl GenericPasswords for SecItems {
         fn read(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, String> {
-            let primary = target_name(service, account);
+            let primary = windows_target_name(service, account);
             let Some(raw) = read_raw(&primary)? else {
                 return Ok(None);
             };
-            if let Some(count) = parse_chunk_header(&raw) {
+            if let Some((generation, count)) = parse_chunk_header(&raw) {
                 let mut assembled = Vec::new();
                 for idx in 0..count {
-                    let target = chunk_target_name(service, account, idx);
+                    let target = windows_chunk_target_name(service, account, generation, idx);
                     let Some(mut part) = read_raw(&target)? else {
                         assembled.zeroize();
                         return Err(format!(
@@ -918,7 +1036,7 @@ mod windows {
         }
 
         fn exists(&self, service: &str, account: &str) -> Result<bool, String> {
-            let primary = target_name(service, account);
+            let primary = windows_target_name(service, account);
             match read_raw(&primary)? {
                 Some(mut raw) => {
                     raw.zeroize();
@@ -932,18 +1050,24 @@ mod windows {
             if self.exists(service, account)? {
                 return Err("duplicate item".into());
             }
-            self.upsert(service, account, secret)
+            SecItems::upsert(self, service, account, secret)
+        }
+
+        fn upsert(&self, service: &str, account: &str, secret: &[u8]) -> Result<(), String> {
+            SecItems::upsert(self, service, account, secret)
         }
 
         fn delete(&self, service: &str, account: &str) -> Result<(), String> {
-            let primary = target_name(service, account);
+            let primary = windows_target_name(service, account);
             if let Some(mut raw) = read_raw(&primary)? {
-                let chunk_count = parse_chunk_header(&raw);
+                let chunk_info = parse_chunk_header(&raw);
                 raw.zeroize();
-                if let Some(count) = chunk_count {
+                if let Some((generation, count)) = chunk_info {
                     for idx in 0..count {
-                        let target = chunk_target_name(service, account, idx);
-                        let _ = delete_raw(&target);
+                        let target = windows_chunk_target_name(service, account, generation, idx);
+                        // Propagate chunk deletion failures while keeping `primary`
+                        // intact so retries can still discover and remove remaining chunks.
+                        delete_raw(&target)?;
                     }
                 }
             }
@@ -976,5 +1100,37 @@ mod tests {
         assert!(!store.exists("svc", "acct").unwrap());
         // Deleting a missing item succeeds idempotently.
         store.delete("svc", "acct").unwrap();
+    }
+
+    #[test]
+    fn windows_target_name_preserves_case_across_distinct_trust_groups() {
+        let prod = windows_target_name("com.gitpulse.remote.signing.prod", "identity_pub");
+        let prod_upper = windows_target_name("com.gitpulse.remote.signing.Prod", "identity_pub");
+        assert_ne!(
+            prod.to_ascii_lowercase(),
+            prod_upper.to_ascii_lowercase(),
+            "case-distinct trust groups must map to case-insensitively distinct Windows targets"
+        );
+        // Same inputs produce deterministic targets for provisioning and lookup.
+        assert_eq!(
+            prod,
+            windows_target_name("com.gitpulse.remote.signing.prod", "identity_pub")
+        );
+        // Distinct generations produce distinct chunk targets for atomic replacement.
+        let gen1 = windows_chunk_target_name("svc", "acct", 1, 0);
+        let gen2 = windows_chunk_target_name("svc", "acct", 2, 0);
+        assert_ne!(gen1.to_ascii_lowercase(), gen2.to_ascii_lowercase());
+    }
+
+    #[test]
+    fn upsert_preserves_previous_secret_when_write_fails() {
+        let store = MemGenericPasswords::default();
+        store.add("svc", "acct", b"original-value").unwrap();
+        store.fail_add.store(true, Ordering::SeqCst);
+        assert!(store.upsert("svc", "acct", b"replacement").is_err());
+        assert_eq!(
+            store.read("svc", "acct").unwrap(),
+            Some(b"original-value".to_vec())
+        );
     }
 }

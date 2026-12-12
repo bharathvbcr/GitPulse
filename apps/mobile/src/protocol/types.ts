@@ -280,6 +280,21 @@ export interface WakePushFrame {
   readonly preview_ct_b64?: string;
 }
 
+export interface SecretTransferFrame {
+  readonly transfer_id: string;
+  readonly sender_device_id: string;
+  readonly repo_fingerprint: string;
+  readonly repo_label?: string;
+  readonly filename: string;
+  readonly payload_sha256: string;
+  readonly total_bytes: number;
+  readonly chunk_index: number;
+  readonly total_chunks: number;
+  readonly chunk_b64: string;
+  readonly issued_at: number;
+  readonly expires_at: number;
+}
+
 /**
  * Matches `src-tauri/crates/waylode-protocol/src/wire.rs` `ControlPlaneEvent` (`tag = "type"`, snake_case, board #18).
  */
@@ -366,6 +381,10 @@ export type ControlPlaneEvent =
   | {
       readonly type: "revocation_list_update";
       readonly revocation_list: SignedRevocationList;
+    }
+  | {
+      readonly type: "secret_transfer";
+      readonly transfer: SecretTransferFrame;
     }
   | { readonly type: "ping"; readonly ts_ms: number }
   | { readonly type: "pong"; readonly ts_ms: number };

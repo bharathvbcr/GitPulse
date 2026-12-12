@@ -287,6 +287,14 @@ fn valid_env_name(name: &str) -> bool {
 }
 
 fn parse_dotenv_value(raw: &str) -> Result<Zeroizing<String>, &'static str> {
+    let val = parse_dotenv_value_inner(raw)?;
+    if val.contains('\0') {
+        return Err("value must not contain NUL bytes");
+    }
+    Ok(val)
+}
+
+fn parse_dotenv_value_inner(raw: &str) -> Result<Zeroizing<String>, &'static str> {
     if let Some(rest) = raw.strip_prefix('\'') {
         let end = rest.find('\'').ok_or("unterminated single-quoted value")?;
         let trailing = rest[end + 1..].trim();
@@ -401,12 +409,9 @@ pub fn store_workspace_secrets(
     validate_hex_sha256(repo_fingerprint, "repo_fingerprint")?;
     let parsed = parse_dotenv(payload)?;
     let count = parsed.len();
-    // Delete then add so any previously created item is cleanly replaced.
+    // Atomic upsert so an existing workspace secret is preserved if the write fails.
     store
-        .delete(WORKSPACE_SECRETS_SERVICE, repo_fingerprint)
-        .map_err(SecretTransferError::KeychainError)?;
-    store
-        .add(WORKSPACE_SECRETS_SERVICE, repo_fingerprint, payload)
+        .upsert(WORKSPACE_SECRETS_SERVICE, repo_fingerprint, payload)
         .map_err(SecretTransferError::KeychainError)?;
     Ok(count)
 }
@@ -569,6 +574,7 @@ struct InFlightTransfer {
 
 struct StagedTransfer {
     summary: PendingSecretTransferSummary,
+    expires_at: i64,
     payload: Zeroizing<Vec<u8>>,
 }
 
@@ -692,8 +698,17 @@ impl SecretTransferReceiver {
             )));
         }
 
-        // Purge expired in-flight transfers before inserting.
+        // Purge expired in-flight and staged transfers before inserting.
         self.in_flight.retain(|_, v| v.expires_at > now_secs);
+        self.staged.retain(|_, v| v.expires_at > now_secs);
+
+        // Bind consent to an immutable staged transfer: reject overwriting an
+        // already-staged transfer_id while awaiting user confirmation.
+        if self.staged.contains_key(&frame.transfer_id) {
+            return Err(SecretTransferError::MalformedFrame(
+                "transfer_id is already staged awaiting confirmation".into(),
+            ));
+        }
 
         if !self.in_flight.contains_key(&frame.transfer_id) {
             if self.in_flight.len() >= MAX_PENDING_TRANSFERS {
@@ -791,6 +806,7 @@ impl SecretTransferReceiver {
             frame.transfer_id.clone(),
             StagedTransfer {
                 summary: summary.clone(),
+                expires_at: completed.expires_at,
                 payload: assembled,
             },
         );
@@ -798,38 +814,74 @@ impl SecretTransferReceiver {
     }
 
     /// Explicitly confirms a staged transfer after the receiver verifies the
-    /// sender's `DeviceCertificate` and `repo_fingerprint`, sealing the secret
-    /// directly into the local OS keychain and zeroizing the staged copy.
+    /// sender's `DeviceCertificate`, `repo_fingerprint`, and `payload_sha256`,
+    /// re-checking transfer expiry and enforced revocation status immediately
+    /// before sealing the secret directly into the local OS keychain.
+    ///
+    /// If the OS keychain write fails (e.g. locked), the staged transfer is
+    /// retained so the receiver can retry once unlocked.
+    #[allow(clippy::too_many_arguments)]
     pub fn confirm_and_seal(
         &mut self,
         transfer_id: &str,
         expected_sender_device_id: &str,
         expected_repo_fingerprint: &str,
+        expected_payload_sha256: &str,
+        receiver_cert: &DeviceCertificate,
+        sender_cert: &DeviceCertificate,
+        revocations: &RevocationCache,
+        now_secs: i64,
         keychain: &dyn GenericPasswords,
     ) -> Result<SealedSecretSummary, SecretTransferError> {
         self.policy.require_allowed()?;
-        let staged = self.staged.remove(transfer_id).ok_or_else(|| {
-            SecretTransferError::ConfirmationMismatch(format!(
+        let Some(staged) = self.staged.get(transfer_id) else {
+            return Err(SecretTransferError::ConfirmationMismatch(format!(
                 "no staged secret transfer '{transfer_id}'"
-            ))
-        })?;
+            )));
+        };
+        if now_secs >= staged.expires_at {
+            let _ = self.staged.remove(transfer_id);
+            return Err(SecretTransferError::MalformedFrame(
+                "staged secret transfer expired before confirmation".into(),
+            ));
+        }
+        // Re-verify mutual DeviceCertificates + SignedRevocationList right before sealing.
+        if let Err(e) = revocations.verify_device_certificate(receiver_cert, now_secs) {
+            let _ = self.staged.remove(transfer_id);
+            return Err(SecretTransferError::CertificateVerification(format!(
+                "receiver cert: {e}"
+            )));
+        }
+        if let Err(e) = revocations.verify_device_certificate(sender_cert, now_secs) {
+            let _ = self.staged.remove(transfer_id);
+            return Err(SecretTransferError::CertificateVerification(format!(
+                "sender cert: {e}"
+            )));
+        }
         if staged.summary.sender_device_id != expected_sender_device_id
+            || sender_cert.device_id != expected_sender_device_id
             || staged.summary.repo_fingerprint != expected_repo_fingerprint
+            || staged.summary.payload_sha256 != expected_payload_sha256
         {
-            // `staged.payload` is dropped and zeroized on return.
             return Err(SecretTransferError::ConfirmationMismatch(
-                "confirmed sender_device_id or repo_fingerprint did not match staged transfer"
+                "confirmed sender_device_id, repo_fingerprint, or payload_sha256 did not match staged transfer"
                     .into(),
             ));
         }
         let vars = parse_dotenv(&staged.payload)?;
         let variable_names: Vec<String> = vars.iter().map(|v| v.name.clone()).collect();
+        // Persist BEFORE removing from `self.staged` so keychain errors remain retryable.
         store_workspace_secrets(keychain, &staged.summary.repo_fingerprint, &staged.payload)?;
+        let sealed = self.staged.remove(transfer_id).ok_or_else(|| {
+            SecretTransferError::ConfirmationMismatch(format!(
+                "no staged secret transfer '{transfer_id}'"
+            ))
+        })?;
         Ok(SealedSecretSummary {
-            transfer_id: staged.summary.transfer_id,
-            sender_device_id: staged.summary.sender_device_id,
-            repo_fingerprint: staged.summary.repo_fingerprint,
-            filename: staged.summary.filename,
+            transfer_id: sealed.summary.transfer_id,
+            sender_device_id: sealed.summary.sender_device_id,
+            repo_fingerprint: sealed.summary.repo_fingerprint,
+            filename: sealed.summary.filename,
             variable_names,
         })
     }

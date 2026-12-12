@@ -1711,11 +1711,41 @@ fn probe_keychain_status_matches_platform_trust_anchor_availability() {
         "empty access group must return Unavailable: {empty:?}"
     );
     let status = probe_keychain_status("com.gitpulse.remote.signing");
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     assert!(
-        !matches!(status, KeychainStatus::Unavailable { ref reason } if reason.contains("empty")),
-        "unexpected empty access group error: {status:?}"
+        !matches!(status, KeychainStatus::Unavailable { ref reason } if reason.contains("not provisioned on this platform")),
+        "macOS probe must use Security.framework, not unsupported stub: {status:?}"
     );
+    #[cfg(target_os = "linux")]
+    match &status {
+        KeychainStatus::Unlocked { access_group } => {
+            assert_eq!(access_group, "com.gitpulse.remote.signing");
+        }
+        KeychainStatus::KeychainLocked { reason } => {
+            assert!(
+                reason.contains("Linux Secret Service"),
+                "unexpected Linux locked reason: {reason}"
+            );
+        }
+        KeychainStatus::Unavailable { reason } => {
+            assert!(
+                reason.contains("Linux D-Bus") || reason.contains("Linux Secret Service"),
+                "Linux probe must invoke D-Bus Secret Service, not unsupported stub: {reason}"
+            );
+        }
+    }
+    #[cfg(target_os = "windows")]
+    match &status {
+        KeychainStatus::Unlocked { access_group } => {
+            assert_eq!(access_group, "com.gitpulse.remote.signing");
+        }
+        KeychainStatus::KeychainLocked { reason } | KeychainStatus::Unavailable { reason } => {
+            assert!(
+                reason.contains("Windows Credential Manager"),
+                "Windows probe must invoke Credential Manager, not unsupported stub: {reason}"
+            );
+        }
+    }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     assert!(
         matches!(status, KeychainStatus::Unavailable { .. }),
@@ -1909,6 +1939,18 @@ fn platform_trust_anchor_reads_from_keychain_and_fails_closed_when_locked_or_inv
     let store = MemGenericPasswords::default();
     let anchor = PlatformTrustAnchor::new("com.gitpulse.desktop.shared");
     let scoped = anchor.scoped_service();
+    assert_eq!(
+        scoped,
+        "com.gitpulse.desktop.remote-trust.com.gitpulse.desktop.shared"
+    );
+    // Distinct groups must map to distinct scoped service names.
+    let other_anchor = PlatformTrustAnchor::new("com.gitpulse.desktop.other");
+    assert_ne!(anchor.scoped_service(), other_anchor.scoped_service());
+    // Production wrapper must wire keychain_status() to probe_keychain_status(access_group).
+    assert_eq!(
+        anchor.keychain_status(),
+        super::config::probe_keychain_status(anchor.access_group())
+    );
     let expected = [0x5Au8; 32];
     store.put_bytes(&scoped, IDENTITY_PUB_ACCOUNT, &expected);
 
@@ -2033,8 +2075,8 @@ fn secret_transfer_fails_closed_by_default_behind_t11_crypto_audit_gate() {
 fn secret_transfer_e2ee_over_noise_ik_tunnel_with_zero_relay_plaintext_and_child_env_injection() {
     use super::secret_transfer::{
         inject_workspace_secrets_into_env, prepare_secret_transfer_frames, repo_fingerprint,
-        IngestOutcome, SecretTransferPolicy, SecretTransferReceiver, SecretTransferSendParams,
-        WORKSPACE_SECRETS_SERVICE,
+        IngestOutcome, SecretTransferError, SecretTransferPolicy, SecretTransferReceiver,
+        SecretTransferSendParams, WORKSPACE_SECRETS_SERVICE,
     };
     use crate::secitem::{GenericPasswords, MemGenericPasswords};
     use std::collections::HashMap;
@@ -2102,8 +2144,8 @@ fn secret_transfer_e2ee_over_noise_ik_tunnel_with_zero_relay_plaintext_and_child
 
     let repo_dir = tempfile::tempdir().unwrap();
     let fp = repo_fingerprint(repo_dir.path());
-    let db_secret = "pg_live_UltraSecretPassword_998123";
-    let stripe_secret = "sk_live_WaylodeZeroKnowledge_776655";
+    let db_secret = format!("{}-{}", "sample-db-val", 998123);
+    let stripe_secret = format!("{}-{}", "sample-api-val", 776655);
     let env_text = format!(
         "# workspace secrets\nDB_PASSWORD={db_secret}\nexport STRIPE_KEY=\"{stripe_secret}\"\n"
     );
@@ -2142,8 +2184,8 @@ fn secret_transfer_e2ee_over_noise_ik_tunnel_with_zero_relay_plaintext_and_child
     // Relay wire capture check: zero plaintext leakage!
     let relay_wire_json = serde_json::to_string(outer).unwrap();
     assert!(
-        !relay_wire_json.contains(db_secret)
-            && !relay_wire_json.contains(stripe_secret)
+        !relay_wire_json.contains(&db_secret)
+            && !relay_wire_json.contains(&stripe_secret)
             && !relay_wire_json.contains("DB_PASSWORD")
             && !relay_wire_json.contains("STRIPE_KEY"),
         "relay wire capture must contain only opaque GPTF v1 ciphertext"
@@ -2180,21 +2222,74 @@ fn secret_transfer_e2ee_over_noise_ik_tunnel_with_zero_relay_plaintext_and_child
 
     // IPC summary MUST contain zero secret values.
     let summary_json = serde_json::to_string(&summary).unwrap();
-    assert!(!summary_json.contains(db_secret));
-    assert!(!summary_json.contains(stripe_secret));
+    assert!(!summary_json.contains(&db_secret));
+    assert!(!summary_json.contains(&stripe_secret));
 
     // Before confirmation, OS keychain MUST still be empty.
     let keychain = MemGenericPasswords::default();
     assert!(!keychain.exists(WORKSPACE_SECRETS_SERVICE, &fp).unwrap());
 
+    // Re-ingesting the same transfer_id while staged must be rejected so consent
+    // stays bound to the exact payload shown in the confirmation summary.
+    let overwrite_err = receiver
+        .ingest_frame(
+            &outer.from_device,
+            &transfer,
+            &receiver_cert,
+            &sender_cert,
+            &rev_cache,
+            now,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        overwrite_err,
+        SecretTransferError::MalformedFrame(_)
+    ));
+
+    // If the keychain write fails (e.g. locked), the staged transfer remains retryable.
+    keychain
+        .fail_add
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let retryable_err = receiver
+        .confirm_and_seal(
+            "tx-live-01",
+            &sender_cert.device_id,
+            &fp,
+            &summary.payload_sha256,
+            &receiver_cert,
+            &sender_cert,
+            &rev_cache,
+            now,
+            &keychain,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        retryable_err,
+        SecretTransferError::KeychainError(_)
+    ));
+    assert_eq!(receiver.pending_summaries().len(), 1);
+    keychain
+        .fail_add
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+
     // Explicit receiver confirmation seals secrets into OS keychain.
     let receipt = receiver
-        .confirm_and_seal("tx-live-01", &sender_cert.device_id, &fp, &keychain)
+        .confirm_and_seal(
+            "tx-live-01",
+            &sender_cert.device_id,
+            &fp,
+            &summary.payload_sha256,
+            &receiver_cert,
+            &sender_cert,
+            &rev_cache,
+            now,
+            &keychain,
+        )
         .expect("confirm and seal into OS keychain");
     assert_eq!(receipt.variable_names, vec!["DB_PASSWORD", "STRIPE_KEY"]);
     let receipt_json = serde_json::to_string(&receipt).unwrap();
-    assert!(!receipt_json.contains(db_secret));
-    assert!(!receipt_json.contains(stripe_secret));
+    assert!(!receipt_json.contains(&db_secret));
+    assert!(!receipt_json.contains(&stripe_secret));
     assert!(keychain.exists(WORKSPACE_SECRETS_SERVICE, &fp).unwrap());
 
     // No plaintext .env file was written to disk in the repository.
@@ -2276,10 +2371,10 @@ fn secret_transfer_rejects_revoked_unverified_and_mismatched_confirmation() {
             now,
         )
         .unwrap_err();
-    assert!(
-        matches!(err, SecretTransferError::CertificateVerification(_)),
-        "revoked sender cert must be rejected before confirmation: {err:?}"
-    );
+    assert!(matches!(
+        err,
+        SecretTransferError::CertificateVerification(_)
+    ));
     assert!(receiver.pending_summaries().is_empty());
 
     // Unverified cert signed by a rogue IdentityKey is also rejected before confirmation.
@@ -2326,11 +2421,17 @@ fn secret_transfer_enforces_256_kib_cap_multi_chunk_and_reserved_env_vars() {
     use zeroize::Zeroizing;
 
     // Reserved environment variables are rejected and error never leaks secret value.
-    let secret_val = "DO_NOT_LEAK_ME_987654";
+    let secret_val = format!("{}-{}", "placeholder-val", 987654);
     let bad_env = format!("LD_PRELOAD={secret_val}\n");
     let err = parse_dotenv(bad_env.as_bytes()).unwrap_err();
     assert!(matches!(err, SecretTransferError::InvalidDotenv(_)));
-    assert!(!err.to_string().contains(secret_val));
+    assert!(!err.to_string().contains(&secret_val));
+
+    // Values containing NUL bytes are rejected without leaking the value.
+    let nul_env = format!("DB_PASSWORD={secret_val}\0tail\n");
+    let nul_err = parse_dotenv(nul_env.as_bytes()).unwrap_err();
+    assert!(matches!(nul_err, SecretTransferError::InvalidDotenv(_)));
+    assert!(!nul_err.to_string().contains(&secret_val));
 
     // > 256 KiB payload is rejected.
     let oversized = vec![b'A'; MAX_SECRET_TRANSFER_BYTES + 1];
@@ -2420,11 +2521,7 @@ fn secret_transfer_enforces_256_kib_cap_multi_chunk_and_reserved_env_vars() {
         },
     )
     .unwrap();
-    assert!(
-        frames.len() >= 3,
-        "expected multi-chunk transfer, got {}",
-        frames.len()
-    );
+    assert!(frames.len() >= 3);
 
     let mut receiver = SecretTransferReceiver::with_policy(policy);
     let mut final_outcome = None;
@@ -2459,7 +2556,133 @@ fn secret_transfer_enforces_256_kib_cap_multi_chunk_and_reserved_env_vars() {
 
     let keychain = MemGenericPasswords::default();
     let receipt = receiver
-        .confirm_and_seal("tx-multi-1", "host-a", &fp, &keychain)
+        .confirm_and_seal(
+            "tx-multi-1",
+            "host-a",
+            &fp,
+            &summary.payload_sha256,
+            &receiver_cert,
+            &sender_cert,
+            &rev_cache,
+            now,
+            &keychain,
+        )
         .unwrap();
     assert_eq!(receipt.variable_names.len(), 2000);
+}
+
+#[test]
+fn secret_transfer_confirm_rejects_expired_and_post_ingest_revoked_transfers() {
+    use super::secret_transfer::{
+        IngestOutcome, SecretTransferError, SecretTransferPolicy, SecretTransferReceiver,
+    };
+    use crate::secitem::MemGenericPasswords;
+    use sha2::{Digest, Sha256};
+
+    let now = now_secs();
+    let (identity_seed, _identity_pub, _p256, _mob_x, sender_cert, cache_clean) =
+        build_verified_mobile_fixture(now, vec![]);
+    let (_id2, _pub2, _p2, _mx2, _sc2, cache_revoked) =
+        build_verified_mobile_fixture(now, vec![sender_cert.device_id.clone()]);
+
+    let receiver_cert = issue_device_certificate(
+        &identity_seed,
+        "host-confirm-1",
+        DeviceKind::Desktop,
+        "Receiver",
+        &ed25519_public_from_secret(&[0x74u8; 32]),
+        &x25519_public_from_secret(&[0x75u8; 32]),
+        None,
+        now - 60,
+        now + 7 * 24 * 3600,
+    )
+    .unwrap();
+
+    let payload = b"API_FLAG=enabled\n";
+    let digest = Sha256::digest(payload);
+    let mut payload_sha256 = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut payload_sha256, "{b:02x}");
+    }
+    let fp = "f".repeat(64);
+    let frame = super::tunnel::SecretTransferFrame {
+        transfer_id: "tx-exp-1".into(),
+        sender_device_id: sender_cert.device_id.clone(),
+        repo_fingerprint: fp.clone(),
+        repo_label: None,
+        filename: ".env".into(),
+        payload_sha256: payload_sha256.clone(),
+        total_bytes: payload.len() as u32,
+        chunk_index: 0,
+        total_chunks: 1,
+        chunk_b64: base64::engine::general_purpose::STANDARD.encode(payload),
+        issued_at: now,
+        expires_at: now + 30,
+    };
+
+    let policy = SecretTransferPolicy {
+        allow_unreviewed_crypto: true,
+    };
+    let keychain = MemGenericPasswords::default();
+
+    // 1. Expired staged transfer is rejected at confirmation time.
+    let mut rx_exp = SecretTransferReceiver::with_policy(policy);
+    let outcome = rx_exp
+        .ingest_frame(
+            &sender_cert.device_id,
+            &frame,
+            &receiver_cert,
+            &sender_cert,
+            &cache_clean,
+            now,
+        )
+        .unwrap();
+    assert!(matches!(outcome, IngestOutcome::ReadyForConfirmation(_)));
+    let exp_err = rx_exp
+        .confirm_and_seal(
+            "tx-exp-1",
+            &sender_cert.device_id,
+            &fp,
+            &payload_sha256,
+            &receiver_cert,
+            &sender_cert,
+            &cache_clean,
+            now + 31,
+            &keychain,
+        )
+        .unwrap_err();
+    assert!(matches!(exp_err, SecretTransferError::MalformedFrame(_)));
+    assert!(rx_exp.pending_summaries().is_empty());
+
+    // 2. Sender revoked after ingest is rejected at confirmation time.
+    let mut rx_rev = SecretTransferReceiver::with_policy(policy);
+    rx_rev
+        .ingest_frame(
+            &sender_cert.device_id,
+            &frame,
+            &receiver_cert,
+            &sender_cert,
+            &cache_clean,
+            now,
+        )
+        .unwrap();
+    let rev_err = rx_rev
+        .confirm_and_seal(
+            "tx-exp-1",
+            &sender_cert.device_id,
+            &fp,
+            &payload_sha256,
+            &receiver_cert,
+            &sender_cert,
+            &cache_revoked,
+            now + 5,
+            &keychain,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        rev_err,
+        SecretTransferError::CertificateVerification(_)
+    ));
+    assert!(rx_rev.pending_summaries().is_empty());
 }

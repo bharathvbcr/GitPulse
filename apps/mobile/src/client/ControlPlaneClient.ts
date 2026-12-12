@@ -574,6 +574,7 @@ export class ControlPlaneClient {
       case "steering_preview_resp":
       case "steering_confirm_resp":
       case "snapshot_resync_req":
+      case "secret_transfer":
       case "ping":
       case "pong":
         break;

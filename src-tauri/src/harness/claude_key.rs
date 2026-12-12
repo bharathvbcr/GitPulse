@@ -221,7 +221,11 @@ pub(crate) fn validate_setup_token(raw: &str) -> Result<&str, String> {
 }
 
 /// The optional legacy `security` program (macOS only) and in-process OS
-/// keychain item store (macOS Keychain, Linux Secret Service, Windows Credential Manager).
+/// keychain item store (macOS Keychain and Linux Secret Service).
+///
+/// Windows is intentionally excluded here until `harness::sidecar::attach_claude_key`
+/// supports secure non-environment handoff on Windows, preventing users from saving
+/// a key that would block Manvi startup.
 fn system_backend() -> Option<(Option<PathBuf>, Arc<dyn GenericPasswords>)> {
     #[cfg(target_os = "macos")]
     {
@@ -230,11 +234,11 @@ fn system_backend() -> Option<(Option<PathBuf>, Arc<dyn GenericPasswords>)> {
             Arc::new(crate::secitem::SecItems),
         ))
     }
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[cfg(target_os = "linux")]
     {
         Some((None, Arc::new(crate::secitem::SecItems)))
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         None
     }

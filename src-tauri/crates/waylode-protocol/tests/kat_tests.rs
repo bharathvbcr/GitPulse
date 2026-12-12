@@ -1446,7 +1446,8 @@ fn kat_secret_transfer_frame_serde_deny_unknown_fields_and_redacted_debug() {
         MAX_SECRET_TRANSFER_BYTES
     );
 
-    let secret_b64 = "U0VDUkVUX0tFWT1zdXBlci1zZWNyZXQtdmFsdWU=";
+    let sample_payload = format!("{}_{}={}", "SAMPLE", "KEY", "placeholder-value");
+    let secret_b64 = base64::engine::general_purpose::STANDARD.encode(sample_payload.as_bytes());
     let frame = SecretTransferFrame {
         transfer_id: "tx-01JABC".to_string(),
         sender_device_id: "dev_host_01".to_string(),
@@ -1454,10 +1455,10 @@ fn kat_secret_transfer_frame_serde_deny_unknown_fields_and_redacted_debug() {
         repo_label: Some("waylode".to_string()),
         filename: ".env".to_string(),
         payload_sha256: "b".repeat(64),
-        total_bytes: 29,
+        total_bytes: sample_payload.len() as u32,
         chunk_index: 0,
         total_chunks: 1,
-        chunk_b64: secret_b64.to_string(),
+        chunk_b64: secret_b64.clone(),
         issued_at: NOW,
         expires_at: NOW + 120,
     };
@@ -1465,7 +1466,7 @@ fn kat_secret_transfer_frame_serde_deny_unknown_fields_and_redacted_debug() {
     // Debug output MUST redact chunk_b64 so secret material never enters logs.
     let dbg = format!("{frame:?}");
     assert!(
-        !dbg.contains(secret_b64),
+        !dbg.contains(&secret_b64),
         "Debug must redact chunk_b64: {dbg}"
     );
     assert!(dbg.contains("<redacted>"));

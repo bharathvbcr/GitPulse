@@ -308,6 +308,21 @@ export interface SignedRevocationList {
   identity_sig_b64: string;
 }
 
+export interface SecretTransferFrame {
+  transfer_id: string;
+  sender_device_id: string;
+  repo_fingerprint: string;
+  repo_label?: string;
+  filename: string;
+  payload_sha256: string;
+  total_bytes: number;
+  chunk_index: number;
+  total_chunks: number;
+  chunk_b64: string;
+  issued_at: number;
+  expires_at: number;
+}
+
 export type ControlPlaneEvent =
   | {
       type: "inbox_snapshot";
@@ -382,6 +397,10 @@ export type ControlPlaneEvent =
   | {
       type: "revocation_list_update";
       list: SignedRevocationList;
+    }
+  | {
+      type: "secret_transfer";
+      transfer: SecretTransferFrame;
     }
   | {
       type: "ping";
