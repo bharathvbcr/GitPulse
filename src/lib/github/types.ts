@@ -180,6 +180,11 @@ export interface GitHubContextBase {
    * PR-listing parse failure). Empty while everything fetched cleanly.
    */
   warnings?: string[];
+  /**
+   * Remaining cooldown in milliseconds when the host's `RateGovernor` blocked
+   * or recorded a GitHub API rate limit during this read.
+   */
+  rate_limit_retry_after_ms?: number;
 }
 
 /** Mirrors `PullRequestInfo` in src-tauri/src/github/mod.rs field for field. */

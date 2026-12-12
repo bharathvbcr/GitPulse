@@ -112,6 +112,12 @@ fn produced(kind: IpcErrorKind) -> IpcError {
             );
             run_command(|| Err::<(), _>(refused)).expect_err("the body failed")
         }
+        IpcErrorKind::GithubRateLimited => {
+            let refused =
+                crate::github::github_rate_limited_error("github.com", Duration::from_secs(12));
+            assert_eq!(refused.message(), message, "the committed message");
+            run_command(|| Err::<(), _>(refused)).expect_err("the body failed")
+        }
         _ => written_as(kind, message),
     }
 }

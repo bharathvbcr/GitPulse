@@ -2,6 +2,7 @@ import type { PrAction, PullRequestDetail } from "./types";
 import { shortHash } from "../format";
 import { invoke } from "../ipc/invoke";
 import { invalidateGitHubContext } from "../ipc/githubContext";
+import { invalidatePrCache } from "../ipc/githubPrCache";
 import { askConfirm } from "../stores/modalStore";
 import { harnessStore, verdictLabel, type Guarded, type PolicyVerdict } from "../stores/harnessStore";
 import { worktreeSetupNotices, type WorktreeCreated } from "../branches/types";
@@ -113,6 +114,7 @@ export async function confirmAndRunPrAction(
     // (Work, the GitHub panel, the MANVI panel) must see it, not a read taken
     // before the action.
     invalidateGitHubContext(repoPath);
+    invalidatePrCache(repoPath, action.kind === "create" ? undefined : action.number);
   }
 }
 

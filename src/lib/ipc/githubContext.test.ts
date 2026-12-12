@@ -15,9 +15,11 @@ vi.mock("./invoke", () => ({
 import { loadWork } from "../work/load";
 import { createWorkRefresh } from "../work/refresh";
 import {
+  GITHUB_CONTEXT_FOCUS_COOLDOWN_MS,
   GITHUB_CONTEXT_FRESH_MS,
   githubContextDegraded,
   invalidateGitHubContext,
+  invalidateOnReturn,
   readGitHubContext,
   sharedGitHubContext,
 } from "./githubContext";
@@ -253,5 +255,58 @@ describe("Work's GitHub read goes through the shared owner", () => {
       expect(projection.sources.github.detail).toContain("gh exploded");
     }
     expect(calls.filter((c) => c === "cmd_github_context")).toHaveLength(2);
+  });
+});
+
+describe("bounded focus invalidation", () => {
+  it("preserves fresh entries on quick blur/focus switches within cooldown", async () => {
+    let clock = 10_000;
+    const target = new EventTarget();
+    const stop = invalidateOnReturn(target, { now: () => clock });
+    try {
+      await sharedGitHubContext("/repo", async () => (calls.push("cmd_github_context"), clean), {
+        now: () => clock,
+      });
+      expect(calls.filter((c) => c === "cmd_github_context")).toHaveLength(1);
+
+      // Quick alt-tab away and back inside GITHUB_CONTEXT_FOCUS_COOLDOWN_MS
+      clock += 1_000;
+      target.dispatchEvent(new Event("blur"));
+      clock += GITHUB_CONTEXT_FOCUS_COOLDOWN_MS - 5_000;
+      target.dispatchEvent(new Event("focus"));
+
+      await sharedGitHubContext("/repo", async () => (calls.push("cmd_github_context"), clean), {
+        now: () => clock,
+      });
+      expect(calls.filter((c) => c === "cmd_github_context")).toHaveLength(1);
+    } finally {
+      stop();
+    }
+  });
+
+  it("clears entries after a long absence past the focus cooldown threshold", async () => {
+    let clock = 10_000;
+    const target = new EventTarget();
+    const stop = invalidateOnReturn(target, {
+      cooldownMs: 5_000,
+      now: () => clock,
+    });
+    try {
+      await sharedGitHubContext("/repo", async () => (calls.push("cmd_github_context"), clean), {
+        now: () => clock,
+      });
+      expect(calls.filter((c) => c === "cmd_github_context")).toHaveLength(1);
+
+      target.dispatchEvent(new Event("blur"));
+      clock += 5_000;
+      target.dispatchEvent(new Event("focus"));
+
+      await sharedGitHubContext("/repo", async () => (calls.push("cmd_github_context"), clean), {
+        now: () => clock,
+      });
+      expect(calls.filter((c) => c === "cmd_github_context")).toHaveLength(2);
+    } finally {
+      stop();
+    }
   });
 });

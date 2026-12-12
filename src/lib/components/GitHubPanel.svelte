@@ -26,7 +26,7 @@
   import { graphStore } from "../stores/graphStore";
   import { interfaceStore } from "../stores/interfaceStore";
   import { filterStore } from "../stores/filterStore";
-  import { invoke } from "../ipc/invoke";
+  import { invoke, readIpcError } from "../ipc/invoke";
   import { readGitHubContext } from "../ipc/githubContext";
   import {
     FolderGit2,
@@ -174,6 +174,55 @@
   let quietRefreshing = false;
   /** Why the last background refresh left the screen as it was; cleared by the next that lands. */
   let backgroundError = $state<string | null>(null);
+  /** Timestamp (ms) until which automatic GitHub refreshes pause due to RateGovernor backoff. */
+  let rateLimitUntil = $state<number | null>(null);
+  let rateLimitNow = $state(Date.now());
+  const rateLimitRemainingSec = $derived(
+    rateLimitUntil !== null && rateLimitUntil > rateLimitNow
+      ? Math.max(1, Math.ceil((rateLimitUntil - rateLimitNow) / 1_000))
+      : 0,
+  );
+  const rateLimited = $derived(rateLimitRemainingSec > 0);
+
+  function noteRateLimitFromContext(next: GitHubContext): void {
+    const retryMs = next.rate_limit_retry_after_ms;
+    if (typeof retryMs === "number" && retryMs > 0) {
+      const now = Date.now();
+      rateLimitNow = now;
+      rateLimitUntil = Math.max(rateLimitUntil ?? 0, now + retryMs);
+    } else if (!next.error) {
+      rateLimitUntil = null;
+    }
+  }
+
+  function noteRateLimitFromError(err: unknown): void {
+    const ipc = readIpcError(err);
+    if (ipc?.kind !== "github_rate_limited") return;
+    const retryMs =
+      ipc.detail && typeof ipc.detail === "object" && "retry_after_ms" in ipc.detail
+        ? Number((ipc.detail as { retry_after_ms?: unknown }).retry_after_ms)
+        : 0;
+    if (Number.isFinite(retryMs) && retryMs > 0) {
+      const now = Date.now();
+      rateLimitNow = now;
+      rateLimitUntil = Math.max(rateLimitUntil ?? 0, now + retryMs);
+    }
+  }
+
+  $effect(() => {
+    if (rateLimitUntil === null) return;
+    if (Date.now() >= rateLimitUntil) {
+      rateLimitUntil = null;
+      return;
+    }
+    return createAdaptiveTimer(() => {
+      const now = Date.now();
+      rateLimitNow = now;
+      if (rateLimitUntil !== null && now >= rateLimitUntil) {
+        rateLimitUntil = null;
+      }
+    }, 1_000);
+  });
   /** PR numbers with a checkout in flight; any in-flight checkout disables all. */
   const checkingOut = new SvelteSet<number>();
   /** PR numbers being opened in a new worktree. Either set disables both actions. */
@@ -338,6 +387,7 @@
    * another's name.
    */
   async function pollRunsOnce(repo: string): Promise<boolean> {
+    if (rateLimitUntil !== null && Date.now() < rateLimitUntil) return false;
     try {
       const report = await invoke<GitHubRunsReport>("cmd_github_runs", { repoPath: repo });
       if ($repoStore.currentPath !== repo) return false;
@@ -462,6 +512,7 @@
     loading = true;
     try {
       const next = await readGitHubContext<GitHubContext>(repo, { force });
+      noteRateLimitFromContext(next);
       // Row 2's glance reads the branch's pull request from here; a failed
       // read is not recorded (pullRequestReads.ts).
       notePullRequests(repo, next);
@@ -489,6 +540,7 @@
       velocityNow = Date.now();
       ctxCache.set(repo, next);
     } catch (err) {
+      noteRateLimitFromError(err);
       if (!guard.isLive()) return;
       if (ctx && !ctx.error) reportRefreshFailure(formatError(err));
       else ctx = emptyContext(formatError(err));
@@ -509,9 +561,11 @@
    */
   async function refreshQuietly(repo: string) {
     if (quietRefreshing || loading || $repoStore.currentPath !== repo) return;
+    if (rateLimitUntil !== null && Date.now() < rateLimitUntil) return;
     quietRefreshing = true;
     try {
       const next = await readGitHubContext<GitHubContext>(repo, { force: false });
+      noteRateLimitFromContext(next);
       // The glance's pull-request read is per repository, so it is recorded
       // even when the screen has moved on; a failed read is not recorded.
       notePullRequests(repo, next);
@@ -527,6 +581,7 @@
       velocityNow = Date.now();
       ctxCache.set(repo, next);
     } catch (err) {
+      noteRateLimitFromError(err);
       if ($repoStore.currentPath === repo) {
         backgroundError = `Couldn't refresh GitHub in the background. ${formatError(err)}`;
       }
@@ -1117,6 +1172,12 @@
   <!-- A local check, so it sits outside the GitHub branch below: it answers
        with gh missing, signed out or rate limited. -->
   <OutgoingCommitReview />
+
+  {#if rateLimited}
+    <div class="gp-notice" data-tone="warn" role="status" data-testid="github-rate-limit-notice">
+      <span>GitHub rate limit active — pausing automatic refreshes for {rateLimitRemainingSec}s. Local Git views remain available.</span>
+    </div>
+  {/if}
 
   {#if (loading && !ctx) || (workflowsLoading && !workflows)}
     <div class="space-y-4">

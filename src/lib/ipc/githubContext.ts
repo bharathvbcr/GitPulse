@@ -1,4 +1,5 @@
 import { invoke } from "./invoke";
+import { invalidatePrCache } from "./githubPrCache";
 
 /**
  * One owner for `cmd_github_context`: four `gh` round trips, up to 45 s.
@@ -75,15 +76,41 @@ export function invalidateGitHubContext(repoPath?: string): void {
 }
 
 /**
- * Sign-in, sign-out and a token change happen outside the app (`gh auth login`
- * in a terminal), so the app is never told. The only signal there is is the
- * person coming back to the window, so a held answer for the previous identity
- * is dropped then, and the next read asks `gh` again.
+ * Minimum time away from the window before a focus event clears cached GitHub
+ * context and PR reads. Rapid alt-tab switches within this window preserve
+ * fresh entries instead of re-triggering four `gh` calls.
  */
-export function invalidateOnReturn(target: Pick<EventTarget, "addEventListener" | "removeEventListener">): () => void {
-  const clear = () => invalidateGitHubContext();
-  target.addEventListener("focus", clear);
-  return () => target.removeEventListener("focus", clear);
+export const GITHUB_CONTEXT_FOCUS_COOLDOWN_MS = GITHUB_CONTEXT_FRESH_MS;
+
+/**
+ * Sign-in, sign-out and a token change happen outside the app (`gh auth login`
+ * in a terminal), so the app is never told. Returning after a longer absence
+ * drops held answers so the next read asks `gh` again, while rapid blur/focus
+ * switches inside `cooldownMs` keep fresh entries intact.
+ */
+export function invalidateOnReturn(
+  target: Pick<EventTarget, "addEventListener" | "removeEventListener">,
+  options: { cooldownMs?: number; now?: () => number } = {},
+): () => void {
+  const cooldownMs = options.cooldownMs ?? GITHUB_CONTEXT_FOCUS_COOLDOWN_MS;
+  const now = options.now ?? Date.now;
+  let blurredAt: number | null = null;
+  const onBlur = () => {
+    blurredAt = now();
+  };
+  const onFocus = () => {
+    const departedAt = blurredAt;
+    blurredAt = null;
+    if (departedAt !== null && now() - departedAt < cooldownMs) return;
+    invalidateGitHubContext();
+    invalidatePrCache();
+  };
+  target.addEventListener("blur", onBlur);
+  target.addEventListener("focus", onFocus);
+  return () => {
+    target.removeEventListener("blur", onBlur);
+    target.removeEventListener("focus", onFocus);
+  };
 }
 
 if (typeof window !== "undefined") invalidateOnReturn(window);

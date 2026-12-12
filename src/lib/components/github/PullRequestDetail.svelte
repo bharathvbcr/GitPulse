@@ -10,7 +10,12 @@
    * this view loaded (`--match-head-commit`), so a push made after the reader
    * looked makes gh refuse instead of merging what was never shown.
    */
-  import { invoke } from "../../ipc/invoke";
+  import {
+    peekPullRequestDetail,
+    peekPullRequestDiff,
+    readPullRequestDetail,
+    readPullRequestDiff,
+  } from "../../ipc/githubPrCache";
   import { describeFailure } from "../../ui/copy/describeFailure";
   import Skeleton from "../Skeleton.svelte";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
@@ -90,21 +95,35 @@
     return () => onBusyChange?.(false);
   });
 
-  async function load() {
+  async function load(force = false) {
     inflight?.cancel();
     const guard = createAsyncGuard();
     inflight = guard;
     loadError = null;
+    let hasCached = false;
+    if (!force) {
+      const cached = peekPullRequestDetail(repoPath, number);
+      if (cached) {
+        detail = cached.detail;
+        hasCached = true;
+        if (cached.fresh) return;
+      }
+    }
     try {
-      const next = await invoke<PullRequestDetail>("cmd_github_pr_view", { repoPath, number });
+      const next = await readPullRequestDetail(repoPath, number, { force });
       if (guard.isLive()) detail = next;
     } catch (error) {
-      if (guard.isLive()) loadError = failure("load", `#${number}`, error);
+      if (!guard.isLive()) return;
+      if (hasCached && !force) actionError = failure("refresh", `#${number}`, error);
+      else loadError = failure("load", `#${number}`, error);
     }
   }
 
   $effect(() => {
-    void number;
+    void `${repoPath}:${number}`;
+    detail = null;
+    loadError = null;
+    actionError = null;
     void load();
     return () => inflight?.cancel();
   });
@@ -122,7 +141,7 @@
       onChanged(`${result.output || done}${result.policy ? ` — ${verdictLabel(result.policy)}` : ""}`);
       // The list reload may drop this pull request and unmount the row; the
       // effect's teardown then cancels this read, so it is not wasted work.
-      await load();
+      await load(true);
     } catch (error) {
       actionError = action.kind === "merge"
         ? failure("merge", `#${number}`, error)
@@ -215,18 +234,28 @@
   }
 
   async function loadDiff(force = false) {
-    const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+    const headOid = detail?.head_oid ?? "";
+    const key = `${repoPath}:${number}:${headOid}`;
     if (!force && loadedDiffKey === key && diff !== null) return;
     diffGuard?.cancel();
     const guard = createAsyncGuard();
     diffGuard = guard;
-    diffLoading = true;
     diffError = null;
+    if (!force) {
+      const cached = peekPullRequestDiff(repoPath, number, headOid);
+      if (cached) {
+        diff = cached;
+        loadedDiffKey = key;
+        diffLoading = false;
+        return;
+      }
+    }
+    diffLoading = true;
     try {
-      const next = await invoke<PullRequestDiff>("cmd_github_pr_diff", { repoPath, number });
+      const next = await readPullRequestDiff(repoPath, number, headOid, { force });
       if (guard.isLive()) {
         diff = next;
-        loadedDiffKey = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+        loadedDiffKey = key;
       }
     } catch (error) {
       if (guard.isLive()) diffError = failure("load", `#${number} files`, error);
@@ -265,7 +294,7 @@
   {#if loadError}
     <div class="gp-notice" data-tone="danger" role="alert">
       <span class="min-w-0 flex-1">{loadError}</span>
-      <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void load()}>Try again</button>
+      <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void load(true)}>Try again</button>
     </div>
   {:else if !detail}
     <Skeleton variant="text" count={2} />

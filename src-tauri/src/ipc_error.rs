@@ -90,12 +90,17 @@ pub enum IpcErrorKind {
     /// none of the supported ones for `Auto`. `detail.editor` is the choice
     /// that was asked for; the frontend points at the editor setting.
     EditorNotFound,
+    /// A `gh` call hit or was refused during a per-host `RateGovernor` backoff
+    /// window (HTTP 429, primary rate limit, or GitHub secondary rate limit).
+    /// `detail` carries `host` and `retry_after_ms` so the UI pauses automatic
+    /// refreshes and displays the remaining cooldown.
+    GithubRateLimited,
 }
 
 impl IpcErrorKind {
     /// Every kind, in wire spelling order. The round-trip tests walk this so a
     /// new kind cannot be added without being serialised and read back.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Unclassified,
         Self::DeferredUnderLoad,
         Self::RepositoryTrustRequired,
@@ -107,6 +112,7 @@ impl IpcErrorKind {
         Self::ReadCancelled,
         Self::SecretScanBlocked,
         Self::EditorNotFound,
+        Self::GithubRateLimited,
     ];
 }
 
@@ -251,6 +257,11 @@ impl CommandError {
     /// The kind its producer gave it, whatever words were put around it since.
     pub(crate) fn origin(&self) -> Option<IpcErrorKind> {
         self.origin.as_ref().map(|(kind, _)| *kind)
+    }
+
+    /// Structured detail attached by the producer, if any.
+    pub(crate) fn detail(&self) -> Option<&serde_json::Value> {
+        self.origin.as_ref().and_then(|(_, detail)| detail.as_ref())
     }
 
     /// The kind of this exact text: the origin while nobody has wrapped it.
