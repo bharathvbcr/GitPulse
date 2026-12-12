@@ -93,6 +93,7 @@
   </main>
   <ProductTour
     {tour}
+    autoOpenWithoutRepo
     onOpenRepository={openRepository}
     onSettings={openSettings}
     onTools={openTools}

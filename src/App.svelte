@@ -101,6 +101,7 @@
     refreshToolConfig,
     refreshToolsStatus,
   } from "./lib/tools/onboardingStore";
+  import { activeTourLayerOwner } from "./lib/tools/tourLayer";
 
   const showFirstRunCard = onboardingStore.showFirstRunCard;
   const setupWizard = onboardingStore.wizard;
@@ -1906,6 +1907,16 @@
           </button>
         </div>
 
+        <button
+          type="button"
+          onclick={() => window.dispatchEvent(new CustomEvent("waylode:open-walkthrough"))}
+          class="gp-btn"
+          data-variant="ghost"
+          data-size="sm"
+        >
+          Guided walkthrough
+        </button>
+
         {#if $repoStore.recentRepos.length > 0}
           <div class="w-full text-left pt-4">
             <div class="flex items-center gap-1.5 gp-label mb-2">
@@ -2021,7 +2032,7 @@
       class="bottom-10 right-6"
     />
 
-    {#if $showFirstRunCard}
+    {#if $showFirstRunCard && $activeTourLayerOwner === "first-run-card"}
       <div
         style:z-index={LAYERS.TOUR} class="gp-pop gp-card fixed bottom-10 left-6 max-w-sm rounded-2xl border border-accent/35 bg-surface p-3 shadow-float"
         role="status"

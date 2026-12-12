@@ -904,7 +904,7 @@
       <div class="min-w-0">
         <div class="text-meta font-medium text-textPrimary">Guided walkthrough</div>
         <div class="text-micro text-textMuted">
-          Replay the six-step tour. It starts from where you left off, or from the beginning once finished.
+          Replay the nine-step tour. It starts from where you left off, or from the beginning once finished.
         </div>
       </div>
       <button type="button" onclick={onReplayTour} class="gp-btn shrink-0" data-variant="secondary" data-size="sm">

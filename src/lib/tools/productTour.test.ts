@@ -135,4 +135,16 @@ describe("product walkthrough lifecycle", () => {
     expect(get(tour).step).toBe(0);
     expect(tour.finish()).toBe(false);
   });
+
+  it("hydrates saved progress when open() is called before initialize()", () => {
+    const deferred = fixture(JSON.stringify({ version: 1, step: 3, status: "deferred" }));
+    deferred.tour.open();
+    expect(get(deferred.tour).open).toBe(true);
+    expect(get(deferred.tour).step).toBe(3);
+
+    const completed = fixture(JSON.stringify({ version: 1, step: TOUR_STEPS.length - 1, status: "completed" }));
+    completed.tour.open();
+    expect(get(completed.tour).open).toBe(true);
+    expect(get(completed.tour).step).toBe(0);
+  });
 });

@@ -4,7 +4,6 @@
     X,
     ArrowRight,
     Bell,
-    Download,
     FolderOpen,
     Compass,
     Check,
@@ -20,12 +19,9 @@
   import { isTauri } from "../../platform";
   import { productTour, TOUR_STEPS, type ProductTourStore } from "../../tools/productTour";
   import {
-    cancelInstall,
     onboardingStore,
     refreshSuiteStatus,
     refreshToolsStatus,
-    runInstall,
-    runInstallStack,
   } from "../../tools/onboardingStore";
   import {
     AGENT_TOOL_HIGHLIGHTS,
@@ -130,9 +126,6 @@
   const toolStatus = onboardingStore.status;
   const suiteReport = onboardingStore.suite;
   const wizardState = onboardingStore.wizard;
-  const installingTool = onboardingStore.installing;
-  const installProgress = onboardingStore.progressLine;
-  const stackState = onboardingStore.stackInstall;
 
   const analysisComponents = $derived(
     $suiteReport?.suite.components.filter((c) => ["devmap", "dcstore", "dcverify", "dcgrep"].includes(c.id)) ?? [],
@@ -145,10 +138,6 @@
   );
   const manviReady = $derived(Boolean($toolStatus?.manvi?.installed));
   const stackReady = $derived(devcouncilReady && manviReady);
-  const anyInstallable = $derived(
-    (!devcouncilReady && ($toolStatus?.devmap?.install_ready ?? true)) ||
-      (!manviReady && ($toolStatus?.manvi?.install_ready ?? true)),
-  );
 
   const step = $derived(TOUR_STEPS[$tour.step] ?? "welcome");
   const chapter = $derived(TOUR_CHAPTERS[step]);
@@ -399,7 +388,7 @@
   }
 </script>
 
-{#if $tour.open}
+{#if $tour.open && !$wizardState.open}
   {#if live && target && !settingsOpen}
     <div
       class="tour-spotlight"
@@ -628,9 +617,9 @@
             Waylode works out of the box and pairs with bundled MCP tools plus optional native CLIs when you want
             deeper automation.
           </p>
-          <div class="tour-tile space-y-2" data-testid="tour-tools-install">
+          <div class="tour-tile space-y-2" data-testid="tour-tools-status">
             <div class="flex flex-wrap items-center justify-between gap-2">
-              <span class="text-xs font-semibold text-textPrimary">Install DevCouncil &amp; Manvi</span>
+              <span class="text-xs font-semibold text-textPrimary">DevCouncil &amp; Manvi</span>
               <div class="flex items-center gap-1.5">
                 {#if $suiteReport}
                   <span class="gp-chip text-micro" data-tone={devcouncilReady ? "ok" : "warn"}>
@@ -648,35 +637,14 @@
                 {/if}
               </div>
             </div>
-            {#if $installingTool !== null}
-              <div class="flex items-center justify-between gap-2">
-                <span class="text-xs text-textPrimary">
-                  {$stackState.currentLabel ?? `Installing ${$installingTool}…`}
-                </span>
-                <button type="button" class="gp-btn" onclick={() => void cancelInstall()}>Cancel</button>
-              </div>
-              {#if $installProgress}
-                <p class="font-mono text-meta text-textMuted truncate">{$installProgress}</p>
-              {/if}
-            {:else if stackReady}
+            {#if stackReady}
               <p role="status" class="tour-success text-xs">
                 <Check size={15} /> DevCouncil and Manvi are installed and ready.
               </p>
             {:else}
-              <div class="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  class="gp-btn gp-btn-primary"
-                  disabled={!anyInstallable}
-                  onclick={() => void runInstallStack({ devcouncilPreset: "analysis" })}
-                >
-                  <Download size={14} /> Install DevCouncil &amp; Manvi
-                </button>
-                <button type="button" class="gp-btn" onclick={onTools}>Set up optional tools</button>
-              </div>
-            {/if}
-            {#if $stackState.failed}
-              <p class="text-xs text-warn leading-snug">{$stackState.failed.reason}</p>
+              <p class="text-xs text-textMuted leading-snug">
+                Install or verify DevCouncil and Manvi in the Setup Wizard whenever you want code intelligence or policy workflows.
+              </p>
             {/if}
           </div>
           <div class="space-y-2">
@@ -684,15 +652,6 @@
               {@const isDevcouncil = tool.id === "devmap"}
               {@const isManvi = tool.id === "manvi"}
               {@const isReady = isDevcouncil ? devcouncilReady : isManvi ? manviReady : false}
-              {@const canInstallSingle = isDevcouncil
-                ? !devcouncilReady && ($toolStatus?.devmap?.install_ready ?? true)
-                : isManvi
-                  ? !manviReady && ($toolStatus?.manvi?.install_ready ?? true)
-                  : false}
-              {@const blockedSingle =
-                $toolStatus &&
-                ((isDevcouncil && !devcouncilReady && !$toolStatus.devmap.install_ready) ||
-                  (isManvi && !manviReady && !$toolStatus.manvi.install_ready))}
               <div class="tour-tile">
                 <div class="flex items-center justify-between gap-2">
                   <span class="text-xs font-semibold text-textPrimary flex items-center gap-1.5">
@@ -701,34 +660,16 @@
                     {/if}
                     <span>{tool.name}</span>
                   </span>
-                  <div class="flex items-center gap-1.5">
-                    <span class="gp-chip" data-tone={(isDevcouncil || isManvi) && $toolStatus ? (isReady ? "ok" : "warn") : undefined}>
-                      {(isDevcouncil || isManvi) && $toolStatus ? (isReady ? "Ready" : "Not installed") : tool.badge}
-                    </span>
-                    {#if (isDevcouncil || isManvi) && !isReady}
-                      <button
-                        type="button"
-                        class="gp-btn"
-                        data-size="sm"
-                        disabled={$installingTool !== null || !canInstallSingle}
-                        onclick={() => void (isDevcouncil ? runInstall("devmap", null, "analysis") : runInstall("manvi"))}
-                      >
-                        Install
-                      </button>
-                    {/if}
-                  </div>
+                  <span class="gp-chip" data-tone={(isDevcouncil || isManvi) && $toolStatus ? (isReady ? "ok" : "warn") : undefined}>
+                    {(isDevcouncil || isManvi) && $toolStatus ? (isReady ? "Ready" : "Not installed") : tool.badge}
+                  </span>
                 </div>
                 <p class="text-xs text-textMuted mt-0.5 leading-snug">{tool.summary}</p>
-                {#if blockedSingle}
-                  <p class="text-meta text-warn mt-1">
-                    {isDevcouncil ? "Needs Rust/Cargo — open Set up optional tools to review prerequisites." : "Needs Go — open Set up optional tools to review prerequisites."}
-                  </p>
-                {/if}
               </div>
             {/each}
           </div>
           <div class="flex flex-wrap gap-2">
-            <button type="button" class="gp-btn" onclick={onTools}>Advanced setup…</button>
+            <button type="button" class="gp-btn" onclick={onTools}>Set up optional tools</button>
             <button type="button" class="gp-btn" onclick={openAgentSettingsPanel}>
               <Bot size={14} /> Open Agent Settings
             </button>

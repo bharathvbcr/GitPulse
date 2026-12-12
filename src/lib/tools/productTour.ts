@@ -65,6 +65,15 @@ export function createProductTour(storage: () => TourStorage) {
       }
     },
     open() {
+      if (!initialized) {
+        initialized = true;
+        try {
+          const progress = parseProgress(storage().getItem(STORAGE_KEY));
+          state = { ...state, ...progress };
+        } catch {
+          // Storage read failure is surfaced when save() runs below.
+        }
+      }
       publish({ open: true, step: state.status === "completed" ? 0 : state.step, status: "active" });
       save({ version: 1, step: state.step, status: "active" });
     },
