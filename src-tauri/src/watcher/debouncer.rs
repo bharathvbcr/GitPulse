@@ -571,7 +571,11 @@ impl Registration {
             (Plan::Narrow(old), Plan::Narrow(new), Some(root)) => {
                 scope::differences(root, old, new)
             }
-            _ => scope::common_differences(old_common, new_common),
+            (Plan::Whole(_), Plan::Whole(_), _) => match (old_common, new_common) {
+                (Some(old_c), Some(new_c)) => scope::common_differences(Some(old_c), Some(new_c)),
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
         };
         if changes.len() > MAX_ANNOUNCED_ENTRIES {
             // Too many to name: a path-less event, which the classifier
@@ -649,7 +653,12 @@ impl Registration {
             self.note_reason_of(&mut state, &desired);
             return;
         }
-        let widening = matches!(desired, Plan::Whole(_));
+        let widening = matches!(desired, Plan::Whole(_))
+            || state
+                .plan
+                .excluded()
+                .iter()
+                .any(|dir| !desired.excluded().contains(dir));
         if !widening && !immediate && !Self::window_open(state.last) {
             state.pending = true;
             return;
@@ -786,6 +795,7 @@ impl Registration {
             self.refresh_whole_common(false);
         } else {
             self.refresh(Mode::Recompute, false);
+            self.refresh_whole_common(false);
         }
     }
 
@@ -854,9 +864,10 @@ impl Registration {
         if state.shut {
             return;
         }
+        let needs_widen = matches!(state.plan, Plan::Narrow(_)) || state.common_watch.is_some();
         if !state.permanent {
             state.permanent = true;
-            if matches!(state.plan, Plan::Narrow(_)) {
+            if needs_widen {
                 log::warn!(
                     target: "watcher",
                     "{}: registering the whole worktree for the rest of this watch: {reason}",
@@ -864,7 +875,7 @@ impl Registration {
                 );
             }
         }
-        if matches!(state.plan, Plan::Narrow(_)) {
+        if needs_widen {
             self.install(&mut state, Plan::Whole(Some(format!("evidence: {reason}"))));
         }
     }
@@ -938,7 +949,7 @@ impl Registration {
     /// True when the current registration leaves directories out.
     #[cfg_attr(not(test), allow(dead_code, reason = "an accessor for tests and logs"))]
     pub(crate) fn narrowed(&self) -> bool {
-        matches!(lock_or_recover(&self.state).plan, Plan::Narrow(_))
+        !lock_or_recover(&self.state).plan.excluded().is_empty()
     }
 
     /// Why this watch was registered (full tab watch vs status-only scan watch).
@@ -1385,6 +1396,43 @@ mod tests {
         let (fallback_paths, fallback_layout) = compute_whole_paths(&target, false);
         assert!(fallback_layout.is_none());
         assert!(fallback_paths.contains(&(common.clone(), RecursiveMode::Recursive)));
+    }
+
+    #[test]
+    fn widen_for_evidence_falls_back_from_targeted_common_to_recursive_common() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let common = base.join("main/.git");
+        let git_dir = common.join("worktrees/wt1");
+        let wt_root = base.join("wt1");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::create_dir_all(&wt_root).unwrap();
+        std::fs::write(common.join("config"), "[core]\n").unwrap();
+
+        let watcher = RepoFileWatcher::watch_repo_targeted_common_for_test(
+            &git_dir,
+            Some(&wt_root),
+            Some(&common),
+            RecursiveMode::Recursive,
+            WatchScope::Whole,
+            WatchPurpose::StatusOnly,
+        )
+        .expect("watcher");
+        assert!(
+            !watcher.registration().registered_paths().contains(&common),
+            "targeted-common Plan::Whole watch should not register recursive common initially"
+        );
+
+        let reregs_before = watcher.registration().reregistrations();
+        watcher
+            .registration()
+            .widen_for_evidence("convicted in test");
+
+        assert_eq!(watcher.registration().reregistrations(), reregs_before + 1);
+        assert!(
+            watcher.registration().registered_paths().contains(&common),
+            "widen_for_evidence must fall back to recursive common_dir"
+        );
     }
 
     #[test]
