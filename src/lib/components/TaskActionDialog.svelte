@@ -1,7 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount, tick, untrack } from "svelte";
   import { Trash2 } from "@lucide/svelte";
-  import { scrollEdgeFade } from "../ui/scrollEdgeFade";
   import Dialog from "./Dialog.svelte";
   import { DEFERRED_DELETE_MS, TaskBatch, type TaskAction } from "../workbench/taskActions";
   import type { TaskCard } from "../workbench/client";
@@ -50,11 +49,13 @@
   title={deleting ? `Delete ${rows.length === 1 ? "task" : `${rows.length} tasks`}?` : "Update tasks"}
   ariaLabel={deleting ? "Delete tasks" : "Update tasks"}
   closeLabel="Close task action"
+  bodyClass="scroll-py-8"
+  scrollFade
   initialFocus={() => cancelButton ?? null}
   onkeydown={(event) => event.stopPropagation()}
   onclose={close}
 >
-  <div class="body" use:scrollEdgeFade>
+  <div class="body">
     {#if !started}<p>{deleting ? deferring ? `Delete these tasks from every linked repository and workspace? Nothing is deleted for ${DEFERRED_DELETE_MS / 1000} seconds, and Undo on the board keeps them. After that, deletion cannot be undone here. History is retained. Running agents continue.` : "Delete these tasks from every linked repository and workspace? History is retained, but deletion cannot be undone here. Running agents continue." : "Apply this change to the selected tasks? Existing descriptions, links and other fields are preserved."}</p>{/if}
     <ul>{#each rows as row (row.id)}<li><span>{row.title}</span>{#if started}<small>{row.state === "done" ? deleting ? "Deleted" : "Updated" : row.state === "uncertain" ? "Needs confirmation" : row.state === "failed" ? "Not changed" : row.state === "running" ? "Working…" : "Waiting"}</small>{/if}{#if row.error}<p class="error">{row.error}</p>{/if}</li>{/each}</ul>
     {#if started}<p role="status">{done} of {rows.length} {deleting ? "deleted" : "updated"}{failures ? ` · ${failures} not changed` : ""}{stopped ? " · Paused" : ""}.</p>{/if}
@@ -69,7 +70,7 @@
   {/snippet}
 </Dialog>
 <style>
-  .body{overflow:auto;scroll-padding-block:2rem;font-size:var(--text-xs)}
+  .body{font-size:var(--text-xs)}
   p{line-height:1.6;margin:14px 0;color:rgb(var(--c-text-muted))}
   ul{list-style:none;padding:0;margin:0;max-height:260px;overflow:auto;display:flex;flex-direction:column;gap:4px}
   li{padding:8px 0;display:flex;flex-wrap:wrap;gap:4px 12px;justify-content:space-between}

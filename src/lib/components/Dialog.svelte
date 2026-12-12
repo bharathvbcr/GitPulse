@@ -27,12 +27,24 @@
    * Enter dismiss it, so look in the body, then the footer, and fall back to
    * the card itself.
    */
-  export function preferredFocus<E extends FocusableProbe, C extends { querySelector(selectors: string): Region<E> | null }>(
-    card: C,
-  ): E | C {
+  export function preferredFocus<
+    E extends FocusableProbe,
+    C extends {
+      querySelector(selectors: string): Region<E> | null;
+      querySelectorAll?: (selectors: string) => ArrayLike<E>;
+    },
+  >(card: C): E | C {
+    let hasStandardRegion = false;
     for (const part of ["[data-dialog-body]", "[data-dialog-footer]"]) {
       const region = card.querySelector(part);
-      const first = region ? enumerateFocusables(region)[0] : undefined;
+      if (region) {
+        hasStandardRegion = true;
+        const first = enumerateFocusables(region)[0];
+        if (first) return first;
+      }
+    }
+    if (!hasStandardRegion && card.querySelectorAll) {
+      const first = enumerateFocusables(card as Region<E>)[0];
       if (first) return first;
     }
     return card;
@@ -79,6 +91,7 @@
   import { trapFocus } from "../ui/focusTrap";
   import { LAYERS } from "../ui/layers";
   import { portal as portalAction } from "../dom/portal";
+  import { scrollEdgeFade } from "../ui/scrollEdgeFade";
 
   /**
    * The one dialog and sheet shell (design language section 9): a scrim, a
@@ -131,6 +144,7 @@
     cardStyle = "",
     bodyClass = "",
     scrollBody = true,
+    scrollFade = false,
   }: {
     open?: boolean;
     /** Plain text, or a snippet for a title with an icon. Optional in chromeless or header={false} mode. */
@@ -192,6 +206,8 @@
     bodyClass?: string;
     /** When false, children manage their own scrollable [data-dialog-body] region. */
     scrollBody?: boolean;
+    /** Apply edge-fade masks to the scrollable [data-dialog-body] container when overflowing. */
+    scrollFade?: boolean;
   } = $props();
 
   const uid = $props.id();
@@ -218,12 +234,16 @@
     if (beforeClose) {
       if (closing) return;
       closing = true;
-      void Promise.resolve(beforeClose())
+      void Promise.resolve()
+        .then(() => beforeClose())
         .then((allowed) => {
           if (allowed) {
             open = false;
             onclose?.();
           }
+        })
+        .catch(() => {
+          // Keep the dialog open if the guard throws or rejects; finally clears `closing`.
         })
         .finally(() => {
           closing = false;
@@ -256,10 +276,54 @@
   }
 
   function maybePortal(node: HTMLElement, enabled: boolean) {
-    let handle = enabled ? portalAction(node, "body") : null;
+    let originParent: Node | null = null;
+    let originAnchor: Comment | null = null;
+    let handle: ReturnType<typeof portalAction> | null = null;
+
+    const mount = () => {
+      if (handle) return;
+      if (node.parentNode) {
+        originParent = node.parentNode;
+        originAnchor = document.createComment("dialog-portal-anchor");
+        originParent.insertBefore(originAnchor, node);
+      }
+      handle = portalAction(node, "body");
+    };
+
+    const restore = () => {
+      if (!handle) return;
+      if (originParent && originAnchor && originAnchor.parentNode === originParent) {
+        originParent.insertBefore(node, originAnchor);
+        originAnchor.remove();
+      } else if (originParent && originParent.isConnected) {
+        originParent.appendChild(node);
+      }
+      originParent = null;
+      originAnchor = null;
+      handle = null;
+    };
+
+    if (enabled) mount();
     return {
       update(next: boolean) {
-        if (next && !handle) handle = portalAction(node, "body");
+        if (next && !handle) mount();
+        else if (!next && handle) restore();
+      },
+      destroy() {
+        originAnchor?.remove();
+        originAnchor = null;
+        originParent = null;
+        handle?.destroy();
+        handle = null;
+      },
+    };
+  }
+
+  function maybeScrollFade(node: HTMLElement, enabled: boolean) {
+    let handle = enabled ? scrollEdgeFade(node) : null;
+    return {
+      update(next: boolean) {
+        if (next && !handle) handle = scrollEdgeFade(node);
         else if (!next && handle) {
           handle.destroy();
           handle = null;
@@ -267,6 +331,7 @@
       },
       destroy() {
         handle?.destroy();
+        handle = null;
       },
     };
   }
@@ -396,7 +461,7 @@
       </div>
     {/if}
     {#if scrollBody}
-      <div data-dialog-body class="min-h-0 flex-1 overflow-y-auto px-5 py-2 text-xs text-textPrimary {bodyClass}">
+      <div data-dialog-body use:maybeScrollFade={scrollFade} class="min-h-0 flex-1 overflow-y-auto px-5 py-2 text-xs text-textPrimary {bodyClass}">
         {@render children()}
       </div>
     {:else}

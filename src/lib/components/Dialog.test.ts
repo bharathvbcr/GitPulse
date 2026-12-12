@@ -441,8 +441,21 @@ describe("Dialog extended shell props", () => {
     expect(splitPane).not.toContain("data-dialog-body");
   });
 
-  it("supports scrimDismiss={false} and sync/async beforeClose guards", () => {
+  it("supports scrimDismiss={false} and sync/async beforeClose guards without leaking closing state on throw", () => {
     expect(source).toContain("if (hit && scrimDismiss) close();");
-    expect(source).toContain("Promise.resolve(beforeClose())");
+    expect(source).toMatch(/Promise\.resolve\(\)\s*\.then\(\(\) => beforeClose\(\)\)/);
+  });
+
+  it("falls back to the first focusable descendant in chromeless dialogs without body/footer regions", () => {
+    const closeBtn = { id: "close-notification", hasAttribute: () => false, getAttribute: () => null };
+    const chromelessCard = {
+      querySelector: () => null,
+      querySelectorAll: () => [closeBtn],
+    };
+    expect(preferredFocus(chromelessCard)).toBe(closeBtn);
+  });
+
+  it("attaches scrollEdgeFade to the scrollable [data-dialog-body] container when scrollFade is enabled", () => {
+    expect(source).toContain("use:maybeScrollFade={scrollFade}");
   });
 });

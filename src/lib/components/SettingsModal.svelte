@@ -929,7 +929,7 @@
   titleId="settings-modal-title"
   closeLabel="Close settings"
   scrimClass={peekPreview ? "bg-black/5! transition-colors" : "transition-colors"}
-  cardClass="h-184 max-h-[calc(100vh-2rem)] transition-opacity {peekPreview ? 'opacity-25 hover:opacity-95' : ''}"
+  cardClass={`h-184 max-h-[calc(100vh-2rem)] transition-opacity ${peekPreview ? "opacity-25 hover:opacity-95" : ""}`}
   scrollBody={false}
   onkeydown={(e) => {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") {

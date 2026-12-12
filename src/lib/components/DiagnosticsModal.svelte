@@ -77,7 +77,6 @@
     redactDiagnosticText,
     staleBuildNote,
   } from "../diagnostics/diagnostics";
-  import { scrollEdgeFade } from "../ui/scrollEdgeFade";
   import { copyText } from "../desktop/clipboard";
   import { invoke } from "../ipc/invoke";
   import {
@@ -555,6 +554,7 @@
   ariaLabel="Diagnostics"
   cardClass="max-h-[calc(100vh-2rem)]"
   bodyClass="p-2! space-y-2 scroll-py-8"
+  scrollFade
   onclose={onClose}
 >
   {#snippet title()}
@@ -587,7 +587,7 @@
     </div>
   {/snippet}
 
-  <div class="space-y-2" use:scrollEdgeFade>
+  <div class="space-y-2">
         <section
           aria-label="Backend diagnostics"
           class="rounded-xl border border-edge bg-background px-3 py-2 space-y-2"

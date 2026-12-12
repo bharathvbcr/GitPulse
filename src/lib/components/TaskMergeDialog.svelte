@@ -15,7 +15,6 @@
    */
   import { onMount, tick, untrack } from "svelte";
   import { Merge } from "@lucide/svelte";
-  import { scrollEdgeFade } from "../ui/scrollEdgeFade";
   import Dialog from "./Dialog.svelte";
   import { explainError, mergeTasks, type MergeResult, type TaskCard } from "../workbench/client";
 
@@ -63,12 +62,14 @@
   ariaLabel="Merge tasks"
   closeLabel="Close merge"
   testId="task-merge-dialog"
+  bodyClass="scroll-py-8"
+  scrollFade
   initialFocus={() => cancelButton ?? null}
   cardStyle="width: min(520px, 100%); max-width: none;"
   onkeydown={(event) => event.stopPropagation()}
   onclose={close}
 >
-  <div class="body" use:scrollEdgeFade>
+  <div class="body">
     {#if result === null}
       <p>The task you keep gets a section with each other task's description, their acceptance criteria, labels, checklist and links, and the most urgent priority, severity and due date. The others are deleted; they stay in history and can be restored from the archive's Deleted view.</p>
       <fieldset>
@@ -102,7 +103,7 @@
   {/snippet}
 </Dialog>
 <style>
-  .body{overflow:auto;scroll-padding-block:2rem;font-size:var(--text-xs)}
+  .body{font-size:var(--text-xs)}
   p{line-height:1.6;margin:14px 0;color:rgb(var(--c-text-muted))}
   fieldset{border:0;padding:0;margin:0 0 12px;display:flex;flex-direction:column;gap:6px;max-height:220px;overflow:auto}
   legend{font-weight:600;margin-bottom:6px}

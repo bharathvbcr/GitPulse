@@ -10,7 +10,6 @@
     validateKeybinding,
   } from "../keyboard/keymapEditing";
   import { interfaceStore } from "../stores/interfaceStore";
-  import { scrollEdgeFade } from "../ui/scrollEdgeFade";
   import Dialog from "./Dialog.svelte";
   import { Keyboard, Search, Layers, GitBranch, LayoutGrid, FileDiff, SquareTerminal } from "@lucide/svelte";
   import { terminalGuideShortcuts } from "../terminal/shortcutGuide";
@@ -275,6 +274,7 @@
   closeLabel="Close shortcuts modal"
   cardClass="bg-surface border border-edgeStrong"
   bodyClass="space-y-6 scroll-py-8"
+  scrollFade
   onclose={close}
 >
   {#snippet title()}
@@ -299,7 +299,7 @@
   {/snippet}
 
   <!-- Content -->
-  <div class="space-y-6" use:scrollEdgeFade>
+  <div class="space-y-6">
         {#each filteredCategories as category (category.title)}
           {@const CatIcon = category.icon}
           <div>

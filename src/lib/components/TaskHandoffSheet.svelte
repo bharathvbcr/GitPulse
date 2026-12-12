@@ -14,7 +14,6 @@
    */
   import { untrack } from "svelte";
   import { Bot } from "@lucide/svelte";
-  import { scrollEdgeFade } from "../ui/scrollEdgeFade";
   import Dialog from "./Dialog.svelte";
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { hostPlatform } from "../stores/platformStore";
@@ -99,6 +98,8 @@
   ariaLabel="Send task to an agent"
   closeLabel="Close agent handoff"
   testId="task-handoff"
+  bodyClass="scroll-py-8"
+  scrollFade
   cardStyle="width: min(520px, 100%); max-width: none;"
   onkeydown={onKey}
   onclose={onClose}
@@ -112,7 +113,7 @@
     <span class="meta block">Saved revision {card.revision} · {describeHandoff(settings)}</span>
   {/snippet}
 
-  <div class="body" use:scrollEdgeFade>
+  <div class="body">
     <TaskHandoffForm
       bind:this={form}
       bind:settings
@@ -150,7 +151,6 @@
   .title-row{display:flex;align-items:center;gap:6px;font-size:var(--text-sm);font-weight:600}
   .title{margin:6px 0 2px;font-size:var(--text-xs);font-weight:500;color:rgb(var(--c-text));overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .meta{margin:0;font-size:var(--text-meta);color:rgb(var(--c-text-muted));line-height:1.5}
-  .body{overflow:auto;scroll-padding-block:2rem}
   .footer-row{display:flex;width:100%;align-items:center;gap:10px}
   .gate{flex:1;min-width:0}
 </style>

@@ -52,15 +52,19 @@
     } catch (cause) { if (!disposed) error = cause instanceof Error ? describeError(cause, "notification-bridge") : "Couldn't open the saved notification. Open the activity inbox."; }
     finally { loading = false; if (again) { again = false; void receive(); } }
   }
-  async function close() {
-    if (!current || busy) return; busy = true; error = "";
+  async function close(): Promise<boolean> {
+    if (!current || busy) return false; busy = true; error = "";
     try {
       const { acknowledgeNotification } = await import("../workbench/client");
       await acknowledgeNotification(current.id);
-      if (disposed) return;
+      if (disposed) return false;
       current = null; task = null; notice = null; Editor = null;
       await receive();
-    } catch (cause) { if (!disposed) error = cause instanceof Error ? describeError(cause, "notification-bridge") : "Couldn't acknowledge this notification. Try closing again."; }
+      return !current;
+    } catch (cause) {
+      if (!disposed) error = cause instanceof Error ? describeError(cause, "notification-bridge") : "Couldn't acknowledge this notification. Try closing again.";
+      return false;
+    }
     finally { if (!disposed) busy = false; }
   }
   onMount(() => {
@@ -86,7 +90,7 @@
     scrimDismiss={false}
     ariaLabel="Notification review"
     cardClass="native-activation"
-    onclose={() => { void close(); }}
+    beforeClose={close}
   >
     <div class="receipt"><div class="receipt-head"><span class="receipt-logo" aria-hidden="true"><Logo size={20} variant="badge" /></span><strong>{notice?.title || "Waylode activity"}</strong></div><p>{notice?.target_status === "current" ? "Opened from a desktop notification. Review and task acceptance remain your decision." : notice ? `This notification’s target is ${notice.target_status.replaceAll("_", " ")}. Available task details show the current saved version.` : "Resolving the saved notification…"}</p>{#if error}<p role="alert">{error}</p>{/if}{#if !task}<button type="button" class="gp-btn" onclick={close} disabled={busy}>Close notification</button>{/if}</div>
     {#if Editor && task}<Editor value={task} {repositories} {workspaces} onSaved={(value) => { task = value; }} onClose={() => { void close(); }} />{/if}
@@ -102,6 +106,6 @@
   .activation-error { position: fixed; bottom: 30px; right: 20px; max-width: 360px; padding: 12px; font-size: var(--text-xs); display: flex; align-items: center; gap: 8px; }
   .activation-error-body { flex: 1; min-width: 0; overflow-wrap: anywhere; }
   [role="alert"] { color: rgb(var(--c-danger)); }
-  :global(.native-activation) { width: min(620px, calc(100vw - 48px)); color: rgb(var(--c-text)); }
+  :global(.native-activation) { width: min(620px, calc(100vw - 48px)); height: calc(100vh - 72px); max-height: calc(100vh - 72px); color: rgb(var(--c-text)); }
   :global(.native-activation .task-editor) { width: 100%; box-sizing: border-box; border-left: 0; flex: 1; min-height: 0; overflow: hidden; }
 </style>

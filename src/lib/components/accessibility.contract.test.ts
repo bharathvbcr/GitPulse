@@ -42,19 +42,51 @@ const MIGRATED_MODALS = [
   "pulse/PulseExportModal.svelte",
 ] as const;
 
+function extractDialogOpenTag(sourceText: string): string | null {
+  const start = sourceText.indexOf("<Dialog");
+  if (start === -1) return null;
+  let depth = 0;
+  let quote: string | null = null;
+  for (let i = start + "<Dialog".length; i < sourceText.length; i += 1) {
+    const ch = sourceText[i];
+    if (quote) {
+      if (ch === "\\" && i + 1 < sourceText.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      quote = ch;
+    } else if (ch === "{") {
+      depth += 1;
+    } else if (ch === "}") {
+      depth = Math.max(0, depth - 1);
+    } else if (ch === ">" && depth === 0) {
+      return sourceText.slice(start, i + 1);
+    }
+  }
+  return null;
+}
+
 describe("modal accessible-name and Dialog shell contract", () => {
-  it("routes every aria-modal='true' surface through Dialog.svelte (no hand-rolled modal shells)", () => {
+  it("routes every aria-modal surface through Dialog.svelte (no hand-rolled modal shells)", () => {
     const dialogSource = source("Dialog.svelte");
     expect(dialogSource).toContain('aria-modal="true"');
     expect(dialogSource).toContain("aria-labelledby={labelledBy}");
 
+    // ProductTour.svelte is a hybrid floating coachmark that toggles between non-modal live steps
+    // (anchored to target elements at LAYERS.TOUR) and centered modal steps via `aria-modal={!live}`.
+    const ALLOWED_NON_DIALOG_MODAL = new Set(["Dialog.svelte", "onboarding/ProductTour.svelte"]);
     const offenders: string[] = [];
     for (const file of listSvelteFiles(here)) {
-      if (file === "Dialog.svelte") continue;
+      if (ALLOWED_NON_DIALOG_MODAL.has(file)) continue;
       const text = source(file);
       // Exclude DOM querySelector strings (e.g. CommandPalette checking if another modal is open).
-      const withoutQuery = text.replace(/\[aria-modal="true"\]/g, "");
-      if (withoutQuery.includes('aria-modal="true"')) offenders.push(file);
+      const withoutQuery = text.replace(/\[aria-modal=(?:"true"|'true')\]/g, "");
+      // Catch literal and expression-valued aria-modal attributes (e.g. aria-modal="true" or aria-modal={true}).
+      if (/\baria-modal\s*=/.test(withoutQuery)) offenders.push(file);
     }
     expect(offenders).toEqual([]);
   });
@@ -64,15 +96,28 @@ describe("modal accessible-name and Dialog shell contract", () => {
     (file) => {
       const text = source(file);
       expect(text).toMatch(/import Dialog from ["'](?:\.\/|\.\.\/)Dialog\.svelte["']/);
-      expect(text).toContain("<Dialog");
+      const dialogTag = extractDialogOpenTag(text);
+      expect(dialogTag, `${file} must render <Dialog ...>`).not.toBeNull();
       expect(text).not.toContain("gp-scrim");
       expect(text).not.toContain("use:trapFocus");
 
-      const hasAccessibleName =
-        /\{#snippet title\(\)\}/.test(text) ||
-        /\btitle=/.test(text) ||
-        /\btitleId=/.test(text) ||
-        /\bariaLabel=/.test(text);
+      const tag = dialogTag ?? "";
+      const hasTitleSnippet = /\{#snippet title\(\)\}/.test(text);
+      const hasTitleProp = /\btitle\s*=/.test(tag);
+      const hasAriaLabel = /\bariaLabel\s*=/.test(tag);
+      const titleIdMatch = /\btitleId\s*=\s*(?:"([^"]+)"|'([^']+)')/.exec(tag);
+      const hasDynamicTitleId = /\btitleId\s*=\s*\{/.test(tag);
+      const hasTitleId = Boolean(titleIdMatch || hasDynamicTitleId);
+
+      // If a chromeless or headerless dialog relies solely on titleId, verify the referenced id exists in the component.
+      if (titleIdMatch && !hasTitleSnippet && !hasTitleProp && !hasAriaLabel) {
+        const referencedId = titleIdMatch[1] ?? titleIdMatch[2];
+        expect(text, `${file} references titleId="${referencedId}" without a matching id element`).toMatch(
+          new RegExp(`\\bid\\s*=\\s*(?:"${referencedId}"|'${referencedId}')`),
+        );
+      }
+
+      const hasAccessibleName = hasTitleSnippet || hasTitleProp || hasTitleId || hasAriaLabel;
       expect(hasAccessibleName, `${file} must pass title, titleId, or ariaLabel to Dialog`).toBe(true);
     },
   );
