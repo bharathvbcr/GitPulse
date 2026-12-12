@@ -228,7 +228,12 @@ pub fn suspects(
     };
     let (store, stacked) = match open_repo_map_with_stacked(repo_path) {
         Ok(pair) => pair,
-        Err(reason) => return refused(reason.message),
+        Err(reason) => {
+            return CodeintelSuspectsPayload {
+                response: CodeintelResponse::from_index_error(&reason),
+                scope: None,
+            };
+        }
     };
     let graph =
         match dc_regress_store::StoreGraph::new_with_stacked(&store, stacked.as_ref(), &repo) {

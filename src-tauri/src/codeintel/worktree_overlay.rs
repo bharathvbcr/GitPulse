@@ -291,18 +291,31 @@ fn resolve_stack_lease_donor(repo: &Path) -> Result<Option<PathBuf>, CommandErro
 pub(super) fn open_verified_stacked_store(
     repo: &Path,
 ) -> Result<Option<(Store, StackedBaseMeta, devmap_query::StackedStore)>, CommandError> {
+    open_verified_stacked_store_typed(repo).map_err(|e| CommandError::from(e.to_string()))
+}
+
+pub(super) fn open_verified_stacked_store_typed(
+    repo: &Path,
+) -> Result<Option<(Store, StackedBaseMeta, devmap_query::StackedStore)>, super::IndexError> {
+    let degraded = |msg: String| {
+        super::IndexError::degraded(msg, Some(super::RecoveryAction::for_repo_root(repo)))
+    };
     // Family first, from the lease alone: since the base moved into the lane,
     // opening the store first would try a lease's base before anything had
     // asked whose lease it is, and a spoofed lease would be refused (or
     // admitted) for the wrong reason.
-    let Some(anchor_root) = resolve_stack_lease_donor(repo)? else {
+    let Some(anchor_root) =
+        resolve_stack_lease_donor(repo).map_err(|e| degraded(e.into_message()))?
+    else {
         return Ok(None);
     };
     let stacked = devmap_query::StackedStore::open(repo)
-        .map_err(|e| CommandError::from(format!("failed to open stacked store: {e}")))?;
+        .map_err(|e| degraded(format!("failed to open stacked store: {e}")))?;
     // The store read the lease again; it must still name the donor just checked.
-    if validate_repo(&stacked.lease().source_repo_root)? != anchor_root {
-        return Err(CommandError::from(format!(
+    if validate_repo(&stacked.lease().source_repo_root).map_err(|e| degraded(e.into_message()))?
+        != anchor_root
+    {
+        return Err(degraded(format!(
             "refusing stack lease {}: it changed while the lane was being opened",
             devmap_extract::paths::stack_lease_path(repo).display()
         )));
@@ -310,7 +323,12 @@ pub(super) fn open_verified_stacked_store(
     let base_sqlite = stacked.lease().base_sqlite_path();
     let wt_root_str = repo.to_string_lossy().into_owned();
     let store = Store::open_immutable_snapshot(&base_sqlite, Some(wt_root_str)).map_err(|e| {
-        CommandError::from(format!(
+        if let rusqlite::Error::ToSqlConversionFailure(boxed) = &e {
+            if let Some(typed) = boxed.downcast_ref::<devmap_store::UnsupportedSchema>() {
+                return super::IndexError::schema_mismatch(typed);
+            }
+        }
+        degraded(format!(
             "failed to open immutable base snapshot {}: {e}",
             base_sqlite.display()
         ))

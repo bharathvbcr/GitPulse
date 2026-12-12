@@ -149,8 +149,15 @@ fn is_fatal(refusal: &Unavailable) -> bool {
 }
 
 fn refused(change: impl Into<String>, reason: impl Into<String>) -> CodeintelBlastPayload {
+    refused_with_response(change, CodeintelResponse::unavailable(reason))
+}
+
+fn refused_with_response(
+    change: impl Into<String>,
+    response: CodeintelResponse<CodeintelBlastImpactedSymbol>,
+) -> CodeintelBlastPayload {
     CodeintelBlastPayload {
-        response: CodeintelResponse::unavailable(reason),
+        response,
         change: change.into(),
         complete: false,
         seeds: Vec::new(),
@@ -359,9 +366,9 @@ pub fn blast_report(
     let (store, stacked) = match open_repo_map_with_stacked(repo_path) {
         Ok(pair) => pair,
         Err(reason) => {
-            return refused(
+            return refused_with_response(
                 since_trimmed.or(at_trimmed).unwrap_or_default(),
-                reason.message,
+                CodeintelResponse::from_index_error(&reason),
             );
         }
     };

@@ -5259,6 +5259,7 @@ fn payload_has_error_index_state(value: &Value) -> bool {
         "callers",
         "callees",
         "related_tests",
+        "broken_callers",
     ] {
         if let Some(child) = value.get(key) {
             if is_err_state(child) {

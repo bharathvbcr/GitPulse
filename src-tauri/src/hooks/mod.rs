@@ -7687,6 +7687,8 @@ mod tests {
                 freshness: Default::default(),
             },
             codeintel: CodeintelStatus {
+                index_state: crate::codeintel::IndexState::Ready,
+                recovery_action: None,
                 available: true,
                 is_fresh: Some(true),
                 freshness_reason: None,

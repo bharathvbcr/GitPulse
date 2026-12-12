@@ -2324,6 +2324,8 @@ mod tests {
             .collect();
         let shown = u32::try_from(items.len()).unwrap_or(u32::MAX);
         crate::codeintel::CodeintelAffectedTests {
+            index_state: crate::codeintel::IndexState::Ready,
+            recovery_action: None,
             available: true,
             reason: None,
             targets: vec!["src/lib.rs".into()],
@@ -2341,6 +2343,8 @@ mod tests {
 
     fn fail_closed_affected(reason: &str) -> crate::codeintel::CodeintelAffectedTests {
         crate::codeintel::CodeintelAffectedTests {
+            index_state: crate::codeintel::IndexState::Degraded,
+            recovery_action: None,
             available: false,
             reason: Some(reason.into()),
             targets: vec!["src/lib.rs".into()],
@@ -3177,6 +3181,8 @@ mod polyglot_ci_tests {
         assert_eq!(steps[1].args, vec!["test", "./..."]);
 
         let affected = crate::codeintel::CodeintelAffectedTests {
+            index_state: crate::codeintel::IndexState::Ready,
+            recovery_action: None,
             available: true,
             reason: None,
             targets: vec!["internal/auth/token.go".into()],

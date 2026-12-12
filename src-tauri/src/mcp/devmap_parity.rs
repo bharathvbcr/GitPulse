@@ -233,6 +233,31 @@ tool_args! {
     }
 }
 
+fn index_state_schema() -> Value {
+    json!({
+        "type": "string",
+        "enum": [
+            "ready",
+            "missing_store",
+            "unbuilt",
+            "stale",
+            "schema_mismatch",
+            "degraded"
+        ]
+    })
+}
+
+fn recovery_action_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "command": { "type": "string" },
+            "summary": { "type": "string" }
+        },
+        "required": ["command", "summary"]
+    })
+}
+
 /// The `CodeintelResponse<T>` envelope an agent reads before treating an empty
 /// list as "nothing exists": freshness, availability, and what was withheld.
 /// `item` describes one element of `items`.
@@ -240,8 +265,8 @@ fn envelope_schema(item: Value) -> Value {
     json!({
         "type": "object",
         "properties": {
-            "index_state": { "type": "string" },
-            "recovery_action": { "type": "object" },
+            "index_state": index_state_schema(),
+            "recovery_action": recovery_action_schema(),
             "source_freshness": { "type": "object" },
             "available": { "type": "boolean" },
             "reason": { "type": ["string", "null"] },
@@ -275,8 +300,8 @@ fn edge_schema() -> Value {
 /// fields it requires beyond them.
 fn composite_schema(mut properties: Value, required: &[&str]) -> Value {
     let base = properties.as_object_mut().expect("properties object");
-    base.insert("index_state".into(), json!({ "type": "string" }));
-    base.insert("recovery_action".into(), json!({ "type": "object" }));
+    base.insert("index_state".into(), index_state_schema());
+    base.insert("recovery_action".into(), recovery_action_schema());
     base.insert("available".into(), json!({ "type": "boolean" }));
     base.insert("reason".into(), json!({ "type": ["string", "null"] }));
     let mut required: Vec<&str> = required.to_vec();
@@ -316,8 +341,8 @@ fn status_output_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "index_state": { "type": "string" },
-            "recovery_action": { "type": "object" },
+            "index_state": index_state_schema(),
+            "recovery_action": recovery_action_schema(),
             "available": { "type": "boolean" },
             "db_path": { "type": "string" },
             "reason": { "type": ["string", "null"] }
@@ -692,14 +717,12 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
         }
         "devmap_neighbors" => {
             let a: NeighborsArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::neighbors_envelope(
-                crate::codeintel::neighbors(
-                    &a.repo_path,
-                    &a.targets,
-                    a.budget,
-                    None,
-                    bounds(a.depth, a.min_confidence)
-                )
+            Ok(json!(crate::codeintel::neighbors_envelope_for(
+                &a.repo_path,
+                &a.targets,
+                a.budget,
+                None,
+                bounds(a.depth, a.min_confidence)
             )))
         }
         "devmap_dead_symbols" => {
@@ -772,7 +795,7 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
 fn preview_unavailable(file: &str, reason: impl Into<String>) -> Value {
     json!({
         "index_state": crate::codeintel::IndexState::Degraded,
-        "recovery_action": crate::codeintel::RecoveryAction::preview_via_cli(file),
+        "recovery_action": crate::codeintel::preview_recovery_action(file),
         "available": false,
         "reason": reason.into(),
         "file_path": file,
@@ -904,8 +927,32 @@ where
     if let Some(err) = obj.get("error").and_then(Value::as_str) {
         return preview_unavailable(file, err);
     }
-    obj.entry("index_state").or_insert_with(|| json!("ready"));
-    obj.insert("available".into(), json!(true));
+    if !obj.contains_key("index_state") {
+        let nested_state = obj
+            .get("broken_callers")
+            .and_then(|v| v.get("index_state"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let nested_recovery = obj
+            .get("broken_callers")
+            .and_then(|v| v.get("recovery_action"))
+            .cloned();
+        if let Some(state) = nested_state {
+            obj.insert("index_state".into(), json!(state));
+            if state != "ready" {
+                if let Some(action) = nested_recovery {
+                    obj.entry("recovery_action").or_insert(action);
+                }
+            }
+        } else {
+            obj.insert("index_state".into(), json!("ready"));
+        }
+    }
+    let is_error_state = obj
+        .get("index_state")
+        .and_then(Value::as_str)
+        .is_some_and(|s| matches!(s, "missing_store" | "unbuilt" | "schema_mismatch"));
+    obj.insert("available".into(), json!(!is_error_state));
     obj.insert("reason".into(), Value::Null);
     obj.entry("file_path").or_insert_with(|| json!(file));
     obj.entry("delta_available").or_insert_with(|| json!(false));
@@ -1644,6 +1691,29 @@ mod tests {
         assert_eq!(
             refused["recovery_action"]["command"],
             "devmap preview src/lib.rs"
+        );
+
+        // Nested unbuilt broken_callers must propagate to top-level preview envelope.
+        let unbuilt = proxy_devmap_preview_with(
+            "/fake/bin/devmap",
+            &repo,
+            "src/lib.rs",
+            "pub fn f() {}",
+            None,
+            |_, _, _, _| {
+                Ok((
+                    true,
+                    0,
+                    br#"{"file_path":"src/lib.rs","delta_available":true,"broken_callers":{"index_state":"unbuilt","recovery_action":{"command":"devmap build --manifest","summary":"Build index."},"items":[]}}"#.to_vec(),
+                    Vec::new(),
+                ))
+            },
+        );
+        assert_eq!(unbuilt["index_state"], "unbuilt");
+        assert_eq!(unbuilt["available"], false);
+        assert_eq!(
+            unbuilt["recovery_action"]["command"],
+            "devmap build --manifest"
         );
     }
 

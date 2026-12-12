@@ -36,6 +36,8 @@ fn affected_of(paths: &[&str]) -> crate::codeintel::CodeintelAffectedTests {
         .collect();
     let shown = u32::try_from(items.len()).unwrap_or(u32::MAX);
     crate::codeintel::CodeintelAffectedTests {
+        index_state: crate::codeintel::IndexState::Ready,
+        recovery_action: None,
         available: true,
         reason: None,
         targets: vec!["src/lib.rs".into()],

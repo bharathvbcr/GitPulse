@@ -37,11 +37,26 @@ export interface CodeintelFileSymbol {
   span_end_line: number;
 }
 
+export type IndexState =
+  | "ready"
+  | "missing_store"
+  | "unbuilt"
+  | "stale"
+  | "schema_mismatch"
+  | "degraded";
+
+export interface RecoveryAction {
+  command: string;
+  summary: string;
+}
+
 /**
  * Bounded symbols-in-file page. `head_matches` must be true before joining
  * these spans to a working-tree or commit diff.
  */
 export interface CodeintelFileSymbols {
+  index_state?: IndexState;
+  recovery_action?: RecoveryAction;
   available: boolean;
   reason?: string | null;
   file_path: string;
@@ -102,6 +117,10 @@ export interface SourceFreshness {
 }
 
 export interface CodeintelResponse<T> {
+  /** Machine-readable health state of the index backing this answer. */
+  index_state: IndexState;
+  /** Structured recovery command when `index_state` is not `ready`. */
+  recovery_action?: RecoveryAction;
   /** Always an object: never infer freshness from an empty result. */
   source_freshness: SourceFreshness;
   available: boolean;
@@ -121,6 +140,8 @@ export interface CodeintelResponse<T> {
 }
 
 export interface CodeintelStatus {
+  index_state: IndexState;
+  recovery_action?: RecoveryAction;
   available: boolean;
   /** A stale generation can remain available for navigation. */
   is_fresh?: boolean | null;
@@ -163,6 +184,32 @@ function requiredStringList(value: unknown, command: string, field: string): str
     throw new Error(`${command} returned no ${field} list`);
   }
   return value;
+}
+
+function parseIndexState(value: unknown, command: string): IndexState {
+  if (value === undefined) return "ready";
+  if (
+    value === "ready" ||
+    value === "missing_store" ||
+    value === "unbuilt" ||
+    value === "stale" ||
+    value === "schema_mismatch" ||
+    value === "degraded"
+  ) {
+    return value;
+  }
+  throw new Error(`${command} returned a corrupt index_state`);
+}
+
+function parseRecoveryAction(value: unknown, command: string): RecoveryAction | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (!isRecord(value) || typeof value.command !== "string" || typeof value.summary !== "string") {
+    throw new Error(`${command} returned a corrupt recovery_action`);
+  }
+  return {
+    command: value.command,
+    summary: value.summary,
+  };
 }
 
 export function unverifiedSourceFreshness(
@@ -311,7 +358,11 @@ export function parseCodeintelResponse<T>(
     throw new Error(`${command} returned a corrupt walk_incomplete`);
   }
   const foldedWalk = typeof walk === "string" ? foldWalkIncomplete(walk) : undefined;
+  const indexState = parseIndexState(value.index_state, command);
+  const recoveryAction = parseRecoveryAction(value.recovery_action, command);
   return {
+    index_state: indexState,
+    ...(recoveryAction ? { recovery_action: recoveryAction } : {}),
     source_freshness: parseSourceFreshness(value.source_freshness, command),
     available: value.available,
     // Bounded, not folded. `reason` is engine prose like `walk_incomplete` and
@@ -407,7 +458,11 @@ export function parseCodeintelFileSymbols(
     typeof value.shown === "number" && Number.isFinite(value.shown)
       ? Math.max(0, Math.trunc(value.shown))
       : items.length;
+  const indexState = parseIndexState(value.index_state, command);
+  const recoveryAction = parseRecoveryAction(value.recovery_action, command);
   return {
+    index_state: indexState,
+    ...(recoveryAction ? { recovery_action: recoveryAction } : {}),
     available: value.available,
     reason: optionalString(value.reason) ?? null,
     file_path: value.file_path,
@@ -439,7 +494,11 @@ export function parseCodeintelStatus(
   if (value.available && typeof value.db_path !== "string") {
     throw new Error(`${command} claimed availability without db_path`);
   }
+  const indexState = parseIndexState(value.index_state, command);
+  const recoveryAction = parseRecoveryAction(value.recovery_action, command);
   return {
+    index_state: indexState,
+    ...(recoveryAction ? { recovery_action: recoveryAction } : {}),
     available: value.available,
     is_fresh: optionalBoolean(value.is_fresh),
     // Prose, and long in practice — the analyzer-freshness reason runs to a
@@ -483,6 +542,8 @@ export interface CodeintelBlastRadius {
 }
 
 export interface CodeintelLayeredImpact {
+  index_state?: IndexState;
+  recovery_action?: RecoveryAction;
   available: boolean;
   reason?: string | null;
   edges: CodeintelResponse<CodeintelEdge>;
