@@ -124,7 +124,7 @@ fn active_workbench_runs_present(db_path: &Path) -> bool {
 
 fn active_agent_terminals_present(dir: &Path) -> bool {
     use std::io::Read;
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         let host_dir = dir.join("pty-host");
         let lock = crate::terminal::host::lock_name(crate::terminal::host::PROTOCOL);

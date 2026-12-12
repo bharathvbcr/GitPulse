@@ -4,16 +4,19 @@
 //!
 //! Real shells and real PTYs through the production functions; MockRuntime
 //! supplies only the event sink.
-#![cfg(unix)]
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 use tauri::Listener;
 use waylode_lib::procguard::LockedSpawn;
+#[cfg(unix)]
+use waylode_lib::terminal::write_to_session;
 use waylode_lib::terminal::{
-    acknowledge_output, kill_session, session_context, spawn_session, spawn_session_in,
-    write_to_session, KillOrigin, TerminalSessions,
+    acknowledge_output, kill_session, session_context, spawn_session, spawn_session_in, KillOrigin,
+    TerminalSessions,
 };
 
 struct TerminalCleanup(TerminalSessions);
@@ -75,6 +78,7 @@ fn harness() -> Harness {
     }
 }
 
+#[cfg(unix)]
 fn wait_for_output(output: &Arc<Mutex<Vec<u8>>>, needle: &str, within: Duration) -> bool {
     let deadline = Instant::now() + within;
     while Instant::now() < deadline {
@@ -86,11 +90,12 @@ fn wait_for_output(output: &Arc<Mutex<Vec<u8>>>, needle: &str, within: Duration)
     false
 }
 
+#[cfg(unix)]
 fn alive(pid: i32) -> bool {
-    // SAFETY: signal 0 only probes for existence and permission.
-    unsafe { libc::kill(pid, 0) == 0 }
+    common::pty_fixture::process_alive(pid as u32)
 }
 
+#[cfg(unix)]
 fn read_pid(path: &std::path::Path, within: Duration) -> i32 {
     let deadline = Instant::now() + within;
     loop {
@@ -111,6 +116,7 @@ fn read_pid(path: &std::path::Path, within: Duration) -> i32 {
 /// leader exits, which delivers EOF anyway — so on a macOS host this test
 /// passes with or without the reader's exit check, and only a Linux run can
 /// fail it. Verified 2026-10-01 by disabling the check on macOS: still green.
+#[cfg(unix)]
 #[test]
 fn a_shell_that_exits_is_over_even_while_a_background_job_holds_the_terminal() {
     let h = harness();
@@ -159,6 +165,7 @@ fn a_shell_that_exits_is_over_even_while_a_background_job_holds_the_terminal() {
 /// Bash by name, not `/bin/sh`: re-sending the hangup to its jobs is the
 /// shell's doing, bash does it, and `/bin/sh` is dash on Debian and Ubuntu.
 /// The job outlived the close on ubuntu-latest, where `/bin/sh` is dash.
+#[cfg(unix)]
 #[test]
 fn closing_an_idle_shell_hangs_up_its_jobs_and_finishes_promptly() {
     let h = harness();
@@ -205,6 +212,7 @@ fn closing_an_idle_shell_hangs_up_its_jobs_and_finishes_promptly() {
 
 /// A program running in the foreground is still stopped by Close, including
 /// one that ignores the hangup.
+#[cfg(unix)]
 #[test]
 fn closing_stops_a_foreground_program_that_ignores_hangup() {
     let h = harness();
@@ -240,6 +248,7 @@ fn closing_stops_a_foreground_program_that_ignores_hangup() {
 /// Quitting closes every session at once. A shell that ignores the hangup
 /// costs its full hangup grace (2.5 s); one after another, a dock of them made
 /// quitting wait for the sum.
+#[cfg(unix)]
 #[test]
 fn quitting_closes_every_session_concurrently() {
     const SESSIONS: usize = 12;
@@ -289,6 +298,7 @@ fn a_session_starts_in_the_requested_directory_inside_the_repository() {
     let _cleanup = TerminalCleanup(h.state.clone());
     let dir = repo();
     std::fs::create_dir_all(dir.path().join("crates/core")).unwrap();
+    let (prog, args) = common::pty_fixture::shell_cmd("pwd -P; exit 0", "cd & exit /b 0");
     let spawned = spawn_session_in(
         h.app.handle(),
         &h.state,
@@ -296,20 +306,32 @@ fn a_session_starts_in_the_requested_directory_inside_the_repository() {
         Some("crates/core"),
         24,
         80,
-        Some("/bin/sh".into()),
-        Some(vec!["-c".into(), "pwd -P; exit 0".into()]),
+        prog,
+        args,
         None,
         waylode_lib::terminal::OutputSink::events(h.app.handle()),
     )
     .unwrap();
-    h.exits.recv_timeout(Duration::from_secs(5)).unwrap();
+    h.exits.recv_timeout(Duration::from_secs(10)).unwrap();
     let expected = dir.path().join("crates/core").canonicalize().unwrap();
     assert_eq!(std::path::Path::new(&spawned.cwd), expected);
     let printed = String::from_utf8_lossy(&h.output.lock().unwrap()).to_string();
+    #[cfg(unix)]
     assert!(
         printed.contains(expected.to_str().unwrap()),
         "shell printed {printed:?}"
     );
+    #[cfg(windows)]
+    {
+        let expected_display = expected
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .to_ascii_lowercase();
+        assert!(
+            printed.to_ascii_lowercase().contains(&expected_display),
+            "shell printed {printed:?} (expected {expected_display:?})"
+        );
+    }
 }
 
 #[test]
@@ -317,6 +339,7 @@ fn a_start_directory_outside_the_repository_is_refused_not_replaced() {
     let h = harness();
     let _cleanup = TerminalCleanup(h.state.clone());
     let dir = repo();
+    #[cfg(unix)]
     let outside = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("file.txt"), "x").unwrap();
     #[cfg(unix)]
@@ -333,6 +356,7 @@ fn a_start_directory_outside_the_repository_is_refused_not_replaced() {
         "a\nb",
         "a\0b",
     ] {
+        let (prog, args) = common::pty_fixture::exit_code_cmd(0);
         let result = spawn_session_in(
             h.app.handle(),
             &h.state,
@@ -340,8 +364,8 @@ fn a_start_directory_outside_the_repository_is_refused_not_replaced() {
             Some(refused),
             24,
             80,
-            Some("/bin/sh".into()),
-            Some(vec!["-c".into(), "exit 0".into()]),
+            prog,
+            args,
             None,
             waylode_lib::terminal::OutputSink::events(h.app.handle()),
         );
@@ -351,6 +375,7 @@ fn a_start_directory_outside_the_repository_is_refused_not_replaced() {
         );
     }
     let huge = "a/".repeat(4096);
+    let (prog, args) = common::pty_fixture::exit_code_cmd(0);
     assert!(spawn_session_in(
         h.app.handle(),
         &h.state,
@@ -358,8 +383,8 @@ fn a_start_directory_outside_the_repository_is_refused_not_replaced() {
         Some(&huge),
         24,
         80,
-        Some("/bin/sh".into()),
-        Some(vec!["-c".into(), "exit 0".into()]),
+        prog,
+        args,
         None,
         waylode_lib::terminal::OutputSink::events(h.app.handle())
     )
@@ -367,6 +392,7 @@ fn a_start_directory_outside_the_repository_is_refused_not_replaced() {
     // A refusal consumed no capacity and started no process.
     assert!(h.exits.recv_timeout(Duration::from_millis(300)).is_err());
     for root_spelling in [None, Some(""), Some(".")] {
+        let (prog, args) = common::pty_fixture::exit_code_cmd(0);
         let spawned = spawn_session_in(
             h.app.handle(),
             &h.state,
@@ -374,8 +400,8 @@ fn a_start_directory_outside_the_repository_is_refused_not_replaced() {
             root_spelling,
             24,
             80,
-            Some("/bin/sh".into()),
-            Some(vec!["-c".into(), "exit 0".into()]),
+            prog,
+            args,
             None,
             waylode_lib::terminal::OutputSink::events(h.app.handle()),
         )
@@ -384,10 +410,11 @@ fn a_start_directory_outside_the_repository_is_refused_not_replaced() {
             std::path::Path::new(&spawned.cwd),
             dir.path().canonicalize().unwrap()
         );
-        h.exits.recv_timeout(Duration::from_secs(5)).unwrap();
+        h.exits.recv_timeout(Duration::from_secs(10)).unwrap();
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn context_names_the_foreground_program_and_follows_cd() {
     let h = harness();
@@ -478,6 +505,7 @@ fn context_reads_race_spawns_and_closes_without_leaking_a_slot() {
             scope.spawn(move || {
                 for round in 0..ROUNDS {
                     let sub = dirs[(worker + round) % dirs.len()];
+                    let (prog, args) = common::pty_fixture::interactive_shell();
                     let session = spawn_session_in(
                         &handle,
                         &state,
@@ -485,8 +513,8 @@ fn context_reads_race_spawns_and_closes_without_leaking_a_slot() {
                         Some(sub),
                         24,
                         80,
-                        Some("/bin/sh".into()),
-                        Some(vec!["-i".into()]),
+                        prog,
+                        args,
                         None,
                         waylode_lib::terminal::OutputSink::events(&handle),
                     )
@@ -526,6 +554,7 @@ fn context_reads_race_spawns_and_closes_without_leaking_a_slot() {
     // Every slot came back: the cap can be filled again from empty.
     let mut held = Vec::new();
     for _ in 0..h.state.session_limit() {
+        let (prog, args) = common::pty_fixture::sleep_cmd(30);
         held.push(
             spawn_session(
                 h.app.handle(),
@@ -533,8 +562,8 @@ fn context_reads_race_spawns_and_closes_without_leaking_a_slot() {
                 &root,
                 24,
                 80,
-                Some("/bin/sh".into()),
-                Some(vec!["-c".into(), "sleep 30".into()]),
+                prog,
+                args,
                 None,
                 waylode_lib::terminal::OutputSink::events(h.app.handle()),
             )
@@ -548,6 +577,7 @@ fn context_reads_race_spawns_and_closes_without_leaking_a_slot() {
 /// a group of its own: exactly one close does the stopping, every other closer
 /// returns Ok without signalling anything, a close after the session is gone is
 /// a no-op, and nothing outside the session is touched.
+#[cfg(unix)]
 #[test]
 fn sixteen_closers_of_one_session_stop_it_once_and_touch_nothing_else() {
     use std::os::unix::process::CommandExt;
@@ -630,6 +660,7 @@ fn sixteen_closers_of_one_session_stop_it_once_and_touch_nothing_else() {
 /// reader that sees the child die never counts our hangup as an external death.
 /// The shell traps SIGHUP and records that it arrived; at that moment the close
 /// is still waiting out its grace, so the session must already read as ending.
+#[cfg(unix)]
 #[test]
 fn a_close_marks_the_session_ended_by_gitpulse_before_it_signals() {
     let h = harness();

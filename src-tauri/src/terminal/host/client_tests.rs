@@ -7,15 +7,17 @@
 
 use super::*;
 use crate::terminal::host::proto::{decode, read_frame, write_frame};
+use crate::terminal::host::transport::{
+    HostListener, HostStream, HostTransport, IpcStream, PlatformTransport,
+};
 use crate::terminal::{TerminalExitPayload, TerminalSessions};
-use std::os::unix::net::UnixListener;
 use std::sync::atomic::AtomicBool;
 use tauri::Manager as _;
 
 /// What a caller on a bridge worker can afford. The old path took about 10 s.
 const PROMPT: Duration = Duration::from_secs(2);
 
-type Writer = Arc<Mutex<UnixStream>>;
+type Writer = Arc<Mutex<IpcStream>>;
 
 /// A terminal host that holds one live session, `term-live`, and can stop
 /// answering on demand.
@@ -50,12 +52,12 @@ impl FakeHost {
             .prefix("ph")
             .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
             .unwrap();
-        let listener = UnixListener::bind(
-            dir.path()
+        let listener = PlatformTransport::bind(
+            &dir.path()
                 .join(crate::terminal::host::socket_name(protocol)),
+            "fake host",
         )
         .unwrap();
-        listener.set_nonblocking(true).unwrap();
         let fake = Self {
             dir,
             accepts: Arc::default(),
@@ -77,13 +79,11 @@ impl FakeHost {
         );
         std::thread::spawn(move || {
             while !stop.load(Ordering::Acquire) {
-                let Ok((stream, _)) = listener.accept() else {
-                    std::thread::sleep(Duration::from_millis(5));
+                let Ok(Some(stream)) = listener.accept_timeout(Duration::from_millis(20)) else {
                     continue;
                 };
-                stream.set_nonblocking(false).unwrap();
                 accepts.fetch_add(1, Ordering::AcqRel);
-                let writer: Writer = Arc::new(Mutex::new(stream.try_clone().unwrap()));
+                let writer: Writer = Arc::new(Mutex::new(stream.try_clone_stream().unwrap()));
                 writers.lock().unwrap().push(writer.clone());
                 let (calls, hung, garbage, listed) =
                     (calls.clone(), hung.clone(), garbage.clone(), listed.clone());
@@ -145,14 +145,14 @@ impl Drop for FakeHost {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         for writer in self.writers.lock().unwrap().iter() {
-            let _ = writer.lock().unwrap().shutdown(std::net::Shutdown::Both);
+            let _ = writer.lock().unwrap().shutdown_both();
         }
     }
 }
 
 fn serve(
     protocol: u32,
-    stream: UnixStream,
+    stream: IpcStream,
     writer: Writer,
     calls: &AtomicUsize,
     hung: &AtomicBool,
@@ -721,18 +721,18 @@ fn legacy_kill_and_transcript_fall_through_when_two_dirs_share_a_protocol() {
         .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
         .unwrap();
     let dir2 = FakeHost::start_on(4);
-    let listener1 =
-        UnixListener::bind(dir1.path().join(crate::terminal::host::socket_name(4))).unwrap();
-    listener1.set_nonblocking(true).unwrap();
+    let listener1 = PlatformTransport::bind(
+        &dir1.path().join(crate::terminal::host::socket_name(4)),
+        "legacy test dir1",
+    )
+    .unwrap();
     let stop1 = Arc::new(AtomicBool::new(false));
     let stop1_bg = stop1.clone();
     std::thread::spawn(move || {
         while !stop1_bg.load(Ordering::Acquire) {
-            let Ok((mut stream, _)) = listener1.accept() else {
-                std::thread::sleep(Duration::from_millis(5));
+            let Ok(Some(mut stream)) = listener1.accept_timeout(Duration::from_millis(20)) else {
                 continue;
             };
-            stream.set_nonblocking(false).unwrap();
             let stop_conn = stop1_bg.clone();
             std::thread::spawn(move || {
                 while !stop_conn.load(Ordering::Acquire) {
@@ -809,8 +809,7 @@ fn legacy_gitpulse_dir_probe_uses_socket_protocol_for_protocol_4_host() {
     let sock_path = legacy_dir
         .path()
         .join(crate::terminal::host::socket_name(4));
-    let listener = UnixListener::bind(&sock_path).unwrap();
-    listener.set_nonblocking(true).unwrap();
+    let listener = PlatformTransport::bind(&sock_path, "legacy v4 probe").unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let saw_wrong_protocol = Arc::new(AtomicBool::new(false));
     let stop_srv = stop.clone();
@@ -818,12 +817,10 @@ fn legacy_gitpulse_dir_probe_uses_socket_protocol_for_protocol_4_host() {
 
     let server = std::thread::spawn(move || {
         while !stop_srv.load(Ordering::Acquire) {
-            let Ok((mut stream, _)) = listener.accept() else {
-                std::thread::sleep(Duration::from_millis(5));
+            let Ok(Some(mut stream)) = listener.accept_timeout(Duration::from_millis(20)) else {
                 continue;
             };
-            let _ = stream.set_nonblocking(false);
-            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            let mut reader = std::io::BufReader::new(stream.try_clone_stream().unwrap());
             while let Ok(Some((header, _))) = read_frame(&mut reader) {
                 let Ok(Envelope { id, request }) = decode::<Envelope>(&header) else {
                     break;
@@ -937,11 +934,11 @@ fn a_hello_answered_as_retiring_waits_for_the_host_to_go_and_starts_another() {
 
     // The dying host: it takes one connection, refuses its hello as a retiring
     // host does, then lets go of its socket.
-    let dying = UnixListener::bind(&socket).unwrap();
+    let dying = PlatformTransport::bind(&socket, "dying host").unwrap();
     let dying_socket = socket.clone();
     let gone = std::thread::spawn(move || {
-        let (stream, _) = dying.accept().unwrap();
-        let mut input = BufReader::new(stream.try_clone().unwrap());
+        let mut stream = dying.accept_blocking().unwrap();
+        let mut input = BufReader::new(stream.try_clone_stream().unwrap());
         let (header, _) = read_frame(&mut input).unwrap().unwrap();
         let Envelope { id, request } = decode::<Envelope>(&header).unwrap();
         assert!(matches!(request, Request::Hello { .. }));
@@ -950,13 +947,13 @@ fn a_hello_answered_as_retiring_waits_for_the_host_to_go_and_starts_another() {
             ok: None,
             error: Some(crate::terminal::host::server::RETIRING.to_owned()),
         };
-        write_frame(&mut &stream, &refusal, &[]).unwrap();
+        write_frame(&mut stream, &refusal, &[]).unwrap();
         drop(input);
         drop(stream);
         // The name goes before the listener does, as a real host's exit
         // leaves it: whoever sees the refusal may bind it the moment it is
         // free.
-        let _ = std::fs::remove_file(&dying_socket);
+        PlatformTransport::cleanup(&dying_socket);
         drop(dying);
     });
 
@@ -966,17 +963,17 @@ fn a_hello_answered_as_retiring_waits_for_the_host_to_go_and_starts_another() {
         let starts = starts.clone();
         move |config: &HostConfig| {
             starts.fetch_add(1, Ordering::AcqRel);
-            let listener = UnixListener::bind(
-                config
+            let listener = PlatformTransport::bind(
+                &config
                     .dir
                     .join(crate::terminal::host::socket_name(PROTOCOL)),
-            )
-            .map_err(|e| e.to_string())?;
+                "replacement host",
+            )?;
             std::thread::spawn(move || {
-                let Ok((stream, _)) = listener.accept() else {
+                let Ok(stream) = listener.accept_blocking() else {
                     return;
                 };
-                let writer: Writer = Arc::new(Mutex::new(stream.try_clone().unwrap()));
+                let writer: Writer = Arc::new(Mutex::new(stream.try_clone_stream().unwrap()));
                 serve(
                     PROTOCOL,
                     stream,

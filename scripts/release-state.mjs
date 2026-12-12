@@ -64,6 +64,11 @@ export const REQUIRED_WORKFLOW_JOBS = Object.freeze({
     "Rust Tests (Windows, shard 3/4)",
     "Rust Tests (Windows, shard 4/4)",
     "Rust Tests (Windows, doctests and suite list)",
+    "Rust Tests (Windows ARM64, shard 1/4)",
+    "Rust Tests (Windows ARM64, shard 2/4)",
+    "Rust Tests (Windows ARM64, shard 3/4)",
+    "Rust Tests (Windows ARM64, shard 4/4)",
+    "Rust Tests (Windows ARM64, doctests and suite list)",
     "Rust Tests (macOS, build for the shards)",
     "Rust Tests (macOS, shard 1/3)",
     "Rust Tests (macOS, shard 2/3)",
@@ -478,21 +483,36 @@ export function runReleaseStage(options, run = runCommand) {
     if (!tagged || (peeled ?? tagged)[0] !== commit) throw new Error("Remote release tag moved or names another commit");
     return { object: tagged[0].toLowerCase(), peeled: (peeled ?? tagged)[0].toLowerCase() };
   }
+  const BRANCH_PUSH_REFS = new Set(["main", "master", "develop"]);
   /**
    * Prepare's 10-minute budget cannot wait out a 30-minute CI matrix. An in-flight
    * run used to look identical to "CI never started", so a tag pushed with main
    * burned preflight and then died here. Name the three states separately.
    * `ready` is the local check that must pass *before* the tag is moved.
+   *
+   * Tag-triggered `v*` push runs share `event=push` and `head_sha` with the
+   * branch push run; exclude tag runs so a newly pushed tag's pending CI run
+   * never shadows the completed branch push provenance check.
    * @param {string} workflow
    */
   function requireSuccessfulPushRun(workflow) {
-    const runs = record(api(`actions/workflows/${workflow}/runs?head_sha=${commit}&event=push&per_page=1`));
+    const runs = record(api(`actions/workflows/${workflow}/runs?head_sha=${commit}&event=push&per_page=10`));
     const entries = runs.workflow_runs;
     if (!Array.isArray(entries) || entries.length === 0) {
       throw new Error(`${workflow} has no push run for the preflight commit`);
     }
-    if (entries.length !== 1) throw new Error(`${workflow} returned an unexpected run page for the preflight commit`);
-    const latest = record(entries[0]);
+    const branchRuns = entries
+      .map((entry) => record(entry))
+      .filter((entry) => {
+        if (typeof entry.head_branch !== "string" || entry.head_branch === "") {
+          return true;
+        }
+        return entry.head_branch !== tag && BRANCH_PUSH_REFS.has(entry.head_branch);
+      });
+    if (branchRuns.length === 0) {
+      throw new Error(`${workflow} has no branch push run for the preflight commit`);
+    }
+    const latest = branchRuns[0];
     if (latest.head_sha !== commit || latest.event !== "push") {
       throw new Error(`${workflow} has no push run for the preflight commit`);
     }

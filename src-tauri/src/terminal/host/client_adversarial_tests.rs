@@ -17,15 +17,17 @@
 
 use super::*;
 use crate::terminal::host::proto::{decode, read_frame, write_frame};
+use crate::terminal::host::transport::{
+    HostListener, HostStream, HostTransport, IpcStream, PlatformTransport,
+};
 use crate::terminal::{Place, TerminalExitPayload, TerminalSessions};
-use std::os::unix::net::UnixListener;
 use std::sync::atomic::AtomicBool;
 use tauri::Manager as _;
 
 /// What a caller on a bridge worker can afford.
 const PROMPT: Duration = Duration::from_secs(2);
 
-type Writer = Arc<Mutex<UnixStream>>;
+type Writer = Arc<Mutex<IpcStream>>;
 type Held = Vec<(String, Option<String>)>;
 
 /// Everything the fake host's connections share.
@@ -82,12 +84,12 @@ impl FakeHost {
             .prefix("pa")
             .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
             .unwrap();
-        let listener = UnixListener::bind(
-            dir.path()
+        let listener = PlatformTransport::bind(
+            &dir.path()
                 .join(crate::terminal::host::socket_name(PROTOCOL)),
+            "adversarial fake host",
         )
         .unwrap();
-        listener.set_nonblocking(true).unwrap();
         let shared = Arc::new(Shared::default());
         *shared.sessions.lock().unwrap() = held(sessions);
         shared.listening.store(true, Ordering::Release);
@@ -103,13 +105,11 @@ impl FakeHost {
                     std::thread::sleep(Duration::from_millis(5));
                     continue;
                 };
-                let Ok((stream, _)) = open.accept() else {
-                    std::thread::sleep(Duration::from_millis(5));
+                let Ok(Some(stream)) = open.accept_timeout(Duration::from_millis(20)) else {
                     continue;
                 };
-                stream.set_nonblocking(false).unwrap();
                 accepting.accepts.fetch_add(1, Ordering::AcqRel);
-                let writer: Writer = Arc::new(Mutex::new(stream.try_clone().unwrap()));
+                let writer: Writer = Arc::new(Mutex::new(stream.try_clone_stream().unwrap()));
                 accepting.writers.lock().unwrap().push(writer.clone());
                 let shared = accepting.clone();
                 std::thread::spawn(move || serve(stream, writer, &shared));
@@ -152,7 +152,7 @@ impl FakeHost {
     fn drop_connections(&self) {
         let writers = std::mem::take(&mut *self.shared.writers.lock().unwrap());
         for writer in writers {
-            let _ = writer.lock().unwrap().shutdown(std::net::Shutdown::Both);
+            let _ = writer.lock().unwrap().shutdown_both();
         }
     }
 
@@ -209,7 +209,7 @@ fn flood(shared: &Shared, session: &str, frames: usize) {
     }
 }
 
-fn serve(stream: UnixStream, writer: Writer, shared: &Shared) {
+fn serve(stream: IpcStream, writer: Writer, shared: &Shared) {
     let mut input = BufReader::new(stream);
     while let Ok(Some((header, _))) = read_frame(&mut input) {
         let Ok(Envelope { id, request }) = decode::<Envelope>(&header) else {

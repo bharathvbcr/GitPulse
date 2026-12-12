@@ -4,7 +4,9 @@
 
 use super::*;
 use crate::terminal::host::proto::{decode, read_frame, write_frame};
-use std::os::unix::net::UnixListener;
+use crate::terminal::host::transport::{
+    HostListener, HostStream, HostTransport, IpcStream, PlatformTransport,
+};
 
 #[test]
 fn reconnect_delays_span_wake_window_with_bounded_jitter() {
@@ -34,27 +36,25 @@ fn temporary_outage_past_old_2s_window_reconnects_and_revouches() {
     let socket = dir.path().join(super::super::socket_name(PROTOCOL));
     let stop = Arc::new(AtomicBool::new(false));
     let accepts = Arc::new(AtomicUsize::new(0));
-    let writers: Arc<Mutex<Vec<Arc<Mutex<UnixStream>>>>> = Arc::default();
+    let writers: Arc<Mutex<Vec<Arc<Mutex<IpcStream>>>>> = Arc::default();
 
     let bind_and_serve =
         |socket_path: &std::path::Path,
          stop: &Arc<AtomicBool>,
          accepts: &Arc<AtomicUsize>,
-         writers: &Arc<Mutex<Vec<Arc<Mutex<UnixStream>>>>>| {
-            let listener = UnixListener::bind(socket_path).unwrap();
-            listener.set_nonblocking(true).unwrap();
+         writers: &Arc<Mutex<Vec<Arc<Mutex<IpcStream>>>>>| {
+            let listener = PlatformTransport::bind(socket_path, "reconnect test").unwrap();
             let stop = stop.clone();
             let accepts = accepts.clone();
             let writers = writers.clone();
             std::thread::spawn(move || {
                 while !stop.load(Ordering::Acquire) {
-                    let Ok((mut stream, _)) = listener.accept() else {
-                        std::thread::sleep(Duration::from_millis(5));
+                    let Ok(Some(mut stream)) = listener.accept_timeout(Duration::from_millis(20))
+                    else {
                         continue;
                     };
-                    stream.set_nonblocking(false).unwrap();
                     accepts.fetch_add(1, Ordering::AcqRel);
-                    let writer = Arc::new(Mutex::new(stream.try_clone().unwrap()));
+                    let writer = Arc::new(Mutex::new(stream.try_clone_stream().unwrap()));
                     writers.lock().unwrap().push(writer.clone());
                     std::thread::spawn(move || {
                         while let Ok(Some((header, _))) = read_frame(&mut stream) {
@@ -116,9 +116,9 @@ fn temporary_outage_past_old_2s_window_reconnects_and_revouches() {
     // Take the host offline for 2.6s (longer than the old 2s reconnect cap),
     // simulating a transient sleep/wake disconnect before the socket returns.
     gen1_stop.store(true, Ordering::Release);
-    let _ = std::fs::remove_file(&socket);
+    PlatformTransport::cleanup(&socket);
     for w in writers.lock().unwrap().drain(..) {
-        let _ = w.lock().unwrap().shutdown(std::net::Shutdown::Both);
+        let _ = w.lock().unwrap().shutdown_both();
     }
     std::thread::sleep(Duration::from_millis(2600));
 

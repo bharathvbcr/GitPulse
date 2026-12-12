@@ -6,14 +6,14 @@
 //! git admission scope that pool's wrapper sets up, or an async-runtime worker.
 
 use super::TerminalSessions;
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 use super::{resize_session, write_binary_to_session, write_to_session};
 
 /// Keystrokes for a session the terminal host holds: the same conversion and
 /// bound as in-process, then one request, answered once the host's lane for
 /// the session has delivered them. The host queues a session's writes in the
 /// order they arrive, so the order of these calls is the order typed.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 async fn write_to_host(
     host: &super::host::client::HostClient,
     session_id: String,
@@ -47,11 +47,11 @@ pub async fn write_async(
     data: String,
     binary: bool,
 ) -> Result<(), String> {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         write_to_host(&state.host, session_id, data, binary).await
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let lane = state.input_lane(&session_id)?;
         let state = state.clone();
@@ -74,9 +74,9 @@ pub async fn deliver_peer_wake_async(
     session_id: String,
     provider_session_id: String,
 ) -> Result<bool, String> {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let lane = state.host.input_lane(&session_id)?;
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     let lane = state.input_lane(&session_id)?;
     let state = state.clone();
     lane.run("terminal_deliver_peer", move || {
@@ -92,7 +92,7 @@ pub async fn resize_async(
     rows: u16,
     cols: u16,
 ) -> Result<(), String> {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         let lane = state.host.geometry_lane(&session_id)?;
         let host = state.host.clone();
@@ -101,7 +101,7 @@ pub async fn resize_async(
         })
         .await
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let lane = state.geometry_lane(&session_id)?;
         let state = state.clone();

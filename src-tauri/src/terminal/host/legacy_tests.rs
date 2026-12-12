@@ -7,8 +7,8 @@ use super::*;
 use crate::terminal::host::compat_v4::{
     read_frame, write_frame, HostFrame, Listing, TranscriptRead, TranscriptTail,
 };
+use crate::terminal::host::transport::{HostListener, HostTransport, IpcStream, PlatformTransport};
 use serde_json::{json, Value};
-use std::os::unix::net::UnixListener;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -28,7 +28,7 @@ fn short_tempdir() -> tempfile::TempDir {
 
 /// What a fake host does with one request: the parsed header and the stream.
 /// `false` hangs up.
-type Handler = Arc<dyn Fn(&mut UnixStream, &Value) -> bool + Send + Sync>;
+type Handler = Arc<dyn Fn(&mut IpcStream, &Value) -> bool + Send + Sync>;
 
 struct Fake {
     dir: tempfile::TempDir,
@@ -41,9 +41,11 @@ struct Fake {
 impl Fake {
     fn on(protocol: u32, handler: Handler) -> Self {
         let dir = short_tempdir();
-        let listener =
-            UnixListener::bind(dir.path().join(super::super::socket_name(protocol))).unwrap();
-        listener.set_nonblocking(true).unwrap();
+        let listener = PlatformTransport::bind(
+            &dir.path().join(super::super::socket_name(protocol)),
+            "legacy fake host",
+        )
+        .unwrap();
         let fake = Self {
             dir,
             accepts: Arc::default(),
@@ -53,11 +55,10 @@ impl Fake {
         let (accepts, seen, stop) = (fake.accepts.clone(), fake.seen.clone(), fake.stop.clone());
         std::thread::spawn(move || {
             while !stop.load(Ordering::Acquire) {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    std::thread::sleep(Duration::from_millis(5));
+                let Ok(Some(mut stream)) = listener.accept_timeout(Duration::from_millis(20))
+                else {
                     continue;
                 };
-                stream.set_nonblocking(false).unwrap();
                 accepts.fetch_add(1, Ordering::AcqRel);
                 let (handler, seen, stop) = (handler.clone(), seen.clone(), stop.clone());
                 std::thread::spawn(move || {
@@ -101,7 +102,7 @@ impl Drop for Fake {
     }
 }
 
-fn reply(stream: &mut UnixStream, header: &Value, ok: Value) -> bool {
+fn reply(stream: &mut IpcStream, header: &Value, ok: Value) -> bool {
     let frame = HostFrame::Reply {
         id: header["id"].as_u64().unwrap(),
         ok: Some(ok),
@@ -168,7 +169,7 @@ fn well_behaved() -> Handler {
 }
 
 /// Answers `hello`, then does `then` to everything else.
-fn hello_then(then: impl Fn(&mut UnixStream, &Value) -> bool + Send + Sync + 'static) -> Handler {
+fn hello_then(then: impl Fn(&mut IpcStream, &Value) -> bool + Send + Sync + 'static) -> Handler {
     Arc::new(move |stream, header| {
         if header["op"] == "hello" {
             reply(stream, header, hello_ok())
@@ -273,7 +274,7 @@ fn a_session_id_that_is_not_one_is_refused_before_anything_is_sent() {
 fn a_socket_with_no_host_behind_it_is_unreachable_not_empty() {
     let dir = short_tempdir();
     let path = dir.path().join(super::super::socket_name(4));
-    drop(UnixListener::bind(&path).unwrap());
+    drop(PlatformTransport::bind(&path, "dead host").unwrap());
     assert!(path.exists(), "the dead host left its socket file");
     assert!(matches!(
         LegacyHost::connect(dir.path(), 4),
@@ -344,7 +345,11 @@ fn a_protocol_four_host_is_another_protocols_host_to_this_build() {
 fn discovery_lists_every_other_host_and_says_when_it_stopped_looking() {
     let fake = Fake::v4(well_behaved());
     // A socket for protocol 2 beside it, and files that are not sockets.
-    let _two = UnixListener::bind(fake.dir().join(super::super::socket_name(2))).unwrap();
+    let _two = PlatformTransport::bind(
+        &fake.dir().join(super::super::socket_name(2)),
+        "protocol 2 socket",
+    )
+    .unwrap();
     std::fs::write(fake.dir().join("ptyd-v4.lock"), b"").unwrap();
     std::fs::write(fake.dir().join("ptyd.log"), b"").unwrap();
     let scan = discover(fake.dir(), PRETEND);

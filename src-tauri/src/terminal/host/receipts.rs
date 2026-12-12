@@ -52,7 +52,7 @@ pub(super) struct Receipts {
 impl Receipts {
     /// The receipts directory, created private and refused if it is a link.
     pub(super) fn open(dir: PathBuf) -> Result<Self, String> {
-        crate::local_socket::private_dir(&dir)?;
+        super::transport::private_dir(&dir)?;
         Ok(Self { dir })
     }
 
@@ -72,9 +72,24 @@ impl Receipts {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
         let mut text = serde_json::to_string(line).map_err(|e| e.to_string())?;
         text.push('\n');
         let mut file = options.open(&path).map_err(|e| e.to_string())?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            let meta = file.metadata().map_err(|e| e.to_string())?;
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.is_file() {
+                return Err(format!("{} is not a regular receipt file", path.display()));
+            }
+        }
         file.write_all(text.as_bytes())
             .and_then(|()| file.sync_all())
             .map_err(|e| format!("could not record {}: {e}", path.display()))

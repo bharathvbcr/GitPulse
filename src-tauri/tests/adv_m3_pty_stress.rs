@@ -3,7 +3,6 @@
 //! 2. Hidden / backgrounded tab backpressure: verifies child process is NOT terminated
 //!    and that output shedding occurs without killing the session.
 //! 3. Heavy concurrent spawn, write, detach, and kill cycles under pressure.
-#![cfg(unix)]
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -42,16 +41,15 @@ fn repo() -> tempfile::TempDir {
     dir
 }
 
-fn alive(pid: i32) -> bool {
-    // SAFETY: signal 0 only probes for existence and permission.
-    unsafe { libc::kill(pid, 0) == 0 }
+fn alive(pid: u32) -> bool {
+    common::pty_fixture::process_alive(pid)
 }
 
-fn read_pid(path: &std::path::Path, within: Duration) -> i32 {
+fn read_pid(path: &std::path::Path, within: Duration) -> u32 {
     let deadline = Instant::now() + within;
     loop {
         if let Ok(text) = std::fs::read_to_string(path) {
-            if let Ok(pid) = text.trim().parse::<i32>() {
+            if let Ok(pid) = text.trim().parse::<u32>() {
                 return pid;
             }
         }
@@ -147,25 +145,47 @@ impl StressView {
         }
     }
 
-    fn flood(&self, dir: &std::path::Path, name: &str) -> (String, i32) {
+    fn flood(&self, dir: &std::path::Path, name: &str) -> (String, u32) {
         let pidfile = dir.join(format!("{name}.pid"));
-        let script = format!(
-            "echo $$ > '{}'; while :; do printf '%04096d\\n' 0; done",
-            pidfile.display()
+        #[cfg(unix)]
+        let (prog, args) = (
+            Some("/bin/sh".into()),
+            Some(vec![
+                "-c".into(),
+                format!(
+                    "echo $$ > '{}'; while :; do printf '%04096d\\n' 0; done",
+                    pidfile.display()
+                ),
+            ]),
         );
+        #[cfg(windows)]
+        let (prog, args) = {
+            let escaped = pidfile.to_string_lossy().replace('\'', "''");
+            (
+                Some("powershell.exe".into()),
+                Some(vec![
+                    "-NoProfile".into(),
+                    "-NonInteractive".into(),
+                    "-Command".into(),
+                    format!(
+                        "[IO.File]::WriteAllText('{escaped}', $PID); $line = ('0' * 4096) + \"`n\"; while ($true) {{ [Console]::Out.Write($line) }}"
+                    ),
+                ]),
+            )
+        };
         let session = spawn_session(
             self.app.handle(),
             &self.state,
             dir.to_str().unwrap(),
             24,
             80,
-            Some("/bin/sh".into()),
-            Some(vec!["-c".into(), script]),
+            prog,
+            args,
             None,
             OutputSink::events(self.app.handle()),
         )
         .unwrap();
-        (session.id, read_pid(&pidfile, Duration::from_secs(5)))
+        (session.id, read_pid(&pidfile, Duration::from_secs(10)))
     }
 }
 
@@ -335,23 +355,45 @@ fn stress_concurrent_spawn_write_detach_kill_cycles() {
     // 1. Concurrent Spawns
     for i in 0..NUM_SESSIONS {
         let pidfile = dir.path().join(format!("stress_{i}.pid"));
-        let script = format!(
-            "echo $$ > '{}'; while read line; do echo \"echo: $line\"; done",
-            pidfile.display()
+        #[cfg(unix)]
+        let (prog, args) = (
+            Some("/bin/sh".into()),
+            Some(vec![
+                "-c".into(),
+                format!(
+                    "echo $$ > '{}'; while read line; do echo \"echo: $line\"; done",
+                    pidfile.display()
+                ),
+            ]),
         );
+        #[cfg(windows)]
+        let (prog, args) = {
+            let escaped = pidfile.to_string_lossy().replace('\'', "''");
+            (
+                Some("powershell.exe".into()),
+                Some(vec![
+                    "-NoProfile".into(),
+                    "-NonInteractive".into(),
+                    "-Command".into(),
+                    format!(
+                        "[IO.File]::WriteAllText('{escaped}', $PID); while ($null -ne ($line = [Console]::In.ReadLine())) {{ Write-Output ('echo: ' + $line) }}"
+                    ),
+                ]),
+            )
+        };
         let session = spawn_session(
             app.handle(),
             &state,
             dir.path().to_str().unwrap(),
             24,
             80,
-            Some("/bin/sh".into()),
-            Some(vec!["-c".into(), script]),
+            prog,
+            args,
             None,
             OutputSink::events(app.handle()),
         )
         .expect("spawn session");
-        let pid = read_pid(&pidfile, Duration::from_secs(5));
+        let pid = read_pid(&pidfile, Duration::from_secs(10));
         assert!(alive(pid), "spawned child {i} must be alive");
         session_ids.push(session.id);
         pids.push(pid);
@@ -447,10 +489,32 @@ fn hidden_tab_with_failing_sink_sheds_and_preserves_child() {
     }));
 
     let pidfile = dir.path().join("failing_sink.pid");
-    let script = format!(
-        "echo $$ > '{}'; for i in $(seq 1 100); do echo \"line $i\"; sleep 0.02; done; exec sleep 30",
-        pidfile.display()
+    #[cfg(unix)]
+    let (prog, args) = (
+        Some("/bin/sh".into()),
+        Some(vec![
+            "-c".into(),
+            format!(
+                "echo $$ > '{}'; for i in $(seq 1 100); do echo \"line $i\"; sleep 0.02; done; exec sleep 30",
+                pidfile.display()
+            ),
+        ]),
     );
+    #[cfg(windows)]
+    let (prog, args) = {
+        let escaped = pidfile.to_string_lossy().replace('\'', "''");
+        (
+            Some("powershell.exe".into()),
+            Some(vec![
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-Command".into(),
+                format!(
+                    "[IO.File]::WriteAllText('{escaped}', $PID); 1..100 | ForEach-Object {{ Write-Output \"line $_\"; Start-Sleep -Milliseconds 20 }}; Start-Sleep -Seconds 30"
+                ),
+            ]),
+        )
+    };
 
     let session = spawn_session(
         app.handle(),
@@ -458,14 +522,14 @@ fn hidden_tab_with_failing_sink_sheds_and_preserves_child() {
         dir.path().to_str().unwrap(),
         24,
         80,
-        Some("/bin/sh".into()),
-        Some(vec!["-c".into(), script]),
+        prog,
+        args,
         None,
         failing_sink,
     )
     .expect("spawn session");
 
-    let pid = read_pid(&pidfile, Duration::from_secs(5));
+    let pid = read_pid(&pidfile, Duration::from_secs(10));
     assert!(alive(pid), "child must be alive initially");
 
     // Mark as hidden
@@ -506,7 +570,7 @@ fn child_sigkilled_on_hidden_tab_exits_cleanly() {
     });
 
     let pidfile = dir.path().join("sigkill.pid");
-    let script = format!("echo $$ > '{}'; exec sleep 60", pidfile.display());
+    let (prog, args) = common::pty_fixture::write_pid_and_sleep_cmd(&pidfile, 60);
 
     let session = spawn_session(
         app.handle(),
@@ -514,23 +578,21 @@ fn child_sigkilled_on_hidden_tab_exits_cleanly() {
         dir.path().to_str().unwrap(),
         24,
         80,
-        Some("/bin/sh".into()),
-        Some(vec!["-c".into(), script]),
+        prog,
+        args,
         None,
         OutputSink::events(app.handle()),
     )
     .expect("spawn session");
 
-    let pid = read_pid(&pidfile, Duration::from_secs(5));
+    let pid = read_pid(&pidfile, Duration::from_secs(10));
     assert!(alive(pid));
 
     // Mark hidden
     set_background_sessions(&state, std::slice::from_ref(&session.id));
 
-    // Send SIGKILL directly to child process
-    unsafe {
-        libc::kill(pid, libc::SIGKILL);
-    }
+    // Force-terminate child process (SIGKILL on Unix, TerminateProcess on Windows)
+    assert!(common::pty_fixture::force_kill_pid(pid));
 
     // Readiness / kqueue must detect the exit cleanly and emit terminal-exit
     let exit: serde_json::Value = exits

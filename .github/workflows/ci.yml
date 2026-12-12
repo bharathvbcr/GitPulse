@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main, master, develop]
+    tags: ['v*']
   pull_request:
     branches: [main, master, develop]
   # Run by hand on a branch, so a fix is verified before its PR exists.
@@ -294,7 +295,7 @@ jobs:
       # that possible (desktop_headless.rs, workbench/*_headless.rs) are compiled
       # only here, so without this step they drift from the real modules unnoticed.
       - name: Headless Build Check
-        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        if: ${{ !cancelled() && runner.os != 'macOS' }}
         run: bun run check:headless
 
       # check:headless only compiles. This runs the headless build's own tests
@@ -303,7 +304,7 @@ jobs:
       # that names it) and fails if none of them executed, so a cfg flip cannot
       # turn it into an empty pass.
       - name: Headless Tests
-        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        if: ${{ !cancelled() && runner.os != 'macOS' }}
         run: bun run check:headless-tests
 
       # crates/waylode-worktree is its own workspace with its own Cargo.lock and
@@ -323,22 +324,21 @@ jobs:
       # It is the fail-closed verdict relay a remote agent host runs, and
       # nothing else builds it.
       - name: Gate Proxy Crate Format Check
-        if: ${{ !cancelled() && runner.os != 'Windows' }}
+        if: ${{ !cancelled() }}
         run: cargo fmt --manifest-path crates/waylode-gate-proxy/Cargo.toml -- --check
 
       - name: Gate Proxy Crate Clippy
-        if: ${{ !cancelled() && runner.os != 'Windows' }}
+        if: ${{ !cancelled() }}
         run: cargo clippy --manifest-path crates/waylode-gate-proxy/Cargo.toml --locked --all-targets -- -D warnings
 
-      # src-tauri/crates/waylode-vt (the terminal state core, wired into the app
-      # in a later milestone) is a path crate with its own Cargo.lock; nothing
-      # else builds it. Its Windows build is unverified, so it is not run there.
+      # src-tauri/crates/waylode-vt (the terminal state core) is a path crate
+      # with its own Cargo.lock; verified across Linux, macOS, and Windows.
       - name: Terminal State Crate Format Check
-        if: ${{ !cancelled() && runner.os != 'Windows' }}
+        if: ${{ !cancelled() }}
         run: cargo fmt --manifest-path src-tauri/crates/waylode-vt/Cargo.toml -- --check
 
       - name: Terminal State Crate Clippy
-        if: ${{ !cancelled() && runner.os != 'Windows' }}
+        if: ${{ !cancelled() }}
         run: cargo clippy --manifest-path src-tauri/crates/waylode-vt/Cargo.toml --locked --all-targets -- -D warnings
 
   # All three OSes run the Rust suite as serial `cargo nextest` shards
@@ -825,9 +825,12 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: src-tauri
+          workspaces: |
+            src-tauri
+            crates/waylode-gate-proxy
+            src-tauri/crates/waylode-vt
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
-          shared-key: rust-test-${{ runner.os }}
+          shared-key: rust-test-${{ runner.os }}-${{ runner.arch }}
           cache-on-failure: true
 
       - name: Install cargo-nextest
@@ -854,6 +857,14 @@ jobs:
       - name: Rust Doctests
         run: cargo test --manifest-path src-tauri/Cargo.toml --locked --doc -- --test-threads=1
 
+      - name: Gate Proxy Crate Tests
+        if: ${{ !cancelled() }}
+        run: cargo test --manifest-path crates/waylode-gate-proxy/Cargo.toml --locked --no-fail-fast -- --test-threads=1
+
+      - name: Terminal State Crate Tests
+        if: ${{ !cancelled() }}
+        run: cargo test --manifest-path src-tauri/crates/waylode-vt/Cargo.toml --locked --no-fail-fast -- --test-threads=1
+
       # shell: bash guarantees plain UTF-8 output (PowerShell redirection adds a UTF-16LE BOM).
       - name: List the whole Rust suite
         if: ${{ !cancelled() }}
@@ -865,6 +876,234 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: nextest-list-windows
+          path: nextest-list.json
+          if-no-files-found: error
+
+  rust-test-windows-arm:
+    name: Rust Tests (Windows ARM64, shard ${{ matrix.shard }}/4)
+    runs-on: windows-11-arm
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
+
+      - name: Key the Rust cache to this runner image
+        shell: bash
+        run: echo "RUST_CACHE_PREFIX=${ImageOS:-unknown}-${ImageVersion:-unknown}-arm64-gp3" >> "$GITHUB_ENV"
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri
+          prefix-key: ${{ env.RUST_CACHE_PREFIX }}
+          shared-key: rust-test-${{ runner.os }}-${{ runner.arch }}
+          cache-on-failure: true
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: cargo-nextest@0.9.150
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
+
+      - name: Install Frontend Dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Frontend Vite Build
+        run: bun run build
+
+      - name: Cache devmap
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/devmap
+          key: devmap-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
+
+      - name: Install devmap
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$HOME/.cache/gitpulse-ci/devmap"
+          if [ ! -x "$root/bin/devmap.exe" ]; then
+            cargo install --git https://github.com/bharathvbcr/DevCouncil --rev "$DEVMAP_REV" devmap-cli --locked --root "$root"
+          fi
+          bin_dir="$(cygpath -w "$root/bin")"
+          echo "$bin_dir" >> "$GITHUB_PATH"
+          "$root/bin/devmap.exe" --version
+
+      - name: Installed devmap matches the vendored schema
+        run: bun run check:vendor-schema
+
+      - name: Keep the verified devmap build
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/devmap
+          key: devmap-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
+
+      - name: Check out Manvi at MANVI_REV
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/manvi-src/Manvi"
+          git clone --quiet --filter=blob:none https://github.com/bharathvbcr/Manvi.git "$src"
+          git -C "$src" checkout --quiet "$MANVI_REV"
+
+      - name: Setup Go for Manvi
+        if: ${{ !cancelled() }}
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: ${{ runner.temp }}/manvi-src/Manvi/manvi/go.mod
+          cache: false
+
+      - name: Cache manvi
+        if: ${{ !cancelled() }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/manvi
+          key: manvi-${{ runner.os }}-${{ runner.arch }}-${{ env.MANVI_REV }}
+
+      - name: Install manvi
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$HOME/.cache/gitpulse-ci/manvi"
+          exe=manvi.exe
+          if [ ! -x "$root/bin/$exe" ]; then
+            src="$RUNNER_TEMP/manvi-src/Manvi"
+            bash "$src/scripts/fetch-modules.sh"
+            CGO_ENABLED=0 go -C "$src/manvi" build -trimpath -o "$root/bin/$exe" ./cmd/manvi
+          fi
+          bin_dir="$(cygpath -w "$root/bin")"
+          echo "$bin_dir" >> "$GITHUB_PATH"
+          "$root/bin/$exe" --version
+
+      - name: Keep the manvi build
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/manvi
+          key: manvi-${{ runner.os }}-${{ runner.arch }}-${{ env.MANVI_REV }}
+
+      - name: Install sqlite3
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $attempts = 5
+          for ($i = 1; $i -le $attempts; $i++) {
+            choco install sqlite -y --no-progress
+            if (Get-Command sqlite3 -ErrorAction SilentlyContinue) {
+              sqlite3 -version
+              if ($LASTEXITCODE -eq 0) { exit 0 }
+            }
+            Write-Host "sqlite3 is not usable after attempt $i of $attempts"
+            if ($i -lt $attempts) { Start-Sleep -Seconds (10 * $i) }
+          }
+          throw "sqlite3 could not be installed after $attempts attempts"
+
+      - name: Rust Unit & Integration Tests (nextest shard)
+        if: ${{ !cancelled() }}
+        run: cargo nextest run --manifest-path src-tauri/Cargo.toml --locked --profile ci --no-fail-fast --partition hash:${{ matrix.shard }}/4
+
+      - name: Upload this shard's report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: junit-windows-arm-shard-${{ matrix.shard }}
+          path: src-tauri/target/nextest/ci/junit.xml
+          if-no-files-found: error
+
+  rust-test-windows-arm-extras:
+    name: Rust Tests (Windows ARM64, doctests and suite list)
+    runs-on: windows-11-arm
+    timeout-minutes: 120
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
+
+      - name: Key the Rust cache to this runner image
+        shell: bash
+        run: echo "RUST_CACHE_PREFIX=${ImageOS:-unknown}-${ImageVersion:-unknown}-arm64-gp3" >> "$GITHUB_ENV"
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: |
+            src-tauri
+            crates/waylode-gate-proxy
+            src-tauri/crates/waylode-vt
+          prefix-key: ${{ env.RUST_CACHE_PREFIX }}
+          shared-key: rust-test-${{ runner.os }}-${{ runner.arch }}
+          cache-on-failure: true
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: cargo-nextest@0.9.150
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
+
+      - name: Install Frontend Dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Frontend Vite Build
+        run: bun run build
+
+      - name: Rust Doctests
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --doc -- --test-threads=1
+
+      - name: Gate Proxy Crate Tests
+        if: ${{ !cancelled() }}
+        run: cargo test --manifest-path crates/waylode-gate-proxy/Cargo.toml --locked --no-fail-fast -- --test-threads=1
+
+      - name: Terminal State Crate Tests
+        if: ${{ !cancelled() }}
+        run: cargo test --manifest-path src-tauri/crates/waylode-vt/Cargo.toml --locked --no-fail-fast -- --test-threads=1
+
+      # shell: bash guarantees plain UTF-8 output (PowerShell redirection adds a UTF-16LE BOM).
+      - name: List the whole Rust suite
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: cargo nextest list --manifest-path src-tauri/Cargo.toml --locked --message-format json > nextest-list.json
+
+      - name: Upload the suite list
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: nextest-list-windows-arm
           path: nextest-list.json
           if-no-files-found: error
 
@@ -1282,7 +1521,7 @@ jobs:
   # green, it always runs.
   rust-test-complete:
     name: Rust Tests (every OS shard ran)
-    needs: [rust-test-linux, rust-test-linux-extras, rust-test-windows, rust-test-windows-extras, rust-test-macos, rust-test-macos-extras]
+    needs: [rust-test-linux, rust-test-linux-extras, rust-test-windows, rust-test-windows-extras, rust-test-windows-arm, rust-test-windows-arm-extras, rust-test-macos, rust-test-macos-extras]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -1308,6 +1547,12 @@ jobs:
           name: nextest-list-windows
           path: shards/list-windows
 
+      - name: Download the Windows ARM64 suite list
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nextest-list-windows-arm
+          path: shards/list-windows-arm
+
       - name: Download the macOS suite list
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -1330,6 +1575,10 @@ jobs:
       - name: Every listed Windows test ran in exactly one shard
         if: ${{ !cancelled() }}
         run: node scripts/check-shard-coverage.mjs --list shards/list-windows/nextest-list.json --shards 4 shards/junit-windows-shard-1/junit.xml shards/junit-windows-shard-2/junit.xml shards/junit-windows-shard-3/junit.xml shards/junit-windows-shard-4/junit.xml
+
+      - name: Every listed Windows ARM64 test ran in exactly one shard
+        if: ${{ !cancelled() }}
+        run: node scripts/check-shard-coverage.mjs --list shards/list-windows-arm/nextest-list.json --shards 4 shards/junit-windows-arm-shard-1/junit.xml shards/junit-windows-arm-shard-2/junit.xml shards/junit-windows-arm-shard-3/junit.xml shards/junit-windows-arm-shard-4/junit.xml
 
       - name: Every listed macOS test ran in exactly one shard
         if: ${{ !cancelled() }}

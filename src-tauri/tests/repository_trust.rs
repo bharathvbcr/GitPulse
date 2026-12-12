@@ -1,12 +1,11 @@
 //! Repository-defined commands require explicit trust before automatic reads.
 
-#![cfg(unix)]
-
 // The hermetic test environment: a per-process home, git config and trust
 // store, rewritten before `main`. See `src/test_support/env.rs`.
 #[path = "../src/test_support/env.rs"]
 mod hermetic_env;
 
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
@@ -92,6 +91,7 @@ fn approve(repo: &Path) {
     repository_trust::grant(path, &view.identity, false).unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn global_probes_do_not_inherit_repository_configuration() {
     let dir = fixture();
@@ -109,6 +109,7 @@ fn global_probes_do_not_inherit_repository_configuration() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 #[ignore = "fixture helper invoked explicitly with a repository working directory"]
 fn global_probe_subprocess() {
@@ -153,9 +154,13 @@ fn direct_git_and_captured_tools_cannot_bypass_admission() {
     assert!(git_cli::git_with_stdin(repo, &["status"], b"").is_err());
     let subdir = repo.join("nested");
     std::fs::create_dir(&subdir).unwrap();
+    #[cfg(unix)]
+    let (probe_prog, probe_args) = ("sh", &["-c", "touch sentinel"][..]);
+    #[cfg(windows)]
+    let (probe_prog, probe_args) = ("cmd", &["/C", "type nul > sentinel"][..]);
     let run = process::capture_command(
-        "sh",
-        &["-c", "touch sentinel"],
+        probe_prog,
+        probe_args,
         Some(&subdir),
         std::time::Duration::from_secs(2),
         &[],
@@ -166,8 +171,8 @@ fn direct_git_and_captured_tools_cannot_bypass_admission() {
     assert!(git_cli::git(repo, &["status", "--porcelain"]).is_ok());
     assert!(
         process::capture_command(
-            "sh",
-            &["-c", "touch sentinel"],
+            probe_prog,
+            probe_args,
             Some(&subdir),
             std::time::Duration::from_secs(2),
             &[]
@@ -178,6 +183,7 @@ fn direct_git_and_captured_tools_cannot_bypass_admission() {
     assert!(subdir.join("sentinel").exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn symlink_aliases_match_but_replacements_and_stale_approvals_do_not() {
     let dir = tempfile::tempdir().unwrap();
@@ -330,9 +336,12 @@ fn claiming_a_trusted_repository_does_not_make_a_directory_a_member() {
     assert!(repository_trust::require(&outsider).is_err());
 
     // The same claim made by a symlink rather than a gitfile.
-    std::fs::remove_file(outsider.join(".git")).unwrap();
-    std::os::unix::fs::symlink(&common, outsider.join(".git")).unwrap();
-    assert!(repository_trust::require(&outsider).is_err());
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(outsider.join(".git")).unwrap();
+        std::os::unix::fs::symlink(&common, outsider.join(".git")).unwrap();
+        assert!(repository_trust::require(&outsider).is_err());
+    }
 
     // A git directory the claimant builds itself, outside the repository, whose
     // `commondir` names the trusted one and whose `gitdir` points back here. It
@@ -380,6 +389,7 @@ fn claiming_a_trusted_repository_does_not_make_a_directory_a_member() {
     assert!(repository_trust::require(&linked).is_err());
 }
 
+#[cfg(unix)]
 #[test]
 fn included_configuration_is_denied_before_git_reads_it() {
     let repo = fixture();
@@ -441,14 +451,24 @@ fn health_watchers_pty_and_mcp_are_denied_before_work_starts() {
             log_dir: Some(host_dir.path().join("logs")),
         },
     );
+    #[cfg(unix)]
+    let (shell_prog, shell_args) = (
+        Some("/bin/sh".into()),
+        Some(vec!["-c".into(), "touch terminal-executed".into()]),
+    );
+    #[cfg(windows)]
+    let (shell_prog, shell_args) = (
+        Some("cmd.exe".into()),
+        Some(vec!["/C".into(), "type nul > terminal-executed".into()]),
+    );
     let spawn = waylode_lib::terminal::spawn_session(
         app.handle(),
         &terminals,
         path,
         24,
         80,
-        Some("/bin/sh".into()),
-        Some(vec!["-c".into(), "touch terminal-executed".into()]),
+        shell_prog,
+        shell_args,
         None,
         waylode_lib::terminal::OutputSink::events(app.handle()),
     );
@@ -534,6 +554,7 @@ fn linked_fixture(main: &Path, linked: &Path) {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn worktree_removal_cannot_execute_an_unapproved_targets_configuration() {
     // Git reads the *target's* status internally, so its per-worktree
@@ -613,6 +634,7 @@ fn trusting_a_linked_checkout_preserves_its_shared_ledger() {
     repository_trust::require(main.path()).expect("the repository the ledger belongs to");
 }
 
+#[cfg(unix)]
 #[test]
 fn status_read_does_not_execute_an_untrusted_repository_fsmonitor() {
     let fixture = tempfile::tempdir().expect("fixture");
@@ -673,6 +695,8 @@ fn trust_store(home: &Path) -> std::path::PathBuf {
         .join("Library")
         .join("Application Support")
         .join("Waylode");
+    #[cfg(target_os = "windows")]
+    let base = home.join("AppData").join("Waylode");
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let base = home.join(".config").join("waylode");
     base.join("repository-trust-v1")
@@ -867,6 +891,7 @@ fn spawn_exact(test: &str, home: &Path, main: &Path, worktree: Option<&Path>) ->
 /// Rewrite every persisted `device` number and leave inode, path, and birth
 /// time bytes untouched. A JSON re-parse would round `created_ns` through
 /// f64 and counterfeit a birth-time mismatch.
+#[cfg(unix)]
 fn drift_stored_devices(store: &Path) {
     let mut rewritten = 0usize;
     for entry in std::fs::read_dir(store).unwrap() {
@@ -907,6 +932,7 @@ fn drift_stored_devices(store: &Path) {
 /// Process 1 approves into an isolated profile. The parent then rewrites the
 /// stored device the way a reboot does, and process 2 — a fresh address space,
 /// so no session grant — must still admit the checkout and its worktree.
+#[cfg(unix)]
 #[test]
 fn trust_persistence_restart_with_device_drift_honours_checkout_and_worktree() {
     let repo = hostile_fixture();
@@ -1082,9 +1108,13 @@ fn an_inert_repository_answers_git_and_reads_and_is_refused_everything_else() {
     // every launch (an agent, a script, a tool) goes through.
     let nested = repo.path().join("nested");
     std::fs::create_dir(&nested).unwrap();
+    #[cfg(unix)]
+    let (probe_prog, probe_args) = ("sh", &["-c", "touch sentinel"][..]);
+    #[cfg(windows)]
+    let (probe_prog, probe_args) = ("cmd", &["/C", "type nul > sentinel"][..]);
     let run = process::capture_command(
-        "sh",
-        &["-c", "touch sentinel"],
+        probe_prog,
+        probe_args,
         Some(&nested),
         std::time::Duration::from_secs(2),
         &[],
@@ -1108,14 +1138,24 @@ fn an_inert_repository_answers_git_and_reads_and_is_refused_everything_else() {
             log_dir: Some(host_dir.path().join("logs")),
         },
     );
+    #[cfg(unix)]
+    let (shell_prog, shell_args) = (
+        Some("/bin/sh".into()),
+        Some(vec!["-c".into(), "touch terminal-executed".into()]),
+    );
+    #[cfg(windows)]
+    let (shell_prog, shell_args) = (
+        Some("cmd.exe".into()),
+        Some(vec!["/C".into(), "type nul > terminal-executed".into()]),
+    );
     let spawn = waylode_lib::terminal::spawn_session(
         app.handle(),
         &terminals,
         path,
         24,
         80,
-        Some("/bin/sh".into()),
-        Some(vec!["-c".into(), "touch terminal-executed".into()]),
+        shell_prog,
+        shell_args,
         None,
         waylode_lib::terminal::OutputSink::events(app.handle()),
     );

@@ -834,9 +834,9 @@ impl<R: tauri::Runtime> crate::alerts::Host for SessionHost<R> {
         let Some(sessions) = self.app.try_state::<crate::terminal::TerminalSessions>() else {
             return false;
         };
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let held = crate::terminal::host::client::registry_holds(&sessions, key);
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         let held = crate::terminal::list_sessions(&sessions)
             .ok()
             .map(|listed| listed.iter().any(|session| session.id == key));

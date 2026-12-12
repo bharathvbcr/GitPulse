@@ -3,8 +3,10 @@
 //! scan in `tests/supervised_threads.rs` sees it as test-only code.
 
 use super::*;
+use crate::terminal::host::transport::{
+    HostListener, HostStream, HostTransport, PlatformTransport,
+};
 use std::io::BufReader;
-use std::os::unix::net::UnixListener;
 
 /// Serves a single protocol-v4 socket that answers Hello (with configurable
 /// build & session count) and Retire (exiting when sessions == 0).
@@ -14,16 +16,16 @@ fn spawn_mock_host(
     sessions: usize,
     retired_flag: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
-    let listener = UnixListener::bind(&socket_path).expect("bind mock socket");
+    let listener = PlatformTransport::bind(&socket_path, "upgrade test").expect("bind mock socket");
     std::thread::spawn(move || {
         let mut served_connections = 0usize;
-        while let Ok((stream, _)) = listener.accept() {
+        while let Ok(stream) = listener.accept_blocking() {
             served_connections += 1;
             if served_connections > 6 {
                 break;
             }
             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut reader = BufReader::new(stream.try_clone_stream().unwrap());
             let mut writer = stream;
             let mut should_exit = false;
             while let Ok(Some((header, _))) = proto::read_frame(&mut reader) {

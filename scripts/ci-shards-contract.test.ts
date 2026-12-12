@@ -27,6 +27,7 @@ function jobText(ci: string, id: string): string {
 const SHARDED_OSES = [
   { key: "linux", label: "Linux" },
   { key: "windows", label: "Windows" },
+  { key: "windows-arm", label: "Windows ARM64" },
   { key: "macos", label: "macOS" },
 ] as const;
 
