@@ -59,7 +59,9 @@ export interface MetadataFacetPayload {
   fetchedAt: number | null;
 }
 
-export type HydrationFacet = "status" | "branches" | "metadata" | "all";
+/** Wire union matching Rust's `commands::repo::RefreshFacet` enum. */
+export type RefreshFacet = "status" | "branches" | "metadata" | "all";
+export type HydrationFacet = RefreshFacet;
 
 /** Structured IPC error envelope returned inline in composite payloads. */
 export interface IpcError {
