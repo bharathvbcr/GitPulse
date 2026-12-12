@@ -323,7 +323,7 @@ export function queuedBindingDescription(
     default: {
       const trimmed = (entry.message ?? "").trim();
       if (!trimmed) return "Host load is severe.";
-      return trimmed.endsWith(".") ? trimmed : `${trimmed}.`;
+      return trimmed.replace(/\.?$/, ".");
     }
   }
 }

@@ -21,6 +21,7 @@
   import Checkbox from "./Checkbox.svelte";
   import TaskHandoffQueuedCard from "./TaskHandoffQueuedCard.svelte";
   import { isCaseInsensitiveFs } from "../repos/paths";
+  import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import { PERMISSION_LABELS } from "../terminal/agentDefaults";
   import {
     admitAnyway,
@@ -188,10 +189,9 @@
   $effect(() => {
     if (!queuedTicket) return;
     queueClockNow = Date.now();
-    const timer = setInterval(() => {
+    return createAdaptiveTimer(() => {
       queueClockNow = Date.now();
-    }, 1000);
-    return () => clearInterval(timer);
+    }, 1_000);
   });
 
   const locked = $derived(busy || disabled || pending !== null);
