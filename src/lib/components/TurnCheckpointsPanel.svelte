@@ -1,5 +1,14 @@
 <script lang="ts">
-  import { ArrowLeft, Filter, History, RefreshCw, ShieldAlert } from "@lucide/svelte";
+  import {
+    AlertTriangle,
+    ArrowLeft,
+    CheckCircle2,
+    Filter,
+    History,
+    RefreshCw,
+    RotateCcw,
+    ShieldAlert,
+  } from "@lucide/svelte";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { describeError } from "../ui/copy/describeFailure";
   import { shortHash } from "../format";
@@ -9,18 +18,22 @@
     filterTurnCheckpoints,
     formatOmissionSummary,
     formatRelativeTurnTime,
+    isDirtyWorktreeRestoreError,
     listTurnCheckpoints,
+    restoreTurnCheckpoint,
     totalOmittedFiles,
     type TurnCheckpointDiff,
     type TurnCheckpointList,
+    type TurnCheckpointRestore,
     type TurnCheckpointSummary,
   } from "../diff/turnCheckpoints";
 
   interface Props {
     repoPath: string | null;
+    onRestored?: (result: TurnCheckpointRestore) => void;
   }
 
-  let { repoPath }: Props = $props();
+  let { repoPath, onRestored }: Props = $props();
 
   let listData = $state<TurnCheckpointList | null>(null);
   let loading = $state(false);
@@ -32,6 +45,11 @@
   let diffData = $state<TurnCheckpointDiff | null>(null);
   let diffLoading = $state(false);
   let diffError = $state<string | null>(null);
+
+  let restoring = $state(false);
+  let pendingDirtyConfirm = $state(false);
+  let restoreError = $state<string | null>(null);
+  let restoreResult = $state<TurnCheckpointRestore | null>(null);
 
   let listGuard: AsyncGuard | null = null;
   let diffGuard: AsyncGuard | null = null;
@@ -98,8 +116,41 @@
     }
   }
 
+  function resetRestoreState() {
+    pendingDirtyConfirm = false;
+    restoreError = null;
+    restoreResult = null;
+  }
+
+  async function requestRestore(force: boolean) {
+    if (!repoPath || !selected || restoring) return;
+    restoring = true;
+    restoreError = null;
+    if (!force) {
+      pendingDirtyConfirm = false;
+      restoreResult = null;
+    }
+    try {
+      const result = await restoreTurnCheckpoint(repoPath, selected.ref_name, { force });
+      pendingDirtyConfirm = false;
+      restoreResult = result;
+      onRestored?.(result);
+      void refresh();
+    } catch (err) {
+      if (!force && isDirtyWorktreeRestoreError(err)) {
+        pendingDirtyConfirm = true;
+      } else {
+        pendingDirtyConfirm = false;
+        restoreError = describeError(err, "history");
+      }
+    } finally {
+      restoring = false;
+    }
+  }
+
   function selectTurn(entry: TurnCheckpointSummary) {
     selected = entry;
+    resetRestoreState();
     const hasPrev = previousIdFor(entry.id) !== null;
     againstPrevious = hasPrev;
     diffData = null;
@@ -114,6 +165,7 @@
   function backToList() {
     diffGuard?.cancel();
     selected = null;
+    resetRestoreState();
     diffData = null;
     diffError = null;
   }
@@ -164,6 +216,18 @@
           {shortHash(selected.commit)}
         {/if}
       </span>
+      <button
+        type="button"
+        class="gp-btn text-micro!"
+        data-tone="primary"
+        data-size="sm"
+        disabled={restoring}
+        data-testid="turn-restore-btn"
+        onclick={() => void requestRestore(false)}
+      >
+        <RotateCcw size={11} class={restoring ? "animate-spin" : ""} />
+        <span>{restoring ? "Restoring…" : "Restore"}</span>
+      </button>
     </div>
 
     <div class="flex-1 min-h-0 overflow-y-auto p-2 space-y-2">
@@ -205,6 +269,70 @@
           >
             Since HEAD
           </button>
+        </div>
+      {/if}
+
+      {#if pendingDirtyConfirm}
+        <div
+          class="rounded border border-warn/35 bg-surfaceHover/60 p-2.5 space-y-2 text-micro"
+          role="alertdialog"
+          aria-label="Confirm overwrite of uncommitted changes"
+          data-testid="turn-restore-dirty-confirm"
+        >
+          <div class="flex items-start gap-2">
+            <AlertTriangle size={14} class="text-warn shrink-0 mt-0.5" />
+            <div class="min-w-0 space-y-0.5">
+              <div class="font-medium text-text">Uncommitted changes in worktree</div>
+              <div class="text-textMuted leading-snug">
+                An automatic undo snapshot will be saved before overwriting your current working tree.
+              </div>
+            </div>
+          </div>
+          <div class="flex items-center justify-end gap-1.5">
+            <button
+              type="button"
+              class="gp-btn text-micro!"
+              data-size="sm"
+              disabled={restoring}
+              data-testid="turn-restore-cancel"
+              onclick={() => (pendingDirtyConfirm = false)}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              class="gp-btn text-micro!"
+              data-tone="primary"
+              data-size="sm"
+              disabled={restoring}
+              data-testid="turn-restore-overwrite"
+              onclick={() => void requestRestore(true)}
+            >
+              {restoring ? "Restoring…" : "Overwrite and restore"}
+            </button>
+          </div>
+        </div>
+      {/if}
+
+      {#if restoreResult}
+        <div
+          class="rounded border border-ok/35 bg-ok/10 px-2.5 py-2 text-micro space-y-0.5"
+          role="status"
+          data-testid="turn-restore-success"
+        >
+          <div class="flex items-center gap-1.5 font-medium text-text">
+            <CheckCircle2 size={12} class="text-ok shrink-0" />
+            <span>Checkpoint restored</span>
+          </div>
+          <div class="text-textMuted leading-snug break-all">
+            Undo snapshot saved at <code class="font-mono text-text">{restoreResult.op_snapshot_ref}</code>
+          </div>
+        </div>
+      {/if}
+
+      {#if restoreError}
+        <div class="gp-notice text-micro" data-tone="danger" role="alert" data-testid="turn-restore-error">
+          {restoreError}
         </div>
       {/if}
 
