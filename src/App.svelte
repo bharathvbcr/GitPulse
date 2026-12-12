@@ -170,6 +170,7 @@
   const loadCommandPalette = () => import("./lib/components/CommandPalette.svelte");
   const loadDiagnosticsModal = () => import("./lib/components/DiagnosticsModal.svelte");
   const loadBranchCleanupModal = () => import("./lib/components/BranchCleanupModal.svelte");
+  const loadRateGovernorBar = () => import("./lib/components/RateGovernorBar.svelte");
   // Opened from the first-run card, the tools panels and the palette, never
   // at startup; it renders nothing until `onboardingStore.wizard.open`.
   const loadSetupWizard = () => import("./lib/components/onboarding/SetupWizard.svelte");
@@ -1849,6 +1850,7 @@
     {#if $repoStore.currentPath}
       <ViewBar {conflictedCount} />
     {/if}
+    <LazyMount load={loadRateGovernorBar} name="Rate governor bar" />
   {/if}
   {#if $interfaceStore.zenMode}
     <button

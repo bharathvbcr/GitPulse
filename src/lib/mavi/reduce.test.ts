@@ -463,3 +463,37 @@ describe("mavi_mode", () => {
     expect(state.items).toHaveLength(countBefore);
   });
 });
+
+describe("mavi_rate_limit", () => {
+  it("appends warn notice for mavi_rate_limit and error notice for mavi_rate_limit_failed", () => {
+    const state = emptyThread();
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "mavi_rate_limit",
+        provider: "claude",
+        status: "rejected",
+        reset_at_ms: 1_765_320_000_000,
+        message: "Claude 5-hour limit reached.",
+      }),
+    );
+    expect(state.items.at(-1)).toMatchObject({
+      kind: "notice",
+      tone: "warn",
+    });
+    expect((state.items.at(-1) as { text: string }).text).toContain("Claude 5-hour limit reached.");
+
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "mavi_rate_limit_failed",
+        reason: "Exceeded retry cap",
+      }),
+    );
+    expect(state.items.at(-1)).toMatchObject({
+      kind: "notice",
+      tone: "error",
+      text: "Automatic quota recovery failed: Exceeded retry cap",
+    });
+  });
+});

@@ -11,6 +11,7 @@
   import { Columns2, Plus, Server, Laptop, Trash2, Pencil, Search, X, MessagesSquare } from "@lucide/svelte";
   import { askConfirm } from "../../stores/modalStore";
   import { maviStore } from "../../mavi/store.svelte";
+  import { rateGovernorStore } from "../../stores/rateGovernorStore.svelte";
   import { stepRailThreadKey } from "../../mavi/triageJump";
   import { STATUS_LABEL, STATUS_PRIORITY, statusTone, targetLabel, type ThreadRecord } from "../../mavi/threads";
   import { formatAge } from "../../storage/format";
@@ -206,6 +207,7 @@
         {#each group.records as record (record.key)}
           {@const status = maviStore.status(record)}
           {@const tone = statusTone(status)}
+          {@const queued = rateGovernorStore.queuedItemForSession(record.sessionId)}
           <li
             class="mavi-thread"
             class:mavi-thread-open={maviStore.openKey === record.key}
@@ -248,7 +250,18 @@
               >
                 <span class="mavi-dot mt-1.5" class:animate-pulse={tone === "accent"} data-tone={tone} aria-hidden="true"></span>
                 <span class="min-w-0 flex-1">
-                  <span class="block truncate text-xs text-textPrimary">{record.title}</span>
+                  <span class="flex items-center gap-1.5 min-w-0">
+                    <span class="truncate text-xs text-textPrimary">{record.title}</span>
+                    {#if queued}
+                      <span
+                        class="gp-chip shrink-0 font-mono tabular-nums"
+                        data-tone="warn"
+                        data-testid="mavi-rail-queued-badge"
+                      >
+                        Queued #{queued.rank}
+                      </span>
+                    {/if}
+                  </span>
                   <span class="block text-micro" class:text-warn={tone === "warn"} class:text-danger={tone === "danger"} class:text-textMuted={tone !== "warn" && tone !== "danger"}>
                     {STATUS_LABEL[status]}{record.lastActivityAt ? ` · ${age(record.lastActivityAt)}` : ""}
                   </span>

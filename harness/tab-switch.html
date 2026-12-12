@@ -127,6 +127,8 @@
       const fixtures = {
         // Mavi's store asks the host which agent threads run (Live pulse mounts it); none here.
         cmd_mavi_list: () => [],
+        // RateGovernorBar reads the shared provider cooldown/recovery queue on mount; none active here.
+        cmd_rate_governor_snapshot: () => ({ generatedAtMs: 0, providers: [] }),
         // Settings → Features as a fresh install reads it: everything on. The
         // header and its guide cards count sections against this list.
         cmd_features: () => ({ disabled: [], unreadable: false, error: null, knownBackground: [] }),

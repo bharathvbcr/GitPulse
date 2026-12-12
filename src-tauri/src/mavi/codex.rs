@@ -302,6 +302,28 @@ pub fn translate_codex_notification(notif: &CodexNotification) -> TranslatedCode
                 }),
             ));
         }
+        "account/rateLimits/updated" | "codex/event/rate_limit" | "rate_limit_event" => {
+            if let Some(line) = build_codex_rate_limit_line(params) {
+                out.lines.push(line);
+            }
+        }
+        "error" | "turn/failed" => {
+            let msg = params
+                .get("message")
+                .or_else(|| params.pointer("/error/message"))
+                .or_else(|| params.get("error"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if crate::workbench::rate_governor::RateGovernor::detect_rate_limit_signal(msg)
+                .is_some()
+                || params.get("rateLimit").is_some()
+                || params.get("resetsAt").is_some()
+            {
+                if let Some(line) = build_codex_rate_limit_line(params) {
+                    out.lines.push(line);
+                }
+            }
+        }
         "turn/completed" => {
             let status = params
                 .get("status")
@@ -312,6 +334,21 @@ pub fn translate_codex_notification(notif: &CodexNotification) -> TranslatedCode
             let subtype = if is_error { status } else { "success" };
             let cost = extract_cost_usd(params);
             out.cost_usd = cost;
+            if is_error {
+                let err_msg = params
+                    .pointer("/error/message")
+                    .or_else(|| params.pointer("/turn/error/message"))
+                    .or_else(|| params.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if crate::workbench::rate_governor::RateGovernor::detect_rate_limit_signal(err_msg)
+                    .is_some()
+                {
+                    if let Some(line) = build_codex_rate_limit_line(params) {
+                        out.lines.push(line);
+                    }
+                }
+            }
             let mut result_obj = json!({
                 "type": "result",
                 "subtype": subtype,
@@ -327,6 +364,78 @@ pub fn translate_codex_notification(notif: &CodexNotification) -> TranslatedCode
     }
 
     out
+}
+
+fn build_codex_rate_limit_line(params: &Value) -> Option<String> {
+    let info = params
+        .get("rateLimits")
+        .or_else(|| params.get("rateLimit"))
+        .or_else(|| params.get("rate_limit_info"))
+        .unwrap_or(params);
+    let primary = info.get("primary").unwrap_or(info);
+    let used_percent = primary
+        .get("usedPercent")
+        .or_else(|| primary.get("used_percent"))
+        .and_then(Value::as_f64);
+    let status_raw = info
+        .get("status")
+        .or_else(|| params.get("status"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let msg = params
+        .get("message")
+        .or_else(|| params.pointer("/error/message"))
+        .or_else(|| params.pointer("/turn/error/message"))
+        .or_else(|| info.get("message"))
+        .and_then(Value::as_str);
+
+    let is_exhausted = matches!(
+        status_raw,
+        "rejected" | "rate_limited" | "limit_reached" | "exhausted"
+    ) || used_percent.is_some_and(|pct| pct >= 100.0)
+        || msg.is_some_and(|m| {
+            crate::workbench::rate_governor::RateGovernor::detect_rate_limit_signal(m).is_some()
+        });
+    if !is_exhausted {
+        return None;
+    }
+
+    let resets_at = primary
+        .get("resetsAt")
+        .or_else(|| primary.get("resets_at"))
+        .or_else(|| info.get("resetsAt"))
+        .or_else(|| info.get("reset_at"))
+        .or_else(|| params.get("resetsAt"))
+        .or_else(|| params.get("reset_at"))
+        .cloned();
+    let retry_after = primary
+        .get("retryAfter")
+        .or_else(|| info.get("retryAfter"))
+        .or_else(|| params.get("retryAfter"))
+        .or_else(|| params.get("retry_after"))
+        .cloned();
+
+    let mut rate_info = json!({
+        "status": "rejected",
+    });
+    if let Some(r) = resets_at {
+        rate_info["resetsAt"] = r;
+    }
+    if let Some(ra) = retry_after {
+        rate_info["retryAfter"] = ra;
+    }
+    if let Some(m) = msg {
+        rate_info["message"] = json!(m);
+    }
+
+    Some(
+        json!({
+            "type": "rate_limit_event",
+            "backend": "codex",
+            "rate_limit_info": rate_info,
+        })
+        .to_string(),
+    )
 }
 
 /// Translates a `CodexApprovalRequest` into Mavi's `control_request` (`can_use_tool`)
@@ -1100,5 +1209,44 @@ mod tests {
                 request_id: "tc-9".into()
             }
         );
+    }
+
+    #[test]
+    fn translates_codex_rate_limit_notifications_into_rate_limit_event() {
+        let notif = CodexNotification {
+            method: "account/rateLimits/updated".into(),
+            params: json!({
+                "status": "rejected",
+                "resetsAt": 1_765_320_000u64,
+                "message": "You've hit your Codex usage limit."
+            }),
+        };
+        let translated = translate_codex_notification(&notif);
+        assert_eq!(translated.lines.len(), 1);
+        let prep = wire::prepare(translated.lines[0].clone());
+        match prep.signal {
+            Signal::RateLimit {
+                status,
+                reset_at_ms,
+                ..
+            } => {
+                assert_eq!(status, "rejected");
+                assert_eq!(reset_at_ms, Some(1_765_320_000_000));
+            }
+            other => panic!("expected Signal::RateLimit, got {other:?}"),
+        }
+
+        // Rate-limited error notification also emits rate_limit_event.
+        let err_notif = CodexNotification {
+            method: "turn/failed".into(),
+            params: json!({
+                "error": { "message": "429 Too Many Requests: resets in 12m" }
+            }),
+        };
+        let err_translated = translate_codex_notification(&err_notif);
+        assert!(err_translated
+            .lines
+            .iter()
+            .any(|l| matches!(wire::prepare(l.clone()).signal, Signal::RateLimit { .. })));
     }
 }

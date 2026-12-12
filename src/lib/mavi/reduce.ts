@@ -655,6 +655,33 @@ function onMavi(state: ThreadState, line: Json): void {
     case "mavi_redacted":
       push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "info", text: "A line held a credential and was withheld." });
       break;
+    case "mavi_rate_limit": {
+      const provider = str(line.provider) ?? "provider";
+      const message = str(line.message);
+      const resetAt = num(line.reset_at_ms);
+      const resetLabel = resetAt
+        ? ` Auto-resume queued for ${new Date(resetAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}.`
+        : " Queued in the shared Recovery Queue.";
+      push(state, {
+        kind: "notice",
+        id: `n${uid(state)}`,
+        turn: state.turn,
+        tone: "warn",
+        text: `${message ?? `Paused by shared ${provider} quota governor.`}${resetLabel}`,
+      });
+      break;
+    }
+    case "mavi_rate_limit_failed": {
+      const reason = str(line.reason) ?? "Recovery retries exhausted.";
+      push(state, {
+        kind: "notice",
+        id: `n${uid(state)}`,
+        turn: state.turn,
+        tone: "error",
+        text: `Automatic quota recovery failed: ${reason}`,
+      });
+      break;
+    }
     default:
       break;
   }

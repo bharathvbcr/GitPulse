@@ -121,6 +121,10 @@ pub struct MaviSummary {
     /// How the last turn ended: `ok`, `failed`, or `interrupted` (by the
     /// person). Lets the rail say "Failed" for a thread no page has replayed.
     pub last_turn: Option<String>,
+    /// Wall-clock Unix ms when the shared provider quota resets, while paused
+    /// by `RateGovernor` for automatic recovery.
+    #[serde(default)]
+    pub rate_limited_until_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -143,9 +147,17 @@ struct PendingModeSwitch {
     tx: SummaryReply,
 }
 
+struct RateLimitHit {
+    provider: String,
+    reset_at_ms: u64,
+    reason: Option<String>,
+}
+
 struct LineOutcome {
     entry: MaviEntry,
     mode_entry: Option<MaviEntry>,
+    rate_limit_entry: Option<MaviEntry>,
+    rate_limit_hit: Option<RateLimitHit>,
     dirty: bool,
     turn_ended: Option<(Option<Fingerprint>, u32)>,
     mode_reply: Option<(SummaryReply, Result<MaviSummary, String>)>,
@@ -189,6 +201,8 @@ struct Core {
     /// started itself (a background task reporting back), which never pass
     /// through `Working`. The notifier counts them (`super::alerts::step`).
     turn_ends: u64,
+    /// Active provider quota reset timestamp (Unix ms) while queued in `RateGovernor`.
+    rate_limited_until_ms: Option<u64>,
 }
 
 /// Builds a fresh `Command` to re-establish a dropped SSH session, passing the
@@ -356,6 +370,7 @@ impl Session {
                 reconnecting: false,
                 last_turn: None,
                 turn_ends: 0,
+                rate_limited_until_ms: None,
             }),
             alert: Mutex::new(super::alerts::Tracker::default()),
             emit,
@@ -497,6 +512,7 @@ impl Session {
                 reconnecting: false,
                 last_turn: None,
                 turn_ends: 0,
+                rate_limited_until_ms: None,
             }),
             alert: Mutex::new(super::alerts::Tracker::default()),
             emit,
@@ -729,7 +745,60 @@ impl Session {
             exit: core.exit.clone(),
             exit_ok: core.exit_ok,
             last_turn: core.last_turn.clone(),
+            rate_limited_until_ms: core.rate_limited_until_ms,
         }
+    }
+
+    pub(crate) fn provider_name(&self) -> &'static str {
+        match self.backend {
+            MaviBackend::Claude => "claude",
+            MaviBackend::Codex => "codex",
+            MaviBackend::Acp => "acp",
+        }
+    }
+
+    fn recovery_label(&self) -> (String, Option<String>) {
+        let subtitle = match &self.target {
+            MaviTarget::Local { root } => std::path::Path::new(root)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(str::to_owned),
+            MaviTarget::Ssh { host, .. } => Some(host.clone()),
+        };
+        let label = subtitle
+            .clone()
+            .map(|s| format!("Mavi · {s}"))
+            .unwrap_or_else(|| self.id.clone());
+        (label, subtitle)
+    }
+
+    /// Invoked by `RateGovernor`'s staggered recovery dispatcher once the
+    /// provider cooldown clears (or when the user clicks "Resume now").
+    pub(crate) fn resume_from_rate_limit(&self) -> Result<(), String> {
+        {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            core.rate_limited_until_ms = None;
+        }
+        self.send_with_attachments("Continue where you left off.", &[])?;
+        Ok(())
+    }
+
+    /// Marks automatic recovery as exhausted so the user receives a failure
+    /// notification and sees the failure reason in the timeline.
+    pub(crate) fn notify_recovery_failed(&self, reason: &str) {
+        {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            core.rate_limited_until_ms = None;
+            core.last_turn = Some("failed".to_owned());
+        }
+        self.note(
+            "mavi_rate_limit_failed",
+            json!({
+                "provider": self.provider_name(),
+                "reason": reason,
+            }),
+        );
+        self.emit_status();
     }
 
     pub(crate) fn is_live(&self) -> bool {
@@ -908,6 +977,7 @@ impl Session {
             ) {
                 return Err("The thread changed state; try again.".into());
             }
+            core.rate_limited_until_ms = None;
             core.turns += 1;
             core.phase = MaviPhase::Working;
             core.baseline = baseline;
@@ -944,6 +1014,7 @@ impl Session {
             self.emit_status();
             return Err(e);
         }
+        crate::workbench::rate_governor::RateGovernor::shared().remove_session(&self.id);
         self.emit_status();
         Ok(u64::from(turn))
     }
@@ -1107,6 +1178,7 @@ impl Session {
     pub(crate) fn stop(self: &Arc<Self>) {
         self.stopped
             .store(true, std::sync::atomic::Ordering::Release);
+        crate::workbench::rate_governor::RateGovernor::shared().remove_session(&self.id);
         self.stdin.lock().unwrap_or_else(|p| p.into_inner()).take();
         if let Some(tx) = self
             .backend_ctrl
@@ -1195,9 +1267,29 @@ impl Session {
                 Some(Msg::Line(line)) => {
                     let outcome = self.take_line(line);
                     batch.push(outcome.entry);
-                    let flush_now = outcome.mode_entry.is_some() || outcome.mode_reply.is_some();
+                    let flush_now = outcome.mode_entry.is_some()
+                        || outcome.mode_reply.is_some()
+                        || outcome.rate_limit_entry.is_some();
                     if let Some(mode_entry) = outcome.mode_entry {
                         batch.push(mode_entry);
+                    }
+                    if let Some(rl_entry) = outcome.rate_limit_entry {
+                        batch.push(rl_entry);
+                    }
+                    if let Some(hit) = outcome.rate_limit_hit {
+                        let (label, subtitle) = self.recovery_label();
+                        crate::workbench::rate_governor::RateGovernor::shared().enqueue_recovery(
+                            crate::workbench::rate_governor::EnqueueRecoveryRequest {
+                                session_id: self.id.clone(),
+                                provider: hit.provider,
+                                kind: crate::workbench::rate_governor::RecoverySessionKind::Mavi,
+                                label,
+                                subtitle,
+                                reset_at_ms: Some(hit.reset_at_ms),
+                                prompt_idle: true,
+                                reason: hit.reason,
+                            },
+                        );
                     }
                     status_dirty |= outcome.dirty;
                     if let Some((baseline, turn)) = outcome.turn_ended {
@@ -1313,6 +1405,7 @@ impl Session {
                     let entry = {
                         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
                         core.phase = MaviPhase::Ended;
+                        core.rate_limited_until_ms = None;
                         core.pending.clear();
                         if let Some(pending) = core.pending_mode_switch.take() {
                             let _ = pending.tx.send(Err(
@@ -1341,6 +1434,8 @@ impl Session {
                         )
                     };
                     self.exited.store(true, std::sync::atomic::Ordering::SeqCst);
+                    crate::workbench::rate_governor::RateGovernor::shared()
+                        .remove_session(&self.id);
                     batch.push(entry);
                     status_dirty = true;
                     self.stdin.lock().unwrap_or_else(|p| p.into_inner()).take();
@@ -1417,6 +1512,8 @@ impl Session {
         let mut dirty = false;
         let mut turn_ended = None;
         let mut confirmed_mode: Option<String> = None;
+        let mut rate_limit_entry: Option<MaviEntry> = None;
+        let mut rate_limit_hit: Option<RateLimitHit> = None;
         let mut pending_reply: Option<(SummaryReply, Result<(), String>)> = None;
         let mut mode_reply = None;
         match &prepared.signal {
@@ -1545,6 +1642,49 @@ impl Session {
                     confirmed_mode = Some(mapped.to_owned());
                 }
             }
+            Signal::RateLimit {
+                reset_at_ms,
+                retry_after_secs,
+                message,
+                ..
+            } => {
+                let now = now_ms();
+                let provider = self.provider_name().to_owned();
+                let effective_reset = (*reset_at_ms)
+                    .or_else(|| {
+                        retry_after_secs
+                            .filter(|&s| s > 0)
+                            .map(|s| now.saturating_add(s.saturating_mul(1_000)))
+                    })
+                    .or_else(|| {
+                        message.as_deref().and_then(|m| {
+                            crate::workbench::rate_governor::RateGovernor::parse_rate_limit_signal(
+                                m, now,
+                            )
+                            .and_then(|sig| sig.reset_at_ms)
+                        })
+                    })
+                    .unwrap_or_else(|| now.saturating_add(60_000));
+                core.rate_limited_until_ms = Some(effective_reset);
+                rate_limit_entry = Some(Self::push(
+                    &mut core,
+                    wire::synthetic(
+                        "mavi_rate_limit",
+                        json!({
+                            "provider": provider,
+                            "reset_at_ms": effective_reset,
+                            "message": message,
+                        }),
+                    ),
+                    true,
+                ));
+                rate_limit_hit = Some(RateLimitHit {
+                    provider,
+                    reset_at_ms: effective_reset,
+                    reason: message.clone(),
+                });
+                dirty = true;
+            }
             Signal::None => {}
         }
         if let Some(value) = &prepared.value {
@@ -1564,6 +1704,8 @@ impl Session {
         LineOutcome {
             entry,
             mode_entry,
+            rate_limit_entry,
+            rate_limit_hit,
             dirty,
             turn_ended,
             mode_reply,
