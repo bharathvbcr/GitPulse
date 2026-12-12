@@ -148,26 +148,47 @@ describe("host-gated settings", () => {
     expect(unsupported.has("apple-intelligence")).toBe(true);
   });
 
-  it("gates the glass material settings by capability, not by OS name", () => {
-    expect(REQUIREMENTS).toContain("nativeMaterial");
-    const unsupported = unsupportedSettingIds({ ...capabilities(true), nativeMaterial: false });
-    for (const id of ["material-intensity", "float-blur", "background-field", "wallpaper", "transparency"]) {
-      expect(unsupported.has(id)).toBe(true);
+  it("keeps static backdrop and material settings available across macOS, Windows, and Linux profiles", () => {
+    const macCaps = {
+      dockHiding: true,
+      appleIntelligence: true,
+      macos: true,
+      nativeMaterial: true,
+      liquidGlass: true,
+      highRefresh: true,
+    } as const;
+    const windowsOrLinuxCaps = {
+      dockHiding: false,
+      appleIntelligence: false,
+      macos: false,
+      nativeMaterial: false,
+      liquidGlass: false,
+      highRefresh: false,
+    } as const;
+    for (const caps of [macCaps, windowsOrLinuxCaps]) {
+      const unsupported = unsupportedSettingIds(caps);
+      for (const id of [
+        "material-intensity",
+        "float-blur",
+        "background-field",
+        "wallpaper",
+        "transparency",
+        "theme",
+        "appearance.logoStyle",
+        "appearance.logoPalette",
+        "accent",
+        "density",
+        "corner-style",
+        "font-ui",
+        "font-mono",
+        "theme-file",
+      ]) {
+        expect(unsupported.has(id), `${id} should remain available`).toBe(false);
+      }
     }
-    // Everything else in Appearance is portable CSS and stays.
-    for (const id of [
-      "theme",
-      "appearance.logoStyle",
-      "appearance.logoPalette",
-      "accent",
-      "density",
-      "corner-style",
-      "font-ui",
-      "font-mono",
-      "theme-file",
-    ]) {
-      expect(unsupported.has(id)).toBe(false);
-    }
+    const nonMacUnsupported = unsupportedSettingIds(windowsOrLinuxCaps);
+    expect(nonMacUnsupported.has("native-glass")).toBe(true);
+    expect(nonMacUnsupported.has("high-refresh")).toBe(true);
   });
 
   it("gates each private-API rendering switch on its own capability", () => {

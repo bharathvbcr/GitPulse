@@ -1,11 +1,13 @@
 <script lang="ts">
   import { Check, ImagePlus, Trash2 } from "@lucide/svelte";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { hostPlatform } from "../stores/platformStore";
   import { WALLPAPER_INTENSITY_RANGE, appearanceNotes } from "../ui/appearance/apply";
   import { BUILTIN_BACKDROPS, builtinBackdropUrl, type BackdropId } from "../ui/appearance/backdrops";
   import {
     MAX_WALLPAPER_VIDEO_BYTES,
     WALLPAPER_ACCEPT,
+    WALLPAPER_IMAGE_ACCEPT,
     clearWallpaper,
     customWallpaper,
     saveWallpaper,
@@ -36,9 +38,12 @@
 
   const prefs = $derived($interfaceStore);
   const custom = $derived($customWallpaper);
+  const motionSupported = $derived($hostPlatform.native_material);
   const notes = $derived($appearanceNotes.filter((note) => note.id.startsWith("backdrop-")));
   const motion = $derived($wallpaperMotionState);
-  const motionLine = $derived(prefs.wallpaperMotion && prefs.backdrop !== "none" ? motionReasonText(motion) : null);
+  const motionLine = $derived(
+    motionSupported && prefs.wallpaperMotion && prefs.backdrop !== "none" ? motionReasonText(motion) : null,
+  );
   const isVideo = $derived(custom.status === "ready" && custom.videoUrl !== null);
 
   function choose(id: BackdropId) {
@@ -151,9 +156,9 @@
     <input
       bind:this={picker}
       type="file"
-      accept={WALLPAPER_ACCEPT}
+      accept={motionSupported ? WALLPAPER_ACCEPT : WALLPAPER_IMAGE_ACCEPT}
       hidden
-      aria-label="Wallpaper image or video"
+      aria-label={motionSupported ? "Wallpaper image or video" : "Wallpaper image"}
       data-wallpaper-input
       onchange={onPick}
     />
@@ -166,7 +171,15 @@
       onclick={() => picker?.click()}
     >
       <ImagePlus size={12} />
-      {busy ? "Preparing…" : custom.status === "ready" ? "Replace image or video…" : "Choose image or video…"}
+      {busy
+        ? "Preparing…"
+        : custom.status === "ready"
+          ? motionSupported
+            ? "Replace image or video…"
+            : "Replace image…"
+          : motionSupported
+            ? "Choose image or video…"
+            : "Choose image…"}
     </button>
     {#if custom.status === "ready"}
       <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" onclick={removeImage}>
@@ -209,9 +222,12 @@
   <div class="flex flex-col gap-1.5" data-wallpaper-motion-setting>
     <SettingToggle
       label="Animate"
-      description="Built-in wallpapers drift and glint, and a video plays, only while the Mac is plugged in and the system is quiet (load under {QUIET_LOAD} per core; it stops above {BUSY_LOAD}). Reduce Motion always keeps it still."
+      description={motionSupported
+        ? `Built-in wallpapers drift and glint, and a video plays, only while this computer is plugged in and the system is quiet (load under ${QUIET_LOAD} per core; it stops above ${BUSY_LOAD}). Reduce Motion always keeps it still.`
+        : "Animated wallpapers require host power and thermal sensing, which isn't available on this computer yet. Static wallpapers still work."}
       ariaLabel="Animate the wallpaper when plugged in and the system is quiet"
-      checked={prefs.wallpaperMotion}
+      checked={motionSupported && prefs.wallpaperMotion}
+      disabled={!motionSupported}
       onchange={(next) => interfaceStore.setWallpaperMotion(next)}
     />
     {#if motionLine}
@@ -226,9 +242,14 @@
   </div>
 
   <p class="text-micro text-textMuted">
-    Drawn behind the window in place of the desktop, under the same veil, so text stays as readable as over any
-    desktop. An image is resized to at most 2560 pixels; a video (MP4, WebM or MOV, up to
-    {MAX_WALLPAPER_VIDEO_BYTES / (1024 * 1024)} MB) plays muted and shows its first frame whenever it is still. Both are
-    kept on this computer only.
+    {#if motionSupported}
+      Drawn behind the window in place of the desktop, under the same veil, so text stays as readable as over any
+      desktop. An image is resized to at most 2560 pixels; a video (MP4, WebM or MOV, up to
+      {MAX_WALLPAPER_VIDEO_BYTES / (1024 * 1024)} MB) plays muted and shows its first frame whenever it is still. Both are
+      kept on this computer only.
+    {:else}
+      Drawn behind the window under the shell veil, so text stays readable. An image is resized to at most 2560 pixels
+      and kept on this computer only.
+    {/if}
   </p>
 </div>

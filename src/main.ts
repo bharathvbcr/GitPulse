@@ -19,6 +19,7 @@ import { cancelRead, CANCELLABLE_READ_COMMANDS, SHARED_READ_COMMANDS } from "./l
 import { registerBootListenersPromise } from "./lib/runtime/idleShedderWiring";
 
 applyPlatformClass();
+document.documentElement.classList.add("gp-main");
 
 // Identical in-flight snapshot reads are joined in this window only; the
 // status popover's bundle never carries the list (see `configureSharedReads`).

@@ -1590,7 +1590,7 @@ html.macos ::-webkit-scrollbar {
 
    The same arithmetic decides that a dialog blurs once instead of twice; see
    the .gp-scrim rule further down. */
-html.macos {
+html:is(.macos, .gp-main) {
   /* The hue field. Android's blur samples a wallpaper; an in-app surface has
      no wallpaper, so the colour the glass picks up is synthesised from the
      brand ramp instead. Four blobs: three read as a plain gradient, and past
@@ -1647,7 +1647,7 @@ html.macos {
   --mac-liquid-ease: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-html.macos.light {
+html:is(.macos, .gp-main).light {
   /* Light surfaces invert the problem and are the TIGHTER of the two, not the
      looser one. Dark text on a near-white ground has less headroom than light
      text on a near-black one, so the same field that leaves dark-theme muted
@@ -1698,7 +1698,7 @@ html.macos body {
   overscroll-behavior: none;
 }
 
-html.macos .gp-shell {
+html:is(.macos, .gp-main) .gp-shell {
   background-color: rgb(var(--c-bg) / var(--mac-shell-veil));
   /* Painted on the shell's own background layer, beneath the opaque page
      colour, which is where a backdrop filter still samples it from. Ellipse
@@ -1725,7 +1725,7 @@ html.macos .gp-shell {
    the proof would no longer hold. `--gp-backdrop` is the input written
    inline by ui/appearance/apply.ts; this rule and the moving layer below are
    the only places it is drawn. No filter, ever. */
-html.macos[data-backdrop] body {
+html:is(.macos, .gp-main)[data-backdrop] body {
   background-image: var(--gp-backdrop);
   background-size: cover;
   background-position: center;
@@ -1736,7 +1736,7 @@ html.macos[data-backdrop] body {
    by `--gp-backdrop-dim`. Only present when apply.ts writes the attribute, so
    full strength draws exactly the rule above. Fading toward a flat colour
    stays inside the any-desktop proof. */
-html.macos[data-backdrop][data-backdrop-dim] body {
+html:is(.macos, .gp-main)[data-backdrop][data-backdrop-dim] body {
   background-image:
     linear-gradient(rgb(var(--c-bg) / var(--gp-backdrop-dim)), rgb(var(--c-bg) / var(--gp-backdrop-dim))),
     var(--gp-backdrop);
@@ -1887,7 +1887,7 @@ html:not([data-backdrop-motion]) .gp-wallpaper-motion {
   }
 }
 
-html.macos :is(.gp-glass, .gp-menu, .gp-card.shadow-float) {
+html:is(.macos, .gp-main) :is(.gp-glass, .gp-menu, .gp-card.shadow-float) {
   /* Solid fallback is the default; translucency requires filter support. */
   background-color: rgb(var(--c-surface));
   /* Two passes make the pane read as a slab rather than a tinted rectangle: a
@@ -1905,7 +1905,7 @@ html.macos :is(.gp-glass, .gp-menu, .gp-card.shadow-float) {
 }
 
 @supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
-  html.macos :is(.gp-glass, .gp-menu, .gp-card.shadow-float) {
+  html:is(.macos, .gp-main) :is(.gp-glass, .gp-menu, .gp-card.shadow-float) {
     background-color: var(--mac-glass-fill);
   }
 
@@ -1928,14 +1928,14 @@ html.macos :is(.gp-glass, .gp-menu, .gp-card.shadow-float) {
      keep `bg-surface` rather than the thinner glass fill: a dialog card sits
      on a dimmed scrim, while a tooltip sits directly on commit rows and
      carries denser text. */
-  html.macos :is(.gp-menu, [class~="shadow-float"], [class~="shadow-pop"]) {
+  html:is(.macos, .gp-main) :is(.gp-menu, [class~="shadow-float"], [class~="shadow-pop"]) {
     -webkit-backdrop-filter: blur(var(--mac-glass-blur-float)) var(--mac-glass-boost);
     backdrop-filter: blur(var(--mac-glass-blur-float)) var(--mac-glass-boost);
   }
 
   /* Float blur 0 in Settings -> Appearance. `none`, not `blur(0)`: a var inside
      `blur()` cannot produce `none`, and `blur(0)` still makes a backdrop root. */
-  html.macos[data-float-blur="off"] :is(.gp-menu, [class~="shadow-float"], [class~="shadow-pop"]) {
+  html:is(.macos, .gp-main)[data-float-blur="off"] :is(.gp-menu, [class~="shadow-float"], [class~="shadow-pop"]) {
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
   }
@@ -1948,7 +1948,7 @@ html.macos :is(.gp-glass, .gp-menu, .gp-card.shadow-float) {
    wash rather than the application behind it. Paying for a filter that cannot
    see anything is the worst of both. Dropping it hands the effect to the
    surface the eye is on and leaves the dim, which is what a scrim is for. */
-html.macos .gp-scrim {
+html:is(.macos, .gp-main) .gp-scrim {
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
   /* The dim stays each dialog's own choice; only the hue is added here. */
@@ -1976,7 +1976,7 @@ html.macos .gp-scrim {
  * plate inside the veil ends up nearly solid, while a lone panel stays airy.
  * Depth does the work that a single global alpha cannot.
  */
-html.macos {
+html:is(.macos, .gp-main) {
   --mac-fill-bg: rgb(var(--c-bg) / calc(0.42 + 0.58 * var(--gp-material, 0)));
   --mac-fill-surface: rgb(var(--c-surface) / calc(0.5 + 0.5 * var(--gp-material, 0)));
   /* Hover and selection have to survive being translucent: they are a
@@ -1999,24 +1999,24 @@ html.macos {
   --bg-main: transparent;
 }
 
-html.macos.light {
+html:is(.macos, .gp-main).light {
   --mac-fill-bg: rgb(var(--c-bg) / calc(0.52 + 0.48 * var(--gp-material, 0)));
   --mac-fill-surface: rgb(var(--c-surface) / calc(0.6 + 0.4 * var(--gp-material, 0)));
   --mac-fill-surface-hover: rgb(var(--c-surface-hover) / calc(0.82 + 0.18 * var(--gp-material, 0)));
 }
 
-html.macos :where([class~="bg-background"], .gp-field, .gp-field-multi, .gp-select) {
+html:is(.macos, .gp-main) :where([class~="bg-background"], .gp-field, .gp-field-multi, .gp-select) {
   background-color: var(--mac-fill-bg);
 }
 
 /* Only the secondary button is a glass-ladder surface. The other `gp-btn`
    variants paint their own fill (a gradient, a status role, or nothing for
    ghost), and an unlayered rule here would otherwise beat that fill. */
-html.macos :where([class~="bg-surface"], .gp-card, .gp-btn:not([data-variant]), .gp-btn[data-variant="secondary"], .gp-keycap) {
+html:is(.macos, .gp-main) :where([class~="bg-surface"], .gp-card, .gp-btn:not([data-variant]), .gp-btn[data-variant="secondary"], .gp-keycap) {
   background-color: var(--mac-fill-surface);
 }
 
-html.macos :where([class~="bg-surfaceHover"], .gp-pill) {
+html:is(.macos, .gp-main) :where([class~="bg-surfaceHover"], .gp-pill) {
   background-color: var(--mac-fill-surface-hover);
 }
 
@@ -2038,7 +2038,7 @@ html.macos :where([class~="bg-surfaceHover"], .gp-pill) {
  * gutter is exactly that, and going transparent there would let code slide
  * through it.
  */
-html.macos
+html:is(.macos, .gp-main)
   :where([class~="bg-background"])
   :where([class~="bg-background"]):not([class~="sticky"], [class~="absolute"], [class~="fixed"]) {
   background-color: transparent;
@@ -2059,7 +2059,7 @@ html.macos
  * `/80` and `/90` are deliberately NOT here: those are controls and floating
  * fields, where covering what is behind is the entire point.
  */
-html.macos
+html:is(.macos, .gp-main)
   :where(
     [class~="bg-background/30"],
     [class~="bg-background/40"],
@@ -2078,12 +2078,12 @@ html.macos
    opaque". That is a black slab under a translucent terminal, and it is the
    reason a transparent theme colour alone changes nothing. The scrollbar keeps
    a defined ground either way: the mount div's own plate is right behind it. */
-html.macos .xterm .xterm-viewport {
+html:is(.macos, .gp-main) .xterm .xterm-viewport {
   background-color: transparent;
 }
 
-html.macos .gp-titlebar-actions,
-html.macos .gp-welcome {
+html:is(.macos, .gp-main) .gp-titlebar-actions,
+html:is(.macos, .gp-main) .gp-welcome {
   background-color: transparent;
 }
 
@@ -2094,7 +2094,7 @@ html.macos .gp-welcome {
    denser than the workspace plate (0.46 / 0.6), so the 12px labels keep at
    least the contrast the page's own text has; the shared 40% chrome fill,
    which let the hue field through, would not. */
-html.macos .gp-glass.gp-repo-tabs {
+html:is(.macos, .gp-main) .gp-glass.gp-repo-tabs {
   background-color: transparent;
 }
 
@@ -2102,11 +2102,11 @@ html.macos .gp-glass.gp-repo-tabs {
    band of its own and sits on the shell's ground like the two top rows. It has
    its own class so the harnesses and contract tests that mean the top rows
    (`gp-repo-tabs`) do not match it. */
-html.macos .gp-glass.gp-status-bar {
+html:is(.macos, .gp-main) .gp-glass.gp-status-bar {
   background-color: transparent;
 }
 
-html.macos .gp-welcome-card {
+html:is(.macos, .gp-main) .gp-welcome-card {
   padding: 32px;
   border: 1px solid var(--mac-glass-edge);
   border-radius: var(--gp-r-xl);
@@ -2118,12 +2118,12 @@ html.macos .gp-welcome-card {
    with none, each card's top edge met the chrome as a line across the window.
    It is kept small, since a wide band of shell hue reads as wasted space, and
    it stays a token so both panes move together. */
-html.macos {
+html:is(.macos, .gp-main) {
   --gp-pane-gutter: 6px;
   --gp-pane-radius: 14px;
 }
 
-html.macos .gp-workspace {
+html:is(.macos, .gp-main) .gp-workspace {
   margin: var(--gp-pane-gutter);
   border: 1px solid rgb(var(--c-border) / 0.65);
   border-radius: var(--gp-pane-radius);
@@ -2140,7 +2140,7 @@ html.macos .gp-workspace {
    the row's stretch fit it between the vertical gutters (`h-full` plus a
    non-zero margin would overflow). `gp-pane`'s paint containment clips the
    children, the commit card's bottom included, to the rounded edge. */
-html.macos .gp-sidebar {
+html:is(.macos, .gp-main) .gp-sidebar {
   margin: var(--gp-pane-gutter) 0 var(--gp-pane-gutter) var(--gp-pane-gutter);
   height: auto;
   border: 1px solid var(--mac-glass-edge);
@@ -2155,7 +2155,7 @@ html.macos .gp-sidebar {
    levels against white, the same strength as dark's. Reduced transparency
    and the material slider keep winning: the slider term is the same one the
    fill uses, and the opaque blocks below sit later in the cascade. */
-html.macos.light .gp-sidebar {
+html:is(.macos, .gp-main).light .gp-sidebar {
   background-color: rgb(var(--c-surface-hover) / calc(0.6 + 0.4 * var(--gp-material, 0)));
 }
 
@@ -2217,7 +2217,7 @@ html.light .gp-sidebar[data-sidebar-panel] {
   min-height: 18rem;
 }
 
-html.macos :is(.gp-menu, .gp-card.shadow-float) {
+html:is(.macos, .gp-main) :is(.gp-menu, .gp-card.shadow-float) {
   box-shadow:
     inset 0 1px 0 var(--mac-glass-sheen),
     inset 0 -1px 0 var(--mac-glass-shade),
@@ -2226,23 +2226,23 @@ html.macos :is(.gp-menu, .gp-card.shadow-float) {
 
 /* A single shared-element selection glides between the four view buttons.
    Svelte crossfade animates transform/opacity, never the labels or layout. */
-html.macos .gp-liquid-tabs {
+html:is(.macos, .gp-main) .gp-liquid-tabs {
   padding: 3px;
   background: rgb(var(--c-bg) / 0.38);
   border-color: var(--mac-glass-edge);
 }
 
-html.macos .gp-liquid-tabs .gp-seg-btn {
+html:is(.macos, .gp-main) .gp-liquid-tabs .gp-seg-btn {
   position: relative;
   padding: 5px 13px;
 }
 
-html.macos .gp-liquid-tabs .gp-seg-btn[data-active="true"] {
+html:is(.macos, .gp-main) .gp-liquid-tabs .gp-seg-btn[data-active="true"] {
   background: transparent;
   box-shadow: none;
 }
 
-html.macos .gp-liquid-tabs .gp-seg-btn:focus-visible {
+html:is(.macos, .gp-main) .gp-liquid-tabs .gp-seg-btn:focus-visible {
   outline: 2px solid rgb(var(--c-accent));
   outline-offset: 2px;
 }
@@ -2334,39 +2334,39 @@ html.macos .gp-liquid-tabs .gp-seg-btn:focus-visible {
 /* These preferences remain live CSS queries. Opaque surfaces also cover
    browsers that expose increased contrast but not reduced transparency. */
 @media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {
-  html.macos .gp-shell {
+  html:is(.macos, .gp-main) .gp-shell {
     background-image: none;
   }
 
   /* The wallpaper too: a picture behind solid surfaces is the half-finished
      state these preferences exist to avoid. Same selector as the rule that
      draws it, and later, so it wins; the faded and moving forms with it. */
-  html.macos[data-backdrop] body {
+  html:is(.macos, .gp-main)[data-backdrop] body {
     background-image: none;
   }
 
-  html.macos[data-backdrop][data-backdrop-dim] body {
+  html:is(.macos, .gp-main)[data-backdrop][data-backdrop-dim] body {
     background-image: none;
   }
 
-  html.macos .gp-wallpaper-motion {
+  html:is(.macos, .gp-main) .gp-wallpaper-motion {
     display: none;
   }
 
   /* The window itself stays transparent -- that is fixed at build time -- so
      the only way to honour the preference is for the page to paint over it. */
-  html.macos,
-  html.macos body,
-  html.macos .gp-shell,
-  html.macos .gp-workspace {
+  html:is(.macos, .gp-main),
+  html:is(.macos, .gp-main) body,
+  html:is(.macos, .gp-main) .gp-shell,
+  html:is(.macos, .gp-main) .gp-workspace {
     background-color: rgb(var(--c-bg));
   }
 
   /* Surfaces and the graph go back to solid together; a translucent panel on
      an opaque shell is the half-finished state this preference exists to
      avoid. The renderer re-reads `--bg-main` on the next theme change. */
-  html.macos,
-  html.macos.light {
+  html:is(.macos, .gp-main),
+  html:is(.macos, .gp-main).light {
     --mac-fill-bg: rgb(var(--c-bg));
     --mac-fill-surface: rgb(var(--c-surface));
     --mac-fill-surface-hover: rgb(var(--c-surface-hover));
@@ -2375,7 +2375,7 @@ html.macos .gp-liquid-tabs .gp-seg-btn:focus-visible {
     --bg-terminal: rgb(var(--c-surface));
   }
 
-  html.macos :is(.gp-glass, .gp-menu, .gp-card.shadow-float, .gp-liquid-tabs) {
+  html:is(.macos, .gp-main) :is(.gp-glass, .gp-menu, .gp-card.shadow-float, .gp-liquid-tabs) {
     background: rgb(var(--c-surface));
     border-color: rgb(var(--c-border));
     -webkit-backdrop-filter: none;
@@ -2384,27 +2384,27 @@ html.macos .gp-liquid-tabs .gp-seg-btn:focus-visible {
 
   /* The float rule filters every surface wearing a float shadow, not only
      the classes listed above, so the opt-out has to name the same tier. */
-  html.macos :is([class~="shadow-float"], [class~="shadow-pop"]) {
+  html:is(.macos, .gp-main) :is([class~="shadow-float"], [class~="shadow-pop"]) {
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
   }
 
-  html.macos .gp-glass.gp-repo-tabs {
+  html:is(.macos, .gp-main) .gp-glass.gp-repo-tabs {
     background-color: rgb(var(--c-bg));
   }
 
-  html.macos .gp-glass.gp-status-bar {
+  html:is(.macos, .gp-main) .gp-glass.gp-status-bar {
     background-color: rgb(var(--c-bg));
   }
 
-  html.macos :is(.gp-scrim, .backdrop-blur-sm) {
+  html:is(.macos, .gp-main) :is(.gp-scrim, .backdrop-blur-sm) {
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
     background-image: none;
     background-color: rgb(var(--c-bg) / 0.96);
   }
 
-  html.macos .gp-liquid-selection {
+  html:is(.macos, .gp-main) .gp-liquid-selection {
     background: rgb(var(--c-surface-hover));
     border-color: rgb(var(--c-accent));
   }
@@ -2421,31 +2421,31 @@ html.macos .gp-liquid-tabs .gp-seg-btn:focus-visible {
    that no rule here claims. A media query and an attribute cannot share one
    selector, so the rules are written twice, and mac-material-contract.test.ts
    pins the two lists equal rule for rule: add a surface to both or neither. */
-html.macos[data-transparency="reduced"] .gp-shell {
+html:is(.macos, .gp-main)[data-transparency="reduced"] .gp-shell {
   background-image: none;
 }
 
-html.macos[data-transparency="reduced"][data-backdrop] body {
+html:is(.macos, .gp-main)[data-transparency="reduced"][data-backdrop] body {
   background-image: none;
 }
 
-html.macos[data-transparency="reduced"][data-backdrop][data-backdrop-dim] body {
+html:is(.macos, .gp-main)[data-transparency="reduced"][data-backdrop][data-backdrop-dim] body {
   background-image: none;
 }
 
-html.macos[data-transparency="reduced"] .gp-wallpaper-motion {
+html:is(.macos, .gp-main)[data-transparency="reduced"] .gp-wallpaper-motion {
   display: none;
 }
 
-html.macos[data-transparency="reduced"],
-html.macos[data-transparency="reduced"] body,
-html.macos[data-transparency="reduced"] .gp-shell,
-html.macos[data-transparency="reduced"] .gp-workspace {
+html:is(.macos, .gp-main)[data-transparency="reduced"],
+html:is(.macos, .gp-main)[data-transparency="reduced"] body,
+html:is(.macos, .gp-main)[data-transparency="reduced"] .gp-shell,
+html:is(.macos, .gp-main)[data-transparency="reduced"] .gp-workspace {
   background-color: rgb(var(--c-bg));
 }
 
-html.macos[data-transparency="reduced"],
-html.macos.light[data-transparency="reduced"] {
+html:is(.macos, .gp-main)[data-transparency="reduced"],
+html:is(.macos, .gp-main).light[data-transparency="reduced"] {
   --mac-fill-bg: rgb(var(--c-bg));
   --mac-fill-surface: rgb(var(--c-surface));
   --mac-fill-surface-hover: rgb(var(--c-surface-hover));
@@ -2454,34 +2454,34 @@ html.macos.light[data-transparency="reduced"] {
   --bg-terminal: rgb(var(--c-surface));
 }
 
-html.macos[data-transparency="reduced"] :is(.gp-glass, .gp-menu, .gp-card.shadow-float, .gp-liquid-tabs) {
+html:is(.macos, .gp-main)[data-transparency="reduced"] :is(.gp-glass, .gp-menu, .gp-card.shadow-float, .gp-liquid-tabs) {
   background: rgb(var(--c-surface));
   border-color: rgb(var(--c-border));
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
 }
 
-html.macos[data-transparency="reduced"] :is([class~="shadow-float"], [class~="shadow-pop"]) {
+html:is(.macos, .gp-main)[data-transparency="reduced"] :is([class~="shadow-float"], [class~="shadow-pop"]) {
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
 }
 
-html.macos[data-transparency="reduced"] .gp-glass.gp-repo-tabs {
+html:is(.macos, .gp-main)[data-transparency="reduced"] .gp-glass.gp-repo-tabs {
   background-color: rgb(var(--c-bg));
 }
 
-html.macos[data-transparency="reduced"] .gp-glass.gp-status-bar {
+html:is(.macos, .gp-main)[data-transparency="reduced"] .gp-glass.gp-status-bar {
   background-color: rgb(var(--c-bg));
 }
 
-html.macos[data-transparency="reduced"] :is(.gp-scrim, .backdrop-blur-sm) {
+html:is(.macos, .gp-main)[data-transparency="reduced"] :is(.gp-scrim, .backdrop-blur-sm) {
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
   background-image: none;
   background-color: rgb(var(--c-bg) / 0.96);
 }
 
-html.macos[data-transparency="reduced"] .gp-liquid-selection {
+html:is(.macos, .gp-main)[data-transparency="reduced"] .gp-liquid-selection {
   background: rgb(var(--c-surface-hover));
   border-color: rgb(var(--c-accent));
 }
@@ -2493,12 +2493,12 @@ html.macos[data-transparency="reduced"] .gp-liquid-selection {
    any of them: no diagonal sheen, no edge, no shadow. With the plate fill
    above, nothing marks where the chrome ends and the page begins. Placed
    after every glass and reduced-transparency rule so it wins in all of them. */
-html.macos .gp-glass.gp-repo-tabs {
+html:is(.macos, .gp-main) .gp-glass.gp-repo-tabs {
   background-image: none;
   box-shadow: none;
 }
 
-html.macos .gp-glass.gp-status-bar {
+html:is(.macos, .gp-main) .gp-glass.gp-status-bar {
   background-image: none;
   box-shadow: none;
 }

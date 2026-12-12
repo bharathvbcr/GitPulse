@@ -392,6 +392,24 @@ describe("installWallpaperMotion", () => {
     stop();
   });
 
+  it("does not start the sampler or decode video on a non-macOS main window (gp-main)", () => {
+    const doc = new FakeDocument();
+    doc.documentElement.classes.add("gp-main");
+    const startPulse = vi.fn();
+    const stop = installWallpaperMotion({
+      prefs: writable({ backdrop: "custom", wallpaperMotion: true, reduceMotion: false }),
+      platform: writable({ native_material: false }),
+      custom: writable<WallpaperState>(READY_VIDEO),
+      pulse: writable<HostLoadPulse | null>(pulse()),
+      startPulse,
+      doc: asDoc(doc),
+    } as unknown as MotionSources);
+    expect(startPulse).not.toHaveBeenCalled();
+    expect(doc.layer()).toBeNull();
+    expect(get(wallpaperMotionState)).toMatchObject({ play: false, reason: "host" });
+    stop();
+  });
+
   it("re-evaluates when the root's class or motion attributes change", () => {
     let observed: (() => void) | null = null;
     const disconnect = vi.fn();

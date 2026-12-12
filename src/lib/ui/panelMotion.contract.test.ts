@@ -55,12 +55,12 @@ describe("lane D motion vocabulary in app.css", () => {
 
 describe("sidebar edge in light", () => {
   it("steps the light sidebar off the workspace plate with a token fill, at the plate's own alpha", () => {
-    const rule = blockOf("html.macos.light .gp-sidebar {");
+    const rule = blockOf("html:is(.macos, .gp-main).light .gp-sidebar {");
     expect(rule).toContain("rgb(var(--c-surface-hover) / calc(0.6 + 0.4 * var(--gp-material, 0)))");
     // The workspace plate is white at 0.6 in light; the sidebar must not be.
     expect(css).toContain("--mac-plate-fill: rgb(255 255 255 / calc(0.6 + 0.4 * var(--gp-material, 0)));");
     // Reduced transparency redeclares the opaque fills later in the cascade, so it still wins.
-    expect(css.indexOf("html.macos.light .gp-sidebar {")).toBeLessThan(css.indexOf("@media (prefers-reduced-transparency: reduce)"));
+    expect(css.indexOf("html:is(.macos, .gp-main).light .gp-sidebar {")).toBeLessThan(css.indexOf("@media (prefers-reduced-transparency: reduce)"));
   });
 });
 

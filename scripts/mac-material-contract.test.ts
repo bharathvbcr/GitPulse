@@ -65,7 +65,7 @@ const scrims = svelteFiles(componentsDir).flatMap((file) => {
 describe("macOS material", () => {
   it("restores opaque tokens in light mode as well as dark mode for accessibility preferences", () => {
     const fallback = css.slice(css.indexOf("@media (prefers-reduced-transparency: reduce)"));
-    expect(fallback).toMatch(/html\.macos,\s*html\.macos\.light\s*\{[^}]*--mac-fill-surface: rgb\(var\(--c-surface\)\)/);
+    expect(fallback).toMatch(/html:is\(\.macos, \.gp-main\),\s*html:is\(\.macos, \.gp-main\)\.light\s*\{[^}]*--mac-fill-surface: rgb\(var\(--c-surface\)\)/);
   });
 
   it("finds the dialog scrims it is meant to be checking", () => {
@@ -87,12 +87,12 @@ describe("macOS material", () => {
   });
 
   it("turns the scrim's own filter off on macOS so the card is the only blur", () => {
-    expect(css).toMatch(/html\.macos \.gp-scrim \{[^}]*backdrop-filter: none;/);
+    expect(css).toMatch(/html:is\(\.macos, \.gp-main\) \.gp-scrim \{[^}]*backdrop-filter: none;/);
   });
 
   it("filters float surfaces only, never always-on chrome", () => {
     const supports = css.slice(css.indexOf("@supports ((backdrop-filter"));
-    const filtered = [...supports.matchAll(/^ {2}(html\.macos [^{]+)\{([^}]*)\}/gm)]
+    const filtered = [...supports.matchAll(/^ {2}(html:is\(\.macos, \.gp-main\) [^{]+)\{([^}]*)\}/gm)]
       .filter(([, , body]) => /backdrop-filter: blur\(/.test(body))
       .map(([, selector]) => selector.trim());
 
@@ -205,10 +205,10 @@ describe("macOS material", () => {
     const mediaRules = rulesOf(blockAfter(css.indexOf(MEDIA)));
     const attributeRules = rulesOf(css).filter((rule) => rule.selectors.some((selector) => selector.includes(ATTRIBUTE)));
 
-    /** `html.macos …` / `html.macos.light …` gain the attribute on their html compound. */
+    /** `html:is(.macos, .gp-main) …` / `html:is(.macos, .gp-main).light …` gain the attribute on their html compound. */
     function mirror(selector: string): string {
-      const mirrored = selector.replace(/^html(\.macos(?:\.light)?)/, `html$1${ATTRIBUTE}`);
-      expect(mirrored, `not anchored on html.macos: ${selector}`).not.toBe(selector);
+      const mirrored = selector.replace(/^html(:is\(\.macos, \.gp-main\)(?:\.light)?)/, `html$1${ATTRIBUTE}`);
+      expect(mirrored, `not anchored on html:is(.macos, .gp-main): ${selector}`).not.toBe(selector);
       return mirrored;
     }
 
@@ -253,7 +253,7 @@ describe("macOS material", () => {
     // The glass ladder is an unlayered rule, which beats the layered utility
     // regardless of specificity: a primary, danger, success or ghost button
     // listed there would lose its own fill (ghost would become a grey pill).
-    const ladder = css.match(/html\.macos :where\(([^{]*\.gp-keycap)\) \{\s*background-color: var\(--mac-fill-surface\);/)?.[1];
+    const ladder = css.match(/html:is\(\.macos, \.gp-main\) :where\(([^{]*\.gp-keycap)\) \{\s*background-color: var\(--mac-fill-surface\);/)?.[1];
     expect(ladder, "the glass ladder rule is missing from app.css").toBeDefined();
     expect(ladder).toContain(".gp-btn:not([data-variant])");
     expect(ladder).toContain('.gp-btn[data-variant="secondary"]');
@@ -528,7 +528,7 @@ describe("macOS material", () => {
 
   const nestedRule =
     css.match(
-      /html\.macos\s+:where\(\[class~="bg-background"\]\)\s+:where\(\[class~="bg-background"\]\):not\(([^)]*)\)\s*\{([^}]*)\}/,
+      /html:is\(\.macos, \.gp-main\)\s+:where\(\[class~="bg-background"\]\)\s+:where\(\[class~="bg-background"\]\):not\(([^)]*)\)\s*\{([^}]*)\}/,
     ) ?? null;
 
   it("stops a base plate from repainting the base plate it sits in", () => {
@@ -576,7 +576,7 @@ describe("macOS material", () => {
     expect(alphas.size).toBeGreaterThan(0);
 
     const rule = css.match(
-      /html\.macos\s+:where\(([^)]*bg-background\/[^)]*)\):not\([^)]*\)\s*\{([^}]*)\}/,
+      /html:is\(\.macos, \.gp-main\)\s+:where\(([^)]*bg-background\/[^)]*)\):not\([^)]*\)\s*\{([^}]*)\}/,
     );
     expect(rule?.[2], "the recess rule is missing or paints something else").toContain(
       "var(--mac-recess)",
@@ -779,8 +779,8 @@ describe("macOS material", () => {
     expect(tokens).toContain("bg-background");
     expect(tokens.some((token) => token.startsWith("bg-surface"))).toBe(false);
     expect(tokens).not.toContain("gp-gpu");
-    expect(css).toMatch(/html\.macos \.gp-glass\.gp-status-bar \{\s*background-color: transparent;\s*\}/);
-    expect(css).toMatch(/html\.macos \.gp-glass\.gp-status-bar \{\s*background-image: none;\s*box-shadow: none;\s*\}/);
+    expect(css).toMatch(/html:is\(\.macos, \.gp-main\) \.gp-glass\.gp-status-bar \{\s*background-color: transparent;\s*\}/);
+    expect(css).toMatch(/html:is\(\.macos, \.gp-main\) \.gp-glass\.gp-status-bar \{\s*background-image: none;\s*box-shadow: none;\s*\}/);
   });
 
   it("floats the sidebar and workspace as rounded cards on a small gutter", () => {
@@ -789,14 +789,14 @@ describe("macOS material", () => {
     // agree. The gutter is what makes them float on the window's ground (with
     // none, each card's top edge met the chrome as a line), and it stays
     // small: a wide band of shell hue was reported as wasted space.
-    const tokens = css.match(/html\.macos \{\s*--gp-pane-gutter:\s*(\d+)px;\s*--gp-pane-radius:\s*(\d+)px;/);
+    const tokens = css.match(/html:is\(\.macos, \.gp-main\) \{\s*--gp-pane-gutter:\s*(\d+)px;\s*--gp-pane-radius:\s*(\d+)px;/);
     expect(Number(tokens?.[1])).toBeGreaterThan(0);
     expect(Number(tokens?.[1])).toBeLessThanOrEqual(8);
     expect(Number(tokens?.[2])).toBeGreaterThan(0);
-    const workspace = css.match(/html\.macos \.gp-workspace \{([^}]+)\}/)?.[1];
+    const workspace = css.match(/html:is\(\.macos, \.gp-main\) \.gp-workspace \{([^}]+)\}/)?.[1];
     expect(workspace).toMatch(/margin:\s*var\(--gp-pane-gutter\);/);
     expect(workspace).toMatch(/border-radius:\s*var\(--gp-pane-radius\);/);
-    const sidebar = css.match(/html\.macos \.gp-sidebar \{([^}]+)\}/)?.[1];
+    const sidebar = css.match(/html:is\(\.macos, \.gp-main\) \.gp-sidebar \{([^}]+)\}/)?.[1];
     expect(sidebar).toMatch(/margin:\s*var\(--gp-pane-gutter\) 0 var\(--gp-pane-gutter\) var\(--gp-pane-gutter\);/);
     expect(sidebar).toMatch(/border-radius:\s*var\(--gp-pane-radius\);/);
     expect(sidebar).toMatch(/height:\s*auto;/);
@@ -807,7 +807,7 @@ describe("macOS material", () => {
     // Over every page it read as a separator. The rows now paint nothing and
     // show the shell, whose veil is denser than the workspace plate, so tab
     // labels keep at least the page's own contrast.
-    const rule = css.match(/html\.macos \.gp-glass\.gp-repo-tabs \{([^}]+)\}/)?.[1];
+    const rule = css.match(/html:is\(\.macos, \.gp-main\) \.gp-glass\.gp-repo-tabs \{([^}]+)\}/)?.[1];
     expect(rule).toMatch(/background-color:\s*transparent/);
     const veil = (block: string) => Number(block.match(/--mac-shell-veil:\s*([\d.]+)/)?.[1]);
     const plate = (block: string) => Number(block.match(/--mac-plate-fill:\s*rgb\([^/]+\/\s*calc\(([\d.]+)/)?.[1]);
@@ -815,10 +815,10 @@ describe("macOS material", () => {
     expect(veil(dark)).toBeGreaterThan(plate(dark));
     const reduced = css.slice(css.indexOf("@media (prefers-reduced-transparency: reduce)"));
     expect(reduced).toMatch(
-      /html\.macos \.gp-glass\.gp-repo-tabs \{[^}]*background-color:\s*rgb\(var\(--c-bg\)\)/,
+      /html:is\(\.macos, \.gp-main\) \.gp-glass\.gp-repo-tabs \{[^}]*background-color:\s*rgb\(var\(--c-bg\)\)/,
     );
     // No sheen, edge or shadow on either row: nothing marks where the chrome ends.
-    const joined = [...css.matchAll(/html\.macos \.gp-glass\.gp-repo-tabs \{([^}]+)\}/g)].map((m) => m[1]);
+    const joined = [...css.matchAll(/html:is\(\.macos, \.gp-main\) \.gp-glass\.gp-repo-tabs \{([^}]+)\}/g)].map((m) => m[1]);
     expect(joined.some((body) => /background-image:\s*none/.test(body) && /box-shadow:\s*none/.test(body))).toBe(true);
     expect(css).not.toMatch(/\.gp-repo-tabs \+ \.gp-glass\.gp-repo-tabs/);
   });
@@ -834,7 +834,7 @@ describe("macOS material", () => {
     expect(viewBar).toMatch(/class="[^"]*\bgp-glass\b[^"]*\bgp-repo-tabs\b/);
     expect(viewBar).toMatch(/<nav[^>]*\bdata-viewbar\b/s);
     expect(css).toMatch(
-      /html\.macos\[data-transparency="reduced"\] \.gp-glass\.gp-repo-tabs \{[^}]*background-color:\s*rgb\(var\(--c-bg\)\)/,
+      /html:is\(\.macos, \.gp-main\)\[data-transparency="reduced"\] \.gp-glass\.gp-repo-tabs \{[^}]*background-color:\s*rgb\(var\(--c-bg\)\)/,
     );
     // Neither row paints its own backdrop filter: they are always-on chrome.
     for (const source of [header, viewBar]) {

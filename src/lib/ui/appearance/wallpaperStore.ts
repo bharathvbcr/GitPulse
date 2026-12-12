@@ -41,6 +41,8 @@ const FIRST_FRAME_SEEK_S = 0.05;
 const SEEK_TIMEOUT_MS = 3_000;
 /** How long a video may take to show its first frame before it is refused. */
 export const VIDEO_FIRST_FRAME_TIMEOUT_MS = 15_000;
+/** What the file picker offers on hosts without motion telemetry: static images only. */
+export const WALLPAPER_IMAGE_ACCEPT = WALLPAPER_TYPES.join(",");
 /** What the file picker offers: every image and video type above. */
 export const WALLPAPER_ACCEPT = [...WALLPAPER_TYPES, ...WALLPAPER_VIDEO_TYPES].join(",");
 

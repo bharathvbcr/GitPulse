@@ -49,7 +49,7 @@
    */
   let {
     shown,
-    filtering = false,
+    filtering: _filtering = false,
     themePreference,
     onTheme,
     tipsStatus = "",
@@ -136,7 +136,6 @@
 
   const prefs = $derived($interfaceStore);
   const theme = $derived($themeStore);
-  const nativeMaterial = $derived($hostPlatform.native_material);
 
   // The two native switches. What the reader asked for is `prefs`; what is in
   // effect is the backend's last answer, and an answer to an older request does
@@ -566,20 +565,10 @@
   <!-- Material -->
   <section
     class="gp-card p-4 flex flex-col gap-3"
-    hidden={nativeMaterial
-      ? !any(["material-intensity", "float-blur", "background-field", "transparency", "native-glass"])
-      : filtering}
+    hidden={!any(["material-intensity", "float-blur", "background-field", "transparency", "native-glass"])}
     data-group="material"
   >
     <h3 class="gp-label">Material</h3>
-    {#if !nativeMaterial}
-      <div class="gp-notice" data-tone="info" role="status" data-material-unavailable>
-        <div class="min-w-0 flex-1">
-          Glass material settings aren't available on this computer. Material intensity, float blur, the background
-          field and transparency tune a translucent window material, which this computer's window doesn't use.
-        </div>
-      </div>
-    {/if}
 
     <div data-setting="material-intensity" hidden={!shown("material-intensity")} class="flex flex-col gap-1.5">
       <Slider

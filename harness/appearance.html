@@ -547,27 +547,52 @@
     check("Reset appearance restores every default", () => { const p = get(interfaceStore); return p.density === "comfortable" && p.radiusScale === 1 && p.floatBlur === 34 && p.fieldLevel === "vivid" && p.customAccent === "" && !p.reduceTransparency && p.customTheme === null; });
     check("and leaves the document clean", () => root.style.getPropertyValue("--gp-material") === "" && !root.hasAttribute("data-float-blur") && !root.hasAttribute("data-radius-scale"));
     resetHostPlatformForTests({ os: "windows", dock_hiding: false, browser_sessions: false, native_material: false, liquid_glass: false, high_refresh: false });
-    interfaceStore.setFloatBlur(0); interfaceStore.setMaterialIntensity("dark", 1); await settle();
-    check("without the capability the Material group explains itself instead of showing dead sliders", () => $("[data-material-unavailable]") && !$("[data-group='material']").hidden);
-    check("and writes no glass token even when a stored value exists", () => !root.hasAttribute("data-float-blur") && !root.style.getPropertyValue("--gp-material"));
+    root.classList.remove("macos");
+    root.classList.add("gp-main");
+    interfaceStore.setBackdrop("neural");
+    interfaceStore.setFloatBlur(0);
+    interfaceStore.setMaterialIntensity("dark", 0.7);
+    await settle();
+    check("off macOS the Material group stays visible without an unavailable notice", () => !$("[data-material-unavailable]") && !$("[data-group='material']").hidden);
+    check("static backdrop, material intensity, and float blur apply on Windows/Linux main window", () =>
+      root.getAttribute("data-backdrop") === "neural" &&
+      cs(document.body).backgroundImage.includes("data:image/svg+xml") &&
+      root.getAttribute("data-float-blur") === "off" &&
+      root.style.getPropertyValue("--gp-material") === "0.7");
+    check("wallpaper motion toggle is disabled and static-only picker is used off macOS", () => {
+      const toggle = $('[data-wallpaper-motion-setting] [role="switch"]');
+      const input = $("[data-wallpaper-input]");
+      return toggle?.disabled === true && !input?.getAttribute("accept")?.includes("video/");
+    });
+    interfaceStore.setReduceTransparency(true); await settle();
+    check("Reduce Transparency hides static wallpapers and restores solid fills off macOS", () =>
+      root.getAttribute(TRANSPARENCY_ATTRIBUTE) === "reduced" &&
+      cs(document.body).backgroundImage === "none" &&
+      alphaOf(cs($("#probe-surface")).backgroundColor) === 1);
+    interfaceStore.setReduceTransparency(false);
+    root.classList.remove("gp-main");
+    root.classList.add("macos");
     check("density and corner style still work off macOS", () => !$('[data-setting="density"]').hidden && !$('[data-setting="corner-style"]').hidden);
-    // The modal hides unsupported ids through `shown`; the host stands in for it here.
-    globalThis.__gpHide(["wallpaper"]); await settle();
-    check("without the capability the wallpaper row leaves the Theme card, and the rest of the card stays", () =>
-      $('[data-setting="wallpaper"]').hidden && $('[data-setting="wallpaper"]').closest('[data-group="theme"]') && !$("[data-group='theme']").hidden && !$('[data-setting="theme-gallery"]').hidden);
-    globalThis.__gpHide([]);
     interfaceStore.reset();
     check("no runtime errors", () => errors.length === 0);
     document.getElementById("result").textContent = `${results.length}/${results.length} passed`;
   }
 
-  // `?shot=dark|light[&desktop=white|black]`: mount the panel over a stand-in desktop and
-  // stop, for screenshots. Not a check.
+  // `?shot=dark|light[&desktop=white|black][&host=windows]`: mount the panel over a
+  // stand-in desktop and stop, for screenshots. Not a check.
   async function shot() {
+    const isWindows = params.get("host") === "windows";
     const desktop = params.get("desktop") ?? "grey";
-    document.body.style.background = { white: "#fff", black: "#000", grey: "linear-gradient(135deg,#6b7a99,#c9b79c 55%,#8aa0a8)" }[desktop] ?? "#888";
+    if (isWindows) {
+      root.classList.remove("macos");
+      root.classList.add("gp-main");
+    } else {
+      document.body.style.background = { white: "#fff", black: "#000", grey: "linear-gradient(135deg,#6b7a99,#c9b79c 55%,#8aa0a8)" }[desktop] ?? "#888";
+    }
     themeStore.setTheme(params.get("shot") === "light" ? "light" : "dark");
-    resetHostPlatformForTests({ os: "macos", dock_hiding: true, browser_sessions: false, native_material: true, liquid_glass: true, high_refresh: true });
+    resetHostPlatformForTests(isWindows
+      ? { os: "windows", dock_hiding: false, browser_sessions: false, native_material: false, liquid_glass: false, high_refresh: false }
+      : { os: "macos", dock_hiding: true, browser_sessions: false, native_material: true, liquid_glass: true, high_refresh: true });
     mount(AppearanceHost, { target: document.getElementById("app") });
     await settle();
     document.getElementById("result").textContent = "";

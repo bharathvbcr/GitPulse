@@ -87,7 +87,7 @@ describe("shape, space, density and edge tokens", () => {
     );
     // The pane radius is the macOS one that already exists, with its own 14 as the fallback.
     expect(theme.get("--gp-r-pane")).toBe("var(--gp-pane-radius, 14px)");
-    expect(css).toMatch(/html\.macos \{\s*--gp-pane-gutter:\s*6px;\s*--gp-pane-radius:\s*14px;/);
+    expect(css).toMatch(/html:is\(\.macos, \.gp-main\) \{\s*--gp-pane-gutter:\s*6px;\s*--gp-pane-radius:\s*14px;/);
   });
 
   it("declares the 4px space steps", () => {
@@ -282,8 +282,8 @@ describe("nothing the sheet defined before the vocabulary was lost", () => {
 
   it("keeps the macOS material, forced-colors and view-transition blocks", () => {
     for (const marker of [
-      "html.macos {\n  /* The hue field.",
-      "html.macos.light {\n  /* Light surfaces invert the problem",
+      "html:is(.macos, .gp-main) {\n  /* The hue field.",
+      "html:is(.macos, .gp-main).light {\n  /* Light surfaces invert the problem",
       "@media (forced-colors: active)",
       "@media (prefers-contrast: more)",
       "::view-transition-old(root)",

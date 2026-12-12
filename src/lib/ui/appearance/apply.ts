@@ -579,88 +579,81 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
           }),
         ).floor;
 
-  // Material, float blur, background field: the `html.macos` tokens.
+  // Material, float blur, background field, and static wallpaper: cross-platform
+  // webview tokens (gated to the main window in app.css via `html:is(.macos, .gp-main)`).
   attributes["data-float-blur"] = null;
   attributes["data-backdrop"] = null;
   attributes["data-backdrop-dim"] = null;
-  if (context.nativeMaterial) {
-    const floor = materialFloor;
-    const wanted = prefs.materialIntensity[theme];
-    const intensity = clamp(wanted, floor, 1);
-    if (intensity > 0) vars["--gp-material"] = String(Number(intensity.toFixed(3)));
-    if (wanted < floor) {
-      notes.push({
-        id: "material-floor",
-        tone: "info",
-        text: `Held at ${Math.round(floor * 100)}% in ${theme} mode: thinner glass would put text under 4.5:1 over some desktops.`,
-      });
-    }
-
-    const blur = Math.round(clamp(prefs.floatBlur, 0, FLOAT_BLUR_MAX));
-    if (blur === 0) attributes["data-float-blur"] = "off";
-    else if (blur !== FLOAT_BLUR_SHIPPED) vars["--gp-float-blur"] = `${blur}px`;
-
-    if (share !== 1) vars["--mac-hue-gain"] = String(Number((shipped.gain * share).toFixed(3)));
-    if (fieldTheme || prefs.fieldHue !== 0) {
-      const names = ["--mac-hue-a", "--mac-hue-b", "--mac-hue-c", "--mac-hue-d"];
-      hues.forEach((hue, index) => {
-        vars[names[index]] = formatTriplet(rotateHue(hue as Rgb, prefs.fieldHue));
-      });
-    }
-
-    // Wallpaper. Painted beneath the shell veil (app.css), where the material
-    // model's white/black-desktop proof already covers any picture.
-    const url = backdropUrl(prefs.backdrop, context.customBackdrop);
-    const css = url === null ? null : backdropCssValue(url);
-    if (css !== null) {
-      vars["--gp-backdrop"] = css;
-      attributes["data-backdrop"] = prefs.backdrop;
-      // Fades the picture, still or moving, toward the ground colour by the
-      // same amount, so a gate flip between the two never changes brightness.
-      const dim = backdropDim(prefs.wallpaperIntensity);
-      if (dim > 0) {
-        vars["--gp-backdrop-dim"] = String(dim);
-        attributes["data-backdrop-dim"] = "";
-      }
-      if (prefs.reduceTransparency) {
-        notes.push({
-          id: "backdrop-hidden",
-          tone: "info",
-          text: "Transparency is reduced, so surfaces are solid and the wallpaper is hidden.",
-        });
-      } else if (intensity >= 0.95) {
-        notes.push({
-          id: "backdrop-hidden",
-          tone: "info",
-          text: `Material intensity is ${Math.round(intensity * 100)}%, which covers the wallpaper. Lower it to let the picture through.`,
-        });
-      }
-    } else if (prefs.backdrop === "custom") {
-      const status = context.customBackdrop?.status ?? "loading";
-      if (status !== "loading") {
-        notes.push({
-          id: "backdrop-missing",
-          tone: "warn",
-          text:
-            status === "unavailable"
-              ? "Your wallpaper image couldn't be read from this window's storage, so none is drawn."
-              : "Your wallpaper image is no longer stored, so none is drawn. Choose an image again.",
-        });
-      }
-    }
-  } else if (prefs.backdrop !== "none") {
+  const floor = materialFloor;
+  const wanted = prefs.materialIntensity[theme];
+  const intensity = clamp(wanted, floor, 1);
+  if (intensity > 0) vars["--gp-material"] = String(Number(intensity.toFixed(3)));
+  if (wanted < floor) {
     notes.push({
-      id: "backdrop-host",
+      id: "material-floor",
       tone: "info",
-      text: "Wallpapers draw behind the translucent window material, which this computer's window doesn't use.",
+      text: `Held at ${Math.round(floor * 100)}% in ${theme} mode: thinner glass would put text under 4.5:1 over some desktops.`,
     });
+  }
+
+  const blur = Math.round(clamp(prefs.floatBlur, 0, FLOAT_BLUR_MAX));
+  if (blur === 0) attributes["data-float-blur"] = "off";
+  else if (blur !== FLOAT_BLUR_SHIPPED) vars["--gp-float-blur"] = `${blur}px`;
+
+  if (share !== 1) vars["--mac-hue-gain"] = String(Number((shipped.gain * share).toFixed(3)));
+  if (fieldTheme || prefs.fieldHue !== 0) {
+    const names = ["--mac-hue-a", "--mac-hue-b", "--mac-hue-c", "--mac-hue-d"];
+    hues.forEach((hue, index) => {
+      vars[names[index]] = formatTriplet(rotateHue(hue as Rgb, prefs.fieldHue));
+    });
+  }
+
+  // Wallpaper. Painted beneath the shell veil (app.css), where the material
+  // model's white/black-desktop proof already covers any picture.
+  const url = backdropUrl(prefs.backdrop, context.customBackdrop);
+  const css = url === null ? null : backdropCssValue(url);
+  if (css !== null) {
+    vars["--gp-backdrop"] = css;
+    attributes["data-backdrop"] = prefs.backdrop;
+    // Fades the picture, still or moving, toward the ground colour by the
+    // same amount, so a gate flip between the two never changes brightness.
+    const dim = backdropDim(prefs.wallpaperIntensity);
+    if (dim > 0) {
+      vars["--gp-backdrop-dim"] = String(dim);
+      attributes["data-backdrop-dim"] = "";
+    }
+    if (prefs.reduceTransparency) {
+      notes.push({
+        id: "backdrop-hidden",
+        tone: "info",
+        text: "Transparency is reduced, so surfaces are solid and the wallpaper is hidden.",
+      });
+    } else if (intensity >= 0.95) {
+      notes.push({
+        id: "backdrop-hidden",
+        tone: "info",
+        text: `Material intensity is ${Math.round(intensity * 100)}%, which covers the wallpaper. Lower it to let the picture through.`,
+      });
+    }
+  } else if (prefs.backdrop === "custom") {
+    const status = context.customBackdrop?.status ?? "loading";
+    if (status !== "loading") {
+      notes.push({
+        id: "backdrop-missing",
+        tone: "warn",
+        text:
+          status === "unavailable"
+            ? "Your wallpaper image couldn't be read from this window's storage, so none is drawn."
+            : "Your wallpaper image is no longer stored, so none is drawn. Choose an image again.",
+      });
+    }
   }
 
   return {
     vars,
     attributes,
     accentOverride,
-    transparencyReduced: context.nativeMaterial && prefs.reduceTransparency,
+    transparencyReduced: prefs.reduceTransparency,
     materialFloor,
     notes,
   };
