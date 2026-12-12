@@ -734,7 +734,7 @@ function onMavi(state: ThreadState, line: Json): void {
         id: `cooldown-exhausted:${uid(state)}`,
         turn: state.turn,
         tone: "warn",
-        text: `Auto-resume paused after ${attempt} rate-limited attempts. Resume manually when ready.`,
+        text: `Auto-resume paused after ${attempt} rate-limited runs. Resume manually when ready.`,
       });
       break;
     }

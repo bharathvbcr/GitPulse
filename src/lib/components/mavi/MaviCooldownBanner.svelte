@@ -25,6 +25,7 @@
 <script lang="ts">
   import { Hourglass } from "@lucide/svelte";
   import type { MaviBackend, ThreadCooldown } from "../../mavi/types";
+  import { createAdaptiveTimer } from "../../runtime/adaptiveTimer";
 
   let {
     cooldown,
@@ -42,10 +43,9 @@
 
   let now = $state(Date.now());
   $effect(() => {
-    const id = setInterval(() => {
+    return createAdaptiveTimer(() => {
       now = Date.now();
     }, 1000);
-    return () => clearInterval(id);
   });
 
   let remainingMs = $derived(cooldown.resetAtMs !== null ? Math.max(0, cooldown.resetAtMs - now) : 0);
@@ -65,7 +65,7 @@
           </div>
           <div class="mt-0.5 text-meta font-mono tabular-nums text-textMuted leading-relaxed">
             {#if cooldown.exhausted}
-              Auto-resume paused after {cooldown.attempt} of {cooldown.maxAttempts} attempts · Resume manually when ready
+              Auto-resume paused after {cooldown.attempt} of {cooldown.maxAttempts} runs · Resume manually when ready
             {:else if cooldown.autoResume}
               {#if clockText}
                 Resuming automatically at {clockText}
@@ -80,7 +80,7 @@
                   <span class="text-warn font-medium" data-testid="mavi-cooldown-countdown">resuming…</span>
                 {/if}
               {/if}
-              <span> · Attempt {cooldown.attempt} of {cooldown.maxAttempts}</span>
+              <span> · Run {cooldown.attempt} of {cooldown.maxAttempts}</span>
             {:else}
               Auto-resume is off
               {#if clockText}
