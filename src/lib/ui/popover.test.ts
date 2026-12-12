@@ -577,7 +577,12 @@ describe("popover dialog focus management", () => {
     style: Record<string, string> = {};
     offsetWidth = 200;
     offsetHeight = 120;
+    disabled = false;
+    tagName = "BUTTON";
     private keyListeners: Array<(event: KeyboardEvent) => void> = [];
+    private focusInListeners: Array<() => void> = [];
+    private focusOutListeners: Array<(event: FocusEvent) => void> = [];
+    private outroStartListeners: Array<() => void> = [];
 
     constructor(
       doc: { activeElement: unknown },
@@ -619,12 +624,33 @@ describe("popover dialog focus management", () => {
 
     addEventListener(type: string, handler: EventListener): void {
       if (type === "keydown") this.keyListeners.push(handler as (event: KeyboardEvent) => void);
+      else if (type === "focusin") this.focusInListeners.push(handler as () => void);
+      else if (type === "focusout") this.focusOutListeners.push(handler as (event: FocusEvent) => void);
+      else if (type === "outrostart") this.outroStartListeners.push(handler as () => void);
     }
 
     removeEventListener(type: string, handler: EventListener): void {
       if (type === "keydown") {
         this.keyListeners = this.keyListeners.filter((fn) => fn !== handler);
+      } else if (type === "focusin") {
+        this.focusInListeners = this.focusInListeners.filter((fn) => fn !== handler);
+      } else if (type === "focusout") {
+        this.focusOutListeners = this.focusOutListeners.filter((fn) => fn !== handler);
+      } else if (type === "outrostart") {
+        this.outroStartListeners = this.outroStartListeners.filter((fn) => fn !== handler);
       }
+    }
+
+    dispatchFocusIn(): void {
+      for (const fn of [...this.focusInListeners]) fn();
+    }
+
+    dispatchFocusOut(relatedTarget: unknown): void {
+      for (const fn of [...this.focusOutListeners]) fn({ relatedTarget } as FocusEvent);
+    }
+
+    dispatchOutroStart(): void {
+      for (const fn of [...this.outroStartListeners]) fn();
     }
 
     dispatchKeyDown(event: Partial<KeyboardEvent>): { prevented: boolean } {
@@ -890,6 +916,251 @@ describe("popover dialog focus management", () => {
       expect(doc.activeElement).toBe(innerBtn);
       expect(trigger.focusCalls).toBe(0);
     }
+  });
+
+  it("does not restore focus or consume the latch when onDismiss returns false", () => {
+    const { doc, win, flushRaf } = setupDom();
+    const trigger = new FakeElement(doc);
+    doc.activeElement = trigger;
+
+    const innerBtn = new FakeElement(doc);
+    const dialog = new FakeElement(doc, { role: "dialog" }, [innerBtn]);
+    let busy = true;
+    const handle = popover(dialog as unknown as HTMLElement, {
+      anchor: { kind: "element", element: trigger as unknown as HTMLElement },
+      dismiss: { escape: "capture" },
+      onDismiss: () => {
+        if (busy) return false;
+      },
+    });
+    flushRaf();
+    expect(doc.activeElement).toBe(innerBtn);
+
+    // First Escape while busy is refused: focus stays inside dialog and latch is not consumed.
+    win.dispatch("keydown", { key: "Escape", preventDefault() {}, stopPropagation() {} }, true);
+    expect(doc.activeElement).toBe(innerBtn);
+    expect(trigger.focusCalls).toBe(0);
+
+    // Second Escape once no longer busy is accepted and restores focus to trigger.
+    busy = false;
+    win.dispatch("keydown", { key: "Escape", preventDefault() {}, stopPropagation() {} }, true);
+    expect(doc.activeElement).toBe(trigger);
+    expect(trigger.focusCalls).toBe(1);
+    handle.destroy();
+  });
+
+  it("ignores focus.initial targets outside the popover or disabled and falls back to the first focusable descendant", () => {
+    const { doc, flushRaf } = setupDom();
+    const outside = new FakeElement(doc);
+    const disabledChild = new FakeElement(doc);
+    disabledChild.disabled = true;
+    const enabledChild = new FakeElement(doc);
+    const dialog = new FakeElement(doc, { role: "dialog" }, [disabledChild, enabledChild]);
+
+    // 1. focus.initial returns an element outside the popover.
+    const h1 = popover(dialog as unknown as HTMLElement, {
+      focus: { initial: () => outside as unknown as HTMLElement },
+    });
+    flushRaf();
+    expect(doc.activeElement).toBe(enabledChild);
+    expect(outside.focusCalls).toBe(0);
+    h1.destroy();
+
+    // 2. focus.initial returns a disabled descendant.
+    doc.activeElement = null;
+    const h2 = popover(dialog as unknown as HTMLElement, {
+      focus: { initial: () => disabledChild as unknown as HTMLElement },
+    });
+    flushRaf();
+    expect(doc.activeElement).toBe(enabledChild);
+    expect(disabledChild.focusCalls).toBe(0);
+    h2.destroy();
+  });
+
+  it("repositions the popover on scroll and resize when typing suppresses dismissal", () => {
+    const { doc, win, flushRaf } = setupDom();
+    let triggerTop = 40;
+    const trigger = new FakeElement(doc);
+    trigger.getBoundingClientRect = () =>
+      ({ left: 40, top: triggerTop, right: 120, bottom: triggerTop + 24 }) as DOMRect;
+    const input = new FakeElement(doc);
+    input.tagName = "INPUT";
+    const dialog = new FakeElement(doc, { role: "dialog" }, [input]);
+    const onDismiss = vi.fn();
+
+    const handle = popover(dialog as unknown as HTMLElement, {
+      anchor: { kind: "element", element: trigger as unknown as HTMLElement, gap: 6 },
+      dismiss: { scroll: true, resize: true },
+      onDismiss,
+    });
+    flushRaf();
+    expect(doc.activeElement).toBe(input);
+    expect(dialog.style.top).toBe("70px");
+
+    // Anchor moves during scroll while typing: stays open and repositions.
+    triggerTop = 120;
+    win.dispatch("scroll", { target: new FakeElement(doc) }, true);
+    flushRaf();
+    expect(onDismiss).not.toHaveBeenCalled();
+    expect(dialog.style.top).toBe("150px");
+
+    // Anchor moves during resize while typing: stays open and repositions.
+    triggerTop = 180;
+    win.dispatch("resize", {});
+    flushRaf();
+    expect(onDismiss).not.toHaveBeenCalled();
+    expect(dialog.style.top).toBe("210px");
+    handle.destroy();
+  });
+
+  it("respects focus.restoreOnDestroy: false for navigation closes while keeping Escape restoration", () => {
+    const { doc, win, flushRaf } = setupDom();
+    const trigger = new FakeElement(doc);
+    doc.activeElement = trigger;
+
+    const navBtn = new FakeElement(doc);
+    const d1 = new FakeElement(doc, { role: "dialog" }, [navBtn]);
+    const h1 = popover(d1 as unknown as HTMLElement, {
+      anchor: { kind: "element", element: trigger as unknown as HTMLElement },
+      focus: { restoreOnDestroy: false },
+    });
+    flushRaf();
+    expect(doc.activeElement).toBe(navBtn);
+    h1.destroy();
+    expect(trigger.focusCalls).toBe(0);
+
+    // Escape still restores focus even when restoreOnDestroy is false.
+    const d2 = new FakeElement(doc, { role: "dialog" }, [navBtn]);
+    const h2 = popover(d2 as unknown as HTMLElement, {
+      anchor: { kind: "element", element: trigger as unknown as HTMLElement },
+      focus: { restoreOnDestroy: false },
+      dismiss: { escape: "capture" },
+      onDismiss: () => {},
+    });
+    flushRaf();
+    win.dispatch("keydown", { key: "Escape", preventDefault() {}, stopPropagation() {} }, true);
+    expect(doc.activeElement).toBe(trigger);
+    expect(trigger.focusCalls).toBe(1);
+    h2.destroy();
+  });
+
+  it("skips disabled restore targets and falls back to the next enabled candidate", () => {
+    const { doc, win, flushRaf } = setupDom();
+    const opener = new FakeElement(doc);
+    const disabledTrigger = new FakeElement(doc);
+    disabledTrigger.disabled = true;
+    doc.activeElement = opener;
+
+    const innerBtn = new FakeElement(doc);
+    const dialog = new FakeElement(doc, { role: "dialog" }, [innerBtn]);
+    const handle = popover(dialog as unknown as HTMLElement, {
+      anchor: { kind: "element", element: disabledTrigger as unknown as HTMLElement },
+      dismiss: { escape: "capture" },
+      onDismiss: () => {},
+    });
+    flushRaf();
+    win.dispatch("keydown", { key: "Escape", preventDefault() {}, stopPropagation() {} }, true);
+    expect(disabledTrigger.focusCalls).toBe(0);
+    expect(doc.activeElement).toBe(opener);
+    handle.destroy();
+  });
+
+  it("cancels pending initial focus when Escape dismisses before the first animation frame", () => {
+    const { doc, win, flushRaf } = setupDom();
+    const trigger = new FakeElement(doc);
+    doc.activeElement = trigger;
+
+    const innerBtn = new FakeElement(doc);
+    const dialog = new FakeElement(doc, { role: "dialog" }, [innerBtn]);
+    const handle = popover(dialog as unknown as HTMLElement, {
+      anchor: { kind: "element", element: trigger as unknown as HTMLElement },
+      dismiss: { escape: "capture" },
+      onDismiss: () => {},
+    });
+
+    // Escape fires BEFORE flushRaf runs initial focus.
+    win.dispatch("keydown", { key: "Escape", preventDefault() {}, stopPropagation() {} }, true);
+    expect(doc.activeElement).toBe(trigger);
+
+    // Flushing rAF during the outro must NOT steal focus back into the closing dialog.
+    flushRaf();
+    expect(innerBtn.focusCalls).toBe(0);
+    expect(doc.activeElement).toBe(trigger);
+    handle.destroy();
+  });
+
+  it("ignores Escape during outro and resets focus state when reopened mid-outro", async () => {
+    const { doc, win, flushRaf } = setupDom();
+    const trigger = new FakeElement(doc);
+    doc.activeElement = trigger;
+
+    const innerBtn = new FakeElement(doc);
+    const dialog = new FakeElement(doc, { role: "dialog" }, [innerBtn]);
+    const onDismiss = vi.fn();
+    const opts = {
+      anchor: { kind: "element" as const, element: trigger as unknown as HTMLElement },
+      dismiss: { escape: "capture" as const },
+      onDismiss,
+    };
+    const handle = popover(dialog as unknown as HTMLElement, opts);
+    flushRaf();
+    expect(doc.activeElement).toBe(innerBtn);
+
+    // First Escape dismisses and restores focus to trigger; Svelte starts outro.
+    let stopped = false;
+    win.dispatch(
+      "keydown",
+      { key: "Escape", preventDefault() {}, stopPropagation() { stopped = true; } },
+      true,
+    );
+    dialog.dispatchOutroStart();
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+    expect(stopped).toBe(true);
+    expect(doc.activeElement).toBe(trigger);
+
+    // Second Escape while still exiting (outroing) must NOT be intercepted.
+    stopped = false;
+    win.dispatch(
+      "keydown",
+      { key: "Escape", preventDefault() {}, stopPropagation() { stopped = true; } },
+      true,
+    );
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+    expect(stopped).toBe(false);
+
+    // Allow microtask to mark awaitingReopen, then simulate Svelte cancelling outro via update().
+    await Promise.resolve();
+    handle.update(opts);
+    flushRaf();
+    expect(doc.activeElement).toBe(innerBtn);
+
+    // Subsequent Escape on the reopened popover restores focus again.
+    win.dispatch("keydown", { key: "Escape", preventDefault() {}, stopPropagation() {} }, true);
+    expect(onDismiss).toHaveBeenCalledTimes(2);
+    expect(doc.activeElement).toBe(trigger);
+    handle.destroy();
+  });
+
+  it("restores focus on destroy even when portal.destroy() detaches the dialog before popover.destroy()", () => {
+    const { doc, flushRaf } = setupDom();
+    const trigger = new FakeElement(doc);
+    doc.activeElement = trigger;
+
+    const closeBtn = new FakeElement(doc);
+    const dialog = new FakeElement(doc, { role: "dialog" }, [closeBtn]);
+    const handle = popover(dialog as unknown as HTMLElement, {
+      anchor: { kind: "element", element: trigger as unknown as HTMLElement },
+    });
+    flushRaf();
+    dialog.dispatchFocusIn();
+    expect(doc.activeElement).toBe(closeBtn);
+
+    // Simulate `portal.destroy()` running first: removes node and blurs activeElement to body.
+    dialog.isConnected = false;
+    doc.activeElement = null;
+
+    handle.destroy();
+    expect(doc.activeElement).toBe(trigger);
   });
 });
 

@@ -704,16 +704,16 @@
 </script>
 
 <!--
-  The repository popover is portaled to the body to escape `.sheet-body`'s
-  scroller, so it is NOT inside `sheet` — and a guard that only asked
-  `sheet.contains` would leave Cmd+S and Cmd+Shift+C dead for a reader whose
-  focus is in the picker. `owns()` is the sheet's real boundary: its own
-  subtree, plus the overlays it opened.
+  The repository and due-date popovers are portaled to the body to escape
+  `.sheet-body`'s scroller, so they are NOT inside `sheet` — and a guard that
+  only asked `sheet.contains` would leave Cmd+S and Cmd+Shift+C dead for a
+  reader whose focus is in either picker. `owns()` is the sheet's real
+  boundary: its own subtree, plus the overlays it opened.
 -->
 <svelte:window onkeydown={(e) => {
     const owns = (node: Node) =>
       Boolean(sheet?.contains(node)) ||
-      (node instanceof Element && Boolean(node.closest("[data-task-repo-popup]")));
+      (node instanceof Element && Boolean(node.closest("[data-task-repo-popup], [data-task-due-popup]")));
     if (!active || !(e.target instanceof Node) || !owns(e.target)) return;
     if (e.key === "Escape") {
       e.preventDefault();

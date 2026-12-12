@@ -79,7 +79,7 @@
       resize: true,
     },
     onDismiss: () => {
-      if (isBusy) return;
+      if (isBusy) return false;
       close();
     },
   });

@@ -140,7 +140,8 @@ export interface PopoverFocusOptions {
   /**
    * Preferred initial-focus target when the popover mounts. Consulted before
    * falling back to the first focusable descendant and finally `node` itself
-   * (with `tabindex="-1"`). Ignored if focus is already inside `node`.
+   * (with `tabindex="-1"`). Ignored if focus is already inside `node` or if
+   * the returned element is outside `node`, disabled, or cannot accept focus.
    */
   initial?: () => HTMLElement | null | undefined;
   /**
@@ -155,6 +156,13 @@ export interface PopoverFocusOptions {
    * `document.activeElement` recorded on mount.
    */
   restoreTo?: HTMLElement | null;
+  /**
+   * Whether `destroy()` restores focus when the dialog owned focus on close
+   * (for example, an internal Close button). Defaults to `true` when focus
+   * management is enabled; set to `false` for popovers whose internal action
+   * navigates elsewhere while keeping Escape focus restoration active.
+   */
+  restoreOnDestroy?: boolean;
 }
 
 export interface PopoverOptions {
@@ -176,7 +184,13 @@ export interface PopoverOptions {
   dismiss?: PopoverDismissOptions;
   /** Dialog focus entry, Tab containment, and trigger focus restoration. */
   focus?: PopoverFocusOptions;
-  onDismiss?: (reason: DismissReason) => void;
+  /**
+   * Called when a dismissal trigger fires. Return `false` to refuse the
+   * dismissal (for example, while an async confirmation is in flight); when
+   * refused, the popover stays open and focus restoration is not triggered or
+   * consumed.
+   */
+  onDismiss?: (reason: DismissReason) => unknown;
   /**
    * Re-measure and re-place when this value changes. Position already
    * follows the anchor; this is for content that changes the panel's *size*
@@ -202,6 +216,17 @@ function isFocusableElement(value: unknown): value is HTMLElement {
   return isNodeLike(value) && typeof (value as { focus?: unknown }).focus === "function";
 }
 
+function isElementEnabled(element: HTMLElement): boolean {
+  if ((element as { disabled?: boolean }).disabled === true) return false;
+  if (typeof element.hasAttribute === "function") {
+    if (element.hasAttribute("disabled") || element.hasAttribute("hidden")) return false;
+  }
+  if (typeof element.getAttribute === "function" && element.getAttribute("aria-disabled") === "true") {
+    return false;
+  }
+  return true;
+}
+
 function getActiveElement(): unknown {
   return typeof document === "undefined" ? null : (document.activeElement as unknown);
 }
@@ -215,13 +240,13 @@ type Registration = [type: string, handler: EventListener, capture: boolean];
  * Deferred because the popover node is still in the document while the
  * handler runs; focusing synchronously can land on a node that is about to
  * be removed, which drops focus to `<body>`. Re-checked on the way in *and*
- * again when the timer fires: a background refresh can delete the row whose
- * kebab opened the menu in between.
+ * again when the timer fires: a background refresh can delete or disable the
+ * control that opened the menu in between.
  */
 export function restoreFocusTo(element: HTMLElement | null | undefined): void {
-  if (typeof window === "undefined" || !element?.isConnected) return;
+  if (typeof window === "undefined" || !element?.isConnected || !isElementEnabled(element)) return;
   window.setTimeout(() => {
-    if (element.isConnected) element.focus();
+    if (element.isConnected && isElementEnabled(element)) element.focus();
   }, 0);
 }
 
@@ -242,8 +267,13 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
   let config = options;
   const active = new Map<ListenerKind, () => void>();
   let destroyed = false;
+  let inOutro = false;
+  let dismissedForFocus = false;
+  let awaitingReopen = false;
   let restored = false;
   let suppressRestoreOnDestroy = false;
+  let focusRafId = 0;
+  let focusGeneration = 0;
 
   const isFocusEnabled = (): boolean => {
     if (config.focus?.enabled !== undefined) return config.focus.enabled;
@@ -255,15 +285,34 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
   const isNodeOrDescendant = (target: unknown): boolean =>
     isNodeLike(target) && (target === node || node.contains(target));
 
+  let ownsFocus = isNodeOrDescendant(getActiveElement());
+
   // Recorded on mount before initial focus moves, as the last-resort opener
   // when neither `focus.restoreTo` nor an element anchor is provided.
   const activeOnMount = getActiveElement();
   const opener: HTMLElement | null = isFocusableElement(activeOnMount) ? activeOnMount : null;
 
-  const resolveRestoreTarget = (): HTMLElement | null =>
-    config.focus?.restoreTo ??
-    (config.anchor?.kind === "element" ? config.anchor.element : null) ??
-    opener;
+  const resolveRestoreTarget = (): HTMLElement | null => {
+    const candidates = [
+      config.focus?.restoreTo,
+      config.anchor?.kind === "element" ? config.anchor.element : null,
+      opener,
+    ];
+    for (const candidate of candidates) {
+      if (candidate && candidate.isConnected !== false && isElementEnabled(candidate)) {
+        return candidate;
+      }
+    }
+    return null;
+  };
+
+  const cancelInitialFocus = () => {
+    focusGeneration += 1;
+    if (focusRafId && typeof window.cancelAnimationFrame === "function") {
+      window.cancelAnimationFrame(focusRafId);
+      focusRafId = 0;
+    }
+  };
 
   const restoreFocus = () => {
     if (restored) return;
@@ -272,18 +321,27 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
   };
 
   const fire = (reason: DismissReason) => {
+    if (inOutro) return;
+    const result = config.onDismiss?.(reason);
+    if (result === false) return;
+    dismissedForFocus = true;
+    awaitingReopen = false;
+    cancelInitialFocus();
     if (reason === "escape") {
       suppressRestoreOnDestroy = false;
+      if (isFocusEnabled()) restoreFocus();
     } else {
       // Outside pointer/contextmenu/scroll/resize dismissals must not pull
       // focus back to the trigger even if `document.activeElement` is still
       // inside `node` when capture-phase `pointerdown` fires.
       suppressRestoreOnDestroy = true;
     }
-    config.onDismiss?.(reason);
-    if (reason === "escape" && isFocusEnabled()) {
-      restoreFocus();
-    }
+    // Mark `awaitingReopen` after the current reactive flush settles so a
+    // synchronous `update()` triggered by `onDismiss` does not look like a
+    // reopen, while reopening during an `out:popoverExit` outro resets focus.
+    queueMicrotask(() => {
+      if (!destroyed && (dismissedForFocus || inOutro)) awaitingReopen = true;
+    });
   };
 
   /**
@@ -313,10 +371,12 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
   };
 
   const onPointer = (event: Event) => {
+    if (inOutro) return;
     if (!isInside(event.target)) fire("pointer");
   };
 
   const onContext = (event: Event) => {
+    if (inOutro) return;
     if (!isInside(event.target)) fire("contextmenu");
   };
 
@@ -327,17 +387,29 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
    * the page-behind as inside and never dismiss.
    */
   const onScroll = (event: Event) => {
+    if (inOutro) return;
     if (isNodeLike(event.target) && node.contains(event.target)) return;
-    if (isTyping()) return;
+    if (isTyping()) {
+      // Keep the fixed popup anchored to its trigger while typing skips dismiss.
+      if (typeof window.requestAnimationFrame === "function") schedulePlace();
+      else place();
+      return;
+    }
     fire("scroll");
   };
 
   const onResize = () => {
-    if (isTyping()) return;
+    if (inOutro) return;
+    if (isTyping()) {
+      if (typeof window.requestAnimationFrame === "function") schedulePlace();
+      else place();
+      return;
+    }
     fire("resize");
   };
 
   const onKey = (event: KeyboardEvent) => {
+    if (inOutro) return;
     if (event.key !== "Escape") return;
     event.preventDefault();
     if (config.dismiss?.escape === "capture") event.stopPropagation();
@@ -446,38 +518,87 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
     cycleFocus(node, !event.shiftKey);
   };
 
-  let focusKeyAttached = false;
-  const syncFocusListener = () => {
-    const want = isTrapEnabled() && typeof node.addEventListener === "function";
-    if (want === focusKeyAttached) return;
-    if (want) {
-      node.addEventListener("keydown", onFocusKeyDown);
-      focusKeyAttached = true;
-    } else if (typeof node.removeEventListener === "function") {
-      node.removeEventListener("keydown", onFocusKeyDown);
-      focusKeyAttached = false;
+  const onFocusIn = () => {
+    ownsFocus = true;
+  };
+
+  const onFocusOut = (event: FocusEvent) => {
+    if (isNodeLike(event.relatedTarget) && !isNodeOrDescendant(event.relatedTarget)) {
+      ownsFocus = false;
     }
   };
 
+  let focusKeyAttached = false;
+  let focusTrackAttached = false;
+  const syncFocusListener = () => {
+    const canListen = typeof node.addEventListener === "function";
+    const wantTrap = isTrapEnabled() && canListen;
+    if (wantTrap !== focusKeyAttached) {
+      if (wantTrap) {
+        node.addEventListener("keydown", onFocusKeyDown);
+        focusKeyAttached = true;
+      } else if (typeof node.removeEventListener === "function") {
+        node.removeEventListener("keydown", onFocusKeyDown);
+        focusKeyAttached = false;
+      }
+    }
+    const wantTrack = isFocusEnabled() && canListen;
+    if (wantTrack !== focusTrackAttached) {
+      if (wantTrack) {
+        node.addEventListener("focusin", onFocusIn);
+        node.addEventListener("focusout", onFocusOut as EventListener);
+        focusTrackAttached = true;
+      } else if (typeof node.removeEventListener === "function") {
+        node.removeEventListener("focusin", onFocusIn);
+        node.removeEventListener("focusout", onFocusOut as EventListener);
+        focusTrackAttached = false;
+      }
+    }
+  };
+
+  const onOutroStart = () => {
+    inOutro = true;
+    cancelInitialFocus();
+  };
+
+  if (typeof node.addEventListener === "function") {
+    node.addEventListener("outrostart", onOutroStart);
+  }
+
   const placeInitialFocus = () => {
-    if (destroyed || !isFocusEnabled()) return;
+    if (destroyed || dismissedForFocus || inOutro || !isFocusEnabled()) return;
     // Compliant callers that already moved focus inside the dialog (for example
     // via `tick().then(() => customEl?.focus())`) keep their chosen target.
-    if (isNodeOrDescendant(getActiveElement())) return;
+    if (isNodeOrDescendant(getActiveElement())) {
+      ownsFocus = true;
+      return;
+    }
 
     const preferred = config.focus?.initial?.();
-    if (isFocusableElement(preferred) && preferred.isConnected !== false) {
+    if (
+      isFocusableElement(preferred) &&
+      preferred.isConnected !== false &&
+      isNodeOrDescendant(preferred) &&
+      isElementEnabled(preferred)
+    ) {
       preferred.focus();
-      return;
+      const after = getActiveElement();
+      if (!after || after === preferred || isNodeOrDescendant(after)) {
+        ownsFocus = true;
+        return;
+      }
     }
 
     if (typeof node.querySelectorAll === "function") {
       const focusables = enumerateFocusables(node);
       for (const candidate of focusables) {
-        if (!isFocusableElement(candidate)) continue;
+        if (!isFocusableElement(candidate) || !isElementEnabled(candidate)) continue;
         candidate.focus();
         const after = getActiveElement();
-        if (!after || after === candidate || isNodeOrDescendant(after)) return;
+        if (!after || after === candidate || isNodeOrDescendant(after)) {
+          ownsFocus = true;
+          return;
+        }
       }
     }
 
@@ -493,26 +614,34 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
     }
     if (isFocusableElement(node)) {
       node.focus();
+      ownsFocus = true;
+    }
+  };
+
+  // Schedule initial focus after Svelte renders inner controls and after any
+  // caller `tick().then(...)` microtasks run.
+  const scheduleInitialFocus = () => {
+    cancelInitialFocus();
+    if (destroyed || dismissedForFocus || inOutro || !isFocusEnabled()) return;
+    const gen = focusGeneration;
+    if (typeof window.requestAnimationFrame === "function") {
+      focusRafId = window.requestAnimationFrame(() => {
+        focusRafId = 0;
+        if (gen !== focusGeneration) return;
+        placeInitialFocus();
+      });
+    } else {
+      queueMicrotask(() => {
+        if (gen !== focusGeneration) return;
+        placeInitialFocus();
+      });
     }
   };
 
   syncListeners();
   syncFocusListener();
   place();
-
-  // Schedule initial focus after Svelte renders inner controls and after any
-  // caller `tick().then(...)` microtasks run.
-  let focusRafId = 0;
-  if (isFocusEnabled()) {
-    if (typeof window.requestAnimationFrame === "function") {
-      focusRafId = window.requestAnimationFrame(() => {
-        focusRafId = 0;
-        placeInitialFocus();
-      });
-    } else {
-      queueMicrotask(placeInitialFocus);
-    }
-  }
+  if (isFocusEnabled()) scheduleInitialFocus();
 
   // Svelte 5 calls action `update()` before inner conditional blocks settle layout,
   // and live-updating popovers can also change box size between ticks. Observe
@@ -544,6 +673,15 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
   return {
     update(next: PopoverOptions) {
       config = next;
+      if (awaitingReopen || inOutro) {
+        inOutro = false;
+        dismissedForFocus = false;
+        awaitingReopen = false;
+        restored = false;
+        suppressRestoreOnDestroy = false;
+        ownsFocus = isNodeOrDescendant(getActiveElement());
+        if (isFocusEnabled()) scheduleInitialFocus();
+      }
       syncListeners();
       syncFocusListener();
       place();
@@ -551,9 +689,9 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
     },
     destroy() {
       destroyed = true;
-      if (focusRafId && typeof window.cancelAnimationFrame === "function") {
-        window.cancelAnimationFrame(focusRafId);
-        focusRafId = 0;
+      cancelInitialFocus();
+      if (typeof node.removeEventListener === "function") {
+        node.removeEventListener("outrostart", onOutroStart);
       }
       if (rafId && typeof window.cancelAnimationFrame === "function") {
         window.cancelAnimationFrame(rafId);
@@ -563,7 +701,18 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
         node.removeEventListener("keydown", onFocusKeyDown);
         focusKeyAttached = false;
       }
-      if (isFocusEnabled() && !restored && !suppressRestoreOnDestroy && isNodeOrDescendant(getActiveElement())) {
+      if (focusTrackAttached && typeof node.removeEventListener === "function") {
+        node.removeEventListener("focusin", onFocusIn);
+        node.removeEventListener("focusout", onFocusOut as EventListener);
+        focusTrackAttached = false;
+      }
+      const restoreOnDestroy = config.focus?.restoreOnDestroy ?? true;
+      const activeEl = getActiveElement();
+      const docBody = typeof document === "undefined" ? null : document.body;
+      const focusWasInside =
+        isNodeOrDescendant(activeEl) ||
+        (ownsFocus && (!isNodeLike(activeEl) || activeEl === docBody || node.isConnected === false));
+      if (isFocusEnabled() && restoreOnDestroy && !restored && !suppressRestoreOnDestroy && focusWasInside) {
         restoreFocus();
       }
       resizeObserver?.disconnect();

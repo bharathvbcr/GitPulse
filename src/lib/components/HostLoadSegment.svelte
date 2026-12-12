@@ -100,6 +100,9 @@
       escape: "capture" as const,
       resize: true,
     },
+    focus: {
+      restoreOnDestroy: false,
+    },
     onDismiss: (reason: string) => closePanel(reason === "escape"),
     revision: panelModel
       ? `${panelModel.cpu.available}:${panelModel.cpu.series.some((v) => v !== null)}:${panelModel.gpu.available}:${panelModel.gpu.series.some((v) => v !== null)}:${panelModel.memory.available}:${panelModel.memory.segments.length}:${panelModel.memory.series.some((v) => v !== null)}:${panelModel.thermal.available}:${panelModel.thermal.series.some((v) => v !== null)}:${panelModel.storage.available}:${panelModel.storage.stats.length}:${panelModel.topologyLabel ?? ""}`
