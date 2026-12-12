@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { HostOS } from "../platform";
 import {
+  AGENT_OP_HOOKS_COPY,
   bundleInstallTip,
   repositoryAccessGuidance,
   closedAppSchedulingReason,
@@ -376,5 +377,11 @@ describe("cross-platform capability copy", () => {
     expect(nonMacPermissionsSummary("windows", false)).toContain("in-app inbox");
     expect(nonMacPermissionsSummary("windows", true)).toContain("native desktop notifications");
     expect(nonMacPermissionsSummary("linux", false)).toContain("in-app inbox");
+  });
+
+  it("centralizes macOS-only agent op-hook copy in platformCopy", () => {
+    expect(AGENT_OP_HOOKS_COPY.unavailableBadge).toBe("Hook capture: macOS-only");
+    expect(AGENT_OP_HOOKS_COPY.unavailableTitle).toContain("macOS-only");
+    expect(AGENT_OP_HOOKS_COPY.unavailableEmptyHint).toContain("refs/gitpulse/ops");
   });
 });

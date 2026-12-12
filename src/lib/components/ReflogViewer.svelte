@@ -31,6 +31,7 @@
   import SettingSegment from "./SettingSegment.svelte";
   import Skeleton from "./Skeleton.svelte";
   import { LAYERS } from "../ui/layers";
+  import { AGENT_OP_HOOKS_COPY } from "../ui/platformCopy";
   import { describeFailure } from "../ui/copy/describeFailure";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { formatDate, plural, shortHash } from "../format";
@@ -339,9 +340,9 @@
         data-tone="neutral"
         data-kind="label"
         data-testid="reflog-op-hooks-badge"
-        title="Automatic pre-write agent op-hook capture is currently macOS-only. Existing snapshots remain readable here."
+        title={AGENT_OP_HOOKS_COPY.unavailableTitle}
       >
-        Hook capture: macOS-only
+        {AGENT_OP_HOOKS_COPY.unavailableBadge}
       </span>
     {/if}
     <button type="button" onclick={() => (mode === "ops" ? void loadOps() : void load())} class="gp-btn" data-size="sm">Refresh</button>
@@ -502,7 +503,7 @@
           title="No agent op snapshots"
           hint={$hostPlatform.agent_op_hooks
             ? "Gated agent Git writes will record restorable ref snapshots under refs/gitpulse/ops."
-            : "Automatic pre-write agent op-hook capture is currently macOS-only. Any existing refs/gitpulse/ops snapshots in this repository will still appear here."}
+            : AGENT_OP_HOOKS_COPY.unavailableEmptyHint}
         />
       {:else if shownOps.length === 0}
         <EmptyState

@@ -511,3 +511,12 @@ export function nonMacPermissionsSummary(
   }
   return `Live per-pane privacy probes apply to macOS. On ${osDisplayName(os)}, Waylode uses standard account file permissions and delivers alerts in the in-app inbox (native OS desktop notifications are not yet enabled on ${osDisplayName(os)}).`;
 }
+
+/** Fixed Agent ops hook-capture sentences that name macOS. */
+export const AGENT_OP_HOOKS_COPY = {
+  unavailableBadge: "Hook capture: macOS-only",
+  unavailableTitle:
+    "Automatic pre-write agent op-hook capture is currently macOS-only. Existing snapshots remain readable here.",
+  unavailableEmptyHint:
+    "Automatic pre-write agent op-hook capture is currently macOS-only. Any existing refs/gitpulse/ops snapshots in this repository will still appear here.",
+} as const;
