@@ -259,7 +259,7 @@ function expectedPushJobNames(yamlText: string): string[] {
 describe("ci shards contract", () => {
   const ci = read(".github/workflows/ci.yml");
   const coverage = read(".github/workflows/coverage.yml");
-  const nextest = read("src-tauri/.config/nextest.toml");
+  const nextest = read(".config/nextest.toml");
 
   it("spells the shard count the same way everywhere across Linux, Windows, and macOS", () => {
     expect(shardProblems(ci, nextest)).toEqual([]);

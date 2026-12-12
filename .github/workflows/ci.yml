@@ -346,7 +346,7 @@ jobs:
         run: cargo clippy --manifest-path src-tauri/crates/waylode-vt/Cargo.toml --locked --all-targets -- -D warnings
 
   # All three OSes run the Rust suite as serial `cargo nextest` shards
-  # (`--partition hash:M/N`, `--profile ci` in src-tauri/.config/nextest.toml):
+  # (`--partition hash:M/N`, `--profile ci` in .config/nextest.toml):
   # macOS timed out at 120 minutes unsharded (run 43351016929), Windows hit the
   # 120-minute cancellation limit unsharded (run 44455349617), and Linux took
   # 63 minutes unsharded. Linux and macOS run 3 shards (macOS is bounded by its

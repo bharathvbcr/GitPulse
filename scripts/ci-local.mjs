@@ -274,7 +274,7 @@ export const GATES = [
     // --no-fail-fast and --locked mirror ci.yml. Without --no-fail-fast the
     // run stops at the first failure and everything after it goes unrun, which
     // is the same masking this runner exists to remove, one level down.
-    // Concurrency is src-tauri/.config/nextest.toml's: four test processes.
+    // Concurrency is .config/nextest.toml's: four test processes.
     args: [
       "llvm-cov",
       "nextest",
