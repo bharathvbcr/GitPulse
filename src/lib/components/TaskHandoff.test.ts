@@ -34,6 +34,17 @@ describe("the agent handoff has one implementation", () => {
     expect(form).toMatch(/await admitAnyway\(\);\s*\} catch \(cause\) \{\s*error = explainError\(cause\);\s*return;/);
   });
 
+  it("answers a queued launch with inline FIFO queue position, Cancel launch, and Admit anyway without blocking sheet close", () => {
+    expect(form).toContain("HOST_PRESSURE_QUEUED");
+    expect(form).toContain("registerQueuedTaskHandoff");
+    expect(form).toContain('data-testid="handoff-queued-notice"');
+    expect(form).toContain("Queued for admission");
+    expect(form).toContain("You can close this sheet.");
+    expect(form).toContain(">Cancel launch</button>");
+    expect(form).toContain("admitQueuedLaunch");
+    expect(form).toContain("cancelQueuedLaunch");
+  });
+
   it("leaves the launch to the form, so neither host can grow a second one", () => {
     // The board sheet and the editor panel are chrome around one form. If
     // either started calling `prepareTaskRun` itself, the checkout resolution,

@@ -4874,12 +4874,117 @@ pub(crate) fn spawn_at_with_isolation(
     validate_pty_options(program.as_deref(), args.as_deref(), env.as_ref())?;
     let (repo, start) = place.resolve()?;
     // An agent CLI or any orchestrated child is a launch the load governor may
-    // refuse under severe memory pressure; the user's own interactive shell
-    // (no program and not orchestrated) is never gated.
+    // refuse or queue under severe memory pressure; the user's own interactive
+    // shell (no program and not orchestrated) is never gated.
     if program.as_deref().is_some_and(|p| !p.trim().is_empty()) || orchestrated.is_some() {
-        crate::sysload::admit(crate::sysload::Site::PtySpawn, &repo.to_string_lossy())
-            .map_err(|refused| refused.message())?;
+        let repo_str = repo.to_string_lossy();
+        if let Err(refused) = crate::sysload::admit(crate::sysload::Site::PtySpawn, &repo_str) {
+            let policy = crate::tool_config::host_load_launch_policy();
+            if refused.can_queue(policy) {
+                let label = orchestrated
+                    .as_ref()
+                    .and_then(|meta| meta.title.as_deref())
+                    .or_else(|| program.as_deref())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("Terminal launch");
+                let (ticket, rx) = crate::sysload::enqueue_launch_with_waiter(
+                    crate::sysload::Site::PtySpawn,
+                    &repo_str,
+                    label,
+                    None,
+                    true,
+                )
+                .map_err(CommandError::from)?;
+                if let Some(rx) = rx {
+                    let sessions = state.clone();
+                    let ticket_id = ticket.ticket_id.clone();
+                    let spawn_result = std::thread::Builder::new()
+                        .name(format!("waylode-pty-queue-{ticket_id}"))
+                        .spawn(move || {
+                            if matches!(rx.recv(), Ok(crate::sysload::LaunchRelease::Admitted)) {
+                                if let Err(err) = spawn_at_with_isolation_admitted(
+                                    &sessions,
+                                    place,
+                                    rows,
+                                    cols,
+                                    program,
+                                    args,
+                                    env,
+                                    output,
+                                    events,
+                                    observer,
+                                    orchestrated,
+                                    hints,
+                                    isolation,
+                                    repo,
+                                    start,
+                                    token,
+                                    token_hash_hex,
+                                ) {
+                                    log::warn!(
+                                        target: "terminal",
+                                        "queued PTY launch {ticket_id} failed after admission: {err:?}"
+                                    );
+                                }
+                            }
+                        });
+                    if let Err(err) = spawn_result {
+                        let _ = crate::sysload::cancel_queued_launch(&ticket.ticket_id);
+                        return Err(CommandError::from(format!(
+                            "could not start launch queue waiter: {err}"
+                        )));
+                    }
+                }
+                let payload = serde_json::to_string(&ticket).unwrap_or_else(|_| refused.message());
+                return Err(CommandError::from(format!(
+                    "{}:{payload}",
+                    crate::sysload::QUEUED_CODE
+                )));
+            }
+            return Err(CommandError::from(refused.message()));
+        }
     }
+    spawn_at_with_isolation_admitted(
+        state,
+        place,
+        rows,
+        cols,
+        program,
+        args,
+        env,
+        output,
+        events,
+        observer,
+        orchestrated,
+        hints,
+        isolation,
+        repo,
+        start,
+        token,
+        token_hash_hex,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_at_with_isolation_admitted(
+    state: &TerminalSessions,
+    place: Place,
+    rows: u16,
+    cols: u16,
+    program: Option<String>,
+    args: Option<Vec<String>>,
+    env: Option<HashMap<String, String>>,
+    output: OutputSink,
+    events: Arc<dyn SessionEvents>,
+    observer: Option<Arc<dyn SessionObserver>>,
+    orchestrated: Option<orchestrate::ChildSpawnMeta>,
+    hints: session_ledger::SpawnHints,
+    isolation: Option<crate::isolation::policy::IsolationSpawnSpec>,
+    repo: std::path::PathBuf,
+    start: std::path::PathBuf,
+    token: String,
+    token_hash_hex: String,
+) -> Result<TerminalSpawned, CommandError> {
     let session_id = next_session_id();
     // The session's identity is minted here, once. Its launcher comes from the
     // caller (the hints, or the orchestrated child's own record), never from

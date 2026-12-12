@@ -396,6 +396,9 @@ pub struct SamplerOptions {
     /// `host_load.govern_launches`, read once per tick: whether severe
     /// pressure refuses agent launches.
     pub govern_launches: Box<dyn Fn() -> bool + Send>,
+    /// `host_load_launch_policy`, read once per tick: whether severe pressure
+    /// queues, refuses, or allows agent launches.
+    pub launch_policy: Box<dyn Fn() -> crate::tool_config::LaunchPolicy + Send>,
     /// `host_load_profile`, read once per tick: the tier the user asked for.
     pub profile_choice: Box<dyn Fn() -> ProfileChoice + Send>,
     /// Each input's mode and thresholds, read once per tick like
@@ -445,6 +448,7 @@ impl SamplerOptions {
             cadence: Duration::from_millis(CADENCE_MS),
             enabled: Box::new(|| true),
             govern_launches: Box::new(|| true),
+            launch_policy: Box::new(crate::tool_config::LaunchPolicy::default),
             profile_choice: Box::new(|| ProfileChoice::Auto),
             thresholds: Box::new(super::Thresholds::default),
             on_tick: None,
@@ -1061,15 +1065,18 @@ fn run(shared: &Shared, options: &SamplerOptions) {
             }
         };
 
-        let govern_launches = (options.govern_launches)();
+        let launch_policy = (options.launch_policy)();
+        let govern_launches = (options.govern_launches)() && launch_policy.governs();
         let thresholds = (options.thresholds)();
         let mut status = status;
         let mut relief_input = None;
+        let released_ticket;
         {
             let mut governor = shared
                 .governor
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            governor.set_launch_policy(launch_policy);
             let mut input = Input::from_report(
                 &status.sensor,
                 status.snapshot.as_ref(),
@@ -1081,10 +1088,11 @@ fn run(shared: &Shared, options: &SamplerOptions) {
             if relief.is_some() && writer.is_some() {
                 relief_input = Some(input.clone());
             }
+            let now = Instant::now();
             let observation = if new_sample(&mut last_sample, status.snapshot.as_ref()) {
-                governor.observe(Instant::now(), input)
+                governor.observe(now, input)
             } else {
-                governor.observe_repeat(Instant::now(), input)
+                governor.observe_repeat(now, input)
             };
             if observation.notice_raised {
                 log::warn!(
@@ -1094,12 +1102,25 @@ fn run(shared: &Shared, options: &SamplerOptions) {
                     observation.verdict.message
                 );
             }
-            status.governor = governor.report(Instant::now());
+            // Drain at most one queued launch ticket per stagger interval once
+            // admission opens (after EXIT_SAMPLES consecutive clear ticks or an
+            // active human override), and expire abandoned tickets (> 30 min).
+            released_ticket = governor.drain_launch_queue(now);
+            status.governor = governor.report(now);
             held_verdict = if enabled {
                 Reading::Value(PublishedVerdict::of(&status.governor.verdict))
             } else {
                 Reading::Unavailable(Why::NotYet)
             };
+        }
+        if let Some(ticket) = released_ticket {
+            log::info!(
+                target: "host_load",
+                "draining queued launch {} ({}) after pressure cleared",
+                ticket.ticket_id,
+                ticket.label
+            );
+            governor::notify_launch_admitted(ticket);
         }
 
         // The pressure relief: on the elected writer's tick, from the scan this
@@ -1148,7 +1169,8 @@ fn run(shared: &Shared, options: &SamplerOptions) {
         let governor_clear = status.governor.verdict.tier == super::governor::Tier::Clear
             && status.governor.verdict.admit
             && !status.governor.verdict.shed.background
-            && !status.governor.verdict.shed.reactive;
+            && !status.governor.verdict.shed.reactive
+            && status.governor.launch_queue.is_empty();
         last_governor_clear = governor_clear;
         let pulse = pulse_of(&status);
         *shared

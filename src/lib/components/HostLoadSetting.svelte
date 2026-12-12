@@ -14,12 +14,14 @@
   import {
     DEFAULT_HOST_LOAD_SETTINGS,
     DEFAULT_THRESHOLDS,
+    effectiveLaunchPolicy,
     hostLoadSettings,
     thresholdsAreDefault as defaultThresholds,
     loadHostLoadSettings,
     resourceProfile,
     updateHostLoadSettings,
     type HostLoadHookMode,
+    type LaunchPolicy,
     type LeaseMode,
     type HostLoadSettings,
     type SupervisorMode,
@@ -33,6 +35,12 @@
   // here never saves their thresholds back stale.
   const settings = $derived<HostLoadSettings>($hostLoadSettings ?? DEFAULT_HOST_LOAD_SETTINGS);
   const thresholdsAreDefault = $derived(defaultThresholds(settings.thresholds));
+  const LAUNCH_POLICIES: readonly { value: LaunchPolicy; label: string; title: string }[] = [
+    { value: "queue", label: "Queue", title: "Queue launches in FIFO order under load and start them automatically once pressure clears" },
+    { value: "refuse", label: "Refuse", title: "Refuse agent launches under severe load until pressure clears" },
+    { value: "off", label: "Off", title: "Never refuse or queue agent launches under load" },
+  ];
+  const launchPolicy = $derived(effectiveLaunchPolicy(settings));
   const HOOK_MODES: readonly { value: HostLoadHookMode; label: string; title: string }[] = [
     { value: "enforce", label: "Refuse", title: "Refuse a heavy command the host cannot take, with a reason" },
     { value: "advise", label: "Advise", title: "Tell the agent, never refuse" },
@@ -101,13 +109,20 @@
     disabled={busy || !readOk}
     onchange={(next) => void save({ enabled: next })}
   />
-  <SettingToggle
-    label="Refuse agent launches when the machine is overloaded"
-    description="On by default. When the kernel reports critical memory pressure, the memory compressor is thrashing, or an input below is set to refuse launches and reaches its limit, Waylode refuses to start an agent until it clears, and says which. You can always choose Admit anyway in Health. Off still slows Waylode's own background and refresh work under load, but never refuses a launch. Needs the measurement above."
-    checked={settings.govern_launches}
-    disabled={busy || !readOk || !settings.enabled}
-    onchange={(next) => void save({ govern_launches: next })}
-  />
+  <div class="space-y-1 pt-1" data-testid="host-load-launch-policy">
+    <p class="text-text">Launch policy: agent launches when the machine is overloaded</p>
+    <p class="text-textMuted text-micro leading-snug">
+      Queue: holds new agent launches in a bounded FIFO queue under severe load and starts them one at a time once pressure clears. Refuse (the default): refuses new launches until pressure clears, with Retry and Admit anyway. Off: still slows Waylode's own background and refresh work under load, but never refuses or queues a launch. Needs the measurement above.
+    </p>
+    <SettingSegment
+      ariaLabel="Launch policy when the machine is overloaded"
+      options={LAUNCH_POLICIES}
+      value={launchPolicy}
+      onselect={(next) => {
+        if (readOk && !busy && settings.enabled) void save({ launch_policy: next });
+      }}
+    />
+  </div>
   <div class="space-y-1 pt-1">
     <label class="text-textPrimary" for="gp-host-load-profile">Memory profile</label>
     <select

@@ -14,7 +14,7 @@
  *       presence no longer agrees.
  *
  * SCOPE: see CONTRACTS below for exactly what is checked — 178 contracts over
- * 460 structs, spanning both wire surfaces: command returns and event payloads.
+ * 461 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -302,7 +302,7 @@ export const CONTRACTS = Object.freeze([
   { label: "host-load-trace", rustPath: rust("sysload", "trace.rs"), tsPath: ts("stores", "hostLoadStore.ts"), structs: ["TraceRecord", "TracePeaks", "PreviousBoot"] },
   { label: "host-load-thresholds", rustPath: rust("sysload", "thresholds.rs"), tsPath: ts("stores", "hostLoadStore.ts"), structs: ["Rule", "ModeRule", "Thresholds", "DiskFill", "DiskGuard", "HorizonRule", "HeadroomRule"] },
   { label: "host-load-settings",rustPath: rust("tool_config.rs"), tsPath: ts("stores", "hostLoadStore.ts"), structs: ["HostLoadSettings", "HostLoadLeases", "HostLoadIdle"] },
-  { label: "host-load-governor", rustPath: rust("sysload", "governor.rs"), tsPath: ts("stores", "hostLoadStore.ts"), structs: ["GovernorVerdict", "GovernorReport", "GovernorPulse", "Shed"] },
+  { label: "host-load-governor", rustPath: rust("sysload", "governor.rs"), tsPath: ts("stores", "hostLoadStore.ts"), structs: ["GovernorVerdict", "GovernorReport", "GovernorPulse", "Shed", "QueuedLaunchTicket"] },
   // The resource profile the status carries, and the budgets the terminal's
   // GPU pool and the graph cache are sized from (`resourceBudgets.ts`).
   { label: "host-load-profile", rustPath: rust("sysload", "profile.rs"), tsPath: ts("stores", "hostLoadStore.ts"), structs: ["ResourceProfile"] },

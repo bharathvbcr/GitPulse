@@ -647,6 +647,51 @@ where
     }))
 }
 
+/// What the load governor does with new agent launches under `Tier::Severe`
+/// host pressure. Stored as its own top-level key, `host_load_launch_policy`,
+/// so an older build keeps it in `unknown` instead of discarding the strict
+/// `host_load` block.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchPolicy {
+    /// Place new agent launches into a bounded FIFO queue and drain them once
+    /// host pressure clears.
+    Queue,
+    /// Refuse new agent launches immediately until pressure clears or a person
+    /// confirms Admit anyway.
+    #[default]
+    Refuse,
+    /// Admit agent launches regardless of pressure (background/reactive shedding
+    /// still runs).
+    Off,
+}
+
+impl LaunchPolicy {
+    pub fn governs(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
+fn lenient_launch_policy<'de, D>(deserializer: D) -> Result<Option<LaunchPolicy>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    if raw.is_null() {
+        return Ok(None);
+    }
+    Ok(match serde_json::from_value::<LaunchPolicy>(raw) {
+        Ok(policy) => Some(policy),
+        Err(error) => {
+            log::warn!(
+                target: "tool_config",
+                "ignoring unreadable host_load_launch_policy, keeping govern_launches default: {error}"
+            );
+            None
+        }
+    })
+}
+
 /// What the `command-gate` hook does with a heavy command while the host is
 /// overloaded (`hooks::load_gate`). Stored as its own top-level key,
 /// `host_load_hook_mode`: a build older than this one keeps an unknown
@@ -1229,11 +1274,16 @@ pub struct HostLoadSettings {
     #[serde(default = "host_load_enabled_default")]
     pub enabled: bool,
     /// Whether severe memory pressure (critical, or a thrashing compressor)
-    /// refuses agent launches. On by default; the governor still sheds
+    /// refuses or queues agent launches. On by default; the governor still sheds
     /// GitPulse's own background and reactive work when it is off. This is
     /// what the "refusing launches for 30 minutes" notice flips.
     #[serde(default = "host_load_enabled_default")]
     pub govern_launches: bool,
+    /// Three-mode launch policy (`queue`, `refuse`, `off`). Carried over IPC
+    /// with the switches but stored at the top level of `tools.json` as
+    /// `host_load_launch_policy` so older builds never discard `host_load`.
+    #[serde(default)]
+    pub launch_policy: LaunchPolicy,
     /// Which resource profile sizes GitPulse's own caches (`auto` derives it
     /// from physical memory; the others pin it). Capacity only: it never
     /// changes another stored setting. Carried over IPC with the switches but
@@ -1281,6 +1331,7 @@ impl Default for HostLoadSettings {
             thresholds: crate::sysload::Thresholds::default(),
             enabled: true,
             govern_launches: true,
+            launch_policy: LaunchPolicy::default(),
             profile: crate::sysload::ProfileChoice::Auto,
             hook_mode: HostLoadHookMode::default(),
             leases: HostLoadLeases::default(),
@@ -2027,6 +2078,16 @@ pub struct ToolConfig {
         skip_serializing_if = "crate::sysload::Thresholds::is_default"
     )]
     pub host_load_thresholds: crate::sysload::Thresholds,
+    /// Three-mode launch policy (`queue`, `refuse`, `off`): a sibling of
+    /// `host_load`, so an older build keeps it in `unknown`. `None` when
+    /// absent on disk, in which case `host_load.govern_launches` resolves to
+    /// `Refuse` (true) or `Off` (false).
+    #[serde(
+        default,
+        deserialize_with = "lenient_launch_policy",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub host_load_launch_policy: Option<LaunchPolicy>,
     /// What the `command-gate` hook does with a heavy command under load: a
     /// sibling of `host_load`, so an older build keeps it in `unknown`.
     #[serde(
@@ -2230,6 +2291,7 @@ impl Default for ToolConfig {
             verify_status: VerifyStatusSettings::default(),
             host_load: HostLoadSettings::default(),
             host_load_thresholds: crate::sysload::Thresholds::default(),
+            host_load_launch_policy: None,
             host_load_hook_mode: HostLoadHookMode::default(),
             host_load_profile: crate::sysload::ProfileChoice::Auto,
             host_load_disk_guard: crate::sysload::DiskGuard::default(),
@@ -4114,8 +4176,17 @@ pub fn host_load_settings() -> HostLoadSettings {
         .map(|cfg| {
             let mut thresholds = cfg.host_load_thresholds;
             thresholds.disk_guard = cfg.host_load_disk_guard;
+            let launch_policy = cfg.host_load_launch_policy.unwrap_or_else(|| {
+                if cfg.host_load.govern_launches {
+                    LaunchPolicy::Refuse
+                } else {
+                    LaunchPolicy::Off
+                }
+            });
             HostLoadSettings {
                 thresholds,
+                govern_launches: launch_policy.governs(),
+                launch_policy,
                 hook_mode: cfg.host_load_hook_mode,
                 profile: cfg.host_load_profile,
                 leases: cfg.host_load_leases,
@@ -4127,6 +4198,11 @@ pub fn host_load_settings() -> HostLoadSettings {
         })
         .unwrap_or_default()
         .with_resolved_disk_floors()
+}
+
+/// What the load governor does with new agent launches under `Tier::Severe`.
+pub fn host_load_launch_policy() -> LaunchPolicy {
+    host_load_settings().launch_policy
 }
 
 /// What the `command-gate` hook does about load, or the default (enforce).
@@ -4238,16 +4314,28 @@ pub fn set_turn_checkpoint_settings(next: TurnCheckpointSettings) -> Result<(), 
 /// Stores the switches and the thresholds. A threshold that fails validation
 /// is refused with the reason, so the Settings row can show it; nothing is
 /// written then.
-pub fn set_host_load_settings(next: HostLoadSettings) -> Result<(), String> {
+pub fn set_host_load_settings(mut next: HostLoadSettings) -> Result<(), String> {
     if let Some(problem) = next.thresholds.problem() {
         return Err(problem);
     }
     if let Some(problem) = next.leases.problem().or_else(|| next.idle.problem()) {
         return Err(problem);
     }
+    // Keep legacy `govern_launches` and `launch_policy` coherent: if a caller
+    // flipped `govern_launches` to false without setting `launch_policy`,
+    // resolve to `Off`; otherwise `govern_launches` follows `launch_policy`.
+    if !next.govern_launches && next.launch_policy == LaunchPolicy::Refuse {
+        next.launch_policy = LaunchPolicy::Off;
+    }
+    next.govern_launches = next.launch_policy.governs();
     update(|cfg| {
         cfg.host_load_thresholds = next.thresholds.clone();
         cfg.host_load_disk_guard = next.thresholds.disk_guard;
+        cfg.host_load_launch_policy = match next.launch_policy {
+            LaunchPolicy::Queue => Some(LaunchPolicy::Queue),
+            LaunchPolicy::Refuse => None,
+            LaunchPolicy::Off => Some(LaunchPolicy::Off),
+        };
         cfg.host_load_hook_mode = next.hook_mode;
         cfg.host_load_profile = next.profile;
         cfg.host_load_leases = next.leases.clone();

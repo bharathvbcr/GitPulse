@@ -432,7 +432,7 @@ fn prepare_kind(state: &WorkbenchState, input: &str, kind: &str) -> Result<Value
     }
     // Nothing prepared under this id (`own_prepared` answered every other
     // case), so this attempt needs room and a tree of its own.
-    ensure_room(state, &input.repo_path)?;
+    ensure_room(state, &input.repo_path, &input.provider, &input.task_id)?;
     let task = state
         .with_store(|store| query(store, "items.get", &json!({"id":input.task_id}).to_string()))?;
     let title = task["item"]["title"].as_str().unwrap_or_default();
@@ -647,16 +647,44 @@ fn recorded_model_choice(input: &Preparation, kind: &str) -> Result<Value, Workb
 }
 
 /// Asks the load governor before a launch step costs anything: under severe
-/// memory pressure the step is refused with `host_pressure`, which the form
-/// answers with Retry and "Admit anyway". Only launches call this; stop,
-/// cancel, release and reconcile never do (`sysload::Site`).
+/// memory pressure in `Refuse` mode the step is refused with `host_pressure`,
+/// which the form answers with Retry and "Admit anyway". In `Queue` mode the
+/// launch is placed into the bounded FIFO queue and returns
+/// `host_pressure_queued` with the serialized ticket payload. Only launches
+/// call this; stop, cancel, release and reconcile never do (`sysload::Site`).
 pub(super) fn admit_launch(
     site: crate::sysload::Site,
     repo_path: &str,
+    label: Option<&str>,
+    task_id: Option<&str>,
 ) -> Result<(), WorkbenchError> {
     crate::sysload::admit(site, repo_path)
         .map(|_| ())
-        .map_err(|refused| WorkbenchError::new(crate::sysload::REFUSAL_CODE, refused.message()))
+        .map_err(|refused| {
+            let policy = crate::tool_config::host_load_launch_policy();
+            if refused.can_queue(policy) {
+                let display_label = label
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Task launch");
+                match crate::sysload::enqueue_launch(
+                    site,
+                    repo_path,
+                    display_label,
+                    task_id.map(str::to_owned),
+                ) {
+                    Ok(ticket) => {
+                        let payload =
+                            serde_json::to_string(&ticket).unwrap_or_else(|_| refused.message());
+                        return WorkbenchError::new(crate::sysload::QUEUED_CODE, payload);
+                    }
+                    Err(queue_err) => {
+                        return WorkbenchError::new(crate::sysload::REFUSAL_CODE, queue_err);
+                    }
+                }
+            }
+            WorkbenchError::new(crate::sysload::REFUSAL_CODE, refused.message())
+        })
 }
 
 fn prepare_in(
@@ -668,7 +696,12 @@ fn prepare_in(
 ) -> Result<Value, WorkbenchError> {
     // Before the checkout probes: they are child processes, and a launch into
     // a machine at its limit is the thing the governor exists to stop.
-    admit_launch(crate::sysload::Site::CheckoutProbe, repo_path)?;
+    admit_launch(
+        crate::sysload::Site::CheckoutProbe,
+        repo_path,
+        Some(&input.provider),
+        Some(&input.task_id),
+    )?;
     let checkout = checkout(repo_path)?;
     let body = json!({
         "model_choice": model_choice,
@@ -718,8 +751,18 @@ fn setting_up() -> WorkbenchError {
 /// add` and the whole `post_create` hook. Read-only, with the same one
 /// release of provably stranded attempts the store refusal gets; the store
 /// still decides, since this count can only be low.
-fn ensure_room(state: &WorkbenchState, repo_path: &str) -> Result<(), WorkbenchError> {
-    admit_launch(crate::sysload::Site::EnsureRoom, repo_path)?;
+fn ensure_room(
+    state: &WorkbenchState,
+    repo_path: &str,
+    provider: &str,
+    task_id: &str,
+) -> Result<(), WorkbenchError> {
+    admit_launch(
+        crate::sysload::Site::EnsureRoom,
+        repo_path,
+        Some(provider),
+        Some(task_id),
+    )?;
     let limit = state.live_runs();
     if super::reconcile::live_count(state)? < u64::from(limit) {
         return Ok(());

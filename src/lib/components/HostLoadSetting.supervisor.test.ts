@@ -57,3 +57,25 @@ describe("the memory supervisor setting", () => {
     expect(block).toMatch(/aria-pressed="true"[^>]*data-active="true"[^>]*title="Only say what it would pause"/);
   });
 });
+
+function launchPolicyBlock(body: string): string {
+  const start = body.indexOf('data-testid="host-load-launch-policy"');
+  expect(start).toBeGreaterThan(-1);
+  return body.slice(start, body.indexOf('data-testid="host-load-profile"'));
+}
+
+describe("the launch policy setting", () => {
+  it("renders the three launch policy modes (Queue, Refuse, Off) and defaults to Refuse", () => {
+    const block = launchPolicyBlock(render(HostLoadSetting).body);
+    for (const label of ["Launch policy", "Queue", "Refuse", "Off"]) {
+      expect(block).toContain(label);
+    }
+    expect(block).toMatch(/aria-pressed="true"[^>]*data-active="true"[^>]*title="Refuse agent launches under severe load until pressure clears"/);
+  });
+
+  it("marks Queue as pressed when launch_policy is queue", async () => {
+    await saveHostLoadSettings({ ...DEFAULT_HOST_LOAD_SETTINGS, launch_policy: "queue", govern_launches: true });
+    const block = launchPolicyBlock(render(HostLoadSetting).body);
+    expect(block).toMatch(/aria-pressed="true"[^>]*data-active="true"[^>]*title="Queue launches in FIFO order under load and start them automatically once pressure clears"/);
+  });
+});

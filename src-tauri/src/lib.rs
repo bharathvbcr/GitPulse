@@ -164,8 +164,15 @@ fn start_host_load_sampler<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     let mut options = sysload::SamplerOptions::new(dir);
     options.enabled = Box::new(|| tool_config::host_load_settings().enabled);
     options.govern_launches = Box::new(|| tool_config::host_load_settings().govern_launches);
+    options.launch_policy = Box::new(tool_config::host_load_launch_policy);
     options.profile_choice = Box::new(|| tool_config::host_load_settings().profile);
     options.thresholds = Box::new(|| tool_config::host_load_settings().thresholds);
+    let admitted_emitter = app.clone();
+    sysload::set_on_launch_admitted(move |ticket| {
+        if let Err(error) = admitted_emitter.emit("host-load-launch-admitted", &ticket) {
+            log::debug!(target: "host_load", "launch-admitted event not delivered: {error}");
+        }
+    });
     let emitter = app.clone();
     options.on_tick = Some(Box::new(move |pulse| {
         harness::steward::notify_pulse(&pulse);
@@ -1059,6 +1066,9 @@ pub fn run() {
             cmd_host_load_park,
             cmd_host_load_terminate_orphan,
             cmd_host_load_admit_anyway,
+            cmd_host_load_enqueue_launch,
+            cmd_host_load_cancel_queued_launch,
+            cmd_host_load_admit_queued_launch,
             cmd_host_load_settings,
             cmd_host_load_settings_save,
             cmd_attempt_review,

@@ -73,11 +73,14 @@ pub use disk::{
     LOW_DISK_FLOOR,
 };
 pub use governor::{
-    admit, admit_anyway, admit_on, decide, disk_remedy_due, exec_latency, grant_override,
-    note_launch_advisory, report as governor_report, shed, shed_cause, shed_is_disk_only, Admitted,
-    Advisory, Binding, Governor, GovernorPulse, GovernorReport, GovernorVerdict,
-    Input as GovernorInput, Observation, Reason, Refused, Shed, Site, Tier, ENTER_SAMPLES,
-    EXIT_SAMPLES, OVERRIDE_WINDOW, REFUSAL_CODE, REFUSAL_NOTICE_AFTER,
+    admit, admit_anyway, admit_on, admit_queued_launch, cancel_queued_launch, decide,
+    disk_remedy_due, enqueue_launch, enqueue_launch_with_waiter, exec_latency, grant_override,
+    note_launch_advisory, report as governor_report, set_on_launch_admitted, shed, shed_cause,
+    shed_is_disk_only, Admitted, Advisory, Binding, Governor, GovernorPulse, GovernorReport,
+    GovernorVerdict, Input as GovernorInput, LaunchQueue, LaunchRelease, Observation,
+    QueuedLaunchTicket, Reason, Refused, Shed, Site, TicketStatus, Tier, ENTER_SAMPLES,
+    EXIT_SAMPLES, LAUNCH_QUEUE_EXPIRY, LAUNCH_QUEUE_MAX, LAUNCH_QUEUE_STAGGER, OVERRIDE_WINDOW,
+    QUEUED_CODE, REFUSAL_CODE, REFUSAL_NOTICE_AFTER,
 };
 #[cfg(test)]
 pub(crate) use governor::{

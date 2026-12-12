@@ -255,15 +255,24 @@ function advice(advisory: Advisory, refused: boolean): string[] {
 
 function admissionVerdictLine(report: GovernorReport): string {
   const { verdict } = report;
+  const queuedCount = report.launch_queue?.length ?? 0;
   if (report.override_remaining_s !== null && !verdict.admit) {
     return `Launches are admitted for ${report.override_remaining_s} s more, on your say-so.`;
   }
   if (!verdict.admit) {
     const since =
       report.refusing_for_s === null ? "" : ` for ${formatAge(report.refusing_for_s * 1000)}`;
+    if (report.launch_policy === "queue") {
+      const waiting =
+        queuedCount > 0 ? ` (${queuedCount} waiting in FIFO order)` : "";
+      return `Agent launches are queued${since}${waiting}: ${verdict.message}.`;
+    }
     return `Agent launches are refused${since}: ${verdict.message}.`;
   }
   if (verdict.reason === "launch_gate_off") return "Agent launches are admitted: refusal is switched off in Settings.";
+  if (queuedCount > 0) {
+    return `Agent launches are admitted; draining ${queuedCount} queued launch${queuedCount === 1 ? "" : "es"}.`;
+  }
   return verdict.warnings.length > 0
     ? `Agent launches are admitted (${verdict.warnings.join("; ")}).`
     : "Agent launches are admitted.";
@@ -465,9 +474,16 @@ export function execLatencyLine(report: GovernorReport): string {
   return `Process start-up time: median ${took} over ${latency.n} probe${latency.n === 1 ? "" : "s"}${latency.slow ? " (slow: background work is shed)" : ""}.`;
 }
 
-/** What the governor adds to the status chip: refused launches outrank shedding. */
+/** What the governor adds to the status chip: refused/queued launches outrank shedding. */
 function governorSuffix(governor: GovernorPulse): string {
-  if (!governor.admit && !governor.overridden) return " · launches refused";
+  const queued = governor.queued_launches ?? 0;
+  if (!governor.admit && !governor.overridden) {
+    if (governor.launch_policy === "queue") {
+      return queued > 0 ? ` · ${queued} queued` : " · launches queued";
+    }
+    return " · launches refused";
+  }
+  if (queued > 0) return ` · ${queued} queued`;
   if (governor.shed_background || governor.shed_reactive) return " · shedding";
   return "";
 }
