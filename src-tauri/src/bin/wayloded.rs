@@ -82,6 +82,10 @@ wayloded — Waylode attribution and remote relay daemon
 USAGE:
     wayloded [OPTIONS] <REPO>...
     wayloded --relay [--once] [--config-dir <DIR>]
+    wayloded --mavi-host [--socket-dir <DIR>]
+    wayloded --mavi-start --spec <JSON> [--socket-dir <DIR>]
+    wayloded --mavi-attach <SESSION_ID> [--after <SEQ>] [--socket-dir <DIR>]
+    wayloded --mavi-stop <SESSION_ID> [--socket-dir <DIR>]
 
 Runs transcript and reflog catch-up for each repository on an interval, so the
 ledger keeps recording who changed what while the desktop app is closed.
@@ -99,6 +103,13 @@ OPTIONS:
     --once              Run one cycle (or relay preflight check) and exit
     --relay             Run in outbound-only remote control relay mode (paid opt-in)
     --config-dir <DIR>  Absolute config directory override for --relay mode
+    --mavi-host         Run persistent Mavi session supervisor on a private 0600 Unix socket
+    --mavi-start        Start a supervised Mavi session (auto-starts --mavi-host if needed)
+    --mavi-attach <ID>  Attach stdio to a supervised Mavi session, replaying from --after
+    --mavi-stop <ID>    Stop a supervised Mavi session on --mavi-host
+    --after <SEQ>       Replay sequence cursor for --mavi-attach (default 0)
+    --spec <JSON>       Session specification JSON for --mavi-start
+    --socket-dir <DIR>  Absolute directory override for the --mavi-host Unix socket
     --version           Print version and exit
     --help              Print this message
 
@@ -164,11 +175,39 @@ struct RelayCliConfig {
     config_dir: Option<std::path::PathBuf>,
 }
 
+#[derive(Debug, PartialEq)]
+struct MaviHostCliConfig {
+    socket_dir: Option<std::path::PathBuf>,
+}
+
+#[derive(Debug, PartialEq)]
+struct MaviStartCliConfig {
+    spec: waylode_lib::mavi_host::StartSessionSpec,
+    socket_dir: Option<std::path::PathBuf>,
+}
+
+#[derive(Debug, PartialEq)]
+struct MaviAttachCliConfig {
+    session_id: String,
+    after_seq: u64,
+    socket_dir: Option<std::path::PathBuf>,
+}
+
+#[derive(Debug, PartialEq)]
+struct MaviStopCliConfig {
+    session_id: String,
+    socket_dir: Option<std::path::PathBuf>,
+}
+
 /// What parsing the command line produced.
 #[derive(Debug, PartialEq)]
 enum Parsed {
     Run(Config),
     Relay(RelayCliConfig),
+    MaviHost(MaviHostCliConfig),
+    MaviStart(MaviStartCliConfig),
+    MaviAttach(MaviAttachCliConfig),
+    MaviStop(MaviStopCliConfig),
     Help,
     Version,
     /// Refused, with the reason. Never a silently-corrected value: an interval
@@ -184,6 +223,14 @@ fn parse(argv: &[String]) -> Parsed {
     let mut once = false;
     let mut relay = false;
     let mut config_dir: Option<std::path::PathBuf> = None;
+    let mut mavi_host = false;
+    let mut mavi_start = false;
+    let mut mavi_attach: Option<String> = None;
+    let mut mavi_stop: Option<String> = None;
+    let mut after_seq: u64 = 0;
+    let mut after_set = false;
+    let mut spec_json: Option<String> = None;
+    let mut socket_dir: Option<std::path::PathBuf> = None;
     let mut i = 0;
 
     while i < argv.len() {
@@ -192,6 +239,57 @@ fn parse(argv: &[String]) -> Parsed {
             "--version" | "-V" => return Parsed::Version,
             "--once" => once = true,
             "--relay" => relay = true,
+            "--mavi-host" => mavi_host = true,
+            "--mavi-start" => mavi_start = true,
+            "--mavi-attach" => {
+                let Some(id) = argv.get(i + 1) else {
+                    return Parsed::Error("--mavi-attach needs a session id".into());
+                };
+                if !waylode_lib::mavi_host::valid_session_id(id) {
+                    return Parsed::Error("--mavi-attach session id is invalid".into());
+                }
+                mavi_attach = Some(id.clone());
+                i += 1;
+            }
+            "--mavi-stop" => {
+                let Some(id) = argv.get(i + 1) else {
+                    return Parsed::Error("--mavi-stop needs a session id".into());
+                };
+                if !waylode_lib::mavi_host::valid_session_id(id) {
+                    return Parsed::Error("--mavi-stop session id is invalid".into());
+                }
+                mavi_stop = Some(id.clone());
+                i += 1;
+            }
+            "--after" => {
+                let Some(raw) = argv.get(i + 1) else {
+                    return Parsed::Error("--after needs a sequence number".into());
+                };
+                let Ok(seq) = raw.parse::<u64>() else {
+                    return Parsed::Error(format!("--after: {raw:?} is not a sequence number"));
+                };
+                after_seq = seq;
+                after_set = true;
+                i += 1;
+            }
+            "--spec" => {
+                let Some(raw) = argv.get(i + 1) else {
+                    return Parsed::Error("--spec needs a JSON session specification".into());
+                };
+                spec_json = Some(raw.clone());
+                i += 1;
+            }
+            "--socket-dir" => {
+                let Some(raw) = argv.get(i + 1) else {
+                    return Parsed::Error("--socket-dir needs an absolute directory path".into());
+                };
+                let path = std::path::PathBuf::from(raw);
+                if !path.is_absolute() {
+                    return Parsed::Error(format!("--socket-dir {raw:?} must be an absolute path"));
+                }
+                socket_dir = Some(path);
+                i += 1;
+            }
             "--config-dir" => {
                 let Some(raw) = argv.get(i + 1) else {
                     return Parsed::Error("--config-dir needs an absolute directory path".into());
@@ -236,6 +334,76 @@ fn parse(argv: &[String]) -> Parsed {
             path => repos.push(path.to_string()),
         }
         i += 1;
+    }
+
+    let mode_count = usize::from(relay)
+        + usize::from(mavi_host)
+        + usize::from(mavi_start)
+        + usize::from(mavi_attach.is_some())
+        + usize::from(mavi_stop.is_some());
+    if mode_count > 1 {
+        return Parsed::Error(
+            "choose at most one of --relay, --mavi-host, --mavi-start, --mavi-attach, or --mavi-stop"
+                .into(),
+        );
+    }
+
+    if mavi_host {
+        if !repos.is_empty()
+            || interval_set
+            || once
+            || config_dir.is_some()
+            || after_set
+            || spec_json.is_some()
+        {
+            return Parsed::Error("--mavi-host accepts only --socket-dir".into());
+        }
+        return Parsed::MaviHost(MaviHostCliConfig { socket_dir });
+    }
+    if mavi_start {
+        if !repos.is_empty() || interval_set || once || config_dir.is_some() || after_set {
+            return Parsed::Error("--mavi-start accepts only --spec and --socket-dir".into());
+        }
+        let Some(raw) = spec_json else {
+            return Parsed::Error("--mavi-start requires --spec <JSON>".into());
+        };
+        let spec: waylode_lib::mavi_host::StartSessionSpec = match serde_json::from_str(&raw) {
+            Ok(s) => s,
+            Err(e) => return Parsed::Error(format!("invalid --spec JSON: {e}")),
+        };
+        return Parsed::MaviStart(MaviStartCliConfig { spec, socket_dir });
+    }
+    if let Some(session_id) = mavi_attach {
+        if !repos.is_empty() || interval_set || once || config_dir.is_some() || spec_json.is_some()
+        {
+            return Parsed::Error("--mavi-attach accepts only --after and --socket-dir".into());
+        }
+        return Parsed::MaviAttach(MaviAttachCliConfig {
+            session_id,
+            after_seq,
+            socket_dir,
+        });
+    }
+    if let Some(session_id) = mavi_stop {
+        if !repos.is_empty()
+            || interval_set
+            || once
+            || config_dir.is_some()
+            || after_set
+            || spec_json.is_some()
+        {
+            return Parsed::Error("--mavi-stop accepts only --socket-dir".into());
+        }
+        return Parsed::MaviStop(MaviStopCliConfig {
+            session_id,
+            socket_dir,
+        });
+    }
+
+    if socket_dir.is_some() || after_set || spec_json.is_some() {
+        return Parsed::Error(
+            "--socket-dir, --after, and --spec are only valid with --mavi-* modes".into(),
+        );
     }
 
     if relay {
@@ -506,6 +674,77 @@ fn main() {
             };
             let code = waylode_lib::remote::run_relay_mode(&config_dir, relay_cfg.once, None);
             waylode_lib::procguard::exit(code);
+        }
+        Parsed::MaviHost(cfg) => {
+            let dir = match cfg
+                .socket_dir
+                .map(Ok)
+                .unwrap_or_else(waylode_lib::mavi_host::default_socket_dir)
+            {
+                Ok(dir) => dir,
+                Err(err) => {
+                    log::error!(target: "wayloded", "mavi host socket directory unavailable: {err}");
+                    waylode_lib::procguard::exit(1);
+                }
+            };
+            let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            if let Err(err) = waylode_lib::mavi_host::serve_host(&dir, shutdown) {
+                log::error!(target: "wayloded", "mavi host exited with error: {err}");
+                waylode_lib::procguard::exit(1);
+            }
+        }
+        Parsed::MaviStart(cfg) => {
+            let dir = match cfg
+                .socket_dir
+                .map(Ok)
+                .unwrap_or_else(waylode_lib::mavi_host::default_socket_dir)
+            {
+                Ok(dir) => dir,
+                Err(err) => {
+                    eprintln!("wayloded: {err}");
+                    waylode_lib::procguard::exit(1);
+                }
+            };
+            if let Err(err) = waylode_lib::mavi_host::client_start(&dir, cfg.spec) {
+                eprintln!("wayloded: {err}");
+                waylode_lib::procguard::exit(1);
+            }
+        }
+        Parsed::MaviAttach(cfg) => {
+            let dir = match cfg
+                .socket_dir
+                .map(Ok)
+                .unwrap_or_else(waylode_lib::mavi_host::default_socket_dir)
+            {
+                Ok(dir) => dir,
+                Err(err) => {
+                    eprintln!("wayloded: {err}");
+                    waylode_lib::procguard::exit(1);
+                }
+            };
+            if let Err(err) =
+                waylode_lib::mavi_host::client_attach(&dir, &cfg.session_id, cfg.after_seq)
+            {
+                eprintln!("wayloded: {err}");
+                waylode_lib::procguard::exit(1);
+            }
+        }
+        Parsed::MaviStop(cfg) => {
+            let dir = match cfg
+                .socket_dir
+                .map(Ok)
+                .unwrap_or_else(waylode_lib::mavi_host::default_socket_dir)
+            {
+                Ok(dir) => dir,
+                Err(err) => {
+                    eprintln!("wayloded: {err}");
+                    waylode_lib::procguard::exit(1);
+                }
+            };
+            if let Err(err) = waylode_lib::mavi_host::client_stop(&dir, &cfg.session_id) {
+                eprintln!("wayloded: {err}");
+                waylode_lib::procguard::exit(1);
+            }
         }
         Parsed::Run(config) => {
             // One daemon per profile. Held for the process's life; the kernel
@@ -1080,5 +1319,57 @@ mod tests {
                 || state_json.contains("keychain_locked"),
             "expected trust_anchor_unavailable or keychain_locked, got {state_json}"
         );
+    }
+
+    #[test]
+    fn parses_mavi_host_and_attach_modes() {
+        let dir = abs("tmp/wl-mavi-sock");
+        let Parsed::MaviHost(host) = parse(&args(&["--mavi-host", "--socket-dir", &dir])) else {
+            panic!("expected mavi-host");
+        };
+        assert_eq!(host.socket_dir, Some(std::path::PathBuf::from(&dir)));
+
+        let Parsed::MaviAttach(attach) = parse(&args(&[
+            "--mavi-attach",
+            "mavi-123-0",
+            "--after",
+            "42",
+            "--socket-dir",
+            &dir,
+        ])) else {
+            panic!("expected mavi-attach");
+        };
+        assert_eq!(attach.session_id, "mavi-123-0");
+        assert_eq!(attach.after_seq, 42);
+        assert_eq!(attach.socket_dir, Some(std::path::PathBuf::from(&dir)));
+
+        let Parsed::MaviStop(stop) = parse(&args(&["--mavi-stop", "mavi-123-0"])) else {
+            panic!("expected mavi-stop");
+        };
+        assert_eq!(stop.session_id, "mavi-123-0");
+
+        let spec = serde_json::json!({
+            "session_id": "mavi-123-0",
+            "backend": "codex",
+            "dir": "/srv/app",
+            "mode": "ask"
+        })
+        .to_string();
+        let Parsed::MaviStart(start) = parse(&args(&["--mavi-start", "--spec", &spec])) else {
+            panic!("expected mavi-start");
+        };
+        assert_eq!(start.spec.session_id, "mavi-123-0");
+        assert_eq!(start.spec.backend, "codex");
+
+        assert!(matches!(
+            parse(&args(&["--mavi-host", "--relay"])),
+            Parsed::Error(_)
+        ));
+        assert!(matches!(
+            parse(&args(&["--mavi-attach", "-bad"])),
+            Parsed::Error(_)
+        ));
+        assert!(USAGE.contains("--mavi-host"));
+        assert!(USAGE.contains("--mavi-attach"));
     }
 }
