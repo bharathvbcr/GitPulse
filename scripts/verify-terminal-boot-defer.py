@@ -20,6 +20,7 @@ import os
 import re
 import socketserver
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -179,7 +180,17 @@ def start_server(directory: Path):
     return httpd, port
 
 
-def run_check(screenshots_dir: Path | None) -> dict:
+def _read_new_log_lines(log_path: Path, offset: int) -> tuple[list[str], int]:
+    if not log_path.exists():
+        return [], offset
+    with log_path.open("r", encoding="utf-8", errors="replace") as fh:
+        fh.seek(offset)
+        chunk = fh.read()
+        new_offset = fh.tell()
+    return chunk.splitlines(), new_offset
+
+
+def run_check(screenshots_dir: Path | None, no_sandbox: bool = False) -> dict:
     if not (DIST_DIR / "index.html").exists():
         raise RuntimeError(f"Missing {DIST_DIR / 'index.html'} — run `bun run build` first.")
 
@@ -193,129 +204,167 @@ def run_check(screenshots_dir: Path | None) -> dict:
     boot_readpixels_warnings: list[str] = []
     open_readpixels_warnings: list[str] = []
     phase = "boot"
+    log_offset = 0
 
-    try:
-        with sync_playwright() as p:
-            browser = p.chromium.launch(
-                executable_path=chrome,
-                headless=True,
-                args=["--no-sandbox", "--disable-dev-shm-usage"],
-            )
-            context = browser.new_context(viewport={"width": 1280, "height": 800})
-            context.add_init_script(INIT_SCRIPT)
-            page = context.new_page()
+    with tempfile.TemporaryDirectory(prefix="waylode-boot-defer-") as tmpdir:
+        chrome_log = Path(tmpdir) / "chrome.log"
+        launch_args = [
+            "--disable-dev-shm-usage",
+            "--enable-logging",
+            "--v=0",
+            f"--log-file={chrome_log}",
+        ]
+        if no_sandbox:
+            launch_args.append("--no-sandbox")
 
-            cdp = context.new_cdp_session(page)
-            cdp.send("Network.enable")
+        try:
+            with sync_playwright() as p:
+                browser = p.chromium.launch(
+                    executable_path=chrome,
+                    headless=True,
+                    args=launch_args,
+                )
+                context = browser.new_context(viewport={"width": 1280, "height": 800})
+                context.add_init_script(INIT_SCRIPT)
+                page = context.new_page()
 
-            def on_loading_finished(params):
-                nonlocal boot_bytes
-                if phase == "boot":
-                    boot_bytes += int(params.get("encodedDataLength", 0))
+                cdp = context.new_cdp_session(page)
+                cdp.send("Network.enable")
+                cdp.send("Log.enable")
 
-            cdp.on("Network.loadingFinished", on_loading_finished)
-
-            def on_request(req):
-                if phase == "boot":
-                    boot_requests.append(req.url)
-                else:
-                    open_requests.append(req.url)
-
-            def on_console(msg):
-                text = msg.text
-                if "ReadPixels" in text:
+                def record_readpixels(text: str) -> None:
+                    if "ReadPixels" not in text:
+                        return
                     if phase == "boot":
                         boot_readpixels_warnings.append(text)
                     else:
                         open_readpixels_warnings.append(text)
 
-            page.on("request", on_request)
-            page.on("console", on_console)
+                def on_loading_finished(params):
+                    nonlocal boot_bytes
+                    if phase == "boot":
+                        boot_bytes += int(params.get("encodedDataLength", 0))
 
-            page.goto(url, wait_until="networkidle")
-            page.wait_for_timeout(1200)
+                cdp.on("Network.loadingFinished", on_loading_finished)
+                cdp.on("Log.entryAdded", lambda params: record_readpixels(str(params.get("entry", {}).get("text", ""))))
 
-            # Dismiss first-run walkthrough modal if present (it should not trigger TerminalPanel either).
-            later_btn = page.locator("button", has_text="Later")
-            if later_btn.count() > 0 and later_btn.first.is_visible():
-                later_btn.first.click()
-                page.wait_for_timeout(300)
+                def on_request(req):
+                    if phase == "boot":
+                        boot_requests.append(req.url)
+                    else:
+                        open_requests.append(req.url)
 
-            boot_terminal_chunks = [
-                u for u in boot_requests
-                if re.search(r"(TerminalPanel-|vendor-xterm)", u)
-            ]
-            dock_count_at_boot = page.locator("[data-terminal-dock]").count()
-            pill = page.locator('[data-testid="terminal-pill"]')
-            pill_visible = pill.count() > 0 and pill.first.is_visible()
+                def on_console(msg):
+                    record_readpixels(msg.text)
 
-            long_tasks = page.evaluate("() => window.__bootLongTasks || []")
-            boot_tbt_ms = round(sum(max(0.0, t["duration"] - 50.0) for t in long_tasks), 1)
+                page.on("request", on_request)
+                page.on("console", on_console)
 
-            if screenshots_dir is not None:
-                page.screenshot(path=str(screenshots_dir / "terminal-boot-collapsed.png"))
+                page.goto(url, wait_until="networkidle")
+                page.wait_for_timeout(1200)
 
-            # Assert boot invariants before opening the dock.
-            assert len(boot_terminal_chunks) == 0, (
-                f"Expected zero TerminalPanel/xterm requests on boot, got: {boot_terminal_chunks}"
-            )
-            assert len(boot_readpixels_warnings) == 0, (
-                f"Expected zero ReadPixels GPU stall warnings on boot, got: {boot_readpixels_warnings}"
-            )
-            assert dock_count_at_boot == 0, (
-                f"Expected [data-terminal-dock] not mounted on boot, found {dock_count_at_boot}"
-            )
-            assert pill_visible, "Expected [data-testid='terminal-pill'] to be visible on collapsed boot"
+                # Dismiss first-run walkthrough modal if present (it should not trigger TerminalPanel either).
+                later_btn = page.locator("button", has_text="Later")
+                if later_btn.count() > 0 and later_btn.first.is_visible():
+                    later_btn.first.click()
+                    page.wait_for_timeout(300)
 
-            # Phase 2: Explicitly open the terminal dock via the Dock pill.
-            phase = "open"
-            t0 = time.perf_counter()
-            pill.first.click()
-            dock = page.locator("[data-terminal-dock]")
-            dock.wait_for(state="visible", timeout=10000)
-            # Wait for TerminalPanel chunk to finish mounting inside LazyView.
-            page.wait_for_selector("[data-terminal-host]", timeout=10000)
-            first_open_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-            page.wait_for_timeout(600)
+                # Flush any browser/GPU-process ReadPixels diagnostics written during boot.
+                boot_log_lines, log_offset = _read_new_log_lines(chrome_log, log_offset)
+                for line in boot_log_lines:
+                    record_readpixels(line)
 
-            open_terminal_chunks = [
-                u for u in open_requests
-                if re.search(r"TerminalPanel-", u)
-            ]
-            dock_box = dock.bounding_box()
+                boot_terminal_chunks = [
+                    u for u in boot_requests
+                    if re.search(r"(TerminalPanel-|vendor-xterm)", u)
+                ]
+                dock_count_at_boot = page.locator("[data-terminal-dock]").count()
+                pill = page.locator('[data-testid="terminal-pill"]')
+                pill_visible = pill.count() > 0 and pill.first.is_visible()
 
-            if screenshots_dir is not None:
-                page.screenshot(path=str(screenshots_dir / "terminal-boot-opened.png"))
+                long_tasks = page.evaluate("() => window.__bootLongTasks || []")
+                boot_tbt_ms = round(sum(max(0.0, t["duration"] - 50.0) for t in long_tasks), 1)
 
-            assert len(open_terminal_chunks) >= 1, (
-                f"Expected TerminalPanel chunk to load on dock open, requests: {open_requests}"
-            )
-            assert dock_box is not None and dock_box["width"] > 0 and dock_box["height"] > 0, (
-                f"Expected visible non-zero dock bounding box, got: {dock_box}"
-            )
+                if screenshots_dir is not None:
+                    page.screenshot(path=str(screenshots_dir / "terminal-boot-collapsed.png"))
 
-            browser.close()
+                # Assert boot invariants before opening the dock.
+                assert len(boot_terminal_chunks) == 0, (
+                    f"Expected zero TerminalPanel/xterm requests on boot, got: {boot_terminal_chunks}"
+                )
+                assert len(boot_readpixels_warnings) == 0, (
+                    f"Expected zero ReadPixels GPU stall warnings on boot, got: {boot_readpixels_warnings}"
+                )
+                assert dock_count_at_boot == 0, (
+                    f"Expected [data-terminal-dock] not mounted on boot, found {dock_count_at_boot}"
+                )
+                assert pill_visible, "Expected [data-testid='terminal-pill'] to be visible on collapsed boot"
 
-            return {
-                "pass": True,
-                "boot_transfer_bytes": boot_bytes,
-                "boot_tbt_ms": boot_tbt_ms,
-                "boot_terminal_chunks": boot_terminal_chunks,
-                "boot_readpixels_warnings": len(boot_readpixels_warnings),
-                "first_open_ms": first_open_ms,
-                "open_terminal_chunks": [Path(u).name for u in open_terminal_chunks],
-                "open_readpixels_warnings": len(open_readpixels_warnings),
-                "dock_box": dock_box,
-            }
-    finally:
-        httpd.shutdown()
+                # Phase 2: Explicitly open the terminal dock via the Dock pill.
+                phase = "open"
+                t0 = time.perf_counter()
+                pill.first.click()
+                dock = page.locator("[data-terminal-dock]")
+                dock.wait_for(state="visible", timeout=10000)
+                # Wait for TerminalPanel and its mounted TerminalSession inside LazyView.
+                session = page.locator("[data-terminal-session]").first
+                session.wait_for(state="visible", timeout=10000)
+                first_open_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                page.wait_for_timeout(600)
+
+                open_log_lines, log_offset = _read_new_log_lines(chrome_log, log_offset)
+                for line in open_log_lines:
+                    record_readpixels(line)
+
+                open_terminal_chunks = [
+                    u for u in open_requests
+                    if re.search(r"TerminalPanel-", u)
+                ]
+                dock_box = dock.bounding_box()
+                session_box = session.bounding_box()
+
+                if screenshots_dir is not None:
+                    page.screenshot(path=str(screenshots_dir / "terminal-boot-opened.png"))
+
+                assert len(open_terminal_chunks) >= 1, (
+                    f"Expected TerminalPanel chunk to load on dock open, requests: {open_requests}"
+                )
+                assert dock_box is not None and dock_box["width"] > 0 and dock_box["height"] > 0, (
+                    f"Expected visible non-zero dock bounding box, got: {dock_box}"
+                )
+                assert session_box is not None and session_box["width"] > 0 and session_box["height"] > 0, (
+                    f"Expected visible non-zero terminal session bounding box, got: {session_box}"
+                )
+
+                browser.close()
+
+                return {
+                    "pass": True,
+                    "boot_transfer_bytes": boot_bytes,
+                    "boot_tbt_ms": boot_tbt_ms,
+                    "boot_terminal_chunks": boot_terminal_chunks,
+                    "boot_readpixels_warnings": len(boot_readpixels_warnings),
+                    "first_open_ms": first_open_ms,
+                    "open_terminal_chunks": [Path(u).name for u in open_terminal_chunks],
+                    "open_readpixels_warnings": len(open_readpixels_warnings),
+                    "dock_box": dock_box,
+                    "session_box": session_box,
+                }
+        finally:
+            httpd.shutdown()
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--screenshots-dir", type=Path, default=None)
+    parser.add_argument(
+        "--no-sandbox",
+        action="store_true",
+        default=os.environ.get("CHROME_NO_SANDBOX") == "1",
+        help="Disable Chromium's sandbox (opt-in for containerised CI environments; also enabled via CHROME_NO_SANDBOX=1).",
+    )
     args = parser.parse_args()
-    result = run_check(args.screenshots_dir)
+    result = run_check(args.screenshots_dir, no_sandbox=args.no_sandbox)
     print(json.dumps(result, indent=2))
     return 0
 
