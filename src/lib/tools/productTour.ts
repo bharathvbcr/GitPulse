@@ -62,7 +62,10 @@ export function createProductTour(storage: () => TourStorage) {
       deferredForExternalOpen = false;
       try {
         const progress = parseProgress(storage().getItem(STORAGE_KEY));
-        publish({ ...progress, open: progress.status === "active" && !suppressOpen });
+        publish({
+          ...progress,
+          open: progress.status === "active" && (!suppressOpen || progress.step > 0),
+        });
       } catch {
         publish({ open: !suppressOpen, error: "Walkthrough progress couldn't be loaded. You can continue from the beginning." });
       }
@@ -83,6 +86,15 @@ export function createProductTour(storage: () => TourStorage) {
     },
     open() {
       deferredForExternalOpen = false;
+      if (!initialized) {
+        initialized = true;
+        try {
+          const progress = parseProgress(storage().getItem(STORAGE_KEY));
+          state = { ...state, ...progress };
+        } catch {
+          publish({ error: "Walkthrough progress couldn't be loaded. You can continue from the beginning." });
+        }
+      }
       publish({ open: true, step: state.status === "completed" ? 0 : state.step, status: "active" });
       save({ version: 1, step: state.step, status: "active" });
     },

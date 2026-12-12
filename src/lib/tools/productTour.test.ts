@@ -137,13 +137,34 @@ describe("product walkthrough lifecycle", () => {
   });
 
   it("defers auto-open on first run when deferForExternalOpen runs before initialize", () => {
-    const { tour, readSaved } = fixture();
+    let getCalls = 0;
+    let saved: string | null = null;
+    const tour = createProductTour(() => ({
+      getItem: () => { getCalls += 1; return saved; },
+      setItem: (_key: string, value: string) => { saved = value; },
+    }));
     tour.deferForExternalOpen();
     tour.initialize();
+    expect(getCalls).toBe(1);
     expect(get(tour).open).toBe(false);
     expect(get(tour).step).toBe(0);
     expect(get(tour).status).toBe("active");
-    expect(readSaved()).toBe(null);
+    expect(saved).toBe(null);
+    // Subsequent initialize() is a no-op and does not reopen the deferred modal.
+    tour.initialize();
+    expect(getCalls).toBe(1);
+    expect(get(tour).open).toBe(false);
+  });
+
+  it("keeps saved active live chapters open when deferForExternalOpen runs before initialize", () => {
+    const raw = JSON.stringify({ version: 1, step: 2, status: "active" });
+    const { tour, readSaved } = fixture(raw);
+    tour.deferForExternalOpen();
+    tour.initialize();
+    expect(get(tour).open).toBe(true);
+    expect(get(tour).step).toBe(2);
+    expect(get(tour).status).toBe("active");
+    expect(readSaved()).toBe(raw);
   });
 
   it("defers auto-open on storage errors when deferForExternalOpen runs before initialize without writing storage", () => {
@@ -168,6 +189,16 @@ describe("product walkthrough lifecycle", () => {
     expect(get(tour).open).toBe(true);
     expect(get(tour).step).toBe(0);
     expect(JSON.parse(readSaved() ?? "{}")).toEqual({ version: 1, step: 0, status: "active" });
+  });
+
+  it("resumes saved progress when manual open runs before initialize", () => {
+    const raw = JSON.stringify({ version: 1, step: 3, status: "deferred" });
+    const { tour, readSaved } = fixture(raw);
+    tour.open();
+    expect(get(tour).open).toBe(true);
+    expect(get(tour).step).toBe(3);
+    expect(get(tour).status).toBe("active");
+    expect(JSON.parse(readSaved() ?? "{}")).toEqual({ version: 1, step: 3, status: "active" });
   });
 
   it("closes step 0 without modifying storage when deferForExternalOpen runs after initialize", () => {

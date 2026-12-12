@@ -1380,6 +1380,10 @@
         routeRepoChange(repo, polled, blocked, { ...fileDerivedTargets, repoState: () => {} });
       }),
     );
+    const bootOpenFallbackTimer = window.setTimeout(() => {
+      bootOpenChecked = true;
+    }, 3000);
+    track(() => window.clearTimeout(bootOpenFallbackTimer));
     const bootPromise = runBootSequence(
       {
         subscribeNativeShell,
@@ -1391,6 +1395,7 @@
             }
             return pending;
           } finally {
+            window.clearTimeout(bootOpenFallbackTimer);
             bootOpenChecked = true;
           }
         },
