@@ -117,9 +117,17 @@ export interface WindowStateBridge {
 }
 
 let customBridge: WindowStateBridge | null = null;
+/**
+ * Tracks whether `hydrateWindowStateHub()` has been started by a hub-enabled
+ * window entrypoint (`src/main.ts`). Isolated browser harnesses and auxiliary
+ * webviews (such as the status popover) expose `__TAURI_INTERNALS__` without
+ * booting the multi-window hub, so stores keep their local fallback unless the
+ * hub has been explicitly started (or a test bridge is installed).
+ */
+let hubBooted = false;
 
 function isBridgeActive(): boolean {
-  return customBridge ? customBridge.isActive() : isTauri();
+  return customBridge ? customBridge.isActive() : isTauri() && hubBooted;
 }
 
 async function resolveWindowLabel(): Promise<string> {
@@ -296,7 +304,12 @@ function readLegacyLocalStorage(): LegacyMigrationPayload | null {
  * subscribes to ordered `window-state-delta` broadcasts. Idempotent.
  */
 export function hydrateWindowStateHub(): Promise<WindowStateSnapshot | null> {
-  if (!isBridgeActive()) return Promise.resolve(null);
+  if (customBridge) {
+    if (!customBridge.isActive()) return Promise.resolve(null);
+  } else {
+    if (!isTauri()) return Promise.resolve(null);
+    hubBooted = true;
+  }
   if (hydrationPromise) return hydrationPromise;
 
   hydrationPromise = (async () => {
@@ -469,6 +482,7 @@ export function setWindowStateBridgeForTests(custom: WindowStateBridge | null): 
     unlistenDelta = null;
   }
   customBridge = custom;
+  hubBooted = false;
   cachedLabel = "main";
   hydratedSnapshot = null;
   lastAppliedRevision = -1;

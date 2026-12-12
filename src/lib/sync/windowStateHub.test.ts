@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { get } from "svelte/store";
 import {
   hydrateWindowStateHub,
+  isWindowStateHubActive,
   setWindowStateBridgeForTests,
   syncSetEditorDrafts,
   syncSetKeymap,
@@ -378,5 +379,57 @@ describe("WindowStateHub frontend sync", () => {
 
     recordEditorDrafts("/repos/app", ["b.ts"], "files");
     expect(hasUnsavedEditorDrafts()).toBe(true);
+  });
+
+  it("stays inactive under mocked __TAURI_INTERNALS__ until hydrateWindowStateHub() boots the hub", async () => {
+    const g = globalThis as unknown as {
+      window?: {
+        __TAURI_INTERNALS__?: { invoke: ReturnType<typeof vi.fn>; transformCallback: (cb: unknown) => unknown };
+        __TAURI_EVENT_PLUGIN_INTERNALS__?: { unregisterListener: () => void };
+      };
+    };
+    const prevWindow = g.window;
+    const invokeSpy = vi.fn(async (cmd: string) => {
+      if (cmd.startsWith("plugin:event|")) return 1;
+      if (cmd === "cmd_sync_snapshot") {
+        return {
+          revision: 0,
+          migratedLegacy: true,
+          theme: "dark",
+          workspaceEpoch: 0,
+          terminalSessions: [],
+          editorDrafts: {},
+          mavi: {},
+        };
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+    g.window = {
+      __TAURI_INTERNALS__: {
+        invoke: invokeSpy,
+        transformCallback: (cb: unknown) => cb,
+      },
+      __TAURI_EVENT_PLUGIN_INTERNALS__: {
+        unregisterListener: () => {},
+      },
+    };
+    try {
+      setWindowStateBridgeForTests(null);
+      expect(isWindowStateHubActive()).toBe(false);
+      expect(await syncUpdateWorkspace({ version: 1, tabs: [] }, true)).toBeNull();
+      expect(invokeSpy).not.toHaveBeenCalled();
+
+      const snap = await hydrateWindowStateHub();
+      expect(isWindowStateHubActive()).toBe(true);
+      expect(snap?.revision).toBe(0);
+      expect(invokeSpy.mock.calls.some(([cmd]) => cmd === "cmd_sync_snapshot")).toBe(true);
+    } finally {
+      setWindowStateBridgeForTests(null);
+      if (prevWindow === undefined) {
+        delete g.window;
+      } else {
+        g.window = prevWindow;
+      }
+    }
   });
 });
