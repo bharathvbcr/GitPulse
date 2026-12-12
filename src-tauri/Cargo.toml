@@ -27,6 +27,10 @@ gui = [
     "dep:rfd",
     "dep:wry",
 ]
+# Off-by-default prototype modules kept in-tree for future revival without
+# compiling unreachable code into default release or headless binaries.
+experimental-task-sources = []
+experimental-ci-playbooks = []
 
 [lib]
 name = "waylode_lib"

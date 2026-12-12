@@ -250,11 +250,11 @@ const NO_TS_MIRROR = new Map<string, string>([
   ],
   [
     "PlaybookSkipReason",
-    "internal to github/ci_watch_playbook.rs: no command or event returns it, so no frontend code can see the variant",
+    "internal to github/ci_watch_playbook.rs (compiled only behind the opt-in `experimental-ci-playbooks` Cargo feature, excluded from default builds): no command or event returns it, so no frontend code can see the variant",
   ],
   [
     "PlaybookEvaluation",
-    "internal to github/ci_watch_playbook.rs: no command or event returns it, so no frontend code can see the variant",
+    "internal to github/ci_watch_playbook.rs (compiled only behind the opt-in `experimental-ci-playbooks` Cargo feature, excluded from default builds): no command or event returns it, so no frontend code can see the variant",
   ],
   [
     "SecretCopyCategory",
@@ -314,7 +314,7 @@ const NO_TS_MIRROR = new Map<string, string>([
   ],
   [
     "TaskSourceKind",
-    "lives in the task_source module (NormalizedExternalTask, SourceSyncReport), which nothing outside task_source/ references, so no command or event carries it",
+    "lives in the task_source module (NormalizedExternalTask, SourceSyncReport), which is compiled only behind the opt-in `experimental-task-sources` Cargo feature (excluded from default builds) and referenced nowhere outside task_source/, so no command or event carries it",
   ],
   [
     "Workspace",
