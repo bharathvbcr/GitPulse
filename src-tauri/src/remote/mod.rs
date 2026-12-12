@@ -18,8 +18,10 @@ pub mod tunnel;
 #[cfg(test)]
 mod tests;
 
+#[cfg(unix)]
+use crate::alerts::approval_broker::ApprovalBrokerServer;
 use crate::alerts::approval_broker::{
-    ApprovalBroker, ApprovalBrokerServer, DefaultPresenceProvider, TrustedApprovalKeyStore,
+    ApprovalBroker, DefaultPresenceProvider, TrustedApprovalKeyStore,
     SOCKET_NAME as BROKER_SOCKET_NAME,
 };
 #[cfg(unix)]
@@ -35,9 +37,11 @@ use crate::remote::config::{
     acquire_relay_lock, discover_trusted_repositories, evaluate_relay_gate, EffectiveRelayConfig,
     KeychainStatus, RemoteControlConfig, EXIT_CODE_FREE_OR_DISABLED,
 };
+#[cfg(unix)]
 use crate::remote::control_socket::{RelayControlRequest, RelayControlResponse};
 use crate::remote::manvi_tickets::{ManviDecisionOutcome, ManviMobileDecision, ManviTicketBridge};
 use crate::remote::pty_gate::PtyInputGate;
+#[cfg(unix)]
 use crate::remote::ptyd_handoff::PtydHandoffCoordinator;
 use crate::remote::revocations::{
     PlatformTrustAnchor, RevocationCache, SignedRevocationList, TrustAnchorError,
@@ -369,7 +373,9 @@ pub fn run_relay_with_trust_anchor(
     // Acquire `control-plane.lock` when Desktop is absent; otherwise consume
     // read-only state over `SocketControlPlaneClient` without competing.
     let broker_socket = config_dir.join(BROKER_SOCKET_NAME);
+    #[cfg(unix)]
     let mut _broker_server: Option<ApprovalBrokerServer> = None;
+    #[cfg(unix)]
     let owns_control_plane: bool;
     let control_plane_service: Option<Arc<dyn ControlPlaneService>> =
         match ControlPlaneLock::try_acquire(
@@ -378,7 +384,10 @@ pub fn run_relay_with_trust_anchor(
             &broker_socket,
         ) {
             Ok(Some(lock)) => {
-                owns_control_plane = true;
+                #[cfg(unix)]
+                {
+                    owns_control_plane = true;
+                }
                 let presence = Arc::new(DefaultPresenceProvider);
                 let keys = Arc::new(TrustedApprovalKeyStore::new());
                 if let Ok(id_pub) = trust.pinned_identity_key_ed25519() {
@@ -401,7 +410,10 @@ pub fn run_relay_with_trust_anchor(
                 Some(Arc::new(InProcessControlPlane::new(lock, broker, None)))
             }
             Ok(None) => {
-                owns_control_plane = false;
+                #[cfg(unix)]
+                {
+                    owns_control_plane = false;
+                }
                 #[cfg(unix)]
                 {
                     Some(Arc::new(SocketControlPlaneClient::new(
@@ -415,7 +427,10 @@ pub fn run_relay_with_trust_anchor(
                 }
             }
             Err(err) => {
-                owns_control_plane = false;
+                #[cfg(unix)]
+                {
+                    owns_control_plane = false;
+                }
                 log::warn!(
                     target: "wayloded",
                     "control-plane.lock unavailable ({err}); continuing without broker ownership"
@@ -425,6 +440,7 @@ pub fn run_relay_with_trust_anchor(
         };
     let control_plane = Arc::new(Mutex::new(control_plane_service));
 
+    #[cfg(unix)]
     let ptyd_handoff = Arc::new(PtydHandoffCoordinator::new());
     let pty_gate = Arc::new(PtyInputGate::new(
         host_device_id.clone(),
