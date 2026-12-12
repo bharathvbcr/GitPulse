@@ -261,10 +261,6 @@ const NO_TS_MIRROR = new Map<string, string>([
     "produced by leak_scan/worktree_include.rs scan_worktree_include, which only tests call; no command returns it to the frontend",
   ],
   [
-    "SandboxBackend",
-    "procguard sandbox support rides in SandboxSupport, which only the CLI (cli/status.rs, cli/doctor.rs) and the daemon socket protocol (daemon/protocol.rs host info) serialize; no Tauri command or event carries it",
-  ],
-  [
     "Code",
     "runner refusal code (runner/error.rs): RunnerRefusal is not serde and reaches the frontend only as the `[code]` prefix of a CommandError message; no frontend code parses that prefix or compares the code strings",
   ],

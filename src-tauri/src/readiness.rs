@@ -8,7 +8,7 @@
 //! - Claude credentials (registry + keychain presence check, never reading secret bytes)
 //! - Shared local environment doctor report (`crate::doctor::build_doctor_report(false)`)
 
-use crate::doctor::{build_doctor_report, DoctorReport};
+use crate::doctor::{build_doctor_report, SystemDoctorReport};
 use crate::engine::git_cli::{git_preflight, GitPreflight};
 use crate::engine::process::{
     capture_command, classify_tool_probe, is_deferred_under_load, ToolProbe,
@@ -88,7 +88,7 @@ pub struct ReadinessReport {
     pub github_cli: CredentialReadiness,
     pub ssh: SshReadiness,
     pub claude: ClaudeReadiness,
-    pub doctor: DoctorReport,
+    pub doctor: SystemDoctorReport,
 }
 
 /// Runs all readiness probes in parallel with bounded subprocess timeouts and

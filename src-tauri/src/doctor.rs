@@ -51,7 +51,7 @@ pub struct McpDuplicateCheck {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DoctorReport {
+pub struct SystemDoctorReport {
     pub ok: bool,
     pub fix_requested: bool,
     pub binaries: Vec<BinaryCheck>,
@@ -619,7 +619,7 @@ pub fn inspect_and_fix_mcp_configs(
 /// Runs the full doctor check suite and optionally applies safe remediations
 /// (`fix = true`: SIGTERM stale MCP servers and add `WAYLODE_MCP_NO_DEVMAP=1`
 /// where DevMap is co-installed).
-pub fn build_doctor_report(fix: bool) -> DoctorReport {
+pub fn build_doctor_report(fix: bool) -> SystemDoctorReport {
     let binaries = collect_binary_checks();
     let stale_processes = check_and_fix_stale_processes(&binaries, fix);
     let devmap_installed = binaries.iter().any(|b| b.id == "devmap" && b.installed);
@@ -680,7 +680,7 @@ pub fn build_doctor_report(fix: bool) -> DoctorReport {
     let all_binaries_installed = binaries.iter().all(|b| b.installed);
     let ok = all_binaries_installed && sandbox.available && !unresolved_stale && !unresolved_dups;
 
-    DoctorReport {
+    SystemDoctorReport {
         ok,
         fix_requested: fix,
         binaries,
@@ -775,7 +775,7 @@ mod tests {
         for required in REQUIRED_BINARIES {
             assert!(ids.contains(&required), "missing {required} in {ids:?}");
         }
-        let val = serde_json::to_value(&report).expect("serialize DoctorReport");
+        let val = serde_json::to_value(&report).expect("serialize SystemDoctorReport");
         assert!(val["binaries"].is_array());
         assert!(val["stale_processes"].is_array());
         assert!(val["mcp_duplicates"].is_array());

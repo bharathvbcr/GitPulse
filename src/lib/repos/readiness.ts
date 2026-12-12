@@ -7,9 +7,11 @@ import { parseGitPreflight, type GitPreflight } from "./gitPreflight";
 
 export type ReadinessStatus = "ok" | "warning" | "error" | "unchecked";
 
+export type SandboxBackend = "seatbelt" | "bubblewrap" | "unsupported";
+
 export interface GitIdentityReadiness {
   status: ReadinessStatus;
-  scope: "repo" | "global" | string;
+  scope: string;
   name: string | null;
   email: string | null;
   message: string | null;
@@ -70,12 +72,13 @@ export interface McpDuplicateCheck {
 }
 
 export interface SandboxSupport {
-  backend: string;
   available: boolean;
+  backend: SandboxBackend;
+  executable: string | null;
   detail: string;
 }
 
-export interface DoctorReport {
+export interface SystemDoctorReport {
   ok: boolean;
   fix_requested: boolean;
   binaries: BinaryCheck[];
@@ -92,7 +95,7 @@ export interface ReadinessReport {
   github_cli: CredentialReadiness;
   ssh: SshReadiness;
   claude: ClaudeReadiness;
-  doctor: DoctorReport;
+  doctor: SystemDoctorReport;
 }
 
 /** Runs the unified read-only readiness check off the UI thread. */
@@ -111,12 +114,12 @@ export async function fetchReadiness(repoPath?: string | null): Promise<Readines
  * The backend enforces `confirmed === true` before terminating stale MCP
  * processes or updating MCP config files.
  */
-export async function remediateDoctor(confirmed: boolean): Promise<DoctorReport> {
-  return invoke<DoctorReport>("cmd_doctor_remediate", { confirmed });
+export async function remediateDoctor(confirmed: boolean): Promise<SystemDoctorReport> {
+  return invoke<SystemDoctorReport>("cmd_doctor_remediate", { confirmed });
 }
 
 /** True when doctor found stale MCP processes or fixable duplicate MCP configs. */
-export function hasRemediableDoctorIssues(doctor: DoctorReport): boolean {
+export function hasRemediableDoctorIssues(doctor: SystemDoctorReport): boolean {
   const hasStale = doctor.stale_processes.some((proc) => !proc.killed);
   const hasFixableMcp = doctor.mcp_duplicates.some((entry) => entry.status === "missing_env");
   return hasStale || hasFixableMcp;

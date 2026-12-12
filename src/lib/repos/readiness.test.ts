@@ -2,11 +2,11 @@ import { describe, expect, it } from "vitest";
 import {
   hasRemediableDoctorIssues,
   readinessSummary,
-  type DoctorReport,
   type ReadinessReport,
+  type SystemDoctorReport,
 } from "./readiness";
 
-function makeDoctor(overrides: Partial<DoctorReport> = {}): DoctorReport {
+function makeDoctor(overrides: Partial<SystemDoctorReport> = {}): SystemDoctorReport {
   return {
     ok: true,
     fix_requested: false,
@@ -23,8 +23,9 @@ function makeDoctor(overrides: Partial<DoctorReport> = {}): DoctorReport {
     stale_processes: [],
     mcp_duplicates: [],
     sandbox: {
-      backend: "linux-landlock",
       available: true,
+      backend: "bubblewrap",
+      executable: "/usr/bin/bwrap",
       detail: "available",
     },
     fixes_applied: [],

@@ -6,8 +6,8 @@
 
 use std::io::Write;
 pub use waylode_lib::doctor::{
-    build_doctor_report, inspect_and_fix_mcp_configs, BinaryCheck, DoctorReport, McpDuplicateCheck,
-    StaleProcessCheck, REQUIRED_BINARIES,
+    build_doctor_report, inspect_and_fix_mcp_configs, BinaryCheck, McpDuplicateCheck,
+    StaleProcessCheck, SystemDoctorReport, REQUIRED_BINARIES,
 };
 #[cfg(any(unix, test))]
 pub use waylode_lib::doctor::{detect_stale_processes, parse_ps_etime_secs};
