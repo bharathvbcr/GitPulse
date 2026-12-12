@@ -703,6 +703,63 @@ tool_args! {
     }
 }
 
+fn parse_pr_numbers(raw: Option<&[String]>) -> Result<Option<Vec<u64>>, String> {
+    let Some(items) = raw else {
+        return Ok(None);
+    };
+    if items.is_empty() {
+        return Ok(None);
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let trimmed = item.trim().trim_start_matches('#');
+        let num = trimmed
+            .parse::<u64>()
+            .map_err(|_| format!("invalid PR number {item:?} (expected positive integer)"))?;
+        if num == 0 {
+            return Err("PR number must be >= 1".to_string());
+        }
+        out.push(num);
+    }
+    Ok(Some(out))
+}
+
+tool_args! {
+    struct PrClusterArgs {
+        repo_path: String = repo_spec(),
+        base: Option<String> = Spec::bytes(
+            "Optional target base branch or ref (defaults to the repository default base)",
+            1,
+            256,
+        ),
+        prs: Option<Vec<String>> = Spec::bytes_array(
+            "Optional PR numbers to inspect (e.g. [\"42\", \"43\"]); omit to cluster all locally fetched PR refs",
+            crate::engine::pr_planner::MAX_PRS_PER_RUN,
+            20,
+        ),
+    }
+}
+
+tool_args! {
+    struct PrPlanArgs {
+        repo_path: String = repo_spec(),
+        base: Option<String> = Spec::bytes(
+            "Optional target base branch or ref (defaults to the repository default base)",
+            1,
+            256,
+        ),
+        prs: Option<Vec<String>> = Spec::bytes_array(
+            "Optional PR numbers to include in the dry-run plan; omit to plan all locally fetched PR refs",
+            crate::engine::pr_planner::MAX_PRS_PER_RUN,
+            20,
+        ),
+        method: Option<String> = Spec::one_of(
+            "Merge method used in planned gh commands ('merge', 'squash', or 'rebase'; defaults to 'squash')",
+            &crate::engine::pr_planner::ALLOWED_MERGE_METHODS,
+        ),
+    }
+}
+
 tool_args! {
     struct LedgerEventsArgs {
         repo_path: String = repo_spec(),
@@ -3117,6 +3174,76 @@ fn build_tools() -> Vec<Value> {
             ),
         ),
         tool(
+            "waylode_pr_cluster",
+            "Cluster local pull requests by canonical patch-ID",
+            "Read-only local clustering of fetched pull request refs (`refs/remotes/pr/<n>` or `refs/pull/<n>/head`) using canonical `git patch-id --stable` against each PR's merge-base with `base`. Groups duplicate patches deterministically (oldest PR number as `canonical_pr`) without network calls or ref/ODB mutations.",
+            PrClusterArgs::properties(),
+            &PrClusterArgs::required(),
+            ok_error_output(
+                json!({
+                    "repo_path": { "type": "string" },
+                    "base": { "type": "string" },
+                    "base_oid": { "type": "string" },
+                    "total_prs": { "type": "integer", "minimum": 0 },
+                    "unique_clusters": { "type": "integer", "minimum": 0 },
+                    "duplicate_count": { "type": "integer", "minimum": 0 },
+                    "truncated": { "type": "boolean" },
+                    "clusters": { "type": "array" }
+                }),
+                &[
+                    "repo_path",
+                    "base",
+                    "base_oid",
+                    "total_prs",
+                    "unique_clusters",
+                    "duplicate_count",
+                    "truncated",
+                    "clusters",
+                ],
+            ),
+        ),
+        tool(
+            "waylode_pr_plan",
+            "Dry-run merge plan for local pull requests",
+            "Read-only quarantined dry-run merge planner over locally fetched pull request refs. Detects duplicate patches via canonical `git patch-id`, stack dependencies (`depends_on`/`blocks`), locked-in branches (`waylode.lockedBranch`, `archive/`, protected branches), and individual/sequential `git merge-tree` conflicts inside an object quarantine without mutating local or remote state. Emits reviewable `gh pr merge` / `gh pr close` commands for explicit owner approval.",
+            PrPlanArgs::properties(),
+            &PrPlanArgs::required(),
+            ok_error_output(
+                json!({
+                    "repo_path": { "type": "string" },
+                    "base": { "type": "string" },
+                    "base_oid": { "type": "string" },
+                    "method": { "type": "string" },
+                    "total_prs": { "type": "integer", "minimum": 0 },
+                    "ready_count": { "type": "integer", "minimum": 0 },
+                    "duplicate_count": { "type": "integer", "minimum": 0 },
+                    "conflict_count": { "type": "integer", "minimum": 0 },
+                    "blocked_count": { "type": "integer", "minimum": 0 },
+                    "locked_in_count": { "type": "integer", "minimum": 0 },
+                    "truncated": { "type": "boolean" },
+                    "approval_receipt_dir": { "type": "string" },
+                    "plan": { "type": "array" },
+                    "commands": { "type": "array", "items": { "type": "string" } }
+                }),
+                &[
+                    "repo_path",
+                    "base",
+                    "base_oid",
+                    "method",
+                    "total_prs",
+                    "ready_count",
+                    "duplicate_count",
+                    "conflict_count",
+                    "blocked_count",
+                    "locked_in_count",
+                    "truncated",
+                    "approval_receipt_dir",
+                    "plan",
+                    "commands",
+                ],
+            ),
+        ),
+        tool(
             "waylode_change_context",
             "Change context",
             "In-flight context for one worktree: branch, dirty files, parked merge/rebase, bound task, and collisions that involve it.",
@@ -5200,7 +5327,7 @@ fn discover_result(modern: bool) -> Value {
             json!({
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": capabilities(),
-                "instructions": "Waylode control plane (86 canonical tools by default: 74 waylode_* + 12 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
+                "instructions": "Waylode control plane (88 canonical tools by default: 76 waylode_* + 12 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_pr_cluster, waylode_pr_plan, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
             }),
         ),
         DISCOVER_TTL_MS,
@@ -5773,6 +5900,29 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     retry,
                 )
             }))
+        }
+        "waylode_pr_cluster" => {
+            let a: PrClusterArgs = parse(name, arguments)?;
+            let prs = parse_pr_numbers(a.prs.as_deref())?;
+            let report = crate::engine::pr_planner::cluster_prs(
+                &a.repo_path,
+                a.base.as_deref(),
+                prs.as_deref(),
+            )
+            .map_err(|e| e.into_message())?;
+            serde_json::to_value(report).map_err(|e| format!("serialize pr cluster report: {e}"))
+        }
+        "waylode_pr_plan" => {
+            let a: PrPlanArgs = parse(name, arguments)?;
+            let prs = parse_pr_numbers(a.prs.as_deref())?;
+            let report = crate::engine::pr_planner::plan_prs(
+                &a.repo_path,
+                a.base.as_deref(),
+                prs.as_deref(),
+                a.method.as_deref(),
+            )
+            .map_err(|e| e.into_message())?;
+            serde_json::to_value(report).map_err(|e| format!("serialize pr plan report: {e}"))
         }
         "waylode_change_context" => {
             let a: ChangeContextArgs = parse(name, arguments)?;
@@ -10628,6 +10778,14 @@ mod tests {
         (
             "waylode_merge_conflicts",
             "no two fixture worktrees sit on different commits, so there are no pairs",
+        ),
+        (
+            "waylode_pr_cluster",
+            "fixture repositories have no fetched PR refs; cluster bounds are held by pr_planner engine tests",
+        ),
+        (
+            "waylode_pr_plan",
+            "fixture repositories have no fetched PR refs; plan bounds are held by pr_planner engine tests",
         ),
         (
             "waylode_ledger_events",
@@ -15615,6 +15773,8 @@ mod tests {
             ("waylode_active_changes", ActiveChangesArgs),
             ("waylode_collision_risk", CollisionRiskArgs),
             ("waylode_merge_conflicts", RepoArgs),
+            ("waylode_pr_cluster", PrClusterArgs),
+            ("waylode_pr_plan", PrPlanArgs),
             ("waylode_change_context", ChangeContextArgs),
             ("waylode_ledger_events", LedgerEventsArgs),
             ("waylode_turn_checkpoints", TurnCheckpointsArgs),
@@ -15769,6 +15929,8 @@ mod tests {
                 ("waylode_active_changes", ActiveChangesArgs),
                 ("waylode_collision_risk", CollisionRiskArgs),
                 ("waylode_merge_conflicts", RepoArgs),
+                ("waylode_pr_cluster", PrClusterArgs),
+                ("waylode_pr_plan", PrPlanArgs),
                 ("waylode_change_context", ChangeContextArgs),
                 ("waylode_ledger_events", LedgerEventsArgs),
                 ("waylode_turn_checkpoints", TurnCheckpointsArgs),

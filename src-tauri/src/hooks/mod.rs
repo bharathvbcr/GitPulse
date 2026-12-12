@@ -2689,6 +2689,9 @@ fn command_gate_call_with_steward(
     gather: impl FnOnce() -> load_gate::Gathered,
     unclassified_steward: impl FnOnce() -> Option<crate::harness::steward::ActiveThrottleRecord>,
 ) -> HookOutput {
+    if let Some(denial) = pr_mutation_guard::run(input) {
+        return denial;
+    }
     let guard = under_bypass(input, signal_guard::run(input));
     if signal_guard::refuses(&guard) {
         return guard;
@@ -2696,6 +2699,299 @@ fn command_gate_call_with_steward(
     let load = load_gate::judge_with_steward(input, gather, unclassified_steward);
     let gate = command_gate_with(input, run);
     load_gate::fold(signal_guard::combine(guard, gate), load)
+}
+
+/// Fail-closed PreToolUse guard for `gh pr merge` and `gh pr close`.
+///
+/// Requires a matching, unexpired local approval receipt at
+/// `<git-common-dir>/waylode/pr-approvals/pr-<n>.json` tied to the exact PR
+/// number, action (`merge` or `close`), and head SHA. Bypass mode and an absent
+/// MANVI harness never waive this guard.
+mod pr_mutation_guard {
+    use super::*;
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) struct GhPrMutation {
+        pub action: String,
+        pub pr: Option<u64>,
+        pub match_head_commit: Option<String>,
+    }
+
+    pub(super) fn run(input: &HookInput) -> Option<HookOutput> {
+        run_at(input, crate::engine::pr_planner::now_unix_secs())
+    }
+
+    pub(super) fn run_at(input: &HookInput, now_unix: u64) -> Option<HookOutput> {
+        let cmd = input.command.trim();
+        if cmd.is_empty() {
+            return None;
+        }
+        let mutations = detect_gh_pr_mutations(cmd);
+        if mutations.is_empty() {
+            return None;
+        }
+
+        let repo_root = find_git_root(Path::new(&input.cwd));
+        for m in mutations {
+            let Some(pr) = m.pr else {
+                return Some(deny_pr_mutation(format!(
+                    "Blocked `gh pr {}`: explicit PR number and matching local approval receipt \
+                     are required by waylode-hook command-gate.",
+                    m.action
+                )));
+            };
+            let Some(ref root) = repo_root else {
+                return Some(deny_pr_mutation(format!(
+                    "Blocked `gh pr {} #{pr}`: could not resolve git repository root from {:?} \
+                     to verify local approval receipt (fail closed).",
+                    m.action, input.cwd
+                )));
+            };
+            if let Err(reason) = crate::engine::pr_planner::verify_pr_approval(
+                root,
+                pr,
+                &m.action,
+                m.match_head_commit.as_deref(),
+                now_unix,
+            ) {
+                return Some(deny_pr_mutation(format!(
+                    "Blocked `gh pr {} #{pr}`: {reason}. Obtain explicit owner approval and \
+                     record a receipt at <git-common-dir>/{}/pr-{pr}.json before executing.",
+                    m.action,
+                    crate::engine::pr_planner::PR_APPROVALS_REL_DIR
+                )));
+            }
+        }
+        None
+    }
+
+    fn deny_pr_mutation(reason: String) -> HookOutput {
+        HookOutput {
+            hook_specific_output: Some(decision(PRE_TOOL_USE, PermissionDecision::Deny, reason)),
+            system_message: None,
+        }
+    }
+
+    /// Splits a shell command line into simple command token vectors across
+    /// `;`, `&&`, `||`, `|`, `\n`, `(`, `)`, and backticks while honoring
+    /// single/double quotes and backslash escapes.
+    fn split_command_segments(cmd: &str) -> Vec<Vec<String>> {
+        let mut segments: Vec<Vec<String>> = Vec::new();
+        let mut current_seg: Vec<String> = Vec::new();
+        let mut current_tok = String::new();
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut chars = cmd.chars().peekable();
+
+        let flush_tok = |seg: &mut Vec<String>, tok: &mut String| {
+            if !tok.is_empty() {
+                seg.push(std::mem::take(tok));
+            }
+        };
+        let flush_seg = |segs: &mut Vec<Vec<String>>, seg: &mut Vec<String>, tok: &mut String| {
+            flush_tok(seg, tok);
+            if !seg.is_empty() {
+                segs.push(std::mem::take(seg));
+            }
+        };
+
+        while let Some(c) = chars.next() {
+            if in_single {
+                if c == '\'' {
+                    in_single = false;
+                } else {
+                    current_tok.push(c);
+                }
+                continue;
+            }
+            if in_double {
+                if c == '"' {
+                    in_double = false;
+                } else if c == '\\' {
+                    if let Some(next) = chars.next() {
+                        current_tok.push(next);
+                    }
+                } else {
+                    current_tok.push(c);
+                }
+                continue;
+            }
+            match c {
+                '\'' => in_single = true,
+                '"' => in_double = true,
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        current_tok.push(next);
+                    }
+                }
+                ';' | '\n' | '(' | ')' | '`' => {
+                    flush_seg(&mut segments, &mut current_seg, &mut current_tok)
+                }
+                '|' => {
+                    if chars.peek() == Some(&'|') {
+                        chars.next();
+                    }
+                    flush_seg(&mut segments, &mut current_seg, &mut current_tok);
+                }
+                '&' => {
+                    if chars.peek() == Some(&'&') {
+                        chars.next();
+                        flush_seg(&mut segments, &mut current_seg, &mut current_tok);
+                    } else {
+                        flush_seg(&mut segments, &mut current_seg, &mut current_tok);
+                    }
+                }
+                c if c.is_whitespace() => flush_tok(&mut current_seg, &mut current_tok),
+                other => current_tok.push(other),
+            }
+        }
+        flush_seg(&mut segments, &mut current_seg, &mut current_tok);
+        segments
+    }
+
+    fn is_env_assignment(tok: &str) -> bool {
+        let Some((name, _)) = tok.split_once('=') else {
+            return false;
+        };
+        !name.is_empty()
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && !name.starts_with(|c: char| c.is_ascii_digit())
+    }
+
+    fn parse_pr_selector(raw: &str) -> Option<u64> {
+        let trimmed = raw.trim().trim_start_matches('#');
+        if let Ok(n) = trimmed.parse::<u64>() {
+            if n > 0 {
+                return Some(n);
+            }
+        }
+        if let Some(idx) = trimmed.find("/pull/") {
+            let after = &trimmed[idx + "/pull/".len()..];
+            let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(n) = digits.parse::<u64>() {
+                if n > 0 {
+                    return Some(n);
+                }
+            }
+        }
+        None
+    }
+
+    pub(super) fn detect_gh_pr_mutations(cmd: &str) -> Vec<GhPrMutation> {
+        let mut found = Vec::new();
+        for seg in split_command_segments(cmd) {
+            let mut idx = 0;
+            while idx < seg.len() {
+                let tok = seg[idx].as_str();
+                if is_env_assignment(tok) {
+                    idx += 1;
+                    continue;
+                }
+                let base = Path::new(tok)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(tok);
+                if matches!(base, "env" | "command" | "exec" | "nohup" | "time" | "nice") {
+                    idx += 1;
+                    while idx < seg.len()
+                        && (seg[idx].starts_with('-') || is_env_assignment(&seg[idx]))
+                    {
+                        idx += 1;
+                    }
+                    continue;
+                }
+                break;
+            }
+            if idx >= seg.len() {
+                continue;
+            }
+            let bin = Path::new(&seg[idx])
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&seg[idx]);
+            if !bin.eq_ignore_ascii_case("gh") && !bin.eq_ignore_ascii_case("gh.exe") {
+                continue;
+            }
+            idx += 1;
+
+            // Skip global gh flags before `pr`.
+            while idx < seg.len() {
+                let tok = seg[idx].as_str();
+                if matches!(tok, "-R" | "--repo" | "--hostname") {
+                    idx += 2;
+                    continue;
+                }
+                if tok.starts_with("--repo=") || tok.starts_with("--hostname=") {
+                    idx += 1;
+                    continue;
+                }
+                if tok.starts_with('-') {
+                    idx += 1;
+                    continue;
+                }
+                break;
+            }
+            if idx + 1 >= seg.len() || seg[idx] != "pr" {
+                continue;
+            }
+            let sub = seg[idx + 1].as_str();
+            if sub != "merge" && sub != "close" {
+                continue;
+            }
+            let action = sub.to_string();
+            idx += 2;
+
+            let mut pr: Option<u64> = None;
+            let mut match_head_commit: Option<String> = None;
+            while idx < seg.len() {
+                let tok = seg[idx].as_str();
+                if tok == "--match-head-commit" {
+                    if let Some(val) = seg.get(idx + 1) {
+                        match_head_commit = Some(val.clone());
+                    }
+                    idx += 2;
+                    continue;
+                }
+                if let Some(val) = tok.strip_prefix("--match-head-commit=") {
+                    match_head_commit = Some(val.to_string());
+                    idx += 1;
+                    continue;
+                }
+                if matches!(
+                    tok,
+                    "-R" | "--repo"
+                        | "-t"
+                        | "--subject"
+                        | "-b"
+                        | "--body"
+                        | "-F"
+                        | "--body-file"
+                        | "-A"
+                        | "--author-email"
+                        | "-c"
+                        | "--comment"
+                ) {
+                    idx += 2;
+                    continue;
+                }
+                if tok.starts_with('-') {
+                    idx += 1;
+                    continue;
+                }
+                if pr.is_none() {
+                    pr = parse_pr_selector(tok);
+                }
+                idx += 1;
+            }
+
+            found.push(GhPrMutation {
+                action,
+                pr,
+                match_head_commit,
+            });
+        }
+        found
+    }
 }
 
 /// Judges one command line the way the hook does, on `lane`'s sidecar.
@@ -16758,5 +17054,166 @@ mod hook_peer_identity_tests {
         let without: HookPeerRecord =
             serde_json::from_value(serde_json::json!({ "pid": 7, "proc_start_ns": 9 })).unwrap();
         assert_eq!(without.proc_identity, None);
+    }
+}
+
+#[cfg(test)]
+mod pr_mutation_guard_tests {
+    use super::*;
+    use crate::engine::git_cli::resolve_git_common_dir;
+    use crate::engine::pr_planner::{approval_receipt_path, sync_pr_refs, PrApprovalReceipt};
+    use std::process::Command;
+
+    fn run_git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn setup_repo_with_pr() -> (tempfile::TempDir, PathBuf, String) {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("remote.git");
+        let work = tmp.path().join("repo");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        run_git(&bare, &["init", "--bare", "-b", "main"]);
+        run_git(&work, &["init", "-b", "main"]);
+        run_git(&work, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        std::fs::write(work.join("base.txt"), "base\n").unwrap();
+        run_git(&work, &["add", "base.txt"]);
+        run_git(&work, &["commit", "-q", "-m", "initial"]);
+        run_git(&work, &["push", "-q", "-u", "origin", "main"]);
+
+        run_git(&work, &["checkout", "-q", "--detach", "main"]);
+        std::fs::write(work.join("feat.txt"), "feat\n").unwrap();
+        run_git(&work, &["add", "feat.txt"]);
+        run_git(&work, &["commit", "-q", "-m", "feat"]);
+        let oid = run_git(&work, &["rev-parse", "HEAD"]);
+        run_git(
+            &work,
+            &[
+                "push",
+                "-q",
+                bare.to_str().unwrap(),
+                &format!("{oid}:refs/pull/42/head"),
+            ],
+        );
+        run_git(&work, &["checkout", "-q", "main"]);
+        sync_pr_refs(
+            work.to_str().unwrap(),
+            Some("origin"),
+            Some(&[42]),
+            Some("main"),
+        )
+        .expect("sync");
+        (tmp, work, oid)
+    }
+
+    fn hook_input(cwd: &Path, command: &str) -> HookInput {
+        HookInput {
+            hook_event_name: PRE_TOOL_USE.to_string(),
+            cwd: cwd.to_string_lossy().to_string(),
+            tool_name: "Bash".to_string(),
+            command: command.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn is_denied(out: &Option<HookOutput>) -> bool {
+        out.as_ref()
+            .and_then(|o| o.hook_specific_output.as_ref())
+            .and_then(|s| s.permission_decision)
+            == Some(PermissionDecision::Deny)
+    }
+
+    #[test]
+    fn detects_gh_pr_merge_and_close_across_shell_constructs() {
+        let m1 = pr_mutation_guard::detect_gh_pr_mutations(
+            "echo ok && GH_REPO=a/b /usr/bin/gh pr merge 42 --squash --match-head-commit deadbeef",
+        );
+        assert_eq!(m1.len(), 1);
+        assert_eq!(m1[0].action, "merge");
+        assert_eq!(m1[0].pr, Some(42));
+        assert_eq!(m1[0].match_head_commit.as_deref(), Some("deadbeef"));
+
+        let m2 = pr_mutation_guard::detect_gh_pr_mutations(
+            "gh -R owner/repo pr close https://github.com/owner/repo/pull/99 --comment 'dup'",
+        );
+        assert_eq!(m2.len(), 1);
+        assert_eq!(m2[0].action, "close");
+        assert_eq!(m2[0].pr, Some(99));
+
+        // Read-only gh pr commands are not flagged
+        assert!(pr_mutation_guard::detect_gh_pr_mutations("gh pr view 42 --json state").is_empty());
+        assert!(pr_mutation_guard::detect_gh_pr_mutations("gh pr list --state open").is_empty());
+    }
+
+    #[test]
+    fn blocks_unapproved_expired_or_mismatched_gh_pr_mutations_and_allows_valid_receipt() {
+        let (_tmp, work, head_sha) = setup_repo_with_pr();
+        let merge_cmd = format!("gh pr merge 42 --squash --match-head-commit {head_sha}");
+        let close_cmd = "gh pr close 42 --comment 'dup'";
+
+        // 1. Missing receipt -> Deny for both merge and close
+        assert!(is_denied(&pr_mutation_guard::run_at(
+            &hook_input(&work, &merge_cmd),
+            1000
+        )));
+        assert!(is_denied(&pr_mutation_guard::run_at(
+            &hook_input(&work, close_cmd),
+            1000
+        )));
+        // Missing PR number -> fail closed Deny
+        assert!(is_denied(&pr_mutation_guard::run_at(
+            &hook_input(&work, "gh pr merge --squash"),
+            1000
+        )));
+
+        // 2. Write valid merge receipt
+        let common = resolve_git_common_dir(&work).unwrap();
+        let receipt_path = approval_receipt_path(&common, 42);
+        std::fs::create_dir_all(receipt_path.parent().unwrap()).unwrap();
+        let receipt = PrApprovalReceipt {
+            pr: 42,
+            action: "merge".to_string(),
+            head_sha: head_sha.clone(),
+            approved_at_unix: 900,
+            expires_at_unix: 2000,
+            approved_by: "owner".to_string(),
+        };
+        std::fs::write(&receipt_path, serde_json::to_string(&receipt).unwrap()).unwrap();
+
+        // Valid merge -> allowed (None from guard)
+        assert!(pr_mutation_guard::run_at(&hook_input(&work, &merge_cmd), 1000).is_none());
+        // Expired merge -> Deny
+        assert!(is_denied(&pr_mutation_guard::run_at(
+            &hook_input(&work, &merge_cmd),
+            2001
+        )));
+        // Close with merge receipt -> Deny
+        assert!(is_denied(&pr_mutation_guard::run_at(
+            &hook_input(&work, close_cmd),
+            1000
+        )));
+        // Different head SHA -> Deny
+        let wrong_cmd =
+            "gh pr merge 42 --squash --match-head-commit 1111111111111111111111111111111111111111";
+        assert!(is_denied(&pr_mutation_guard::run_at(
+            &hook_input(&work, wrong_cmd),
+            1000
+        )));
     }
 }

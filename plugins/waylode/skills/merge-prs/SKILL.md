@@ -38,49 +38,63 @@ For local unpushed branches, use `waylode:commit-and-merge` instead; if you need
    - Prefer the one its recent history uses: `gh pr list --state merged --limit 20 --json number,mergeCommit`, plus the default branch's `git log --first-parent` (merge commits or single squashed commits).
    - If two are allowed and history does not settle it, ask.
 
-## 1. List
+## 1. Sync refs and cluster duplicates locally
 
-Run `gh pr list --state open --limit 200 --json number,title,author,headRefName,headRefOid,baseRefName,isDraft,isCrossRepository,mergeable,mergeStateStatus,reviewDecision,labels,updatedAt`.
-- If 200 come back, there may be more. Say so, rather than presenting the list as complete.
-- `mergeable` can read `UNKNOWN` while GitHub computes it. Re-read that pull request after a few seconds, at most three times, and then report it as unknown.
+1. **Fetch PR heads locally** without serial `gh pr diff` loops:
+   - Run `waylode-worktree pr sync --repo <abs-path> --json` (or pass `--prs <n1,n2>` when scoping to specific pull requests). This fetches `refs/pull/<n>/head` into `refs/remotes/pr/<n>` locally.
+2. **Cluster duplicate pull requests** using canonical `git patch-id`:
+   - Call `waylode_pr_cluster` with `repo_path` (or run `waylode-worktree pr cluster --repo <abs-path> --json`).
+   - Duplicate pull requests with identical canonical `patch_id` are grouped under the lowest `canonical_pr` number; flag duplicates for closure instead of reviewing or merging them twice.
+3. **Read GitHub PR metadata** for draft, review, and check status:
+   - Run `gh pr list --state open --limit 200 --json number,title,author,headRefName,headRefOid,baseRefName,isDraft,isCrossRepository,mergeable,mergeStateStatus,reviewDecision,labels,updatedAt`.
+   - If 200 come back, there may be more. Say so, rather than presenting the list as complete.
+   - `mergeable` can read `UNKNOWN` while GitHub computes it. Re-read that pull request after a few seconds, at most three times, and then report it as unknown.
 
-## 2. Sort
+## 2. Dry-run plan and classify
 
-**Read the checks.** Run `gh pr checks <n> --required --json name,state,bucket` and read the `bucket` of each row. With `--json` the command exits 0 even while checks are pending, so never judge by its exit status.
-- An empty list, or an error saying there are no required checks, means **no required checks**.
-- In that case, read `gh pr checks <n> --json name,state,bucket` too, and report what ran.
+1. **Run the local quarantined dry-run planner:**
+   - Call `waylode_pr_plan` with `repo_path` and `method` (`merge` | `squash` | `rebase`) — or run `waylode-worktree pr dry-run --repo <abs-path> --method <method> --json`.
+   - The planner executes strictly locally inside an object quarantine (zero remote mutations, zero repo ODB writes) and reports:
+     - canonical vs `skip_duplicate` pull requests;
+     - `depends_on` / `blocks` stack dependencies and bottom-first merge ordering;
+     - `conflict_with_base` and `conflict_in_sequence` with exact conflicting paths;
+     - `locked_in` heads (`waylode.lockedBranch`, `archive/`, protected branches) that must never be deleted;
+     - exact planned `gh pr merge` and `gh pr close` commands for owner review.
+2. **Read required checks** for candidate ready pull requests:
+   - Run `gh pr checks <n> --required --json name,state,bucket` and read the `bucket` of each row. With `--json` the command exits 0 even while checks are pending, so never judge by its exit status.
+   - An empty list, or an error saying there are no required checks, means **no required checks**. In that case, read `gh pr checks <n> --json name,state,bucket` too, and report what ran.
 
-Then check each pull request in order, and put it in the first bucket that fits.
+Combine the local dry-run plan with GitHub metadata into these buckets (first match wins):
 
 | Bucket | When |
 |---|---|
+| skip: duplicate | `waylode_pr_cluster` / `waylode_pr_plan` marks it `skip_duplicate` (identical canonical `git patch-id`) |
 | skip: draft | `isDraft` |
 | skip: not into the default branch | `baseRefName` is neither the default branch nor another open pull request's head (a stack) |
-| skip: conflicts | `mergeable` is `CONFLICTING` (`mergeStateStatus` `DIRTY`) |
+| skip: conflicts | `waylode_pr_plan` reports `conflict_with_base` or `conflict_in_sequence`, or `mergeable` is `CONFLICTING` (`mergeStateStatus` `DIRTY`) |
 | skip: changes requested | `reviewDecision` is `CHANGES_REQUESTED` |
 | checks failing | a required check's bucket is `fail` or `cancel` |
 | checks pending | a required check's bucket is `pending` |
 | no checks | no required checks: nothing has verified it |
 | behind | `mergeStateStatus` is `BEHIND`: the base protection wants it up to date |
-| blocked | `mergeStateStatus` is `BLOCKED`: a required review, a required conversation resolution or another rule is unmet. Name which one; GitHub's branch protection decides, not this skill. |
+| blocked | `mergeStateStatus` is `BLOCKED` or `blocked_by_stack` in `waylode_pr_plan`. Name which rule or base PR blocks it. |
 | needs review | no person has approved the diff (`reviewDecision` empty or `REVIEW_REQUIRED`), and nothing above applies |
-| ready | `mergeStateStatus` `CLEAN`, `HAS_HOOKS` or `UNSTABLE`, every required check passing, and the diff approved by a person or reviewed in step 3 |
+| ready | `waylode_pr_plan` reports `ready`, `mergeStateStatus` is `CLEAN`, `HAS_HOOKS`, or `UNSTABLE`, every required check passes, and the diff is approved by a person or reviewed in step 3 |
 
 **Only ready pull requests merge.** A "needs review" pull request becomes ready only if step 3 finds nothing critical, and GitHub itself does not block it.
 
-**Stacks.** A pull request whose base is another open pull request's head merges after that one.
+**Stacks.** `waylode_pr_plan` orders stacks bottom-first via `depends_on` / `blocks`.
 - Once the lower one has merged, the upper one's base must change to the default branch (`gh pr edit <n> --base <default>`). Ask before doing that.
 - Never delete the lower branch while the upper pull request still targets it.
 
-**No checks.** A pull request nothing has verified is not ready. Offer to verify it locally:
-1. Fetch its head into a local ref: `git fetch origin +pull/<n>/head:refs/remotes/pr/<n>`. The `+` lets it follow a force-push.
-2. Check that the fetched sha equals the pull request's `headRefOid`. If it differs, the head moved: re-read the pull request.
-3. Verify it as `waylode:commit-and-merge` step 4 does, with this skill holding `coordinator.lock`. That uses the repository's full gate, or `waylode:merge-train` for several pull requests.
+**No checks.** A pull request nothing has verified is not ready. Offer to verify it locally using its already-synced `refs/remotes/pr/<n>` ref:
+1. Check that `refs/remotes/pr/<n>` equals the pull request's `headRefOid`. If it differs, re-run `waylode-worktree pr sync` and re-read the pull request.
+2. Verify it as `waylode:commit-and-merge` step 4 does, with this skill holding `coordinator.lock`. That uses the repository's full gate, or `waylode:merge-train` for several pull requests.
 
 ## 3. Review
 
-**What gets reviewed:** every pull request in "needs review", and any ready one whose diff no person has approved.
-- Review `gh pr diff <n>` with the strongest model the host has (in Claude Code, an `Agent` with `model: "opus"`; on Antigravity, Codex, Cursor, or OpenCode, the host's strongest review model or subagent).
+**What gets reviewed:** every canonical (non-duplicate) pull request in "needs review", and any ready one whose diff no person has approved.
+- Inspect the local diff against its merge-base (`git diff <merge_base>..refs/remotes/pr/<n>`) with the strongest model the host has (in Claude Code, an `Agent` with `model: "opus"`; on Antigravity, Codex, Cursor, or OpenCode, the host's strongest review model or subagent).
 - Give the reviewer the pull request's description, `waylode_provenance` (when the head commits exist locally), `devmap_impact` on the symbols the diff changes, and the repository's instructions.
 - Ask for correctness bugs, regressions, missing tests, and anything that widens access or touches secrets.
 
@@ -88,25 +102,29 @@ Then check each pull request in order, and put it in the first bucket that fits.
 - A model review informs the owner. It never satisfies the repository's own review requirement.
 - A critical finding moves that pull request to skip. Offer to post the finding as a pull request comment, but only post it with the owner's yes.
 
-## 4. Plan, then get a yes
+## 4. Plan, then get a yes (and approval receipt)
 
-Show one row per pull request:
+Present the `waylode_pr_plan` table — one row per pull request:
 - number and title;
-- bucket;
-- the head sha to pin (`headRefOid` as read now);
-- the method;
+- bucket (and duplicate target / stack dependencies / conflict paths if any);
+- the head sha to pin (`headRefOid` matching `refs/remotes/pr/<n>`);
+- the method and exact planned `gh` command;
 - the order;
 - whether its head branch is locked-in.
 
-**Order.** Stacks go bottom first. Otherwise the oldest ready pull request goes first, then the smallest. Wait for the owner's yes, and take the plan as they edit it.
+**Order.** `waylode_pr_plan` orders stacks bottom-first and otherwise oldest ready pull request first. Wait for the owner's explicit yes, and take the plan as they edit it.
 
-## 5. Merge, one at a time
+**Hook-enforced approval receipt.** `waylode-hook command-gate` fails closed on `gh pr merge` and `gh pr close` unless a matching, unexpired local approval receipt exists at `<git-common-dir>/waylode/pr-approvals/pr-<n>.json` with `{ "pr": <n>, "action": "merge" | "close", "head_sha": "<40-hex>", "approved_at_unix": <sec>, "expires_at_unix": <sec>, "approved_by": "<owner>" }`. Only proceed after the owner approves the plan and issues the matching receipt(s).
+
+## 5. Execute approved `gh` commands, one at a time
 
 For each pull request in the approved order:
 1. **Re-read it** (`gh pr view <n> --json headRefOid,mergeable,mergeStateStatus,reviewDecision`).
    - Stop on that pull request if its head is no longer the pinned sha, or if it is no longer mergeable.
    - The earlier merges moved the base, so `BEHIND` and new conflicts show up here.
-2. **Merge:** `gh pr merge <n> --<method> --match-head-commit <pinned sha>`.
+2. **Run the planned command** (guarded by `waylode-hook command-gate`):
+   - Merge: `gh pr merge <n> --<method> --match-head-commit <pinned sha>`.
+   - Duplicate close (only if approved by the owner): `gh pr close <n> --comment "Duplicate of #<canonical_pr> (canonical patch-id <short>)"`.
    - Add `--delete-branch` only if the owner asked for it and the head branch is not locked-in. That flag deletes the local branch as well as the remote one.
    - When `deleteBranchOnMerge` is on, the remote head is deleted anyway. Only merge a locked-in head after the owner's explicit yes from "Before you start".
    - In a merge queue, gh adds the pull request to the queue instead of merging it. Report it as queued, not merged.
