@@ -19,8 +19,9 @@
 //!   shell ([`quote`]). Nothing the page sends is pasted into a command line
 //!   unquoted.
 
+use sha2::{Digest, Sha256};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// The most hosts read from `~/.ssh/config`.
@@ -28,6 +29,11 @@ const MAX_HOSTS: usize = 200;
 const MAX_CONFIG_BYTES: u64 = 512 * 1024;
 const PROBE_DEADLINE: Duration = Duration::from_secs(20);
 const MAX_PROBE_OUTPUT: usize = 64 * 1024;
+/// How long an idle ControlMaster stays open for turn-boundary reads (seconds).
+pub(crate) const CONTROL_PERSIST_SECS: u64 = 120;
+/// Safe ceiling for Unix domain socket paths across macOS (104) and Linux (108),
+/// reserving space for the trailing NUL terminator.
+pub(crate) const MAX_CONTROL_PATH_BYTES: usize = 103;
 
 /// Options every Mavi ssh call carries.
 ///
@@ -167,6 +173,214 @@ pub(crate) fn remote_script(dir: &str, program: &str, args: &[String]) -> String
     script
 }
 
+/// Returns a deterministic, hashed socket path for `host` inside `base_dir`,
+/// guaranteed to stay within [`MAX_CONTROL_PATH_BYTES`] so OpenSSH never fails
+/// with `ENAMETOOLONG` on long hostnames or usernames.
+pub(crate) fn control_socket_path_for(base_dir: &Path, host: &str) -> Result<PathBuf, String> {
+    if !valid_host(host) {
+        return Err("That is not a host name ssh accepts here.".into());
+    }
+    let digest = Sha256::digest(host.as_bytes());
+    let mut hex = String::with_capacity(16);
+    for byte in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    let path = base_dir.join(format!("mavi-{hex}.sock"));
+    if path.as_os_str().len() > MAX_CONTROL_PATH_BYTES {
+        return Err(format!(
+            "SSH ControlPath exceeds {} bytes: {}",
+            MAX_CONTROL_PATH_BYTES,
+            path.display()
+        ));
+    }
+    Ok(path)
+}
+
+/// Ensures a private `0700` local runtime directory exists for Mavi's SSH
+/// `ControlMaster` sockets, picking a short path that keeps every hashed
+/// socket well under [`MAX_CONTROL_PATH_BYTES`].
+#[cfg(unix)]
+pub(crate) fn ensure_control_socket_dir() -> Result<PathBuf, String> {
+    use std::os::unix::fs::PermissionsExt;
+    // SAFETY: `geteuid` has no preconditions and always succeeds.
+    let uid = unsafe { libc::geteuid() };
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
+        candidates.push(PathBuf::from(runtime).join("wl-ssh"));
+    }
+    candidates.push(std::env::temp_dir().join(format!("wl-ssh-{uid}")));
+    candidates.push(PathBuf::from(format!("/tmp/wl-ssh-{uid}")));
+
+    let sample_suffix_len = "/mavi-0123456789abcdef.sock".len();
+    for dir in candidates {
+        if dir.as_os_str().len() + sample_suffix_len > MAX_CONTROL_PATH_BYTES {
+            continue;
+        }
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let meta =
+            std::fs::symlink_metadata(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            continue;
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("{}: {e}", dir.display()))?;
+        return Ok(dir);
+    }
+    Err("Could not create a private 0700 directory for SSH ControlMaster sockets.".into())
+}
+
+/// Detects and removes a stale local `ControlMaster` Unix socket (one whose
+/// master process has exited so `connect` is refused). Never removes regular
+/// files, symlinks, or live sockets. Returns `true` when a stale socket was
+/// removed.
+#[cfg(unix)]
+pub(crate) fn cleanup_stale_control_socket(path: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::net::UnixStream;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_socket() {
+        return false;
+    }
+    match UnixStream::connect(path) {
+        Ok(_) => false,
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::InvalidInput
+            ) =>
+        {
+            std::fs::remove_file(path).is_ok()
+        }
+        Err(_) => false,
+    }
+}
+
+/// Removes an existing Unix socket file at `path` (never regular files or
+/// symlinks), used when OpenSSH reports a dead or wedged control master.
+#[cfg(unix)]
+pub(crate) fn force_remove_control_socket(path: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_socket() {
+        return false;
+    }
+    std::fs::remove_file(path).is_ok()
+}
+
+/// Prepares the per-host `ControlMaster` socket path, cleaning up any stale
+/// socket before returning it.
+#[cfg(unix)]
+pub(crate) fn prepare_control_socket(host: &str) -> Option<PathBuf> {
+    let dir = ensure_control_socket_dir().ok()?;
+    let path = control_socket_path_for(&dir, host).ok()?;
+    let _ = cleanup_stale_control_socket(&path);
+    Some(path)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn prepare_control_socket(_host: &str) -> Option<PathBuf> {
+    None
+}
+
+/// Removes a stale or dead local `ControlMaster` socket for `host` before a
+/// reconnect attempt so a dead master never wedges retries.
+#[cfg(unix)]
+pub(crate) fn cleanup_control_socket_for_host(host: &str, force: bool) -> bool {
+    let Ok(dir) = ensure_control_socket_dir() else {
+        return false;
+    };
+    let Ok(path) = control_socket_path_for(&dir, host) else {
+        return false;
+    };
+    if force {
+        force_remove_control_socket(&path)
+    } else {
+        cleanup_stale_control_socket(&path)
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn cleanup_control_socket_for_host(_host: &str, _force: bool) -> bool {
+    false
+}
+
+/// Whether ssh stderr indicates a broken or wedged `ControlMaster` mux socket.
+pub(crate) fn is_control_socket_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    [
+        "control socket connect",
+        "mux_client",
+        "controlpath",
+        "connection closed by remote host",
+        "broken pipe",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// The remote command (for ssh) that attaches stdio to a supervised
+/// `wayloded --mavi-host` session at sequence cursor `after_seq`.
+pub(crate) fn remote_mavi_attach_command(dir: &str, session_id: &str, after_seq: u64) -> String {
+    remote_command(
+        dir,
+        "wayloded",
+        &[
+            "--mavi-attach".into(),
+            session_id.to_owned(),
+            "--after".into(),
+            after_seq.to_string(),
+        ],
+    )
+}
+
+/// The remote command (for ssh) that starts a supervised session inside
+/// `wayloded --mavi-host` (auto-starting the host daemon if needed).
+pub(crate) fn remote_mavi_start_command(
+    dir: &str,
+    spec: &crate::mavi_host::StartSessionSpec,
+) -> Result<String, String> {
+    let json = serde_json::to_string(spec).map_err(|e| e.to_string())?;
+    Ok(remote_command(
+        dir,
+        "wayloded",
+        &["--mavi-start".into(), "--spec".into(), json],
+    ))
+}
+
+/// The remote command (for ssh) that stops a supervised session on
+/// `wayloded --mavi-host`.
+#[allow(dead_code)]
+pub(crate) fn remote_mavi_stop_command(dir: &str, session_id: &str) -> String {
+    remote_command(
+        dir,
+        "wayloded",
+        &["--mavi-stop".into(), session_id.to_owned()],
+    )
+}
+
+/// Checks whether `wayloded` is installed on `host`, multiplexing over the
+/// active `ControlMaster` socket.
+pub(crate) fn host_has_wayloded(host: &str) -> bool {
+    if !valid_host(host) {
+        return false;
+    }
+    let script = in_sh(&format!(
+        "{REMOTE_PATH_PREFIX}; command -v wayloded >/dev/null 2>&1"
+    ));
+    matches!(
+        run_remote(host, &script, Duration::from_secs(10), 1024),
+        Ok((true, _, _))
+    )
+}
+
 /// The remote command (for ssh) that runs `program args…` in `dir`.
 pub(crate) fn remote_command(dir: &str, program: &str, args: &[String]) -> String {
     in_sh(&remote_script(dir, program, args))
@@ -260,10 +474,12 @@ pub(crate) fn remote_tail_script(path: &str, max: u64) -> String {
     )
 }
 
-/// Runs `remote` on `host` with [`SSH_OPTIONS`] and the environment confined
-/// ([`confine_env`]), through the process seam's deadline and output cap: the
-/// one spawn path every Mavi read over ssh shares. Returns whether it exited
-/// cleanly, its stdout and whether that was cut at `max`.
+/// Runs `remote` on `host` with [`SSH_OPTIONS`], a managed per-host
+/// `ControlMaster` socket, and the environment confined ([`confine_env`]),
+/// through the process seam's deadline and output cap: the one spawn path
+/// every Mavi read over ssh shares. If the multiplexed master socket has gone
+/// stale, cleans it up and retries once. Returns whether it exited cleanly,
+/// its stdout and whether that was cut at `max`.
 pub(crate) fn run_remote(
     host: &str,
     remote: &str,
@@ -275,9 +491,35 @@ pub(crate) fn run_remote(
     }
     let program = crate::engine::process::find_external_tool("ssh")
         .ok_or_else(|| "ssh is not installed on this computer.".to_string())?;
-    let args = ssh_args(host, remote);
+    let control_path = prepare_control_socket(host);
+    let args = ssh_args_with_control(host, remote, control_path.as_deref());
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    super::worktree::run_capped_with(&program, &refs, None, deadline, max, confine_env)
+    let first =
+        super::worktree::run_capped_with(&program, &refs, None, deadline, max, confine_env)?;
+    if !first.0 && first.1.is_empty() {
+        if let Some(sock) = control_path.as_deref() {
+            #[cfg(unix)]
+            let removed = cleanup_stale_control_socket(sock);
+            #[cfg(not(unix))]
+            let removed = {
+                let _ = sock;
+                false
+            };
+            if removed {
+                let retry_args = ssh_args_with_control(host, remote, Some(sock));
+                let retry_refs: Vec<&str> = retry_args.iter().map(String::as_str).collect();
+                return super::worktree::run_capped_with(
+                    &program,
+                    &retry_refs,
+                    None,
+                    deadline,
+                    max,
+                    confine_env,
+                );
+            }
+        }
+    }
+    Ok(first)
 }
 
 /// How long a remote fingerprint may take: a connection, then `git status`.
@@ -346,13 +588,34 @@ pub(crate) fn parse_remote_fingerprint_answer(
     }))
 }
 
-/// The full ssh argument list for running `remote` on `host`.
-pub(crate) fn ssh_args(host: &str, remote: &str) -> Vec<String> {
+/// The full ssh argument list for running `remote` on `host`, optionally
+/// multiplexing over `control_path` with `ControlMaster=auto` and
+/// `ControlPersist=120`.
+pub(crate) fn ssh_args_with_control(
+    host: &str,
+    remote: &str,
+    control_path: Option<&Path>,
+) -> Vec<String> {
     let mut args: Vec<String> = SSH_OPTIONS.iter().map(|s| (*s).to_owned()).collect();
+    if let Some(path) = control_path {
+        args.push("-o".into());
+        args.push("ControlMaster=auto".into());
+        args.push("-o".into());
+        args.push(format!("ControlPersist={CONTROL_PERSIST_SECS}"));
+        args.push("-o".into());
+        args.push(format!("ControlPath={}", path.to_string_lossy()));
+    }
     args.push("--".into());
     args.push(host.to_owned());
     args.push(remote.to_owned());
     args
+}
+
+/// The full ssh argument list for running `remote` on `host`, using the
+/// managed per-host `ControlMaster` socket when available.
+pub(crate) fn ssh_args(host: &str, remote: &str) -> Vec<String> {
+    let control = prepare_control_socket(host);
+    ssh_args_with_control(host, remote, control.as_deref())
 }
 
 /// The concrete `Host` aliases in an ssh config text. Patterns (`*`, `?`,
@@ -430,16 +693,20 @@ pub struct MaviProbe {
     /// The repository root on the host, when the directory is in one.
     pub root: Option<String>,
     pub millis: u64,
+    /// Whether `wayloded` is installed on the host for persistent session supervision.
+    pub wayloded: bool,
 }
 
 const PROBE_SCRIPT_MARK_DIR: &str = "MAVI_NO_DIR";
 const PROBE_SCRIPT_MARK_AGENT: &str = "MAVI_AGENT_OK";
 const PROBE_SCRIPT_MARK_REPO: &str = "MAVI_NOT_REPO";
+const PROBE_SCRIPT_MARK_WAYLODED: &str = "MAVI_WAYLODED_OK";
 
 fn probe_script(dir: &str) -> String {
     in_sh(&format!(
         "cd {} 2>/dev/null || {{ echo {PROBE_SCRIPT_MARK_DIR}; exit 0; }}; {REMOTE_PATH_PREFIX}; \
          command -v claude >/dev/null 2>&1 && echo {PROBE_SCRIPT_MARK_AGENT}; \
+         command -v wayloded >/dev/null 2>&1 && echo {PROBE_SCRIPT_MARK_WAYLODED}; \
          git rev-parse --show-toplevel 2>/dev/null || echo {PROBE_SCRIPT_MARK_REPO}",
         quoted_dir(dir)
     ))
@@ -528,17 +795,19 @@ pub(crate) fn classify_probe(
 /// Asks the host whether Mavi can run in `dir`, within [`PROBE_DEADLINE`].
 pub(crate) fn probe(host: &str, dir: &str) -> MaviProbe {
     let started = Instant::now();
-    let done = |kind, message: String, root| MaviProbe {
+    let done = |kind, message: String, root, wayloded| MaviProbe {
         kind,
         message,
         root,
         millis: started.elapsed().as_millis() as u64,
+        wayloded,
     };
     if !valid_host(host) {
         return done(
             MaviProbeKind::Failed,
             "That is not a host name ssh accepts here.".into(),
             None,
+            false,
         );
     }
     if !valid_remote_dir(dir) {
@@ -546,6 +815,7 @@ pub(crate) fn probe(host: &str, dir: &str) -> MaviProbe {
             MaviProbeKind::Failed,
             "Give the directory as an absolute or ~/ path.".into(),
             None,
+            false,
         );
     }
     use crate::engine::process::{self, Incomplete};
@@ -554,31 +824,37 @@ pub(crate) fn probe(host: &str, dir: &str) -> MaviProbe {
             MaviProbeKind::SshMissing,
             "ssh is not installed on this computer.".into(),
             None,
+            false,
         );
+    };
+    let script = probe_script(dir);
+    let control_path = prepare_control_socket(host);
+    let run_once = |control: Option<&Path>| {
+        let args = ssh_args_with_control(host, &script, control);
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let path_var = std::env::var_os("PATH");
+        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+        let mut cmd = process::build_capture_command(
+            &program,
+            &refs,
+            None,
+            &[],
+            path_var.as_deref(),
+            home.as_deref(),
+        );
+        confine_env(&mut cmd);
+        process::run_bounded_capped(cmd, "ssh", PROBE_DEADLINE, None, MAX_PROBE_OUTPUT)
     };
     // Through the process seam: its deadline stops ssh (and anything it
     // started), and both streams are capped.
-    let args = ssh_args(host, &probe_script(dir));
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let path_var = std::env::var_os("PATH");
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-    let mut cmd = process::build_capture_command(
-        &program,
-        &refs,
-        None,
-        &[],
-        path_var.as_deref(),
-        home.as_deref(),
-    );
-    confine_env(&mut cmd);
-    let run = match process::run_bounded_capped(cmd, "ssh", PROBE_DEADLINE, None, MAX_PROBE_OUTPUT)
-    {
+    let mut run = match run_once(control_path.as_deref()) {
         Ok(run) => run,
         Err(e) => {
             return done(
                 MaviProbeKind::Failed,
                 format!("Could not start ssh: {}", e.message()),
                 None,
+                false,
             )
         }
     };
@@ -587,13 +863,32 @@ pub(crate) fn probe(host: &str, dir: &str) -> MaviProbe {
             MaviProbeKind::Timeout,
             "The host took too long to answer.".into(),
             None,
+            false,
         );
+    }
+    let stderr_first = String::from_utf8_lossy(&run.stderr).into_owned();
+    if run.status_code == 255 && is_control_socket_error(&stderr_first) {
+        if let Some(sock) = control_path.as_deref() {
+            #[cfg(unix)]
+            let cleaned = force_remove_control_socket(sock);
+            #[cfg(not(unix))]
+            let cleaned = {
+                let _ = sock;
+                false
+            };
+            if cleaned {
+                if let Ok(retried) = run_once(Some(sock)) {
+                    run = retried;
+                }
+            }
+        }
     }
     let stdout = String::from_utf8_lossy(&run.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&run.stderr).into_owned();
     let code = (run.signal.is_none() && run.status_code >= 0).then_some(run.status_code);
     let (kind, message, root) = classify_probe(code, &stdout, &stderr);
-    done(kind, message, root)
+    let wayloded = stdout.contains(PROBE_SCRIPT_MARK_WAYLODED);
+    done(kind, message, root, wayloded)
 }
 
 /// The environment names an ssh child keeps; every other one is cleared
@@ -1400,5 +1695,93 @@ exec /usr/bin/stat -f "$fmt" -- "$@""#,
             resume.err().as_deref(),
             Some("Claude Code saved no conversation with this id on the host.")
         );
+    }
+
+    #[test]
+    fn control_path_is_hashed_bounded_and_preserves_security_invariants() {
+        let base = Path::new("/tmp/wl-ssh-1000");
+        let long_host = format!("user@{}.example.com", "a".repeat(230));
+        assert!(valid_host(&long_host));
+        let path = control_socket_path_for(base, &long_host).unwrap();
+        assert!(
+            path.as_os_str().len() <= MAX_CONTROL_PATH_BYTES,
+            "path too long: {} bytes",
+            path.as_os_str().len()
+        );
+        assert!(path.starts_with(base));
+        // Deterministic per host, distinct across hosts.
+        assert_eq!(path, control_socket_path_for(base, &long_host).unwrap());
+        assert_ne!(path, control_socket_path_for(base, "devbox").unwrap());
+        // Rejects invalid hosts and overly long base directories.
+        assert!(control_socket_path_for(base, "-oProxyCommand=bad").is_err());
+        let too_long_dir = PathBuf::from(format!("/{}", "d".repeat(100)));
+        assert!(control_socket_path_for(&too_long_dir, "devbox").is_err());
+
+        // ssh_args_with_control includes ControlMaster=auto, ControlPersist=120,
+        // ControlPath=<path> AND all security invariants before `--`.
+        let args = ssh_args_with_control("devbox", "true", Some(&path));
+        let dash = args.iter().position(|a| a == "--").unwrap();
+        assert_eq!(args[dash + 1], "devbox");
+        for expected in [
+            "ClearAllForwardings=yes",
+            "ForwardAgent=no",
+            "ForwardX11=no",
+            "PermitLocalCommand=no",
+            "BatchMode=yes",
+            "StrictHostKeyChecking=yes",
+            "ControlMaster=auto",
+            "ControlPersist=120",
+        ] {
+            let pos = args.iter().position(|a| a == expected).expect(expected);
+            assert_eq!(args[pos - 1], "-o", "{expected}");
+            assert!(pos < dash, "{expected} must precede --");
+        }
+        let cp = format!("ControlPath={}", path.to_string_lossy());
+        let cp_pos = args.iter().position(|a| a == &cp).expect("ControlPath");
+        assert_eq!(args[cp_pos - 1], "-o");
+        assert!(cp_pos < dash);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_control_socket_cleanup_removes_dead_sockets_only() {
+        use std::os::unix::net::UnixListener;
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Live socket is NOT removed.
+        let live_path = dir.path().join("live.sock");
+        let _listener = UnixListener::bind(&live_path).unwrap();
+        assert!(!cleanup_stale_control_socket(&live_path));
+        assert!(live_path.exists());
+
+        // 2. Dead socket (listener dropped, file left behind) IS removed.
+        let stale_path = dir.path().join("stale.sock");
+        {
+            let _dead = UnixListener::bind(&stale_path).unwrap();
+        }
+        assert!(stale_path.exists());
+        assert!(cleanup_stale_control_socket(&stale_path));
+        assert!(!stale_path.exists());
+
+        // 3. Regular file is NEVER removed.
+        let regular = dir.path().join("not-a-socket.sock");
+        std::fs::write(&regular, "keep").unwrap();
+        assert!(!cleanup_stale_control_socket(&regular));
+        assert!(!force_remove_control_socket(&regular));
+        assert!(regular.exists());
+    }
+
+    #[test]
+    fn remote_mavi_attach_command_quotes_and_uses_in_sh() {
+        let cmd = remote_mavi_attach_command("~/my 'repo'", "mavi-123-0", 42);
+        assert!(
+            cmd.starts_with("exec sh -c '") && cmd.ends_with('\''),
+            "{cmd}"
+        );
+        assert!(cmd.contains("wayloded"), "{cmd}");
+        assert!(cmd.contains("--mavi-attach"), "{cmd}");
+        assert!(cmd.contains("mavi-123-0"), "{cmd}");
+        assert!(cmd.contains("--after"), "{cmd}");
+        assert!(cmd.contains("42"), "{cmd}");
     }
 }

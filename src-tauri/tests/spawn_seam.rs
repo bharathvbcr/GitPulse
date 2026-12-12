@@ -159,6 +159,12 @@ const ALLOWED: &[(&str, &str)] = &[
         "the canonical SSH seam: scrubs GITPULSE_* env vars and hands every \
          Command to process::run_bounded_capped with strict timeouts and output caps",
     ),
+    (
+        "src/mavi_host.rs",
+        "the headless wayloded --mavi-host session supervisor: builds long-lived \
+         streaming agent commands and spawns them through procguard::spawn, and \
+         auto-starts the persistent host daemon via procguard::spawn_detached",
+    ),
 ];
 
 #[test]
@@ -658,6 +664,14 @@ const OUTSIDE_THE_SEAM: &[(&str, &str, usize, Outside, &str)] = &[
         "the terminal session's shell: `portable-pty` builds the process and its attribute \
          list, so no job is attached; console clients end with the pseudoconsole, and a \
          descendant that left that console survives a crash of the owner",
+    ),
+    (
+        "src/mavi_host.rs",
+        "spawn_detached(",
+        1,
+        Outside::Detached,
+        "Unix only: `wayloded --mavi-start` auto-starts the persistent `wayloded --mavi-host` \
+         supervisor daemon detached so supervised agent sessions outlive SSH disconnects",
     ),
 ];
 

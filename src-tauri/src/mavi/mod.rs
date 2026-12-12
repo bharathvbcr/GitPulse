@@ -364,11 +364,6 @@ fn start(
     request: StartRequest,
     emit: session::Emit,
 ) -> Result<MaviSummary, CommandError> {
-    if request.backend != MaviBackend::Claude && request.host.is_some() {
-        return Err(CommandError::plain(
-            "Codex and ACP Mavi threads currently run only in a local worktree.",
-        ));
-    }
     if request.host.is_some() {
         refuse_unattended_remote(&request.mode)?;
     }
@@ -377,6 +372,7 @@ fn start(
     } else {
         None
     };
+    let mut remote_wayloded = false;
     let (target, claude_command) = match (&request.repo_path, &request.host) {
         (Some(repo), None) => {
             let root = worktree_root(repo)?;
@@ -399,9 +395,6 @@ fn start(
             (MaviTarget::Local { root: root_text }, cmd)
         }
         (None, Some(host)) => {
-            let args = claude_command_args.as_ref().ok_or_else(|| {
-                CommandError::plain("SSH is supported only for Claude Mavi threads.")
-            })?;
             let dir = request.dir.as_deref().unwrap_or("~").trim().to_owned();
             if !ssh::valid_host(host) {
                 return Err(CommandError::plain(
@@ -413,18 +406,30 @@ fn start(
                     "Give the remote directory as an absolute or ~/ path.",
                 ));
             }
-            let (program, path) = resolve("ssh")?;
-            let mut command = ssh_command(&program, path);
-            command.args(ssh::ssh_args(
-                host,
-                &ssh::remote_command(&dir, "claude", args),
-            ));
+            remote_wayloded = ssh::host_has_wayloded(host);
+            if request.backend != MaviBackend::Claude && !remote_wayloded {
+                return Err(CommandError::plain(
+                    "Codex and ACP Mavi threads over SSH require wayloded on the remote host.",
+                ));
+            }
+            let cmd = if request.backend == MaviBackend::Claude && !remote_wayloded {
+                let args = claude_command_args.as_ref().expect("claude args built");
+                let (program, path) = resolve("ssh")?;
+                let mut command = ssh_command(&program, path);
+                command.args(ssh::ssh_args(
+                    host,
+                    &ssh::remote_command(&dir, "claude", args),
+                ));
+                Some(command)
+            } else {
+                None
+            };
             (
                 MaviTarget::Ssh {
                     host: host.clone(),
                     dir,
                 },
-                Some(command),
+                cmd,
             )
         }
         _ => {
@@ -513,58 +518,118 @@ fn start(
     let session = match request.backend {
         MaviBackend::Claude => {
             let args = claude_command_args.expect("claude args built");
-            let command = claude_command.expect("claude command built");
             let mut history = earlier_turns(&request, &target)?;
-            history.resumed = resume_id;
-            let reconnect = match &target {
-                MaviTarget::Local { .. } => None,
-                MaviTarget::Ssh { host, dir } => {
-                    let host = host.clone();
-                    let dir = dir.clone();
-                    let base_request = request.clone();
-                    let _ = args;
-                    let factory: session::ReconnectFactory =
-                        Arc::new(move |observed_conv_id, current_mode| {
-                            let args =
-                                reconnect_args(&base_request, observed_conv_id, current_mode)?;
-                            let (program, path) = resolve("ssh")?;
-                            let mut command = ssh_command(&program, path);
-                            command.args(ssh::ssh_args(
-                                &host,
-                                &ssh::remote_command(&dir, "claude", &args),
-                            ));
-                            Ok(command)
-                        });
-                    Some(session::ReconnectPolicy {
-                        delays: ssh::SSH_RECONNECT_DELAYS.to_vec(),
-                        factory,
-                    })
+            history.resumed = resume_id.clone();
+            match &target {
+                MaviTarget::Ssh { host, dir } if remote_wayloded => {
+                    let spec = build_remote_spec(
+                        &id,
+                        MaviBackend::Claude,
+                        dir,
+                        &mode,
+                        model.clone(),
+                        resume_id,
+                        None,
+                        args,
+                    )?;
+                    start_remote_supervised(
+                        id.clone(),
+                        MaviBackend::Claude,
+                        host,
+                        dir,
+                        mode,
+                        model,
+                        spec,
+                        emit,
+                        history,
+                    )?
                 }
-            };
-            Session::spawn_with_reconnect(
-                id.clone(),
-                target,
-                mode,
-                model,
-                command,
-                emit,
-                history,
-                reconnect,
-            )?
+                _ => {
+                    let command = claude_command.expect("claude command built");
+                    let reconnect = match &target {
+                        MaviTarget::Local { .. } => None,
+                        MaviTarget::Ssh { host, dir } => {
+                            let host = host.clone();
+                            let dir = dir.clone();
+                            let base_request = request.clone();
+                            let _ = args;
+                            let factory: session::ReconnectFactory =
+                                Arc::new(move |observed_conv_id, current_mode| {
+                                    let _ = ssh::cleanup_control_socket_for_host(&host, true);
+                                    let args = reconnect_args(
+                                        &base_request,
+                                        observed_conv_id,
+                                        current_mode,
+                                    )?;
+                                    let (program, path) = resolve("ssh")?;
+                                    let mut command = ssh_command(&program, path);
+                                    command.args(ssh::ssh_args(
+                                        &host,
+                                        &ssh::remote_command(&dir, "claude", &args),
+                                    ));
+                                    Ok(command)
+                                });
+                            Some(session::ReconnectPolicy {
+                                delays: ssh::SSH_RECONNECT_DELAYS.to_vec(),
+                                factory,
+                            })
+                        }
+                    };
+                    Session::spawn_with_reconnect(
+                        id.clone(),
+                        target,
+                        mode,
+                        model,
+                        command,
+                        emit,
+                        history,
+                        reconnect,
+                    )?
+                }
+            }
         }
         MaviBackend::Codex => {
             let (approval_policy, sandbox_mode) =
                 codex::codex_policy_for_mode(&mode, request.acknowledged)?;
-            let (program, _) = resolve("codex")?;
-            let MaviTarget::Local { root } = &target else {
-                return Err(CommandError::plain("Codex requires a local worktree."));
-            };
-            let mut cfg =
-                crate::remote::codex_app_server::CodexLaunchConfig::default_for_repo(root);
-            cfg.program = PathBuf::from(program);
-            cfg.approval_policy = approval_policy;
-            cfg.sandbox_mode = sandbox_mode;
-            Session::spawn_codex(id.clone(), target, mode, model, cfg, emit, resume_id)?
+            match &target {
+                MaviTarget::Local { root } => {
+                    let (program, _) = resolve("codex")?;
+                    let mut cfg =
+                        crate::remote::codex_app_server::CodexLaunchConfig::default_for_repo(root);
+                    cfg.program = PathBuf::from(program);
+                    cfg.approval_policy = approval_policy;
+                    cfg.sandbox_mode = sandbox_mode;
+                    Session::spawn_codex(id.clone(), target, mode, model, cfg, emit, resume_id)?
+                }
+                MaviTarget::Ssh { host, dir } => {
+                    if !remote_wayloded {
+                        return Err(CommandError::plain(
+                            "Codex over SSH requires wayloded on the remote host.",
+                        ));
+                    }
+                    let spec = build_remote_spec(
+                        &id,
+                        MaviBackend::Codex,
+                        dir,
+                        &mode,
+                        model.clone(),
+                        resume_id,
+                        None,
+                        Vec::new(),
+                    )?;
+                    start_remote_supervised(
+                        id.clone(),
+                        MaviBackend::Codex,
+                        host,
+                        dir,
+                        mode,
+                        model,
+                        spec,
+                        emit,
+                        history::History::default(),
+                    )?
+                }
+            }
         }
         MaviBackend::Acp => {
             let launcher_id = request
@@ -583,14 +648,43 @@ fn start(
                     "Custom launcher '{launcher_id}' is configured for Terminal mode, not ACP."
                 )));
             }
-            let MaviTarget::Local { root } = &target else {
-                return Err(CommandError::plain("ACP requires a local worktree."));
-            };
-            let cwd = root.clone();
-            let mut cfg = crate::acp::AcpLaunchConfig::new(profile.binary, &cwd);
-            cfg.args = profile.args;
-            cfg.env = profile.env;
-            Session::spawn_acp(id.clone(), target, mode, model, cfg, cwd, emit)?
+            match &target {
+                MaviTarget::Local { root } => {
+                    let cwd = root.clone();
+                    let mut cfg = crate::acp::AcpLaunchConfig::new(profile.binary, &cwd);
+                    cfg.args = profile.args;
+                    cfg.env = profile.env;
+                    Session::spawn_acp(id.clone(), target, mode, model, cfg, cwd, emit)?
+                }
+                MaviTarget::Ssh { host, dir } => {
+                    if !remote_wayloded {
+                        return Err(CommandError::plain(
+                            "ACP over SSH requires wayloded on the remote host.",
+                        ));
+                    }
+                    let spec = build_remote_spec(
+                        &id,
+                        MaviBackend::Acp,
+                        dir,
+                        &mode,
+                        model.clone(),
+                        None,
+                        Some(profile.binary),
+                        profile.args,
+                    )?;
+                    start_remote_supervised(
+                        id.clone(),
+                        MaviBackend::Acp,
+                        host,
+                        dir,
+                        mode,
+                        model,
+                        spec,
+                        emit,
+                        history::History::default(),
+                    )?
+                }
+            }
         }
     };
     let summary = session.summary();
@@ -609,6 +703,116 @@ fn start(
         }
     }
     Ok(summary)
+}
+
+/// Builds a `StartSessionSpec` for `wayloded --mavi-host`, enforcing
+/// `SSH_MODES` and stripping `--allow-dangerously-skip-permissions` as defense
+/// in depth.
+#[allow(clippy::too_many_arguments)]
+fn build_remote_spec(
+    session_id: &str,
+    backend: MaviBackend,
+    dir: &str,
+    mode: &str,
+    model: Option<String>,
+    resume: Option<String>,
+    binary: Option<String>,
+    args: Vec<String>,
+) -> Result<crate::mavi_host::StartSessionSpec, CommandError> {
+    refuse_unattended_remote(mode)?;
+    let backend_name = match backend {
+        MaviBackend::Claude => "claude",
+        MaviBackend::Codex => "codex",
+        MaviBackend::Acp => "acp",
+    };
+    let filtered_args = args
+        .into_iter()
+        .filter(|arg| arg != ALLOW_BYPASS_SWITCH)
+        .collect();
+    Ok(crate::mavi_host::StartSessionSpec {
+        session_id: session_id.to_owned(),
+        backend: backend_name.to_owned(),
+        dir: dir.to_owned(),
+        mode: mode.trim().to_owned(),
+        model,
+        resume,
+        binary,
+        args: filtered_args,
+    })
+}
+
+/// Starts a remote session inside `wayloded --mavi-host` and attaches over
+/// plain SSH stdio with automatic sequence-aware reattach.
+#[allow(clippy::too_many_arguments)]
+fn start_remote_supervised(
+    id: String,
+    backend: MaviBackend,
+    host: &str,
+    dir: &str,
+    mode: String,
+    model: Option<String>,
+    spec: crate::mavi_host::StartSessionSpec,
+    emit: session::Emit,
+    history: history::History,
+) -> Result<Arc<Session>, CommandError> {
+    let start_cmd = ssh::remote_mavi_start_command(dir, &spec).map_err(CommandError::plain)?;
+    let (ok, out, _truncated) = ssh::run_remote(
+        host,
+        &start_cmd,
+        std::time::Duration::from_secs(20),
+        64 * 1024,
+    )
+    .map_err(CommandError::plain)?;
+    if !ok {
+        let detail = String::from_utf8_lossy(&out);
+        let detail = detail.trim();
+        let msg = if detail.is_empty() {
+            "wayloded --mavi-host failed to start the remote session.".to_owned()
+        } else {
+            format!("wayloded --mavi-host failed to start the remote session: {detail}")
+        };
+        return Err(CommandError::plain(msg));
+    }
+
+    let (program, path) = resolve("ssh")?;
+    let mut attach_command = ssh_command(&program, path);
+    attach_command.args(ssh::ssh_args(
+        host,
+        &ssh::remote_mavi_attach_command(dir, &id, 0),
+    ));
+
+    let reconnect_host = host.to_owned();
+    let reconnect_dir = dir.to_owned();
+    let reconnect_id = id.clone();
+    let factory: session::SupervisedReconnectFactory = Arc::new(move |after_seq| {
+        let _ = ssh::cleanup_control_socket_for_host(&reconnect_host, true);
+        let (program, path) = resolve("ssh")?;
+        let mut command = ssh_command(&program, path);
+        command.args(ssh::ssh_args(
+            &reconnect_host,
+            &ssh::remote_mavi_attach_command(&reconnect_dir, &reconnect_id, after_seq),
+        ));
+        Ok(command)
+    });
+
+    Session::spawn_supervised_remote(
+        id,
+        backend,
+        MaviTarget::Ssh {
+            host: host.to_owned(),
+            dir: dir.to_owned(),
+        },
+        mode,
+        model,
+        attach_command,
+        emit,
+        history,
+        session::SupervisedReconnect {
+            delays: ssh::SSH_RECONNECT_DELAYS.to_vec(),
+            factory,
+        },
+    )
+    .map_err(CommandError::plain)
 }
 
 /// A resumed conversation's earlier turns, from Claude Code's transcript.
@@ -1233,5 +1437,49 @@ mod tests {
         assert_eq!(infos[0].size_bytes, Some(5));
         assert_eq!(infos[1].kind, "directory");
         assert_eq!(infos[1].name, "nested");
+    }
+
+    #[test]
+    fn remote_spec_allows_codex_and_acp_in_ssh_modes_and_strips_bypass() {
+        for backend in [MaviBackend::Claude, MaviBackend::Codex, MaviBackend::Acp] {
+            for allowed in SSH_MODES {
+                let spec = build_remote_spec(
+                    "mavi-remote-1",
+                    backend,
+                    "/srv/app",
+                    allowed,
+                    Some("model-1".into()),
+                    None,
+                    (backend == MaviBackend::Acp).then(|| "my-acp".into()),
+                    vec![
+                        "--permission-mode".into(),
+                        "default".into(),
+                        ALLOW_BYPASS_SWITCH.into(),
+                    ],
+                )
+                .expect("allowed SSH mode accepted");
+                assert_eq!(spec.mode, allowed);
+                assert!(
+                    !spec.args.iter().any(|a| a == ALLOW_BYPASS_SWITCH),
+                    "remote spec must never include --allow-dangerously-skip-permissions"
+                );
+            }
+            for forbidden in ["full", "yolo", "auto"] {
+                assert!(
+                    build_remote_spec(
+                        "mavi-remote-2",
+                        backend,
+                        "/srv/app",
+                        forbidden,
+                        None,
+                        None,
+                        None,
+                        vec![],
+                    )
+                    .is_err(),
+                    "remote {backend:?} must refuse unattended mode {forbidden}"
+                );
+            }
+        }
     }
 }
