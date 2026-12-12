@@ -2087,6 +2087,7 @@ pub(crate) struct DirtyNodeScan {
 /// Computes live [`RoaringBitmap`] CSR `dirty_nodes` for `repo_path` purely in memory
 /// without modifying `.git/info/exclude`, creating `.devmap`/`.devcouncil` directories,
 /// or touching `delta.sqlite` (`Owner Stop #1`, `readOnlyHint: true`).
+#[cfg(test)]
 pub(crate) fn compute_worktree_dirty_nodes_readonly(
     repo_path: &str,
     fallback_anchor: Option<&Path>,
