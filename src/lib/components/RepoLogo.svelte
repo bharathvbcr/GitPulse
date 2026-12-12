@@ -122,7 +122,7 @@
     class="repo-logo-tile relative grid h-full w-full place-items-center overflow-hidden font-semibold leading-none select-none {error ? 'ring-1 ring-danger' : ''}"
     style:border-radius="{radius}px"
     style:background-color={showImage ? "transparent" : TAB_COLOR_INK[tile]}
-    style:color={TAB_COLOR_ON_INK[tile]}
+    style:color={showImage ? "transparent" : TAB_COLOR_ON_INK[tile]}
     style:font-size="{fontSize}px"
     data-logo-initials={initials}
     data-has-image={showImage ? "true" : undefined}
