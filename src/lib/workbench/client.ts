@@ -130,6 +130,7 @@ export type WorkbenchMethod ="decisions.get" | "decisions.list" | "decisions.dec
 export interface WorkbenchError {
   readonly code: string;
   message: string;
+  readonly retryable: boolean;
 }
 
 export const ATTENTION_TITLES = {
@@ -403,7 +404,7 @@ export async function acknowledgeNotification(id: string): Promise<void> {
 }
 
 export class WorkbenchError extends Error {
-  constructor(readonly code: string, message: string) { super(message); }
+  constructor(readonly code: string, message: string, readonly retryable = false) { super(message); }
 }
 function invalid(): never { throw new WorkbenchError("protocol_error", "Task storage returned an invalid response."); }
 function object(value: unknown): Record<string, unknown> {
@@ -580,7 +581,8 @@ export async function request(method: WorkbenchMethod | ProposalMethod, input: R
   try { return decodeJSON(await invoke<unknown>("cmd_workbench_request", { method, input: JSON.stringify(input) }, options)); }
   catch (error) {
     const code = typeof error === "object" && error !== null && "code" in error && typeof error.code === "string" ? error.code : "transport_error";
-    throw new WorkbenchError(code, explainError(error));
+    const retryable = typeof error === "object" && error !== null && "retryable" in error && typeof error.retryable === "boolean" ? error.retryable : false;
+    throw new WorkbenchError(code, explainError(error), retryable);
   }
 }
 function decodeJSON(value: unknown): unknown {

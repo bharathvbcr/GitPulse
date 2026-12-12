@@ -107,10 +107,65 @@ fn the_app_upgrades_an_older_profile_once_and_reports_when_it_cannot() {
         }),
     );
     assert_eq!(
-        (other.code.as_str(), other.message.as_str()),
-        ("task_changed", "moved")
+        (other.code.as_str(), other.message.as_str(), other.retryable),
+        ("task_changed", "moved", false)
     );
     assert!(degraded_now(&path).is_none());
+}
+
+#[test]
+fn worker_error_and_manvi_error_preserve_wire_retryable_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("profile.sqlite");
+
+    // WireError with retryable: true -> WorkbenchError -> ManviError and JSON.
+    let retryable = worker_error(
+        &path,
+        HarnessError::Refused(WireError {
+            code: "E_HARNESS_BUSY".into(),
+            message: "checkout held".into(),
+            retryable: true,
+        }),
+    );
+    assert_eq!(retryable.code, "E_HARNESS_BUSY");
+    assert!(retryable.retryable);
+    let serialized = serde_json::to_value(&retryable).unwrap();
+    assert_eq!(serialized["retryable"], serde_json::json!(true));
+
+    let manvi_retryable = crate::ai::ManviError {
+        code: retryable.code,
+        message: retryable.message,
+        retryable: retryable.retryable,
+    };
+    assert!(manvi_retryable.retryable);
+
+    // WireError with retryable: false -> WorkbenchError -> ManviError and JSON.
+    let terminal = worker_error(
+        &path,
+        HarnessError::Refused(WireError {
+            code: "closed".into(),
+            message: "worker closed".into(),
+            retryable: false,
+        }),
+    );
+    assert_eq!(terminal.code, "closed");
+    assert!(!terminal.retryable);
+    let serialized_terminal = serde_json::to_value(&terminal).unwrap();
+    assert_eq!(serialized_terminal["retryable"], serde_json::json!(false));
+
+    let manvi_terminal = crate::ai::ManviError {
+        code: terminal.code,
+        message: terminal.message,
+        retryable: terminal.retryable,
+    };
+    assert!(!manvi_terminal.retryable);
+
+    // Transport-level errors map transient vs terminal retryability accurately.
+    assert!(worker_error(&path, HarnessError::Busy("busy".into())).retryable);
+    assert!(worker_error(&path, HarnessError::Timeout("timeout".into())).retryable);
+    assert!(worker_error(&path, HarnessError::Unavailable("down".into())).retryable);
+    assert!(!worker_error(&path, HarnessError::NotInstalled("missing".into())).retryable);
+    assert!(!worker_error(&path, HarnessError::Protocol("bad json".into())).retryable);
 }
 
 /// A profile that opens cleanly never clears another profile's failed upgrade:

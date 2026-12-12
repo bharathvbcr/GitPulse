@@ -194,7 +194,7 @@ fn attribute(state: &WorkbenchState, error: WorkbenchError) -> WorkbenchError {
     if !unknown {
         return error;
     }
-    WorkbenchError::new(
+    WorkbenchError::with_retryable(
         &error.code,
         format!(
             "{} This Manvi build does not report which managed adapters it has, so Waylode \
@@ -202,6 +202,7 @@ fn attribute(state: &WorkbenchState, error: WorkbenchError) -> WorkbenchError {
              different provider than the one you chose. Updating Manvi is the usual fix.",
             error.message
         ),
+        error.retryable,
     )
 }
 
@@ -447,10 +448,6 @@ pub(crate) fn continue_params_queued(id: &str, request_id: &str, message: &str) 
     params
 }
 
-/// Manvi's refusals that a retry can cure and that wrote nothing: a turn is
-/// still in flight, or follow-ups came too fast.
-const RETRYABLE: [&str; 2] = ["E_TURN_IN_FLIGHT", "E_CONTINUE_RATE"];
-
 /// What an unresolved delivery is said to be, whether Manvi reported it as an
 /// error (`E_CONTINUE_UNRESOLVED`) or as the run's state.
 pub(crate) const UNRESOLVED_REASON: &str = "Manvi cannot tell whether this follow-up reached the agent, and it will not be sent again. The run is recorded as unresolved.";
@@ -559,7 +556,7 @@ pub(crate) fn follow_up_answer(
             "state": "refused",
             "code": error.code,
             "reason": error.message,
-            "retryable": RETRYABLE.contains(&error.code.as_str()),
+            "retryable": error.retryable,
         })),
         // An `E_` code this build does not know. Manvi documents which codes
         // write nothing; this is not one of them, so it is not called "nothing
@@ -1319,7 +1316,12 @@ mod tests {
     #[test]
     fn only_the_two_curable_refusals_are_retryable_and_all_say_nothing_was_written() {
         for code in ["E_TURN_IN_FLIGHT", "E_CONTINUE_RATE"] {
-            let answer = follow_up_answer(refused(code)).unwrap();
+            let answer = follow_up_answer(Err(WorkbenchError::with_retryable(
+                code,
+                "Manvi said no",
+                true,
+            )))
+            .unwrap();
             assert_eq!(
                 (answer["state"].as_str(), answer["retryable"].clone()),
                 (Some("refused"), json!(true)),
@@ -1340,6 +1342,20 @@ mod tests {
                 "{code}"
             );
         }
+        // Wire retryable flag is respected directly rather than hardcoded by code.
+        let retryable_dep = follow_up_answer(Err(WorkbenchError::with_retryable(
+            "E_DEPENDENCY",
+            "temporary outage",
+            true,
+        )))
+        .unwrap();
+        assert_eq!(
+            (
+                retryable_dep["state"].as_str(),
+                retryable_dep["retryable"].clone()
+            ),
+            (Some("refused"), json!(true))
+        );
     }
 
     /// `E_CONTINUE_PENDING` is "the wait for the outcome ran out": the message

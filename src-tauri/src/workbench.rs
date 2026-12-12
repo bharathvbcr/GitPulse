@@ -104,6 +104,7 @@ pub(crate) fn is_record_id(id: &str) -> bool {
 pub struct WorkbenchError {
     pub code: String,
     pub message: String,
+    pub retryable: bool,
 }
 
 impl WorkbenchError {
@@ -111,6 +112,15 @@ impl WorkbenchError {
         Self {
             code: code.into(),
             message: message.into(),
+            retryable: false,
+        }
+    }
+
+    pub(crate) fn with_retryable(code: &str, message: impl Into<String>, retryable: bool) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            retryable,
         }
     }
 }
@@ -1022,6 +1032,7 @@ impl WorkbenchState {
                 answer.map_err(|e| crate::ai::ManviError {
                     code: e.code,
                     message: e.message,
+                    retryable: e.retryable,
                 })
             }),
         }
@@ -1434,21 +1445,26 @@ fn worker_error(profile: &Path, error: crate::harness::HarnessError) -> Workbenc
                 &profile_upgrade_subsystem(profile),
                 &format!("the profile worker refused: {}", error.message),
             );
-            WorkbenchError::new(
+            WorkbenchError::with_retryable(
                 "schema_upgrade_required",
                 format!("{SCHEMA_UPGRADE_REQUIRED} ({})", error.message),
+                error.retryable,
             )
         }
         crate::harness::HarnessError::Refused(error) => {
-            WorkbenchError::new(&error.code, error.message)
+            WorkbenchError::with_retryable(&error.code, error.message, error.retryable)
         }
-        crate::harness::HarnessError::Busy(message) => WorkbenchError::new("busy", message),
+        crate::harness::HarnessError::Busy(message) => {
+            WorkbenchError::with_retryable("busy", message, true)
+        }
         crate::harness::HarnessError::NotInstalled(message) => {
             WorkbenchError::new("not_installed", message)
         }
-        crate::harness::HarnessError::Timeout(message) => WorkbenchError::new("timeout", message),
+        crate::harness::HarnessError::Timeout(message) => {
+            WorkbenchError::with_retryable("timeout", message, true)
+        }
         crate::harness::HarnessError::Unavailable(message) => {
-            WorkbenchError::new("unavailable", message)
+            WorkbenchError::with_retryable("unavailable", message, true)
         }
         crate::harness::HarnessError::Protocol(message) => {
             WorkbenchError::new("protocol_error", message)

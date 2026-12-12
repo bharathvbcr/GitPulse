@@ -159,6 +159,7 @@ fn a_cloud_failure_is_surfaced_and_never_replaced_by_loopback() {
     let failure = ManviError {
         code: "timeout".into(),
         message: "the model call exceeded its deadline".into(),
+        retryable: true,
     };
     let (cloud, _calls) = fake_manvi(Value::Null, Some(failure), 200_000);
 
@@ -186,6 +187,7 @@ fn a_manvi_without_the_op_gets_the_one_clear_update_message() {
         message:
             "This Manvi binary does not advertise work.assist.complete. Update Manvi to use x."
                 .into(),
+        retryable: false,
     };
     let complete: ManviComplete = Arc::new(move |_| Err(refusal.clone()));
     let error = run_with(
@@ -233,6 +235,7 @@ fn a_commit_message_falls_back_to_the_patch_and_names_the_cloud_failure() {
     let failure = ManviError {
         code: "unavailable".into(),
         message: "Manvi is not running".into(),
+        retryable: true,
     };
     let (cloud, _calls) = fake_manvi(Value::Null, Some(failure), 200_000);
     let sweeps = Arc::new(AtomicUsize::new(0));
@@ -363,6 +366,7 @@ fn a_busy_manvi_gets_its_own_message() {
     let busy = ManviError {
         code: "E_BUSY".into(),
         message: "two assist calls are in flight".into(),
+        retryable: true,
     };
     let (cloud, _calls) = fake_manvi(Value::Null, Some(busy), 200_000);
     let error = run_with(
@@ -388,6 +392,7 @@ fn every_claude_route_call_tells_the_steward_what_it_learned_about_the_key() {
     let rejected = ManviError {
         code: crate::ai::MANVI_PROVIDER_AUTH.into(),
         message: "assist completion unavailable: anthropic: 401".into(),
+        retryable: false,
     };
     take_key_answers_noted_here();
 
@@ -444,6 +449,7 @@ fn a_key_anthropic_rejected_says_to_replace_the_key_whatever_the_text() {
     let rejected = ManviError {
         code: crate::ai::MANVI_PROVIDER_AUTH.into(),
         message: "assist completion unavailable: anthropic: 401".into(),
+        retryable: false,
     };
     let (cloud, _calls) = fake_manvi(Value::Null, Some(rejected), 200_000);
     let error = run_with(
@@ -459,6 +465,7 @@ fn a_key_anthropic_rejected_says_to_replace_the_key_whatever_the_text() {
     let outage = ManviError {
         code: "E_DEPENDENCY".into(),
         message: "invalid x-api-key".into(),
+        retryable: true,
     };
     let (cloud, _calls) = fake_manvi(Value::Null, Some(outage), 200_000);
     let error = run_with(

@@ -623,9 +623,10 @@ fn a_refusal_after_the_preview_is_reported_as_not_sent_and_says_whether_to_retry
     let mailbox = mailbox(dir.path());
     let busy = |_: &str, params: Value| -> Result<Value, WorkbenchError> {
         if params.get("message").is_some() {
-            Err(WorkbenchError::new(
+            Err(WorkbenchError::with_retryable(
                 "E_TURN_IN_FLIGHT",
                 "a turn is still in flight",
+                true,
             ))
         } else {
             Ok(json!({"state": "parked", "turn": 1, "max_turns": 3}))

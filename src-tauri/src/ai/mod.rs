@@ -113,11 +113,12 @@ pub const MANVI_PROVIDER_AUTH: &str = "E_PROVIDER_AUTH";
 /// What the user reads when the provider refused the key Manvi sent.
 pub const REJECTED_KEY_MESSAGE: &str = "Anthropic rejected the API key Manvi used: it is wrong, revoked or disabled. Replace the Claude key in Waylode settings, or fix the account in ~/.anthropic-accounts when you use one.";
 
-/// A failed `work.assist.complete` call: the worker's code and message.
+/// A failed `work.assist.complete` call: the worker's code, message, and retryable flag.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManviError {
     pub code: String,
     pub message: String,
+    pub retryable: bool,
 }
 
 impl ManviError {
