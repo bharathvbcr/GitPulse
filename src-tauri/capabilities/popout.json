@@ -424,6 +424,14 @@
     "allow-cmd-transcript-fts-search",
     "allow-cmd-mcp-inspector-recent",
     "allow-cmd-workspace-import-preview",
-    "allow-cmd-export-diagnostics-bundle"
+    "allow-cmd-export-diagnostics-bundle",
+    "allow-cmd-sync-snapshot",
+    "allow-cmd-sync-migrate-legacy",
+    "allow-cmd-sync-set-theme",
+    "allow-cmd-sync-set-keymap",
+    "allow-cmd-sync-update-workspace",
+    "allow-cmd-sync-terminal-slot",
+    "allow-cmd-sync-set-editor-drafts",
+    "allow-cmd-sync-set-mavi-state"
   ]
 }

@@ -332,7 +332,11 @@ export function createSessionLifecycle(options: {
           ...(options.childAlias ? { childAlias: options.childAlias } : {}),
         };
         try {
-          slot = options.adopting?.() ? registry.adopt(record) : registry.reserve(record);
+          slot = options.adopting?.()
+            ? registry.adopt(record)
+            : typeof registry.reserveAsync === "function"
+              ? await registry.reserveAsync(record)
+              : registry.reserve(record);
         } catch (error) {
           // Every slot is taken. A caller that can wait for one takes the
           // refusal back (nothing started, nothing to report); anyone else

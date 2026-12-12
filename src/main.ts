@@ -17,8 +17,12 @@ import { repoStore } from "./lib/stores/repoStore";
 import { configureReadCancellation, configureSharedReads } from "./lib/ipc/invoke";
 import { cancelRead, CANCELLABLE_READ_COMMANDS, SHARED_READ_COMMANDS } from "./lib/ipc/sharedReads";
 import { registerBootListenersPromise } from "./lib/runtime/idleShedderWiring";
+import { hydrateWindowStateHub } from "./lib/sync/windowStateHub";
 
 applyPlatformClass();
+if (isTauri()) {
+  void hydrateWindowStateHub();
+}
 
 // Identical in-flight snapshot reads are joined in this window only; the
 // status popover's bundle never carries the list (see `configureSharedReads`).

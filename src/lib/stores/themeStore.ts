@@ -1,5 +1,11 @@
 import { writable } from "svelte/store";
 import { prefersReducedMotion } from "../motion/easing";
+import {
+  isWindowStateHubActive,
+  onWindowStateDelta,
+  onWindowStateHydrate,
+  syncSetTheme,
+} from "../sync/windowStateHub";
 
 export type Theme = "dark" | "light";
 export type ThemePreference = "system" | Theme;
@@ -84,15 +90,32 @@ export function createThemeStore() {
     set(resolved);
   }
 
-  function apply(nextPreference: ThemePreference) {
+  function apply(nextPreference: ThemePreference, options: { fromRemote?: boolean } = {}) {
     preference = nextPreference;
     preferenceState.set(preference);
-    // Only an explicit user selection is durable; OS flips re-resolve at
-    // runtime through the listener below instead of rewriting "system" on
-    // every event.
-    persist(preference);
+    if (!options.fromRemote) {
+      if (isWindowStateHubActive()) {
+        void syncSetTheme(preference);
+      } else {
+        // Only an explicit user selection is durable; OS flips re-resolve at
+        // runtime through the listener below instead of rewriting "system" on
+        // every event.
+        persist(preference);
+      }
+    }
     resolveTo(preference === "system" ? systemTheme() : preference);
   }
+
+  onWindowStateHydrate((snapshot) => {
+    if (snapshot.theme && snapshot.theme !== preference) {
+      apply(snapshot.theme, { fromRemote: true });
+    }
+  });
+  onWindowStateDelta((delta) => {
+    if (delta.theme !== undefined && delta.theme !== preference) {
+      apply(delta.theme, { fromRemote: true });
+    }
+  });
 
   // A module-singleton store lives as long as the webview, so this listener
   // is never torn down: there is no second consumer to leak into and no

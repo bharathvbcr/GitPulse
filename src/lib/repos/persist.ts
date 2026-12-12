@@ -586,6 +586,14 @@ export function workspaceToPersisted(
   };
 }
 
+export function sanitizePersistedWorkspace(
+  raw: unknown,
+  options: PathIdentityOptions,
+): PersistedWorkspace | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  return sanitizePersisted(raw as Record<string, unknown>, options);
+}
+
 function sanitizePersisted(raw: Record<string, unknown>, options: PathIdentityOptions): PersistedWorkspace {
   const tabs: PersistedTab[] = [];
   const seen = new Set<string>();

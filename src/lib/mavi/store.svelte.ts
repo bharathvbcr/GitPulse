@@ -30,6 +30,15 @@ import {
   type ThreadRecord,
   type ThreadStatus,
 } from "./threads";
+import {
+  currentWindowLabel,
+  hydrateWindowStateHub,
+  isWindowStateHubActive,
+  latestHubSnapshot,
+  onWindowStateDelta,
+  syncSetMaviState,
+  type MaviStateSlice,
+} from "../sync/windowStateHub";
 import type {
   MaviAttachmentDraft,
   MaviEntry,
@@ -226,6 +235,7 @@ class MaviStore {
   summarizing = $state<Record<string, boolean>>({});
   summaryErrors = $state<Record<string, string>>({});
   #started = false;
+  #applyingRemote = false;
   #buffer = new Map<string, MaviEntry[]>();
   #loading = new Set<string>();
   #flushing = new Set<string>();
@@ -244,17 +254,74 @@ class MaviStore {
     return this.#init;
   }
 
+  #applyHubMaviSlice(slice: MaviStateSlice): void {
+    this.#applyingRemote = true;
+    try {
+      if (slice.records !== undefined && Array.isArray(slice.records)) {
+        const fakeStorage = {
+          getItem: () => JSON.stringify(slice.records),
+          setItem: () => {},
+        };
+        this.records = readThreadRecords(fakeStorage);
+      }
+      const known = new Set(this.records.map((r) => r.key));
+      if (slice.panes !== undefined && slice.panes !== null) {
+        const fakeStorage = {
+          getItem: () => JSON.stringify(slice.panes),
+        } as unknown as Storage;
+        const layout = readPanes(fakeStorage, known);
+        if (layout) {
+          this.panes = layout.keys.map((key) => ({ id: newPaneId(), key }));
+          this.focusedPaneId = this.panes[layout.focused]!.id;
+        }
+      }
+      if (slice.unsent !== undefined && slice.unsent !== null && typeof slice.unsent === "object") {
+        const fakeStorage = {
+          getItem: () => JSON.stringify(slice.unsent),
+        } as unknown as Storage;
+        const nextDrafts = readUnsent(fakeStorage);
+        const filtered: Record<string, string> = {};
+        for (const [key, text] of Object.entries(nextDrafts)) {
+          if (known.has(key)) filtered[key] = text;
+        }
+        this.drafts = filtered;
+      }
+    } finally {
+      this.#applyingRemote = false;
+    }
+  }
+
   async #start(): Promise<void> {
     if (!this.#started) {
-      this.records = readThreadRecords(storage());
-      const known = new Set(this.records.map((r) => r.key));
-      const layout = readPanes(storage(), known);
-      if (layout) {
-        this.panes = layout.keys.map((key) => ({ id: newPaneId(), key }));
-        this.focusedPaneId = this.panes[layout.focused]!.id;
+      let hydratedFromHub = false;
+      if (isWindowStateHubActive()) {
+        const snapshot = latestHubSnapshot() ?? (await hydrateWindowStateHub());
+        if (
+          snapshot?.mavi &&
+          (snapshot.mavi.records !== undefined ||
+            snapshot.mavi.panes !== undefined ||
+            snapshot.mavi.unsent !== undefined)
+        ) {
+          this.#applyHubMaviSlice(snapshot.mavi);
+          hydratedFromHub = true;
+        }
+        onWindowStateDelta((delta) => {
+          if (delta.mavi && delta.originWindow !== currentWindowLabel()) {
+            this.#applyHubMaviSlice(delta.mavi);
+          }
+        });
       }
-      for (const [key, text] of Object.entries(readUnsent(storage()))) {
-        if (known.has(key) && !this.drafts[key]) this.drafts[key] = text;
+      if (!hydratedFromHub) {
+        this.records = readThreadRecords(storage());
+        const known = new Set(this.records.map((r) => r.key));
+        const layout = readPanes(storage(), known);
+        if (layout) {
+          this.panes = layout.keys.map((key) => ({ id: newPaneId(), key }));
+          this.focusedPaneId = this.panes[layout.focused]!.id;
+        }
+        for (const [key, text] of Object.entries(readUnsent(storage()))) {
+          if (known.has(key) && !this.drafts[key]) this.drafts[key] = text;
+        }
       }
       await onMaviEvents((id, entries) => this.#onEntries(id, entries));
       await onMaviStatus((summary) => this.#onSummary(summary));
@@ -315,8 +382,13 @@ class MaviStore {
   }
 
   #persistPanes(): void {
+    if (this.#applyingRemote) return;
     const keys = this.panes.map((p) => p.key);
     const focused = Math.max(0, this.panes.findIndex((p) => p.id === this.focusedPaneId));
+    if (isWindowStateHubActive()) {
+      void syncSetMaviState({ panes: { keys, focused } });
+      return;
+    }
     try {
       storage()?.setItem(PANES_KEY, JSON.stringify({ keys, focused }));
     } catch {
@@ -388,11 +460,17 @@ class MaviStore {
   }
 
   #persist(): void {
+    if (this.#applyingRemote) return;
+    if (isWindowStateHubActive()) {
+      void syncSetMaviState({ records: this.records });
+      return;
+    }
     writeThreadRecords(storage(), this.records);
   }
 
   /** Writes every thread's unsent words: its draft, then anything queued. */
   #saveUnsent(): void {
+    if (this.#applyingRemote) return;
     const out: Record<string, string> = {};
     for (const record of this.records) {
       // Queued messages first: they were written before the draft.
@@ -400,6 +478,10 @@ class MaviStore {
       const draft = this.drafts[record.key]?.trim();
       const parts = [...queued, ...(draft ? [draft] : [])];
       if (parts.length) out[record.key] = parts.join("\n\n");
+    }
+    if (isWindowStateHubActive()) {
+      void syncSetMaviState({ unsent: out });
+      return;
     }
     try {
       const store = storage();
