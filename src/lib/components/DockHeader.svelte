@@ -18,7 +18,6 @@
     ListChecks,
     Maximize2,
     Minimize2,
-    PictureInPicture2,
     Pin,
     Check,
     Ellipsis,
@@ -97,7 +96,6 @@
     onFindSession?: () => void;
     expanded?: boolean;
     onToggleExpanded?: () => void;
-    onPopout?: () => void;
     onClose?: () => void;
     /** The ⋯ button: the panel restores focus here when the session list closes. */
     overflowEl?: HTMLButtonElement | null;
@@ -141,7 +139,6 @@
     onFindSession,
     expanded = false,
     onToggleExpanded,
-    onPopout,
     onClose,
     overflowEl = $bindable(null),
     menuOpen = $bindable(false),
@@ -377,16 +374,6 @@
       title="Dock options"
       onclick={() => (menuOpen = !menuOpen)}
     ><Ellipsis size={13} /></button>
-    {#if onPopout}
-      <button
-        type="button"
-        class="gp-icon-btn {FOCUS_RING}"
-        aria-label="Pop out terminal"
-        title="Pop out terminal into a separate window"
-        data-testid="dock-popout-btn"
-        onclick={onPopout}
-      ><PictureInPicture2 size={13} /></button>
-    {/if}
     {#if onToggleExpanded}
       <button
         type="button"

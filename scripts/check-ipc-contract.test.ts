@@ -414,8 +414,9 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // cmd_workspace_import_preview. 416 + 49 = 465.
     // 473 with the crash dialog's eight commands: pending, resolve, preflight,
     // post, comment, bundle, and the two safe-mode ones.
+    // 474 with desktop::popout::cmd_open_diff_popout.
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(473);
+    expect(found.size).toBe(474);
     for (const isoCmd of [
       "cmd_isolation_probe_backends",
       "cmd_isolation_audit_devcontainer",
@@ -624,5 +625,86 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     expect(text).toContain("missing workbench methods:");
     expect(text).toContain("orphaned workbench methods:");
     expect(text).toContain("unimplemented workbench methods:");
+  });
+
+  it("validates the minimal diff-popout capability allowlist and fails on missing, surplus, or broad grants", async () => {
+    const real = runContractCheck({ libPath: DEFAULT_LIB_RS, srcDirs: [DEFAULT_SRC_DIR] });
+    expect(real.ok).toBe(true);
+    expect(real.diffPopout).not.toBeNull();
+    expect(real.diffPopout?.invalidWindows).toBe(false);
+    expect(real.diffPopout?.missing).toEqual([]);
+    expect(real.diffPopout?.surplus).toEqual([]);
+    expect(real.diffPopout?.unregistered).toEqual([]);
+    expect(real.diffPopout?.duplicates).toEqual([]);
+    expect(formatReport(real, "src-tauri/src/lib.rs")).toContain("diff-popout grants");
+
+    // Fixture with a minimal DiffViewer + popout.json to prove drift fails closed.
+    const dir = await makeTempDir("popout-cap");
+    const rustSrc = path.join(dir, "src-tauri", "src");
+    const capsDir = path.join(dir, "src-tauri", "capabilities");
+    const diffDir = path.join(dir, "src", "lib", "components");
+    await mkdir(rustSrc, { recursive: true });
+    await mkdir(capsDir, { recursive: true });
+    await mkdir(diffDir, { recursive: true });
+    await writeFile(
+      path.join(rustSrc, "lib.rs"),
+      "fn main() {\n  tauri::generate_handler![cmd_get_file_blob, cmd_features, cmd_terminal_spawn];\n}\n",
+    );
+    await writeFile(
+      path.join(rustSrc, "commands.rs"),
+      "#[tauri::command]\npub fn cmd_get_file_blob() {}\n#[tauri::command]\npub fn cmd_features() {}\n#[tauri::command]\npub fn cmd_terminal_spawn() {}\n",
+    );
+    await writeFile(
+      path.join(diffDir, "DiffViewer.svelte"),
+      '<script lang="ts">invoke("cmd_get_file_blob");</script>\n',
+    );
+    await writeFile(
+      path.join(dir, "src", "main.ts"),
+      'invoke("cmd_features");\ninvoke("cmd_terminal_spawn");\n',
+    );
+    await writeFile(
+      path.join(capsDir, "default.json"),
+      JSON.stringify({
+        identifier: "default",
+        windows: ["main"],
+        permissions: ["allow-cmd-get-file-blob", "allow-cmd-features", "allow-cmd-terminal-spawn"],
+      }),
+    );
+
+    // 1. Broad wildcard + missing DiffViewer command + surplus terminal command all fail.
+    await writeFile(
+      path.join(capsDir, "popout.json"),
+      JSON.stringify({
+        identifier: "popout",
+        windows: ["waylode-popout-*"],
+        permissions: ["allow-cmd-features", "allow-cmd-terminal-spawn"],
+      }),
+    );
+    const drifted = runContractCheck({
+      libPath: path.join(rustSrc, "lib.rs"),
+      srcDirs: [path.join(dir, "src")],
+    });
+    expect(drifted.ok).toBe(false);
+    expect(drifted.diffPopout?.invalidWindows).toBe(true);
+    expect(drifted.diffPopout?.missing).toEqual(["cmd_get_file_blob"]);
+    expect(drifted.diffPopout?.surplus).toEqual(["cmd_terminal_spawn"]);
+
+    // 2. Narrowed window pattern + exact reachable commands pass.
+    await writeFile(
+      path.join(capsDir, "popout.json"),
+      JSON.stringify({
+        identifier: "popout",
+        windows: ["waylode-popout-diff-*"],
+        permissions: ["allow-cmd-get-file-blob", "allow-cmd-features"],
+      }),
+    );
+    const clean = runContractCheck({
+      libPath: path.join(rustSrc, "lib.rs"),
+      srcDirs: [path.join(dir, "src")],
+    });
+    expect(clean.ok).toBe(true);
+    expect(clean.diffPopout?.invalidWindows).toBe(false);
+    expect(clean.diffPopout?.missing).toEqual([]);
+    expect(clean.diffPopout?.surplus).toEqual([]);
   });
 });

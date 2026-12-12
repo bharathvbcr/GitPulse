@@ -306,6 +306,7 @@
     "allow-cmd-non-standard-ref-inventory",
     "allow-cmd-note-tab-activated",
     "allow-cmd-onboarding-clone-source",
+    "allow-cmd-open-diff-popout",
     "allow-cmd-open-in-editor",
     "allow-cmd-open-system-settings-pane",
     "allow-cmd-open-worktree-path",

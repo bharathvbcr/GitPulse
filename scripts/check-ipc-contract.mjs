@@ -60,6 +60,144 @@ export function capabilitiesPathFor(libPath) {
 }
 
 /**
+ * The detached diff popout window's capability file, beside `default.json`.
+ *
+ * @param {string} libPath
+ */
+export function popoutCapabilitiesPathFor(libPath) {
+  return path.resolve(path.dirname(libPath), "..", "capabilities", "popout.json");
+}
+
+/**
+ * Focused source files whose `invoke()` call sites are unconditionally part of
+ * the detached `DiffViewer` + `repoStore.openRepo` surface.
+ */
+const DIFF_POPOUT_SCANNED_FILES = [
+  "lib/components/DiffViewer.svelte",
+  "lib/components/CommitGraphRail.svelte",
+  "lib/components/TurnCheckpointsPanel.svelte",
+  "lib/diff/turnCheckpoints.ts",
+  "lib/repos/viewNavigation.ts",
+  "lib/repos/hydration.ts",
+  "lib/repos/repositoryTrust.ts",
+  "lib/repos/watchCoordinator.ts",
+  "lib/stores/graphStore.ts",
+  "lib/stores/platformStore.ts",
+  "lib/syntax/client.ts",
+  "lib/ipc/sharedReads.ts",
+];
+
+/**
+ * Minimal command subset invoked by `DiffViewer.svelte` and `PopoutShell.svelte`
+ * through multi-feature modules (`repoStore.ts`, `codeintel/client.ts`,
+ * `openInShell.ts`, `featureStore.ts`) without pulling in unrelated commands
+ * from those modules.
+ */
+export const DIFF_POPOUT_SHARED_MODULE_COMMANDS = Object.freeze([
+  "cmd_codeintel_cancel",
+  "cmd_codeintel_impact_at_rung",
+  "cmd_codeintel_impact_layered_many",
+  "cmd_codeintel_neighbors",
+  "cmd_codeintel_search",
+  "cmd_codeintel_symbols_for_file",
+  "cmd_features",
+  "cmd_open_in_editor",
+  "cmd_stage_file",
+  "cmd_stage_selective_patch",
+  "cmd_unstage_file",
+  "cmd_unstage_selective_patch",
+]);
+
+/**
+ * Validate `src-tauri/capabilities/popout.json` against the minimal command set
+ * reachable from `DiffViewer.svelte`, `repoStore.openRepo`, and `featureStore.load`.
+ *
+ * Returns null when the popout capability file does not exist (e.g. isolated
+ * temp-dir fixtures in tests).
+ *
+ * @param {{
+ *   popoutCapabilitiesPath: string,
+ *   srcDirs: string[],
+ *   registered: Map<string, unknown>,
+ * }} input
+ */
+export function validateDiffPopoutCapability({ popoutCapabilitiesPath, srcDirs, registered }) {
+  if (!existsSync(popoutCapabilitiesPath)) return null;
+  const capability = JSON.parse(readFileSync(popoutCapabilitiesPath, "utf8"));
+  const windows = Array.isArray(capability?.windows) ? capability.windows : [];
+  const permissions = Array.isArray(capability?.permissions) ? capability.permissions : [];
+
+  /** @type {Set<string>} */
+  const scannedFiles = new Set();
+  for (const srcDir of srcDirs) {
+    for (const rel of DIFF_POPOUT_SCANNED_FILES) {
+      const full = path.join(srcDir, rel);
+      if (existsSync(full)) scannedFiles.add(full);
+    }
+  }
+  const { invoked: scannedInvoked } = scanInvokeCallSites([...scannedFiles].sort());
+
+  /** @type {Set<string>} */
+  const expectedCommands = new Set(DIFF_POPOUT_SHARED_MODULE_COMMANDS);
+  for (const name of scannedInvoked.keys()) {
+    if (registered.has(name)) expectedCommands.add(name);
+  }
+
+  /** @type {Map<string, string>} */
+  const permToCmd = new Map();
+  for (const name of registered.keys()) {
+    permToCmd.set(allowPermissionFor(name), name);
+  }
+
+  /** @type {Set<string>} */
+  const seenPermissions = new Set();
+  /** @type {string[]} */
+  const duplicates = [];
+  /** @type {Set<string>} */
+  const grantedCommands = new Set();
+  /** @type {string[]} */
+  const unregistered = [];
+
+  for (const entry of permissions) {
+    const id = typeof entry === "string" ? entry : entry?.identifier;
+    if (typeof id !== "string") continue;
+    if (seenPermissions.has(id)) {
+      duplicates.push(id);
+      continue;
+    }
+    seenPermissions.add(id);
+    if (!id.startsWith("allow-cmd-")) continue;
+    const command = permToCmd.get(id);
+    if (!command) {
+      unregistered.push(id);
+      continue;
+    }
+    grantedCommands.add(command);
+  }
+
+  const missing = [...expectedCommands]
+    .filter((cmd) => registered.has(cmd) && !grantedCommands.has(cmd))
+    .sort();
+  const surplus = [...grantedCommands]
+    .filter((cmd) => !expectedCommands.has(cmd))
+    .sort();
+  const invalidWindows =
+    windows.length !== 1 || windows[0] !== "waylode-popout-diff-*";
+
+  return {
+    path: repoRelative(popoutCapabilitiesPath),
+    windows,
+    invalidWindows,
+    expectedCount: expectedCommands.size,
+    grantedCount: grantedCommands.size,
+    missing,
+    surplus,
+    unregistered: unregistered.sort(),
+    duplicates: duplicates.sort(),
+  };
+}
+
+/**
  * Tauri's generated permission for a command: `cmd_foo_bar` -> `allow-cmd-foo-bar`.
  *
  * @param {string} command
@@ -684,9 +822,15 @@ export function compareContract(registered, invoked) {
  *   libPath: string,
  *   srcDirs: string[],
  *   capabilitiesPath?: string,
+ *   popoutCapabilitiesPath?: string,
  * }} input
  */
-export function runContractCheck({ libPath, srcDirs, capabilitiesPath = capabilitiesPathFor(libPath) }) {
+export function runContractCheck({
+  libPath,
+  srcDirs,
+  capabilitiesPath = capabilitiesPathFor(libPath),
+  popoutCapabilitiesPath = popoutCapabilitiesPathFor(libPath),
+}) {
   const libSource = readFileSync(libPath, "utf8");
   const { handlers: registered, errors } = parseRegisteredHandlers(libSource);
   // The Rust crate root is lib.rs's directory: scan it for annotated commands
@@ -735,6 +879,40 @@ export function runContractCheck({ libPath, srcDirs, capabilitiesPath = capabili
   // check that could not run, not one that passed.
   if (ungranted === null && path.resolve(libPath) === DEFAULT_LIB_RS) {
     violations.push(`capabilities: ${repoRelative(capabilitiesPath)} is missing, so command grants could not be checked`);
+  }
+  const diffPopout = validateDiffPopoutCapability({
+    popoutCapabilitiesPath,
+    srcDirs,
+    registered,
+  });
+  if (diffPopout === null && path.resolve(libPath) === DEFAULT_LIB_RS) {
+    violations.push(
+      `popout-capabilities: ${repoRelative(popoutCapabilitiesPath)} is missing, so diff-popout grants could not be checked`,
+    );
+  } else if (diffPopout) {
+    if (diffPopout.invalidWindows) {
+      violations.push(
+        `popout-windows: ${diffPopout.path} must target only ["waylode-popout-diff-*"], found ${JSON.stringify(diffPopout.windows)}`,
+      );
+    }
+    for (const cmd of diffPopout.missing) {
+      violations.push(
+        `popout-missing: "${cmd}" is reachable from DiffViewer/openRepo/featureStore but ${diffPopout.path} has no "${allowPermissionFor(cmd)}"`,
+      );
+    }
+    for (const cmd of diffPopout.surplus) {
+      violations.push(
+        `popout-surplus: "${cmd}" is granted in ${diffPopout.path} ("${allowPermissionFor(cmd)}") outside the minimal diff-popout allowlist`,
+      );
+    }
+    for (const perm of diffPopout.unregistered) {
+      violations.push(
+        `popout-unregistered: "${perm}" in ${diffPopout.path} names no registered command`,
+      );
+    }
+    for (const dup of diffPopout.duplicates) {
+      violations.push(`popout-duplicate: "${dup}" is listed more than once in ${diffPopout.path}`);
+    }
   }
   for (const review of manualReviews) {
     violations.push(`manual-review needed: ${review.file}:${review.line} ${review.detail}`);
@@ -822,6 +1000,7 @@ export function runContractCheck({ libPath, srcDirs, capabilitiesPath = capabili
     allowedOrphans,
     staleAllowlist,
     ungranted,
+    diffPopout,
     manualReviews,
     hostWorkbench,
     violations,
@@ -830,7 +1009,9 @@ export function runContractCheck({ libPath, srcDirs, capabilitiesPath = capabili
 }
 
 /**
- * @param {ReturnType<typeof runContractCheck>} result
+ * @param {Omit<ReturnType<typeof runContractCheck>, "diffPopout"> & {
+ *   diffPopout?: ReturnType<typeof runContractCheck>["diffPopout"],
+ * }} result
  * @param {string} libLabel
  */
 export function formatReport(result, libLabel) {
@@ -861,6 +1042,17 @@ export function formatReport(result, libLabel) {
       label: "ungranted commands",
       value: result.ungranted === null || result.ungranted === undefined ? "not checked" : String(result.ungranted.length),
       note: result.ungranted === null || result.ungranted === undefined ? "no capability file to read" : "invoked, but no allow-* in capabilities/default.json",
+    },
+    {
+      label: "diff-popout grants",
+      value:
+        result.diffPopout === null || result.diffPopout === undefined
+          ? "not checked"
+          : `${result.diffPopout.grantedCount}/${result.diffPopout.expectedCount}`,
+      note:
+        result.diffPopout === null || result.diffPopout === undefined
+          ? "no popout capability file to read"
+          : `${result.diffPopout.missing.length} missing, ${result.diffPopout.surplus.length} surplus in ${result.diffPopout.path}`,
     },
     {
       label: "manual-review sites",

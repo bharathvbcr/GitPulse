@@ -83,15 +83,12 @@ describe("settings/platformOps & windowing/popout", () => {
       kind: "diff",
       repoPath: "/code/app",
     });
-    expect(parsePopoutQuery("?popout=terminal")).toEqual({
-      kind: "terminal",
-      repoPath: null,
-    });
+    expect(parsePopoutQuery("?popout=terminal")).toBeNull();
     expect(parsePopoutQuery("?popout=unknown")).toBeNull();
 
     const url = buildPopoutUrl("diff", "/code/app", "http://localhost:1420/");
     expect(url).toBe("http://localhost:1420/?popout=diff&repo=%2Fcode%2Fapp");
-    expect(popoutWindowTitle("terminal", "/code/app")).toBe("Waylode Terminal — app");
+    expect(popoutWindowTitle("diff", "/code/app")).toBe("Waylode Diff — app");
 
     const createWebviewWindow = vi.fn().mockResolvedValue(undefined);
     const tauriRes = await openPopoutWindow("diff", "/code/app", {
@@ -104,7 +101,7 @@ describe("settings/platformOps & windowing/popout", () => {
     expect(createWebviewWindow).toHaveBeenCalledTimes(1);
 
     const openBrowserWindow = vi.fn().mockReturnValue({});
-    const browserRes = await openPopoutWindow("terminal", "/code/app", {
+    const browserRes = await openPopoutWindow("diff", "/code/app", {
       tauri: false,
       openBrowserWindow,
       baseHref: "http://localhost:1420/",

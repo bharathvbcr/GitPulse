@@ -1,6 +1,7 @@
+import { invoke } from "../ipc/invoke";
 import { isTauri } from "../platform";
 
-export type PopoutKind = "diff" | "terminal";
+export type PopoutKind = "diff";
 
 export interface PopoutTarget {
   kind: PopoutKind;
@@ -17,14 +18,21 @@ export interface PopoutOpenResult {
 
 let popoutCounter = 0;
 
+/**
+ * Parses `?popout=...&repo=...` from a window location search string.
+ *
+ * Only `popout=diff` is supported; legacy `?popout=terminal` and unknown values
+ * return `null` so the app falls back to the main shell instead of rendering a
+ * blank or unpermitted detached window.
+ */
 export function parsePopoutQuery(search: string): PopoutTarget | null {
   if (!search) return null;
   const params = new URLSearchParams(search.startsWith("?") ? search.slice(1) : search);
   const rawKind = params.get("popout");
-  if (rawKind !== "diff" && rawKind !== "terminal") return null;
+  if (rawKind !== "diff") return null;
   const rawRepo = params.get("repo");
   const repoPath = rawRepo && rawRepo.trim() ? rawRepo.trim() : null;
-  return { kind: rawKind, repoPath };
+  return { kind: "diff", repoPath };
 }
 
 export function buildPopoutUrl(kind: PopoutKind, repoPath: string | null, baseHref?: string): string {
@@ -43,8 +51,8 @@ export function buildPopoutUrl(kind: PopoutKind, repoPath: string | null, baseHr
   return url.toString();
 }
 
-export function popoutWindowTitle(kind: PopoutKind, repoPath: string | null): string {
-  const base = kind === "diff" ? "Waylode Diff" : "Waylode Terminal";
+export function popoutWindowTitle(_kind: PopoutKind, repoPath: string | null): string {
+  const base = "Waylode Diff";
   if (!repoPath) return base;
   const leaf = repoPath.split(/[\\/]/).filter(Boolean).pop();
   return leaf ? `${base} — ${leaf}` : base;
@@ -56,9 +64,13 @@ export interface PopoutWindowDeps {
     label: string,
     options: { url: string; title: string; width: number; height: number },
   ) => Promise<void> | void;
+  invokeFn?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
   openBrowserWindow?: (url: string, label: string) => unknown;
   baseHref?: string;
 }
+
+const DIFF_POPOUT_WIDTH = 1180;
+const DIFF_POPOUT_HEIGHT = 820;
 
 export async function openPopoutWindow(
   kind: PopoutKind,
@@ -67,8 +79,9 @@ export async function openPopoutWindow(
 ): Promise<PopoutOpenResult> {
   popoutCounter += 1;
   const label = `waylode-popout-${kind}-${popoutCounter}`;
-  const url = buildPopoutUrl(kind, repoPath, deps.baseHref);
-  const title = popoutWindowTitle(kind, repoPath);
+  const trimmedRepo = repoPath && repoPath.trim() ? repoPath.trim() : null;
+  const url = buildPopoutUrl(kind, trimmedRepo, deps.baseHref);
+  const title = popoutWindowTitle(kind, trimmedRepo);
   const inTauri = deps.tauri ?? isTauri();
 
   if (inTauri) {
@@ -77,20 +90,17 @@ export async function openPopoutWindow(
         await deps.createWebviewWindow(label, {
           url,
           title,
-          width: kind === "diff" ? 1180 : 960,
-          height: kind === "diff" ? 820 : 620,
+          width: DIFF_POPOUT_WIDTH,
+          height: DIFF_POPOUT_HEIGHT,
         });
       } else {
-        const { WebviewWindow } = await import("@tauri-apps/api/webviewWindow");
-        const win = new WebviewWindow(label, {
-          url,
+        const invokeFn = deps.invokeFn ?? invoke;
+        await invokeFn<void>("cmd_open_diff_popout", {
+          label,
+          repoPath: trimmedRepo,
           title,
-          width: kind === "diff" ? 1180 : 960,
-          height: kind === "diff" ? 820 : 620,
-        });
-        await new Promise<void>((resolve, reject) => {
-          void win.once("tauri://created", () => resolve());
-          void win.once("tauri://error", (err) => reject(err));
+          width: DIFF_POPOUT_WIDTH,
+          height: DIFF_POPOUT_HEIGHT,
         });
       }
       return { opened: true, mode: "tauri", label, url };
