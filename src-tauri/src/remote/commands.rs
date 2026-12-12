@@ -173,7 +173,7 @@ pub fn toggle_relay_daemon_for_dir(
 #[cfg(feature = "gui")]
 #[tauri::command]
 pub fn cmd_remote_status() -> Result<RemoteStatusDto, IpcError> {
-    let config_dir = crate::storage::paths::app_config_dir()
+    let config_dir = crate::tool_config::default_config_dir()
         .ok_or_else(|| IpcError::from("application config directory unavailable"))?;
     remote_status_for_dir(&config_dir).map_err(IpcError::from)
 }
@@ -181,7 +181,7 @@ pub fn cmd_remote_status() -> Result<RemoteStatusDto, IpcError> {
 #[cfg(feature = "gui")]
 #[tauri::command]
 pub fn cmd_remote_toggle_daemon(enable: bool) -> Result<RemoteStatusDto, IpcError> {
-    let config_dir = crate::storage::paths::app_config_dir()
+    let config_dir = crate::tool_config::default_config_dir()
         .ok_or_else(|| IpcError::from("application config directory unavailable"))?;
     toggle_relay_daemon_for_dir(&config_dir, enable).map_err(IpcError::from)
 }

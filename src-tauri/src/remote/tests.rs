@@ -12,7 +12,7 @@ use super::codex_app_server::{
 use super::config::{
     acquire_relay_lock, discover_trusted_repositories, evaluate_relay_gate, relay_running,
     KeychainStatus, OrgPolicyBundle, RelayGateError, RemoteApprovalPolicy, RemoteControlConfig,
-    Tier, DEFAULT_CLOUD_RELAY_URL, EXIT_CODE_FREE_OR_DISABLED,
+    Tier, DEFAULT_CLOUD_RELAY_URL, DEFAULT_KEYCHAIN_ACCESS_GROUP, EXIT_CODE_FREE_OR_DISABLED,
 };
 use super::manvi_tickets::{
     compute_manvi_action_sha256, ManviDecisionOutcome, ManviMobileDecision, ManviTicketBridge,
@@ -30,12 +30,12 @@ use super::ptyd_handoff::{
 use super::revocations::{
     issue_device_certificate, issue_revocation_list, DeviceCertificate, DeviceKind,
     InMemoryTrustAnchor, PlatformTrustAnchor, RevocationCache, SignedRevocationList,
-    TrustAnchorProvider,
+    TrustAnchorError, TrustAnchorProvider, DEFAULT_REVOCATION_STALE_TTL,
 };
 use super::tunnel::{
-    build_host_tunnel_url, read_remote_approval_state, run_host_tunnel_once, sign_relay_request,
-    ApprovalChannel, ApprovalDecisionKind, ApprovalTicket, ControlPlaneEvent, FrameClass,
-    HostNoiseManager, HostTunnelParams, NoiseHandshake, OuterFrame, ReconnectBackoff,
+    build_host_tunnel_url, now_unix_secs, read_remote_approval_state, run_host_tunnel_once,
+    sign_relay_request, ApprovalChannel, ApprovalDecisionKind, ApprovalTicket, ControlPlaneEvent,
+    FrameClass, HostNoiseManager, HostTunnelParams, NoiseHandshake, OuterFrame, ReconnectBackoff,
     SignedApprovalDecision, SignedSteeringConfirm, StaticInboxSnapshotProvider,
     SteeringIngressGate, SteeringIngressVerdict, TunnelSessionEnd, RECONNECT_BACKOFF_MAX,
     RECONNECT_BACKOFF_MIN, WS_CLOSE_GOING_AWAY, WS_CLOSE_REVOKED_OR_DOWNGRADED,
@@ -2185,7 +2185,7 @@ async fn tunnel_handles_noise_ik_init_replies_noise_ik_resp_and_sends_inbox_snap
         let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
 
         let stream_id = "host-ws-1:1";
-        let mut initiator = waylode_protocol::crypto::NoiseHandshake::new_initiator(
+        let mut initiator = waylode_protocol::crypto::NoiseHandshake::new_initiator_pinned(
             &mob_x_secret,
             &host_x_pub,
             stream_id,
@@ -2251,7 +2251,7 @@ async fn tunnel_handles_noise_ik_init_replies_noise_ik_resp_and_sends_inbox_snap
         after_seq: 0,
     };
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let snapshot_provider = EmptySnapshotProvider;
+    let snapshot_provider = StaticInboxSnapshotProvider::default();
 
     let tunnel_handle = tokio::spawn(async move {
         run_host_tunnel_once(
