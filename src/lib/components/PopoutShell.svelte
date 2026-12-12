@@ -2,6 +2,8 @@
   import { onMount } from "svelte";
   import Logo from "./Logo.svelte";
   import LazyView, { type ViewLoader } from "./LazyView.svelte";
+  import { elementHidden, HIDDEN_REASON } from "../features/clamp";
+  import { featureStore } from "../features/featureStore";
   import { repoStore } from "../stores/repoStore";
   import { parsePopoutQuery } from "../windowing/popout";
 
@@ -11,8 +13,14 @@
   const target = $derived(
     typeof window !== "undefined" ? parsePopoutQuery(window.location.search) : null,
   );
+  const featuresReady = $derived($featureStore.loaded || $featureStore.error !== null);
+  const terminalHidden = $derived(elementHidden("terminal", $featureStore.disabled));
 
   onMount(() => {
+    document.getElementById("gp-boot")?.remove();
+    if (!$featureStore.loaded) {
+      void featureStore.load();
+    }
     const repoPath = target?.repoPath;
     if (repoPath && $repoStore.currentPath !== repoPath) {
       void repoStore.openRepo(repoPath);
@@ -41,7 +49,31 @@
   </div>
   <main class="flex-1 min-h-0 flex flex-col">
     {#if target.kind === "diff"}
-      <LazyView load={loadDiffViewer} name="Detached Diff" />
+      <LazyView
+        load={loadDiffViewer}
+        name="Detached Diff"
+        props={{ allowPopout: false }}
+      />
+    {:else if !featuresReady}
+      <div
+        class="flex-1 flex items-center justify-center p-6 text-center font-sans text-meta text-textMuted"
+        role="status"
+        aria-busy="true"
+        data-testid="popout-loading"
+      >
+        Loading workspace settings…
+      </div>
+    {:else if terminalHidden}
+      <div
+        class="flex-1 flex flex-col items-center justify-center gap-2 p-6 text-center font-sans"
+        role="status"
+        data-testid="popout-terminal-unavailable"
+      >
+        <span class="text-sm font-semibold text-textPrimary">Detached Terminal is unavailable</span>
+        <span class="text-meta text-textMuted max-w-md">
+          {HIDDEN_REASON}. Re-enable the terminal dock in Settings → Features to use detached terminal windows.
+        </span>
+      </div>
     {:else}
       <LazyView
         load={loadTerminalPanel}
@@ -50,6 +82,7 @@
           repoPath: target.repoPath ?? $repoStore.currentPath,
           visible: true,
           checkouts: $repoStore.openTabs,
+          allowPopout: false,
         }}
       />
     {/if}

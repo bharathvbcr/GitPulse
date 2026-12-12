@@ -1,9 +1,10 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "GitPulse default capabilities",
+  "description": "GitPulse default capabilities shared by the main window and detached waylode-popout-* windows. Sharing this manifest keeps popout windows in parity with shared workspace components without a second hand-edited file; note that waylode-popout-* receives the full main command surface while status-popover remains isolated in status-popover.json.",
   "windows": [
-    "main"
+    "main",
+    "waylode-popout-*"
   ],
   "permissions": [
     "core:event:default",
@@ -307,6 +308,7 @@
     "allow-cmd-note-tab-activated",
     "allow-cmd-onboarding-clone-source",
     "allow-cmd-open-in-editor",
+    "allow-cmd-open-popout-window",
     "allow-cmd-open-system-settings-pane",
     "allow-cmd-open-worktree-path",
     "allow-cmd-pick-folder",

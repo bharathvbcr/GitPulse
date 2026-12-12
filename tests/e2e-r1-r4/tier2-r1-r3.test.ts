@@ -434,7 +434,7 @@ describe("[Tier 2] [R1] F2 Boundaries — macOS Notifications & Capability Bound
     expect(existsSync(path.join(resolvedPluginDir, "assets/logo.png"))).toBe(true);
   });
 
-  it("isolates status-popover capability to 4 app commands on window status-popover and scopes default capability to main", () => {
+  it("isolates status-popover capability to 4 app commands on window status-popover and scopes default capability to main and waylode-popout-*", () => {
     const statusCap = JSON.parse(
       readRepoFile("src-tauri/capabilities/status-popover.json"),
     ) as { windows?: string[]; permissions?: string[] };
@@ -449,7 +449,7 @@ describe("[Tier 2] [R1] F2 Boundaries — macOS Notifications & Capability Bound
     expect(appPerms).toContain("allow-cmd-get-status-state");
     expect(appPerms).toContain("allow-cmd-get-accessibility-display");
     expect(appPerms).toContain("allow-cmd-resize-status");
-    expect(defaultCap.windows).toEqual(["main"]);
+    expect(defaultCap.windows).toEqual(["main", "waylode-popout-*"]);
     expect(defaultCap.windows).not.toContain("*");
   });
 });

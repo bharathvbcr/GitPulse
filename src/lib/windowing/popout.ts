@@ -1,3 +1,7 @@
+import { get } from "svelte/store";
+import { elementHidden, HIDDEN_REASON } from "../features/clamp";
+import { featureStore } from "../features/featureStore";
+import { invoke } from "../ipc/invoke";
 import { isTauri } from "../platform";
 
 export type PopoutKind = "diff" | "terminal";
@@ -58,6 +62,8 @@ export interface PopoutWindowDeps {
   ) => Promise<void> | void;
   openBrowserWindow?: (url: string, label: string) => unknown;
   baseHref?: string;
+  /** Optional feature-gate override for tests; defaults to `featureStore`. */
+  disabledFeatures?: readonly string[];
 }
 
 export async function openPopoutWindow(
@@ -71,26 +77,47 @@ export async function openPopoutWindow(
   const title = popoutWindowTitle(kind, repoPath);
   const inTauri = deps.tauri ?? isTauri();
 
+  if (kind === "terminal") {
+    let disabled = deps.disabledFeatures;
+    if (disabled === undefined) {
+      const current = get(featureStore);
+      if (inTauri && !deps.createWebviewWindow && !current.loaded && current.error === null) {
+        await featureStore.load();
+      }
+      disabled = get(featureStore).disabled;
+    }
+    if (elementHidden("terminal", disabled)) {
+      return {
+        opened: false,
+        mode: "unavailable",
+        label,
+        url,
+        reason: HIDDEN_REASON,
+      };
+    }
+  }
+
+  const width = kind === "diff" ? 1180 : 960;
+  const height = kind === "diff" ? 820 : 620;
+
   if (inTauri) {
     try {
       if (deps.createWebviewWindow) {
         await deps.createWebviewWindow(label, {
           url,
           title,
-          width: kind === "diff" ? 1180 : 960,
-          height: kind === "diff" ? 820 : 620,
+          width,
+          height,
         });
       } else {
-        const { WebviewWindow } = await import("@tauri-apps/api/webviewWindow");
-        const win = new WebviewWindow(label, {
+        // Open through Rust so WebView2 on Windows inherits main's
+        // additionalBrowserArgs and avoids ERROR_INVALID_STATE.
+        await invoke<void>("cmd_open_popout_window", {
+          label,
           url,
           title,
-          width: kind === "diff" ? 1180 : 960,
-          height: kind === "diff" ? 820 : 620,
-        });
-        await new Promise<void>((resolve, reject) => {
-          void win.once("tauri://created", () => resolve());
-          void win.once("tauri://error", (err) => reject(err));
+          width,
+          height,
         });
       }
       return { opened: true, mode: "tauri", label, url };

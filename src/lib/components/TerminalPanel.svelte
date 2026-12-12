@@ -326,6 +326,7 @@
     onOpenExplorerPage,
     onCreateAgentWorktree,
     checkouts = [],
+    allowPopout = true,
   }: {
     repoPath?: string | null;
     /** False while another repository's panel (or a closed dock) is showing. */
@@ -381,6 +382,8 @@
      * only requests for its own checkout.
      */
     checkouts?: readonly (CheckoutTab & HostCandidate)[];
+    /** False inside PopoutShell so detached terminals do not spawn recursive popouts. */
+    allowPopout?: boolean;
   } = $props();
 
   type ExecutionEntry = ConsoleExecutionEntry;
@@ -5285,7 +5288,7 @@
     onFindSession={() => (sessionSearchOpen ? closeChrome() : openSessionSearch())}
     {expanded}
     {onToggleExpanded}
-    onPopout={() => void openPopoutWindow("terminal", repoPath)}
+    onPopout={allowPopout ? () => void openPopoutWindow("terminal", repoPath) : undefined}
     {onClose}
     bind:overflowEl={sessionListTrigger}
     bind:menuOpen={dockMenuOpen}
