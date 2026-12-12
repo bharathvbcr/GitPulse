@@ -9,12 +9,28 @@
 
 use std::collections::HashMap;
 use std::hash::Hash;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::supervisor::lock_or_recover;
 
+/// Returned by [`SingleFlight::run_within`] when a follower's timeout elapses
+/// before the leader completes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SingleFlightTimeout;
+
+impl std::fmt::Display for SingleFlightTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("timed out waiting for in-flight request")
+    }
+}
+
+impl std::error::Error for SingleFlightTimeout {}
+
 struct Flight<V> {
     answer: Mutex<Option<V>>,
+    finished: AtomicBool,
     done: Condvar,
     /// Callers that joined this run instead of making their own, counted when
     /// they take the flight under the map lock. Lets a test wait until a
@@ -45,6 +61,7 @@ struct Leader<'a, K: Hash + Eq, V> {
 
 impl<K: Hash + Eq, V> Drop for Leader<'_, K, V> {
     fn drop(&mut self) {
+        self.flight.finished.store(true, Ordering::Release);
         if let Some(key) = self.key.take() {
             lock_or_recover(&self.owner.running).remove(&key);
         }
@@ -67,6 +84,31 @@ impl<K: Hash + Eq + Clone, V: Clone> SingleFlight<K, V> {
     /// Runs `call` unless the same `key` is already running, in which case
     /// this waits for that run and returns its answer.
     pub fn run(&self, key: K, call: impl FnOnce() -> V) -> V {
+        self.run_inner(key, None, call)
+            .expect("unbounded singleflight never times out")
+    }
+
+    /// Runs `call` unless the same `key` is already running, in which case
+    /// this waits up to `timeout` for that run and returns its answer or
+    /// [`SingleFlightTimeout`] if the deadline elapses first.
+    ///
+    /// Waiting callers never hold the map lock and always stop at `timeout`,
+    /// preventing worker-pool deadlocks if a leader stalls.
+    pub fn run_within(
+        &self,
+        key: K,
+        timeout: Duration,
+        call: impl FnOnce() -> V,
+    ) -> Result<V, SingleFlightTimeout> {
+        self.run_inner(key, Some(Instant::now() + timeout), call)
+    }
+
+    fn run_inner(
+        &self,
+        key: K,
+        deadline: Option<Instant>,
+        call: impl FnOnce() -> V,
+    ) -> Result<V, SingleFlightTimeout> {
         let existing = {
             let mut running = lock_or_recover(&self.running);
             match running.get(&key) {
@@ -82,6 +124,7 @@ impl<K: Hash + Eq + Clone, V: Clone> SingleFlight<K, V> {
                         key.clone(),
                         Arc::new(Flight {
                             answer: Mutex::new(None),
+                            finished: AtomicBool::new(false),
                             done: Condvar::new(),
                             #[cfg(test)]
                             followers: std::sync::atomic::AtomicUsize::new(0),
@@ -93,21 +136,36 @@ impl<K: Hash + Eq + Clone, V: Clone> SingleFlight<K, V> {
         };
         if let Some(flight) = existing {
             let mut answer = lock_or_recover(&flight.answer);
-            // Woken with an answer, or by a leader that ended without one.
-            // The flight leaves the map before the wake, so a second wait on
-            // it would never end.
-            while answer.is_none() && lock_or_recover(&self.running).contains_key(&key) {
+            // Woken with an answer, by a leader that ended without one, or by
+            // the caller's deadline.
+            while answer.is_none() && !flight.finished.load(Ordering::Acquire) {
+                let wait_slice = match deadline {
+                    Some(end) => {
+                        let now = Instant::now();
+                        if now >= end {
+                            return Err(SingleFlightTimeout);
+                        }
+                        end.saturating_duration_since(now)
+                            .min(Duration::from_millis(50))
+                    }
+                    None => Duration::from_millis(50),
+                };
                 answer = flight
                     .done
-                    .wait_timeout(answer, std::time::Duration::from_millis(50))
+                    .wait_timeout(answer, wait_slice)
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .0;
             }
             if let Some(answer) = answer.clone() {
-                return answer;
+                return Ok(answer);
             }
             drop(answer);
-            return self.run(key, call);
+            if let Some(end) = deadline {
+                if Instant::now() >= end {
+                    return Err(SingleFlightTimeout);
+                }
+            }
+            return self.run_inner(key, deadline, call);
         }
         let flight = lock_or_recover(&self.running)
             .get(&key)
@@ -121,7 +179,7 @@ impl<K: Hash + Eq + Clone, V: Clone> SingleFlight<K, V> {
         let value = call();
         *lock_or_recover(&flight.answer) = Some(value.clone());
         drop(leader);
-        value
+        Ok(value)
     }
 }
 
@@ -208,5 +266,31 @@ mod tests {
         let follower = flights.run("k", || 7);
         assert_eq!(follower, 7);
         assert!(leader.join().is_err());
+    }
+
+    #[test]
+    fn follower_times_out_when_leader_exceeds_deadline() {
+        let flights = Arc::new(SingleFlight::<&'static str, u8>::default());
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let leader = {
+            let flights = flights.clone();
+            std::thread::spawn(move || {
+                flights.run("slow", move || {
+                    started_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    42
+                })
+            })
+        };
+        started_rx
+            .recv_timeout(crate::test_support::coverage_relaxed(Duration::from_secs(
+                5,
+            )))
+            .expect("leader never started");
+        let res = flights.run_within("slow", Duration::from_millis(40), || 99);
+        assert_eq!(res, Err(SingleFlightTimeout));
+        release_tx.send(()).unwrap();
+        assert_eq!(leader.join().unwrap(), 42);
     }
 }

@@ -3,9 +3,11 @@ use crate::engine::git_cli::{git_text, validate_repo};
 use crate::engine::process::{
     capture_command, classify_tool_probe, run_command_in, CapturedOutput, RunError, ToolProbe,
 };
-use crate::ipc_error::CommandError;
+use crate::ipc_error::{CommandError, IpcErrorKind};
+use crate::workbench::rate_governor::{RateGovernor, RateWaitReason};
 pub mod actions;
 pub mod avatars;
+pub mod cache;
 pub mod ci_watch_playbook;
 pub mod forge;
 pub mod outcome;
@@ -175,6 +177,20 @@ pub struct GitHubContext {
     /// shape change.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+}
+
+impl GitHubContext {
+    /// True when the context or any section failed to load or carries warnings.
+    /// Degraded payloads are never stored in [`cache::GitHubReadCache`].
+    pub fn is_degraded(&self) -> bool {
+        !self.available
+            || self.error.is_some()
+            || self.prs_error.is_some()
+            || self.issues_error.is_some()
+            || self.runs_error.is_some()
+            || self.releases_error.is_some()
+            || !self.warnings.is_empty()
+    }
 }
 
 /// Just the workflow-run listing, for the live poll.
@@ -875,15 +891,111 @@ fn bounded_error(message: String) -> String {
     crate::engine::process::byte_tail(message.as_bytes(), MAX_GH_ERROR_BYTES)
 }
 
+/// Builds a structured [`IpcErrorKind::RateLimited`] error carrying the host
+/// and retry delay in milliseconds so callers can back off without parsing prose.
+pub(crate) fn rate_limited_error(
+    host: &str,
+    retry_after: Duration,
+    message: impl Into<String>,
+) -> CommandError {
+    let retry_after_ms = u64::try_from(retry_after.as_millis()).unwrap_or(u64::MAX);
+    CommandError::typed_with_detail(
+        IpcErrorKind::RateLimited,
+        message,
+        serde_json::json!({
+            "host": host.to_ascii_lowercase(),
+            "retry_after_ms": retry_after_ms,
+        }),
+    )
+}
+
+fn gh_rate_provider(host: &str) -> String {
+    format!("github:{}", host.to_ascii_lowercase())
+}
+
+/// Runs `gh` under a [`RateGovernor`] per-host concurrency cap and 429 /
+/// secondary rate-limit cooldown. Fails fast when the host is already cooling down.
+fn run_gh_with_governor<F>(
+    governor: &RateGovernor,
+    remote: &GitHubRepoRef,
+    leading: &[&str],
+    timeout: Duration,
+    cwd: Option<&Path>,
+    exec: F,
+) -> Result<Vec<u8>, CommandError>
+where
+    F: FnOnce(&[&str], Duration, Option<&Path>) -> Result<Vec<u8>, CommandError>,
+{
+    let host = remote.host.to_ascii_lowercase();
+    let provider = gh_rate_provider(&host);
+
+    if let Some(remaining) = governor.backoff_remaining(&provider) {
+        let retry_ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
+        return Err(rate_limited_error(
+            &host,
+            remaining,
+            format!("GitHub API rate limit active for {host}; retry in {retry_ms}ms"),
+        ));
+    }
+
+    let slot_wait = timeout.min(Duration::from_secs(10));
+    let _permit = governor
+        .acquire_within(&provider, slot_wait)
+        .map_err(|wait| match wait.reason {
+            RateWaitReason::RateLimitBackoff { retry_after_ms, .. } => rate_limited_error(
+                &host,
+                wait.retry_after,
+                format!("GitHub API rate limit active for {host}; retry in {retry_after_ms}ms"),
+            ),
+            RateWaitReason::ConcurrencyCap { active, limit } => rate_limited_error(
+                &host,
+                wait.retry_after,
+                format!(
+                    "GitHub API concurrency limit reached for {host} ({active}/{limit} active); retry shortly"
+                ),
+            ),
+        })?;
+
+    let args = gh_argv(remote, leading);
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    match exec(&refs, timeout, cwd) {
+        Ok(stdout) => {
+            governor.record_success(&provider);
+            Ok(stdout)
+        }
+        Err(err) => {
+            if let Some(hint) = RateGovernor::detect_rate_limit_signal(err.message()) {
+                let hint_opt = (!hint.is_zero()).then_some(hint);
+                let cooldown = governor.record_rate_limit(&provider, hint_opt);
+                let retry_ms = u64::try_from(cooldown.as_millis()).unwrap_or(u64::MAX);
+                let detail = bounded_error(err.into_message());
+                return Err(rate_limited_error(
+                    &host,
+                    cooldown,
+                    format!(
+                        "GitHub API rate limit reached for {host} (retry in {retry_ms}ms): {detail}"
+                    ),
+                ));
+            }
+            Err(err.wrap(|e| bounded_error(e.to_string())))
+        }
+    }
+}
+
 fn run_gh(
     remote: &GitHubRepoRef,
     leading: &[&str],
     timeout: Duration,
     cwd: Option<&Path>,
 ) -> Result<Vec<u8>, CommandError> {
-    let args = gh_argv(remote, leading);
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    run_command_in("gh", &refs, timeout, cwd).map_err(|e| e.wrap(|e| bounded_error(e.to_string())))
+    run_gh_with_governor(
+        RateGovernor::shared(),
+        remote,
+        leading,
+        timeout,
+        cwd,
+        |refs, timeout, cwd| run_command_in("gh", refs, timeout, cwd),
+    )
 }
 
 #[derive(Debug, Deserialize)]
@@ -2921,14 +3033,16 @@ pub fn view_pull_request(repo_path: &str, number: u64) -> Result<PullRequestDeta
     }
     let remote = discover_github_remote(repo_path)?
         .ok_or_else(|| "No GitHub remote configured".to_string())?;
-    let number = number.to_string();
-    let stdout = run_gh(
-        &remote,
-        &pr_view_leading_args(&number),
-        Duration::from_secs(45),
-        Some(&repo),
-    )?;
-    parse_pr_view(&stdout).map_err(CommandError::from)
+    cache::GitHubReadCache::shared().get_or_load_pr_detail(&remote, number, || {
+        let number = number.to_string();
+        let stdout = run_gh(
+            &remote,
+            &pr_view_leading_args(&number),
+            Duration::from_secs(45),
+            Some(&repo),
+        )?;
+        parse_pr_view(&stdout).map_err(CommandError::from)
+    })
 }
 
 /// Cap on inline pull request unified-diff payloads returned to the WebView.
@@ -2977,6 +3091,17 @@ pub fn fetch_pull_request_diff(
     repo_path: &str,
     number: u64,
 ) -> Result<PullRequestDiff, CommandError> {
+    fetch_pull_request_diff_with_head(repo_path, number, None)
+}
+
+/// Fetches the unified diff for one pull request via `gh pr diff`, keying the
+/// backend cache by `(remote, number, head_oid)` using `head_oid` when provided
+/// or falling back to a cached [`PullRequestDetail`]'s `head_oid`.
+pub fn fetch_pull_request_diff_with_head(
+    repo_path: &str,
+    number: u64,
+    head_oid: Option<&str>,
+) -> Result<PullRequestDiff, CommandError> {
     if number == 0 {
         return Err("Invalid pull request number".into());
     }
@@ -2986,15 +3111,42 @@ pub fn fetch_pull_request_diff(
     }
     let remote = discover_github_remote(repo_path)?
         .ok_or_else(|| "No GitHub remote configured".to_string())?;
-    let num_str = number.to_string();
-    let stdout = run_gh(
-        &remote,
-        &pr_diff_leading_args(&num_str),
-        Duration::from_secs(45),
-        Some(&repo),
-    )?;
-    let patch = String::from_utf8_lossy(&stdout);
-    Ok(parse_pr_diff(number, &patch))
+    let cache = cache::GitHubReadCache::shared();
+    let effective_head = head_oid
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| cache.cached_pr_head_oid(&remote, number))
+        .unwrap_or_default();
+    cache.get_or_load_pr_diff(&remote, number, &effective_head, || {
+        let num_str = number.to_string();
+        let stdout = run_gh(
+            &remote,
+            &pr_diff_leading_args(&num_str),
+            Duration::from_secs(45),
+            Some(&repo),
+        )?;
+        let patch = String::from_utf8_lossy(&stdout);
+        Ok(parse_pr_diff(number, &patch))
+    })
+}
+
+/// Evicts all cached GitHub read entries for a resolved [`GitHubRepoRef`].
+pub fn invalidate_remote_cache(remote: &GitHubRepoRef) {
+    cache::GitHubReadCache::shared().invalidate_remote(remote);
+}
+
+/// Evicts all cached GitHub read entries for the repository at `repo_path`.
+/// Safe no-op if `repo_path` has no configured GitHub remote.
+pub fn invalidate_repo_cache(repo_path: &str) {
+    if let Ok(Some(remote)) = discover_github_remote(repo_path) {
+        invalidate_remote_cache(&remote);
+    }
+}
+
+/// Evicts all cached GitHub read entries across every repository.
+pub fn invalidate_all_cache() {
+    cache::GitHubReadCache::shared().invalidate_all();
 }
 
 /// What a review says.
@@ -3246,46 +3398,48 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
         };
     }
 
-    let (
-        (issues, issues_truncated, issues_error),
-        (releases, releases_truncated, releases_error),
-        pr_outcome,
-        run_outcome,
-    ) = std::thread::scope(|s| {
-        let issues_handle = s.spawn(|| match list_issues(&remote) {
-            Ok((issues, truncated)) => (issues, truncated, None),
-            Err(error) => (Vec::new(), false, Some(error)),
-        });
-        let releases_handle = s.spawn(|| match list_releases(&remote) {
-            Ok((releases, truncated)) => (releases, truncated, None),
-            Err(error) => (Vec::new(), false, Some(error)),
-        });
-        let pr_handle = s.spawn(|| list_pull_requests(&remote));
-        let runs_handle = s.spawn(|| list_workflow_runs(&remote));
+    cache::GitHubReadCache::shared().get_or_load_context(&remote, || {
+        let (
+            (issues, issues_truncated, issues_error),
+            (releases, releases_truncated, releases_error),
+            pr_outcome,
+            run_outcome,
+        ) = std::thread::scope(|s| {
+            let issues_handle = s.spawn(|| match list_issues(&remote) {
+                Ok((issues, truncated)) => (issues, truncated, None),
+                Err(error) => (Vec::new(), false, Some(error)),
+            });
+            let releases_handle = s.spawn(|| match list_releases(&remote) {
+                Ok((releases, truncated)) => (releases, truncated, None),
+                Err(error) => (Vec::new(), false, Some(error)),
+            });
+            let pr_handle = s.spawn(|| list_pull_requests(&remote));
+            let runs_handle = s.spawn(|| list_workflow_runs(&remote));
 
-        (
-            issues_handle
-                .join()
-                .unwrap_or_else(|_| (Vec::new(), false, Some("thread panic".into()))),
-            releases_handle
-                .join()
-                .unwrap_or_else(|_| (Vec::new(), false, Some("thread panic".into()))),
-            pr_handle
-                .join()
-                .unwrap_or_else(|_| Err("thread panic".into())),
-            runs_handle
-                .join()
-                .unwrap_or_else(|_| Err("thread panic".into())),
+            (
+                issues_handle
+                    .join()
+                    .unwrap_or_else(|_| (Vec::new(), false, Some("thread panic".into()))),
+                releases_handle
+                    .join()
+                    .unwrap_or_else(|_| (Vec::new(), false, Some("thread panic".into()))),
+                pr_handle
+                    .join()
+                    .unwrap_or_else(|_| Err("thread panic".into())),
+                runs_handle
+                    .join()
+                    .unwrap_or_else(|_| Err("thread panic".into())),
+            )
+        });
+
+        assemble_github_context(
+            remote.clone(),
+            (issues, issues_truncated, issues_error),
+            (releases, releases_truncated, releases_error),
+            pr_outcome,
+            run_outcome,
         )
-    });
-
-    assemble_github_context(
-        remote,
-        (issues, issues_truncated, issues_error),
-        (releases, releases_truncated, releases_error),
-        pr_outcome,
-        run_outcome,
-    )
+    })
 }
 
 type ListingOutcome<T> = Result<(Vec<T>, bool), CommandError>;
@@ -6430,5 +6584,108 @@ mod non_ascii_tail_tests {
         assert_eq!(capped.total_bytes, huge.len());
         assert!(capped.patch.len() <= MAX_PR_DIFF_BYTES);
         assert!(capped.patch.ends_with('é'));
+    }
+
+    #[test]
+    fn run_gh_rate_governor_enforces_429_and_secondary_limit_cooldown_per_host() {
+        use crate::workbench::rate_governor::RateGovernorConfig;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let gov = RateGovernor::new(RateGovernorConfig {
+            default_max_concurrent: 2,
+            base_backoff: Duration::from_secs(10),
+            max_backoff: Duration::from_secs(60),
+            jitter_ratio: 0.0,
+            ..Default::default()
+        });
+        let gh_com = GitHubRepoRef {
+            host: "github.com".into(),
+            owner: "acme".into(),
+            name: "repo".into(),
+        };
+        let ghe = GitHubRepoRef {
+            host: "acme.ghe.com".into(),
+            owner: "acme".into(),
+            name: "repo".into(),
+        };
+
+        let spawned = AtomicUsize::new(0);
+        // First call simulates HTTP 429 with Retry-After: 15.
+        let err = run_gh_with_governor(
+            &gov,
+            &gh_com,
+            &["pr", "list"],
+            Duration::from_secs(5),
+            None,
+            |_, _, _| {
+                spawned.fetch_add(1, Ordering::SeqCst);
+                Err(CommandError::plain(
+                    "HTTP 429 Too Many Requests\nRetry-After: 15",
+                ))
+            },
+        )
+        .expect_err("429 should fail with structured rate-limit error");
+        assert_eq!(err.kind(), IpcErrorKind::RateLimited);
+        assert_eq!(spawned.load(Ordering::SeqCst), 1);
+
+        // Second call for github.com fails fast without invoking exec.
+        let fast_fail = run_gh_with_governor(
+            &gov,
+            &gh_com,
+            &["issue", "list"],
+            Duration::from_secs(5),
+            None,
+            |_, _, _| {
+                spawned.fetch_add(1, Ordering::SeqCst);
+                Ok(b"[]".to_vec())
+            },
+        )
+        .expect_err("active cooldown must fail fast");
+        assert_eq!(fast_fail.kind(), IpcErrorKind::RateLimited);
+        assert_eq!(
+            spawned.load(Ordering::SeqCst),
+            1,
+            "cooled-down host must not spawn gh"
+        );
+        let ipc = crate::ipc_error::run_command(|| Err::<(), _>(fast_fail)).unwrap_err();
+        assert_eq!(ipc.kind, IpcErrorKind::RateLimited);
+        let detail = ipc.detail.expect("rate_limited carries structured detail");
+        assert_eq!(detail["host"], "github.com");
+        assert!(detail["retry_after_ms"].as_u64().unwrap_or(0) > 0);
+
+        // Different host (acme.ghe.com) is isolated and still succeeds.
+        let ghe_ok = run_gh_with_governor(
+            &gov,
+            &ghe,
+            &["pr", "list"],
+            Duration::from_secs(5),
+            None,
+            |_, _, _| {
+                spawned.fetch_add(1, Ordering::SeqCst);
+                Ok(b"[]".to_vec())
+            },
+        );
+        assert!(ghe_ok.is_ok());
+        assert_eq!(spawned.load(Ordering::SeqCst), 2);
+
+        // Secondary rate limit on acme.ghe.com also triggers cooldown.
+        let sec = run_gh_with_governor(
+            &gov,
+            &ghe,
+            &["pr", "list"],
+            Duration::from_secs(5),
+            None,
+            |_, _, _| {
+                spawned.fetch_add(1, Ordering::SeqCst);
+                Err(CommandError::plain(
+                    "gh: You have exceeded a secondary rate limit. Please wait a few minutes.",
+                ))
+            },
+        )
+        .expect_err("secondary rate limit should trigger cooldown");
+        assert_eq!(sec.kind(), IpcErrorKind::RateLimited);
+        assert!(gov
+            .backoff_remaining(&gh_rate_provider(&ghe.host))
+            .is_some());
     }
 }

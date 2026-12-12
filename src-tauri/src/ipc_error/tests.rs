@@ -112,6 +112,14 @@ fn produced(kind: IpcErrorKind) -> IpcError {
             );
             run_command(|| Err::<(), _>(refused)).expect_err("the body failed")
         }
+        IpcErrorKind::RateLimited => {
+            let limited = crate::github::rate_limited_error(
+                "github.com",
+                Duration::from_millis(5000),
+                message,
+            );
+            run_command(|| Err::<(), _>(limited)).expect_err("the body failed")
+        }
         _ => written_as(kind, message),
     }
 }
@@ -148,7 +156,8 @@ fn the_kind_list_is_the_whole_enum() {
             | IpcErrorKind::AiEndpointUnconfirmed
             | IpcErrorKind::ReadCancelled
             | IpcErrorKind::SecretScanBlocked
-            | IpcErrorKind::EditorNotFound => {}
+            | IpcErrorKind::EditorNotFound
+            | IpcErrorKind::RateLimited => {}
         }
     }
     let mut names: Vec<String> = IpcErrorKind::ALL.into_iter().map(kind_name).collect();

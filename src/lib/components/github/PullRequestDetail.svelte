@@ -223,7 +223,11 @@
     diffLoading = true;
     diffError = null;
     try {
-      const next = await invoke<PullRequestDiff>("cmd_github_pr_diff", { repoPath, number });
+      const next = await invoke<PullRequestDiff>("cmd_github_pr_diff", {
+        repoPath,
+        number,
+        headOid: detail?.head_oid,
+      });
       if (guard.isLive()) {
         diff = next;
         loadedDiffKey = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;

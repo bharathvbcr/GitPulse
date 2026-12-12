@@ -107,7 +107,9 @@ pub async fn cmd_fetch(
         };
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
-        let output = GitWriter::fetch(&repo_path, remote.as_deref())?;
+        let output = GitWriter::fetch(&repo_path, remote.as_deref());
+        crate::github::invalidate_repo_cache(&repo_path);
+        let output = output?;
         Ok(Guarded { policy, output })
     })
     .await
@@ -151,7 +153,9 @@ pub async fn cmd_pull(
             ))
             .collect();
         let policy = guard(&repo_path, &argv)?;
-        let output = GitWriter::pull(&repo_path, remote.as_deref(), branch.as_deref(), rebase)?;
+        let output = GitWriter::pull(&repo_path, remote.as_deref(), branch.as_deref(), rebase);
+        crate::github::invalidate_repo_cache(&repo_path);
+        let output = output?;
         Ok(Guarded { policy, output })
     })
     .await
@@ -194,7 +198,9 @@ pub async fn cmd_push(
             &repo_path,
             &args,
             super::staging::secret_policy(allow_secrets),
-        )?;
+        );
+        crate::github::invalidate_repo_cache(&repo_path);
+        let output = output?;
         Ok(Guarded { policy, output })
     })
     .await

@@ -173,6 +173,7 @@
     "allow-cmd-github-context",
     "allow-cmd-github-create-issue",
     "allow-cmd-github-dependabot-alerts",
+    "allow-cmd-github-invalidate",
     "allow-cmd-github-author-avatars",
     "allow-cmd-github-open-pr-worktree",
     "allow-cmd-github-pr-action",

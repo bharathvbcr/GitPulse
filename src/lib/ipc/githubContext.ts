@@ -75,10 +75,9 @@ export function invalidateGitHubContext(repoPath?: string): void {
 }
 
 /**
- * Sign-in, sign-out and a token change happen outside the app (`gh auth login`
- * in a terminal), so the app is never told. The only signal there is is the
- * person coming back to the window, so a held answer for the previous identity
- * is dropped then, and the next read asks `gh` again.
+ * Opt-in focus listener for callers that explicitly want to drop the thin
+ * frontend cache on window focus. Not attached to `window` automatically:
+ * backend TTLs and mutation invalidation govern freshness across panels.
  */
 export function invalidateOnReturn(target: Pick<EventTarget, "addEventListener" | "removeEventListener">): () => void {
   const clear = () => invalidateGitHubContext();
@@ -86,9 +85,22 @@ export function invalidateOnReturn(target: Pick<EventTarget, "addEventListener" 
   return () => target.removeEventListener("focus", clear);
 }
 
-if (typeof window !== "undefined") invalidateOnReturn(window);
-
-/** The GitHub context for a repository, through the shared read. Read-only. */
+/**
+ * The GitHub context for a repository, through the shared read. Read-only.
+ *
+ * When `force` is true (an explicit user refresh), evicts the Rust backend
+ * cache for `repoPath` via `cmd_github_invalidate` before reading so the
+ * backend fetches fresh state from `gh`.
+ */
 export function readGitHubContext<T>(repoPath: string, options: { force?: boolean } = {}): Promise<T> {
-  return sharedGitHubContext(repoPath, () => invoke<T>("cmd_github_context", { repoPath }), options);
+  return sharedGitHubContext(
+    repoPath,
+    async () => {
+      if (options.force) {
+        await invoke<void>("cmd_github_invalidate", { repoPath }).catch(() => {});
+      }
+      return invoke<T>("cmd_github_context", { repoPath });
+    },
+    options,
+  );
 }

@@ -121,7 +121,9 @@ pub async fn cmd_github_create_issue(
         let argv_owned = issue_create_argv(&remote, &title, IssueBody::Inline(&body), &labels);
         let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
-        let output = create_issue(&repo_path, &remote, &title, &body, &labels)?;
+        let output = create_issue(&repo_path, &remote, &title, &body, &labels);
+        crate::github::invalidate_remote_cache(&remote);
+        let output = output?;
         Ok(Guarded { policy, output })
     })
     .await
@@ -194,8 +196,27 @@ pub async fn cmd_github_pr_view(
 pub async fn cmd_github_pr_diff(
     repo_path: String,
     number: u64,
+    head_oid: Option<String>,
 ) -> Result<crate::github::PullRequestDiff, IpcError> {
-    off_thread(move || crate::github::fetch_pull_request_diff(&repo_path, number)).await
+    off_thread(move || {
+        crate::github::fetch_pull_request_diff_with_head(&repo_path, number, head_oid.as_deref())
+    })
+    .await
+}
+
+/// Evicts cached GitHub context, pull-request detail, and diff entries for one
+/// repository (`Some(repo_path)`) or all repositories (`None`), for manual
+/// refreshes.
+#[tauri::command(async)]
+pub async fn cmd_github_invalidate(repo_path: Option<String>) -> Result<(), IpcError> {
+    off_thread(move || {
+        match repo_path.as_deref() {
+            Some(path) => crate::github::invalidate_repo_cache(path),
+            None => crate::github::invalidate_all_cache(),
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// Creates, reviews or merges a pull request through gh. Each is published
@@ -216,7 +237,9 @@ pub async fn cmd_github_pr_action(
         let argv = crate::github::pr_action_argv(&remote, &action, head.as_deref())?;
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
-        let output = crate::github::run_pr_action(&repo_path, &argv)?;
+        let output = crate::github::run_pr_action(&repo_path, &argv);
+        crate::github::invalidate_remote_cache(&remote);
+        let output = output?;
         Ok(Guarded { policy, output })
     })
     .await
@@ -254,7 +277,9 @@ pub async fn cmd_github_trigger_workflow(
         let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
         let output =
-            crate::github::actions::trigger_workflow(&repo_path, &remote, &workflow, &git_ref)?;
+            crate::github::actions::trigger_workflow(&repo_path, &remote, &workflow, &git_ref);
+        crate::github::invalidate_remote_cache(&remote);
+        let output = output?;
         Ok(Guarded { policy, output })
     })
     .await
@@ -272,7 +297,9 @@ pub async fn cmd_github_rerun_run(
         let argv_owned = crate::github::actions::rerun_run_argv(&remote, run_id)?;
         let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
-        let output = crate::github::actions::rerun_workflow_run(&repo_path, &remote, run_id)?;
+        let output = crate::github::actions::rerun_workflow_run(&repo_path, &remote, run_id);
+        crate::github::invalidate_remote_cache(&remote);
+        let output = output?;
         Ok(Guarded { policy, output })
     })
     .await
@@ -290,7 +317,9 @@ pub async fn cmd_github_cancel_run(
         let argv_owned = crate::github::actions::cancel_run_argv(&remote, run_id)?;
         let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
-        let output = crate::github::actions::cancel_workflow_run(&repo_path, &remote, run_id)?;
+        let output = crate::github::actions::cancel_workflow_run(&repo_path, &remote, run_id);
+        crate::github::invalidate_remote_cache(&remote);
+        let output = output?;
         Ok(Guarded { policy, output })
     })
     .await

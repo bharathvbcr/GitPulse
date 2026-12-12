@@ -127,8 +127,14 @@ describe("Work and GitHubPanel share one read", () => {
     await readGitHubContext("/repo", { force: false });
     await readGitHubContext("/repo", { force: true });
     expect(githubCalls()).toBe(2);
+    expect(calls).toContain("cmd_github_invalidate");
     await loadWork("/repo");
     expect(githubCalls()).toBe(2);
+  });
+
+  it("does not unconditionally attach a window focus listener that wipes cached entries", () => {
+    const source = readFileSync(new URL("./githubContext.ts", import.meta.url), "utf8");
+    expect(source).not.toMatch(/invalidateOnReturn\(\s*window\s*\)/);
   });
 
   it("a failed read fails for each of the three (Work, the mount read, the background read), and none of them gets an empty success", async () => {
