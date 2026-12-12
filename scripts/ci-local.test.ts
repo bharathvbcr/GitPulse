@@ -61,6 +61,48 @@ function npmScripts(text: string): Set<string> {
 }
 
 /**
+ * Strip an unquoted `# ...` comment from a YAML/shell line without truncating
+ * `#` characters inside single- or double-quoted strings.
+ */
+function stripUnquotedComment(line: string): string {
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === "\\") escaped = true;
+      else if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (ch === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      continue;
+    }
+    if (ch === "#" && (i === 0 || /\s/.test(line[i - 1]))) {
+      return line.slice(0, i);
+    }
+  }
+  return line;
+}
+
+/**
  * Unwrapped `bun --cwd <dir> <cmd>` or `bun x vitest` / `bunx vitest` commands
  * in workflow YAML. Because `npmScripts` matches only `bun run <script>`, an
  * unwrapped command bypasses `ci:local` parity enforcement; push workflows must
@@ -69,11 +111,23 @@ function npmScripts(text: string): Set<string> {
  * does not match `\bbun\s+--cwd\b`.)
  */
 function unwrappedBunChecks(text: string): string[] {
-  const found: string[] = [];
+  const logicalLines: string[] = [];
+  let current = "";
   for (const raw of text.split(/\r?\n/)) {
-    const line = raw.replace(/#.*$/, "");
+    const stripped = stripUnquotedComment(raw);
+    if (/(?:^|[^\\])(?:\\\\)*\\$/.test(stripped)) {
+      current += stripped.slice(0, -1);
+      continue;
+    }
+    logicalLines.push(current + stripped);
+    current = "";
+  }
+  if (current) logicalLines.push(current);
+
+  const found: string[] = [];
+  for (const line of logicalLines) {
     for (const match of line.matchAll(/\b(?:bun\s+--cwd\s+\S+\s+\S+|bun\s+x\s+vitest\b|bunx\s+vitest\b)/g)) {
-      found.push(match[0]);
+      found.push(match[0].replace(/\s+/g, " "));
     }
   }
   return found;
@@ -126,12 +180,23 @@ describe("ci:local mirrors the workflows it stands in for", () => {
         "bun --cwd apps/mobile test",
         "bun x vitest run --config vitest.e2e.config.ts",
         "bunx vitest run",
+        'echo "tag #1" && bun --cwd apps/mobile typecheck',
+        "echo 'tag #2' && bun x vitest run",
+        "bun \\",
+        "  --cwd packages/waylode-core \\",
+        "  test",
+        "bun \\",
+        "  x vitest run",
       ].join("\n")),
     ).toEqual([
       "bun --cwd packages/waylode-core typecheck",
       "bun --cwd apps/mobile test",
       "bun x vitest",
       "bunx vitest",
+      "bun --cwd apps/mobile typecheck",
+      "bun x vitest",
+      "bun --cwd packages/waylode-core test",
+      "bun x vitest",
     ]);
 
     for (const file of PUSH_WORKFLOWS) {

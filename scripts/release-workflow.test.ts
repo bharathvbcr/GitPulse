@@ -69,6 +69,42 @@ const holdsToken = (block: string) => /secrets\.|GH_TOKEN|GITHUB_TOKEN|github\.t
 const steps = (block: string) => block.slice(block.indexOf("\n    steps:\n")).split(/\n(?= {6}- )/).slice(1);
 
 /**
+ * Active `run:` command strings in a job's steps. Parses each step's active
+ * `run:` field (single-line or block scalar) so commented-out steps or step
+ * names containing command text cannot satisfy workflow assertions.
+ */
+function stepRunCommands(block: string): string[] {
+  const commands: string[] = [];
+  for (const step of steps(block)) {
+    const lines = step.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const match = /^(?: {6}- | {8})run:(.*)$/.exec(lines[i]);
+      if (!match) continue;
+      const rest = match[1].trim();
+      if (/^[|>][+-]?\d*(?:\s+#.*)?$/.test(rest)) {
+        const body: string[] = [];
+        for (let j = i + 1; j < lines.length; j++) {
+          const next = lines[j];
+          if (next.trim() === "") {
+            body.push("");
+            continue;
+          }
+          const indent = next.length - next.trimStart().length;
+          if (indent <= 8) break;
+          body.push(next.trim());
+        }
+        commands.push(body.join("\n").trim());
+      } else {
+        const stripped = rest.replace(/\s+#.*$/, "").trim();
+        commands.push(stripped.replace(/^(['"])(.*)\1$/, "$2"));
+      }
+      break;
+    }
+  }
+  return commands;
+}
+
+/**
  * True when the job's first step checks out the release tag and its second step
  * compares that checkout with the commit preflight identified, stopping the job
  * when they differ. Nothing from the checkout can then run before the comparison.
@@ -154,15 +190,29 @@ describe("release workflow contracts", () => {
   });
 
   it("runs every repository contract gate before any job that can write to the release", () => {
+    // Verify stepRunCommands ignores commented-out steps and step names.
+    const syntheticJob = [
+      "  example:",
+      "    steps:",
+      "      - name: run: bun run check:core",
+      "        run: echo ok",
+      "      # - name: Commented out",
+      "      #   run: bun run test:core",
+      "      - name: Active gate",
+      "        run: bun run check:mobile",
+    ].join("\n");
+    expect(stepRunCommands(syntheticJob)).toEqual(["echo ok", "bun run check:mobile"]);
+
     const tests = job("tests");
-    expect(tests).toContain("run: bun run check:ipc");
-    expect(tests).toContain("run: bun run check:types");
-    expect(tests).toContain("run: bun run check:brand-assets");
-    expect(tests).toContain("run: bun run check:core");
-    expect(tests).toContain("run: bun run test:core");
-    expect(tests).toContain("run: bun run check:mobile");
-    expect(tests).toContain("run: bun run test:mobile");
-    expect(tests).toContain("run: bun run test:e2e:portable");
+    const testRuns = stepRunCommands(tests);
+    expect(testRuns).toContain("bun run check:ipc");
+    expect(testRuns).toContain("bun run check:types");
+    expect(testRuns).toContain("bun run check:brand-assets");
+    expect(testRuns).toContain("bun run check:core");
+    expect(testRuns).toContain("bun run test:core");
+    expect(testRuns).toContain("bun run check:mobile");
+    expect(testRuns).toContain("bun run test:mobile");
+    expect(testRuns).toContain("bun run test:e2e:portable");
     expect(tests).toContain("cargo fmt --manifest-path crates/waylode-worktree/Cargo.toml -- --check");
     expect(tests).toContain("cargo clippy --manifest-path crates/waylode-worktree/Cargo.toml --locked --all-targets -- -D warnings");
     expect(tests).toContain("cargo test --manifest-path crates/waylode-worktree/Cargo.toml --locked --no-fail-fast -- --test-threads=1");
