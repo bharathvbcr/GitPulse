@@ -12,7 +12,6 @@ pub mod jira;
 pub mod linear;
 pub mod trello;
 
-use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::File;
@@ -148,12 +147,6 @@ impl std::fmt::Display for TaskSourceError {
 }
 
 impl std::error::Error for TaskSourceError {}
-
-impl From<TaskSourceError> for CommandError {
-    fn from(value: TaskSourceError) -> Self {
-        CommandError::from(value.to_string())
-    }
-}
 
 pub trait TaskSource {
     fn kind(&self) -> TaskSourceKind;

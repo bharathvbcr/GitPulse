@@ -1,0 +1,22 @@
+[package]
+name = "waylode-experimental"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+description = "Unlinked experimental prototypes for Waylode (external task source adapters and CI auto-fix playbooks)"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+name = "waylode_experimental"
+path = "src/lib.rs"
+
+[dependencies]
+dc-redact = { path = "../../vendored/dc-redact" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+url = "2"
+
+[dev-dependencies]
+tempfile = "3.27"

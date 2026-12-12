@@ -5,10 +5,143 @@ use super::{
     sanitize_title, unix_now_secs, NormalizedExternalTask, SourceAvailability, SourceCursor,
     SourceSyncReport, TaskFilter, TaskSource, TaskSourceError, TaskSourceKind,
 };
-use crate::github::forge::trackers::{fetch_linear_issues, TrackerIssue};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::Path;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackerKind {
+    Linear,
+    Jira,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackerIssue {
+    pub tracker: TrackerKind,
+    pub external_id: String,
+    pub key: String,
+    pub title: String,
+    pub description: String,
+    pub status_raw: String,
+    pub priority_raw: String,
+    pub labels: Vec<String>,
+    pub assignee: Option<String>,
+    pub url: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct LinearGraphQlResp {
+    #[serde(default)]
+    data: Option<LinearData>,
+    #[serde(default)]
+    errors: Vec<LinearError>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LinearError {
+    #[serde(default)]
+    message: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct LinearData {
+    issues: LinearIssueConnection,
+}
+
+#[derive(Debug, Deserialize)]
+struct LinearIssueConnection {
+    #[serde(default)]
+    nodes: Vec<LinearIssueNode>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LinearState {
+    #[serde(default)]
+    name: String,
+    #[serde(rename = "type", default)]
+    kind: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct LinearName {
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct LinearLabels {
+    #[serde(default)]
+    nodes: Vec<LinearName>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LinearIssueNode {
+    id: String,
+    identifier: String,
+    title: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(rename = "priorityLabel", default)]
+    priority_label: String,
+    #[serde(default)]
+    url: String,
+    #[serde(rename = "updatedAt", default)]
+    updated_at: String,
+    #[serde(default)]
+    state: Option<LinearState>,
+    #[serde(default)]
+    assignee: Option<LinearName>,
+    #[serde(default)]
+    labels: Option<LinearLabels>,
+}
+
+/// Parses a Linear GraphQL `issues` response into normalized [`TrackerIssue`] entries.
+pub fn parse_linear_issues_response(bytes: &[u8]) -> Result<Vec<TrackerIssue>, TaskSourceError> {
+    let parsed: LinearGraphQlResp = serde_json::from_slice(bytes)
+        .map_err(|e| TaskSourceError::Transport(format!("Invalid Linear GraphQL response: {e}")))?;
+    if !parsed.errors.is_empty() {
+        let joined: Vec<&str> = parsed.errors.iter().map(|e| e.message.as_str()).collect();
+        return Err(TaskSourceError::Transport(format!(
+            "Linear GraphQL error: {}",
+            joined.join("; ")
+        )));
+    }
+    let nodes = parsed.data.map(|d| d.issues.nodes).unwrap_or_default();
+    Ok(nodes
+        .into_iter()
+        .map(|n| {
+            let status_raw = n
+                .state
+                .as_ref()
+                .map(|s| {
+                    if !s.kind.is_empty() {
+                        s.kind.clone()
+                    } else {
+                        s.name.clone()
+                    }
+                })
+                .unwrap_or_default();
+            TrackerIssue {
+                tracker: TrackerKind::Linear,
+                external_id: n.id,
+                key: n.identifier,
+                title: n.title,
+                description: n.description.unwrap_or_default(),
+                status_raw,
+                priority_raw: n.priority_label,
+                labels: n
+                    .labels
+                    .map(|l| l.nodes.into_iter().map(|x| x.name).collect())
+                    .unwrap_or_default(),
+                assignee: n.assignee.map(|a| a.name).filter(|s| !s.is_empty()),
+                url: n.url,
+                updated_at: n.updated_at,
+            }
+        })
+        .collect())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinearSourceConfig {
@@ -63,28 +196,13 @@ pub struct LiveLinearTransport;
 impl LinearTransport for LiveLinearTransport {
     fn list_issues(
         &self,
-        config: &LinearSourceConfig,
-        filter: &TaskFilter,
+        _config: &LinearSourceConfig,
+        _filter: &TaskFilter,
     ) -> Result<Vec<TrackerIssue>, TaskSourceError> {
-        let limit = filter.limit.unwrap_or(25).clamp(1, 50);
-        let tasks = fetch_linear_issues(config.team_key.as_deref(), limit)
-            .map_err(|e| TaskSourceError::Transport(e.into_message()))?;
-        Ok(tasks
-            .into_iter()
-            .map(|t| TrackerIssue {
-                tracker: crate::github::forge::trackers::TrackerKind::Linear,
-                external_id: t.external_id,
-                key: t.external_key,
-                title: t.title,
-                description: t.description,
-                status_raw: t.status,
-                priority_raw: t.priority,
-                labels: t.labels,
-                assignee: None,
-                url: t.external_url,
-                updated_at: t.updated_at,
-            })
-            .collect())
+        Err(TaskSourceError::NeedsSetup(
+            "Live Linear HTTP transport requires a host LinearTransport implementation in waylode-experimental."
+                .into(),
+        ))
     }
 }
 
@@ -280,7 +398,6 @@ impl<'a> TaskSource for LinearAdapter<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::github::forge::trackers::parse_linear_issues_response;
 
     struct MockLinearTransport {
         payload: Vec<u8>,
@@ -293,7 +410,6 @@ mod tests {
             _filter: &TaskFilter,
         ) -> Result<Vec<TrackerIssue>, TaskSourceError> {
             parse_linear_issues_response(&self.payload)
-                .map_err(|e| TaskSourceError::Transport(e.into_message()))
         }
     }
 

@@ -92,50 +92,12 @@ impl JiraTransport for LiveJiraTransport {
         config: &JiraSourceConfig,
         filter: &TaskFilter,
     ) -> Result<Vec<RawJiraIssue>, TaskSourceError> {
-        let base = config.validate()?;
-        let mut jql = format!(
-            "project = {} ORDER BY updated DESC",
-            config.project_key.trim()
-        );
-        if let Some(state) = filter
-            .state
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let safe_state: String = state
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || *c == ' ' || *c == '_')
-                .collect();
-            if !safe_state.is_empty() {
-                jql = format!(
-                    "project = {} AND status = \"{}\" ORDER BY updated DESC",
-                    config.project_key.trim(),
-                    safe_state
-                );
-            }
-        }
-        let limit = filter.limit.unwrap_or(25).clamp(1, 50);
-        let tasks = crate::github::forge::trackers::fetch_jira_issues(
-            base.trim_end_matches('/'),
-            &jql,
-            config.email.as_deref(),
-            limit,
-        )
-        .map_err(|e| TaskSourceError::Transport(e.into_message()))?;
-        Ok(tasks
-            .into_iter()
-            .map(|t| RawJiraIssue {
-                key: t.external_key,
-                summary: t.title,
-                description_excerpt: t.description,
-                status: t.status,
-                labels: t.labels,
-                assignee: None,
-                browse_url: Some(t.external_url),
-                updated_at: t.updated_at,
-            })
-            .collect())
+        let _base = config.validate()?;
+        let _ = filter;
+        Err(TaskSourceError::NeedsSetup(
+            "Live Jira HTTP transport requires a host JiraTransport implementation in waylode-experimental."
+                .into(),
+        ))
     }
 }
 

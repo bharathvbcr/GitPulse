@@ -184,6 +184,45 @@ impl Drop for Reservation {
 }
 
 impl WorkbenchState {
+    /// Creates a workbench state targeting an explicit profile SQLite path
+    /// (for headless CLI workflows) or the default profile path when `None`.
+    pub fn for_profile(path: Option<PathBuf>) -> Self {
+        Self(Arc::new(Inner {
+            path,
+            ..Inner::default()
+        }))
+    }
+
+    /// Headless CLI entry point for the opt-in GitHub issue sync and durable
+    /// outbox coordinators (`github_sync.*` and `outbox.*`).
+    ///
+    /// Routes through [`Self::request`] so host-only internal methods remain
+    /// refused and `github_sync.poll` / `outbox.deliver` execute through the
+    /// exact same coordinator and confirmation checks.
+    pub fn request_sync(&self, method: &str, input: &str) -> Result<Value, WorkbenchError> {
+        if !matches!(
+            method,
+            "github_sync.link"
+                | "github_sync.get"
+                | "github_sync.list"
+                | "github_sync.poll"
+                | "github_sync.accept"
+                | "github_sync.dismiss"
+                | "outbox.preview"
+                | "outbox.enqueue"
+                | "outbox.get"
+                | "outbox.list"
+                | "outbox.deliver"
+                | "outbox.cancel"
+        ) {
+            return Err(WorkbenchError::new(
+                "invalid_method",
+                format!("unsupported CLI sync method {method:?}"),
+            ));
+        }
+        self.request(method, input)
+    }
+
     /// Gives run reconciliation the PTY registry. Set once at startup.
     pub(crate) fn attach_terminals(&self, terminals: crate::terminal::TerminalSessions) {
         let _ = self.0.terminals.set(terminals);

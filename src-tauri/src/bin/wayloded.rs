@@ -82,6 +82,8 @@ wayloded — Waylode attribution and remote relay daemon
 USAGE:
     wayloded [OPTIONS] <REPO>...
     wayloded --relay [--once] [--config-dir <DIR>]
+    wayloded github-sync <ACTION> [--profile <SQLITE_PATH>] [--input <JSON> | --input-file <PATH>]
+    wayloded outbox <ACTION> [--profile <SQLITE_PATH>] [--input <JSON> | --input-file <PATH>] [--confirm]
 
 Runs transcript and reflog catch-up for each repository on an interval, so the
 ledger keeps recording who changed what while the desktop app is closed.
@@ -90,6 +92,12 @@ single-owner lock (wayloded-relay.lock), reading workspace_registry and
 repository_trust dynamically. On the free tier or when remote_control opt-in is
 disabled, --relay refuses and exits with code 4 before opening any socket or
 network connection.
+
+With `github-sync` or `outbox`, invokes the opt-in headless GitHub issue sync
+and durable outbox coordinator against the workbench profile without launching
+the desktop UI. Actions:
+    github-sync: link, get, list, poll, accept, dismiss
+    outbox:      preview, enqueue, get, list, deliver (requires --confirm), cancel
 
 ARGS:
     <REPO>...   Absolute paths to git repositories (at most 32; catch-up mode)
@@ -164,11 +172,25 @@ struct RelayCliConfig {
     config_dir: Option<std::path::PathBuf>,
 }
 
+#[derive(Debug, PartialEq)]
+enum SyncInput {
+    Inline(String),
+    File(std::path::PathBuf),
+}
+
+#[derive(Debug, PartialEq)]
+struct SyncCliConfig {
+    method: String,
+    profile: Option<std::path::PathBuf>,
+    input: SyncInput,
+}
+
 /// What parsing the command line produced.
 #[derive(Debug, PartialEq)]
 enum Parsed {
     Run(Config),
     Relay(RelayCliConfig),
+    Sync(SyncCliConfig),
     Help,
     Version,
     /// Refused, with the reason. Never a silently-corrected value: an interval
@@ -177,7 +199,102 @@ enum Parsed {
     Error(String),
 }
 
+fn parse_sync_subcommand(group: &str, rest: &[String]) -> Parsed {
+    if rest.iter().any(|arg| arg == "--help" || arg == "-h") {
+        return Parsed::Help;
+    }
+    let Some(action) = rest.first().map(String::as_str) else {
+        return Parsed::Error(format!("{group} requires an action"));
+    };
+    let (prefix, allowed): (&str, &[&str]) = match group {
+        "github-sync" => (
+            "github_sync",
+            &["link", "get", "list", "poll", "accept", "dismiss"],
+        ),
+        "outbox" => (
+            "outbox",
+            &["preview", "enqueue", "get", "list", "deliver", "cancel"],
+        ),
+        _ => return Parsed::Error(format!("unknown subcommand {group:?}")),
+    };
+    if !allowed.contains(&action) {
+        return Parsed::Error(format!(
+            "unknown {group} action {action:?}; expected one of: {}",
+            allowed.join(", ")
+        ));
+    }
+
+    let mut profile: Option<std::path::PathBuf> = None;
+    let mut input_inline: Option<String> = None;
+    let mut input_file: Option<std::path::PathBuf> = None;
+    let mut confirm = false;
+    let mut i = 1;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--profile" => {
+                let Some(raw) = rest.get(i + 1) else {
+                    return Parsed::Error("--profile needs an absolute SQLite file path".into());
+                };
+                let path = std::path::PathBuf::from(raw);
+                if !path.is_absolute() {
+                    return Parsed::Error(format!("--profile {raw:?} must be an absolute path"));
+                }
+                profile = Some(path);
+                i += 1;
+            }
+            "--input" => {
+                let Some(raw) = rest.get(i + 1) else {
+                    return Parsed::Error("--input needs a JSON object string".into());
+                };
+                input_inline = Some(raw.clone());
+                i += 1;
+            }
+            "--input-file" => {
+                let Some(raw) = rest.get(i + 1) else {
+                    return Parsed::Error("--input-file needs a file path".into());
+                };
+                input_file = Some(std::path::PathBuf::from(raw));
+                i += 1;
+            }
+            "--confirm" => {
+                confirm = true;
+            }
+            other => {
+                return Parsed::Error(format!("unknown option {other:?} for {group} {action}"));
+            }
+        }
+        i += 1;
+    }
+
+    if input_inline.is_some() && input_file.is_some() {
+        return Parsed::Error("pass either --input or --input-file, not both".into());
+    }
+    if group == "outbox" && action == "deliver" && !confirm {
+        return Parsed::Error(
+            "outbox deliver requires explicit --confirm before any outbound GitHub write".into(),
+        );
+    }
+
+    let input = match (input_inline, input_file) {
+        (Some(raw), None) => SyncInput::Inline(raw),
+        (None, Some(path)) => SyncInput::File(path),
+        (None, None) => SyncInput::Inline("{}".to_string()),
+        (Some(_), Some(_)) => unreachable!(),
+    };
+
+    Parsed::Sync(SyncCliConfig {
+        method: format!("{prefix}.{action}"),
+        profile,
+        input,
+    })
+}
+
 fn parse(argv: &[String]) -> Parsed {
+    if let Some(first) = argv.first().map(String::as_str) {
+        if matches!(first, "github-sync" | "outbox") {
+            return parse_sync_subcommand(first, &argv[1..]);
+        }
+    }
     let mut repos = Vec::new();
     let mut interval = DEFAULT_INTERVAL;
     let mut interval_set = false;
@@ -506,6 +623,42 @@ fn main() {
             };
             let code = waylode_lib::remote::run_relay_mode(&config_dir, relay_cfg.once, None);
             waylode_lib::procguard::exit(code);
+        }
+        Parsed::Sync(sync_cfg) => {
+            let input_json = match sync_cfg.input {
+                SyncInput::Inline(raw) => raw,
+                SyncInput::File(path) => match std::fs::read_to_string(&path) {
+                    Ok(contents) => contents,
+                    Err(err) => {
+                        let line = serde_json::json!({
+                            "ok": false,
+                            "code": "invalid_input",
+                            "message": format!("could not read {}: {err}", path.display()),
+                        });
+                        write_output(format!("{line}\n").as_bytes());
+                        waylode_lib::procguard::exit(1);
+                    }
+                },
+            };
+            let state = waylode_lib::workbench::WorkbenchState::for_profile(sync_cfg.profile);
+            match state.request_sync(&sync_cfg.method, &input_json) {
+                Ok(value) => match serde_json::to_string(&value) {
+                    Ok(line) => write_output(format!("{line}\n").as_bytes()),
+                    Err(err) => {
+                        log::error!(target: "wayloded", "could not serialize sync result: {err}");
+                        waylode_lib::procguard::exit(1);
+                    }
+                },
+                Err(err) => {
+                    let line = serde_json::json!({
+                        "ok": false,
+                        "code": err.code,
+                        "message": err.message,
+                    });
+                    write_output(format!("{line}\n").as_bytes());
+                    waylode_lib::procguard::exit(1);
+                }
+            }
         }
         Parsed::Run(config) => {
             // One daemon per profile. Held for the process's life; the kernel
@@ -1080,5 +1233,59 @@ mod tests {
                 || state_json.contains("keychain_locked"),
             "expected trust_anchor_unavailable or keychain_locked, got {state_json}"
         );
+    }
+
+    #[test]
+    fn parses_github_sync_and_outbox_subcommands_with_confirm_guard() {
+        let profile = abs("tmp/profile.sqlite");
+        let Parsed::Sync(link) = parse(&args(&[
+            "github-sync",
+            "link",
+            "--profile",
+            &profile,
+            "--input",
+            "{\"id\":\"s1\"}",
+        ])) else {
+            panic!("expected github-sync link");
+        };
+        assert_eq!(link.method, "github_sync.link");
+        assert_eq!(link.profile, Some(std::path::PathBuf::from(&profile)));
+        assert_eq!(link.input, SyncInput::Inline("{\"id\":\"s1\"}".into()));
+
+        // Host-only internal actions are refused at CLI parse time.
+        assert!(matches!(
+            parse(&args(&["github-sync", "observe"])),
+            Parsed::Error(_)
+        ));
+        assert!(matches!(
+            parse(&args(&["outbox", "claim"])),
+            Parsed::Error(_)
+        ));
+
+        // outbox deliver requires explicit --confirm.
+        let Parsed::Error(unconfirmed) = parse(&args(&[
+            "outbox",
+            "deliver",
+            "--input",
+            "{\"id\":\"ob-1\"}",
+        ])) else {
+            panic!("expected refusal without --confirm");
+        };
+        assert!(unconfirmed.contains("--confirm"), "{unconfirmed}");
+
+        let Parsed::Sync(deliver) = parse(&args(&[
+            "outbox",
+            "deliver",
+            "--confirm",
+            "--profile",
+            &profile,
+            "--input",
+            "{\"id\":\"ob-1\"}",
+        ])) else {
+            panic!("expected outbox deliver with --confirm");
+        };
+        assert_eq!(deliver.method, "outbox.deliver");
+        assert!(USAGE.contains("github-sync"));
+        assert!(USAGE.contains("outbox"));
     }
 }

@@ -6,8 +6,8 @@
 //! per-(repo, branch, playbook, check) retry budget and cooldown so red CI can
 //! never spin infinitely, and emits a structured task/lane launch spec.
 
-use crate::alerts::text::is_hidden;
-use crate::github::outcome::RunOutcome;
+use crate::hidden_text::is_hidden;
+use crate::outcome::RunOutcome;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -382,12 +382,11 @@ fn is_bidi_or_unsafe_format(c: char) -> bool {
 pub fn extract_framed_log_snippet(raw_log: &str, max_bytes: usize) -> FramedCiLogSnippet {
     let (clean, stripped_bidi_and_control) = strip_bidi_and_control(raw_log, true);
     let report = dc_redact::redact_secrets_report(&clean);
-    let contextual = crate::ledger::redact::text(&report.text);
-    let extra_redacted = usize::from(contextual != report.text);
-    let redacted_secrets = report.spans + extra_redacted;
+    let redacted_secrets = report.spans;
 
     // Prevent spoofed delimiter injection inside untrusted logs.
-    let neutralized = contextual
+    let neutralized = report
+        .text
         .replace(UNTRUSTED_CI_LOG_BEGIN, "[UNTRUSTED_DELIMITER_STRIPPED]")
         .replace(UNTRUSTED_CI_LOG_END, "[UNTRUSTED_DELIMITER_STRIPPED]");
 

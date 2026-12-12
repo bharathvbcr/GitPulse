@@ -218,7 +218,7 @@ Customizations are at the heart of Waylode, adapting the workspace from a full m
 These are not in the app today.
 
 - The Land Queue's batch-landing UI and MCP tool (the engine, desktop command and CLI are on `main`).
-- Two-way GitHub issue sync with an opt-in, confirmed outbox (the engine is in beta.1 and `main`; nothing in the app calls it yet).
+- Two-way GitHub issue sync desktop UI (the opt-in, confirmed engine is exposed via the headless `wayloded github-sync` / `wayloded outbox` CLI on `main`; no desktop UI surface calls it yet).
 - A cross-repository execution queue and DAG task planning.
 - Notifications on Windows and Linux, and CI and due-date reminders.
 - Browser pane element-to-source mapping, then a Chromium driver.
@@ -230,7 +230,7 @@ These are not in the app today.
 
 ## Waylode Primary (free) & Waylode Labs
 
-**Waylode Primary** (`MIT OR Apache-2.0`, public `bharathvbcr/GitPulse`) is free with zero sign-in: all local ADE features, local DevCouncil (`devmap`, `dcstore`, `dcverify`, `dcgrep`, `dcredact`, public OSS PR Gate), local Manvi (harness, policy enforcement, an Anthropic spend cap with `manvi budget`), local MarkDev, and BYOK model keys. Beta.1 has no remote execution. On `main`, Mavi (Claude Code conversations) can run on your SSH hosts, and an off-by-default, CLI-only (`wayloded --relay`) remote-approval relay exists for paid tiers. Runners on your own machines, a secrets vault and Jira/Trello integrations are planned for the free tier and are not in this release.
+**Waylode Primary** (`MIT OR Apache-2.0`, public `bharathvbcr/GitPulse`) is free with zero sign-in: all local ADE features, local DevCouncil (`devmap`, `dcstore`, `dcverify`, `dcgrep`, `dcredact`, public OSS PR Gate), local Manvi (harness, policy enforcement, an Anthropic spend cap with `manvi budget`), local MarkDev, and BYOK model keys. Beta.1 has no remote execution. On `main`, Mavi (Claude Code conversations) can run on your SSH hosts, `wayloded` exposes opt-in headless GitHub issue sync (`wayloded github-sync` / `wayloded outbox`), and an off-by-default, CLI-only (`wayloded --relay`) remote-approval relay exists for paid tiers. Runners on your own machines, a secrets vault and Jira/Trello integrations are planned for the free tier and are not in this release (experimental `task_source` and `ci_watch_playbook` prototypes live in the unlinked standalone crate `src-tauri/crates/waylode-experimental/` and are not compiled into shipped binaries).
 
 ### Waylode Labs (Hosted Cloud & Team Collaboration)
 

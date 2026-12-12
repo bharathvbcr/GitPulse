@@ -1,22 +1,34 @@
-//! 100% sign-in-free GitHub Issues `TaskSource` backed by `gh issue list` +
-//! `crate::github::{discover_github_remote, probe_gh_cli, gh_unavailable_reason}`.
+//! 100% sign-in-free GitHub Issues `TaskSource` prototype.
+//!
+//! Uses a pluggable [`IssueTransport`] trait so callers can inject a host `gh`
+//! CLI runner or mock transport without linking `waylode_lib`.
 
 use super::{
     compute_dedup_key, sanitize_external_task_url, sanitize_snippet, sanitize_title, unix_now_secs,
     NormalizedExternalTask, SourceAvailability, SourceCursor, SourceSyncReport, TaskFilter,
     TaskSource, TaskSourceError, TaskSourceKind,
 };
-use crate::engine::process::{build_capture_command, run_bounded_capped, MAX_OUTPUT_BYTES};
-use crate::github::{
-    discover_github_remote, gh_unavailable_reason, probe_gh_cli, GitHubRepoRef, IssueInfo,
-};
-use crate::ipc_error::CommandError;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::Path;
-use std::time::Duration;
 
-const GH_LIST_TIMEOUT: Duration = Duration::from_secs(20);
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitHubRepoRef {
+    pub host: String,
+    pub owner: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IssueInfo {
+    pub number: u64,
+    pub title: String,
+    pub state: String,
+    pub url: String,
+    pub labels: Vec<String>,
+    pub updated_at: String,
+    pub author: String,
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IssueListFilter {
@@ -55,139 +67,24 @@ pub trait IssueTransport {
 
 pub struct GhCliIssueTransport;
 
-#[derive(Debug, Deserialize)]
-struct GhAuthor {
-    #[serde(default)]
-    login: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct GhLabel {
-    #[serde(default)]
-    name: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct GhIssueRaw {
-    number: u64,
-    #[serde(default)]
-    title: String,
-    #[serde(default)]
-    state: String,
-    #[serde(default)]
-    url: String,
-    #[serde(default)]
-    labels: Vec<GhLabel>,
-    #[serde(rename = "updatedAt", default)]
-    updated_at: String,
-    #[serde(default)]
-    author: Option<GhAuthor>,
-}
-
 impl IssueTransport for GhCliIssueTransport {
-    fn resolve_remote(&self, repo_path: &str) -> Result<GitHubRepoRef, IssueTransportError> {
-        let remote = discover_github_remote(repo_path)
-            .map_err(|e| IssueTransportError::new("github_unavailable", e.into_message()))?;
-        remote.ok_or_else(|| {
-            IssueTransportError::new(
-                "not_github_remote",
-                format!("No GitHub remote configured in {repo_path}"),
-            )
-        })
+    fn resolve_remote(&self, _repo_path: &str) -> Result<GitHubRepoRef, IssueTransportError> {
+        Err(IssueTransportError::new(
+            "github_unavailable",
+            "Live gh CLI transport requires a host IssueTransport implementation in waylode-experimental.",
+        ))
     }
 
     fn list_issues_filtered(
         &self,
         _repo_path: &str,
-        remote: &GitHubRepoRef,
-        filter: &IssueListFilter,
+        _remote: &GitHubRepoRef,
+        _filter: &IssueListFilter,
     ) -> Result<(Vec<IssueInfo>, bool), IssueTransportError> {
-        let probe = probe_gh_cli();
-        if let Some(reason) = gh_unavailable_reason(&probe) {
-            return Err(IssueTransportError::new("github_unavailable", reason));
-        }
-        let slug = format!("{}/{}", remote.owner, remote.name);
-        let state = filter.state.as_deref().unwrap_or("open").trim();
-        let limit = filter.limit.unwrap_or(30).clamp(1, 100);
-        let limit_s = limit.to_string();
-
-        let mut owned_args: Vec<String> = vec![
-            "issue".into(),
-            "list".into(),
-            "--repo".into(),
-            slug,
-            "--state".into(),
-            state.to_string(),
-            "--limit".into(),
-            limit_s,
-            "--json".into(),
-            "number,title,state,url,labels,updatedAt,author".into(),
-        ];
-        for label in &filter.labels {
-            let trimmed = label.trim();
-            if !trimmed.is_empty() {
-                owned_args.push("--label".into());
-                owned_args.push(trimmed.to_string());
-            }
-        }
-        if let Some(assignee) = filter
-            .assignee
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            owned_args.push("--assignee".into());
-            owned_args.push(assignee.to_string());
-        }
-        let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
-        let cmd = build_capture_command("gh", &arg_refs, None, &[], None, None);
-
-        let out = run_bounded_capped(cmd, "gh", GH_LIST_TIMEOUT, None, MAX_OUTPUT_BYTES).map_err(
-            |e| {
-                IssueTransportError::new(
-                    "transport",
-                    format!("gh issue list: {}", e.into_message()),
-                )
-            },
-        )?;
-        if !out.success {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(IssueTransportError::new(
-                "transport",
-                if stderr.is_empty() {
-                    "gh issue list failed".to_string()
-                } else {
-                    stderr
-                },
-            ));
-        }
-
-        let raw: Vec<GhIssueRaw> = serde_json::from_slice(&out.stdout).map_err(|e| {
-            IssueTransportError::new("transport", format!("invalid gh issue JSON: {e}"))
-        })?;
-        let mut issues: Vec<IssueInfo> = raw
-            .into_iter()
-            .map(|r| IssueInfo {
-                number: r.number,
-                title: r.title,
-                state: r.state,
-                url: r.url,
-                labels: r.labels.into_iter().map(|l| l.name).collect(),
-                updated_at: r.updated_at,
-                author: r.author.map(|a| a.login).unwrap_or_default(),
-            })
-            .collect();
-
-        if let Some(since) = filter
-            .updated_since
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            issues.retain(|i| i.updated_at.as_str() > since);
-        }
-        let truncated = issues.len() >= limit;
-        Ok((issues, truncated))
+        Err(IssueTransportError::new(
+            "github_unavailable",
+            "Live gh CLI transport requires a host IssueTransport implementation in waylode-experimental.",
+        ))
     }
 }
 
@@ -223,10 +120,10 @@ impl<'a> TaskSource for GitHubIssuesSource<'a> {
     }
 
     fn availability(&self, _config_dir: Option<&Path>) -> SourceAvailability {
-        let probe = probe_gh_cli();
-        match gh_unavailable_reason(&probe) {
-            None => SourceAvailability::Ready,
-            Some(reason) => SourceAvailability::NeedsSetup { reason },
+        SourceAvailability::NeedsSetup {
+            reason:
+                "GitHub Issues task_source is experimental and requires an explicit IssueTransport."
+                    .into(),
         }
     }
 
@@ -348,7 +245,7 @@ pub fn list_repo_issues(
     labels: Option<&[String]>,
     assignee: Option<&str>,
     limit: Option<usize>,
-) -> Result<Vec<IssueInfo>, CommandError> {
+) -> Result<Vec<IssueInfo>, TaskSourceError> {
     let filter = IssueListFilter {
         state: state.map(str::to_string),
         labels: labels.unwrap_or(&[]).to_vec(),
@@ -359,10 +256,10 @@ pub fn list_repo_issues(
     let transport = GhCliIssueTransport;
     let remote = transport
         .resolve_remote(repo_path)
-        .map_err(|e| CommandError::from(e.message))?;
+        .map_err(map_transport_error)?;
     let (issues, _truncated) = transport
         .list_issues_filtered(repo_path, &remote, &filter)
-        .map_err(|e| CommandError::from(e.message))?;
+        .map_err(map_transport_error)?;
     Ok(issues)
 }
 
