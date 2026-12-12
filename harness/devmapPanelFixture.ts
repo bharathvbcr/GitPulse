@@ -199,7 +199,7 @@ export function installPanelIpc(): void {
         return { repo: FIXTURE_REPO, state_dir: `${FIXTURE_REPO}/.devmap`, exclude: { status: "already_ignored", source: "harness" }, workspace_registry: null, workspace_reason: null, skipped_untrusted: [], skipped_unavailable: [], devmap_available: false };
       case "cmd_devmap_maybe_refresh":
         return { decision: "skip_unavailable", facts: { available: false, is_fresh: false, schema_ok: false, already_building: false }, reason: null };
-      case "cmd_list_branches": case "cmd_get_status": case "cmd_degraded_subsystems": case "cmd_diagnostic_log_tail": return [];
+      case "cmd_list_branches": case "cmd_get_status": case "cmd_degraded_subsystems": case "cmd_supervisor_workers": case "cmd_diagnostic_log_tail": return [];
       case "cmd_list_tags": return { tags: [], truncated: false };
       case "cmd_stash_list": return { entries: [], truncated: false };
       case "cmd_branch_stats": return { updates: [], capped: false, compute_failures: 0, compared_to: "main" };

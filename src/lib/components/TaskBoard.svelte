@@ -48,6 +48,7 @@
   import { plural } from "../format";
   import { archiveAction, archivable, archiveControl, archiveRefusal, archiveSkipped, archiveState } from "../workbench/taskArchive";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { featureStore } from "../features/featureStore";
   import { hiddenColumnReport, visibleBoardStatuses } from "../ui/taskView";
   import { boardKey as viewBoardKey, boardPrefs, effectiveSwimlane, wipState, type SavedTaskView, type TaskViewSnapshot } from "../ui/taskBoardViews";
   import TaskSavedViews from "./TaskSavedViews.svelte";
@@ -137,6 +138,7 @@
   /** Verification verdicts for the cards loaded, read once per board load. */
   let verdicts = $state<ReadonlyMap<string, Verdict>>(new Map());
   let verdictError = $state("");
+  const verificationSweepOff = $derived($featureStore.disabled.includes("bg:verification-sweep"));
   /** Each loaded card's parent and subtask progress, read with the verdicts. A card absent here is unknown, not childless. */
   let lineage = $state<ReadonlyMap<string, CardLineage>>(new Map());
   let lineageError = $state("");
@@ -2741,7 +2743,7 @@
     </div>
     {#if agents}<span class="agents-host" data-testid="card-agents" data-tone={agents.tone ?? undefined} data-asking={agents.asking || undefined}><span class="gp-chip agents-mark" data-kind="label" data-tone={agents.asking ? "warn" : agents.tone === "error" ? "danger" : "neutral"} title={agentsTitle(agents)}><Bot size={11} aria-hidden="true" />{agents.working}{$boardAgents.complete ? "" : "+"}<span class="sr-only"> {agents.working === 1 ? "agent" : "agents"} working</span>{#if agents.asking}<span class="asking"> · {agents.asking} {agents.asking === 1 ? "needs" : "need"} you</span>{/if}</span></span>{/if}
     {#if flag}<span class="gp-chip checkout-note" data-kind="label" data-tone="warn" data-testid="card-checkout" title={flag.detail}><AlertTriangle size={10} aria-hidden="true" /> {flag.label}</span>{/if}
-    {#if verdicts.get(card.id)}<CardVerdict verdict={verdicts.get(card.id)!} />{/if}
+    {#if verdicts.get(card.id)}<CardVerdict verdict={verdicts.get(card.id)!} />{:else if card.status === "review" && verificationSweepOff}<span class="gp-chip w-fit font-semibold border-dashed" data-tone="unknown" data-testid="card-verification-off" title="Automatic verification sweep is turned off in Settings → Features. Open the card to run Verify manually.">Verification turned off</span>{/if}
     {@render lineageMarks(card)}
     {@render readinessMark(card)}
     {#if face.repo && cardFields.has("repo")}<div class="card-repos">{face.repo}{chrome.extraRepos ? ` +${chrome.extraRepos}` : ""}</div>{/if}
@@ -2782,7 +2784,7 @@
     <span class="row-title">{face.title}</span>{#if selected.has(card.id)}<span class="sr-only">, selected</span>{/if}
     {#if agents}<span class="agents-host" data-testid="card-agents" data-tone={agents.tone ?? undefined} data-asking={agents.asking || undefined}><span class="gp-chip agents-mark" data-kind="label" data-tone={agents.asking ? "warn" : agents.tone === "error" ? "danger" : "neutral"} title={agentsTitle(agents)}><Bot size={11} aria-hidden="true" />{agents.working}{$boardAgents.complete ? "" : "+"}<span class="sr-only"> {agents.working === 1 ? "agent" : "agents"} working</span>{#if agents.asking}<span class="asking"> · {agents.asking} {agents.asking === 1 ? "needs" : "need"} you</span>{/if}</span></span>{/if}
     {#if flag}<span class="gp-chip checkout-note" data-kind="label" data-tone="warn" data-testid="card-checkout" title={flag.detail}>{flag.label}</span>{/if}
-    {#if verdicts.get(card.id)}<CardVerdict verdict={verdicts.get(card.id)!} />{/if}
+    {#if verdicts.get(card.id)}<CardVerdict verdict={verdicts.get(card.id)!} />{:else if card.status === "review" && verificationSweepOff}<span class="gp-chip w-fit font-semibold border-dashed" data-tone="unknown" data-testid="card-verification-off" title="Automatic verification sweep is turned off in Settings → Features. Open the card to run Verify manually.">Verification turned off</span>{/if}
     {@render lineageMarks(card)}
     {@render readinessMark(card)}
     {#if openCardIds.has(card.id)}<span class="gp-chip open-mark" data-kind="label" data-tone="accent">Open</span>{/if}

@@ -10,9 +10,10 @@
 use serde::Serialize;
 use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Most subsystems recorded at once, and the longest reason kept: a panic
 /// payload is arbitrary text and is never trusted to be short.
@@ -279,6 +280,540 @@ pub fn cmd_degraded_subsystems() -> Vec<Degraded> {
     degraded()
 }
 
+/// Bounded wait when joining a stopping optional worker so `cmd_features_save`
+/// never blocks the UI thread indefinitely.
+const STOP_JOIN_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Lifecycle state of an optional supervised worker.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+pub enum WorkerState {
+    Running,
+    TurnedOff,
+    Degraded,
+}
+
+/// Unified status for an optional supervised worker, read by Diagnostics and MCP.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct WorkerStatus {
+    pub name: String,
+    pub state: WorkerState,
+    pub reason: Option<String>,
+}
+
+type StopHook = Box<dyn Fn() + Send + Sync>;
+
+struct StopInner {
+    stopped: AtomicBool,
+    gate: Mutex<bool>,
+    notify: Condvar,
+    hooks: Mutex<Vec<StopHook>>,
+}
+
+/// Cooperative cancellation token passed to optional supervised workers.
+///
+/// Workers check [`Self::is_stopped`], sleep via [`Self::wait_timeout`] (which
+/// returns immediately on stop), or register an instant wake/cleanup callback
+/// via [`Self::on_stop`] (for example waking a beacon or dropping a file watcher).
+#[derive(Clone)]
+pub struct StopToken {
+    inner: Arc<StopInner>,
+}
+
+impl StopToken {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(StopInner {
+                stopped: AtomicBool::new(false),
+                gate: Mutex::new(false),
+                notify: Condvar::new(),
+                hooks: Mutex::new(Vec::new()),
+            }),
+        }
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.inner.stopped.load(Ordering::Acquire)
+    }
+
+    /// Signals cancellation, wakes any thread waiting in [`Self::wait_timeout`],
+    /// and invokes every registered stop hook once. Idempotent.
+    pub fn stop(&self) {
+        let already = self.inner.stopped.swap(true, Ordering::AcqRel);
+        {
+            let mut gate = lock_or_recover(&self.inner.gate);
+            *gate = true;
+            self.inner.notify.notify_all();
+        }
+        if already {
+            return;
+        }
+        let hooks: Vec<StopHook> = {
+            let mut guard = lock_or_recover(&self.inner.hooks);
+            std::mem::take(&mut *guard)
+        };
+        for hook in hooks {
+            hook();
+        }
+    }
+
+    /// Registers a hook invoked when [`Self::stop`] is called. If this token is
+    /// already stopped, the hook runs immediately.
+    pub fn on_stop(&self, hook: impl Fn() + Send + Sync + 'static) {
+        let immediate = {
+            let mut guard = lock_or_recover(&self.inner.hooks);
+            if self.is_stopped() {
+                Some(hook)
+            } else {
+                guard.push(Box::new(hook));
+                None
+            }
+        };
+        if let Some(hook) = immediate {
+            hook();
+        }
+    }
+
+    /// Sleeps for at most `duration`, returning `true` immediately if stopped.
+    pub fn wait_timeout(&self, duration: Duration) -> bool {
+        if self.is_stopped() {
+            return true;
+        }
+        let deadline = Instant::now().checked_add(duration);
+        let mut gate = lock_or_recover(&self.inner.gate);
+        loop {
+            if *gate || self.is_stopped() {
+                return true;
+            }
+            let left = deadline.map_or(duration, |at| at.saturating_duration_since(Instant::now()));
+            if left.is_zero() {
+                return false;
+            }
+            gate = self
+                .inner
+                .notify
+                .wait_timeout(gate, left)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+impl Default for StopToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+struct FinishSignal {
+    done: Mutex<bool>,
+    notify: Condvar,
+}
+
+impl FinishSignal {
+    fn new() -> Self {
+        Self {
+            done: Mutex::new(false),
+            notify: Condvar::new(),
+        }
+    }
+
+    fn mark_done(&self) {
+        let mut done = lock_or_recover(&self.done);
+        *done = true;
+        self.notify.notify_all();
+    }
+
+    fn wait_timeout(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now().checked_add(timeout);
+        let mut done = lock_or_recover(&self.done);
+        loop {
+            if *done {
+                return true;
+            }
+            let left = deadline.map_or(timeout, |at| at.saturating_duration_since(Instant::now()));
+            if left.is_zero() {
+                return false;
+            }
+            done = self
+                .notify
+                .wait_timeout(done, left)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+struct FinishGuard(Arc<FinishSignal>);
+
+impl Drop for FinishGuard {
+    fn drop(&mut self) {
+        self.0.mark_done();
+    }
+}
+
+struct RunningWorker {
+    stop: StopToken,
+    finish: Arc<FinishSignal>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl RunningWorker {
+    fn stop_and_join(mut self, name: &str, timeout: Duration) {
+        self.stop.stop();
+        if self.finish.wait_timeout(timeout) {
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        } else {
+            log::warn!(
+                target: "supervisor",
+                "optional worker {name} did not exit within {}ms; detaching handle",
+                timeout.as_millis()
+            );
+        }
+    }
+}
+
+type FeaturePredicate = Arc<dyn Fn() -> bool + Send + Sync>;
+type OptionalWorkerRunner = Arc<dyn Fn(StopToken) + Send + Sync>;
+
+struct OptionalWorkerEntry {
+    name: &'static str,
+    degraded_subsystem: &'static str,
+    off_reason: &'static str,
+    policy: Policy,
+    predicate: FeaturePredicate,
+    runner: OptionalWorkerRunner,
+    runtime: Option<RunningWorker>,
+    spawn_error: Option<String>,
+}
+
+static OPTIONAL_WORKERS: Mutex<Vec<OptionalWorkerEntry>> = Mutex::new(Vec::new());
+/// Serializes start/stop transitions without holding `OPTIONAL_WORKERS` across
+/// predicate evaluation, thread spawns, stop hooks, or bounded joins.
+static RECONCILE_LOCK: Mutex<()> = Mutex::new(());
+
+fn run_supervised_stoppable(
+    subsystem: &str,
+    degraded_subsystem: &str,
+    policy: Policy,
+    stop: StopToken,
+    runner: OptionalWorkerRunner,
+) {
+    let mut streak = 0u32;
+    let mut wait = policy.base;
+    loop {
+        if stop.is_stopped() {
+            recover(subsystem);
+            if degraded_subsystem != subsystem {
+                recover(degraded_subsystem);
+            }
+            return;
+        }
+        let started = Instant::now();
+        match catch_unwind(AssertUnwindSafe(|| runner(stop.clone()))) {
+            Ok(()) => {
+                recover(subsystem);
+                if stop.is_stopped() && degraded_subsystem != subsystem {
+                    recover(degraded_subsystem);
+                }
+                return;
+            }
+            Err(payload) => {
+                if stop.is_stopped() {
+                    recover(subsystem);
+                    if degraded_subsystem != subsystem {
+                        recover(degraded_subsystem);
+                    }
+                    return;
+                }
+                if started.elapsed() >= policy.healthy_after {
+                    streak = 0;
+                    wait = policy.base;
+                }
+                streak += 1;
+                if streak > policy.max_fast_failures {
+                    record_with(subsystem, payload.as_ref(), true);
+                    return;
+                }
+                record_with(subsystem, payload.as_ref(), false);
+                if stop.wait_timeout(wait) {
+                    recover(subsystem);
+                    if degraded_subsystem != subsystem {
+                        recover(degraded_subsystem);
+                    }
+                    return;
+                }
+                wait = (wait * 2).min(policy.cap);
+            }
+        }
+    }
+}
+
+fn spawn_optional_worker(
+    name: &'static str,
+    degraded_subsystem: &'static str,
+    policy: Policy,
+    runner: OptionalWorkerRunner,
+) -> io::Result<RunningWorker> {
+    let stop = StopToken::new();
+    let finish = Arc::new(FinishSignal::new());
+    let worker_stop = stop.clone();
+    let worker_finish = Arc::clone(&finish);
+    let handle = spawn_one_of_many(name, name, move || {
+        let _guard = FinishGuard(worker_finish);
+        run_supervised_stoppable(name, degraded_subsystem, policy, worker_stop, runner);
+    })?;
+    Ok(RunningWorker {
+        stop,
+        finish,
+        handle: Some(handle),
+    })
+}
+
+/// Registers an optional background worker with a declarative feature predicate
+/// and immediately reconciles its lifecycle (starting it only if enabled).
+pub fn register_optional_worker(
+    name: &'static str,
+    degraded_subsystem: &'static str,
+    off_reason: &'static str,
+    predicate: impl Fn() -> bool + Send + Sync + 'static,
+    runner: impl Fn(StopToken) + Send + Sync + 'static,
+) {
+    register_optional_worker_with_policy(
+        name,
+        degraded_subsystem,
+        off_reason,
+        Policy::RESTART,
+        predicate,
+        runner,
+    );
+}
+
+/// Registers an optional background worker with an explicit restart [`Policy`].
+pub fn register_optional_worker_with_policy(
+    name: &'static str,
+    degraded_subsystem: &'static str,
+    off_reason: &'static str,
+    policy: Policy,
+    predicate: impl Fn() -> bool + Send + Sync + 'static,
+    runner: impl Fn(StopToken) + Send + Sync + 'static,
+) {
+    let _reconcile = lock_or_recover(&RECONCILE_LOCK);
+    let previous = {
+        let mut workers = lock_or_recover(&OPTIONAL_WORKERS);
+        let entry = OptionalWorkerEntry {
+            name,
+            degraded_subsystem,
+            off_reason,
+            policy,
+            predicate: Arc::new(predicate),
+            runner: Arc::new(runner),
+            runtime: None,
+            spawn_error: None,
+        };
+        if let Some(existing) = workers.iter_mut().find(|w| w.name == name) {
+            let old = std::mem::replace(existing, entry);
+            old.runtime
+        } else {
+            workers.push(entry);
+            None
+        }
+    };
+    if let Some(running) = previous {
+        running.stop_and_join(name, STOP_JOIN_TIMEOUT);
+    }
+    reconcile_locked();
+}
+
+#[cfg(test)]
+pub(crate) fn unregister_optional_worker(name: &str) {
+    let _reconcile = lock_or_recover(&RECONCILE_LOCK);
+    let removed = {
+        let mut workers = lock_or_recover(&OPTIONAL_WORKERS);
+        workers
+            .iter()
+            .position(|w| w.name == name)
+            .map(|idx| workers.remove(idx))
+    };
+    if let Some(entry) = removed {
+        if let Some(running) = entry.runtime {
+            running.stop_and_join(entry.name, STOP_JOIN_TIMEOUT);
+        }
+        recover(entry.name);
+        if entry.degraded_subsystem != entry.name {
+            recover(entry.degraded_subsystem);
+        }
+    }
+}
+
+/// Re-evaluates every registered optional worker's feature predicate and starts
+/// or stops workers to match. Safe to call from any thread; idempotent and
+/// deadlock-free.
+pub fn reconcile_optional_workers() {
+    let _reconcile = lock_or_recover(&RECONCILE_LOCK);
+    reconcile_locked();
+}
+
+fn reconcile_locked() {
+    let snapshot: Vec<(
+        &'static str,
+        &'static str,
+        Policy,
+        FeaturePredicate,
+        OptionalWorkerRunner,
+    )> = {
+        let workers = lock_or_recover(&OPTIONAL_WORKERS);
+        workers
+            .iter()
+            .map(|w| {
+                (
+                    w.name,
+                    w.degraded_subsystem,
+                    w.policy,
+                    Arc::clone(&w.predicate),
+                    Arc::clone(&w.runner),
+                )
+            })
+            .collect()
+    };
+
+    for (name, degraded_subsystem, policy, predicate, runner) in snapshot {
+        let want_running = predicate();
+        if want_running {
+            let already_running = {
+                let workers = lock_or_recover(&OPTIONAL_WORKERS);
+                workers
+                    .iter()
+                    .find(|w| w.name == name)
+                    .is_some_and(|w| w.runtime.is_some())
+            };
+            if already_running {
+                continue;
+            }
+            match spawn_optional_worker(name, degraded_subsystem, policy, runner) {
+                Ok(running) => {
+                    let mut workers = lock_or_recover(&OPTIONAL_WORKERS);
+                    if let Some(entry) = workers.iter_mut().find(|w| w.name == name) {
+                        entry.runtime = Some(running);
+                        entry.spawn_error = None;
+                    } else {
+                        drop(workers);
+                        running.stop_and_join(name, STOP_JOIN_TIMEOUT);
+                    }
+                }
+                Err(error) => {
+                    let msg = format!("could not start {name}: {error}");
+                    log::warn!(target: "supervisor", "{msg}");
+                    let mut workers = lock_or_recover(&OPTIONAL_WORKERS);
+                    if let Some(entry) = workers.iter_mut().find(|w| w.name == name) {
+                        entry.spawn_error = Some(msg);
+                    }
+                }
+            }
+        } else {
+            let to_stop = {
+                let mut workers = lock_or_recover(&OPTIONAL_WORKERS);
+                workers.iter_mut().find(|w| w.name == name).and_then(|w| {
+                    w.spawn_error = None;
+                    w.runtime.take()
+                })
+            };
+            if let Some(running) = to_stop {
+                running.stop_and_join(name, STOP_JOIN_TIMEOUT);
+            }
+            recover(name);
+            if degraded_subsystem != name {
+                recover(degraded_subsystem);
+            }
+        }
+    }
+}
+
+/// Snapshot of every registered optional worker's current lifecycle state.
+pub fn optional_worker_statuses() -> Vec<WorkerStatus> {
+    struct WorkerSnapshot {
+        name: &'static str,
+        degraded_subsystem: &'static str,
+        off_reason: &'static str,
+        predicate: FeaturePredicate,
+        is_running: bool,
+        spawn_error: Option<String>,
+    }
+
+    let entries: Vec<WorkerSnapshot> = {
+        let workers = lock_or_recover(&OPTIONAL_WORKERS);
+        workers
+            .iter()
+            .map(|w| WorkerSnapshot {
+                name: w.name,
+                degraded_subsystem: w.degraded_subsystem,
+                off_reason: w.off_reason,
+                predicate: Arc::clone(&w.predicate),
+                is_running: w.runtime.is_some(),
+                spawn_error: w.spawn_error.clone(),
+            })
+            .collect()
+    };
+    let degraded_list = degraded();
+    entries
+        .into_iter()
+        .map(|entry| {
+            let WorkerSnapshot {
+                name,
+                degraded_subsystem,
+                off_reason,
+                predicate,
+                is_running,
+                spawn_error,
+            } = entry;
+            if !predicate() {
+                return WorkerStatus {
+                    name: name.to_owned(),
+                    state: WorkerState::TurnedOff,
+                    reason: Some(off_reason.to_owned()),
+                };
+            }
+            if let Some(err) = spawn_error {
+                return WorkerStatus {
+                    name: name.to_owned(),
+                    state: WorkerState::Degraded,
+                    reason: Some(err),
+                };
+            }
+            if let Some(fault) = degraded_list
+                .iter()
+                .find(|d| d.subsystem == name || d.subsystem == degraded_subsystem)
+            {
+                return WorkerStatus {
+                    name: name.to_owned(),
+                    state: WorkerState::Degraded,
+                    reason: Some(fault.reason.clone()),
+                };
+            }
+            if is_running {
+                WorkerStatus {
+                    name: name.to_owned(),
+                    state: WorkerState::Running,
+                    reason: None,
+                }
+            } else {
+                WorkerStatus {
+                    name: name.to_owned(),
+                    state: WorkerState::TurnedOff,
+                    reason: Some(off_reason.to_owned()),
+                }
+            }
+        })
+        .collect()
+}
+
+/// The Tauri command Diagnostics and frontend stores read for optional worker states.
+#[cfg_attr(feature = "gui", tauri::command)]
+pub fn cmd_supervisor_workers() -> Vec<WorkerStatus> {
+    optional_worker_statuses()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -431,5 +966,196 @@ mod tests {
         assert!(entry.reason.chars().count() <= MAX_REASON_CHARS);
         assert!(!entry.reason.chars().any(char::is_control));
         recover("supervisor-test-bounded");
+    }
+
+    #[test]
+    fn disabled_optional_worker_is_never_spawned_and_reports_turned_off() {
+        const NAME: &str = "supervisor-test-opt-off";
+        let starts = Arc::new(AtomicUsize::new(0));
+        let starts_clone = Arc::clone(&starts);
+        register_optional_worker(
+            NAME,
+            NAME,
+            "Turned off in Settings -> Features",
+            || false,
+            move |_stop| {
+                starts_clone.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        let status = optional_worker_statuses()
+            .into_iter()
+            .find(|w| w.name == NAME)
+            .expect("registered worker should be listed");
+        assert_eq!(status.state, WorkerState::TurnedOff);
+        assert_eq!(starts.load(Ordering::SeqCst), 0);
+        assert!(
+            degraded().iter().all(|d| d.subsystem != NAME),
+            "turned-off worker must not appear in degraded()"
+        );
+        unregister_optional_worker(NAME);
+    }
+
+    #[test]
+    fn optional_worker_starts_stops_and_restarts_cleanly_on_predicate_toggle() {
+        const NAME: &str = "supervisor-test-opt-toggle";
+        let enabled = Arc::new(AtomicBool::new(false));
+        let starts = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicUsize::new(0));
+        let hook_calls = Arc::new(AtomicUsize::new(0));
+
+        let enabled_p = Arc::clone(&enabled);
+        let starts_r = Arc::clone(&starts);
+        let active_r = Arc::clone(&active);
+        let hooks_r = Arc::clone(&hook_calls);
+
+        register_optional_worker(
+            NAME,
+            NAME,
+            "Turned off",
+            move || enabled_p.load(Ordering::SeqCst),
+            move |stop| {
+                starts_r.fetch_add(1, Ordering::SeqCst);
+                active_r.fetch_add(1, Ordering::SeqCst);
+                let hooks_cb = Arc::clone(&hooks_r);
+                stop.on_stop(move || {
+                    hooks_cb.fetch_add(1, Ordering::SeqCst);
+                });
+                while !stop.is_stopped() {
+                    if stop.wait_timeout(Duration::from_secs(10)) {
+                        break;
+                    }
+                }
+                active_r.fetch_sub(1, Ordering::SeqCst);
+            },
+        );
+
+        let status = || {
+            optional_worker_statuses()
+                .into_iter()
+                .find(|w| w.name == NAME)
+                .unwrap()
+        };
+
+        assert_eq!(status().state, WorkerState::TurnedOff);
+        assert_eq!(starts.load(Ordering::SeqCst), 0);
+
+        // Enable -> starts worker.
+        enabled.store(true, Ordering::SeqCst);
+        reconcile_optional_workers();
+        assert!(wait(Duration::from_secs(2), || active
+            .load(Ordering::SeqCst)
+            == 1));
+        assert_eq!(status().state, WorkerState::Running);
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+
+        // Disable -> stops immediately via StopToken and runs stop hook.
+        enabled.store(false, Ordering::SeqCst);
+        reconcile_optional_workers();
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(status().state, WorkerState::TurnedOff);
+
+        // Re-enable -> starts a fresh instance.
+        enabled.store(true, Ordering::SeqCst);
+        reconcile_optional_workers();
+        assert!(wait(Duration::from_secs(2), || active
+            .load(Ordering::SeqCst)
+            == 1));
+        assert_eq!(starts.load(Ordering::SeqCst), 2);
+        assert_eq!(status().state, WorkerState::Running);
+
+        unregister_optional_worker(NAME);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn rapid_repeated_toggles_never_duplicate_or_panic() {
+        const NAME: &str = "supervisor-test-opt-stress";
+        let enabled = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+
+        let enabled_p = Arc::clone(&enabled);
+        let active_r = Arc::clone(&active);
+        let max_r = Arc::clone(&max_concurrent);
+
+        register_optional_worker(
+            NAME,
+            NAME,
+            "Turned off",
+            move || enabled_p.load(Ordering::SeqCst),
+            move |stop| {
+                let now = active_r.fetch_add(1, Ordering::SeqCst) + 1;
+                max_r.fetch_max(now, Ordering::SeqCst);
+                while !stop.is_stopped() {
+                    if stop.wait_timeout(Duration::from_secs(10)) {
+                        break;
+                    }
+                }
+                active_r.fetch_sub(1, Ordering::SeqCst);
+            },
+        );
+
+        for i in 0..40 {
+            enabled.store(i % 2 == 0, Ordering::SeqCst);
+            reconcile_optional_workers();
+        }
+        enabled.store(false, Ordering::SeqCst);
+        reconcile_optional_workers();
+
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert!(
+            max_concurrent.load(Ordering::SeqCst) <= 1,
+            "duplicate worker instances ran concurrently: {}",
+            max_concurrent.load(Ordering::SeqCst)
+        );
+        unregister_optional_worker(NAME);
+    }
+
+    #[test]
+    fn panicking_optional_worker_reports_degraded_distinct_from_turned_off() {
+        const NAME: &str = "supervisor-test-opt-panic";
+        let enabled = Arc::new(AtomicBool::new(true));
+        let enabled_p = Arc::clone(&enabled);
+
+        register_optional_worker_with_policy(
+            NAME,
+            NAME,
+            "Turned off",
+            fast(1),
+            move || enabled_p.load(Ordering::SeqCst),
+            move |_stop| {
+                panic!("boom optional worker");
+            },
+        );
+
+        assert!(wait(Duration::from_secs(2), || {
+            optional_worker_statuses()
+                .into_iter()
+                .any(|w| w.name == NAME && w.state == WorkerState::Degraded)
+        }));
+        let st = optional_worker_statuses()
+            .into_iter()
+            .find(|w| w.name == NAME)
+            .unwrap();
+        assert_eq!(st.state, WorkerState::Degraded);
+        assert!(
+            st.reason
+                .as_deref()
+                .is_some_and(|r| r.contains("boom optional worker")),
+            "{st:?}"
+        );
+
+        // Turning it off clears degraded and reports TurnedOff.
+        enabled.store(false, Ordering::SeqCst);
+        reconcile_optional_workers();
+        let st = optional_worker_statuses()
+            .into_iter()
+            .find(|w| w.name == NAME)
+            .unwrap();
+        assert_eq!(st.state, WorkerState::TurnedOff);
+        assert!(degraded().iter().all(|d| d.subsystem != NAME));
+
+        unregister_optional_worker(NAME);
     }
 }

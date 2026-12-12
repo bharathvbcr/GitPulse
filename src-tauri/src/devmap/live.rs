@@ -1172,9 +1172,10 @@ pub fn maybe_refresh(repo_path: &str, repo_changed: bool) -> LiveRefreshOutcome 
 /// status probe is bounded the same way: it runs on its own thread and the call
 /// waits at most [`PROBE_GRACE`] for it (see "Off the IPC path").
 pub fn start_refresh(repo_path: &str, repo_changed: bool) -> LiveRefreshOutcome {
-    start_refresh_if(
+    start_refresh_with_features(
         repo_path,
         repo_changed,
+        code_map_enabled(),
         crate::tool_config::feature_enabled(LIVE_REFRESH_FEATURE),
     )
 }
@@ -1182,16 +1183,33 @@ pub fn start_refresh(repo_path: &str, repo_changed: bool) -> LiveRefreshOutcome 
 /// The feature id Settings → Features turns watcher-driven refresh off by.
 const LIVE_REFRESH_FEATURE: &str = "bg:devmap-live-refresh";
 
+/// Whether the Code Map surface (`view:code` and `section:code:map`) is enabled.
+pub(crate) fn code_map_enabled() -> bool {
+    crate::tool_config::feature_enabled("view:code")
+        && crate::tool_config::feature_enabled("section:code:map")
+}
+
 /// [`start_refresh`] with the feature's state given, so a test states it.
 /// Only a watcher tick (`repo_changed`) is refused when it is off: activation
 /// and worktree seeding pass `false` and still build a stale index.
+#[cfg_attr(not(test), allow(dead_code))]
 fn start_refresh_if(repo_path: &str, repo_changed: bool, enabled: bool) -> LiveRefreshOutcome {
+    start_refresh_with_features(repo_path, repo_changed, true, enabled)
+}
+
+fn start_refresh_with_features(
+    repo_path: &str,
+    repo_changed: bool,
+    code_map_on: bool,
+    edits_refresh: bool,
+) -> LiveRefreshOutcome {
     live_refresh_gated(
         repo_path,
         repo_changed,
         Instant::now(),
         LiveBuildRun::Detached,
-        enabled,
+        code_map_on,
+        edits_refresh,
     )
 }
 
@@ -1444,20 +1462,19 @@ pub(crate) fn live_refresh(
     now: Instant,
     run: LiveBuildRun,
 ) -> LiveRefreshOutcome {
-    live_refresh_gated(repo_path, repo_changed, now, run, true)
+    live_refresh_gated(repo_path, repo_changed, now, run, true, true)
 }
 
-/// [`live_refresh`] with watcher-driven refresh (`bg:devmap-live-refresh`)
-/// on or off. Off refuses only a watcher tick, and only after the two answers
-/// that do not start anything: a finished build is still handed back, and a
-/// running one still answers `skip_building`. Refusing first would strand the
-/// outcome of a build that was running when the switch flipped, and end the
-/// frontend's wait for it with a plain "skipped".
+/// [`live_refresh`] with Code Map (`view:code` + `section:code:map`) and
+/// watcher-driven refresh (`bg:devmap-live-refresh`) on or off. Disabling Code
+/// Map refuses both activation and watcher ticks with `skip_disabled` before
+/// probing or building; disabling `bg:devmap-live-refresh` refuses watcher ticks.
 fn live_refresh_gated(
     repo_path: &str,
     repo_changed: bool,
     now: Instant,
     run: LiveBuildRun,
+    code_map_on: bool,
     edits_refresh: bool,
 ) -> LiveRefreshOutcome {
     // A build an earlier ask started has finished: its outcome is the answer,
@@ -1503,7 +1520,7 @@ fn live_refresh_gated(
             probe_pending: false,
         };
     }
-    if repo_changed && !edits_refresh {
+    if !code_map_on || (repo_changed && !edits_refresh) {
         return skip_disabled_outcome();
     }
 
@@ -2035,6 +2052,16 @@ mod tests {
             serde_json::to_value(LiveRefreshDecision::SkipDisabled).unwrap(),
             "skip_disabled"
         );
+    }
+
+    #[test]
+    fn a_disabled_code_map_refuses_both_activation_and_watcher_ticks_without_probing() {
+        let path = "/gitpulse-test/code-map-disabled";
+        for repo_changed in [false, true] {
+            let outcome = start_refresh_with_features(path, repo_changed, false, true);
+            assert_eq!(outcome.decision, LiveRefreshDecision::SkipDisabled);
+            assert!(outcome.build.is_none() && !outcome.probe_pending);
+        }
     }
 
     /// Turning live refresh off while a build runs neither strands the build

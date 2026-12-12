@@ -571,18 +571,13 @@ pub fn run() {
             }
             alerts::bridge::apply(tool_config::session_alerts().hook_bridge);
             workbench::agy_plugin::apply_from_settings();
-            if !mods::is_safe_mode() {
-                if let Ok(root) = mods::mods_root_dir() {
-                    if let Ok(w) = mods::watcher::ModWatcher::start(app.handle().clone(), &root) {
-                        use tauri::Manager as _;
-                        let mods_state = app.state::<mods::ModsState>();
-                        let mut guard = mods_state
-                            .watcher
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        *guard = Some(w);
-                    }
-                }
+            {
+                use tauri::Manager as _;
+                let mods_state = app.state::<mods::ModsState>();
+                mods::watcher::ModWatcher::install(
+                    app.handle().clone(),
+                    std::sync::Arc::clone(&mods_state.registry),
+                );
             }
             crate::tool_install::set_app_handle(app.handle().clone());
             crate::devmap::set_build_progress_handle(app.handle().clone());
@@ -1084,6 +1079,7 @@ pub fn run() {
             cmd_config_export,
             cmd_config_import,
             supervisor::cmd_degraded_subsystems,
+            supervisor::cmd_supervisor_workers,
             daemon_lock::cmd_daemon_status,
             // Wave-2 Primary endpoints activated in Wave-3 (22)
             cmd_forge_discover,

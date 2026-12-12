@@ -1144,43 +1144,58 @@ pub(crate) fn driver_store(
     held.as_ref().map(|(store, _)| store)
 }
 
-/// Start the driver thread. A thread that fails to start costs automatic
-/// verification only: the Verify action still works.
+/// Feature id Settings -> Features turns automatic verification sweeps off by.
+pub(crate) const VERIFICATION_SWEEP_FEATURE: &str = "bg:verification-sweep";
+
+/// Registers the verification driver with the supervisor optional-worker
+/// registry. Runs only when at least one task surface is enabled and
+/// `bg:verification-sweep` is on; disabling either stops the thread immediately
+/// and drops its private SQLite connection.
 pub(crate) fn install(host: WorkbenchState) {
-    if let Err(error) = crate::supervisor::spawn_service("workbench-verification", move || {
-        let backend = HostBackend(host.clone());
-        let mut driver = Driver::default();
-        // Its own connection: a sweep waits on the sidecar, and the
-        // board's reads must not queue behind that.
-        let mut own: Option<(Store, FileId)> = None;
-        while host.check_open().is_ok() {
-            match host.ensure_existing_profile_upgraded() {
-                Ok(true) => {
-                    if let Some(open) = driver_store(host.profile_path().ok(), &mut own) {
-                        let report = driver.sweep(open, &backend);
-                        if report != Report::default() {
-                            log::info!(target: "workbench", "verification driver: {report:?}");
+    crate::supervisor::register_optional_worker(
+        "workbench-verification",
+        "workbench-verification",
+        "Turned off in Settings -> Features; held review cards wait for manual Verify",
+        || {
+            (crate::tool_config::feature_enabled("surface:tasks")
+                || crate::tool_config::feature_enabled("section:work:tasks"))
+                && crate::tool_config::feature_enabled(VERIFICATION_SWEEP_FEATURE)
+        },
+        move |stop| {
+            let backend = HostBackend(host.clone());
+            let mut driver = Driver::default();
+            // Its own connection: a sweep waits on the sidecar, and the
+            // board's reads must not queue behind that.
+            let mut own: Option<(Store, FileId)> = None;
+            while !stop.is_stopped() && host.check_open().is_ok() {
+                match host.ensure_existing_profile_upgraded() {
+                    Ok(true) => {
+                        if let Some(open) = driver_store(host.profile_path().ok(), &mut own) {
+                            let report = driver.sweep(open, &backend);
+                            if report != Report::default() {
+                                log::info!(target: "workbench", "verification driver: {report:?}");
+                            }
                         }
                     }
+                    Ok(false) => {
+                        own = None;
+                    }
+                    Err(error) => {
+                        own = None;
+                        log::warn!(
+                            target: "workbench",
+                            "verification driver waiting on profile gate: {}: {}",
+                            error.code,
+                            error.message
+                        );
+                    }
                 }
-                Ok(false) => {
-                    own = None;
-                }
-                Err(error) => {
-                    own = None;
-                    log::warn!(
-                        target: "workbench",
-                        "verification driver waiting on profile gate: {}: {}",
-                        error.code,
-                        error.message
-                    );
+                if stop.wait_timeout(SWEEP_PERIOD) {
+                    break;
                 }
             }
-            std::thread::sleep(SWEEP_PERIOD);
-        }
-    }) {
-        log::warn!(target: "workbench", "verification driver did not start: {error}");
-    }
+        },
+    );
 }
 
 #[cfg(test)]

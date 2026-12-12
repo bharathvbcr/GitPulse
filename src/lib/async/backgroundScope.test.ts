@@ -84,3 +84,36 @@ it("keeps queues paused when the window blurs while visibility stays visible", (
   frame.dispatchEvent(new Event("blur"));
   expect(apply).toHaveBeenLastCalledWith({ activeKey: null, retainedKeys: [], visible: false });
 });
+
+it("re-applies immediately when featureStore toggles a view or section and deduplicates unchanged sets", () => {
+  const workspace = writable({ currentPath: "/a", openTabs: [{ path: "/a" }] });
+  const features = writable<{ disabled: readonly string[] }>({ disabled: [] });
+  const target = new Visibility();
+  const apply = vi.fn<(scope: BackgroundScope, disabled: readonly string[]) => void>();
+  const dispose = installBackgroundScope({
+    subscribe: workspace.subscribe,
+    subscribeFeatures: features.subscribe,
+    target,
+    apply,
+  });
+  expect(apply).toHaveBeenCalledTimes(1);
+  expect(apply).toHaveBeenLastCalledWith({ activeKey: "/a", retainedKeys: ["/a"], visible: true }, []);
+
+  // Identical disabled list does not re-fire.
+  features.set({ disabled: [] });
+  expect(apply).toHaveBeenCalledTimes(1);
+
+  // Disabling view:code immediately triggers apply with updated disabled list.
+  features.set({ disabled: ["view:code"] });
+  expect(apply).toHaveBeenCalledTimes(2);
+  expect(apply).toHaveBeenLastCalledWith({ activeKey: "/a", retainedKeys: ["/a"], visible: true }, ["view:code"]);
+
+  // Re-enabling restores immediately.
+  features.set({ disabled: [] });
+  expect(apply).toHaveBeenCalledTimes(3);
+  expect(apply).toHaveBeenLastCalledWith({ activeKey: "/a", retainedKeys: ["/a"], visible: true }, []);
+
+  dispose();
+  features.set({ disabled: ["view:insights"] });
+  expect(apply).toHaveBeenCalledTimes(4);
+});

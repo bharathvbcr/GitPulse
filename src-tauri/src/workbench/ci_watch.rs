@@ -1051,27 +1051,34 @@ pub(crate) fn watcher_store<'a>(
     held.as_ref().map(|(store, _)| store)
 }
 
-/// Start the watcher thread. A thread that fails to start costs automatic CI
-/// news only: the Remote panel still shows runs.
+/// Registers the CI watcher with the supervisor optional-worker registry.
+/// Runs only while `bg:ci-watch` is enabled; turning it off stops the thread
+/// immediately and drops its SQLite connection.
 pub(crate) fn install(host: WorkbenchState) {
-    if let Err(error) = crate::supervisor::spawn_service("workbench-ci-watch", move || {
-        let backend = HostBackend(host.clone());
-        let mut watcher = Watcher::default();
-        // Its own connection, like the verification driver's: a sweep waits on
-        // `gh`, and the board's reads must not queue behind that.
-        let mut held: Option<(Store, super::store_probe::FileId)> = None;
-        while host.check_open().is_ok() {
-            let enabled = crate::tool_config::feature_enabled(FEATURE_ID);
-            let open = watcher_store(&host, &mut held);
-            let report = watcher.tick(enabled, open, &backend);
-            if let Some(report) = report.filter(|report| *report != Report::default()) {
-                log::info!(target: "workbench", "ci watch: {report:?}");
+    crate::supervisor::register_optional_worker(
+        "workbench-ci-watch",
+        SUBSYSTEM,
+        TURNED_OFF,
+        || crate::tool_config::feature_enabled(FEATURE_ID),
+        move |stop| {
+            let backend = HostBackend(host.clone());
+            let mut watcher = Watcher::default();
+            // Its own connection, like the verification driver's: a sweep waits on
+            // `gh`, and the board's reads must not queue behind that.
+            let mut held: Option<(Store, super::store_probe::FileId)> = None;
+            while !stop.is_stopped() && host.check_open().is_ok() {
+                let open = watcher_store(&host, &mut held);
+                let report = watcher.tick(true, open, &backend);
+                if let Some(report) = report.filter(|report| *report != Report::default()) {
+                    log::info!(target: "workbench", "ci watch: {report:?}");
+                }
+                if stop.wait_timeout(SWEEP_PERIOD) {
+                    break;
+                }
             }
-            std::thread::sleep(SWEEP_PERIOD);
-        }
-    }) {
-        log::warn!(target: "workbench", "ci watch did not start: {error}");
-    }
+            crate::supervisor::note_recovered(SUBSYSTEM);
+        },
+    );
 }
 
 #[cfg(test)]

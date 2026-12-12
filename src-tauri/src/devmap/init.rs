@@ -394,6 +394,28 @@ pub struct InitReport {
 /// cross-repository search and import links anything to read. Passing an empty
 /// set skips the registry without touching it.
 pub fn initialize(repo_path: &str, open_repos: &[String]) -> Result<InitReport, CommandError> {
+    initialize_if(repo_path, open_repos, super::live::code_map_enabled())
+}
+
+pub(crate) fn initialize_if(
+    repo_path: &str,
+    open_repos: &[String],
+    enabled: bool,
+) -> Result<InitReport, CommandError> {
+    if !enabled {
+        return Ok(InitReport {
+            repo: repo_path.to_owned(),
+            state_dir: String::new(),
+            exclude: ExcludeOutcome::Refused {
+                reason: "skip_disabled".into(),
+            },
+            workspace_registry: None,
+            workspace_reason: Some("skip_disabled".into()),
+            skipped_untrusted: Vec::new(),
+            skipped_unavailable: Vec::new(),
+            devmap_available: false,
+        });
+    }
     let repo = validate_repo(repo_path)?;
     let state_dir = devmap_extract::paths::state_dir(&repo);
     let exclude = ensure_state_dir_excluded(&repo);
@@ -801,5 +823,18 @@ mod tests {
             "{confirmed_reason}"
         );
         assert!(!confirmed_reason.contains("deferred under load"));
+    }
+
+    #[test]
+    fn initialize_returns_skip_disabled_when_code_map_is_off() {
+        let report = initialize_if("/nonexistent/repo", &["/nonexistent/repo".into()], false)
+            .expect("disabled initialize should not fail validation");
+        assert_eq!(report.workspace_reason.as_deref(), Some("skip_disabled"));
+        assert!(matches!(
+            report.exclude,
+            ExcludeOutcome::Refused { ref reason } if reason == "skip_disabled"
+        ));
+        assert!(report.workspace_registry.is_none());
+        assert!(!report.devmap_available);
     }
 }
