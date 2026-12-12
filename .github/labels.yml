@@ -105,3 +105,7 @@
 - name: "wontfix"
   color: "ffffff"
   description: "Deliberately out of scope"
+
+- name: "pr-visibility-consolidation"
+  color: "d93f0b"
+  description: "Active PR visibility consolidation: guards shared registration files from concurrent edits"

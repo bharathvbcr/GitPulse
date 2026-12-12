@@ -12,7 +12,7 @@ import { CONTRACTS } from "./check-coverage-types.mjs";
  * contract cannot see: gh's field vocabulary, and the distinction between
  * "not reviewed" and "reviewed instantly".
  */
-const rust = readFileSync(new URL("../src-tauri/src/github/mod.rs", import.meta.url), "utf8");
+const rust = readFileSync(new URL("../src-tauri/src/github/pr_list.rs", import.meta.url), "utf8");
 /** Slice from a declaration to its closing brace at the given indent. */
 function block(source: string, header: string, closeIndent = ""): string {
   const start = source.indexOf(header);

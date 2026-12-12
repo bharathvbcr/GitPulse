@@ -27,13 +27,21 @@
   }
 
   /**
+   * Warms a deferred component's chunk into the cache ahead of mount, e.g. in
+   * parallel with an IPC fetch so the header and lazy tab body paint together.
+   */
+  export async function preloadMount(loader: MountLoader): Promise<void> {
+    if (!resolved.has(loader)) resolved.set(loader, (await loader()).default);
+  }
+
+  /**
    * Test seam: fetch a deferred component into the cache now, so a server
    * render (`svelte/server`, where `$effect` never runs and so the load below
    * never starts) draws it in place, as the app does once the chunk has landed.
    * Takes the same loader the call site uses: the cache is keyed by identity.
    */
   export async function preloadMountForTests(loader: MountLoader): Promise<void> {
-    if (!resolved.has(loader)) resolved.set(loader, (await loader()).default);
+    await preloadMount(loader);
   }
 </script>
 

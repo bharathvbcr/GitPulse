@@ -2,8 +2,6 @@
   import { createRepoPanelCache } from "../panels/repoPanelCache";
   import {
     formatAge,
-    hoursToFirstReview,
-    openHours,
     summarizeVelocity,
   } from "../github/prVelocity";
   import type { WorkflowsReport, GitHubContext } from "../github/types";
@@ -29,11 +27,9 @@
   import { invoke } from "../ipc/invoke";
   import { readGitHubContext } from "../ipc/githubContext";
   import {
-    FolderGit2,
     GitPullRequest,
     ExternalLink,
     Play,
-    GitBranch,
     Tag,
     Workflow,
     RotateCcw,
@@ -45,12 +41,11 @@
     Plus,
     Search,
     X,
-    ChevronDown,
   } from "@lucide/svelte";
   import { openExternal as openExternalUrl } from "../desktop/openExternal";
-  import PullRequestDetail from "./github/PullRequestDetail.svelte";
+  import PrRow from "./github/PrRow.svelte";
+  import PrPaginationBar from "./github/PrPaginationBar.svelte";
   import PullRequestCreate from "./github/PullRequestCreate.svelte";
-  import FreshnessBadge from "./FreshnessBadge.svelte";
   import FirebasePanel from "./FirebasePanel.svelte";
   import OutgoingCommitReview from "./OutgoingCommitReview.svelte";
   import PageBody from "./PageBody.svelte";
@@ -1277,93 +1272,33 @@
             {:else}
               <div class="space-y-2">
                 {#each visiblePrs as pr (pr.number)}
-                  <div class="gp-card p-3.5 transition-colors hover:border-accent/35">
-                  <div class="flex items-start justify-between gap-3">
-                    <div class="min-w-0">
-                      <div class="flex items-center gap-2 text-textPrimary font-medium flex-wrap">
-                        <GitPullRequest size={14} class="text-accent shrink-0" />
-                        <span class="truncate">#{pr.number} {pr.title}</span>
-                        <FreshnessBadge freshness={prHeadFreshness($freshnessStore.byRevision, pr)} />
-                        {#if pr.is_draft}
-                          <span class="gp-chip" data-tone="neutral">draft</span>
-                        {/if}
-                      </div>
-                      <div class="mt-1 text-meta text-textMuted font-mono">
-                        {pr.head_ref} → {pr.base_ref}
-                        <span class="{ciClass(pr.ci_status)} ml-2">CI {pr.ci_status}</span>
-                        <span class="ml-2" title="Open for {formatAge(openHours(pr, velocityNow))}">
-                          open {formatAge(openHours(pr, velocityNow))}
-                        </span>
-                        {#if hoursToFirstReview(pr) !== null}
-                          <span class="ml-2 text-ok" title="First review came {formatAge(hoursToFirstReview(pr))} after opening">
-                            reviewed +{formatAge(hoursToFirstReview(pr))}
-                          </span>
-                        {:else if !pr.is_draft}
-                          <span class="ml-2 text-warn" title="No review submitted yet">awaiting review</span>
-                        {/if}
-                      </div>
-                    </div>
-                    <div class="flex items-center gap-1 shrink-0">
-                      <button
-                        type="button"
-                        onclick={() => (expandedPr = expandedPr === pr.number ? null : pr.number)}
-                        class="gp-icon-btn hover:text-accent"
-                        aria-expanded={expandedPr === pr.number}
-                        title={expandedPr === pr.number ? "Hide details" : "Details, review and merge"}
-                        aria-label={`${expandedPr === pr.number ? "Hide" : "Show"} details for pull request #${pr.number}`}
-                      >
-                        {#if expandedPr === pr.number}<ChevronDown size={14} />{:else}<ChevronRight size={14} />{/if}
-                      </button>
-                      <button
-                        type="button"
-                        onclick={() => void openPrWorktree(pr.number)}
-                        disabled={prActionsLocked}
-                        class="gp-icon-btn hover:text-accent disabled:opacity-40 disabled:cursor-not-allowed"
-                        title={openingWorktree.has(pr.number) ? "Opening worktree…" : "Open in new worktree"}
-                        aria-label={openingWorktree.has(pr.number) ? `Opening pull request #${pr.number} in a worktree` : `Open pull request #${pr.number} in a new worktree`}
-                      >
-                        <FolderGit2 size={14} />
-                      </button>
-                      <button
-                        type="button"
-                        onclick={() => void checkoutPr(pr.number)}
-                        disabled={prActionsLocked}
-                        class="gp-icon-btn hover:text-accent disabled:opacity-40 disabled:cursor-not-allowed"
-                        title={checkingOut.has(pr.number) ? "Checking out…" : "Checkout in place"}
-                        aria-label={checkingOut.has(pr.number) ? `Checking out PR #${pr.number}` : `Checkout pull request #${pr.number} in place`}
-                      >
-                        <GitBranch size={14} />
-                      </button>
-                      <button
-                        type="button"
-                        onclick={() => openExternal(pr.url)}
-                        class="gp-icon-btn"
-                        title="Open on GitHub"
-                        aria-label={`Open PR #${pr.number} on GitHub`}
-                      >
-                        <ExternalLink size={14} />
-                      </button>
-                    </div>
-                  </div>
-                  {#if expandedPr === pr.number && $repoStore.currentPath}
-                    <PullRequestDetail
-                      repoPath={$repoStore.currentPath}
-                      number={pr.number}
-                      slug="{ctx.owner}/{ctx.repo}"
-                      locked={prActionsLocked}
-                      onChanged={(message) => void reloadThenNotice(message)}
-                      onCheckedOut={(message) => void checkedOutInPlace(message)}
-                      onWorktreeOpened={(message) => openedInWorktree(message)}
-                      onBusyChange={(busy) => (detailBusy = busy)}
-                    />
-                  {/if}
-                  </div>
+                  <PrRow
+                    {pr}
+                    repoPath={$repoStore.currentPath}
+                    slug="{ctx.owner}/{ctx.repo}"
+                    expanded={expandedPr === pr.number}
+                    locked={prActionsLocked}
+                    openingWorktree={openingWorktree.has(pr.number)}
+                    checkingOut={checkingOut.has(pr.number)}
+                    {velocityNow}
+                    freshness={prHeadFreshness($freshnessStore.byRevision, pr)}
+                    {ciClass}
+                    onToggleExpand={() => (expandedPr = expandedPr === pr.number ? null : pr.number)}
+                    onOpenWorktree={() => void openPrWorktree(pr.number)}
+                    onCheckout={() => void checkoutPr(pr.number)}
+                    onOpenExternal={() => openExternal(pr.url)}
+                    onChanged={(message) => void reloadThenNotice(message)}
+                    onCheckedOut={(message) => void checkedOutInPlace(message)}
+                    onWorktreeOpened={(message) => openedInWorktree(message)}
+                    onBusyChange={(busy) => (detailBusy = busy)}
+                  />
                 {/each}
               </div>
             {/if}
-            {#if ctx.prs_truncated}
-              <div class="mt-2 text-warn text-meta">Showing {ctx.pull_requests.length} pull requests; more open PRs exist. This is not complete coverage.</div>
-            {/if}
+            <PrPaginationBar
+              loadedCount={ctx.pull_requests.length}
+              truncated={Boolean(ctx.prs_truncated)}
+            />
           {/if}
         </section>
 

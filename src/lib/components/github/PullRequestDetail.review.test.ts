@@ -79,9 +79,23 @@ describe("PullRequestDetail & UnifiedPatchView inline review comments", () => {
     expect(maviRes.sent).toBe(true);
     expect(sendToMavi).toHaveBeenCalledTimes(1);
 
-    const prSource = readFileSync(new URL("./PullRequestDetail.svelte", import.meta.url), "utf8");
+    const prSource = readFileSync(new URL("./PullRequestFilesTab.svelte", import.meta.url), "utf8");
     expect(prSource).toContain('data-testid="pr-send-review-comments"');
     expect(prSource).toContain('data-testid="pr-send-review-comments-mavi"');
     expect(prSource).toContain("Send {prComments.length} review comment");
+  });
+});
+
+describe("PullRequestDetail declarative tab registry", () => {
+  it("resolves built-in overview and files tabs and merges extension tabs by order", async () => {
+    const { PR_DETAIL_TABS, resolvePrDetailTabs } = await import("./prDetailTabs");
+    expect(PR_DETAIL_TABS.map((t) => t.id)).toEqual(["overview", "files"]);
+
+    const customLoader = () => Promise.resolve({ default: UnifiedPatchView });
+    const merged = resolvePrDetailTabs([
+      { id: "checks", label: () => "Checks", loader: customLoader, order: 15 },
+      { id: "conversations", label: () => "Conversations", loader: customLoader, order: 25 },
+    ]);
+    expect(merged.map((t) => t.id)).toEqual(["overview", "checks", "files", "conversations"]);
   });
 });

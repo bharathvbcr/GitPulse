@@ -9,15 +9,115 @@ pub mod avatars;
 pub mod ci_watch_playbook;
 pub mod forge;
 pub mod outcome;
+pub mod pr_checks;
+pub mod pr_detail;
+pub mod pr_diff;
+pub mod pr_list;
+pub mod pr_threads;
 pub mod pr_worktree;
 /// Used by the crash report's commands, which only the app registers.
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 pub(crate) mod upstream;
 use outcome::RunOutcome;
+#[cfg(test)]
+use pr_checks::summarize_checks;
+#[cfg(test)]
+use pr_detail::parse_pr_view;
+pub use pr_detail::PR_BODY_DISPLAY_BYTES;
+pub use pr_diff::{parse_pr_diff, pr_diff_leading_args, MAX_PR_DIFF_BYTES};
+#[cfg(test)]
+use pr_list::{earliest_review, parse_pr_list, GhReview, PR_DISPLAY_LIMIT};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
 use std::time::{Duration, Instant};
+
+/// Shared backend seam for pull-request visibility capabilities.
+///
+/// Each PR visibility domain (listing, detail view, conversation threads,
+/// check runs, and unified diffs) delegates to its own submodule so feature
+/// branches can evolve independently without colliding in `github/mod.rs`.
+pub trait PrVisibilityProvider: Send + Sync {
+    /// Lists open pull requests for a discovered GitHub remote, returning the
+    /// bounded list alongside a truncation indicator.
+    fn list_pull_requests(
+        &self,
+        remote: &GitHubRepoRef,
+    ) -> Result<(Vec<PullRequestInfo>, bool), CommandError>;
+
+    /// Loads detailed metadata and description for one pull request.
+    fn view_pull_request(
+        &self,
+        repo_path: &str,
+        number: u64,
+    ) -> Result<PullRequestDetail, CommandError>;
+
+    /// Loads conversation and review threads for one pull request.
+    fn list_pull_request_threads(
+        &self,
+        repo_path: &str,
+        number: u64,
+    ) -> Result<pr_threads::PrThreadsView, CommandError>;
+
+    /// Loads check runs and status summaries for one pull request.
+    fn list_pull_request_checks(
+        &self,
+        repo_path: &str,
+        number: u64,
+    ) -> Result<pr_checks::PrChecksView, CommandError>;
+
+    /// Fetches the bounded unified diff for one pull request.
+    fn fetch_pull_request_diff(
+        &self,
+        repo_path: &str,
+        number: u64,
+    ) -> Result<PullRequestDiff, CommandError>;
+}
+
+/// Default [`PrVisibilityProvider`] backed by the `gh` CLI submodules.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GhCliPrVisibilityProvider;
+
+impl PrVisibilityProvider for GhCliPrVisibilityProvider {
+    fn list_pull_requests(
+        &self,
+        remote: &GitHubRepoRef,
+    ) -> Result<(Vec<PullRequestInfo>, bool), CommandError> {
+        pr_list::list_pull_requests(remote)
+    }
+
+    fn view_pull_request(
+        &self,
+        repo_path: &str,
+        number: u64,
+    ) -> Result<PullRequestDetail, CommandError> {
+        pr_detail::view_pull_request(repo_path, number)
+    }
+
+    fn list_pull_request_threads(
+        &self,
+        repo_path: &str,
+        number: u64,
+    ) -> Result<pr_threads::PrThreadsView, CommandError> {
+        pr_threads::fetch_pull_request_threads(repo_path, number)
+    }
+
+    fn list_pull_request_checks(
+        &self,
+        repo_path: &str,
+        number: u64,
+    ) -> Result<pr_checks::PrChecksView, CommandError> {
+        pr_checks::fetch_pull_request_checks(repo_path, number)
+    }
+
+    fn fetch_pull_request_diff(
+        &self,
+        repo_path: &str,
+        number: u64,
+    ) -> Result<PullRequestDiff, CommandError> {
+        pr_diff::fetch_pull_request_diff(repo_path, number)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitHubRepoRef {
@@ -719,143 +819,6 @@ pub fn discover_github_remote(repo_path: &str) -> Result<Option<GitHubRepoRef>, 
     Ok(pick_github_remote(&stdout))
 }
 
-#[derive(Debug, Deserialize)]
-struct GhPullRequest {
-    number: u64,
-    title: String,
-    state: String,
-    #[serde(rename = "headRefName")]
-    head_ref_name: String,
-    #[serde(rename = "baseRefName")]
-    base_ref_name: String,
-    url: String,
-    #[serde(rename = "isDraft", default)]
-    is_draft: bool,
-    #[serde(rename = "statusCheckRollup")]
-    status_check_rollup: Option<serde_json::Value>,
-    #[serde(rename = "isCrossRepository", default)]
-    is_cross_repository: bool,
-    #[serde(rename = "headRepositoryOwner", default)]
-    head_repository_owner: Option<GhOwner>,
-    #[serde(rename = "createdAt", default)]
-    created_at: Option<String>,
-    #[serde(rename = "updatedAt", default)]
-    updated_at: Option<String>,
-    #[serde(rename = "reviewDecision", default)]
-    review_decision: Option<String>,
-    #[serde(default)]
-    reviews: Option<Vec<GhReview>>,
-}
-
-#[derive(Debug, Deserialize)]
-struct GhOwner {
-    #[serde(default)]
-    login: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct GhReview {
-    #[serde(rename = "submittedAt", default)]
-    submitted_at: Option<String>,
-    #[serde(default)]
-    state: Option<String>,
-}
-
-/// Earliest submitted review timestamp, or empty when there is none.
-///
-/// RFC 3339 timestamps from one source sort correctly as strings, so this
-/// avoids pulling in date parsing for a comparison. PENDING reviews are
-/// excluded: they have not been submitted, and counting one as a review would
-/// report a PR as reviewed when nobody has looked at it.
-fn earliest_review(reviews: &Option<Vec<GhReview>>) -> String {
-    let Some(reviews) = reviews else {
-        return String::new();
-    };
-    reviews
-        .iter()
-        .filter(|review| {
-            !review
-                .state
-                .as_deref()
-                .is_some_and(|state| state.eq_ignore_ascii_case("PENDING"))
-        })
-        .filter_map(|review| review.submitted_at.as_deref())
-        .filter(|submitted| !submitted.is_empty())
-        .min()
-        .unwrap_or_default()
-        .to_string()
-}
-
-/// GitHub's check/conclusion vocabulary that means the pipeline is broken.
-/// `TIMED_OUT`, `ACTION_REQUIRED`, `STARTUP_FAILURE` and `STALE` contain no
-/// "FAIL" substring yet are genuine failures; rendering them green used to
-/// tell the user a timed-out pipeline was healthy.
-fn check_state_is_failure(state: &str) -> bool {
-    matches!(
-        state,
-        "FAILURE"
-            | "ERROR"
-            | "CANCELLED"
-            | "TIMED_OUT"
-            | "ACTION_REQUIRED"
-            | "STARTUP_FAILURE"
-            | "STALE"
-    )
-}
-
-/// States that mean work is still in flight.
-fn check_state_is_pending(state: &str) -> bool {
-    matches!(
-        state,
-        "PENDING" | "IN_PROGRESS" | "QUEUED" | "EXPECTED" | "WAITING"
-    )
-}
-
-fn summarize_checks(value: &Option<serde_json::Value>) -> String {
-    let Some(v) = value else {
-        return "unknown".into();
-    };
-    let checks = match v {
-        serde_json::Value::Array(items) => items.clone(),
-        other => vec![other.clone()],
-    };
-    if checks.is_empty() {
-        return "none".into();
-    }
-    let mut pending = false;
-    let mut failed = false;
-    let mut unknown = false;
-    for check in &checks {
-        let state = check
-            .get("state")
-            .or_else(|| check.get("conclusion"))
-            .or_else(|| check.get("status"))
-            .and_then(|s| s.as_str())
-            .unwrap_or("")
-            .to_ascii_uppercase();
-        if state.is_empty() {
-            // An entry with no readable state is a check we could not run
-            // our logic on — it must never count as a pass.
-            unknown = true;
-        } else if check_state_is_failure(&state) {
-            failed = true;
-        } else if check_state_is_pending(&state) {
-            pending = true;
-        }
-        // SUCCESS / NEUTRAL / SKIPPED / COMPLETED fall through as passing:
-        // a rollup of only those genuinely has nothing red or in flight.
-    }
-    if failed {
-        "failure".into()
-    } else if pending {
-        "pending".into()
-    } else if unknown {
-        "unknown".into()
-    } else {
-        "success".into()
-    }
-}
-
 fn gh_argv(remote: &GitHubRepoRef, leading: &[&str]) -> Vec<String> {
     let mut args: Vec<String> = leading.iter().map(|s| (*s).to_string()).collect();
     args.extend(gh_repo_flags(remote));
@@ -1125,35 +1088,6 @@ fn validate_outbox_idempotency_key(key: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Display cap for the open-PR list. One extra row is fetched so a capped
-/// result is flagged instead of silently looking complete.
-const PR_DISPLAY_LIMIT: usize = 50;
-
-fn list_pull_requests(
-    remote: &GitHubRepoRef,
-) -> Result<(Vec<PullRequestInfo>, bool), CommandError> {
-    let fetch_limit = (PR_DISPLAY_LIMIT + 1).to_string();
-    let stdout = run_gh(
-        remote,
-        &[
-            "pr",
-            "list",
-            "--state",
-            "open",
-            "--limit",
-            &fetch_limit,
-            "--json",
-            // Every name here is verified against `gh pr list --json` with no
-            // arguments, which prints the valid set. A field gh does not know
-            // fails the WHOLE listing, not just that column.
-            "number,title,state,headRefName,baseRefName,url,isDraft,statusCheckRollup,createdAt,updatedAt,reviewDecision,reviews,isCrossRepository,headRepositoryOwner",
-        ],
-        Duration::from_secs(45),
-        None,
-    )?;
-    parse_pr_list(&stdout, PR_DISPLAY_LIMIT).map_err(CommandError::from)
-}
-
 #[derive(Debug, Deserialize)]
 struct GhWorkflowRun {
     #[serde(rename = "databaseId")]
@@ -1203,39 +1137,6 @@ fn list_workflow_runs(
         None,
     )?;
     parse_workflow_runs(&stdout, RUN_DISPLAY_LIMIT).map_err(CommandError::from)
-}
-
-fn parse_pr_list(
-    stdout: &[u8],
-    display_limit: usize,
-) -> Result<(Vec<PullRequestInfo>, bool), String> {
-    let mut prs: Vec<GhPullRequest> = serde_json::from_slice(stdout)
-        .map_err(|e| format!("could not parse gh pull-request output: {e}"))?;
-    let truncated = prs.len() > display_limit;
-    prs.truncate(display_limit);
-    let prs = prs
-        .into_iter()
-        .map(|pr| PullRequestInfo {
-            number: pr.number,
-            title: sanitize_gh_title(&pr.title),
-            state: pr.state,
-            head_ref: pr.head_ref_name,
-            base_ref: pr.base_ref_name,
-            url: pr.url,
-            is_draft: pr.is_draft,
-            ci_status: summarize_checks(&pr.status_check_rollup),
-            first_review_at: earliest_review(&pr.reviews),
-            created_at: pr.created_at.unwrap_or_default(),
-            updated_at: pr.updated_at.unwrap_or_default(),
-            review_decision: pr.review_decision.unwrap_or_default(),
-            is_cross_repository: pr.is_cross_repository,
-            head_owner: pr
-                .head_repository_owner
-                .map(|o| o.login)
-                .unwrap_or_default(),
-        })
-        .collect();
-    Ok((prs, truncated))
 }
 
 fn parse_workflow_runs(
@@ -2825,114 +2726,10 @@ pub struct PullRequestDetail {
     pub ci_status: String,
 }
 
-/// How much of a pull request's description the detail view carries.
-pub const PR_BODY_DISPLAY_BYTES: usize = 16 * 1024;
-
-#[derive(Debug, Deserialize)]
-struct GhPullRequestDetail {
-    number: u64,
-    title: String,
-    state: String,
-    url: String,
-    #[serde(rename = "isDraft", default)]
-    is_draft: bool,
-    author: Option<GhAuthor>,
-    #[serde(rename = "headRefName", default)]
-    head_ref_name: String,
-    #[serde(rename = "baseRefName", default)]
-    base_ref_name: String,
-    #[serde(rename = "headRefOid", default)]
-    head_ref_oid: String,
-    #[serde(default)]
-    body: String,
-    #[serde(default)]
-    additions: u64,
-    #[serde(default)]
-    deletions: u64,
-    #[serde(rename = "changedFiles", default)]
-    changed_files: u64,
-    #[serde(default)]
-    mergeable: String,
-    #[serde(rename = "mergeStateStatus", default)]
-    merge_state_status: String,
-    #[serde(rename = "reviewDecision")]
-    review_decision: Option<String>,
-    #[serde(rename = "statusCheckRollup")]
-    status_check_rollup: Option<Value>,
-}
-
-/// The `gh pr view` arguments for one pull request. Every field name is from
-/// `gh pr view --json` with no value (gh 2.102.0), which prints the valid set;
-/// `scripts/gh-json-fields-contract.test.ts` pins both directions.
-fn pr_view_leading_args(number: &str) -> Vec<&str> {
-    vec![
-        "pr",
-        "view",
-        number,
-        "--json",
-        "number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,body,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup",
-    ]
-}
-
-fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
-    let pr: GhPullRequestDetail = serde_json::from_slice(stdout)
-        .map_err(|e| format!("could not parse gh pull-request detail: {e}"))?;
-    let clean_body = sanitize_gh_body(&pr.body);
-    let body_truncated = clean_body.len() > PR_BODY_DISPLAY_BYTES;
-    let body = if body_truncated {
-        let mut cut = PR_BODY_DISPLAY_BYTES;
-        while !clean_body.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        clean_body[..cut].to_string()
-    } else {
-        clean_body
-    };
-    Ok(PullRequestDetail {
-        number: pr.number,
-        title: sanitize_gh_title(&pr.title),
-        state: pr.state,
-        url: pr.url,
-        is_draft: pr.is_draft,
-        author: pr.author.map(|a| a.login).unwrap_or_default(),
-        head_ref: pr.head_ref_name,
-        base_ref: pr.base_ref_name,
-        head_oid: pr.head_ref_oid,
-        body,
-        body_truncated,
-        additions: pr.additions,
-        deletions: pr.deletions,
-        changed_files: pr.changed_files,
-        mergeable: pr.mergeable,
-        merge_state: pr.merge_state_status,
-        review_decision: pr.review_decision.unwrap_or_default(),
-        ci_status: summarize_checks(&pr.status_check_rollup),
-    })
-}
-
 /// Reads one pull request with `gh pr view`. Read-only, like the listings.
 pub fn view_pull_request(repo_path: &str, number: u64) -> Result<PullRequestDetail, CommandError> {
-    if number == 0 {
-        return Err("Invalid pull request number".into());
-    }
-    let repo = validate_repo(repo_path)?;
-    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
-        return Err(reason.into());
-    }
-    let remote = discover_github_remote(repo_path)?
-        .ok_or_else(|| "No GitHub remote configured".to_string())?;
-    let number = number.to_string();
-    let stdout = run_gh(
-        &remote,
-        &pr_view_leading_args(&number),
-        Duration::from_secs(45),
-        Some(&repo),
-    )?;
-    parse_pr_view(&stdout).map_err(CommandError::from)
+    GhCliPrVisibilityProvider.view_pull_request(repo_path, number)
 }
-
-/// Cap on inline pull request unified-diff payloads returned to the WebView.
-pub const MAX_PR_DIFF_BYTES: usize = 512 * 1024;
 
 /// Unified diff payload for one pull request (`gh pr diff`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2943,58 +2740,12 @@ pub struct PullRequestDiff {
     pub total_bytes: usize,
 }
 
-/// Pure argv builder for `gh pr diff <number> --color=never`.
-pub fn pr_diff_leading_args(number: &str) -> [&str; 4] {
-    ["pr", "diff", number, "--color=never"]
-}
-
-/// Parses and safely bounds raw `gh pr diff` output on a UTF-8 line boundary.
-pub fn parse_pr_diff(number: u64, raw: &str) -> PullRequestDiff {
-    let total_bytes = raw.len();
-    if total_bytes <= MAX_PR_DIFF_BYTES {
-        return PullRequestDiff {
-            number,
-            patch: raw.to_string(),
-            truncated: false,
-            total_bytes,
-        };
-    }
-    let mut end = MAX_PR_DIFF_BYTES;
-    while end > 0 && !raw.is_char_boundary(end) {
-        end -= 1;
-    }
-    let line_cut = raw[..end].rfind('\n').filter(|pos| *pos > 0).unwrap_or(end);
-    PullRequestDiff {
-        number,
-        patch: raw[..line_cut].to_string(),
-        truncated: true,
-        total_bytes,
-    }
-}
-
 /// Fetches the unified diff for one pull request via `gh pr diff`. Read-only.
 pub fn fetch_pull_request_diff(
     repo_path: &str,
     number: u64,
 ) -> Result<PullRequestDiff, CommandError> {
-    if number == 0 {
-        return Err("Invalid pull request number".into());
-    }
-    let repo = validate_repo(repo_path)?;
-    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
-        return Err(reason.into());
-    }
-    let remote = discover_github_remote(repo_path)?
-        .ok_or_else(|| "No GitHub remote configured".to_string())?;
-    let num_str = number.to_string();
-    let stdout = run_gh(
-        &remote,
-        &pr_diff_leading_args(&num_str),
-        Duration::from_secs(45),
-        Some(&repo),
-    )?;
-    let patch = String::from_utf8_lossy(&stdout);
-    Ok(parse_pr_diff(number, &patch))
+    GhCliPrVisibilityProvider.fetch_pull_request_diff(repo_path, number)
 }
 
 /// What a review says.
@@ -3260,7 +3011,7 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
             Ok((releases, truncated)) => (releases, truncated, None),
             Err(error) => (Vec::new(), false, Some(error)),
         });
-        let pr_handle = s.spawn(|| list_pull_requests(&remote));
+        let pr_handle = s.spawn(|| GhCliPrVisibilityProvider.list_pull_requests(&remote));
         let runs_handle = s.spawn(|| list_workflow_runs(&remote));
 
         (
@@ -6430,5 +6181,23 @@ mod non_ascii_tail_tests {
         assert_eq!(capped.total_bytes, huge.len());
         assert!(capped.patch.len() <= MAX_PR_DIFF_BYTES);
         assert!(capped.patch.ends_with('é'));
+    }
+
+    #[test]
+    fn pr_visibility_provider_validates_pr_number_for_threads_and_checks() {
+        let provider = GhCliPrVisibilityProvider;
+        assert!(provider.list_pull_request_threads("/repo", 0).is_err());
+        assert!(provider.list_pull_request_checks("/repo", 0).is_err());
+
+        let threads = provider.list_pull_request_threads("/repo", 42).unwrap();
+        assert_eq!(threads.number, 42);
+        assert!(threads.threads.is_empty());
+        assert!(!threads.truncated);
+
+        let checks = provider.list_pull_request_checks("/repo", 42).unwrap();
+        assert_eq!(checks.number, 42);
+        assert_eq!(checks.summary, "unknown");
+        assert!(checks.checks.is_empty());
+        assert!(!checks.truncated);
     }
 }

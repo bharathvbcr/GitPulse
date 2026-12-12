@@ -1,0 +1,36 @@
+name: PR Conflict Guard
+
+# Flags pull requests touching shared registration files when an active
+# consolidation label is present, keeping feature branches isolated to their
+# dedicated submodules and registries.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+# Fail closed: this workflow only reads repository contents and PR metadata.
+permissions:
+  contents: read
+
+jobs:
+  conflict-guard:
+    name: Shared Registration Conflict Guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Check Shared Registration Files
+        env:
+          PR_LABELS: ${{ toJSON(github.event.pull_request.labels) }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: node scripts/check-pr-conflict-guard.mjs
