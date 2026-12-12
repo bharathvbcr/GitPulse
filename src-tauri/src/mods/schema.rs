@@ -6,6 +6,16 @@ pub const MAX_MOD_MANIFEST_BYTES: usize = 256 * 1024;
 pub const MAX_PALETTE_COMMANDS: usize = 32;
 pub const MAX_SLOTS: usize = 24;
 
+/// Extension slots that have a real `SlotHost` mount in the UI.
+/// Manifests targeting any other slot (such as the removed `sidebar:footer`)
+/// are refused so a mod cannot ask for consent to a surface that never renders.
+pub const ALLOWED_SLOTS: &[&str] = &[
+    "statusbar:left",
+    "statusbar:center",
+    "statusbar:right",
+    "titlebar:right",
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub struct ModPaletteCommand {
@@ -211,6 +221,15 @@ pub fn validate_manifest_value(val: &Value) -> Result<ModManifest, Vec<String>> 
     if manifest.slots.len() > MAX_SLOTS {
         errors.push("Too many slot contributions".into());
     }
+    for contribution in &manifest.slots {
+        if !ALLOWED_SLOTS.contains(&contribution.slot.as_str()) {
+            errors.push(format!(
+                "Unsupported slot '{}' (expected one of: {})",
+                contribution.slot,
+                ALLOWED_SLOTS.join(", ")
+            ));
+        }
+    }
 
     if errors.is_empty() {
         Ok(manifest)
@@ -312,5 +331,61 @@ mod tests {
         let parsed = validate_manifest_value(&json).unwrap();
         assert_eq!(parsed.id, "nord-clean");
         assert_eq!(parsed.css_file.as_deref(), Some("theme.css"));
+    }
+
+    #[test]
+    fn rejects_sidebar_footer_and_unknown_slots() {
+        let json = serde_json::json!({
+            "schema": MOD_SCHEMA_ID,
+            "id": "bad-slots",
+            "name": "Bad Slots",
+            "version": "1.0.0",
+            "slots": [
+                {
+                    "id": "legacy",
+                    "slot": "sidebar:footer",
+                    "node": { "kind": "text", "text": "Legacy" }
+                },
+                {
+                    "id": "mystery",
+                    "slot": "unknown:slot",
+                    "node": { "kind": "text", "text": "Mystery" }
+                }
+            ]
+        });
+        let errs = validate_manifest_value(&json).unwrap_err();
+        let joined = errs.join("\n");
+        assert!(
+            joined.contains("Unsupported slot 'sidebar:footer'"),
+            "expected sidebar:footer error, got: {joined}"
+        );
+        assert!(
+            joined.contains("Unsupported slot 'unknown:slot'"),
+            "expected unknown:slot error, got: {joined}"
+        );
+    }
+
+    #[test]
+    fn accepts_all_allowed_slots() {
+        let slots: Vec<Value> = ALLOWED_SLOTS
+            .iter()
+            .enumerate()
+            .map(|(idx, slot)| {
+                serde_json::json!({
+                    "id": format!("slot-{idx}"),
+                    "slot": slot,
+                    "node": { "kind": "text", "text": "ok" }
+                })
+            })
+            .collect();
+        let json = serde_json::json!({
+            "schema": MOD_SCHEMA_ID,
+            "id": "good-slots",
+            "name": "Good Slots",
+            "version": "1.0.0",
+            "slots": slots
+        });
+        let parsed = validate_manifest_value(&json).unwrap();
+        assert_eq!(parsed.slots.len(), ALLOWED_SLOTS.len());
     }
 }

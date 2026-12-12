@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { relative, resolve, sep } from "node:path";
 import { describe, expect, it } from "vitest";
 import { svelteFiles } from "../stores/sourceScan";
+import { isSlotId, VALID_SLOTS } from "./slotRegistry";
 
 const ROOT = resolve(import.meta.dirname, "../../..");
 
@@ -198,5 +199,55 @@ describe("the protected rule resets every inheritable property a mod may set", (
     expect(missing).toEqual([]);
     expect(rule).not.toMatch(/:\s*initial\b/);
     expect(rule).toMatch(/background-color: rgb\(var\(--c-surface\)\)/);
+  });
+});
+
+describe("extension slots match mounted SlotHost instances and Rust schema allowlist", () => {
+  /** Collects every slot name mounted via `loadSlotHost` across Svelte sources. */
+  function findMountedSlots(): Set<string> {
+    const mounted = new Set<string>();
+    for (const file of svelteFiles(resolve(ROOT, "src"))) {
+      const source = readFileSync(file, "utf8");
+      if (!source.includes("loadSlotHost")) continue;
+
+      // Direct mounts: <LazyMount load={loadSlotHost} ... props={{ slot: "..." }} />
+      for (const match of source.matchAll(
+        /<LazyMount\b[^>]*load=\{loadSlotHost\}[^>]*props=\{\{\s*slot:\s*"([^"]+)"\s*\}\}/gs,
+      )) {
+        mounted.add(match[1]);
+      }
+
+      // Snippet-wrapped mounts: {#snippet name(slot...)} ... load={loadSlotHost} ... {/snippet}
+      // invoked via {@render name("...")}
+      for (const snippet of source.matchAll(
+        /\{#snippet\s+(\w+)\s*\([^)]*\)\}([\s\S]*?)\{\/snippet\}/g,
+      )) {
+        const [, snippetName, snippetBody] = snippet;
+        if (!snippetBody.includes("loadSlotHost")) continue;
+        const renderRe = new RegExp(`\\{@render\\s+${snippetName}\\(\\s*"([^"]+)"\\s*\\)\\}`, "g");
+        for (const call of source.matchAll(renderRe)) {
+          mounted.add(call[1]);
+        }
+      }
+    }
+    return mounted;
+  }
+
+  it("mounts a loadSlotHost for every slot in VALID_SLOTS and excludes sidebar:footer", () => {
+    const mounted = findMountedSlots();
+    expect(mounted.size).toBeGreaterThan(0);
+    for (const slot of VALID_SLOTS) {
+      expect(mounted.has(slot), `VALID_SLOTS entry "${slot}" has no loadSlotHost mount`).toBe(true);
+    }
+    expect(isSlotId("sidebar:footer")).toBe(false);
+    expect(VALID_SLOTS.has("sidebar:footer")).toBe(false);
+  });
+
+  it("keeps Rust ALLOWED_SLOTS in sync with TypeScript VALID_SLOTS", () => {
+    const schema = read("src-tauri/src/mods/schema.rs");
+    const block = schema.match(/pub const ALLOWED_SLOTS:\s*&\[&str\]\s*=\s*&\[([\s\S]*?)\];/);
+    expect(block, "ALLOWED_SLOTS constant not found in schema.rs").not.toBeNull();
+    const rustSlots = [...block![1].matchAll(/"([^"]+)"/g)].map((m) => m[1]).sort();
+    expect(rustSlots).toEqual([...VALID_SLOTS].sort());
   });
 });

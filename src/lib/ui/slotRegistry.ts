@@ -4,8 +4,7 @@ export type UIExtensionSlotId =
   | "statusbar:left"
   | "statusbar:center"
   | "statusbar:right"
-  | "titlebar:right"
-  | "sidebar:footer";
+  | "titlebar:right";
 
 export type SlotTone = "neutral" | "accent" | "ok" | "warn" | "danger";
 
@@ -33,12 +32,17 @@ export interface SlotContribution {
   readonly node: SlotContributionNode;
 }
 
-const VALID_SLOTS: ReadonlySet<string> = new Set([
+/**
+ * Mounted extension slots that mods may target. Every entry here must have a
+ * corresponding `loadSlotHost` mount point in the UI and appear in Rust's
+ * `ALLOWED_SLOTS` allowlist so manifests cannot ask for consent to unmounted
+ * surfaces.
+ */
+export const VALID_SLOTS: ReadonlySet<string> = new Set<UIExtensionSlotId>([
   "statusbar:left",
   "statusbar:center",
   "statusbar:right",
   "titlebar:right",
-  "sidebar:footer",
 ]);
 
 export function isSlotId(value: unknown): value is UIExtensionSlotId {
