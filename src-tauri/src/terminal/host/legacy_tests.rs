@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// The protocol the app under test pretends to speak.
-const PRETEND: u32 = 6;
+const PRETEND: u32 = proto::PROTOCOL;
 /// A deadline short enough for a test to wait out and long enough not to flake.
 const SHORT: Duration = Duration::from_millis(400);
 
@@ -131,11 +131,15 @@ fn listing(id: &str) -> Value {
     .unwrap()
 }
 
-/// A host that is well behaved: hello, a two-session list, kills and
-/// transcripts answered.
-fn well_behaved() -> Handler {
-    Arc::new(|stream, header| match header["op"].as_str().unwrap() {
-        "hello" => reply(stream, header, hello_ok()),
+/// A host that is well behaved for `protocol`: hello, a two-session list, kills
+/// and transcripts answered.
+fn well_behaved_for(protocol: u32) -> Handler {
+    Arc::new(move |stream, header| match header["op"].as_str().unwrap() {
+        "hello" => reply(
+            stream,
+            header,
+            json!({"protocol": protocol, "build": "9.9.9", "pid": 4242, "sessions": 2}),
+        ),
         "list" => reply(
             stream,
             header,
@@ -309,7 +313,14 @@ fn a_protocol_without_a_dialect_is_reported_and_never_connected_to() {
     assert_eq!(scan.hosts[0].protocol, 3);
     assert_eq!(scan.hosts[0].status, LegacyStatus::NoCompat);
     assert_eq!(fake.accepts.load(Ordering::Acquire), 0);
-    assert!(!has_compat(PRETEND) && !has_compat(3) && has_compat(4) && has_compat(5));
+    assert!(
+        !has_compat(PRETEND)
+            && !has_compat(3)
+            && has_compat(4)
+            && has_compat(5)
+            && has_compat(6)
+            && has_compat(7)
+    );
 }
 
 #[test]
@@ -656,4 +667,42 @@ fn discover_with_legacy_scans_legacy_dir_alongside_primary() {
         fake_legacy.dir().join(super::super::socket_name(4))
     );
     assert!(matches!(scan.hosts[0].status, LegacyStatus::Listed { .. }));
+}
+
+fn well_behaved() -> Handler {
+    well_behaved_for(4)
+}
+
+#[test]
+fn protocol_eight_app_discovers_lists_reads_stops_and_retires_protocols_4_5_6_7() {
+    for legacy_proto in [4u32, 5, 6, 7] {
+        let fake = Fake::on(legacy_proto, well_behaved_for(legacy_proto));
+        let scan = discover(fake.dir(), proto::PROTOCOL);
+        assert_eq!(
+            scan.hosts.len(),
+            1,
+            "protocol {legacy_proto}: {:?}",
+            scan.hosts
+        );
+        assert_eq!(scan.hosts[0].protocol, legacy_proto);
+        assert!(
+            matches!(scan.hosts[0].status, LegacyStatus::Listed { .. }),
+            "protocol {legacy_proto}: {:?}",
+            scan.hosts[0].status
+        );
+
+        let mut host = LegacyHost::connect(fake.dir(), legacy_proto).unwrap();
+        assert_eq!(host.info().protocol, legacy_proto);
+        let listed = host.list().unwrap();
+        assert!(
+            !listed.is_empty(),
+            "protocol {legacy_proto} should list sessions"
+        );
+        let transcript = host.transcript_tail(&listed[0].id, 4096, false).unwrap();
+        assert!(matches!(
+            transcript,
+            crate::terminal::TranscriptRead::Found(_)
+        ));
+        host.kill(&listed[0].id).unwrap();
+    }
 }

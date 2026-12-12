@@ -25,7 +25,12 @@ use std::io::{self, Read, Write};
 /// so its sessions cannot say "waiting on you": it is another protocol's host.
 /// 6 added `SpawnRequest.isolation` (`Option<IsolationSpawnSpec>`) for runtime
 /// isolation postures (`Native` / `Contained` / `Container`).
-pub const PROTOCOL: u32 = 6;
+/// 7 reserved for intermediate single-socket writer-queue builds.
+/// 8 splits control and data onto two Unix sockets per app connection
+/// (`Request::OpenData` / `Request::AttachData`), adds monotonic per-session
+/// `seq` numbers to data frames (`Output`, `End`, `Loss`), and returns
+/// `AttachReply { spawned, barrier_seq }` for `Attach` / `AttachTracked`.
+pub const PROTOCOL: u32 = 8;
 
 /// Longest JSON header accepted. A spawn request (argv and environment are
 /// bounded at 128 KiB each by `validate_pty_options`) is the largest a caller
@@ -54,6 +59,15 @@ pub enum Request {
     /// Frozen. A host with no sessions exits; one with sessions stays and
     /// says how many. Answered with [`Retired`].
     Retire,
+    /// Protocol 8: asks the host to issue a single-use connection token so
+    /// this app can bind a paired data socket for streaming output frames.
+    /// Answered with [`OpenDataReply`].
+    OpenData,
+    /// Protocol 8: sent as the first frame on the data socket to bind it to
+    /// the active app connection that received `token` from [`Request::OpenData`].
+    AttachData {
+        token: String,
+    },
     Spawn {
         request: SpawnRequest,
     },
@@ -179,16 +193,24 @@ pub enum HostFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
-    /// The payload is output for `session`'s current view.
+    /// The payload is output for `session`'s current view. Travels on the data
+    /// socket with a monotonic per-session `seq`.
     Output {
         session: String,
+        #[serde(default)]
+        seq: u64,
     },
-    /// `session` will send nothing more; its exit follows.
+    /// `session` will send nothing more; its exit follows. Travels on the data
+    /// socket with a monotonic per-session `seq`.
     End {
         session: String,
+        #[serde(default)]
+        seq: u64,
     },
     Loss {
         loss: TerminalLossPayload,
+        #[serde(default)]
+        seq: u64,
     },
     Notice {
         notice: WireNotice,
@@ -198,6 +220,8 @@ pub enum HostFrame {
     },
     Exit {
         ended: WireEnded,
+        #[serde(default)]
+        barrier_seq: u64,
     },
 }
 
@@ -215,6 +239,24 @@ pub struct Hello {
 pub struct Retired {
     pub retired: bool,
     pub sessions: usize,
+}
+
+/// Answer to [`Request::OpenData`]: single-use token binding the app's data
+/// socket to its active control connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenDataReply {
+    pub token: String,
+}
+
+/// Answer to [`Request::Attach`] (and `Some(...)` for [`Request::AttachTracked`]):
+/// the attached session and the target session's data-socket sequence barrier
+/// covering every replay frame enqueued before this control reply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttachReply {
+    pub spawned: TerminalSpawned,
+    pub barrier_seq: u64,
 }
 
 /// A notice as it crosses the socket: `alerts::Notice` with its two closed
@@ -520,7 +562,7 @@ mod tests {
     /// named for the protocol.
     #[test]
     fn the_transcript_request_has_a_pinned_shape_and_lives_on_protocol_three() {
-        assert_eq!(PROTOCOL, 6);
+        assert_eq!(PROTOCOL, 8);
         assert_ne!(
             crate::terminal::host::socket_name(PROTOCOL),
             crate::terminal::host::socket_name(3)
@@ -798,5 +840,74 @@ mod tests {
         .unwrap();
         let back_iso: Envelope = serde_json::from_str(&wire_iso).unwrap();
         assert_eq!(back_iso.request, Request::Spawn { request: req_iso });
+    }
+
+    #[test]
+    fn protocol_eight_split_socket_and_barrier_frames_round_trip() {
+        assert_eq!(PROTOCOL, 8);
+        let open = Envelope {
+            id: 1,
+            request: Request::OpenData,
+        };
+        let open_back: Envelope =
+            serde_json::from_str(&serde_json::to_string(&open).unwrap()).unwrap();
+        assert_eq!(open_back.request, Request::OpenData);
+
+        let attach_data = Envelope {
+            id: 2,
+            request: Request::AttachData {
+                token: "0123456789abcdef".into(),
+            },
+        };
+        let attach_data_back: Envelope =
+            serde_json::from_str(&serde_json::to_string(&attach_data).unwrap()).unwrap();
+        assert_eq!(
+            attach_data_back.request,
+            Request::AttachData {
+                token: "0123456789abcdef".into()
+            }
+        );
+
+        let token_reply = OpenDataReply {
+            token: "deadbeef".into(),
+        };
+        let token_back: OpenDataReply =
+            serde_json::from_str(&serde_json::to_string(&token_reply).unwrap()).unwrap();
+        assert_eq!(token_back, token_reply);
+
+        let attach_reply = AttachReply {
+            spawned: TerminalSpawned {
+                id: "term-8-1".into(),
+                shell: "sh".into(),
+                cwd: "/tmp".into(),
+                isolation: None,
+            },
+            barrier_seq: 42,
+        };
+        let attach_back: AttachReply =
+            serde_json::from_str(&serde_json::to_string(&attach_reply).unwrap()).unwrap();
+        assert_eq!(attach_back, attach_reply);
+
+        for frame in [
+            HostFrame::Output {
+                session: "term-8-1".into(),
+                seq: 7,
+            },
+            HostFrame::End {
+                session: "term-8-1".into(),
+                seq: 8,
+            },
+            HostFrame::Loss {
+                loss: TerminalLossPayload {
+                    id: "term-8-1".into(),
+                    message: "output dropped".into(),
+                },
+                seq: 9,
+            },
+        ] {
+            let wire = serde_json::to_string(&frame).unwrap();
+            let back: HostFrame = serde_json::from_str(&wire).unwrap();
+            assert_eq!(back, frame);
+        }
     }
 }

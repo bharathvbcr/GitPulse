@@ -68,6 +68,10 @@ fn temporary_outage_past_old_2s_window_reconnects_and_revouches() {
                                     "pid": std::process::id(),
                                     "sessions": 1
                                 }),
+                                Request::OpenData => serde_json::json!({
+                                    "token": "fake-reconnect-token"
+                                }),
+                                Request::AttachData { .. } => serde_json::Value::Null,
                                 Request::List => serde_json::json!([{
                                     "id": "term-wake",
                                     "shell": "sh",
