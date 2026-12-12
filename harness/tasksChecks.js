@@ -2452,10 +2452,15 @@ if (params.has("check")) {
     // is off the board, and the Done column holds only what is not archived.
     check("archived work is not drawn in the Done column",
       tasks.filter(task => task.archived && !deleted.has(task.id)).every(task => !card(task.id)));
+    check("the archive toggle starts collapsed with no dangling aria-controls",
+      archiveToggle().getAttribute("aria-expanded") === "false" && !archiveToggle().hasAttribute("aria-controls"));
     archiveToggle().click(); await settle(200);
     await wait(() => archiveRows().length > 0);
     check("the archive opens on the archived tasks for this scope",
-      Boolean(archive()) && archiveRows().length === 30);
+      Boolean(archive()) && archiveRows().length === 30
+      && archiveToggle().getAttribute("aria-expanded") === "true"
+      && archiveToggle().getAttribute("aria-controls") === "task-archive-dock"
+      && Boolean(root.querySelector("#task-archive-dock")));
     check("the archive lists the most recently completed first, stamped with it",
       archiveRows()[0].getAttribute("data-card-id") === [...tasks].filter(task => task.archived && !deleted.has(task.id)).sort((a, b) => (b.completed_at ?? 0) - (a.completed_at ?? 0))[0].id
       && archiveRows()[0].querySelector('[data-testid="task-archive-stamp"]')?.textContent.startsWith("Completed"));
@@ -2633,7 +2638,25 @@ if (params.has("check")) {
 
     archiveToggle().click(); await settle();
     check("the archive closes and leaves the board as it was",
-      !archive() && root.querySelectorAll("[data-task-column]").length === 5);
+      !archive() && root.querySelectorAll("[data-task-column]").length === 5
+      && archiveToggle().getAttribute("aria-expanded") === "false"
+      && !archiveToggle().hasAttribute("aria-controls"));
+
+    {
+      const searchHelpToggle = () => [...root.querySelectorAll("header button")].find(el => el.getAttribute("aria-label") === "Search syntax");
+      check("Search syntax starts collapsed with no dangling aria-controls",
+        Boolean(searchHelpToggle()) && searchHelpToggle().getAttribute("aria-expanded") === "false"
+        && !searchHelpToggle().hasAttribute("aria-controls") && !root.querySelector("#task-search-help"));
+      searchHelpToggle().click(); await settle();
+      check("Search syntax exposes aria-expanded and aria-controls while its help panel is mounted",
+        searchHelpToggle().getAttribute("aria-expanded") === "true"
+        && searchHelpToggle().getAttribute("aria-controls") === "task-search-help"
+        && Boolean(root.querySelector("#task-search-help")));
+      searchHelpToggle().click(); await settle();
+      check("closing Search syntax clears aria-controls and collapses aria-expanded",
+        searchHelpToggle().getAttribute("aria-expanded") === "false"
+        && !searchHelpToggle().hasAttribute("aria-controls") && !root.querySelector("#task-search-help"));
+    }
 
     // ---- Archiving a task -------------------------------------------------
     // The report this block exists for: a panel called Archive, a Restore
@@ -4518,6 +4541,7 @@ if (params.has("check")) {
         toggle().click(); await wait(() => idle() && row());
         check("pressing it asks once and shows the change, its reason, and that nothing is written yet",
           organizeCalls.length === 1 && !("repository_id" in organizeCalls[0])
+          && toggle().getAttribute("aria-expanded") === "true" && toggle().getAttribute("aria-controls") === "task-organize"
           && row().dataset.taskId === "task-3" && row().dataset.rule === "severity_critical"
           && row().textContent.includes("critical severity") && row().textContent.includes(fromLabel) && row().textContent.includes("Urgent")
           && panel().textContent.includes("Nothing on the board changes until you accept a row"));

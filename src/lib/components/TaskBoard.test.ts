@@ -92,9 +92,39 @@ describe("TaskBoard source contracts", () => {
     for (const panelId of ["task-search-help", "task-archive-dock", "task-suggest", "task-organize"]) {
       expect(source, `static aria-controls="${panelId}" dangles while closed`).not.toContain(`aria-controls="${panelId}"`);
     }
-    expect(source).toContain('aria-expanded={initialized && showSearchHelp} aria-controls={initialized && showSearchHelp ? "task-search-help" : undefined}');
-    expect(source).toContain('aria-expanded={showArchive} aria-controls={showArchive ? "task-archive-dock" : undefined}');
-    expect(source).toContain('aria-expanded={initialized && showSuggest} aria-controls={initialized && showSuggest ? "task-suggest" : undefined}');
-    expect(source).toContain('aria-expanded={initialized && showOrganize} aria-controls={initialized && showOrganize ? "task-organize" : undefined}');
+    const buttonTags = source.match(/<button\b[^>]*>/g) ?? [];
+    const expectations: Array<{ label: string; marker: string; expanded: string; controls: string }> = [
+      {
+        label: "Search syntax",
+        marker: 'aria-label="Search syntax"',
+        expanded: "aria-expanded={initialized && showSearchHelp}",
+        controls: 'aria-controls={initialized && showSearchHelp ? "task-search-help" : undefined}',
+      },
+      {
+        label: "Archive",
+        marker: 'aria-label="Archive"',
+        expanded: "aria-expanded={showArchive}",
+        controls: 'aria-controls={showArchive ? "task-archive-dock" : undefined}',
+      },
+      {
+        label: "Suggest next",
+        marker: 'data-testid="task-suggest-toggle"',
+        expanded: "aria-expanded={initialized && showSuggest}",
+        controls: 'aria-controls={initialized && showSuggest ? "task-suggest" : undefined}',
+      },
+      {
+        label: "Organize",
+        marker: 'data-testid="task-organize-toggle"',
+        expanded: "aria-expanded={initialized && showOrganize}",
+        controls: 'aria-controls={initialized && showOrganize ? "task-organize" : undefined}',
+      },
+    ];
+    for (const { label, marker, expanded, controls } of expectations) {
+      const tag = buttonTags.find((candidate) => candidate.includes(marker));
+      expect(tag, `missing ${label} button`).toBeDefined();
+      expect(tag, `${label} button should expose aria-expanded`).toContain(expanded);
+      expect(tag, `${label} button should bind aria-controls conditionally`).toContain(controls);
+      expect(tag, `${label} button should not use aria-pressed`).not.toContain("aria-pressed");
+    }
   });
 });
