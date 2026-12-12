@@ -12,7 +12,11 @@ import {
   type ApprovalNotificationResponse,
   type ApprovalNotificationsModule,
 } from "../src/notifications/approvalPresentation";
-import { NOTIFICATION_CATEGORIES } from "../plugins/with-nse";
+import {
+  ACTION_DENY_AND_INTERRUPT_ID,
+  ACTION_DENY_ID,
+  NOTIFICATION_CATEGORIES,
+} from "../plugins/with-nse";
 
 type Handler = Parameters<NonNullable<ApprovalNotificationsModule["setNotificationHandler"]>>[0];
 
@@ -44,12 +48,12 @@ const settled = async (p: Promise<unknown>): Promise<boolean> => {
   return done;
 };
 
-describe("approval notification presentation in Expo Push wake mode", () => {
-  it("registers zero lock-screen quick actions and holds a foreground alert until settled", async () => {
+describe("approval notification presentation waits for the Deny categories", () => {
+  it("registers only Deny and Deny & Stop, and holds a foreground alert until they are registered", async () => {
     const n = fakeNotifications();
     const registered = registerApprovalNotificationPresentation(n.module, NOTIFICATION_CATEGORIES);
 
-    expect(n.registrations.map((r) => r.actions)).toEqual([[]]);
+    expect(n.registrations.map((r) => r.actions)).toEqual([[ACTION_DENY_ID, ACTION_DENY_AND_INTERRUPT_ID]]);
     const handler = n.handler();
     expect(handler).not.toBeNull();
 
@@ -106,6 +110,8 @@ describe("Expo Push token registration and refresh", () => {
     let currentExpoToken = "ExponentPushToken[initial-token-123]";
     let requestedPermissions = false;
 
+    const getTokenCalls: Array<unknown> = [];
+
     const notifications: ApprovalNotificationsModule = {
       getPermissionsAsync: async () => ({ status: "undetermined" }),
       requestPermissionsAsync: async () => {
@@ -113,7 +119,7 @@ describe("Expo Push token registration and refresh", () => {
         return { status: "granted" };
       },
       getExpoPushTokenAsync: async (opts) => {
-        expect(opts).toEqual({ projectId: "eas-proj-1" });
+        getTokenCalls.push(opts);
         return { data: currentExpoToken };
       },
       addPushTokenListener: (cb) => {
@@ -156,10 +162,18 @@ describe("Expo Push token registration and refresh", () => {
     await new Promise((r) => setTimeout(r, 10));
     expect(uploads).toHaveLength(1);
 
-    // Native device token rotation triggers re-fetch of Expo push token and upload
+    // Native device token rotation passes devicePushToken explicitly so Expo does not
+    // re-invoke getDevicePushTokenAsync() inside the listener.
     currentExpoToken = "ExponentPushToken[rotated-token-456]";
     tokenListener!({ data: "deadbeef-apns-token", type: "ios" });
     await new Promise((r) => setTimeout(r, 10));
+    expect(getTokenCalls).toEqual([
+      { projectId: "eas-proj-1" },
+      {
+        projectId: "eas-proj-1",
+        devicePushToken: { type: "ios", data: "deadbeef-apns-token" },
+      },
+    ]);
     expect(uploads).toHaveLength(2);
     expect(uploads[1]).toEqual({
       method: "PUT",
@@ -173,6 +187,89 @@ describe("Expo Push token registration and refresh", () => {
 
     reg.cleanup();
     expect(listenerRemoved).toBe(true);
+  });
+
+  it("retries transient push-token upload failures with bounded backoff, deduplicates after success, and cancels on cleanup", async () => {
+    const scheduled: Array<{ id: number; fn: () => void; ms: number; cleared: boolean }> = [];
+    let nextTimerId = 1;
+    let attempts = 0;
+    let shouldFail = true;
+
+    const notifications: ApprovalNotificationsModule = {
+      getPermissionsAsync: async () => ({ status: "granted" }),
+      getExpoPushTokenAsync: async () => ({ data: "ExponentPushToken[retry-token-1]" }),
+    };
+
+    const reg = registerExpoPushToken({
+      notifications,
+      fetchJson: async () => {
+        attempts += 1;
+        if (shouldFail) {
+          throw new Error("relay temporarily unavailable");
+        }
+        return { ok: true };
+      },
+      platform: "ios",
+      maxUploadRetries: 3,
+      baseRetryDelayMs: 1_000,
+      scheduleTimer: (fn, ms) => {
+        const entry = { id: nextTimerId++, fn, ms, cleared: false };
+        scheduled.push(entry);
+        return entry.id as unknown as ReturnType<typeof setTimeout>;
+      },
+      clearTimer: (id) => {
+        const entry = scheduled.find((e) => e.id === (id as unknown as number));
+        if (entry) entry.cleared = true;
+      },
+    });
+
+    // Initial attempt fails and schedules backoff retry #1 (1000ms)
+    expect(await reg.ready).toBeNull();
+    expect(attempts).toBe(1);
+    expect(scheduled.map((s) => s.ms)).toEqual([1_000]);
+
+    // Retry #1 also fails and schedules backoff retry #2 (2000ms)
+    scheduled[0]!.fn();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(attempts).toBe(2);
+    expect(scheduled.map((s) => s.ms)).toEqual([1_000, 2_000]);
+
+    // Retry #2 succeeds; no further retries scheduled and retryPendingUpload deduplicates
+    shouldFail = false;
+    scheduled[1]!.fn();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(attempts).toBe(3);
+    expect(scheduled).toHaveLength(2);
+    expect(await reg.retryPendingUpload()).toBe("ExponentPushToken[retry-token-1]");
+    expect(attempts).toBe(3);
+
+    reg.cleanup();
+
+    // Verify cleanup cancels any pending retry timer
+    const scheduled2: Array<{ id: number; fn: () => void; ms: number; cleared: boolean }> = [];
+    const reg2 = registerExpoPushToken({
+      notifications,
+      fetchJson: async () => {
+        throw new Error("offline");
+      },
+      platform: "android",
+      maxUploadRetries: 2,
+      baseRetryDelayMs: 500,
+      scheduleTimer: (fn, ms) => {
+        const entry = { id: nextTimerId++, fn, ms, cleared: false };
+        scheduled2.push(entry);
+        return entry.id as unknown as ReturnType<typeof setTimeout>;
+      },
+      clearTimer: (id) => {
+        const entry = scheduled2.find((e) => e.id === (id as unknown as number));
+        if (entry) entry.cleared = true;
+      },
+    });
+    await reg2.ready;
+    expect(scheduled2).toHaveLength(1);
+    expect(scheduled2[0]!.cleared).toBe(false);
+    reg2.cleanup();
+    expect(scheduled2[0]!.cleared).toBe(true);
   });
 
   it("does not fetch or upload a token when notification permission is denied", async () => {

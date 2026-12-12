@@ -47,7 +47,7 @@ export interface ControlPlaneState {
 }
 
 export interface EncryptedTunnelSocket {
-  sendEncryptedEvent(payload: Record<string, unknown>): void;
+  sendEncryptedEvent(payload: Record<string, unknown>): Promise<boolean | void> | unknown;
   close(code?: number, reason?: string): void;
   onopen: (() => void) | null;
   onmessage: ((event: { data: string }) => void) | null;
@@ -144,6 +144,7 @@ export class ControlPlaneClient {
 
   private tunnel: EncryptedTunnelSocket | null = null;
   private pendingDecisions: SignedApprovalDecision[] = [];
+  private flushingDecisions = false;
   private listeners = new Set<(state: ControlPlaneState) => void>();
   private ptyOutputListeners = new Set<(sessionKey: string, chunkB64: string) => void>();
   private reconnectAttempt = 0;
@@ -263,20 +264,18 @@ export class ControlPlaneClient {
   /**
    * Sends a hardware-signed P-256 `approval_decide` event over the tunnel.
    * Enforces Opus P0-4 before serialization (rejects `updatedInput`/`updatedPermissions`).
-   * Queues the signed decision if the tunnel is null or reconnecting so no user decision is dropped.
+   * Retains the signed decision in `pendingDecisions` until actual socket transmission
+   * succeeds, so decisions submitted while disconnected, reconnecting, or during a mid-flight
+   * socket drop are automatically retried on the next reconnect.
    */
   submitApprovalDecision(signedDecision: SignedApprovalDecision): void {
     assertValidSignedApprovalDecision(signedDecision);
-    if (!this.tunnel || this.state.connectionState !== "connected") {
-      if (!this.pendingDecisions.some((d) => d.nonce === signedDecision.nonce)) {
-        this.pendingDecisions.push(signedDecision);
-      }
-      return;
+    if (!this.pendingDecisions.some((d) => d.nonce === signedDecision.nonce)) {
+      this.pendingDecisions.push(signedDecision);
     }
-    this.sendControlFrame({
-      type: "approval_decide",
-      decision: signedDecision,
-    });
+    if (this.tunnel && this.state.connectionState === "connected") {
+      void this.flushPendingDecisions();
+    }
   }
 
   async previewSteering(req: SteeringPreviewReq): Promise<SteeringPreviewResp> {
@@ -625,17 +624,60 @@ export class ControlPlaneClient {
     });
   }
 
-  private flushPendingDecisions(): void {
-    while (
+  private async flushPendingDecisions(): Promise<void> {
+    if (this.flushingDecisions) {
+      return;
+    }
+    this.flushingDecisions = true;
+    let failedSocket: EncryptedTunnelSocket | null = null;
+    try {
+      while (
+        this.pendingDecisions.length > 0 &&
+        this.tunnel &&
+        this.state.connectionState === "connected"
+      ) {
+        const decision = this.pendingDecisions[0]!;
+        const socket = this.tunnel;
+        try {
+          const result = socket.sendEncryptedEvent({
+            type: "approval_decide",
+            decision,
+          });
+          let sent = true;
+          if (result && typeof (result as Promise<unknown>).then === "function") {
+            const resolved = await (result as Promise<unknown>);
+            if (resolved === false) {
+              sent = false;
+            }
+          } else if (result === false) {
+            sent = false;
+          }
+          if (!sent) {
+            failedSocket = socket;
+            break;
+          }
+          if (this.pendingDecisions[0]?.nonce === decision.nonce) {
+            this.pendingDecisions.shift();
+          } else {
+            this.pendingDecisions = this.pendingDecisions.filter((d) => d.nonce !== decision.nonce);
+          }
+        } catch {
+          // Transmission failed (e.g., socket closed during encryption). Keep the decision
+          // queued in `pendingDecisions` so the next reconnect retries it.
+          failedSocket = socket;
+          break;
+        }
+      }
+    } finally {
+      this.flushingDecisions = false;
+    }
+    if (
       this.pendingDecisions.length > 0 &&
       this.tunnel &&
+      this.tunnel !== failedSocket &&
       this.state.connectionState === "connected"
     ) {
-      const decision = this.pendingDecisions.shift()!;
-      this.sendControlFrame({
-        type: "approval_decide",
-        decision,
-      });
+      void this.flushPendingDecisions();
     }
   }
 
@@ -643,7 +685,12 @@ export class ControlPlaneClient {
     if (!this.tunnel) {
       return;
     }
-    this.tunnel.sendEncryptedEvent(payload);
+    const result = this.tunnel.sendEncryptedEvent(payload);
+    if (result && typeof (result as Promise<void>).catch === "function") {
+      void (result as Promise<void>).catch(() => {
+        // Non-decision control frames (e.g., snapshot_resync_req) are re-issued on reconnect.
+      });
+    }
   }
 
   private scheduleReconnect(): void {

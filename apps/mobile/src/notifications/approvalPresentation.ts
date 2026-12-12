@@ -44,7 +44,10 @@ export interface ApprovalNotificationsModule {
   ) => void;
   getPermissionsAsync?: () => Promise<{ status: string }>;
   requestPermissionsAsync?: () => Promise<{ status: string }>;
-  getExpoPushTokenAsync?: (options?: { projectId?: string }) => Promise<{ data: string }>;
+  getExpoPushTokenAsync?: (options?: {
+    projectId?: string;
+    devicePushToken?: { type: string; data: string };
+  }) => Promise<{ data: string }>;
   addPushTokenListener?: (
     cb: (token: { data: string; type?: string }) => void,
   ) => { remove: () => void };
@@ -216,26 +219,85 @@ function isExpoPushToken(value: string): boolean {
   return /^(ExponentPushToken|ExpoPushToken)\[.+\]$/.test(value.trim());
 }
 
+export const DEFAULT_PUSH_TOKEN_MAX_RETRIES = 5;
+export const DEFAULT_PUSH_TOKEN_BASE_RETRY_DELAY_MS = 2_000;
+const MAX_PUSH_TOKEN_RETRY_DELAY_MS = 60_000;
+
 /**
  * Requests notification permissions, fetches the Expo push token, uploads it to the relay
- * via signed `fetchJson` (`PUT /v1/devices/me/push-token`), and listens to
- * `addPushTokenListener` so refreshed tokens are automatically re-uploaded.
+ * via signed `fetchJson` (`PUT /v1/devices/me/push-token`), retries transient upload failures
+ * with bounded exponential backoff, and listens to `addPushTokenListener` so refreshed tokens
+ * are automatically re-uploaded without re-triggering native token reads.
  */
 export function registerExpoPushToken(params: {
   notifications: ApprovalNotificationsModule;
   fetchJson: RelayPushTokenUploader;
   platform: string;
   projectId?: string;
-}): { ready: Promise<string | null>; cleanup: () => void } {
-  const { notifications, fetchJson, platform, projectId } = params;
+  maxUploadRetries?: number;
+  baseRetryDelayMs?: number;
+  scheduleTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  clearTimer?: (id: ReturnType<typeof setTimeout>) => void;
+}): {
+  ready: Promise<string | null>;
+  retryPendingUpload: () => Promise<string | null>;
+  cleanup: () => void;
+} {
+  const {
+    notifications,
+    fetchJson,
+    platform,
+    projectId,
+    maxUploadRetries = DEFAULT_PUSH_TOKEN_MAX_RETRIES,
+    baseRetryDelayMs = DEFAULT_PUSH_TOKEN_BASE_RETRY_DELAY_MS,
+    scheduleTimer = (fn, ms) => setTimeout(fn, ms),
+    clearTimer = (id) => clearTimeout(id),
+  } = params;
   let active = true;
   let lastUploadedToken: string | null = null;
+  let pendingToken: string | null = null;
+  let retryAttempt = 0;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
 
-  const uploadToken = async (rawToken: string | undefined): Promise<string | null> => {
+  const clearRetryTimer = (): void => {
+    if (retryTimer !== null) {
+      clearTimer(retryTimer);
+      retryTimer = null;
+    }
+  };
+
+  const scheduleRetry = (): void => {
+    if (!active || retryAttempt >= maxUploadRetries) return;
+    clearRetryTimer();
+    const delayMs = Math.min(
+      MAX_PUSH_TOKEN_RETRY_DELAY_MS,
+      baseRetryDelayMs * 2 ** retryAttempt,
+    );
+    retryAttempt += 1;
+    retryTimer = scheduleTimer(() => {
+      retryTimer = null;
+      if (!active || !pendingToken || pendingToken === lastUploadedToken) return;
+      void uploadToken(pendingToken, true);
+    }, delayMs);
+  };
+
+  const uploadToken = async (
+    rawToken: string | undefined,
+    isRetry = false,
+  ): Promise<string | null> => {
     if (!active) return null;
     const token = rawToken?.trim() ?? "";
     if (!token || token === lastUploadedToken) {
+      if (token && token === lastUploadedToken) {
+        pendingToken = null;
+        retryAttempt = 0;
+        clearRetryTimer();
+      }
       return token || null;
+    }
+    if (!isRetry && token !== pendingToken) {
+      retryAttempt = 0;
+      clearRetryTimer();
     }
     try {
       await fetchJson("PUT", PUSH_TOKEN_RELAY_PATH, {
@@ -245,18 +307,39 @@ export function registerExpoPushToken(params: {
       });
       if (active) {
         lastUploadedToken = token;
+        if (pendingToken === token) {
+          pendingToken = null;
+        }
+        retryAttempt = 0;
+        clearRetryTimer();
       }
       return token;
     } catch {
+      if (active) {
+        pendingToken = token;
+        scheduleRetry();
+      }
       return null;
     }
   };
 
-  const fetchAndUploadExpoToken = async (): Promise<string | null> => {
+  const fetchAndUploadExpoToken = async (
+    devicePushToken?: { type: string; data: string },
+  ): Promise<string | null> => {
     if (!active || !notifications.getExpoPushTokenAsync) return null;
     try {
+      const options: {
+        projectId?: string;
+        devicePushToken?: { type: string; data: string };
+      } = {};
+      if (projectId) {
+        options.projectId = projectId;
+      }
+      if (devicePushToken?.data) {
+        options.devicePushToken = devicePushToken;
+      }
       const tokenRes = await notifications.getExpoPushTokenAsync(
-        projectId ? { projectId } : undefined,
+        Object.keys(options).length > 0 ? options : undefined,
       );
       return await uploadToken(tokenRes?.data);
     } catch {
@@ -267,11 +350,17 @@ export function registerExpoPushToken(params: {
   const subscription = notifications.addPushTokenListener?.((event) => {
     if (!active) return;
     const candidate = event?.data?.trim() ?? "";
+    if (!candidate) return;
     if (isExpoPushToken(candidate)) {
       void uploadToken(candidate);
     } else {
-      // Native APNs/FCM token rotated; re-fetch the corresponding Expo push token.
-      void fetchAndUploadExpoToken();
+      // Native APNs/FCM token rotated; pass it explicitly as `devicePushToken` so
+      // `getExpoPushTokenAsync` does not call `getDevicePushTokenAsync()` again
+      // (which Expo warns can re-trigger this listener in an infinite loop).
+      void fetchAndUploadExpoToken({
+        type: event?.type?.trim() || platform,
+        data: candidate,
+      });
     }
   });
 
@@ -293,8 +382,18 @@ export function registerExpoPushToken(params: {
 
   return {
     ready,
+    retryPendingUpload: async (): Promise<string | null> => {
+      if (!active || !pendingToken || pendingToken === lastUploadedToken) {
+        return lastUploadedToken;
+      }
+      retryAttempt = 0;
+      clearRetryTimer();
+      return uploadToken(pendingToken, false);
+    },
     cleanup: () => {
       active = false;
+      pendingToken = null;
+      clearRetryTimer();
       subscription?.remove();
     },
   };

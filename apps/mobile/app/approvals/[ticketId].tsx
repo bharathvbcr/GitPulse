@@ -18,13 +18,37 @@ import { colors, radii, spacing } from "@/theme/tokens";
 export default function ApprovalTicketScreen() {
   const { ticketId } = useLocalSearchParams<{ ticketId: string }>();
   const router = useRouter();
-  const { state, launchNativeApprovalSheet } = useControlPlane();
+  const { state, pairedHost, launchNativeApprovalSheet, resyncNow } = useControlPlane();
   const [outcome, setOutcome] = useState<NativeApprovalSheetOutcome | null>(null);
   const [busy, setBusy] = useState(false);
 
   const ticket = state.openTickets.find((t) => t.ticket_id === ticketId);
 
-  if (!ticket && (!state.hasReceivedSnapshot || state.resyncing) && state.connectionState !== "revoked") {
+  if (!ticket && !pairedHost?.remoteCertJson) {
+    return (
+      <View style={styles.emptyWrap}>
+        <Text style={styles.emptyTitle}>Desktop Host Not Paired</Text>
+        <Text style={styles.emptyBody}>
+          Pair this mobile device with your desktop host to load approval request{" "}
+          {ticketId ?? "details"} over the encrypted tunnel.
+        </Text>
+        <Pressable style={styles.primaryActionBtn} onPress={() => router.push("/pair")}>
+          <Text style={styles.btnText}>Pair Desktop Host</Text>
+        </Pressable>
+        <Pressable style={styles.backBtn} onPress={() => router.back()}>
+          <Text style={styles.btnText}>Return to Inbox</Text>
+        </Pressable>
+      </View>
+    );
+  }
+
+  const isActivelySyncing =
+    (!state.hasReceivedSnapshot || state.resyncing) &&
+    (state.connectionState === "connecting" ||
+      state.connectionState === "handshaking" ||
+      state.connectionState === "connected");
+
+  if (!ticket && isActivelySyncing) {
     return (
       <View style={styles.emptyWrap}>
         <ActivityIndicator size="large" color={colors.accent} style={styles.spinner} />
@@ -33,6 +57,27 @@ export default function ApprovalTicketScreen() {
           Connecting to your desktop host over the encrypted tunnel to load ticket{" "}
           {ticketId ?? "details"}.
         </Text>
+        <Pressable style={styles.backBtn} onPress={() => router.back()}>
+          <Text style={styles.btnText}>Return to Inbox</Text>
+        </Pressable>
+      </View>
+    );
+  }
+
+  if (!ticket && !state.hasReceivedSnapshot && state.connectionState === "disconnected") {
+    return (
+      <View style={styles.emptyWrap}>
+        <Text style={styles.emptyTitle}>Host Connection Unavailable</Text>
+        <Text style={styles.emptyBody}>
+          Unable to reach your paired desktop host to sync ticket {ticketId ?? "details"}. Check
+          your connection or review the request directly on desktop.
+        </Text>
+        <Pressable style={styles.primaryActionBtn} onPress={() => resyncNow()}>
+          <Text style={styles.btnText}>Retry Sync</Text>
+        </Pressable>
+        <Pressable style={styles.backBtn} onPress={() => router.back()}>
+          <Text style={styles.btnText}>Return to Inbox</Text>
+        </Pressable>
       </View>
     );
   }
@@ -143,6 +188,13 @@ const styles = StyleSheet.create({
   spinner: { marginBottom: spacing.md },
   emptyTitle: { color: colors.text, fontSize: 18, fontWeight: "800", marginBottom: spacing.sm },
   emptyBody: { color: colors.textMuted, fontSize: 14, lineHeight: 20, marginBottom: spacing.lg },
+  primaryActionBtn: {
+    backgroundColor: colors.accent,
+    paddingVertical: spacing.md,
+    borderRadius: radii.md,
+    alignItems: "center",
+    marginBottom: spacing.sm,
+  },
   backBtn: {
     backgroundColor: colors.surfaceElevated,
     paddingVertical: spacing.md,

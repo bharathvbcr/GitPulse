@@ -341,7 +341,18 @@ export function createNoiseRelayTransport(
       let tunnelReady = false;
       let flushing = false;
       let outSeq = 0;
-      const pendingOutbound: string[] = [];
+      interface PendingOutboundFrame {
+        plaintext: string;
+        resolve: (sent: boolean) => void;
+      }
+      const pendingOutbound: PendingOutboundFrame[] = [];
+
+      const failPendingOutbound = () => {
+        while (pendingOutbound.length > 0) {
+          const entry = pendingOutbound.shift()!;
+          entry.resolve(false);
+        }
+      };
 
       const failClosedClose = (code: number, reason: string, err?: unknown) => {
         if (err !== undefined) {
@@ -352,6 +363,7 @@ export function createNoiseRelayTransport(
         const activeTunnel = tunnelSessionId;
         tunnelSessionId = null;
         tunnelReady = false;
+        failPendingOutbound();
         if (activeTunnel) {
           void crypto.tunnelClose(activeTunnel).catch(() => {});
         }
@@ -364,13 +376,25 @@ export function createNoiseRelayTransport(
         if (flushing || !rawWs || closed || !tunnelSessionId || !tunnelReady) return;
         const pairedHost = options.getPairedHost();
         if (!pairedHost) {
+          failPendingOutbound();
           throw new Error("SECURITY VIOLATION: Cannot flush outbound frames without paired host.");
         }
         flushing = true;
         try {
           while (pendingOutbound.length > 0 && rawWs && !closed && tunnelSessionId && tunnelReady) {
-            const plaintext = pendingOutbound.shift()!;
-            const ct = await crypto.tunnelEncrypt(tunnelSessionId, utf8ToBase64(plaintext));
+            const entry = pendingOutbound.shift()!;
+            const activeSession: string = tunnelSessionId;
+            let ct: string;
+            try {
+              ct = await crypto.tunnelEncrypt(activeSession, utf8ToBase64(entry.plaintext));
+            } catch (err) {
+              entry.resolve(false);
+              throw err;
+            }
+            if (closed || !rawWs || !tunnelReady || tunnelSessionId !== activeSession) {
+              entry.resolve(false);
+              break;
+            }
             outSeq += 1;
             const frame: OuterFrame = {
               v: 1,
@@ -380,10 +404,16 @@ export function createNoiseRelayTransport(
               from_device: options.getDeviceId(),
               to_devices: [pairedHost.hostId],
               ttl_sec: 120,
-              class: classifyOutboundFrame(plaintext),
+              class: classifyOutboundFrame(entry.plaintext),
               ciphertext_b64: ct,
             };
-            rawWs.send(JSON.stringify(frame));
+            try {
+              rawWs.send(JSON.stringify(frame));
+            } catch (err) {
+              entry.resolve(false);
+              throw err;
+            }
+            entry.resolve(true);
           }
         } finally {
           flushing = false;
@@ -616,6 +646,7 @@ export function createNoiseRelayTransport(
           const activeTunnel = tunnelSessionId;
           tunnelSessionId = null;
           tunnelReady = false;
+          failPendingOutbound();
           if (activeTunnel) {
             void crypto.tunnelClose(activeTunnel).catch(() => {});
           }
@@ -633,18 +664,26 @@ export function createNoiseRelayTransport(
       });
 
       return {
-        sendEncryptedEvent(payload: Record<string, unknown>) {
-          if (closed) return;
-          pendingOutbound.push(JSON.stringify(payload));
-          if (rawWs && tunnelReady && tunnelSessionId) {
-            void flushOutbound().catch((err) => errorHandler?.(err));
+        sendEncryptedEvent(payload: Record<string, unknown>): Promise<boolean> {
+          if (closed) {
+            return Promise.resolve(false);
           }
+          return new Promise<boolean>((resolve) => {
+            pendingOutbound.push({
+              plaintext: JSON.stringify(payload),
+              resolve,
+            });
+            if (rawWs && tunnelReady && tunnelSessionId) {
+              void flushOutbound().catch((err) => errorHandler?.(err));
+            }
+          });
         },
         close(code?: number, reason?: string) {
           closed = true;
           const activeTunnel = tunnelSessionId;
           tunnelSessionId = null;
           tunnelReady = false;
+          failPendingOutbound();
           if (activeTunnel) {
             void crypto.tunnelClose(activeTunnel).catch(() => {});
           }

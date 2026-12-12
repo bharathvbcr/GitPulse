@@ -400,6 +400,79 @@ describe("ControlPlaneClient state machine", () => {
     expect(client.getState().connectionState).toBe("revoked");
     expect(sent).toHaveLength(0);
   });
+
+  it("retains queued approval decisions when async sendEncryptedEvent fails mid-flight and retries on reconnect", async () => {
+    const timers: Array<{ fn: () => void; ms: number }> = [];
+    const sent: Array<Record<string, unknown>> = [];
+    let attempt = 0;
+    let activeSocket: EncryptedTunnelSocket | null = null;
+    let resolveFirstDecision!: (sent: boolean) => void;
+
+    const client = new ControlPlaneClient({
+      relayWsBaseUrl: "wss://relay.gitpulse.dev/v1/tunnel/ws",
+      deviceId: "ios-device-1",
+      transport: {
+        protocol: "noise_ik_gptf_v1",
+        connectEncrypted: () => {
+          attempt += 1;
+          const currentAttempt = attempt;
+          const socket: EncryptedTunnelSocket = {
+            sendEncryptedEvent: (payload) => {
+              if (currentAttempt === 1 && payload.type === "approval_decide") {
+                return new Promise<boolean>((resolve) => {
+                  resolveFirstDecision = resolve;
+                });
+              }
+              sent.push(payload);
+              return Promise.resolve(true);
+            },
+            close: () => {},
+            onopen: null,
+            onmessage: null,
+            onclose: null,
+            onerror: null,
+          };
+          activeSocket = socket;
+          return socket;
+        },
+      },
+      random: () => 0.5,
+      scheduleTimer: (fn, ms) => {
+        timers.push({ fn, ms });
+        return timers.length as unknown as ReturnType<typeof setTimeout>;
+      },
+      clearTimer: () => {},
+    });
+
+    const decision = {
+      host_id: "host-1",
+      ticket_id: "tkt-inflight-1",
+      input_sha256: "b".repeat(64),
+      decision: "deny" as const,
+      nonce: "nonce-inflight-1",
+      issued_at: 1_700_000_000,
+      expires_at: 1_700_001_800,
+      device_id: "ios-device-1",
+      sig_p256_der_b64: "MEUCIQDinflight==",
+    };
+
+    client.submitApprovalDecision(decision);
+    client.connect();
+    activeSocket!.onopen?.();
+
+    // Socket closes while approval_decide is still encrypting/pending in transport
+    resolveFirstDecision(false);
+    activeSocket!.onclose?.({ code: 1006, reason: "dropped_mid_encrypt" });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(sent.filter((m) => m.type === "approval_decide")).toHaveLength(0);
+
+    // Reconnect succeeds -> retained decision is retried and transmitted
+    expect(timers).toHaveLength(1);
+    timers[0]!.fn();
+    activeSocket!.onopen?.();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(sent).toContainEqual({ type: "approval_decide", decision });
+  });
 });
 
 describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcement", () => {

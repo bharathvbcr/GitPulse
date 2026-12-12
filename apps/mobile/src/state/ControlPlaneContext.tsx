@@ -38,6 +38,7 @@ import {
 export interface ControlPlaneContextValue {
   readonly state: ControlPlaneState;
   readonly deviceKeys: DevicePublicKeys | null;
+  readonly pairedHost: PairedRelayHost | null;
   readonly client: ControlPlaneClient;
   readonly launchNativeApprovalSheet: (
     ticket: ApprovalTicket,
@@ -80,6 +81,7 @@ export function ControlPlaneProvider({
   const deviceIdRef = useRef("mobile-pending");
   const pairedHostRef = useRef<PairedRelayHost | null>(pairedHost);
   const hostEpochRef = useRef(0);
+  const retryPushTokenRef = useRef<(() => Promise<string | null>) | null>(null);
 
   pairedHostRef.current = pairedHost;
 
@@ -134,9 +136,28 @@ export function ControlPlaneProvider({
     };
   }, []);
 
-  // Register notification presentation (Opus M1: zero Approve actions; lock-screen quick actions
-  // disabled in Expo Push wake mode), route default taps to `/approvals/[ticketId]`, and recover
-  // cold-start taps via `getLastNotificationResponseAsync`.
+  // Own the Noise IK tunnel lifecycle: connect once hardware device keys and a paired host
+  // certificate are both ready, and disconnect cleanly on unmount or when dependencies change.
+  useEffect(() => {
+    if (!deviceKeys || !pairedHost?.remoteCertJson) {
+      return;
+    }
+    client.connect();
+    return () => {
+      client.disconnect();
+    };
+  }, [client, deviceKeys, pairedHost]);
+
+  // Retry any transiently failed Expo push-token upload when tunnel connectivity is restored.
+  useEffect(() => {
+    if (state.connectionState === "connected") {
+      void retryPushTokenRef.current?.();
+    }
+  }, [state.connectionState]);
+
+  // Register notification presentation (Opus M1: Deny / Deny & Stop ONLY — NEVER Approve),
+  // route default taps to `/approvals/[ticketId]`, and recover cold-start taps via
+  // `getLastNotificationResponseAsync`.
   useEffect(() => {
     assertNoLockScreenApproveActions(NOTIFICATION_CATEGORIES);
     let subRemove: (() => void) | undefined;
@@ -200,12 +221,14 @@ export function ControlPlaneProvider({
         platform: Platform.OS,
         projectId,
       });
+      retryPushTokenRef.current = registration.retryPendingUpload;
       cleanup = registration.cleanup;
     } catch {
       // expo-notifications unavailable outside native mobile runtime
     }
 
     return () => {
+      retryPushTokenRef.current = null;
       cleanup?.();
     };
   }, [deviceKeys, relayTransport]);
@@ -214,6 +237,7 @@ export function ControlPlaneProvider({
     () => ({
       state,
       deviceKeys,
+      pairedHost,
       client,
       async launchNativeApprovalSheet(ticket: ApprovalTicket): Promise<NativeApprovalSheetOutcome> {
         const outcome = await WaylodeCrypto.presentApprovalSheet({
@@ -270,9 +294,19 @@ export function ControlPlaneProvider({
         client.sendPtyInput(sessionKey, dataB64, biometricAttestedAtMs),
       revokeDevice: (deviceId) => client.revokeDevice(deviceId),
       dismissBanner: (bannerId) => client.dismissBanner(bannerId),
-      resyncNow: () => client.requestInboxSnapshot(),
+      resyncNow: () => {
+        if (
+          client.getState().connectionState === "disconnected" &&
+          deviceKeys &&
+          pairedHost?.remoteCertJson
+        ) {
+          client.connect();
+        } else {
+          client.requestInboxSnapshot();
+        }
+      },
     }),
-    [state, deviceKeys, client],
+    [state, deviceKeys, pairedHost, client],
   );
 
   return <ControlPlaneContext.Provider value={value}>{children}</ControlPlaneContext.Provider>;
