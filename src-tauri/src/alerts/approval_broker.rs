@@ -389,6 +389,7 @@ impl TrustedApprovalKeyStore {
             policy,
             now_sec,
         )
+        .map(|verified| verified.decision)
         .map_err(|e| map_protocol_error(e, &decision.device_id))
     }
     /// Test-only helper to seed an already-expired revocation list directly so

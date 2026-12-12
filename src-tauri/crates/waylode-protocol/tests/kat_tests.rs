@@ -9,17 +9,18 @@ use base64::Engine;
 use p256::ecdsa::SigningKey as P256SigningKey;
 use serde_json::{json, Value};
 use waylode_protocol::canonical::{
-    approval_signing_bytes, canonical_json_from_str, canonical_json_string,
-    canonical_tool_input_bytes, hex_decode, hex_encode, input_sha256_hex, steering_signing_bytes,
-    steering_text_sha256_hex,
+    approval_signing_bytes, approval_signing_bytes_v2, canonical_json_from_str,
+    canonical_json_string, canonical_tool_input_bytes, hex_decode, hex_encode, input_sha256_hex,
+    steering_signing_bytes, steering_text_sha256_hex,
 };
 use waylode_protocol::crypto::{
     ed25519_public_from_secret, issue_device_certificate, issue_revocation_list, open_preview,
     relay_signing_message, revocation_signing_bytes, seal_preview_with_ephemeral,
-    sign_approval_decision_software, sign_relay_request, sign_steering_confirm_software,
-    verify_approval_decision, verify_device_certificate, verify_relay_request,
-    verify_revocation_list, verify_steering_confirm, x25519_public_from_secret,
-    EpochHandshakeReplayGuard, NoiseHandshake, RevocationPolicy, REPLAY_WINDOW_SIZE,
+    sign_approval_decision_software, sign_approval_decision_software_with_step_up,
+    sign_relay_request, sign_steering_confirm_software, verify_approval_decision,
+    verify_device_certificate, verify_relay_request, verify_revocation_list,
+    verify_steering_confirm, x25519_public_from_secret, EpochHandshakeReplayGuard, NoiseHandshake,
+    RevocationPolicy, VerifiedApprovalDecision, REPLAY_WINDOW_SIZE,
 };
 use waylode_protocol::uniffi_api;
 use waylode_protocol::wire::{
@@ -286,7 +287,13 @@ fn kat_p256_approval_verify_mandatory_revocation_and_tamper_rejection() {
         NOW,
     )
     .expect("valid approval");
-    assert_eq!(verdict, ApprovalDecisionKind::AllowOnce);
+    assert_eq!(
+        verdict,
+        VerifiedApprovalDecision {
+            decision: ApprovalDecisionKind::AllowOnce,
+            step_up_confirmed: false,
+        }
+    );
 
     // UniFFI requires revocations_json as non-optional &str; empty/invalid fails closed.
     let decision_json = serde_json::to_string(&decision).unwrap();
@@ -335,7 +342,10 @@ fn kat_p256_approval_verify_mandatory_revocation_and_tamper_rejection() {
             NOW,
         )
         .unwrap(),
-        ApprovalDecisionKind::AllowOnce
+        VerifiedApprovalDecision {
+            decision: ApprovalDecisionKind::AllowOnce,
+            step_up_confirmed: false,
+        }
     );
     assert_eq!(
         verify_approval_decision(
@@ -445,6 +455,130 @@ fn kat_p256_approval_verify_mandatory_revocation_and_tamper_rejection() {
             "tkt_1001",
             &input_hash,
             RevocationPolicy::NeverIssued { min_version: 0 },
+            NOW,
+        ),
+        Err(ProtocolError::BadSignature(_))
+    ));
+
+    // Tamper 6: injecting step_up_confirmed=true onto a v1 decision -> BadSignature.
+    let mut injected_step_up = decision.clone();
+    injected_step_up.step_up_confirmed = Some(true);
+    assert!(matches!(
+        verify_approval_decision(
+            &injected_step_up,
+            &mobile_cert,
+            &identity_pub,
+            "dev_host_01",
+            "tkt_1001",
+            &input_hash,
+            RevocationPolicy::Enforced {
+                list: &rev_list,
+                min_version: 1,
+            },
+            NOW,
+        ),
+        Err(ProtocolError::BadSignature(_))
+    ));
+
+    // v2 step-up signed decision binds step_up_confirmed under gitpulse-approval/v2\n.
+    let signing_bytes_v2 = approval_signing_bytes_v2(
+        "dev_host_01",
+        "tkt_1001",
+        &input_hash,
+        ApprovalDecisionKind::AllowOnce,
+        "nonce_v2",
+        NOW - 5,
+        NOW + 120,
+        true,
+    )
+    .expect("v2 signing bytes");
+    assert!(signing_bytes_v2.starts_with(b"gitpulse-approval/v2\n{"));
+    assert!(String::from_utf8(signing_bytes_v2)
+        .unwrap()
+        .contains("\"step_up_confirmed\":true"));
+
+    let v2_confirmed = sign_approval_decision_software_with_step_up(
+        &MOBILE_P256_SECRET,
+        "dev_mobile_01",
+        "dev_host_01",
+        "tkt_1001",
+        &input_hash,
+        ApprovalDecisionKind::AllowOnce,
+        "nonce_v2",
+        NOW - 5,
+        NOW + 120,
+        true,
+    )
+    .expect("signed v2 confirmed");
+    assert_eq!(
+        verify_approval_decision(
+            &v2_confirmed,
+            &mobile_cert,
+            &identity_pub,
+            "dev_host_01",
+            "tkt_1001",
+            &input_hash,
+            RevocationPolicy::Enforced {
+                list: &rev_list,
+                min_version: 1,
+            },
+            NOW,
+        )
+        .expect("v2 confirmed verifies"),
+        VerifiedApprovalDecision {
+            decision: ApprovalDecisionKind::AllowOnce,
+            step_up_confirmed: true,
+        }
+    );
+
+    // Tamper 7: flipping step_up_confirmed=false -> true without re-signing -> BadSignature.
+    let v2_unconfirmed = sign_approval_decision_software_with_step_up(
+        &MOBILE_P256_SECRET,
+        "dev_mobile_01",
+        "dev_host_01",
+        "tkt_1001",
+        &input_hash,
+        ApprovalDecisionKind::AllowOnce,
+        "nonce_v2_false",
+        NOW - 5,
+        NOW + 120,
+        false,
+    )
+    .expect("signed v2 unconfirmed");
+    let mut flipped = v2_unconfirmed.clone();
+    flipped.step_up_confirmed = Some(true);
+    assert!(matches!(
+        verify_approval_decision(
+            &flipped,
+            &mobile_cert,
+            &identity_pub,
+            "dev_host_01",
+            "tkt_1001",
+            &input_hash,
+            RevocationPolicy::Enforced {
+                list: &rev_list,
+                min_version: 1,
+            },
+            NOW,
+        ),
+        Err(ProtocolError::BadSignature(_))
+    ));
+
+    // Tamper 8: stripping step_up_confirmed (downgrade v2 -> v1) -> BadSignature.
+    let mut stripped = v2_unconfirmed;
+    stripped.step_up_confirmed = None;
+    assert!(matches!(
+        verify_approval_decision(
+            &stripped,
+            &mobile_cert,
+            &identity_pub,
+            "dev_host_01",
+            "tkt_1001",
+            &input_hash,
+            RevocationPolicy::Enforced {
+                list: &rev_list,
+                min_version: 1,
+            },
             NOW,
         ),
         Err(ProtocolError::BadSignature(_))

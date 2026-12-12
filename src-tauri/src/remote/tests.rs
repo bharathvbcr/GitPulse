@@ -56,8 +56,9 @@ use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::Message;
 use waylode_protocol::canonical::{hex_decode, steering_text_sha256_hex};
 use waylode_protocol::crypto::{
-    ed25519_public_from_secret, sign_approval_decision_software, sign_steering_confirm_software,
-    verify_relay_request, x25519_public_from_secret, RevocationPolicy,
+    ed25519_public_from_secret, sign_approval_decision_software,
+    sign_approval_decision_software_with_step_up, sign_steering_confirm_software,
+    verify_relay_request, x25519_public_from_secret, RevocationPolicy, VerifiedApprovalDecision,
 };
 use waylode_protocol::wire::MAX_CERT_TTL_SECS;
 use waylode_protocol::ProtocolError;
@@ -1285,7 +1286,7 @@ fn manvi_tickets_enforce_single_use_hash_binding_hard_deny_and_enterprise_policy
     );
 
     let make_decision = |cache_requested: bool, step_up: bool, nonce: &str| {
-        let signed = sign_approval_decision_software(
+        let signed = sign_approval_decision_software_with_step_up(
             &mob_p256_secret,
             "mob-iphone-1",
             "host-1",
@@ -1295,12 +1296,12 @@ fn manvi_tickets_enforce_single_use_hash_binding_hard_deny_and_enterprise_policy
             nonce,
             now,
             now + 60,
+            step_up,
         )
         .unwrap();
         ManviMobileDecision {
             signed,
             cache_requested,
-            step_up_confirmed: step_up,
         }
     };
 
@@ -1389,6 +1390,170 @@ fn manvi_tickets_enforce_single_use_hash_binding_hard_deny_and_enterprise_policy
     assert!(audit.iter().any(|e| e.event == "grant_issued"));
     assert!(audit.iter().any(|e| e.event == "grant_redeemed"));
     assert!(audit.iter().any(|e| e.outcome == "cached_grant_forbidden"));
+}
+
+#[test]
+fn manvi_tickets_reject_unsigned_or_tampered_step_up_and_newline_hash_collisions() {
+    let now = now_secs();
+    let (_, _, mob_p256_secret, _, mob_cert, rev_cache) =
+        build_verified_mobile_fixture(now, vec![]);
+
+    let step_up_bridge = ManviTicketBridge::new("host-1", RemoteApprovalPolicy::StepUp);
+    let ticket = step_up_bridge
+        .open_ticket(
+            "/repo",
+            "task-verify-1",
+            "scope.unplanned",
+            "src/extra.rs",
+            "inert",
+            120,
+            now,
+        )
+        .expect("soft rule opens ticket");
+
+    // 1. Legacy v1 decision (no signed step_up_confirmed) fails closed under StepUp.
+    let v1_signed = sign_approval_decision_software(
+        &mob_p256_secret,
+        "mob-iphone-1",
+        "host-1",
+        &ticket.ticket_id,
+        &ticket.action_sha256,
+        ApprovalDecisionKind::AllowOnce,
+        "nonce-stepup-v1",
+        now,
+        now + 60,
+    )
+    .unwrap();
+    let v1_decision = ManviMobileDecision {
+        signed: v1_signed,
+        cache_requested: false,
+    };
+    assert_eq!(
+        step_up_bridge.apply_mobile_decision(&v1_decision, &mob_cert, &rev_cache, now),
+        Err(ManviTicketError::StepUpRequired)
+    );
+
+    // 2. Injecting an unsigned top-level step_up_confirmed onto ManviMobileDecision fails deserialization.
+    let mut top_level_tampered = serde_json::to_value(&v1_decision).unwrap();
+    top_level_tampered["step_up_confirmed"] = serde_json::Value::Bool(true);
+    assert!(serde_json::from_value::<ManviMobileDecision>(top_level_tampered).is_err());
+
+    // 3. Injecting step_up_confirmed=true inside SignedApprovalDecision on a v1 signature fails P-256 verification.
+    let mut v1_injected = serde_json::to_value(&v1_decision).unwrap();
+    v1_injected["signed"]["step_up_confirmed"] = serde_json::Value::Bool(true);
+    let v1_injected: ManviMobileDecision = serde_json::from_value(v1_injected).unwrap();
+    assert!(matches!(
+        step_up_bridge.apply_mobile_decision(&v1_injected, &mob_cert, &rev_cache, now),
+        Err(ManviTicketError::ProtocolVerificationFailed(_))
+    ));
+
+    // 4. Flipping step_up_confirmed from false to true on a v2 decision without re-signing fails P-256 verification.
+    let v2_false_signed = sign_approval_decision_software_with_step_up(
+        &mob_p256_secret,
+        "mob-iphone-1",
+        "host-1",
+        &ticket.ticket_id,
+        &ticket.action_sha256,
+        ApprovalDecisionKind::AllowOnce,
+        "nonce-stepup-v2-false",
+        now,
+        now + 60,
+        false,
+    )
+    .unwrap();
+    let v2_false = ManviMobileDecision {
+        signed: v2_false_signed,
+        cache_requested: false,
+    };
+    assert_eq!(
+        step_up_bridge.apply_mobile_decision(&v2_false, &mob_cert, &rev_cache, now),
+        Err(ManviTicketError::StepUpRequired)
+    );
+    let mut v2_flipped = serde_json::to_value(&v2_false).unwrap();
+    v2_flipped["signed"]["step_up_confirmed"] = serde_json::Value::Bool(true);
+    let v2_flipped: ManviMobileDecision = serde_json::from_value(v2_flipped).unwrap();
+    assert!(matches!(
+        step_up_bridge.apply_mobile_decision(&v2_flipped, &mob_cert, &rev_cache, now),
+        Err(ManviTicketError::ProtocolVerificationFailed(_))
+    ));
+
+    // 5. Deny without step-up still works under RemoteApprovalPolicy::StepUp.
+    let deny_signed = sign_approval_decision_software_with_step_up(
+        &mob_p256_secret,
+        "mob-iphone-1",
+        "host-1",
+        &ticket.ticket_id,
+        &ticket.action_sha256,
+        ApprovalDecisionKind::Deny,
+        "nonce-stepup-deny",
+        now,
+        now + 60,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        step_up_bridge
+            .apply_mobile_decision(
+                &ManviMobileDecision {
+                    signed: deny_signed,
+                    cache_requested: false,
+                },
+                &mob_cert,
+                &rev_cache,
+                now,
+            )
+            .expect("deny does not require step-up"),
+        ManviDecisionOutcome::Denied {
+            ticket_id: ticket.ticket_id,
+            interrupt: false,
+        }
+    );
+
+    // 6. Legacy v1 decision still succeeds under RemoteApprovalPolicy::Allow.
+    let allow_bridge = ManviTicketBridge::new("host-1", RemoteApprovalPolicy::Allow);
+    let allow_ticket = allow_bridge
+        .open_ticket(
+            "/repo",
+            "task-allow-1",
+            "scope.unplanned",
+            "src/extra.rs",
+            "allow policy",
+            120,
+            now,
+        )
+        .unwrap();
+    let allow_v1_signed = sign_approval_decision_software(
+        &mob_p256_secret,
+        "mob-iphone-1",
+        "host-1",
+        &allow_ticket.ticket_id,
+        &allow_ticket.action_sha256,
+        ApprovalDecisionKind::AllowOnce,
+        "nonce-allow-v1",
+        now,
+        now + 60,
+    )
+    .unwrap();
+    assert!(matches!(
+        allow_bridge.apply_mobile_decision(
+            &ManviMobileDecision {
+                signed: allow_v1_signed,
+                cache_requested: false,
+            },
+            &mob_cert,
+            &rev_cache,
+            now,
+        ),
+        Ok(ManviDecisionOutcome::Granted(_))
+    ));
+
+    // 7. Length-prefixed action hashing prevents newline delimiter collisions.
+    let h1 = compute_manvi_action_sha256("/repo", "task-1", "scope.unplanned", "a\ntarget=b");
+    let h2 = compute_manvi_action_sha256("/repo", "task-1", "scope.unplanned\ntarget=a", "b");
+    assert_ne!(h1, h2);
+    let h3 = compute_manvi_action_sha256("/repo\ntask_id=t1", "t2", "scope.unplanned", "x");
+    let h4 = compute_manvi_action_sha256("/repo", "t1\ntask_id=t2", "scope.unplanned", "x");
+    assert_ne!(h3, h4);
 }
 
 // ---------------------------------------------------------------------------
@@ -1603,10 +1768,11 @@ fn host_remote_wrappers_pass_all_waylode_protocol_kat_vector_files() {
         expires_at: appr_vec["expires_at"].as_i64().unwrap(),
         device_id: appr_vec["device_id"].as_str().unwrap().to_string(),
         sig_p256_der_b64: appr_vec["sig_p256_der_b64"].as_str().unwrap().to_string(),
+        step_up_confirmed: None,
     };
     let rev_policy = cache.enforced_policy(valid_at).unwrap();
     assert!(matches!(rev_policy, RevocationPolicy::Enforced { .. }));
-    let verified_kind = waylode_protocol::crypto::verify_approval_decision(
+    let verified = waylode_protocol::crypto::verify_approval_decision(
         &decision,
         &mob_cert,
         &id_pub,
@@ -1617,7 +1783,13 @@ fn host_remote_wrappers_pass_all_waylode_protocol_kat_vector_files() {
         valid_at,
     )
     .expect("KAT approval vector must verify through waylode-protocol");
-    assert_eq!(verified_kind, ApprovalDecisionKind::AllowOnce);
+    assert_eq!(
+        verified,
+        VerifiedApprovalDecision {
+            decision: ApprovalDecisionKind::AllowOnce,
+            step_up_confirmed: false,
+        }
+    );
 }
 
 #[test]

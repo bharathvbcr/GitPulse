@@ -20,8 +20,8 @@
 //!   ChaCha20-Poly1305 + host Ed25519 signature) for metadata-free APNs/FCM NSE wake pushes.
 
 use crate::canonical::{
-    approval_signing_bytes, hex_encode, steering_signing_bytes, steering_text_sha256_hex,
-    validate_non_empty_id, validate_sha256_hex,
+    approval_signing_bytes, approval_signing_bytes_v2, hex_encode, steering_signing_bytes,
+    steering_text_sha256_hex, validate_non_empty_id, validate_sha256_hex,
 };
 use crate::error::{ProtocolError, Result};
 use crate::wire::{
@@ -461,6 +461,22 @@ pub fn verify_revocation_list(
 // P-256 Hardware Approval Decision Verification (Opus P0-4, P0-5, R2, M2, #15)
 // ---------------------------------------------------------------------------
 
+/// Cryptographically verified approval verdict and assurance claims returned
+/// by [`verify_approval_decision`].
+///
+/// Callers enforcing `RemoteApprovalPolicy::StepUp` MUST check
+/// `step_up_confirmed` on this verified output rather than any unsigned
+/// wrapper field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VerifiedApprovalDecision {
+    /// Verified approval verdict (`allow_once`, `deny`, or `deny_and_interrupt`).
+    pub decision: ApprovalDecisionKind,
+    /// True ONLY when the verified P-256 signature authenticated a v2
+    /// `gitpulse-approval/v2\n` preimage with `step_up_confirmed == true`.
+    /// Legacy v1 decisions (`step_up_confirmed: None`) always report `false`.
+    pub step_up_confirmed: bool,
+}
+
 /// Verifies a [`SignedApprovalDecision`] end-to-end:
 /// 1. Verifies `signer_cert` chains to the Keychain-pinned `identity_pub_ed25519`, is
 ///    unexpired, within `<= 30 day` TTL, and satisfies `revocation_policy` (mandatory —
@@ -468,7 +484,9 @@ pub fn verify_revocation_list(
 /// 2. Checks `signer_cert.device_id == decision.device_id` and extracts `approval_pub_p256`.
 /// 3. Verifies exact binding to `(expected_host_id, expected_ticket_id, expected_input_sha256)`.
 /// 4. Enforces `decision` time validity (`issued_at <= now + skew`, `now < expires_at`).
-/// 5. Verifies the ASN.1 DER ECDSA-P256-SHA256 signature over [`approval_signing_bytes`].
+/// 5. Verifies the ASN.1 DER ECDSA-P256-SHA256 signature over [`approval_signing_bytes`]
+///    (for legacy v1 decisions where `step_up_confirmed` is `None`) or
+///    [`approval_signing_bytes_v2`] (for v2 decisions where `step_up_confirmed` is `Some`).
 #[allow(clippy::too_many_arguments)]
 pub fn verify_approval_decision(
     decision: &SignedApprovalDecision,
@@ -479,7 +497,7 @@ pub fn verify_approval_decision(
     expected_input_sha256: &str,
     revocation_policy: RevocationPolicy<'_>,
     now_sec: i64,
-) -> Result<ApprovalDecisionKind> {
+) -> Result<VerifiedApprovalDecision> {
     verify_device_certificate(
         signer_cert,
         identity_pub_ed25519,
@@ -535,27 +553,50 @@ pub fn verify_approval_decision(
     let der_sig = DerSignature::from_bytes(&sig_der_bytes)
         .map_err(|_| ProtocolError::Malformed("invalid ASN.1 DER P-256 signature".to_string()))?;
 
-    let signing_bytes = approval_signing_bytes(
-        &decision.host_id,
-        &decision.ticket_id,
-        &decision.input_sha256,
-        decision.decision,
-        &decision.nonce,
-        decision.issued_at,
-        decision.expires_at,
-    )?;
+    let (signing_bytes, verified_step_up) = match decision.step_up_confirmed {
+        Some(step_up_confirmed) => (
+            approval_signing_bytes_v2(
+                &decision.host_id,
+                &decision.ticket_id,
+                &decision.input_sha256,
+                decision.decision,
+                &decision.nonce,
+                decision.issued_at,
+                decision.expires_at,
+                step_up_confirmed,
+            )?,
+            step_up_confirmed,
+        ),
+        None => (
+            approval_signing_bytes(
+                &decision.host_id,
+                &decision.ticket_id,
+                &decision.input_sha256,
+                decision.decision,
+                &decision.nonce,
+                decision.issued_at,
+                decision.expires_at,
+            )?,
+            false,
+        ),
+    };
 
     p256_vk
         .verify(&signing_bytes, &der_sig)
         .map_err(|_| ProtocolError::BadSignature("P-256 approval decision".to_string()))?;
 
-    Ok(decision.decision)
+    Ok(VerifiedApprovalDecision {
+        decision: decision.decision,
+        step_up_confirmed: verified_step_up,
+    })
 }
 
-/// Software P-256 signing helper for deterministic tests and non-hardware test harnesses.
+/// Software P-256 signing helper for deterministic tests and non-hardware test harnesses
+/// (legacy v1 preimage without step-up assurance).
 ///
 /// Production mobile apps MUST sign inside Secure Enclave / StrongBox using
-/// [`approval_signing_bytes`] and never export raw P-256 private keys (Opus M2).
+/// [`approval_signing_bytes`] or [`approval_signing_bytes_v2`] and never export
+/// raw P-256 private keys (Opus M2).
 #[allow(clippy::too_many_arguments)]
 pub fn sign_approval_decision_software(
     p256_secret_scalar: &[u8; 32],
@@ -594,6 +635,56 @@ pub fn sign_approval_decision_software(
         expires_at,
         device_id: device_id.to_string(),
         sig_p256_der_b64: STANDARD.encode(sig.as_bytes()),
+        step_up_confirmed: None,
+    })
+}
+
+/// Software P-256 v2 signing helper that cryptographically binds `step_up_confirmed`
+/// inside the `gitpulse-approval/v2\n` signing preimage.
+///
+/// Production mobile apps MUST sign inside Secure Enclave / StrongBox using
+/// [`approval_signing_bytes_v2`] and never export raw P-256 private keys (Opus M2).
+#[allow(clippy::too_many_arguments)]
+pub fn sign_approval_decision_software_with_step_up(
+    p256_secret_scalar: &[u8; 32],
+    device_id: &str,
+    host_id: &str,
+    ticket_id: &str,
+    input_sha256: &str,
+    decision: ApprovalDecisionKind,
+    nonce: &str,
+    issued_at: i64,
+    expires_at: i64,
+    step_up_confirmed: bool,
+) -> Result<SignedApprovalDecision> {
+    use p256::ecdsa::signature::Signer as P256Signer;
+    use p256::ecdsa::SigningKey as P256SigningKey;
+
+    validate_non_empty_id(device_id, "device_id", 64)?;
+    let signing_bytes = approval_signing_bytes_v2(
+        host_id,
+        ticket_id,
+        input_sha256,
+        decision,
+        nonce,
+        issued_at,
+        expires_at,
+        step_up_confirmed,
+    )?;
+    let sk = P256SigningKey::from_bytes(p256_secret_scalar.into())
+        .map_err(|_| ProtocolError::InvalidInput("invalid P-256 secret scalar".to_string()))?;
+    let sig: DerSignature = sk.sign(&signing_bytes);
+    Ok(SignedApprovalDecision {
+        host_id: host_id.to_string(),
+        ticket_id: ticket_id.to_string(),
+        input_sha256: input_sha256.to_string(),
+        decision,
+        nonce: nonce.to_string(),
+        issued_at,
+        expires_at,
+        device_id: device_id.to_string(),
+        sig_p256_der_b64: STANDARD.encode(sig.as_bytes()),
+        step_up_confirmed: Some(step_up_confirmed),
     })
 }
 

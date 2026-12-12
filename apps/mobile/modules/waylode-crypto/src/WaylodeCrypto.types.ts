@@ -78,6 +78,8 @@ export interface SignedApprovalDecision {
   readonly expires_at: number;
   readonly device_id: string;
   readonly sig_p256_der_b64: string;
+  /** Cryptographically signed biometric step-up assurance claim (v2). */
+  readonly step_up_confirmed?: boolean;
 }
 
 export interface NativeApprovalSheetOutcome {
@@ -227,6 +229,7 @@ const ALLOWED_SIGNED_DECISION_KEYS = new Set([
   "expires_at",
   "device_id",
   "sig_p256_der_b64",
+  "step_up_confirmed",
 ]);
 
 /**
@@ -308,6 +311,15 @@ export function assertValidSignedApprovalDecision(
 
   if (typeof record.issued_at !== "number" || typeof record.expires_at !== "number") {
     throw new Error("Invalid SignedApprovalDecision: issued_at and expires_at must be numbers.");
+  }
+
+  if (
+    record.step_up_confirmed !== undefined &&
+    typeof record.step_up_confirmed !== "boolean"
+  ) {
+    throw new Error(
+      "Invalid SignedApprovalDecision: step_up_confirmed must be a boolean.",
+    );
   }
 
   assertNoRawKeyMaterial(record, "SignedApprovalDecision");
