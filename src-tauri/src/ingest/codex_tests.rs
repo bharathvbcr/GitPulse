@@ -156,14 +156,36 @@ fn rollout_path(root: &std::path::Path, thread: &str) -> std::path::PathBuf {
         .join(format!("rollout-2026-09-01T12-00-00-{thread}.jsonl"))
 }
 
-fn write_lines(path: &std::path::Path, lines: &[String]) {
+fn backdate_by(path: &std::path::Path, age_secs: u64) {
+    let when = std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs);
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(when)
+        .unwrap();
+}
+
+fn write_lines_fresh(path: &std::path::Path, lines: &[String]) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, lines.join("\n") + "\n").unwrap();
 }
 
-fn append_text(path: &std::path::Path, text: &str) {
+fn write_lines(path: &std::path::Path, lines: &[String]) {
+    write_lines_fresh(path, lines);
+    // Synthetic fixtures without matching `function_call_output` lines represent
+    // idle rollouts so `finish(true)` flushes calls as `Unobserved`.
+    backdate_by(path, 3600);
+}
+
+fn append_text_fresh(path: &std::path::Path, text: &str) {
     let mut file = std::fs::File::options().append(true).open(path).unwrap();
     std::io::Write::write_all(&mut file, text.as_bytes()).unwrap();
+}
+
+fn append_text(path: &std::path::Path, text: &str) {
+    append_text_fresh(path, text);
+    backdate_by(path, 1800);
 }
 
 fn rows(ledger_repo: &str) -> Vec<ledger::LedgerEvent> {
@@ -870,6 +892,292 @@ fn the_codex_root_is_the_override_then_codex_home_then_the_home_directory() {
         default.starts_with(crate::test_support::env::hermetic::root()),
         "{default:?} is outside the hermetic root"
     );
+}
+
+fn git_cmd(dir: &std::path::Path, args: &[&str], unix_secs: Option<i64>) -> String {
+    let mut cmd = std::process::Command::new("git");
+    cmd.current_dir(dir).args(args);
+    if let Some(secs) = unix_secs {
+        let date = format!("{secs} +0000");
+        cmd.env("GIT_AUTHOR_DATE", &date)
+            .env("GIT_COMMITTER_DATE", &date);
+    }
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn init_real_git_repo() -> (tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().unwrap();
+    git_cmd(dir.path(), &["init", "-b", "main"], None);
+    git_cmd(dir.path(), &["config", "user.name", "Waylode Test"], None);
+    git_cmd(
+        dir.path(),
+        &["config", "user.email", "test@waylode.local"],
+        None,
+    );
+    let repo = crate::test_support::canonical_slash_path(dir.path())
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    (dir, repo)
+}
+
+#[test]
+fn codex_git_commit_with_output_attributes_commit_to_session() {
+    let (repo_dir, repo) = init_real_git_repo();
+    let now_secs = i64::try_from(ledger::ids::now_millis() / 1000).unwrap();
+    git_cmd(
+        repo_dir.path(),
+        &["commit", "--allow-empty", "-m", "codex attributed commit"],
+        Some(now_secs),
+    );
+    let sha = git_cmd(repo_dir.path(), &["rev-parse", "HEAD"], None);
+
+    let budget = flight::Budget::unbounded();
+    ingest_reflogs(&repo, &repo, &Ok(vec![]), 18, &budget);
+
+    let at_ms = u64::try_from(now_secs).unwrap() * 1000;
+    let call_ts = ledger::ids::iso8601_utc(at_ms - 2_000);
+    let out_ts = ledger::ids::iso8601_utc(at_ms + 1_000);
+    let meta_ts = ledger::ids::iso8601_utc(at_ms - 5_000);
+
+    let codex = tempfile::tempdir().unwrap();
+    let empty_claude = tempfile::tempdir().unwrap();
+    let path = rollout_path(codex.path(), "CODEX-ATTR-1");
+    write_lines_fresh(
+        &path,
+        &[
+            serde_json::json!({
+                "timestamp": meta_ts,
+                "type": "session_meta",
+                "payload": { "id": "CODEX-ATTR-1", "cwd": repo, "cli_version": "0.149.1" }
+            })
+            .to_string(),
+            serde_json::json!({
+                "timestamp": meta_ts,
+                "type": "turn_context",
+                "payload": { "turn_id": "t1", "cwd": repo }
+            })
+            .to_string(),
+            serde_json::json!({
+                "timestamp": call_ts,
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call",
+                    "name": "exec_command",
+                    "call_id": "call_commit_1",
+                    "arguments": serde_json::json!({
+                        "cmd": "git commit --allow-empty -m \"codex attributed commit\"",
+                        "workdir": repo
+                    }).to_string()
+                }
+            })
+            .to_string(),
+            serde_json::json!({
+                "timestamp": out_ts,
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call_output",
+                    "call_id": "call_commit_1",
+                    "output": "Chunk ID: 1\nProcess exited with code 0\nOutput:\n[main abc1234] codex attributed commit"
+                }
+            })
+            .to_string(),
+        ],
+    );
+
+    let out = with_roots(Some(empty_claude.path()), Some(codex.path()), || {
+        ingest_transcripts(&repo)
+    });
+    assert_eq!(out.recorded, 1, "{out:?}");
+
+    let cmd_rows = rows(&repo);
+    assert_eq!(cmd_rows.len(), 1);
+    let row = &cmd_rows[0];
+    assert_eq!(row.action, "session.command");
+    assert_eq!(row.outcome, "ok");
+    assert_eq!(row.duration_ms, Some(3_000));
+    let detail: serde_json::Value =
+        serde_json::from_str(row.detail_json.as_deref().unwrap()).unwrap();
+    assert_eq!(detail["cwd_trusted"], true);
+    assert_eq!(detail["result"], "ok");
+
+    let linked = ledger::attribution::link_commits(&repo, std::slice::from_ref(&sha));
+    let link = linked.get(&sha).expect("commit should be linked");
+    assert_eq!(
+        link.session_id.as_deref(),
+        Some("CODEX-ATTR-1"),
+        "expected Codex session attribution, got {link:?}"
+    );
+}
+
+#[test]
+fn codex_nonzero_exit_and_unfinished_call_do_not_link_commit() {
+    let (repo_dir, repo) = init_real_git_repo();
+    let now_secs = i64::try_from(ledger::ids::now_millis() / 1000).unwrap();
+    git_cmd(
+        repo_dir.path(),
+        &["commit", "--allow-empty", "-m", "unlinked commit"],
+        Some(now_secs),
+    );
+    let sha = git_cmd(repo_dir.path(), &["rev-parse", "HEAD"], None);
+
+    let budget = flight::Budget::unbounded();
+    ingest_reflogs(&repo, &repo, &Ok(vec![]), 18, &budget);
+
+    let at_ms = u64::try_from(now_secs).unwrap() * 1000;
+    let meta_ts = ledger::ids::iso8601_utc(at_ms - 5_000);
+    let err_call_ts = ledger::ids::iso8601_utc(at_ms - 3_000);
+    let err_out_ts = ledger::ids::iso8601_utc(at_ms - 2_000);
+    let hanging_ts = ledger::ids::iso8601_utc(at_ms - 1_000);
+
+    let codex = tempfile::tempdir().unwrap();
+    let empty_claude = tempfile::tempdir().unwrap();
+    let path = rollout_path(codex.path(), "CODEX-NO-LINK");
+    // Backdated via `write_lines` so the unfinished call is flushed by `finish(true)`.
+    write_lines(
+        &path,
+        &[
+            serde_json::json!({
+                "timestamp": meta_ts,
+                "type": "session_meta",
+                "payload": { "id": "CODEX-NO-LINK", "cwd": repo, "cli_version": "0.149.1" }
+            })
+            .to_string(),
+            serde_json::json!({
+                "timestamp": err_call_ts,
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call",
+                    "name": "shell",
+                    "call_id": "call_fail",
+                    "arguments": serde_json::json!({
+                        "command": ["bash", "-lc", "git commit --allow-empty -m failed"],
+                        "workdir": repo
+                    }).to_string()
+                }
+            })
+            .to_string(),
+            serde_json::json!({
+                "timestamp": err_out_ts,
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call_output",
+                    "call_id": "call_fail",
+                    "output": r#"{"output":"hook failed","metadata":{"exit_code":1}}"#
+                }
+            })
+            .to_string(),
+            serde_json::json!({
+                "timestamp": hanging_ts,
+                "type": "response_item",
+                "payload": {
+                    "type": "local_shell_call",
+                    "call_id": "call_unfinished",
+                    "action": {
+                        "type": "exec",
+                        "command": ["git", "commit", "--allow-empty", "-m", "unfinished"],
+                        "working_directory": repo
+                    }
+                }
+            })
+            .to_string(),
+        ],
+    );
+
+    let out = with_roots(Some(empty_claude.path()), Some(codex.path()), || {
+        ingest_transcripts(&repo)
+    });
+    assert_eq!(out.recorded, 2, "{out:?}");
+
+    let cmd_rows = rows(&repo);
+    assert_eq!(cmd_rows.len(), 2);
+    let err_row = cmd_rows
+        .iter()
+        .find(|r| r.object.as_deref() == Some("git commit --allow-empty -m failed"))
+        .unwrap();
+    let err_detail: serde_json::Value =
+        serde_json::from_str(err_row.detail_json.as_deref().unwrap()).unwrap();
+    assert_eq!(err_detail["result"], "error");
+    assert_eq!(err_row.outcome, "failed");
+
+    let unobs_row = cmd_rows
+        .iter()
+        .find(|r| r.object.as_deref() == Some("git commit --allow-empty -m unfinished"))
+        .unwrap();
+    let unobs_detail: serde_json::Value =
+        serde_json::from_str(unobs_row.detail_json.as_deref().unwrap()).unwrap();
+    assert!(
+        unobs_detail.get("result").is_none(),
+        "unfinished call must remain Unobserved: {unobs_detail}"
+    );
+    assert_eq!(unobs_row.duration_ms, None);
+
+    let linked = ledger::attribution::link_commits(&repo, std::slice::from_ref(&sha));
+    assert!(
+        linked
+            .get(&sha)
+            .and_then(|l| l.session_id.as_deref())
+            .is_none(),
+        "errored/unfinished calls must not link commit: {linked:?}"
+    );
+}
+
+#[test]
+fn codex_split_call_and_output_holds_cursor_across_passes_without_duplicates() {
+    let repo_dir = tempfile::tempdir().unwrap();
+    let repo = repo_dir.path().to_str().unwrap();
+    let codex = tempfile::tempdir().unwrap();
+    let empty_claude = tempfile::tempdir().unwrap();
+    let path = rollout_path(codex.path(), "CODEX-SPLIT");
+
+    // Pass 1: fresh rollout with call only (no output yet).
+    write_lines_fresh(
+        &path,
+        &[
+            session_meta("CODEX-SPLIT", repo),
+            run(10, "cargo check", repo),
+        ],
+    );
+
+    let (first, second, third) = with_roots(Some(empty_claude.path()), Some(codex.path()), || {
+        let first = ingest_transcripts(repo);
+        // Pass 2: output arrives on the next pass.
+        let out_line = envelope(
+            12,
+            "response_item",
+            serde_json::json!({
+                "type": "function_call_output",
+                "call_id": "call_10",
+                "output": "Process exited with code 0\nOutput:\nFinished"
+            }),
+        );
+        append_text_fresh(&path, &(out_line + "\n"));
+        let second = ingest_transcripts(repo);
+        // Pass 3: no further changes -> zero duplicate rows.
+        let third = ingest_transcripts(repo);
+        (first, second, third)
+    });
+
+    assert_eq!(first.recorded, 0, "call should wait for output: {first:?}");
+    assert_eq!(
+        second.recorded, 1,
+        "call should resolve on pass 2: {second:?}"
+    );
+    assert_eq!(third.recorded, 0, "no duplicates on pass 3: {third:?}");
+
+    let cmd_rows = rows(repo);
+    assert_eq!(cmd_rows.len(), 1);
+    assert_eq!(cmd_rows[0].duration_ms, Some(2_000));
+    let detail: serde_json::Value =
+        serde_json::from_str(cmd_rows[0].detail_json.as_deref().unwrap()).unwrap();
+    assert_eq!(detail["result"], "ok");
+    assert_eq!(detail["cwd_trusted"], true);
 }
 
 mod adv2_w4l1;
