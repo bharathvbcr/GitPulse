@@ -122,12 +122,16 @@ export function statusLiveKey(statuses: readonly StatusLike[]): string {
     .join("\n");
 }
 
-/** Sorted unique status paths — listing reload key, not churn numbers. */
+/**
+ * Sorted unique status paths — listing reload key, not churn numbers.
+ * Joined with NUL (`\0`) because filenames on POSIX can contain newlines
+ * whereas no filesystem path can contain a NUL byte.
+ */
 export function statusPathKey(statuses: readonly Pick<StatusLike, "path">[]): string {
   if (statuses.length === 0) return "";
   const paths = statuses.map((status) => status.path);
   paths.sort();
-  return paths.join("\n");
+  return paths.join("\0");
 }
 
 /**
@@ -160,7 +164,7 @@ export function extraPathsFromMembership(
   if (!statusMembership) return EMPTY_EXTRA_PATHS;
   const extra: string[] = [];
   let prev = "";
-  for (const path of statusMembership.split("\n")) {
+  for (const path of statusMembership.split("\0")) {
     if (!path || path === prev || listedSet.has(path)) continue;
     prev = path;
     extra.push(path);

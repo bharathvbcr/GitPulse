@@ -259,6 +259,13 @@ describe("overlayPathsOnTree", () => {
       expectEquivalent(base, extra);
     }
   });
+
+  it("merges large single-directory batches identically to buildFileTree without quadratic shifting", () => {
+    const base = Array.from({ length: 2000 }, (_, i) => `big/file-${i * 2}.ts`);
+    const extra = Array.from({ length: 1500 }, (_, i) => `big/file-${i * 2 + 1}.ts`);
+    extra.push("big/sub-a/x.ts", "big/sub-b/y.ts", "big/file-0.ts");
+    expectEquivalent(base, extra);
+  });
 });
 
 describe("ancestorsOf", () => {

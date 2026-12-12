@@ -16,7 +16,12 @@ import {
   uniqueRowKeys,
   type StatusLike,
 } from "./fileStatus";
-import type { FileRow } from "./fileTree";
+import {
+  buildFileTree,
+  flattenFileTree,
+  overlayPathsOnTree,
+  type FileRow,
+} from "./fileTree";
 
 function status(over: Partial<StatusLike> & Pick<StatusLike, "path">): StatusLike {
   return {
@@ -90,7 +95,7 @@ describe("statusPathKey and mergeListedAndStatusPaths", () => {
         status({ path: "b.ts", additions: 9 }),
         status({ path: "a.ts", additions: 1 }),
       ]),
-    ).toBe("a.ts\nb.ts");
+    ).toBe("a.ts\0b.ts");
     expect(statusPathKey([])).toBe("");
   });
 
@@ -179,17 +184,38 @@ describe("extraPathsFromMembership", () => {
   it("returns a stable empty array when membership is empty or fully covered by listedSet", () => {
     const listed = new Set(["a.ts", "src/b.ts"]);
     const empty1 = extraPathsFromMembership("", listed);
-    const empty2 = extraPathsFromMembership("a.ts\nsrc/b.ts", listed);
+    const empty2 = extraPathsFromMembership("a.ts\0src/b.ts", listed);
     expect(empty1).toEqual([]);
     expect(empty2).toBe(empty1);
   });
 
   it("extracts deduplicated missing paths from sorted statusMembership", () => {
     const listed = new Set(["a.ts", "src/b.ts"]);
-    expect(extraPathsFromMembership("a.ts\ngone.ts\ngone.ts\nnew/c.ts", listed)).toEqual([
+    expect(extraPathsFromMembership("a.ts\0gone.ts\0gone.ts\0new/c.ts", listed)).toEqual([
       "gone.ts",
       "new/c.ts",
     ]);
+  });
+
+  it("preserves newline characters in staged-deleted status paths as a single file in All scope", () => {
+    const baseFiles = ["a.ts", "src/b.ts"];
+    const listed = new Set(baseFiles);
+    const newlinePath = "odd\nname.ts";
+    const membership = statusPathKey([
+      status({ path: "a.ts", is_staged: true, status_code: "M " }),
+      status({ path: newlinePath, is_staged: true, status_code: "D " }),
+    ]);
+
+    const extra = extraPathsFromMembership(membership, listed);
+    expect(extra).toEqual([newlinePath]);
+
+    const overlaid = overlayPathsOnTree(buildFileTree(baseFiles), extra);
+    const filePaths = flattenFileTree(overlaid, () => false)
+      .filter((row) => row.kind === "file")
+      .map((row) => row.path);
+    expect(filePaths).toContain(newlinePath);
+    expect(filePaths).not.toContain("odd");
+    expect(filePaths).not.toContain("name.ts");
   });
 });
 

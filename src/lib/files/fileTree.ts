@@ -143,16 +143,16 @@ function materializeTrieSubtree(root: TrieNode, rootPath: string): { dirs: FileT
 }
 
 /**
- * Finds an exact key in a collator-sorted array and its stable upper-bound
- * insertion index. Because `collator` uses `sensitivity: "base"`, distinct
- * strings like `"a.ts"` and `"A.ts"` compare equal (`0`), so we binary-search
- * to the lower bound and scan the equal-collation run for exact identity.
+ * Finds the exact index of `targetKey` in a collator-sorted array, or `-1` if
+ * absent. Because `collator` uses `sensitivity: "base"`, distinct strings like
+ * `"a.ts"` and `"A.ts"` compare equal (`0`), so we binary-search to the lower
+ * bound and scan the equal-collation run for exact string identity.
  */
-function findOrInsertIndex<T>(
+function findExactIndex<T>(
   items: readonly T[],
   keyOf: (item: T) => string,
   targetKey: string,
-): { found: number; insertAt: number } {
+): number {
   let lo = 0;
   let hi = items.length;
   while (lo < hi) {
@@ -166,11 +166,11 @@ function findOrInsertIndex<T>(
   let k = lo;
   while (k < items.length && collator.compare(keyOf(items[k]), targetKey) === 0) {
     if (keyOf(items[k]) === targetKey) {
-      return { found: k, insertAt: k };
+      return k;
     }
     k += 1;
   }
-  return { found: -1, insertAt: k };
+  return -1;
 }
 
 /**
@@ -185,9 +185,11 @@ export function buildFileTree(paths: readonly string[]): FileTree {
 }
 
 /**
- * Immutably overlays a small set of extra repo-relative paths onto an existing
- * `FileTree`, cloning only the ancestor `FileTreeDir` nodes along each extra
- * path. Enforces the exact same validation, backslash normalization,
+ * Immutably overlays extra repo-relative paths onto an existing `FileTree`,
+ * cloning only the ancestor `FileTreeDir` nodes along each extra path. Collects
+ * new directory and file additions per level, sorts them once, and merges them
+ * in a single linear pass so large status batches avoid quadratic `splice`
+ * shifting. Enforces the exact same validation, backslash normalization,
  * directory-wins-over-file precedence, and `Intl.Collator` ordering as
  * `buildFileTree`, without incrementing `fileTreeBuildCount`.
  */
@@ -202,67 +204,137 @@ export function overlayPathsOnTree(base: FileTree, extraPaths: readonly string[]
     parentPath: string,
     overlay: TrieNode,
   ): { dirs: FileTreeDir[]; files: string[]; changed: boolean } => {
-    let dirs = baseDirs as FileTreeDir[];
-    let dirsCopied = false;
-    let files = baseFiles as string[];
-    let filesCopied = false;
-
-    const ensureDirsCopy = (): FileTreeDir[] => {
-      if (!dirsCopied) {
-        dirs = baseDirs.slice();
-        dirsCopied = true;
-      }
-      return dirs;
-    };
-
-    const ensureFilesCopy = (): string[] => {
-      if (!filesCopied) {
-        files = baseFiles.slice();
-        filesCopied = true;
-      }
-      return files;
-    };
+    let updatedDirs: Map<number, FileTreeDir> | null = null;
+    const addedDirs: FileTreeDir[] = [];
+    let removedFileIndices: Set<number> | null = null;
+    const addedFiles: string[] = [];
 
     for (const [name, child] of overlay) {
       const fullPath = parentPath ? `${parentPath}/${name}` : name;
       if (child instanceof Map) {
-        const dirLookup = findOrInsertIndex(dirs, (d) => d.name, name);
-        if (dirLookup.found !== -1) {
-          const existing = dirs[dirLookup.found];
+        const dirIdx = findExactIndex(baseDirs, (d) => d.name, name);
+        if (dirIdx !== -1) {
+          const existing = baseDirs[dirIdx];
           const merged = mergeLevel(existing.dirs, existing.files, existing.path, child);
           if (merged.changed) {
-            ensureDirsCopy()[dirLookup.found] = {
+            if (!updatedDirs) updatedDirs = new Map();
+            updatedDirs.set(dirIdx, {
               name: existing.name,
               path: existing.path,
               dirs: merged.dirs,
               files: merged.files,
-            };
+            });
           }
         } else {
           // Directory-wins-over-file precedence against existing base files.
-          const fileLookup = findOrInsertIndex(files, (f) => f, fullPath);
-          if (fileLookup.found !== -1) {
-            ensureFilesCopy().splice(fileLookup.found, 1);
+          const fileIdx = findExactIndex(baseFiles, (f) => f, fullPath);
+          if (fileIdx !== -1) {
+            if (!removedFileIndices) removedFileIndices = new Set();
+            removedFileIndices.add(fileIdx);
           }
           const subtree = materializeTrieSubtree(child, fullPath);
-          const created: FileTreeDir = {
+          addedDirs.push({
             name,
             path: fullPath,
             dirs: subtree.dirs,
             files: subtree.files,
-          };
-          ensureDirsCopy().splice(dirLookup.insertAt, 0, created);
+          });
         }
       } else {
         // Directory-wins-over-file precedence against existing dirs.
-        if (findOrInsertIndex(dirs, (d) => d.name, name).found !== -1) continue;
-        const fileLookup = findOrInsertIndex(files, (f) => f, fullPath);
-        if (fileLookup.found !== -1) continue;
-        ensureFilesCopy().splice(fileLookup.insertAt, 0, fullPath);
+        if (findExactIndex(baseDirs, (d) => d.name, name) !== -1) continue;
+        if (findExactIndex(baseFiles, (f) => f, fullPath) !== -1) continue;
+        addedFiles.push(fullPath);
       }
     }
 
-    return { dirs, files, changed: dirsCopied || filesCopied };
+    const dirsChanged = addedDirs.length > 0 || (updatedDirs !== null && updatedDirs.size > 0);
+    const filesChanged =
+      addedFiles.length > 0 || (removedFileIndices !== null && removedFileIndices.size > 0);
+
+    if (!dirsChanged && !filesChanged) {
+      return { dirs: baseDirs as FileTreeDir[], files: baseFiles as string[], changed: false };
+    }
+
+    let dirs: FileTreeDir[];
+    if (!dirsChanged) {
+      dirs = baseDirs as FileTreeDir[];
+    } else if (addedDirs.length === 0) {
+      dirs = baseDirs.slice();
+      for (const [idx, replacement] of updatedDirs!) {
+        dirs[idx] = replacement;
+      }
+    } else {
+      if (addedDirs.length > 1) {
+        addedDirs.sort((a, b) => collator.compare(a.name, b.name));
+      }
+      dirs = new Array<FileTreeDir>(baseDirs.length + addedDirs.length);
+      let bi = 0;
+      let ai = 0;
+      let out = 0;
+      while (bi < baseDirs.length && ai < addedDirs.length) {
+        const baseDir = updatedDirs?.get(bi) ?? baseDirs[bi];
+        const addDir = addedDirs[ai];
+        // `<= 0` keeps base entries before equal-collation overlay additions,
+        // matching stable sort order of `buildFileTree(base.concat(extra))`.
+        if (collator.compare(baseDir.name, addDir.name) <= 0) {
+          dirs[out++] = baseDir;
+          bi += 1;
+        } else {
+          dirs[out++] = addDir;
+          ai += 1;
+        }
+      }
+      while (bi < baseDirs.length) {
+        dirs[out++] = updatedDirs?.get(bi) ?? baseDirs[bi];
+        bi += 1;
+      }
+      while (ai < addedDirs.length) {
+        dirs[out++] = addedDirs[ai++];
+      }
+    }
+
+    let files: string[];
+    if (!filesChanged) {
+      files = baseFiles as string[];
+    } else if (addedFiles.length === 0) {
+      files = baseFiles.filter((_, idx) => !removedFileIndices!.has(idx));
+    } else {
+      if (addedFiles.length > 1) {
+        addedFiles.sort(collator.compare);
+      }
+      const keptBaseCount = baseFiles.length - (removedFileIndices?.size ?? 0);
+      files = new Array<string>(keptBaseCount + addedFiles.length);
+      let bi = 0;
+      let ai = 0;
+      let out = 0;
+      while (bi < baseFiles.length && ai < addedFiles.length) {
+        if (removedFileIndices?.has(bi)) {
+          bi += 1;
+          continue;
+        }
+        const baseFile = baseFiles[bi];
+        const addFile = addedFiles[ai];
+        if (collator.compare(baseFile, addFile) <= 0) {
+          files[out++] = baseFile;
+          bi += 1;
+        } else {
+          files[out++] = addFile;
+          ai += 1;
+        }
+      }
+      while (bi < baseFiles.length) {
+        if (!removedFileIndices?.has(bi)) {
+          files[out++] = baseFiles[bi];
+        }
+        bi += 1;
+      }
+      while (ai < addedFiles.length) {
+        files[out++] = addedFiles[ai++];
+      }
+    }
+
+    return { dirs, files, changed: true };
   };
 
   const merged = mergeLevel(base.dirs, base.files, "", overlayRoot);
