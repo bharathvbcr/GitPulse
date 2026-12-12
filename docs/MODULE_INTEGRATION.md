@@ -151,7 +151,7 @@ For a non-Go host, start `manvi serve --posture host`, send one JSON request
 per line, and negotiate `hello` before using advertised operations:
 
 ```json
-{"id":"hello-1","op":"hello","params":{"protocol":1,"host":"my-app"}}
+{"id":"hello-1","op":"hello","params":{"protocol":2,"host":"my-app"}}
 ```
 
 Waylode already supports executable overrides:

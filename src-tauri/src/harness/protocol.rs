@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Protocol major version this client was written against.
-pub const PROTOCOL_VERSION: i64 = 1;
+pub const PROTOCOL_VERSION: i64 = 2;
 
 pub const OP_HELLO: &str = "hello";
 pub const OP_POLICY_CHECK_FILE: &str = "policy.check.file";
@@ -201,7 +201,7 @@ mod managed_adapter_tests {
         // `null` is silence, not "no adapters". A harness that sends it has
         // told us nothing, and Unknown is the only honest reading.
         let null: HelloResult = serde_json::from_str(
-            r#"{"protocol":1,"ops":[],"posture":"host","managed_providers":null}"#,
+            r#"{"protocol":2,"ops":[],"posture":"host","managed_providers":null}"#,
         )
         .unwrap();
         assert!(matches!(
@@ -214,10 +214,10 @@ mod managed_adapter_tests {
         // gate comes to pass on a payload nobody understood. Loud beats quiet:
         // the caller already treats a failed handshake as "not verified".
         for hostile in [
-            r#"{"protocol":1,"ops":[],"posture":"host","managed_providers":"codex"}"#,
-            r#"{"protocol":1,"ops":[],"posture":"host","managed_providers":[1,2]}"#,
-            r#"{"protocol":1,"ops":[],"posture":"host","managed_providers":{"codex":true}}"#,
-            r#"{"protocol":1,"ops":[],"posture":"host","managed_providers":[null]}"#,
+            r#"{"protocol":2,"ops":[],"posture":"host","managed_providers":"codex"}"#,
+            r#"{"protocol":2,"ops":[],"posture":"host","managed_providers":[1,2]}"#,
+            r#"{"protocol":2,"ops":[],"posture":"host","managed_providers":{"codex":true}}"#,
+            r#"{"protocol":2,"ops":[],"posture":"host","managed_providers":[null]}"#,
         ] {
             assert!(
                 serde_json::from_str::<HelloResult>(hostile).is_err(),
@@ -229,7 +229,7 @@ mod managed_adapter_tests {
         // does not break an older host. Only a *type* change on a field we do
         // read is a break, which is the case above.
         let newer: HelloResult = serde_json::from_str(
-            r#"{"protocol":1,"ops":[],"posture":"host","managed_providers":["codex"],"future":{"x":1}}"#,
+            r#"{"protocol":2,"ops":[],"posture":"host","managed_providers":["codex"],"future":{"x":1}}"#,
         )
         .unwrap();
         assert_eq!(newer.managed_adapter("codex"), ManagedAdapter::Present);
@@ -284,13 +284,13 @@ mod managed_adapter_tests {
     #[test]
     fn an_older_harnesss_handshake_decodes_as_unknown() {
         let old: HelloResult =
-            serde_json::from_str(r#"{"protocol":1,"ops":["hello"],"posture":"host"}"#).unwrap();
+            serde_json::from_str(r#"{"protocol":2,"ops":["hello"],"posture":"host"}"#).unwrap();
         assert!(matches!(
             old.managed_adapter("codex"),
             ManagedAdapter::Unknown { .. }
         ));
         let new: HelloResult = serde_json::from_str(
-            r#"{"protocol":1,"ops":["hello"],"posture":"host","managed_providers":["codex"]}"#,
+            r#"{"protocol":2,"ops":["hello"],"posture":"host","managed_providers":["codex"]}"#,
         )
         .unwrap();
         assert_eq!(new.managed_adapter("codex"), ManagedAdapter::Present);

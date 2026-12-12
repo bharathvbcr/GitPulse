@@ -46,7 +46,7 @@ impl Shared {
         }
         Ok(match op {
             "serve.status" => json!({
-                "protocol": 1,
+                "protocol": 2,
                 "owner_id": self.owner,
                 "process_id": self.process_id,
                 "controller": controller,
@@ -70,7 +70,7 @@ impl Shared {
                 .into_iter()
                 .filter(|op| Some(*op) != missing)
                 .collect();
-                json!({"protocol": 1, "ops": ops, "posture": "host"})
+                json!({"protocol": 2, "ops": ops, "posture": "host"})
             }
             "serve.stop_all" => {
                 let stopped: Vec<String> = relock(&self.jobs).drain(..).map(|(id, _)| id).collect();
@@ -452,7 +452,7 @@ fi
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/^{"id":"\([0-9]*\)".*/\1/p')
   case "$line" in
-    *'"op":"hello"'*) result='{"protocol":1,"ops":["hello","work.enhancements.configuration"],"posture":"host"}' ;;
+    *'"op":"hello"'*) result='{"protocol":2,"ops":["hello","work.enhancements.configuration"],"posture":"host"}' ;;
     *) result='{"ok":true,"model":"fixture-model"}' ;;
   esac
   printf '{"id":"%s","ok":true,"result":%s}\n' "$id" "$result"

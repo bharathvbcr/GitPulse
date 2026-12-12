@@ -1838,7 +1838,7 @@ echo spawn >> '{spawns}'
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/^{{"id":"\([0-9]*\)".*/\1/p')
   case "$line" in
-    *'"op":"hello"'*) printf '{{"id":"%s","ok":true,"result":{{"protocol":1,"ops":["hello","work.assist.complete","work.runs.managed.prepare","work.runs.managed.stop"],"posture":"host",%s}}}}\n' "$id" "$promise" ;;
+    *'"op":"hello"'*) printf '{{"id":"%s","ok":true,"result":{{"protocol":2,"ops":["hello","work.assist.complete","work.runs.managed.prepare","work.runs.managed.stop"],"posture":"host",%s}}}}\n' "$id" "$promise" ;;
     *) code=$(cat '{answer}' 2>/dev/null)
        if [ -n "$code" ]; then printf '{{"id":"%s","ok":false,"error":{{"code":"%s","message":"refused","retryable":false}}}}\n' "$id" "$code"
        else printf '{{"id":"%s","ok":true,"result":{{"ok":true,"provider":"anthropic","model":"m","text":"ok"}}}}\n' "$id"; fi ;;
@@ -2104,7 +2104,7 @@ done
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/^{"id":"\([0-9]*\)".*/\1/p')
   case "$line" in
-    *'"op":"hello"'*) result='{"protocol":1,"ops":["hello","work.enhancements.configuration","work.tasks.suggest"],"posture":"host"}' ;;
+    *'"op":"hello"'*) result='{"protocol":2,"ops":["hello","work.enhancements.configuration","work.tasks.suggest"],"posture":"host"}' ;;
     *) result="{\"ok\":true,\"provider\":\"local\",\"model\":\"${MANVI_MODEL:-none}\",\"model_source\":\"env\",\"providers\":[\"local\"]}" ;;
   esac
   printf '{"id":"%s","ok":true,"result":%s}\n' "$id" "$result"
