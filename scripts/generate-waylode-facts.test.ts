@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { appVersion } from "./app-version.mjs";
 import {
   REPO_ROOT,
   generateWaylodeFacts,
@@ -11,18 +12,20 @@ import {
   countMcpTools,
 } from "./generate-waylode-facts.mjs";
 
+const CURRENT_VERSION = appVersion();
+
 describe("generate-waylode-facts", () => {
   it(
-    "generates the canonical v0.2.0-beta.2 manifest deterministically from live repo contracts",
+    "generates the canonical manifest deterministically from live repo contracts",
     () => {
       const first = generateWaylodeFacts();
       const second = generateWaylodeFacts();
       expect(first).toEqual(second);
 
-      expect(first.version).toBe("0.2.0-beta.2");
-      expect(first.releaseTag).toBe("v0.2.0-beta.2");
-      expect(first.releaseDate).toBe("2026-12-05");
-      expect(first.releaseUrl).toBe("https://github.com/bharathvbcr/GitPulse/releases/tag/v0.2.0-beta.2");
+      expect(first.version).toBe(CURRENT_VERSION);
+      expect(first.releaseTag).toBe(`v${CURRENT_VERSION}`);
+      expect(first.releaseDate).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+      expect(first.releaseUrl).toBe(`https://github.com/bharathvbcr/GitPulse/releases/tag/v${CURRENT_VERSION}`);
 
       expect(first.mcp.tools).toEqual({
         total: 86,
@@ -67,7 +70,7 @@ describe("generate-waylode-facts", () => {
       );
       expect(res.status).toBe(0);
       const parsed = JSON.parse(res.stdout);
-      expect(parsed.releaseTag).toBe("v0.2.0-beta.2");
+      expect(parsed.releaseTag).toBe(`v${CURRENT_VERSION}`);
       expect(parsed.ipc.handlers).toBe(473);
     },
     30_000,
@@ -115,8 +118,8 @@ describe("generate-waylode-facts", () => {
   });
 
   it("parses changelog dates, rust const entries, and MCP tool counts cleanly", () => {
-    expect(parseReleaseDate("## [0.2.0-beta.2] - 2026-12-05\n", "0.2.0-beta.2")).toBe("2026-12-05");
-    expect(() => parseReleaseDate("## [0.1.0] - 2026-01-01\n", "0.2.0-beta.2")).toThrow();
+    expect(parseReleaseDate("## [1.2.3-beta.1] - 2026-12-05\n", "1.2.3-beta.1")).toBe("2026-12-05");
+    expect(() => parseReleaseDate("## [0.1.0] - 2026-01-01\n", "1.2.3-beta.1")).toThrow();
     expect(
       countRustConstEntries(
         "const FACETS: &[Facet] = &[\n    Facet { name: \"a\" },\n    Facet { name: \"b\" },\n];",
