@@ -500,6 +500,115 @@ mod tests {
         assert!(render("x", Some((folder_str, "../outside.md"))).is_err());
     }
 
+    fn decode_base64_for_test(input: &str) -> Vec<u8> {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = Vec::with_capacity(input.len() / 4 * 3);
+        let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+        for chunk in bytes.chunks(4) {
+            let mut vals = [0u8; 4];
+            let mut pad = 0;
+            for (i, &b) in chunk.iter().enumerate() {
+                if b == b'=' {
+                    pad += 1;
+                } else {
+                    vals[i] = TABLE
+                        .iter()
+                        .position(|&c| c == b)
+                        .expect("valid base64 character") as u8;
+                }
+            }
+            out.push((vals[0] << 2) | (vals[1] >> 4));
+            if pad < 2 {
+                out.push((vals[1] << 4) | (vals[2] >> 2));
+            }
+            if pad < 1 {
+                out.push((vals[2] << 6) | vals[3]);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn embedded_local_svgs_are_sanitized_before_base64_embedding() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        std::fs::create_dir_all(repo.join("docs")).unwrap();
+        crate::test_support::git_in(&repo, &["init", "-b", "main"]);
+        let hostile_svg = r#"<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" onload="alert(1)" width="20" height="20">
+  <script>alert('xss')</script>
+  <foreignObject width="10" height="10"><body xmlns="http://www.w3.org/1999/xhtml"><script>alert(2)</script></body></foreignObject>
+  <a href="https://evil.example/phish" xlink:href="https://evil.example/xlink"><circle r="5"/></a>
+  <image href="https://evil.example/track.png" width="5" height="5"/>
+  <rect width="10" height="10" fill="red"/>
+</svg>"#;
+        std::fs::write(repo.join("docs/diagram.svg"), hostile_svg).unwrap();
+        let repo_path = repo.to_str().unwrap();
+
+        let rendered = render(
+            "![diagram](diagram.svg)",
+            Some((repo_path, "docs/README.md")),
+        )
+        .unwrap();
+        let prefix = "src=\"data:image/svg+xml;base64,";
+        let start = rendered
+            .html
+            .find(prefix)
+            .unwrap_or_else(|| panic!("expected embedded SVG in {}", rendered.html))
+            + prefix.len();
+        let end = rendered.html[start..].find('"').unwrap() + start;
+        let decoded = String::from_utf8(decode_base64_for_test(&rendered.html[start..end]))
+            .expect("sanitized SVG is UTF-8");
+        let lower = decoded.to_ascii_lowercase();
+        assert!(!lower.contains("<!doctype"), "{decoded}");
+        assert!(!lower.contains("<script"), "{decoded}");
+        assert!(!lower.contains("onload"), "{decoded}");
+        assert!(!lower.contains("foreignobject"), "{decoded}");
+        assert!(!lower.contains("evil.example"), "{decoded}");
+        assert!(
+            lower.contains("<rect"),
+            "safe vector shape preserved: {decoded}"
+        );
+    }
+
+    #[test]
+    fn oversized_or_excessive_local_svgs_are_withheld() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        std::fs::create_dir_all(repo.join("docs")).unwrap();
+        crate::test_support::git_in(&repo, &["init", "-b", "main"]);
+
+        // Over 1 MiB raw SVG (well under the 8 MiB raster image budget) must be withheld.
+        let mut big_svg = String::with_capacity(1_048_576 + 128);
+        big_svg.push_str(r#"<svg xmlns="http://www.w3.org/2000/svg"><desc>"#);
+        big_svg.push_str(&"a".repeat(1_048_576 + 64));
+        big_svg.push_str("</desc></svg>");
+        std::fs::write(repo.join("docs/oversized.svg"), big_svg).unwrap();
+
+        // Under 1 MiB, but over 16,384 XML elements must also be withheld.
+        let mut many_elements = String::with_capacity(16_500 * 5 + 64);
+        many_elements.push_str(r#"<svg xmlns="http://www.w3.org/2000/svg">"#);
+        for _ in 0..16_500 {
+            many_elements.push_str("<g/>");
+        }
+        many_elements.push_str("</svg>");
+        assert!(many_elements.len() < 1_048_576);
+        std::fs::write(repo.join("docs/many.svg"), many_elements).unwrap();
+
+        let repo_path = repo.to_str().unwrap();
+        let rendered = render(
+            "![big](oversized.svg) ![many](many.svg)",
+            Some((repo_path, "docs/README.md")),
+        )
+        .unwrap();
+        assert!(
+            !rendered.html.contains("data:image/svg+xml"),
+            "oversized and excessive-element SVGs must be withheld: {}",
+            rendered.html
+        );
+    }
+
     /// `harness/markdown.html` drives the viewer with this command's answer
     /// for a kitchen-sink note. A hand-written copy of that answer would drift
     /// from the renderer silently, and the harness would then pass against

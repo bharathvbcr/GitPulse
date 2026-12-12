@@ -2916,7 +2916,9 @@ html.light .gp-markdown {
 .gp-markdown li > p {
   margin-bottom: 0.4em;
 }
-.gp-markdown li:has(> input[type="checkbox"]) {
+.gp-markdown li:has(> input[type="checkbox"]),
+.gp-markdown li:has(> label > input[type="checkbox"]),
+.gp-markdown li:has(> p > label > input[type="checkbox"]) {
   list-style: none;
   margin-left: -1.3em;
 }

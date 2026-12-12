@@ -7,10 +7,12 @@ import {
   handleMarkdownClick,
   handleMarkdownKeydown,
   MARKDOWN_ID_PREFIX,
+  prepareRenderedMarkdown,
   resolveMarkdownLink,
   type MarkdownClickContext,
   type MarkdownNote,
 } from "./markdownLinks";
+import { MAX_SVG_PREVIEW_BYTES } from "./svgPreview";
 
 const note: MarkdownNote = { repoPath: "/work/repo", path: "docs/guide/README.md" };
 
@@ -259,5 +261,153 @@ describe("footnote ids", () => {
     expect(source.indexOf("namespaceFootnotes(root);")).toBeLessThan(
       source.indexOf("element.id = `${MARKDOWN_ID_PREFIX}${element.id}`"),
     );
+  });
+});
+
+/**
+ * Minimal `<template>` + `<img>` Document shim for testing `prepareRenderedMarkdown`'s
+ * image policy in Vitest's Node environment without a full DOM library.
+ */
+function createImageTestDocument() {
+  interface FakeNode {
+    tag: string;
+    attrs: Record<string, string>;
+    className: string;
+    textContent: string;
+    replacedBy: FakeNode | null;
+    getAttribute(name: string): string | null;
+    setAttribute(name: string, value: string): void;
+    replaceWith(node: FakeNode): void;
+    classList: { add(cls: string): void };
+  }
+
+  const makeNode = (tag: string, attrs: Record<string, string> = {}): FakeNode => {
+    const node: FakeNode = {
+      tag,
+      attrs: { ...attrs },
+      className: attrs.class ?? "",
+      textContent: "",
+      replacedBy: null,
+      getAttribute(name: string) {
+        return name in this.attrs ? this.attrs[name] : null;
+      },
+      setAttribute(name: string, value: string) {
+        this.attrs[name] = value;
+      },
+      replaceWith(replacement: FakeNode) {
+        this.replacedBy = replacement;
+      },
+      classList: {
+        add(cls: string) {
+          node.className = node.className ? `${node.className} ${cls}` : cls;
+        },
+      },
+    };
+    return node;
+  };
+
+  const escapeAttr = (value: string) => value.replace(/&/g, "&amp;").replace(/"/g, "&quot;");
+  const escapeText = (value: string) => value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+  const renderNode = (node: FakeNode): string => {
+    const current = node.replacedBy ?? node;
+    const attrs = { ...current.attrs };
+    if (current.className) attrs.class = current.className;
+    const attrStr = Object.entries(attrs)
+      .map(([k, v]) => ` ${k}="${escapeAttr(v)}"`)
+      .join("");
+    if (current.tag === "img") return `<img${attrStr}>`;
+    return `<${current.tag}${attrStr}>${escapeText(current.textContent)}</${current.tag}>`;
+  };
+
+  let images: FakeNode[] = [];
+  const doc = {
+    createElement(tag: string) {
+      if (tag !== "template") return makeNode(tag);
+      const template = {
+        content: {
+          ownerDocument: null as unknown,
+          querySelectorAll(selector: string) {
+            return selector === "img" ? images : [];
+          },
+        },
+        set innerHTML(markup: string) {
+          images = [];
+          const imgRe = /<img\b((?:"[^"]*"|[^>])*)>/gi;
+          let match: RegExpExecArray | null;
+          while ((match = imgRe.exec(markup)) !== null) {
+            const attrs: Record<string, string> = {};
+            const attrRe = /([a-zA-Z0-9_-]+)="([^"]*)"/g;
+            let attrMatch: RegExpExecArray | null;
+            while ((attrMatch = attrRe.exec(match[1])) !== null) {
+              attrs[attrMatch[1]] = attrMatch[2];
+            }
+            images.push(makeNode("img", attrs));
+          }
+        },
+        get innerHTML() {
+          return images.map(renderNode).join("");
+        },
+      };
+      template.content.ownerDocument = doc;
+      return template;
+    },
+  };
+  return doc as unknown as Document;
+}
+
+describe("prepareRenderedMarkdown SVG data URI checks", () => {
+  it("accepts bounded base64 SVG data URIs up to MAX_SVG_PREVIEW_BYTES", () => {
+    const doc = createImageTestDocument();
+    const smallSvg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg>').toString("base64");
+    const smallUri = `data:image/svg+xml;base64,${smallSvg}`;
+    const outSmall = prepareRenderedMarkdown(`<img src="${smallUri}" alt="Diagram">`, note, doc);
+    expect(outSmall).toContain(`<img src="${smallUri}" alt="Diagram">`);
+    expect(outSmall).not.toContain("gp-md-missing-picture");
+
+    const exactLimitB64 = Buffer.alloc(MAX_SVG_PREVIEW_BYTES, 0x20).toString("base64");
+    const exactUri = `data:image/svg+xml;base64,${exactLimitB64}`;
+    const outExact = prepareRenderedMarkdown(`<img src="${exactUri}" alt="Max SVG">`, note, doc);
+    expect(outExact).toContain(`src="${exactUri}"`);
+    expect(outExact).not.toContain("gp-md-missing-picture");
+  });
+
+  it("replaces non-base64, empty, or malformed SVG data URIs with gp-md-missing-picture", () => {
+    const doc = createImageTestDocument();
+    for (const src of [
+      "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg'></svg>",
+      "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg'></svg>",
+      "data:image/svg+xml;charset=utf-8,<svg></svg>",
+      "data:image/svg+xml;base64,",
+      "data:image/svg+xml;base64,not!valid!base64",
+      "DATA:IMAGE/SVG+XML,<svg></svg>",
+    ]) {
+      const out = prepareRenderedMarkdown(`<img src="${src}" alt="Unsafe SVG">`, note, doc);
+      expect(out, src).toContain('class="gp-md-missing-picture"');
+      expect(out, src).toContain(">Unsafe SVG</span>");
+      expect(out, src).not.toContain("<img");
+    }
+  });
+
+  it("replaces oversized base64 SVG data URIs over MAX_SVG_PREVIEW_BYTES with gp-md-missing-picture", () => {
+    const doc = createImageTestDocument();
+    const oversizedB64 = Buffer.alloc(MAX_SVG_PREVIEW_BYTES + 1, 0x20).toString("base64");
+    const out = prepareRenderedMarkdown(`<img src="data:image/svg+xml;base64,${oversizedB64}" alt="Huge SVG">`, note, doc);
+    expect(out).toContain('class="gp-md-missing-picture"');
+    expect(out).toContain(">Huge SVG</span>");
+    expect(out).not.toContain("<img");
+    expect(out).not.toContain(oversizedB64);
+  });
+
+  it("continues to allow raster data:image/ URIs and https: images", () => {
+    const doc = createImageTestDocument();
+    const pngUri = "data:image/png;base64,iVBORw0KGgo=";
+    const outPng = prepareRenderedMarkdown(`<img src="${pngUri}" alt="PNG">`, note, doc);
+    expect(outPng).toContain(`src="${pngUri}"`);
+    expect(outPng).not.toContain("gp-md-missing-picture");
+
+    const outHttps = prepareRenderedMarkdown(`<img src="https://example.com/pic.png" alt="Remote">`, note, doc);
+    expect(outHttps).toContain(`src="https://example.com/pic.png"`);
+    expect(outHttps).not.toContain("gp-md-missing-picture");
   });
 });

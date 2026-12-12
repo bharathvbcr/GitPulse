@@ -16,6 +16,7 @@
 
 import { isOpenableUrl, MAX_URL_LENGTH, resolveRepoFile } from "../terminal/links";
 import { describeError } from "../ui/copy/describeFailure";
+import { MAX_SVG_PREVIEW_BYTES } from "./svgPreview";
 
 /** Prefix every rendered id carries in the app's document. */
 export const MARKDOWN_ID_PREFIX = "gp-md-";
@@ -269,6 +270,28 @@ function namespaceFootnotes(root: ParentNode): void {
   }
 }
 
+const SVG_DATA_URI_RE = /^data:image\/svg\+xml(?=[;,]|$)/i;
+const SVG_BASE64_DATA_URI_RE = /^data:image\/svg\+xml;base64,([A-Za-z0-9+/]*={0,2})$/i;
+
+/**
+ * Validates an `<img>` `src` attribute before it reaches the WebView:
+ *  - `https:` URLs and non-SVG `data:image/` URIs pass through;
+ *  - `data:image/svg+xml` URIs must use `;base64,` encoding with a non-empty
+ *    payload whose decoded size does not exceed {@link MAX_SVG_PREVIEW_BYTES}.
+ */
+function isAllowedImageSrc(src: string): boolean {
+  if (/^https:/i.test(src)) return true;
+  if (!/^data:image\//i.test(src)) return false;
+  if (!SVG_DATA_URI_RE.test(src)) return true;
+  const match = SVG_BASE64_DATA_URI_RE.exec(src);
+  if (!match) return false;
+  const payload = match[1];
+  if (payload.length === 0 || payload.length % 4 !== 0) return false;
+  const padding = payload.endsWith("==") ? 2 : payload.endsWith("=") ? 1 : 0;
+  const decodedBytes = (payload.length / 4) * 3 - padding;
+  return decodedBytes > 0 && decodedBytes <= MAX_SVG_PREVIEW_BYTES;
+}
+
 /**
  * Prepares rendered Markdown HTML for the app's document, before it is
  * inserted — so an unprefixed id never exists there, not even for a frame:
@@ -320,7 +343,7 @@ export function prepareRenderedMarkdown(html: string, note: MarkdownNote | null,
       continue;
     }
     const src = held ?? picture.getAttribute("src") ?? "";
-    if (held === null && /^(?:data:image\/|https:)/i.test(src)) continue;
+    if (held === null && isAllowedImageSrc(src)) continue;
     // The renderer leaves a picture it did not embed with its source path.
     // In the webview that path resolves against the APP's origin — a broken
     // icon at best, one of GitPulse's own assets at worst — so it is replaced
@@ -333,9 +356,11 @@ export function prepareRenderedMarkdown(html: string, note: MarkdownNote | null,
       "title",
       /^http:/i.test(src)
         ? `Not loaded: ${src} is served over plain http.`
-        : note
-          ? `Not shown: ${src} is not a readable picture inside this repository, or is over the size limit.`
-          : `Not shown: ${src} is a local picture, and this text is not a file in the repository.`,
+        : SVG_DATA_URI_RE.test(src)
+          ? "Not shown: embedded SVG picture must be base64-encoded and within the 1 MiB size limit."
+          : note
+            ? `Not shown: ${src} is not a readable picture inside this repository, or is over the size limit.`
+            : `Not shown: ${src} is a local picture, and this text is not a file in the repository.`,
     );
     picture.replaceWith(stand);
   }
