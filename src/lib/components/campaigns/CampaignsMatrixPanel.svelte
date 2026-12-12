@@ -28,27 +28,36 @@
   let tab = $state<"campaigns" | "races">("campaigns");
   let campaigns = $state<CampaignDagView[]>([]);
   let races = $state<BestOfNRaceView[]>([]);
-  let loading = $state(false);
+  let loadedRepo = $state<string | null>(null);
+  let loading = $state(untrack(() => active && $currentRepoPath !== null));
   let busy = $state(false);
   let error = $state<string | null>(null);
   let notice = $state<string | null>(null);
   let replayExport = $state<ReplayBundleExport | null>(null);
 
+  function defaultDraftNodes(): CampaignNodeSpec[] {
+    return [
+      { id: "impl", title: "Implement change", task_id: null, depends_on: [], launcher: "claude", role: "author" },
+      { id: "verify", title: "Adversarial review", task_id: null, depends_on: ["impl"], launcher: "codex", role: "verifier" },
+    ];
+  }
+
+  function defaultRaceCandidates(): BestOfNCandidateSpec[] {
+    return [
+      { label: "Claude Sonnet", provider: "claude", model: "sonnet" },
+      { label: "Codex", provider: "codex", model: null },
+    ];
+  }
+
   // Campaign creator state
   let campTitle = $state("");
   let campMaxParallel = $state(2);
-  let draftNodes = $state<CampaignNodeSpec[]>([
-    { id: "impl", title: "Implement change", task_id: null, depends_on: [], launcher: "claude", role: "author" },
-    { id: "verify", title: "Adversarial review", task_id: null, depends_on: ["impl"], launcher: "codex", role: "verifier" },
-  ]);
+  let draftNodes = $state<CampaignNodeSpec[]>(defaultDraftNodes());
 
   // Best-of-N race creator state
   let raceTitle = $state("");
   let racePrompt = $state("");
-  let raceCandidates = $state<BestOfNCandidateSpec[]>([
-    { label: "Claude Sonnet", provider: "claude", model: "sonnet" },
-    { label: "Codex", provider: "codex", model: null },
-  ]);
+  let raceCandidates = $state<BestOfNCandidateSpec[]>(defaultRaceCandidates());
 
   const refreshGen = beginGeneration();
   const tabScope = repoScope(
@@ -57,10 +66,17 @@
       refreshGen.next();
       campaigns = [];
       races = [];
+      loadedRepo = null;
       replayExport = null;
       error = null;
       notice = null;
       busy = false;
+      campTitle = "";
+      campMaxParallel = 2;
+      draftNodes = defaultDraftNodes();
+      raceTitle = "";
+      racePrompt = "";
+      raceCandidates = defaultRaceCandidates();
       loading = path !== null && active;
     },
   );
@@ -80,6 +96,7 @@
       if (!refreshGen.isCurrent(token) || !tabScope.isCurrent(epoch)) return;
       campaigns = nextCampaigns;
       races = nextRaces;
+      loadedRepo = repo;
     } catch (err) {
       if (!refreshGen.isCurrent(token) || !tabScope.isCurrent(epoch)) return;
       error = formatError(err);
@@ -127,7 +144,10 @@
     try {
       const created = await createCampaign(repo, campTitle.trim(), Math.max(1, campMaxParallel), draftNodes);
       if (!tabScope.isCurrent(epoch)) return;
+      refreshGen.next();
+      loading = false;
       campaigns = [created, ...campaigns];
+      loadedRepo = repo;
       campTitle = "";
       notice = `Launched campaign "${created.title}" (${created.nodes.length} nodes).`;
     } catch (err) {
@@ -138,9 +158,9 @@
     }
   }
 
-  async function handleExportReplay(campaignId: string, nodeId: string, campaignRepo?: string) {
+  async function handleExportReplay(campaignId: string, nodeId: string) {
     const repo = $currentRepoPath;
-    if (!repo || (campaignRepo && campaignRepo !== repo)) return;
+    if (!repo || loadedRepo !== repo) return;
     const epoch = tabScope.epoch;
     busy = true;
     error = null;
@@ -173,7 +193,10 @@
     try {
       const created = await startBestOfNRace(repo, raceTitle.trim(), racePrompt.trim(), raceCandidates);
       if (!tabScope.isCurrent(epoch)) return;
+      refreshGen.next();
+      loading = false;
       races = [created, ...races];
+      loadedRepo = repo;
       raceTitle = "";
       racePrompt = "";
       notice = `Started Best-of-${created.candidates.length} race "${created.title}".`;
@@ -185,15 +208,17 @@
     }
   }
 
-  async function handlePromoteWinner(raceId: string, candidateId: string, raceRepo?: string) {
+  async function handlePromoteWinner(raceId: string, candidateId: string) {
     const repo = $currentRepoPath;
-    if (!repo || (raceRepo && raceRepo !== repo)) return;
+    if (!repo || loadedRepo !== repo) return;
     const epoch = tabScope.epoch;
     busy = true;
     error = null;
     try {
       const updated = await promoteBestOfNWinner(repo, raceId, candidateId);
       if (!tabScope.isCurrent(epoch)) return;
+      refreshGen.next();
+      loading = false;
       races = races.map((r) => (r.id === updated.id ? updated : r));
       notice = `Promoted winner ${candidateId} for race "${updated.title}".`;
     } catch (err) {
@@ -335,7 +360,7 @@
                         class="gp-btn mt-0.5"
                         data-size="sm"
                         disabled={busy}
-                        onclick={() => void handleExportReplay(campaign.id, node.id, campaign.repo_path)}
+                        onclick={() => void handleExportReplay(campaign.id, node.id)}
                         data-testid="campaign-export-replay-btn"
                       >
                         <Download size={10} />
@@ -451,7 +476,7 @@
                             data-variant="primary"
                             data-size="sm"
                             disabled={busy}
-                            onclick={() => void handlePromoteWinner(race.id, c.id, race.repo_path)}
+                            onclick={() => void handlePromoteWinner(race.id, c.id)}
                             data-testid="promote-winner-btn"
                           >
                             Promote Winner

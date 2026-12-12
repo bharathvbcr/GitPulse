@@ -83,8 +83,8 @@
   // True until the first approvals read settles, so "couldn't be read" is never shown for "not read yet".
   let approvalsPending = $state(true);
   let cloudConfig = $state<CloudVmsConfigView | null>(null);
-  let loading = $state(false);
-  let sessionsLoading = $state(false);
+  let loading = $state(untrack(() => active));
+  let sessionsLoading = $state(untrack(() => active));
   let error = $state<string | null>(null);
   let notice = $state<string | null>(null);
   let busyId = $state<string | null>(null);
@@ -106,6 +106,7 @@
   let lastBringBack = $state<SnapshotReview | null>(null);
 
   // Cloud VMs config & budget form
+  type CloudFormField = "region" | "profile" | "ownerTag" | "instanceType" | "budgetCap" | "idleSeconds";
   let budgetCapDollars = $state("50");
   let cfgRegion = $state("us-east-1");
   let cfgProfile = $state("");
@@ -113,36 +114,49 @@
   let cfgInstanceType = $state("t3.large");
   let cfgIdleSeconds = $state("3600");
   let cloudFormHydrated = $state(false);
-  let cloudFormDirty = $state(false);
+  let cloudDirtyFields = $state<Set<CloudFormField>>(new Set());
+  let cloudFormRevision = 0;
+  const cloudFormDirty = $derived(cloudDirtyFields.size > 0);
 
-  function hydrateCloudForm(cfg: CloudVmsConfigView | null, nextBudget: ProvisionBudgetView | null) {
+  function hydrateCloudForm(
+    cfg: CloudVmsConfigView | null,
+    nextBudget: ProvisionBudgetView | null,
+    preserveDirty = false,
+  ) {
+    const nextRegion = cfg?.region || "us-east-1";
+    const nextProfile = cfg?.profile || "";
+    const nextOwnerTag = cfg?.owner_tag || "solo";
+    const nextInstanceType = cfg?.instance_type ?? "t3.large";
+    const nextIdleSeconds = String(cfg?.idle_destroy_after_s ?? 3600);
+    const nextBudgetCapDollars = String(
+      Math.round((cfg?.monthly_budget_cap_cents || nextBudget?.monthly_cap_cents || 5000) / 100),
+    );
+    if (!preserveDirty || !cloudDirtyFields.has("region")) cfgRegion = nextRegion;
+    if (!preserveDirty || !cloudDirtyFields.has("profile")) cfgProfile = nextProfile;
+    if (!preserveDirty || !cloudDirtyFields.has("ownerTag")) cfgOwnerTag = nextOwnerTag;
+    if (!preserveDirty || !cloudDirtyFields.has("instanceType")) cfgInstanceType = nextInstanceType;
+    if (!preserveDirty || !cloudDirtyFields.has("idleSeconds")) cfgIdleSeconds = nextIdleSeconds;
+    if (!preserveDirty || !cloudDirtyFields.has("budgetCap")) budgetCapDollars = nextBudgetCapDollars;
     if (cfg) {
-      cfgRegion = cfg.region || "us-east-1";
-      cfgProfile = cfg.profile || "";
-      cfgOwnerTag = cfg.owner_tag || "solo";
-      cfgInstanceType = cfg.instance_type ?? "t3.large";
-      cfgIdleSeconds = String(cfg.idle_destroy_after_s ?? 3600);
-      budgetCapDollars = String(
-        Math.round((cfg.monthly_budget_cap_cents || nextBudget?.monthly_cap_cents || 5000) / 100),
-      );
       cloudFormHydrated = true;
-    } else {
-      cfgRegion = "us-east-1";
-      cfgProfile = "";
-      cfgOwnerTag = "solo";
-      cfgInstanceType = "t3.large";
-      cfgIdleSeconds = "3600";
-      budgetCapDollars = "50";
     }
-    cloudFormDirty = false;
+    if (!preserveDirty) {
+      cloudDirtyFields = new Set();
+    }
   }
 
-  function markCloudFormDirty() {
-    cloudFormDirty = true;
+  function markCloudFormDirty(field: CloudFormField) {
+    cloudFormRevision += 1;
+    if (!cloudDirtyFields.has(field)) {
+      const next = new Set(cloudDirtyFields);
+      next.add(field);
+      cloudDirtyFields = next;
+    }
   }
 
   function resetCloudForm() {
-    hydrateCloudForm(cloudConfig, budget);
+    cloudFormRevision += 1;
+    hydrateCloudForm(cloudConfig, budget, false);
   }
 
   // Provision VM form
@@ -166,9 +180,13 @@
       sessionsGen.next();
       sessions = [];
       lastBringBack = null;
+      startPrompt = "";
+      error = null;
+      notice = null;
       sessionsLoading = active;
       if (
         busyId === "start-session" ||
+        busyId?.startsWith("reconnect:") ||
         busyId?.startsWith("stop:") ||
         busyId?.startsWith("bringback:") ||
         busyId?.startsWith("cleanup:")
@@ -201,8 +219,9 @@
       if (!startRunnerId && nextRunners[0]) {
         startRunnerId = nextRunners[0].id;
       }
-      if (nextCfg && !cloudFormHydrated && !cloudFormDirty) {
-        hydrateCloudForm(nextCfg, nextBudget);
+      if (!cloudFormHydrated) {
+        hydrateCloudForm(nextCfg, nextBudget, true);
+        cloudFormHydrated = true;
       }
     } catch (err) {
       if (!globalGen.isCurrent(token)) return;
@@ -341,6 +360,8 @@
         signinAccount: startChoices.includes(startAccount) ? startAccount : null,
       });
       if (!tabScope.isCurrent(epoch)) return;
+      sessionsGen.next();
+      sessionsLoading = false;
       sessions = [started.session, ...sessions];
       startPrompt = "";
       notice = `Started remote ${started.session.launcher} session ${started.session.id} (tab ${started.terminal.id}).`;
@@ -353,15 +374,19 @@
   }
 
   async function handleReconnect(sessionId: string) {
-    busyId = `reconnect:${sessionId}`;
+    const epoch = tabScope.epoch;
+    const actionBusyId = `reconnect:${sessionId}`;
+    busyId = actionBusyId;
     error = null;
     try {
       const term = await reconnectRunnerSession({ sessionId });
+      if (!tabScope.isCurrent(epoch)) return;
       notice = `Reconnected session ${sessionId} in terminal tab ${term.id}.`;
     } catch (err) {
+      if (!tabScope.isCurrent(epoch)) return;
       error = formatError(err);
     } finally {
-      busyId = null;
+      if (tabScope.isCurrent(epoch) && busyId === actionBusyId) busyId = null;
     }
   }
 
@@ -374,10 +399,7 @@
       const outcome = await stopRunnerSession(sessionId);
       if (!tabScope.isCurrent(epoch)) return;
       notice = `${outcome.result}: ${outcome.detail}`;
-      const token = sessionsGen.next();
-      const nextSessions = await listRunnerSessions(repo);
-      if (!sessionsGen.isCurrent(token) || !tabScope.isCurrent(epoch)) return;
-      sessions = nextSessions;
+      await refreshSessions(repo);
     } catch (err) {
       if (!tabScope.isCurrent(epoch)) return;
       error = formatError(err);
@@ -396,10 +418,7 @@
       if (!tabScope.isCurrent(epoch)) return;
       lastBringBack = review;
       notice = `Brought back ${review.files_total} file(s) to quarantine ref ${review.quarantine_ref}${review.files_truncated ? " (the list shown is partial)" : ""}.`;
-      const token = sessionsGen.next();
-      const nextSessions = await listRunnerSessions(repo);
-      if (!sessionsGen.isCurrent(token) || !tabScope.isCurrent(epoch)) return;
-      sessions = nextSessions;
+      await refreshSessions(repo);
     } catch (err) {
       if (!tabScope.isCurrent(epoch)) return;
       error = formatError(err);
@@ -415,6 +434,8 @@
     try {
       await cleanupRunnerSession(sessionId);
       if (!tabScope.isCurrent(epoch)) return;
+      sessionsGen.next();
+      sessionsLoading = false;
       sessions = sessions.filter((s) => s.id !== sessionId);
       notice = `Cleaned up remote files for session ${sessionId}.`;
     } catch (err) {
@@ -499,15 +520,24 @@
       instance_type: cfgInstanceType.trim() || null,
       idle_destroy_after_s: idle.value,
     };
+    const submitRevision = cloudFormRevision;
     busyId = "save-cloud-cfg";
     error = null;
     notice = null;
     try {
       const savedConfig = await saveCloudVmsConfig(input);
+      globalGen.next();
+      loading = false;
       cloudConfig = savedConfig;
       const savedBudget = await setProvisionBudget(capCents);
+      globalGen.next();
+      loading = false;
       budget = savedBudget;
-      hydrateCloudForm(savedConfig, savedBudget);
+      if (cloudFormRevision === submitRevision) {
+        hydrateCloudForm(savedConfig, savedBudget, false);
+      } else {
+        cloudFormHydrated = true;
+      }
       notice = `Saved BYOK AWS cloud-vms.json (${savedConfig.region}, cap ${formatCentsUsd(capCents)}/mo).`;
     } catch (err) {
       error = formatError(err);
@@ -839,14 +869,14 @@
           {/if}
         </div>
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-          <input type="text" class="gp-field" placeholder="AWS CLI profile (no keys)" bind:value={cfgProfile} oninput={markCloudFormDirty} aria-label="AWS CLI profile" data-testid="cloud-profile-input" />
-          <input type="text" class="gp-field" placeholder="Region (us-east-1)" bind:value={cfgRegion} oninput={markCloudFormDirty} aria-label="AWS region" data-testid="cloud-region-input" />
-          <input type="text" class="gp-field" placeholder="Owner tag" bind:value={cfgOwnerTag} oninput={markCloudFormDirty} aria-label="Owner tag" data-testid="cloud-owner-input" />
+          <input type="text" class="gp-field" placeholder="AWS CLI profile (no keys)" bind:value={cfgProfile} oninput={() => markCloudFormDirty("profile")} aria-label="AWS CLI profile" data-testid="cloud-profile-input" />
+          <input type="text" class="gp-field" placeholder="Region (us-east-1)" bind:value={cfgRegion} oninput={() => markCloudFormDirty("region")} aria-label="AWS region" data-testid="cloud-region-input" />
+          <input type="text" class="gp-field" placeholder="Owner tag" bind:value={cfgOwnerTag} oninput={() => markCloudFormDirty("ownerTag")} aria-label="Owner tag" data-testid="cloud-owner-input" />
         </div>
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-          <input type="text" class="gp-field" placeholder="Instance type (t3.large)" bind:value={cfgInstanceType} oninput={markCloudFormDirty} aria-label="Instance type" data-testid="cloud-instance-input" />
-          <input type="number" min="1" class="gp-field" placeholder="Monthly cap ($)" bind:value={budgetCapDollars} oninput={markCloudFormDirty} aria-label="Monthly budget cap USD" data-testid="cloud-budget-input" />
-          <input type="number" min="60" class="gp-field" placeholder="Idle TTL (s)" bind:value={cfgIdleSeconds} oninput={markCloudFormDirty} aria-label="Idle destroy seconds" data-testid="cloud-idle-input" />
+          <input type="text" class="gp-field" placeholder="Instance type (t3.large)" bind:value={cfgInstanceType} oninput={() => markCloudFormDirty("instanceType")} aria-label="Instance type" data-testid="cloud-instance-input" />
+          <input type="number" min="1" class="gp-field" placeholder="Monthly cap ($)" bind:value={budgetCapDollars} oninput={() => markCloudFormDirty("budgetCap")} aria-label="Monthly budget cap USD" data-testid="cloud-budget-input" />
+          <input type="number" min="60" class="gp-field" placeholder="Idle TTL (s)" bind:value={cfgIdleSeconds} oninput={() => markCloudFormDirty("idleSeconds")} aria-label="Idle destroy seconds" data-testid="cloud-idle-input" />
         </div>
         <div class="flex items-center justify-end gap-2">
           {#if cloudFormDirty}
