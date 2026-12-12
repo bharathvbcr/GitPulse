@@ -762,6 +762,7 @@ pub(crate) fn build_container_spawn_spec(
         lane_id: None,
         provider: norm_provider,
         egress_proxy_addr: None,
+        egress_proxy_socket: None,
         degraded_reason: None,
     }
 }

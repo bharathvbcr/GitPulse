@@ -186,6 +186,27 @@ pub struct CredentialBinding {
     pub header_prefix: Option<String>,
 }
 
+/// Host-proxy AWS SigV4 signing rule bound to exact allowed `https://` origins.
+///
+/// The child environment receives only opaque placeholders; real AWS signing
+/// secrets stay strictly on the host inside `ProxySecretStore`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AwsSigV4Binding {
+    /// Exact allowed `https://` origins (e.g. `https://bedrock-runtime.us-east-1.amazonaws.com`).
+    pub allowed_origins: Vec<String>,
+    /// AWS region for SigV4 scope (e.g. `us-east-1`).
+    pub region: String,
+    /// AWS service name for SigV4 scope (e.g. `bedrock`).
+    pub service: String,
+    /// Environment variable holding the AWS access key ID (e.g. `AWS_ACCESS_KEY_ID`).
+    pub access_key_env: String,
+    /// Environment variable holding the AWS secret access key (e.g. `AWS_SECRET_ACCESS_KEY`).
+    pub secret_key_env: String,
+    /// Optional environment variable holding the AWS session token (e.g. `AWS_SESSION_TOKEN`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_token_env: Option<String>,
+}
+
 /// Outbound network policy enforced by Claude's sandbox or Waylode's egress proxy.
 ///
 /// Matches `#/$defs/egressPolicy` in `protocols/isolation/v1.schema.json`.
@@ -203,6 +224,9 @@ pub struct EgressPolicy {
     /// `additionalProperties: false` holds for standard policy documents).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub credential_bindings: Vec<CredentialBinding>,
+    /// Local host-only AWS SigV4 signing bindings (omitted on the wire when empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aws_sigv4_bindings: Vec<AwsSigV4Binding>,
 }
 
 impl Default for EgressPolicy {
@@ -213,6 +237,7 @@ impl Default for EgressPolicy {
             deny_raw_ips: true,
             inject_credential_origins: Vec::new(),
             credential_bindings: Vec::new(),
+            aws_sigv4_bindings: Vec::new(),
         }
     }
 }
@@ -242,6 +267,7 @@ impl EgressPolicy {
                 "https://api.x.ai".into(),
             ],
             credential_bindings: Vec::new(),
+            aws_sigv4_bindings: Vec::new(),
         }
     }
 }
@@ -388,6 +414,11 @@ pub struct IsolationSpawnSpec {
     pub provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress_proxy_addr: Option<String>,
+    /// Host path to the per-session `AF_UNIX` egress broker socket mounted into
+    /// Linux `--unshare-net` (`WaylodeBwrap`) or `--network=none` (`OciContainer`)
+    /// sandboxes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_proxy_socket: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub degraded_reason: Option<String>,
 }
@@ -420,8 +451,17 @@ impl IsolationSpawnSpec {
     /// injects credentials. Both sandbox branches of the spawn ask here.
     pub fn starts_egress_proxy(&self) -> bool {
         self.egress_proxy_addr.is_none()
+            && self.egress_proxy_socket.is_none()
             && (self.egress.mode == EgressMode::Allowlist
-                || !self.egress.credential_bindings.is_empty())
+                || !self.egress.credential_bindings.is_empty()
+                || !self.egress.aws_sigv4_bindings.is_empty())
+    }
+
+    /// Whether a per-session Unix domain socket broker is active for this spec.
+    pub fn has_active_unix_broker(&self) -> bool {
+        self.egress_proxy_socket
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
     }
 
     /// Why this session's `Allowlist` is not enforced, or `None` when it is.
@@ -435,7 +475,12 @@ impl IsolationSpawnSpec {
                 .and_then(proxy_port)
                 .is_none()
                 .then_some(EGRESS_OPEN_NO_PROXY_PORT),
-            SandboxOwner::WaylodeBwrap => Some(EGRESS_OPEN_BWRAP),
+            SandboxOwner::WaylodeBwrap => {
+                (!self.has_active_unix_broker()).then_some(EGRESS_OPEN_BWRAP)
+            }
+            SandboxOwner::OciContainer if self.posture == IsolationPosture::Container => {
+                (!self.has_active_unix_broker()).then_some(EGRESS_OPEN_CONTAINER)
+            }
             _ if self.posture == IsolationPosture::Container => Some(EGRESS_OPEN_CONTAINER),
             SandboxOwner::ProviderClaude => None,
             _ => Some(EGRESS_OPEN_UNCONFINED),
@@ -1337,6 +1382,7 @@ mod tests {
             lane_id: Some("lane-1".into()),
             provider: Some("shell".into()),
             egress_proxy_addr: Some("127.0.0.1:49999".into()),
+            egress_proxy_socket: None,
             degraded_reason: None,
         };
         let eff = spec.effective();
@@ -1346,6 +1392,27 @@ mod tests {
             .as_deref()
             .unwrap_or_default()
             .contains("oci default bridge"));
+    }
+
+    #[test]
+    fn linux_bwrap_and_oci_container_report_enforced_allowlist_only_with_unix_broker() {
+        for (owner, posture) in [
+            (SandboxOwner::WaylodeBwrap, IsolationPosture::Contained),
+            (SandboxOwner::OciContainer, IsolationPosture::Container),
+        ] {
+            let mut spec = egress_spec(owner, posture, EgressMode::Allowlist, None);
+            // Without an active Unix broker socket, effective() downgrades to Open.
+            let without = spec.effective();
+            assert_eq!(without.egress_mode, EgressMode::Open, "{owner:?}");
+            assert!(without.degraded_reason.is_some(), "{owner:?}");
+
+            // With an active Unix broker socket, effective() reports enforced Allowlist with no degradation.
+            spec.egress_proxy_socket = Some("/tmp/waylode-egress-test/proxy.sock".into());
+            let with = spec.effective();
+            assert_eq!(with.egress_mode, EgressMode::Allowlist, "{owner:?}");
+            assert_eq!(with.degraded_reason, None, "{owner:?}");
+            assert!(!spec.starts_egress_proxy(), "{owner:?}");
+        }
     }
 
     fn egress_spec(
@@ -1374,6 +1441,7 @@ mod tests {
             lane_id: None,
             provider: None,
             egress_proxy_addr: proxy.map(str::to_owned),
+            egress_proxy_socket: None,
             degraded_reason: None,
         }
     }

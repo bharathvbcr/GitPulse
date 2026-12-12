@@ -103,7 +103,10 @@ impl OciCliBackend {
             "--security-opt=no-new-privileges:true".to_owned(),
         ];
 
-        if cfg.egress.mode == EgressMode::DenyAll {
+        let use_network_none = cfg.egress.mode == EgressMode::DenyAll
+            || cfg.egress_proxy_socket.is_some()
+            || (cfg.egress.mode == EgressMode::Allowlist && cfg!(target_os = "linux"));
+        if use_network_none {
             args.push("--network=none".to_owned());
         } else if cfg.egress_proxy_addr.is_some()
             && cfg!(target_os = "linux")
@@ -121,6 +124,15 @@ impl OciCliBackend {
 
         args.push("--volume".to_owned());
         args.push(workspace_mount);
+
+        if let Some(ref host_sock) = cfg.egress_proxy_socket {
+            args.push("--volume".to_owned());
+            args.push(format!(
+                "{}:{}",
+                host_sock.display(),
+                crate::isolation::netns_bridge::SANDBOX_EGRESS_SOCKET_PATH
+            ));
+        }
 
         for ro in &cfg.extra_ro_mounts {
             args.push("--volume".to_owned());
@@ -421,6 +433,7 @@ mod tests {
                 },
                 egress: EgressPolicy::default(),
                 egress_proxy_addr: Some("127.0.0.1:49999".into()),
+                egress_proxy_socket: None,
                 env: HashMap::new(),
                 command: vec!["/bin/bash".into()],
                 extra_ro_mounts: Vec::new(),
@@ -462,6 +475,7 @@ mod tests {
             limits: ResourceLimits::default(),
             egress,
             egress_proxy_addr: Some("127.0.0.1:49999".into()),
+            egress_proxy_socket: None,
             env,
             command: vec![],
             extra_ro_mounts: vec![],
@@ -516,6 +530,7 @@ mod tests {
             limits: ResourceLimits::default(),
             egress: EgressPolicy::default(),
             egress_proxy_addr: None,
+            egress_proxy_socket: None,
             env: HashMap::new(),
             command: vec![],
             extra_ro_mounts: vec![],
@@ -527,5 +542,50 @@ mod tests {
         cfg.workspace_host_path = PathBuf::from("/tmp/host-repo/.git");
         let err = backend.build_run_args(&cfg).unwrap_err();
         assert!(err.contains("git-common-dir") || err.contains("git admin"));
+    }
+
+    #[test]
+    fn allowlist_container_enforces_network_none_and_mounts_only_session_socket() {
+        let backend = OciCliBackend::new(ContainerRuntimeKind::Docker);
+        let sock = PathBuf::from("/tmp/waylode-egress-test/proxy.sock");
+        let cfg = ContainerLaunchConfig {
+            lane_id: "lane-allowlist-unix".into(),
+            boot_id: "boot-1".into(),
+            repo_hash: "abcdef".into(),
+            image: "ubuntu:24.04".into(),
+            workspace_host_path: PathBuf::from("/tmp/isolated-lane"),
+            git_common_dir: None,
+            limits: ResourceLimits::default(),
+            egress: EgressPolicy::default_agent_allowlist(),
+            egress_proxy_addr: None,
+            egress_proxy_socket: Some(sock.clone()),
+            env: HashMap::new(),
+            command: vec![],
+            extra_ro_mounts: vec![],
+            use_linux_named_caches: false,
+        };
+        let args = backend.build_run_args(&cfg).unwrap();
+        assert!(args.contains(&"--network=none".to_owned()), "args={args:?}");
+        assert!(
+            !args.iter().any(|a| a.contains("host.docker.internal")),
+            "args must not add host-gateway when using --network=none: {args:?}"
+        );
+        let expected_mount = format!(
+            "{}:{}",
+            sock.display(),
+            crate::isolation::netns_bridge::SANDBOX_EGRESS_SOCKET_PATH
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--volume" && w[1] == expected_mount),
+            "expected session Unix socket volume mount {expected_mount} in {args:?}"
+        );
+        assert!(args.iter().any(|a| {
+            a == &format!(
+                "{}={}",
+                crate::isolation::netns_bridge::EGRESS_SOCKET_ENV_VAR,
+                crate::isolation::netns_bridge::SANDBOX_EGRESS_SOCKET_PATH
+            )
+        }));
     }
 }

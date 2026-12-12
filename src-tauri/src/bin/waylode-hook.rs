@@ -50,6 +50,10 @@ fn main() {
     // slot for hours and then becomes the build. It must start no hook
     // deadline and install no signal handler, so it is decided before either.
     #[cfg(unix)]
+    if let Some(code) = waylode_lib::isolation::netns_bridge::maybe_run_from_argv() {
+        std::process::exit(code);
+    }
+    #[cfg(unix)]
     if let Some(code) = hooks::lease_wrapper::maybe_run() {
         std::process::exit(code);
     }

@@ -136,6 +136,7 @@ pub(crate) fn describe_policy_weakenings(
         deny_raw_ips,
         inject_credential_origins,
         credential_bindings,
+        aws_sigv4_bindings: _,
     } = egress;
     let ResourceLimits {
         memory_mib,

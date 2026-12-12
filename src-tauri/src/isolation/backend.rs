@@ -119,7 +119,12 @@ pub(crate) fn collect_container_env(
         ordered.insert("HOME".to_owned(), "/home/waylode".to_owned());
     }
 
-    if let Some(proxy_addr) = &cfg.egress_proxy_addr {
+    if cfg.egress_proxy_socket.is_some() {
+        ordered.insert(
+            crate::isolation::netns_bridge::EGRESS_SOCKET_ENV_VAR.to_owned(),
+            crate::isolation::netns_bridge::SANDBOX_EGRESS_SOCKET_PATH.to_owned(),
+        );
+    } else if let Some(proxy_addr) = &cfg.egress_proxy_addr {
         let gateway_addr = proxy_addr.replace("127.0.0.1", "host.docker.internal");
         let proxy_url = format!("http://{gateway_addr}");
         for var in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
@@ -206,6 +211,9 @@ pub struct ContainerLaunchConfig {
     pub limits: ResourceLimits,
     pub egress: EgressPolicy,
     pub egress_proxy_addr: Option<String>,
+    /// Host path to the per-session `AF_UNIX` egress broker socket mounted into
+    /// Linux `--network=none` containers at `/run/waylode-egress/proxy.sock`.
+    pub egress_proxy_socket: Option<PathBuf>,
     pub env: HashMap<String, String>,
     pub command: Vec<String>,
     pub extra_ro_mounts: Vec<String>,

@@ -20,21 +20,29 @@
 //! - Every decision is recorded in a bounded ring buffer (`EgressAuditLog`) with
 //!   secrets redacted.
 
-use crate::isolation::policy::{EgressMode, EgressPolicy};
+use crate::isolation::policy::{AwsSigV4Binding, EgressMode, EgressPolicy};
 use base64::Engine as _;
-use std::collections::{HashMap, VecDeque};
-use std::net::{IpAddr, SocketAddr};
+use sha2::{Digest as _, Sha256};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, Semaphore};
 use url::Url;
 
 pub const DEFAULT_AUDIT_CAPACITY: usize = 1024;
+/// Path prefix for origin-bound local TLS reverse-proxy requests:
+/// `http://<local-or-unix>/_waylode_tls/<host>[:<port>]/<path>`.
+pub const REVERSE_PROXY_PREFIX: &str = "/_waylode_tls/";
 const MAX_REQUEST_HEAD_BYTES: usize = 64 * 1024;
+const MAX_SIGV4_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CONCURRENT_PROXY_CONNS: usize = 128;
 const PROXY_HEAD_TIMEOUT: Duration = Duration::from_secs(15);
+static UNIX_SOCKET_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -393,8 +401,235 @@ pub fn matching_credential_headers<'a>(
     headers
 }
 
+/// Finds matching [`CredentialBinding`] entries whose `allowed_origins` exactly contain `origin`
+/// for verified `https://` reverse-proxy upstreams.
+///
+/// Only called by the host's origin-bound TLS reverse-proxy handler after validating the
+/// target host against `EgressPolicy`, verifying all resolved IPs against SSRF rules, and
+/// upgrading the upstream connection to verified TLS.
+pub fn matching_tls_credential_headers<'a>(
+    policy: &'a EgressPolicy,
+    secrets: &'a ProxySecretStore,
+    origin: &str,
+) -> Vec<(String, String)> {
+    let Some(norm_origin) = canonical_origin(origin) else {
+        return Vec::new();
+    };
+    if !norm_origin.starts_with("https://") {
+        return Vec::new();
+    }
+    let mut headers = Vec::new();
+    for binding in &policy.credential_bindings {
+        let origin_allowed = binding
+            .allowed_origins
+            .iter()
+            .filter_map(|o| canonical_origin(o))
+            .any(|o| o == norm_origin);
+        if !origin_allowed {
+            continue;
+        }
+        if let Some(secret) = secrets.secrets_by_env.get(&binding.env_var) {
+            if !secret.is_empty() {
+                let value = match &binding.header_prefix {
+                    Some(prefix) => format!("{prefix}{secret}"),
+                    None => secret.clone(),
+                };
+                headers.push((binding.header_name.clone(), value));
+            }
+        }
+    }
+    headers
+}
+
+/// Finds the first [`AwsSigV4Binding`] whose `allowed_origins` exactly contain `origin` (`https://...`).
+pub fn matching_aws_sigv4_binding<'a>(
+    policy: &'a EgressPolicy,
+    origin: &str,
+) -> Option<&'a AwsSigV4Binding> {
+    let norm_origin = canonical_origin(origin)?;
+    if !norm_origin.starts_with("https://") {
+        return None;
+    }
+    policy.aws_sigv4_bindings.iter().find(|binding| {
+        binding
+            .allowed_origins
+            .iter()
+            .filter_map(|o| canonical_origin(o))
+            .any(|o| o == norm_origin)
+    })
+}
+
+/// Pure-Rust RFC 2104 HMAC-SHA256 using `sha2::Sha256` (zero extra crate dependencies).
+fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    const BLOCK_SIZE: usize = 64;
+    let mut k_block = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        let hashed = Sha256::digest(key);
+        k_block[..32].copy_from_slice(&hashed);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; BLOCK_SIZE];
+    let mut opad = [0x5cu8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(msg);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    let out = outer.finalize();
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&out);
+    arr
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    hex_lower(&Sha256::digest(data))
+}
+
+/// Formats a UTC `SystemTime` as `(amz_date: YYYYMMDDTHHMMSSZ, date_stamp: YYYYMMDD)`.
+fn format_amz_utc_timestamp(now: SystemTime) -> (String, String) {
+    let secs = now
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    // Howard Hinnant civil_from_days algorithm (no chrono dependency needed).
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+
+    let date_stamp = format!("{year:04}{m:02}{d:02}");
+    let amz_date = format!("{date_stamp}T{hour:02}{min:02}{sec:02}Z");
+    (amz_date, date_stamp)
+}
+
+/// Computes AWS SigV4 authorization headers (`x-amz-date`, `x-amz-content-sha256`,
+/// optional `x-amz-security-token`, and `authorization`) entirely on the host.
+pub(crate) fn compute_aws_sigv4_headers(
+    method: &str,
+    canonical_uri: &str,
+    canonical_query: &str,
+    host_header: &str,
+    payload: &[u8],
+    binding: &AwsSigV4Binding,
+    secrets: &ProxySecretStore,
+    amz_date: &str,
+    date_stamp: &str,
+) -> Option<Vec<(String, String)>> {
+    let access_key = secrets
+        .secrets_by_env
+        .get(&binding.access_key_env)
+        .filter(|s| !s.is_empty())?;
+    let secret_key = secrets
+        .secrets_by_env
+        .get(&binding.secret_key_env)
+        .filter(|s| !s.is_empty())?;
+    let session_token = binding
+        .session_token_env
+        .as_deref()
+        .and_then(|env_var| secrets.secrets_by_env.get(env_var))
+        .filter(|s| !s.is_empty());
+
+    let payload_hash = sha256_hex(payload);
+
+    let mut signed = BTreeMap::<String, String>::new();
+    signed.insert("host".to_owned(), host_header.trim().to_ascii_lowercase());
+    signed.insert("x-amz-content-sha256".to_owned(), payload_hash.clone());
+    signed.insert("x-amz-date".to_owned(), amz_date.to_owned());
+    if let Some(tok) = session_token {
+        signed.insert("x-amz-security-token".to_owned(), tok.trim().to_owned());
+    }
+
+    let mut canonical_headers = String::new();
+    let mut signed_header_names = Vec::with_capacity(signed.len());
+    for (k, v) in &signed {
+        canonical_headers.push_str(k);
+        canonical_headers.push(':');
+        canonical_headers.push_str(v);
+        canonical_headers.push('\n');
+        signed_header_names.push(k.as_str());
+    }
+    let signed_headers_str = signed_header_names.join(";");
+
+    let uri = if canonical_uri.is_empty() {
+        "/"
+    } else {
+        canonical_uri
+    };
+    let canonical_request = format!(
+        "{}\n{}\n{}\n{}\n{}\n{}",
+        method.to_ascii_uppercase(),
+        uri,
+        canonical_query,
+        canonical_headers,
+        signed_headers_str,
+        payload_hash
+    );
+
+    let credential_scope = format!(
+        "{date_stamp}/{}/{}/aws4_request",
+        binding.region, binding.service
+    );
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{}",
+        sha256_hex(canonical_request.as_bytes())
+    );
+
+    let k_date = hmac_sha256(
+        format!("AWS4{secret_key}").as_bytes(),
+        date_stamp.as_bytes(),
+    );
+    let k_region = hmac_sha256(&k_date, binding.region.as_bytes());
+    let k_service = hmac_sha256(&k_region, binding.service.as_bytes());
+    let k_signing = hmac_sha256(&k_service, b"aws4_request");
+    let signature = hex_lower(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+
+    let authorization = format!(
+        "AWS4-HMAC-SHA256 Credential={access_key}/{credential_scope}, SignedHeaders={signed_headers_str}, Signature={signature}"
+    );
+
+    let mut out = vec![
+        ("x-amz-date".to_owned(), amz_date.to_owned()),
+        ("x-amz-content-sha256".to_owned(), payload_hash),
+    ];
+    if let Some(tok) = session_token {
+        out.push(("x-amz-security-token".to_owned(), tok.clone()));
+    }
+    out.push(("authorization".to_owned(), authorization));
+    Some(out)
+}
+
 /// Builds a sanitized child environment map:
-/// - Strips every real secret named in `policy.credential_bindings` (replacing with placeholder).
+/// - Strips every real secret named in `policy.credential_bindings` and `policy.aws_sigv4_bindings`
+///   (replacing with opaque placeholders).
 /// - Injects `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` pointing to `proxy_url`.
 pub fn sanitized_child_env(
     base_env: &[(String, String)],
@@ -408,24 +643,45 @@ pub fn sanitized_child_env(
             format!("waylode-proxy-placeholder:{}", binding.env_var),
         );
     }
-    for key in [
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "http_proxy",
-        "https_proxy",
-        "all_proxy",
-    ] {
-        out.insert(key.to_owned(), proxy_url.to_owned());
+    for sigv4 in &policy.aws_sigv4_bindings {
+        out.insert(
+            sigv4.access_key_env.clone(),
+            format!("waylode-proxy-placeholder:{}", sigv4.access_key_env),
+        );
+        out.insert(
+            sigv4.secret_key_env.clone(),
+            format!("waylode-proxy-placeholder:{}", sigv4.secret_key_env),
+        );
+        if let Some(ref tok_env) = sigv4.session_token_env {
+            out.insert(
+                tok_env.clone(),
+                format!("waylode-proxy-placeholder:{tok_env}"),
+            );
+        }
+    }
+    if !proxy_url.is_empty() {
+        for key in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            out.insert(key.to_owned(), proxy_url.to_owned());
+        }
     }
     out
 }
 
-/// Running Tokio loopback egress proxy handle. Shuts down cleanly on [`EgressProxyHandle::shutdown`] or drop.
+/// Running Tokio loopback or Unix-socket egress proxy handle.
+/// Shuts down cleanly and removes any session Unix socket directory on [`EgressProxyHandle::shutdown`] or drop.
 pub struct EgressProxyHandle {
     pub addr: SocketAddr,
+    pub socket_path: Option<PathBuf>,
     pub audit: EgressAuditLog,
     shutdown_tx: Option<oneshot::Sender<()>>,
+    cleanup_dir: Option<PathBuf>,
 }
 
 impl EgressProxyHandle {
@@ -437,6 +693,16 @@ impl EgressProxyHandle {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
+        self.cleanup_socket_dir();
+    }
+
+    fn cleanup_socket_dir(&mut self) {
+        if let Some(sock) = self.socket_path.as_ref() {
+            let _ = std::fs::remove_file(sock);
+        }
+        if let Some(dir) = self.cleanup_dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }
 
@@ -445,7 +711,14 @@ impl Drop for EgressProxyHandle {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
+        self.cleanup_socket_dir();
     }
+}
+
+enum ProxyListener {
+    Tcp(TcpListener),
+    #[cfg(unix)]
+    Unix(tokio::net::UnixListener),
 }
 
 /// The accept loop of a bound proxy, returned beside its handle. It runs only
@@ -453,7 +726,7 @@ impl Drop for EgressProxyHandle {
 /// detached on a runtime: a panic in the loop reaches the owner's thread, and
 /// the loop joins every connection it starts and logs one that panicked.
 pub struct EgressProxyServer {
-    listener: TcpListener,
+    listener: ProxyListener,
     policy: Arc<EgressPolicy>,
     secrets: Arc<ProxySecretStore>,
     audit: EgressAuditLog,
@@ -461,6 +734,7 @@ pub struct EgressProxyServer {
     semaphore: Arc<Semaphore>,
     shutdown_rx: oneshot::Receiver<()>,
     allow_loopback_for_test: bool,
+    tls_config_override: Option<Arc<rustls::ClientConfig>>,
 }
 
 impl EgressProxyServer {
@@ -476,36 +750,212 @@ impl EgressProxyServer {
             semaphore,
             mut shutdown_rx,
             allow_loopback_for_test,
+            tls_config_override,
         } = self;
         let mut connections = tokio::task::JoinSet::new();
-        loop {
-            tokio::select! {
-                _ = &mut shutdown_rx => break,
-                Some(joined) = connections.join_next(), if !connections.is_empty() => {
-                    if let Err(error) = joined {
-                        if error.is_panic() {
-                            log::error!(target: "isolation", "an egress proxy connection panicked: {error}");
+        match listener {
+            ProxyListener::Tcp(tcp_listener) => loop {
+                tokio::select! {
+                    _ = &mut shutdown_rx => break,
+                    Some(joined) = connections.join_next(), if !connections.is_empty() => {
+                        if let Err(error) = joined {
+                            if error.is_panic() {
+                                log::error!(target: "isolation", "an egress proxy connection panicked: {error}");
+                            }
                         }
                     }
+                    accepted = tcp_listener.accept() => {
+                        let Ok((stream, _peer)) = accepted else { break };
+                        let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
+                            drop(stream);
+                            continue;
+                        };
+                        let policy = Arc::clone(&policy);
+                        let secrets = Arc::clone(&secrets);
+                        let audit = audit.clone();
+                        let auth = auth_token.clone();
+                        let tls_cfg = tls_config_override.clone();
+                        connections.spawn(async move {
+                            let _permit = permit;
+                            let _ = handle_client(
+                                stream,
+                                policy,
+                                secrets,
+                                audit,
+                                auth,
+                                allow_loopback_for_test,
+                                false,
+                                tls_cfg,
+                            )
+                            .await;
+                        });
+                    }
                 }
-                accepted = listener.accept() => {
-                    let Ok((stream, _peer)) = accepted else { break };
-                    let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
-                        drop(stream);
-                        continue;
-                    };
-                    let policy = Arc::clone(&policy);
-                    let secrets = Arc::clone(&secrets);
-                    let audit = audit.clone();
-                    let auth = auth_token.clone();
-                    connections.spawn(async move {
-                        let _permit = permit;
-                        let _ = handle_client(stream, policy, secrets, audit, auth, allow_loopback_for_test).await;
-                    });
+            },
+            #[cfg(unix)]
+            ProxyListener::Unix(unix_listener) => loop {
+                tokio::select! {
+                    _ = &mut shutdown_rx => break,
+                    Some(joined) = connections.join_next(), if !connections.is_empty() => {
+                        if let Err(error) = joined {
+                            if error.is_panic() {
+                                log::error!(target: "isolation", "an egress proxy unix connection panicked: {error}");
+                            }
+                        }
+                    }
+                    accepted = unix_listener.accept() => {
+                        let Ok((stream, _peer)) = accepted else { break };
+                        let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
+                            drop(stream);
+                            continue;
+                        };
+                        let policy = Arc::clone(&policy);
+                        let secrets = Arc::clone(&secrets);
+                        let audit = audit.clone();
+                        let auth = auth_token.clone();
+                        let tls_cfg = tls_config_override.clone();
+                        connections.spawn(async move {
+                            let _permit = permit;
+                            let _ = handle_client(
+                                stream,
+                                policy,
+                                secrets,
+                                audit,
+                                auth,
+                                allow_loopback_for_test,
+                                true,
+                                tls_cfg,
+                            )
+                            .await;
+                        });
+                    }
                 }
-            }
+            },
         }
     }
+}
+
+/// Allocates a private `0o700` host directory for a single session's `AF_UNIX`
+/// egress broker socket and returns `(socket_dir, socket_path)`.
+#[cfg(unix)]
+pub fn allocate_session_egress_socket_path(
+    session_hint: &str,
+) -> Result<(PathBuf, PathBuf), String> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let clean: String = session_hint
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(24)
+        .collect();
+    let seq = UNIX_SOCKET_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir_name = format!(
+        "waylode-egress-{}-{}-{seq}",
+        if clean.is_empty() {
+            "ses"
+        } else {
+            clean.as_str()
+        },
+        std::process::id()
+    );
+    let dir = std::env::temp_dir().join(dir_name);
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("failed to create session egress socket dir: {e}"))?;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("failed to chmod 0700 session egress socket dir: {e}"))?;
+    let sock_path = dir.join("proxy.sock");
+    Ok((dir, sock_path))
+}
+
+/// Binds the async HTTP/CONNECT/TLS-reverse-proxy egress broker on a per-session
+/// Unix domain socket (`AF_UNIX`) inside a `0o700` host directory.
+///
+/// When `container_accessible` is `true` (OCI containers running as `--user 1000:1000`),
+/// the socket inode is `0o666` while its host parent directory remains `0o700` and ONLY
+/// the socket file itself is bind-mounted into the container. For same-UID `bwrap`,
+/// the socket inode is `0o600`.
+#[cfg(unix)]
+pub async fn start_unix_egress_proxy_with_audit(
+    session_hint: &str,
+    policy: EgressPolicy,
+    secrets: ProxySecretStore,
+    audit: EgressAuditLog,
+    auth_token: Option<String>,
+    container_accessible: bool,
+) -> Result<(EgressProxyHandle, EgressProxyServer), String> {
+    start_unix_egress_proxy_inner(
+        session_hint,
+        policy,
+        secrets,
+        audit,
+        auth_token,
+        container_accessible,
+        false,
+        None,
+    )
+    .await
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+async fn start_unix_egress_proxy_inner(
+    session_hint: &str,
+    policy: EgressPolicy,
+    secrets: ProxySecretStore,
+    audit: EgressAuditLog,
+    auth_token: Option<String>,
+    container_accessible: bool,
+    allow_loopback_for_test: bool,
+    tls_config_override: Option<Arc<rustls::ClientConfig>>,
+) -> Result<(EgressProxyHandle, EgressProxyServer), String> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let (dir, sock_path) = allocate_session_egress_socket_path(session_hint)?;
+    let listener = match tokio::net::UnixListener::bind(&sock_path) {
+        Ok(l) => l,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(format!(
+                "Fail-closed: failed to bind session egress Unix socket '{}': {e}",
+                sock_path.display()
+            ));
+        }
+    };
+    let mode = if container_accessible { 0o666 } else { 0o600 };
+    if let Err(e) = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(mode)) {
+        let _ = std::fs::remove_file(&sock_path);
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(format!(
+            "Fail-closed: failed to chmod session egress Unix socket '{}': {e}",
+            sock_path.display()
+        ));
+    }
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server = EgressProxyServer {
+        listener: ProxyListener::Unix(listener),
+        policy: Arc::new(policy),
+        secrets: Arc::new(secrets),
+        audit: audit.clone(),
+        auth_token: auth_token.map(Arc::new),
+        semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_PROXY_CONNS)),
+        shutdown_rx,
+        allow_loopback_for_test,
+        tls_config_override,
+    };
+    let handle = EgressProxyHandle {
+        addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        socket_path: Some(sock_path),
+        audit,
+        shutdown_tx: Some(shutdown_tx),
+        cleanup_dir: Some(dir),
+    };
+    Ok((handle, server))
 }
 
 /// Binds the async HTTP/CONNECT egress proxy on `127.0.0.1:0` with a fresh audit
@@ -544,7 +994,7 @@ async fn start_egress_proxy_inner(
         .map_err(|e| format!("failed to query proxy local_addr: {e}"))?;
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let server = EgressProxyServer {
-        listener,
+        listener: ProxyListener::Tcp(listener),
         policy: Arc::new(policy),
         secrets: Arc::new(secrets),
         audit: audit.clone(),
@@ -552,11 +1002,14 @@ async fn start_egress_proxy_inner(
         semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_PROXY_CONNS)),
         shutdown_rx,
         allow_loopback_for_test,
+        tls_config_override: None,
     };
     let handle = EgressProxyHandle {
         addr,
+        socket_path: None,
         audit,
         shutdown_tx: Some(shutdown_tx),
+        cleanup_dir: None,
     };
     Ok((handle, server))
 }
@@ -568,8 +1021,8 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-async fn write_error_response(
-    stream: &mut TcpStream,
+async fn write_error_response<S: AsyncWrite + Unpin>(
+    stream: &mut S,
     status: u16,
     reason: &str,
     body: &str,
@@ -583,8 +1036,8 @@ async fn write_error_response(
 }
 
 /// Reads a single `\n`-terminated header line without ever allocating more than `remaining_cap` bytes.
-async fn read_bounded_line(
-    reader: &mut BufReader<TcpStream>,
+async fn read_bounded_line<S: AsyncRead + Unpin>(
+    reader: &mut BufReader<S>,
     remaining_cap: usize,
 ) -> Result<Option<(String, usize)>, String> {
     let mut line = Vec::new();
@@ -662,13 +1115,57 @@ fn check_proxy_authorization(head_lines: &[String], expected_token: Option<&str>
     false
 }
 
-async fn handle_client(
-    stream: TcpStream,
+/// Parses an origin-bound TLS reverse-proxy target of the form:
+/// `/_waylode_tls/<host>[:<port>][/<path>[?<query>]]`
+/// returning `(host, port, canonical_https_origin, path, query)`.
+pub(crate) fn parse_reverse_proxy_target(
+    target: &str,
+) -> Option<(String, u16, String, String, String)> {
+    let rest = target.strip_prefix(REVERSE_PROXY_PREFIX)?;
+    let (authority, path_and_query) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    if authority.is_empty() || authority.contains('@') || authority.contains('?') {
+        return None;
+    }
+    let (host, port) = split_host_port(authority, 443);
+    if host.is_empty() || port == 0 {
+        return None;
+    }
+    let origin = if port == 443 {
+        canonical_origin(&format!("https://{host}"))?
+    } else {
+        canonical_origin(&format!("https://{host}:{port}"))?
+    };
+    let (path, query) = match path_and_query.split_once('?') {
+        Some((p, q)) => (p.to_owned(), q.to_owned()),
+        None => (path_and_query.to_owned(), String::new()),
+    };
+    Some((host, port, origin, path, query))
+}
+
+fn parse_content_length(head_lines: &[String]) -> Option<usize> {
+    for line in head_lines.iter().skip(1) {
+        if let Some((name, val)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                return val.trim().parse::<usize>().ok();
+            }
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_client<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
     policy: Arc<EgressPolicy>,
     secrets: Arc<ProxySecretStore>,
     audit: EgressAuditLog,
     auth_token: Option<Arc<String>>,
     allow_loopback_for_test: bool,
+    over_session_unix_socket: bool,
+    tls_config_override: Option<Arc<rustls::ClientConfig>>,
 ) -> Result<(), String> {
     let mut reader = BufReader::new(stream);
     let mut head_lines: Vec<String> = Vec::new();
@@ -720,9 +1217,17 @@ async fn handle_client(
     let target = parts.next().unwrap_or_default().to_owned();
     let version = parts.next().unwrap_or("HTTP/1.1").to_owned();
 
+    // Preserve any body bytes already buffered by `BufReader` before unwrapping.
+    let buffered_body_prefix = reader.buffer().to_vec();
     let mut client = reader.into_inner();
 
-    if !check_proxy_authorization(&head_lines, auth_token.as_deref().map(String::as_str)) {
+    let is_reverse_proxy = target.starts_with(REVERSE_PROXY_PREFIX);
+    // Requests arriving over the private per-session Unix socket are already
+    // isolated to that single session; reverse-proxy SDK calls do not attach
+    // `Proxy-Authorization`, whereas TCP proxy calls still require it.
+    let auth_ok = (over_session_unix_socket && is_reverse_proxy)
+        || check_proxy_authorization(&head_lines, auth_token.as_deref().map(String::as_str));
+    if !auth_ok {
         audit.record(EgressAuditEntry {
             timestamp_secs: now_secs(),
             method,
@@ -740,6 +1245,23 @@ async fn handle_client(
         )
         .await;
         return Ok(());
+    }
+
+    if is_reverse_proxy {
+        return handle_tls_reverse_proxy(
+            client,
+            &method,
+            &target,
+            &version,
+            &head_lines,
+            buffered_body_prefix,
+            &policy,
+            &secrets,
+            &audit,
+            allow_loopback_for_test,
+            tls_config_override,
+        )
+        .await;
     }
 
     if method.eq_ignore_ascii_case("CONNECT") {
@@ -936,8 +1458,240 @@ async fn handle_client(
         .write_all(outbound_req.as_bytes())
         .await
         .map_err(|e| format!("upstream write error: {e}"))?;
+    if !buffered_body_prefix.is_empty() {
+        upstream
+            .write_all(&buffered_body_prefix)
+            .await
+            .map_err(|e| format!("upstream body prefix write error: {e}"))?;
+    }
 
     let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    Ok(())
+}
+
+/// Origin-bound local reverse-proxy mode: accepts plain HTTP over the session
+/// socket (`/_waylode_tls/<host>[:<port>]/<path>`), enforces allowlist + SSRF +
+/// DNS-rebinding IP checks, attaches real API keys or AWS SigV4 headers on the
+/// host, and opens a verified TLS connection (using OS roots, never MITM CA)
+/// to the exact allowlisted HTTPS upstream.
+#[allow(clippy::too_many_arguments)]
+async fn handle_tls_reverse_proxy<S: AsyncRead + AsyncWrite + Unpin>(
+    mut client: S,
+    method: &str,
+    target: &str,
+    version: &str,
+    head_lines: &[String],
+    mut buffered_body_prefix: Vec<u8>,
+    policy: &EgressPolicy,
+    secrets: &ProxySecretStore,
+    audit: &EgressAuditLog,
+    allow_loopback_for_test: bool,
+    tls_config_override: Option<Arc<rustls::ClientConfig>>,
+) -> Result<(), String> {
+    let Some((host, port, origin, path, query)) = parse_reverse_proxy_target(target) else {
+        audit.record(EgressAuditEntry {
+            timestamp_secs: now_secs(),
+            method: method.to_owned(),
+            target_host: String::new(),
+            target_origin: String::new(),
+            decision: EgressDecision::BlockedInvalidTarget,
+            credential_injected: false,
+            detail: "invalid reverse-proxy target".into(),
+        });
+        let _ = write_error_response(
+            &mut client,
+            400,
+            "Bad Request",
+            "Invalid reverse-proxy target",
+        )
+        .await;
+        return Ok(());
+    };
+
+    let host_decision = evaluate_egress_host(policy, &host, allow_loopback_for_test);
+    if host_decision != EgressDecision::Allowed {
+        audit.record(EgressAuditEntry {
+            timestamp_secs: now_secs(),
+            method: method.to_owned(),
+            target_host: host.clone(),
+            target_origin: origin,
+            decision: host_decision,
+            credential_injected: false,
+            detail: format!("blocked TLS reverse-proxy request to {host}"),
+        });
+        let _ = write_error_response(
+            &mut client,
+            403,
+            "Forbidden",
+            "Blocked by Waylode egress policy",
+        )
+        .await;
+        return Ok(());
+    }
+
+    let validated_addrs =
+        match resolve_and_validate_addrs(&host, port, allow_loopback_for_test).await {
+            Ok(addrs) => addrs,
+            Err((decision, detail)) => {
+                audit.record(EgressAuditEntry {
+                    timestamp_secs: now_secs(),
+                    method: method.to_owned(),
+                    target_host: host.clone(),
+                    target_origin: origin,
+                    decision,
+                    credential_injected: false,
+                    detail,
+                });
+                let _ = write_error_response(
+                    &mut client,
+                    403,
+                    "Forbidden",
+                    "Blocked by Waylode egress policy",
+                )
+                .await;
+                return Ok(());
+            }
+        };
+
+    let host_header = if port == 443 {
+        host.clone()
+    } else {
+        format!("{host}:{port}")
+    };
+
+    let mut injected_headers = matching_tls_credential_headers(policy, secrets, &origin);
+    let sigv4_binding = matching_aws_sigv4_binding(policy, &origin);
+
+    // If AWS SigV4 signing is bound for this exact origin, read the bounded request
+    // body so the host can compute the canonical SHA-256 payload digest and signature.
+    let mut sigv4_body: Option<Vec<u8>> = None;
+    if let Some(binding) = sigv4_binding {
+        let content_len = parse_content_length(head_lines).unwrap_or(0);
+        if content_len > MAX_SIGV4_BODY_BYTES {
+            let _ = write_error_response(
+                &mut client,
+                413,
+                "Payload Too Large",
+                "SigV4 request body exceeds limit",
+            )
+            .await;
+            return Ok(());
+        }
+        let mut body = std::mem::take(&mut buffered_body_prefix);
+        if body.len() < content_len {
+            let remaining = content_len - body.len();
+            let mut rest = vec![0u8; remaining];
+            client
+                .read_exact(&mut rest)
+                .await
+                .map_err(|e| format!("failed reading SigV4 request body: {e}"))?;
+            body.extend_from_slice(&rest);
+        }
+        body.truncate(content_len);
+        let (amz_date, date_stamp) = format_amz_utc_timestamp(SystemTime::now());
+        if let Some(sigv4_headers) = compute_aws_sigv4_headers(
+            method,
+            &path,
+            &query,
+            &host_header,
+            &body,
+            binding,
+            secrets,
+            &amz_date,
+            &date_stamp,
+        ) {
+            injected_headers.extend(sigv4_headers);
+        }
+        sigv4_body = Some(body);
+    }
+
+    let tls_config = match tls_config_override {
+        Some(cfg) => cfg,
+        None => crate::remote::tunnel::relay_tls_client_config()
+            .map_err(|e| format!("TLS reverse-proxy root store error: {e}"))?,
+    };
+    let server_name = rustls::pki_types::ServerName::try_from(host.clone())
+        .map_err(|e| format!("invalid TLS SNI server name '{host}': {e}"))?;
+
+    let tcp = TcpStream::connect(validated_addrs.as_slice())
+        .await
+        .map_err(|e| format!("TLS reverse-proxy upstream TCP connect failed: {e}"))?;
+    let connector = tokio_rustls::TlsConnector::from(tls_config);
+    let mut upstream = connector
+        .connect(server_name, tcp)
+        .await
+        .map_err(|e| format!("TLS reverse-proxy handshake failed for {host}: {e}"))?;
+
+    audit.record(EgressAuditEntry {
+        timestamp_secs: now_secs(),
+        method: method.to_owned(),
+        target_host: host.clone(),
+        target_origin: origin,
+        decision: EgressDecision::Allowed,
+        credential_injected: !injected_headers.is_empty(),
+        detail: "TLS reverse-proxy request forwarded".into(),
+    });
+
+    let path_and_query = if query.is_empty() {
+        path
+    } else {
+        format!("{path}?{query}")
+    };
+    let mut outbound_req = format!("{method} {path_and_query} {version}\r\n");
+    outbound_req.push_str(&format!("Host: {host_header}\r\n"));
+
+    let injected_names: Vec<String> = injected_headers
+        .iter()
+        .map(|(k, _)| k.to_ascii_lowercase())
+        .collect();
+    for header in head_lines.iter().skip(1) {
+        let lower = header.to_ascii_lowercase();
+        if lower.starts_with("proxy-connection:")
+            || lower.starts_with("proxy-authorization:")
+            || lower.starts_with("host:")
+            || lower.starts_with("connection:")
+        {
+            continue;
+        }
+        if let Some((name, _)) = header.split_once(':') {
+            if injected_names.contains(&name.trim().to_ascii_lowercase()) {
+                continue;
+            }
+        }
+        outbound_req.push_str(header);
+        outbound_req.push_str("\r\n");
+    }
+    outbound_req.push_str("Connection: close\r\n");
+    for (name, val) in &injected_headers {
+        outbound_req.push_str(&format!("{name}: {val}\r\n"));
+    }
+    outbound_req.push_str("\r\n");
+
+    upstream
+        .write_all(outbound_req.as_bytes())
+        .await
+        .map_err(|e| format!("TLS upstream header write error: {e}"))?;
+    if let Some(body) = sigv4_body {
+        if !body.is_empty() {
+            upstream
+                .write_all(&body)
+                .await
+                .map_err(|e| format!("TLS upstream SigV4 body write error: {e}"))?;
+        }
+        upstream
+            .flush()
+            .await
+            .map_err(|e| format!("TLS upstream flush error: {e}"))?;
+        let _ = tokio::io::copy(&mut upstream, &mut client).await;
+    } else {
+        if !buffered_body_prefix.is_empty() {
+            upstream
+                .write_all(&buffered_body_prefix)
+                .await
+                .map_err(|e| format!("TLS upstream body prefix write error: {e}"))?;
+        }
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    }
     Ok(())
 }
 
@@ -1167,6 +1921,7 @@ mod tests {
                 header_name: "x-api-key".into(),
                 header_prefix: None,
             }],
+            aws_sigv4_bindings: Vec::new(),
         };
         let mut secrets = ProxySecretStore::default();
         secrets
@@ -1235,5 +1990,166 @@ mod tests {
 
         let _ = tokio::join!(t1, t2);
         proxy.shutdown();
+    }
+
+    #[test]
+    fn reverse_proxy_target_parser_extracts_origin_path_and_query() {
+        let (host, port, origin, path, query) =
+            parse_reverse_proxy_target("/_waylode_tls/api.anthropic.com/v1/messages?beta=true")
+                .unwrap();
+        assert_eq!(host, "api.anthropic.com");
+        assert_eq!(port, 443);
+        assert_eq!(origin, "https://api.anthropic.com");
+        assert_eq!(path, "/v1/messages");
+        assert_eq!(query, "beta=true");
+
+        let (host2, port2, origin2, path2, query2) =
+            parse_reverse_proxy_target("/_waylode_tls/127.0.0.1:8443/v1/chat").unwrap();
+        assert_eq!(host2, "127.0.0.1");
+        assert_eq!(port2, 8443);
+        assert_eq!(origin2, "https://127.0.0.1:8443");
+        assert_eq!(path2, "/v1/chat");
+        assert_eq!(query2, "");
+
+        assert!(parse_reverse_proxy_target("/_waylode_tls/user@evil.com/").is_none());
+        assert!(parse_reverse_proxy_target("/not-reverse/api.anthropic.com/").is_none());
+    }
+
+    #[test]
+    fn aws_sigv4_host_signing_and_child_env_sanitization() {
+        let binding = AwsSigV4Binding {
+            allowed_origins: vec!["https://bedrock-runtime.us-east-1.amazonaws.com".into()],
+            region: "us-east-1".into(),
+            service: "bedrock".into(),
+            access_key_env: "AWS_ACCESS_KEY_ID".into(),
+            secret_key_env: "AWS_SECRET_ACCESS_KEY".into(),
+            session_token_env: Some("AWS_SESSION_TOKEN".into()),
+        };
+        let policy = EgressPolicy {
+            mode: EgressMode::Allowlist,
+            allowed_domains: vec!["bedrock-runtime.us-east-1.amazonaws.com".into()],
+            aws_sigv4_bindings: vec![binding.clone()],
+            ..Default::default()
+        };
+        let mut secrets = ProxySecretStore::default();
+        secrets
+            .secrets_by_env
+            .insert("AWS_ACCESS_KEY_ID".into(), "AKIAEXAMPLE123".into());
+        secrets.secrets_by_env.insert(
+            "AWS_SECRET_ACCESS_KEY".into(),
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
+        );
+        secrets
+            .secrets_by_env
+            .insert("AWS_SESSION_TOKEN".into(), "session-tok-xyz".into());
+
+        // Child env must NEVER contain real AWS signing secrets.
+        let child = sanitized_child_env(
+            &[
+                ("AWS_ACCESS_KEY_ID".into(), "AKIAEXAMPLE123".into()),
+                (
+                    "AWS_SECRET_ACCESS_KEY".into(),
+                    "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
+                ),
+                ("AWS_SESSION_TOKEN".into(), "session-tok-xyz".into()),
+            ],
+            &policy,
+            "",
+        );
+        assert_eq!(
+            child.get("AWS_ACCESS_KEY_ID").map(String::as_str),
+            Some("waylode-proxy-placeholder:AWS_ACCESS_KEY_ID")
+        );
+        assert_eq!(
+            child.get("AWS_SECRET_ACCESS_KEY").map(String::as_str),
+            Some("waylode-proxy-placeholder:AWS_SECRET_ACCESS_KEY")
+        );
+        assert_eq!(
+            child.get("AWS_SESSION_TOKEN").map(String::as_str),
+            Some("waylode-proxy-placeholder:AWS_SESSION_TOKEN")
+        );
+
+        let headers = compute_aws_sigv4_headers(
+            "POST",
+            "/model/anthropic.claude/invoke",
+            "",
+            "bedrock-runtime.us-east-1.amazonaws.com",
+            br#"{"prompt":"hi"}"#,
+            &binding,
+            &secrets,
+            "20261211T120000Z",
+            "20261211",
+        )
+        .unwrap();
+        let auth = headers
+            .iter()
+            .find(|(k, _)| k == "authorization")
+            .map(|(_, v)| v.as_str())
+            .unwrap();
+        assert!(auth.starts_with(
+            "AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE123/20261211/us-east-1/bedrock/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token, Signature="
+        ));
+        assert!(!auth.contains("wJalrXUtnFEMI"));
+        assert!(headers
+            .iter()
+            .any(|(k, v)| k == "x-amz-security-token" && v == "session-tok-xyz"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_socket_egress_proxy_enforces_allowlist_and_cleans_up_on_drop() {
+        let policy = EgressPolicy {
+            mode: EgressMode::Allowlist,
+            allowed_domains: vec!["api.anthropic.com".into()],
+            deny_raw_ips: true,
+            ..Default::default()
+        };
+        let (handle, server) = start_unix_egress_proxy_with_audit(
+            "test-unix",
+            policy,
+            ProxySecretStore::default(),
+            EgressAuditLog::default(),
+            Some("unix-tok".into()),
+            false,
+        )
+        .await
+        .unwrap();
+        let sock_path = handle.socket_path.clone().unwrap();
+        assert!(sock_path.exists());
+        let serve_task = tokio::spawn(server.serve());
+
+        // Blocked domain over reverse-proxy route returns 403 Forbidden.
+        let mut client = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
+        client
+            .write_all(
+                b"GET /_waylode_tls/evil.example.com/steal HTTP/1.1\r\nHost: evil.example.com\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 403"), "resp={resp}");
+
+        // SSRF metadata IP over reverse-proxy route returns 403 Forbidden.
+        let mut c_meta = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
+        c_meta
+            .write_all(
+                b"GET /_waylode_tls/169.254.169.254/latest/meta-data/ HTTP/1.1\r\nHost: 169.254.169.254\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut resp_meta = String::new();
+        c_meta.read_to_string(&mut resp_meta).await.unwrap();
+        assert!(
+            resp_meta.starts_with("HTTP/1.1 403"),
+            "resp_meta={resp_meta}"
+        );
+
+        handle.shutdown();
+        let _ = serve_task.await;
+        assert!(
+            !sock_path.exists(),
+            "Unix socket must be removed on shutdown"
+        );
     }
 }

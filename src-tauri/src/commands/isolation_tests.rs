@@ -219,6 +219,7 @@ fn allowlist_policy() -> IsolationPolicy {
                 header_name: "x-api-key".into(),
                 header_prefix: None,
             }],
+            aws_sigv4_bindings: Vec::new(),
         },
         writable_roots: vec!["/tmp/lane".into()],
         allow_devcontainer: false,

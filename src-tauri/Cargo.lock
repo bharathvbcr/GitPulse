@@ -6971,6 +6971,7 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "tree-sitter",
  "tree-sitter-javascript",
