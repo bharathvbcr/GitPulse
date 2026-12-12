@@ -18799,7 +18799,10 @@ mod deferral_retry_tests {
             &json!({ "repo_path": repo_path, "cursor": "not-a-valid-cursor" }),
         )
         .expect_err("malformed cursor must fail");
-        assert!(err.contains("invalid cursor"), "{err}");
+        assert!(
+            err.contains("invalid cursor"),
+            "malformed cursor error should mention invalid cursor"
+        );
 
         // Hostile repo config must be refused by validate_repo_git_safe.
         std::fs::OpenOptions::new()
@@ -18812,7 +18815,7 @@ mod deferral_retry_tests {
             .expect_err("hostile repo must be refused");
         assert!(
             crate::repository_trust::refused(&hostile_err),
-            "expected trust refusal: {hostile_err}"
+            "expected trust refusal for hostile repo config"
         );
     }
 
