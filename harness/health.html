@@ -222,6 +222,8 @@
           case "cmd_host_load_status":
             if (knobs.hostLoad) return knobs.hostLoad();
             throw new Error(`Unimplemented fixture: ${cmd}`);
+          case "cmd_host_load_pulse_subscribe":
+            return null;
           // The memory-protection row: nothing published unless a check sets it.
           case "cmd_host_relief_status":
             return knobs.hostRelief ? knobs.hostRelief() : { state: "absent" };
