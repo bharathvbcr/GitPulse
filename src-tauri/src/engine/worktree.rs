@@ -8764,6 +8764,246 @@ pub fn create_branch_backup_ref(
     Ok(backup_ref)
 }
 
+/// Inputs for [`teardown_landed_worktree_safe`].
+pub struct SafeMergeTeardownRequest<'a> {
+    /// Repository anchor path (main worktree root).
+    pub anchor: &'a Path,
+    /// Branch name that was just landed.
+    pub branch: &'a str,
+    /// Expected commit OID of `refs/heads/<branch>` at landing time.
+    pub expected_tip: &'a str,
+    /// Linked worktree path to remove, if any.
+    pub worktree_path: Option<&'a str>,
+    /// Whether branch deletion must force-delete (`-D`) with a safety backup ref
+    /// (for example after a squash merge).
+    pub force_delete_branch: bool,
+    /// Whether `git worktree remove` passes `--force` after cleanliness and hold
+    /// checks pass (for example initialized submodule worktrees in single-lane merge).
+    pub force_remove_worktree: bool,
+    /// Whether `agent_hold` also honors active `agent_bus` lane claims.
+    pub honour_claims: bool,
+}
+
+/// Structured outcome of [`teardown_landed_worktree_safe`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LandedWorktreeTeardown {
+    pub worktree_removed: bool,
+    pub removal_error: Option<String>,
+    pub branch_deleted: bool,
+    pub branch_error: Option<String>,
+    pub backup_ref: Option<String>,
+}
+
+impl LandedWorktreeTeardown {
+    /// Combines `removal_error` and `branch_error` into a single human-readable
+    /// note for callers that report one teardown reason.
+    pub fn kept_reason(&self) -> Option<String> {
+        match (&self.removal_error, &self.branch_error) {
+            (Some(r), Some(b)) if r == b => Some(r.clone()),
+            (Some(r), Some(b)) => Some(format!("{r}; {b}")),
+            (Some(r), None) => Some(r.clone()),
+            (None, Some(b)) => Some(b.clone()),
+            (None, None) => None,
+        }
+    }
+}
+
+/// Safely tears down a worktree and branch after a verified landing.
+///
+/// Enforces six invariants in order:
+/// 1. Re-verifies `refs/heads/<branch>` against `expected_tip` (tip CAS).
+/// 2. Checks `check_branch_locked_in` (fail-closed) before touching the worktree.
+/// 3. Verifies cleanliness via `user_changed_paths` (empty and `!truncated`),
+///    checks `agent_hold`, invokes the caller command `gate`, and runs `reap_then_hold`
+///    before calling `remove_worktree`.
+/// 4. Invokes the caller command `gate`, creates a verified-tip backup ref via
+///    `create_branch_backup_ref` before any `git branch -D`, and deletes the branch
+///    via `GitWriter::delete_branch`.
+/// 5. Surfaces every refusal and failure in structured outcome fields.
+/// 6. Calls `agent_bus::release_lanes_matching` whenever the worktree is removed
+///    or the branch is deleted.
+pub fn teardown_landed_worktree_safe(
+    req: SafeMergeTeardownRequest<'_>,
+    gate: &mut dyn FnMut(&[&str]) -> Result<(), String>,
+) -> LandedWorktreeTeardown {
+    let mut outcome = LandedWorktreeTeardown::default();
+    let branch = req.branch.trim();
+    let expected_tip = req.expected_tip.trim();
+    let wt_path = req.worktree_path.map(str::trim).filter(|s| !s.is_empty());
+
+    let Some(anchor_str) = req.anchor.to_str() else {
+        let reason = "repository anchor path is not valid UTF-8, so worktree and branch were kept"
+            .to_string();
+        outcome.removal_error = wt_path.map(|_| reason.clone());
+        outcome.branch_error = Some(reason);
+        return outcome;
+    };
+
+    // 1. Re-verify refs/heads/<branch> against the expected landed tip OID.
+    let current_tip = match git_text(
+        req.anchor,
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("refs/heads/{branch}^{{commit}}"),
+        ],
+    ) {
+        Ok(oid) => oid.trim().to_string(),
+        Err(err) => {
+            let reason = format!(
+                "could not verify branch {branch} tip before teardown ({}), so its worktree and branch were kept",
+                err.message()
+            );
+            outcome.removal_error = wt_path.map(|_| reason.clone());
+            outcome.branch_error = Some(reason);
+            return outcome;
+        }
+    };
+    if expected_tip.is_empty() || current_tip != expected_tip {
+        let reason = format!(
+            "branch {branch} moved from {} to {} before teardown, so its worktree and branch were kept",
+            &expected_tip[..expected_tip.len().min(12)],
+            &current_tip[..current_tip.len().min(12)]
+        );
+        outcome.removal_error = wt_path.map(|_| reason.clone());
+        outcome.branch_error = Some(reason);
+        return outcome;
+    }
+
+    // 2. Check locked-in status BEFORE touching the worktree (fail closed).
+    match check_branch_locked_in(req.anchor, branch) {
+        Ok(Some(reason)) => {
+            outcome.removal_error = wt_path.map(|_| reason.clone());
+            outcome.branch_error = Some(reason);
+            return outcome;
+        }
+        Err(err) => {
+            let reason = format!(
+                "could not read locked-in branches, so worktree and branch were kept: {}",
+                err.message()
+            );
+            outcome.removal_error = wt_path.map(|_| reason.clone());
+            outcome.branch_error = Some(reason);
+            return outcome;
+        }
+        Ok(None) => {}
+    }
+
+    // 3. Worktree cleanliness, agent hold, command gate, reap_then_hold, and removal.
+    let mut safe_to_delete_branch = true;
+    if let Some(wt_path) = wt_path {
+        let still_clean = user_changed_paths(wt_path)
+            .map(|(dirty, truncated)| dirty.is_empty() && !truncated)
+            .unwrap_or(false);
+        if !still_clean {
+            outcome.removal_error =
+                Some("it has uncommitted changes, or its status could not be read".to_string());
+            safe_to_delete_branch = false;
+        } else if let Some(reason) =
+            agent_hold(anchor_str, wt_path, Some(branch), req.honour_claims)
+        {
+            outcome.removal_error = Some(reason);
+            safe_to_delete_branch = false;
+        } else {
+            let remove_argv = remove_worktree_argv(wt_path, req.force_remove_worktree);
+            let remove_refs: Vec<&str> = remove_argv.iter().map(String::as_str).collect();
+            match gate(&remove_refs) {
+                Ok(()) => {
+                    let reap_hold = match reap_then_hold(Path::new(wt_path), false) {
+                        Ok(reaped) => reaped.hold,
+                        Err(e) => Some(format!(
+                            "could not check or reap its processes: {}",
+                            e.message()
+                        )),
+                    };
+                    match reap_hold {
+                        Some(reason) => {
+                            outcome.removal_error = Some(reason);
+                            safe_to_delete_branch = false;
+                        }
+                        None => {
+                            match remove_worktree(anchor_str, wt_path, req.force_remove_worktree) {
+                                Ok(_) => outcome.worktree_removed = true,
+                                Err(e) => {
+                                    outcome.removal_error =
+                                        Some(format!("git could not remove it: {}", e.message()));
+                                    safe_to_delete_branch = false;
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    outcome.removal_error = Some(format!("refused by the command gate: {e}"));
+                    safe_to_delete_branch = false;
+                }
+            }
+        }
+    }
+
+    // 4. Verified-tip backup ref (when force-deleting) + gated GitWriter::delete_branch.
+    if safe_to_delete_branch {
+        match crate::engine::git_writer::GitWriter::delete_branch_argv(
+            branch,
+            req.force_delete_branch,
+        ) {
+            Ok(del_argv) => {
+                let del_refs: Vec<&str> = del_argv.iter().map(String::as_str).collect();
+                match gate(&del_refs) {
+                    Ok(()) => {
+                        let backup_ok = if req.force_delete_branch {
+                            match create_branch_backup_ref(req.anchor, branch, &current_tip) {
+                                Ok(ref_name) => {
+                                    outcome.backup_ref = Some(ref_name);
+                                    true
+                                }
+                                Err(err) => {
+                                    outcome.branch_error = Some(format!(
+                                        "could not create safety backup ref before git branch -D, so branch was kept: {}",
+                                        err.message()
+                                    ));
+                                    false
+                                }
+                            }
+                        } else {
+                            true
+                        };
+                        if backup_ok {
+                            match crate::engine::git_writer::GitWriter::delete_branch(
+                                anchor_str,
+                                branch,
+                                req.force_delete_branch,
+                            ) {
+                                Ok(_) => outcome.branch_deleted = true,
+                                Err(err) => {
+                                    outcome.branch_error = Some(err.message().to_string());
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        outcome.branch_error = Some(format!("refused by the command gate: {e}"));
+                    }
+                }
+            }
+            Err(err) => {
+                outcome.branch_error = Some(err.message().to_string());
+            }
+        }
+    }
+
+    // 6. Release agent_bus lanes whenever the worktree was removed or the branch was deleted.
+    if outcome.worktree_removed || outcome.branch_deleted {
+        let _ = crate::engine::agent_bus::release_lanes_matching(
+            anchor_str,
+            wt_path.map(Path::new),
+            Some(branch),
+        );
+    }
+
+    outcome
+}
+
 fn map_pipeline_integrate_error(
     source_branch: &str,
     target: &str,
@@ -8935,130 +9175,23 @@ pub(crate) fn merge_worktree_pipeline_verified(
         )
     };
 
-    let mut wt_removed = false;
-    let mut kept_reason: Option<String> = None;
-    if remove_wt {
-        let current_source_sha = git_text(
-            &anchor,
-            &[
-                "rev-parse",
-                "--verify",
-                &format!("refs/heads/{source_branch}"),
-            ],
-        )
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
-
-        if current_source_sha == source_sha {
-            let mut safe_to_delete_branch = true;
-            // Match `waylode_worktree_prune`: a locked-in branch (`gitpulse.lockedBranch`
-            // or `archive/`) keeps its worktree and branch; fail closed if unreadable.
-            match check_branch_locked_in(&anchor, source_branch) {
-                Ok(Some(reason)) => {
-                    kept_reason = Some(reason);
-                    safe_to_delete_branch = false;
-                }
-                Err(err) => {
-                    kept_reason = Some(format!(
-                        "could not read locked-in branches, so worktree and branch were kept: {}",
-                        err.message()
-                    ));
-                    safe_to_delete_branch = false;
-                }
-                Ok(None) => {}
-            }
-            if safe_to_delete_branch {
-                if let Some(ref wt_path) = source_wt_path {
-                    let still_clean = user_changed_paths(wt_path)
-                        .map(|(dirty, _)| dirty.is_empty())
-                        .unwrap_or(false);
-                    if still_clean {
-                        let remove_argv = remove_worktree_argv(wt_path, true);
-                        let remove_refs: Vec<&str> =
-                            remove_argv.iter().map(String::as_str).collect();
-                        match crate::harness::guard_command(anchor_str, &remove_refs) {
-                            Ok(_) => {
-                                // The merge is done and stays done. Whatever is
-                                // still working in the lane keeps its worktree
-                                // and its branch; nothing is signalled before an
-                                // agent attributed to the lane has been ruled out.
-                                let hold =
-                                    agent_hold(anchor_str, wt_path, Some(source_branch), false)
-                                        .or_else(|| {
-                                            match reap_then_hold(Path::new(wt_path), false) {
-                                                Ok(reaped) => reaped.hold,
-                                                Err(e) => Some(format!(
-                                                    "could not check or reap its processes: {}",
-                                                    e.message()
-                                                )),
-                                            }
-                                        });
-                                match hold {
-                                    Some(reason) => {
-                                        kept_reason = Some(reason);
-                                        safe_to_delete_branch = false;
-                                    }
-                                    None => match remove_worktree(anchor_str, wt_path, true) {
-                                        Ok(_) => wt_removed = true,
-                                        Err(e) => {
-                                            kept_reason = Some(format!(
-                                                "git could not remove it: {}",
-                                                e.message()
-                                            ));
-                                            safe_to_delete_branch = false;
-                                        }
-                                    },
-                                }
-                            }
-                            Err(e) => {
-                                kept_reason = Some(format!("refused by the command gate: {e}"));
-                                safe_to_delete_branch = false;
-                            }
-                        }
-                    } else {
-                        kept_reason = Some(
-                            "it has uncommitted changes, or its status could not be read"
-                                .to_string(),
-                        );
-                        safe_to_delete_branch = false;
-                    }
-                }
-            }
-            if safe_to_delete_branch {
-                let del_flag = if squash { "-D" } else { "-d" };
-                let backup_ok = if squash {
-                    match create_branch_backup_ref(&anchor, source_branch, &current_source_sha) {
-                        Ok(_) => true,
-                        Err(err) => {
-                            kept_reason = Some(format!(
-                                "could not create safety backup ref before git branch -D, so branch was kept: {}",
-                                err.message()
-                            ));
-                            false
-                        }
-                    }
-                } else {
-                    true
-                };
-                if backup_ok
-                    && crate::harness::guard_command(
-                        anchor_str,
-                        &["git", "branch", del_flag, source_branch],
-                    )
-                    .is_ok()
-                {
-                    let _ = git_text(&anchor, &["branch", del_flag, source_branch]);
-                }
-            }
-            if wt_removed || safe_to_delete_branch {
-                let _ = crate::engine::agent_bus::release_lanes_matching(
-                    anchor_str,
-                    source_wt_path.as_deref().map(Path::new),
-                    Some(source_branch),
-                );
-            }
-        }
-    }
+    let (wt_removed, kept_reason) = if remove_wt {
+        let teardown = teardown_landed_worktree_safe(
+            SafeMergeTeardownRequest {
+                anchor: &anchor,
+                branch: source_branch,
+                expected_tip: &source_sha,
+                worktree_path: source_wt_path.as_deref(),
+                force_delete_branch: squash,
+                force_remove_worktree: true,
+                honour_claims: false,
+            },
+            &mut |argv| crate::harness::guard_command(anchor_str, argv).map(|_| ()),
+        );
+        (teardown.worktree_removed, teardown.kept_reason())
+    } else {
+        (false, None)
+    };
 
     Ok(WorktreeMergeResult {
         ok: true,
@@ -19917,6 +20050,276 @@ mod scan_once_adversarial_tests {
             src_porcelain
         );
         assert_eq!(git_text(repo, &["stash", "list"]).unwrap(), stash_before);
+    }
+
+    #[test]
+    fn teardown_landed_worktree_safe_enforces_tip_cas_lock_hold_backup_gate_and_lane_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        crate::test_support::git_in(repo, &["init", "-b", "main"]);
+        crate::test_support::git_in(repo, &["config", "user.name", "Test User"]);
+        crate::test_support::git_in(repo, &["config", "user.email", "user@example.com"]);
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "."]);
+        crate::test_support::git_in(repo, &["commit", "-m", "base"]);
+        crate::test_support::trust_repo(repo);
+
+        let repo_str = repo.to_str().unwrap();
+        let wt_parent = tempfile::tempdir().unwrap();
+
+        let make_lane = |name: &str, branch: &str, file: &str| -> (PathBuf, String) {
+            let wt = wt_parent.path().join(name);
+            add_worktree(
+                repo_str,
+                wt.to_str().unwrap(),
+                Some(branch),
+                Some("main"),
+                false,
+            )
+            .expect("add_worktree");
+            crate::test_support::trust_repo(&wt);
+            std::fs::write(wt.join(file), format!("content-{name}\n")).unwrap();
+            crate::test_support::git_in(&wt, &["add", file]);
+            crate::test_support::git_in(&wt, &["commit", "-m", name]);
+            let tip = git_text(&wt, &["rev-parse", "HEAD"])
+                .unwrap()
+                .trim()
+                .to_string();
+            (wt, tip)
+        };
+
+        // 1. Tip CAS: branch advances between landing and teardown -> keeps worktree & branch.
+        let (wt_moved, landed_tip) = make_lane("wt-moved", "feat/moved", "moved.txt");
+        std::fs::write(wt_moved.join("late.txt"), "late commit\n").unwrap();
+        crate::test_support::git_in(&wt_moved, &["add", "late.txt"]);
+        crate::test_support::git_in(&wt_moved, &["commit", "-m", "late commit"]);
+        let moved_res = teardown_landed_worktree_safe(
+            SafeMergeTeardownRequest {
+                anchor: repo,
+                branch: "feat/moved",
+                expected_tip: &landed_tip,
+                worktree_path: Some(wt_moved.to_str().unwrap()),
+                force_delete_branch: true,
+                force_remove_worktree: false,
+                honour_claims: true,
+            },
+            &mut |_| Ok(()),
+        );
+        assert!(!moved_res.worktree_removed);
+        assert!(!moved_res.branch_deleted);
+        assert!(wt_moved.exists(), "moved-tip worktree must stay intact");
+        assert!(super::tests::branch_exists(repo, "feat/moved"));
+        assert!(
+            moved_res
+                .kept_reason()
+                .as_deref()
+                .unwrap_or("")
+                .contains("moved from"),
+            "expected moved reason: {moved_res:?}"
+        );
+
+        // 2. Lock-before-remove: lockedBranch and archive/ keep BOTH worktree and branch.
+        let (wt_locked, locked_tip) = make_lane("wt-locked", "feat/locked", "locked.txt");
+        crate::test_support::git_in(
+            repo,
+            &["config", "--add", "gitpulse.lockedBranch", "feat/locked"],
+        );
+        let locked_res = teardown_landed_worktree_safe(
+            SafeMergeTeardownRequest {
+                anchor: repo,
+                branch: "feat/locked",
+                expected_tip: &locked_tip,
+                worktree_path: Some(wt_locked.to_str().unwrap()),
+                force_delete_branch: true,
+                force_remove_worktree: false,
+                honour_claims: true,
+            },
+            &mut |_| Ok(()),
+        );
+        assert!(!locked_res.worktree_removed);
+        assert!(!locked_res.branch_deleted);
+        assert!(wt_locked.exists(), "locked worktree must NOT be removed");
+        assert!(super::tests::branch_exists(repo, "feat/locked"));
+        assert!(
+            locked_res
+                .kept_reason()
+                .as_deref()
+                .unwrap_or("")
+                .contains("locked-in"),
+            "expected locked-in reason: {locked_res:?}"
+        );
+
+        let (wt_archive, archive_tip) = make_lane("wt-archive", "archive/keep-me", "archive.txt");
+        let archive_res = teardown_landed_worktree_safe(
+            SafeMergeTeardownRequest {
+                anchor: repo,
+                branch: "archive/keep-me",
+                expected_tip: &archive_tip,
+                worktree_path: Some(wt_archive.to_str().unwrap()),
+                force_delete_branch: true,
+                force_remove_worktree: false,
+                honour_claims: true,
+            },
+            &mut |_| Ok(()),
+        );
+        assert!(!archive_res.worktree_removed);
+        assert!(!archive_res.branch_deleted);
+        assert!(wt_archive.exists(), "archive/ worktree must NOT be removed");
+        assert!(super::tests::branch_exists(repo, "archive/keep-me"));
+
+        // 3. agent_hold: active lane claim keeps worktree and branch when honour_claims = true.
+        let (wt_held, held_tip) = make_lane("wt-held", "feat/held", "held.txt");
+        let lanes_dir = repo.join(".git/gitpulse/lanes");
+        std::fs::create_dir_all(&lanes_dir).unwrap();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let live_claim = serde_json::json!({
+            "lanes": [{
+                "agent_id": "agent-hold-test",
+                "branch": "feat/held",
+                "worktree_path": wt_held.to_str().unwrap(),
+                "sparse_cone": [],
+                "claimed_files": [],
+                "claimed_symbols": [],
+                "updated_at_ms": now_ms,
+                "expires_at_ms": now_ms + 600_000
+            }]
+        });
+        std::fs::write(
+            lanes_dir.join("claims.json"),
+            serde_json::to_string_pretty(&live_claim).unwrap(),
+        )
+        .unwrap();
+        let held_res = teardown_landed_worktree_safe(
+            SafeMergeTeardownRequest {
+                anchor: repo,
+                branch: "feat/held",
+                expected_tip: &held_tip,
+                worktree_path: Some(wt_held.to_str().unwrap()),
+                force_delete_branch: true,
+                force_remove_worktree: false,
+                honour_claims: true,
+            },
+            &mut |_| Ok(()),
+        );
+        assert!(!held_res.worktree_removed);
+        assert!(!held_res.branch_deleted);
+        assert!(wt_held.exists(), "agent-held worktree must stay intact");
+        assert!(super::tests::branch_exists(repo, "feat/held"));
+        assert!(
+            held_res
+                .removal_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("agent-hold-test"),
+            "expected agent_hold error: {held_res:?}"
+        );
+
+        // 4. Command-gate denial on git branch -D surfaces branch_error without deleting branch.
+        let (wt_gated, gated_tip) = make_lane("wt-gated", "feat/gated", "gated.txt");
+        let gated_res = teardown_landed_worktree_safe(
+            SafeMergeTeardownRequest {
+                anchor: repo,
+                branch: "feat/gated",
+                expected_tip: &gated_tip,
+                worktree_path: Some(wt_gated.to_str().unwrap()),
+                force_delete_branch: true,
+                force_remove_worktree: false,
+                honour_claims: false,
+            },
+            &mut |argv| {
+                if argv.get(1) == Some(&"branch") {
+                    Err("policy blocked branch delete".to_string())
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert!(gated_res.worktree_removed);
+        assert!(!gated_res.branch_deleted);
+        assert!(super::tests::branch_exists(repo, "feat/gated"));
+        assert!(
+            gated_res
+                .branch_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("policy blocked branch delete"),
+            "expected gate refusal in branch_error: {gated_res:?}"
+        );
+
+        // 5. Verified-tip backup ref + lane release when honour_claims = false.
+        let clean_res = teardown_landed_worktree_safe(
+            SafeMergeTeardownRequest {
+                anchor: repo,
+                branch: "feat/held",
+                expected_tip: &held_tip,
+                worktree_path: Some(wt_held.to_str().unwrap()),
+                force_delete_branch: true,
+                force_remove_worktree: false,
+                honour_claims: false,
+            },
+            &mut |_| Ok(()),
+        );
+        assert!(clean_res.worktree_removed, "{clean_res:?}");
+        assert!(clean_res.branch_deleted, "{clean_res:?}");
+        assert!(!wt_held.exists());
+        assert!(!super::tests::branch_exists(repo, "feat/held"));
+        let backup = clean_res
+            .backup_ref
+            .as_deref()
+            .expect("backup_ref must be created before -D");
+        assert!(backup.starts_with("refs/gitpulse/backups/"), "{backup}");
+        assert_eq!(
+            git_text(repo, &["rev-parse", "--verify", backup])
+                .unwrap()
+                .trim(),
+            held_tip,
+            "backup ref must point to the verified tip"
+        );
+        let remaining_claims = crate::engine::agent_bus::list_live_lanes(repo_str).unwrap();
+        assert!(
+            remaining_claims.iter().all(|c| c.branch != "feat/held"),
+            "agent_bus lane claim must be released after teardown: {remaining_claims:?}"
+        );
+
+        // 6. Backup ref failure aborts git branch -D and surfaces branch_error.
+        // Create a conflicting ref at `refs/gitpulse/backups-blocker`? Better: delete the
+        // existing backup ref and create a file ref at `refs/gitpulse/backups` so any
+        // `refs/gitpulse/backups/<label>-<ts>` update-ref fails with a D/F conflict.
+        crate::test_support::git_in(repo, &["update-ref", "-d", backup]);
+        let backups_dir = repo.join(".git/refs/gitpulse/backups");
+        if backups_dir.exists() {
+            std::fs::remove_dir_all(&backups_dir).unwrap();
+        }
+        crate::test_support::git_in(repo, &["update-ref", "refs/gitpulse/backups", &gated_tip]);
+        let backup_fail_res = teardown_landed_worktree_safe(
+            SafeMergeTeardownRequest {
+                anchor: repo,
+                branch: "feat/gated",
+                expected_tip: &gated_tip,
+                worktree_path: None,
+                force_delete_branch: true,
+                force_remove_worktree: false,
+                honour_claims: true,
+            },
+            &mut |_| Ok(()),
+        );
+        assert!(!backup_fail_res.branch_deleted);
+        assert!(backup_fail_res.backup_ref.is_none());
+        assert!(
+            super::tests::branch_exists(repo, "feat/gated"),
+            "branch must be kept when backup ref creation fails"
+        );
+        assert!(
+            backup_fail_res
+                .branch_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("backup ref"),
+            "expected backup ref error: {backup_fail_res:?}"
+        );
     }
 
     #[cfg(unix)]

@@ -405,6 +405,8 @@ export interface WorktreeMergeBatchOutcome {
   removal_error: string | null;
   branch_deleted: boolean;
   branch_error: string | null;
+  /** Safety backup ref (`refs/gitpulse/backups/...`) created before force-deleting a squashed branch. */
+  backup_ref?: string;
   error_code: string | null;
   error: string | null;
   conflict_paths: string[];
