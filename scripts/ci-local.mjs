@@ -172,6 +172,13 @@ export const GATES = [
     covers: ["bun run check:release"],
   },
   {
+    id: "release-pins",
+    name: "Release pins contract",
+    program: "bun",
+    args: ["run", "check:release-pins"],
+    covers: ["bun run check:release-pins"],
+  },
+  {
     id: "brand-assets",
     name: "Brand assets parity check",
     program: "bun",

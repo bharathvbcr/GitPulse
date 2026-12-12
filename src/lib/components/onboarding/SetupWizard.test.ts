@@ -84,4 +84,19 @@ describe("SetupWizard dialog accessibility", () => {
     expect(source).toContain('$wizard.preset !== "all"');
     expect(source).toContain("Install DevCouncil & Manvi");
   });
+
+  it("derives install order from live ladder rungs instead of hardcoding prebuilt releases", () => {
+    expect(source).not.toContain("PATH → prebuilt release → Cargo / Go toolchain → local checkout");
+    expect(source).toContain("formatActiveInstallOrder");
+    expect(source).toContain("prebuiltUnavailableReason");
+    expect(source).toContain("rungLabel(rung.rung, rung)");
+    expect(source).toContain('data-testid="setup-install-order"');
+    expect(source).toContain('data-testid="setup-prebuilt-unavailable-note"');
+  });
+
+  it("links directly to prerequisites and terminal commands when install is blocked", () => {
+    expect(source).toContain('data-testid="setup-blocked-install-guidance"');
+    expect(source).toContain('setWizardStep("preflight")');
+    expect(source).toContain('setWizardStep("install")');
+  });
 });

@@ -121,6 +121,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: bun run check:release
 
+      - name: Release Pins Contract Check
+        if: ${{ !cancelled() }}
+        run: bun run check:release-pins
+
       - name: Brand Assets Parity Check
         if: ${{ !cancelled() }}
         run: bun run check:brand-assets

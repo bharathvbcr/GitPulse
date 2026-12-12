@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "required_schemas": {
+    "devmap_min_reader_schema": 30,
+    "dc_store_schema": 11
+  },
+  "pins": []
+}

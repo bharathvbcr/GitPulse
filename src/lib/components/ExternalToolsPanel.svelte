@@ -22,6 +22,7 @@
     type ToolsStatus,
   } from "../tools/externalTools";
   import { openSetupWizard } from "../tools/onboardingStore";
+  import { formatBlockedInstallGuidance } from "../tools/devcouncilInstall";
   import { confirmAndUninstall } from "../tools/confirmUninstall";
   import BrandMark from "./BrandMark.svelte";
 
@@ -142,9 +143,27 @@
                 Source: {row.source_checkout}
               </div>
             {/if}
-            {#if !row.install_ready && row.install_block}
-              <div class="text-warn text-micro mt-0.5">
-                {row.install_block}
+            {#if !row.install_ready}
+              <div class="mt-1 space-y-1" data-testid={`external-tool-blocked-${row.tool}`}>
+                <div class="text-warn text-micro">
+                  {formatBlockedInstallGuidance(row.tool, row)}
+                </div>
+                <div class="flex flex-wrap items-center gap-1">
+                  <button
+                    type="button"
+                    class="gp-btn px-2! text-micro" data-size="sm"
+                    onclick={() => openSetupWizard(row.tool, "preflight")}
+                  >
+                    Prerequisites
+                  </button>
+                  <button
+                    type="button"
+                    class="gp-btn px-2! text-micro" data-size="sm"
+                    onclick={() => openSetupWizard(row.tool, "install")}
+                  >
+                    Terminal commands
+                  </button>
+                </div>
               </div>
             {/if}
           </div>

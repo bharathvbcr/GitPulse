@@ -5,7 +5,7 @@
  * The in-app ladder installs `devmap` or `manvi`; this module also powers the
  * bulk / selective Terminal and Copy command paths in the setup wizard.
  */
-import type { InstallRung } from "./externalTools";
+import type { ExternalTool, InstallRung, RungStatus, ToolStatus } from "./externalTools";
 
 export const PUBLIC_DEVCOUNCIL_GIT = "https://github.com/bharathvbcr/DevCouncil.git";
 export const PUBLIC_MANVI_GIT = "https://github.com/bharathvbcr/Manvi.git";
@@ -97,7 +97,8 @@ export const RUNG_LABELS: Record<InstallRung, { title: string; detail: string }>
   },
   prebuilt_release: {
     title: "Prebuilt release",
-    detail: "Checksum-verified archive downloaded into Waylode's bin folder",
+    detail:
+      "Checksum-verified release binary downloaded into Waylode's bin folder when pinned for this platform and schema",
   },
   toolchain_remote: {
     title: "Install via toolchain",
@@ -108,6 +109,88 @@ export const RUNG_LABELS: Record<InstallRung, { title: string; detail: string }>
     detail: "Builds from a sibling or chosen local repository clone",
   },
 };
+
+const INSTALL_ORDER_LABELS: Record<InstallRung, string> = {
+  already_on_path: "PATH",
+  prebuilt_release: "prebuilt release",
+  toolchain_remote: "Cargo / Go toolchain",
+  local_checkout: "local checkout",
+};
+
+/**
+ * Returns the title and detail copy for an install rung, reflecting whether a
+ * pinned prebuilt binary is currently available for this platform and schema.
+ */
+export function rungLabel(
+  rung: InstallRung,
+  status?: RungStatus | null,
+): { title: string; detail: string } {
+  if (rung === "prebuilt_release" && status) {
+    if (status.available) {
+      return {
+        title: "Prebuilt release",
+        detail: "Checksum-verified archive ready to download into Waylode's bin folder",
+      };
+    }
+    return {
+      title: "Prebuilt release (unavailable)",
+      detail:
+        status.block ??
+        "No compatible prebuilt binary is pinned for this platform or store schema",
+    };
+  }
+  return RUNG_LABELS[rung];
+}
+
+/**
+ * Derives the displayed install order from live ladder rungs, omitting
+ * `prebuilt_release` whenever no compatible prebuilt exists for this platform
+ * or schema so onboarding never advertises an unavailable release rung.
+ */
+export function formatActiveInstallOrder(
+  rungs: readonly RungStatus[] | null | undefined,
+): string {
+  if (!rungs || rungs.length === 0) {
+    return "PATH → Cargo / Go toolchain → local checkout";
+  }
+  const active = rungs
+    .filter((r) => r.rung !== "prebuilt_release" || r.available)
+    .map((r) => INSTALL_ORDER_LABELS[r.rung] ?? r.rung.replaceAll("_", " "));
+  return active.length > 0 ? active.join(" → ") : "PATH → Cargo / Go toolchain → local checkout";
+}
+
+/**
+ * Returns the block reason when `prebuilt_release` is unavailable in `rungs`,
+ * or `null` when a compatible prebuilt is available (or rungs are not loaded).
+ */
+export function prebuiltUnavailableReason(
+  rungs: readonly RungStatus[] | null | undefined,
+): string | null {
+  if (!rungs || rungs.length === 0) return null;
+  const prebuilt = rungs.find((r) => r.rung === "prebuilt_release");
+  if (!prebuilt || prebuilt.available) return null;
+  return (
+    prebuilt.block ??
+    "No compatible prebuilt binary is available for this platform or store schema."
+  );
+}
+
+/**
+ * Formats actionable guidance when one-click install is blocked for a tool,
+ * stating when no prebuilt binary exists for the platform or schema and naming
+ * the required toolchain / next step.
+ */
+export function formatBlockedInstallGuidance(tool: ExternalTool, status: ToolStatus): string {
+  const toolchain = tool === "devmap" ? "Rust/Cargo" : "Go";
+  const prebuiltReason = prebuiltUnavailableReason(status.ladder);
+  if (prebuiltReason) {
+    return `No prebuilt ${tool} binary for this platform or store schema (${prebuiltReason}). Install ${toolchain} via Prerequisites or copy a terminal command.`;
+  }
+  if (status.install_block) {
+    return status.install_block;
+  }
+  return `Needs ${toolchain} to build ${tool} — open Prerequisites or copy a terminal command.`;
+}
 
 export interface QuickCheckCommand {
   label: string;

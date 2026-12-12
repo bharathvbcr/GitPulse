@@ -45,4 +45,14 @@ describe("ProductTour scroll edge", () => {
     expect(source).toContain("runInstallStack");
     expect(source).toContain("Install DevCouncil &amp; Manvi");
   });
+
+  it("explains unavailable prebuilt binaries and links to prerequisites and terminal commands", () => {
+    expect(source).toContain("formatBlockedInstallGuidance");
+    expect(source).toContain("prebuiltUnavailableReason");
+    expect(source).toContain('data-testid="tour-blocked-install-guidance"');
+    expect(source).toContain('openSetupWizard("devmap", "preflight")');
+    expect(source).toContain('openSetupWizard("devmap", "install")');
+    expect(source).toContain('openSetupWizard(blockedTool, "preflight")');
+    expect(source).toContain('openSetupWizard(blockedTool, "install")');
+  });
 });
