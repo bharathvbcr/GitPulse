@@ -37,13 +37,13 @@
 <svelte:window onkeydown={handleWindowKeydown} />
 
 {#if open}
-  <!-- svelte-ignore a11y_click_events_have_key_events -->
-  <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
-    class="fixed inset-0 flex justify-end bg-background/60"
+    class="gp-scrim bg-black/40 flex justify-end"
     style="z-index: {LAYERS.modal}"
+    role="presentation"
     data-testid="agent-readiness-drawer-backdrop"
     onclick={(e) => { if (e.target === e.currentTarget) close(); }}
+    onkeydown={handleWindowKeydown}
   >
     <div
       role="dialog"

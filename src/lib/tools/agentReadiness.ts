@@ -7,7 +7,7 @@
  */
 import { invoke } from "../ipc/invoke";
 import type { IntegrationPlan } from "../codeintel/types";
-import type { ConnectPlan, ConnectResult } from "./agentConnect";
+import type { ConnectPlan, ConnectResult as ActionResult } from "./agentConnect";
 import type { SessionKind } from "../terminal/tabs";
 
 export const AGENT_READINESS_CHANGED_EVENT = "waylode:agent-readiness-changed";
@@ -22,7 +22,11 @@ export interface ProbeCheck {
   remediation_commands: string[];
 }
 
-export interface PathProbeResult extends ProbeCheck {
+export interface PathProbeResult {
+  status: ProbeStatus;
+  summary: string;
+  detail: string;
+  remediation_commands: string[];
   local_bin_on_path: boolean | null;
   shadowing_binaries: string[];
   shell_name: string | null;
@@ -63,7 +67,7 @@ export interface AgentReadinessSnapshot {
 }
 
 export interface AgentReadinessApplyOutcome {
-  results: ConnectResult[];
+  results: ActionResult[];
   snapshot: AgentReadinessSnapshot;
 }
 

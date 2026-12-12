@@ -13,8 +13,8 @@
  *   (c) a shared field whose normalized wire type or backend-required
  *       presence no longer agrees.
  *
- * SCOPE: see CONTRACTS below for exactly what is checked — 178 contracts over
- * 460 structs, spanning both wire surfaces: command returns and event payloads.
+ * SCOPE: see CONTRACTS below for exactly what is checked — 179 contracts over
+ * 467 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -436,6 +436,9 @@ export const CONTRACTS = Object.freeze([
   { label: "mcp-inspector", rustPath: rust("mcp", "inspector.rs"), tsPath: ts("insights", "searchInspector.ts"), structs: ["McpInspectorSnapshot"] },
   // The live spend HUD and its breakers: a renamed cap would read as no limit.
   { label: "spend", rustPath: rust("insights", "spend.rs"), tsPath: ts("insights", "spendHud.ts"), structs: ["SpendBreakerConfig", "SpendSummary"] },
+  // Unified Agent Readiness service (`cmd_agent_readiness_status`,
+  // `cmd_agent_readiness_apply_stage1`, and `waylode:agent-readiness-changed`).
+  { label: "agent-readiness", rustPath: rust("agent_readiness.rs"), tsPath: ts("tools", "agentReadiness.ts"), structs: ["ProbeCheck", "PathProbeResult", "ReadinessProbes", "HostReadiness", "RepoIntegrationSummary", "AgentReadinessSnapshot", "AgentReadinessApplyOutcome"] },
 ]);
 
 /**
