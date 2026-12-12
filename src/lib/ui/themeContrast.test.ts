@@ -265,6 +265,7 @@ describe("foundation color roles meet the contrast guard in both themes", () => 
   describe("repository badge swatches (TAB_COLOR_INK)", () => {
     const WHITE: Rgb = [255, 255, 255];
     const darkSurface = triplet("dark", "c-surface");
+    const darkHover = triplet("dark", "c-surface-hover");
     const darkBg = triplet("dark", "c-bg");
 
     it("keeps white initials at least 4.5:1 (WCAG AA) on every swatch", () => {
@@ -275,10 +276,13 @@ describe("foundation color roles meet the contrast guard in both themes", () => 
       }
     });
 
-    it("keeps non-text folder icon swatches at least 3.0:1 on dark surfaces", () => {
+    it("keeps non-text folder icon swatches at least 3.0:1 on dark surfaces including hover", () => {
       for (const [name, hex] of Object.entries(TAB_COLOR_INK)) {
         const rgb = parseHex(hex);
         expect(rgb, `${name} (${hex})`).not.toBeNull();
+        expect(contrastRatio(rgb!, darkHover), `${name} (${hex}) on dark --c-surface-hover`).toBeGreaterThanOrEqual(
+          NON_TEXT_MIN,
+        );
         expect(contrastRatio(rgb!, darkSurface), `${name} (${hex}) on dark --c-surface`).toBeGreaterThanOrEqual(
           NON_TEXT_MIN,
         );

@@ -37,12 +37,12 @@ export const TAB_COLOR_LABEL: Record<TabColor, string> = {
 /** Solid ink for marks and swatches. Saturated enough to read on light and dark surfaces. */
 export const TAB_COLOR_INK: Record<TabColor, string> = {
   red: "#e11d48",
-  orange: "#c2410c",
-  amber: "#b45309",
-  green: "#047857",
-  teal: "#0f766e",
-  blue: "#2563eb",
-  violet: "#7c3aed",
+  orange: "#cb470c",
+  amber: "#b95609",
+  green: "#05825b",
+  teal: "#0c8279",
+  blue: "#2e6cf0",
+  violet: "#8b52f5",
   pink: "#db2777",
 };
 
