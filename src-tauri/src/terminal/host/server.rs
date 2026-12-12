@@ -2139,6 +2139,7 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
 #[cfg(test)]
 mod tests {
     use super::{mark_signalled, HOST_SIGNALLED};
+    use crate::procguard::LockedSpawn;
     use crate::terminal::session_ledger::{ExitFacts, NewSessionRow, SessionLedger};
     use crate::terminal::TerminalExitPayload;
     use crate::workbench::conversation::Transcript;
@@ -2672,7 +2673,7 @@ mod tests {
         let status = std::process::Command::new("git")
             .args(["init", "-q"])
             .current_dir(repo.path())
-            .status()
+            .status_locked()
             .expect("git init must succeed");
         assert!(status.success(), "git init failed");
         crate::test_support::trust_repo(repo.path());
@@ -3275,6 +3276,7 @@ mod tests {
         let cfg = super::ServeConfig {
             dir: dir.path().to_path_buf(),
             idle_exit: Duration::from_secs(10),
+            detached_shell_ttl: super::DEFAULT_DETACHED_SHELL_TTL,
             wakeups: None,
         };
         let (done_tx, done_rx) = std::sync::mpsc::channel();

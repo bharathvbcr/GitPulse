@@ -2093,6 +2093,7 @@ pub async fn cmd_mavi_forget_cache(thread_key: String) -> Result<(), IpcError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::procguard::LockedSpawn;
 
     fn request(mode: &str, acknowledged: bool) -> StartRequest {
         StartRequest {
@@ -2879,7 +2880,7 @@ mod tests {
             dir: "/repo".into(),
         };
         let err = revert_hunk_for_target(&ssh_target, &valid_patch).unwrap_err();
-        assert!(err.to_string().contains("local worktree"));
+        assert!(err.message().contains("local worktree"));
 
         let dir = tempfile::tempdir().unwrap();
         let local_target = MaviTarget::Local {
@@ -2891,7 +2892,7 @@ mod tests {
             ..valid_patch.clone()
         };
         let err = revert_hunk_for_target(&local_target, &traversal).unwrap_err();
-        assert!(err.to_string().contains(".."));
+        assert!(err.message().contains(".."));
 
         let mismatched_delete = FilePatch {
             old_path: "src/app.ts".into(),
@@ -2913,7 +2914,7 @@ mod tests {
             }],
         };
         let err = revert_hunk_for_target(&local_target, &mismatched_delete).unwrap_err();
-        assert!(err.to_string().contains("only select added lines"));
+        assert!(err.message().contains("only select added lines"));
     }
 
     #[test]
@@ -2928,7 +2929,7 @@ mod tests {
             let out = Command::new("git")
                 .args(args)
                 .current_dir(root)
-                .output()
+                .output_locked()
                 .expect("git runs");
             assert!(
                 out.status.success(),
@@ -3040,8 +3041,10 @@ mod tests {
     fn enforced_with_posture(
         posture: crate::isolation::policy::IsolationPosture,
     ) -> crate::isolation::effective::EnforcedIsolationPolicy {
-        let mut policy = crate::isolation::policy::IsolationPolicy::default();
-        policy.posture = posture;
+        let policy = crate::isolation::policy::IsolationPolicy {
+            posture,
+            ..Default::default()
+        };
         crate::isolation::effective::EnforcedIsolationPolicy {
             saved_policy: policy.clone(),
             policy,
@@ -3157,6 +3160,7 @@ mod tests {
                     mandatory_deny_read: Vec::new(),
                     allowed_domains_cap: Vec::new(),
                     allow_break_glass_devcontainer: false,
+                    ..Default::default()
                 },
             );
         enforced

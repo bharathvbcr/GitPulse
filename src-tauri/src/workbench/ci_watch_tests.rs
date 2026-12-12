@@ -1501,8 +1501,8 @@ fn candidate_of_and_matching_watch_mavi_branches() {
     assert_eq!(candidate.branch.as_deref(), Some("mavi/fix-hooks-a1b2"));
 
     let ci = ci_run(901, "completed", "success", "mavi/fix-hooks-a1b2");
-    let matched =
-        matching(&[candidate.clone()], &ci).expect("matching must attribute mavi/* CI runs");
+    let candidates = [candidate.clone()];
+    let matched = matching(&candidates, &ci).expect("matching must attribute mavi/* CI runs");
     assert_eq!(matched.run_id, "run-mavi-1");
 
     let other_ci = ci_run(902, "completed", "success", "mavi/other-branch");

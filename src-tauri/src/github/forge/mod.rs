@@ -2651,7 +2651,7 @@ origin\thttps://github.com/attacker/fake.git (push)
             format!("https://[::ffff:0:127.0.0.1]:{v4_port}"),
         ] {
             assert!(
-                trackers::fetch_jira_issues(&bad_base, "project = TEST", None, 10).is_err(),
+                trackers::fetch_jira_issues(&bad_base, "project = TEST", None, 10, None).is_err(),
                 "fetch_jira_issues must reject {bad_base}"
             );
         }

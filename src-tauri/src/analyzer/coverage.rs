@@ -11884,6 +11884,7 @@ src/main.go:4.1,4.8 1 0
 #[cfg(test)]
 mod mapping_tests {
     use super::*;
+    use crate::procguard::LockedSpawn;
     use crate::test_support::{git_repo, write};
 
     fn parse(
@@ -13797,8 +13798,7 @@ mod mapping_tests {
         };
         let root = repo.path().to_str().unwrap();
         SCAN_PARSE_COUNT.with(|c| c.set(0));
-        let (first, _, _) =
-            CoverageScanner::scan_with_limits_full(root, limits.clone(), None).unwrap();
+        let (first, _, _) = CoverageScanner::scan_with_limits_full(root, limits, None).unwrap();
         assert_eq!(first.stale_files.len(), 1);
         let parses_after_first = SCAN_PARSE_COUNT.with(|c| c.get());
         assert_eq!(parses_after_first, 1);
@@ -14092,7 +14092,7 @@ end_of_record
             .env("GIT_AUTHOR_EMAIL", "test@example.com")
             .env("GIT_COMMITTER_NAME", "Test")
             .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .status()
+            .status_locked()
             .expect("git command should spawn");
         assert!(status.success(), "git {:?} failed", args);
     }

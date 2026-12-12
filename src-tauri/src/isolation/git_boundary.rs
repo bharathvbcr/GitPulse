@@ -733,6 +733,7 @@ pub fn verify_lane_clone_clean(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::procguard::LockedSpawn;
     use crate::test_support::git_in;
 
     #[test]
@@ -885,7 +886,7 @@ mod tests {
         let pushurl_out = std::process::Command::new("git")
             .current_dir(&clone_dir)
             .args(["config", "--get", "remote.origin.pushurl"])
-            .output()
+            .output_locked()
             .expect("read remote.origin.pushurl");
         assert!(pushurl_out.status.success());
         assert_eq!(
@@ -901,7 +902,7 @@ mod tests {
         let push_status = std::process::Command::new("git")
             .current_dir(&clone_dir)
             .args(["push", "origin", "HEAD"])
-            .output()
+            .output_locked()
             .expect("spawn git push");
         assert!(
             !push_status.status.success(),

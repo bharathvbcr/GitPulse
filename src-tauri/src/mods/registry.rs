@@ -1315,11 +1315,11 @@ mod tests {
         }
 
         let after = reg.refresh_snapshot(&[]);
-        for i in 0..4 {
+        for entry in &after.mods[..4] {
             assert!(
-                after.mods[i].active,
+                entry.active,
                 "mod {} should fit in 256 KiB aggregate budget",
-                after.mods[i].manifest.id
+                entry.manifest.id
             );
         }
         assert!(
@@ -1370,8 +1370,8 @@ mod tests {
                 .unwrap();
         }
         let after = reg.refresh_snapshot(&[]);
-        for i in 0..4 {
-            assert!(after.mods[i].active);
+        for entry in &after.mods[..4] {
+            assert!(entry.active);
         }
         assert!(!after.mods[4].active);
         assert!(

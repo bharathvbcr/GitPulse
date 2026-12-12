@@ -1342,10 +1342,14 @@ mod tests {
                 available: true,
                 checked: true,
                 cli_present: true,
+                host: "github.com".into(),
                 owner: "acme".into(),
                 repo: "demo".into(),
                 runs: self.ci_runs.clone(),
                 truncated: false,
+                total_count: None,
+                has_more: false,
+                next_cursor: None,
                 error: None,
                 went_red: Vec::new(),
             }
@@ -1412,8 +1416,8 @@ mod tests {
             )?;
             Ok(LaunchOutcome {
                 task_id,
-                run_id,
                 branch: format!("gitpulse/routine-{run_id}"),
+                run_id,
                 head_sha: ZERO_SHA.to_string(),
             })
         }
@@ -1436,7 +1440,7 @@ mod tests {
     }
 
     fn seed_store_with_repo(dir: &Path) -> Store {
-        let store = Store::open(&dir.join("wb.sqlite")).unwrap();
+        let store = Store::open(dir.join("wb.sqlite")).unwrap();
         store.upgrade_workbench_profile().unwrap();
         query(
             &store,

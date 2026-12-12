@@ -587,8 +587,9 @@ fn commit_argv_rejects_flag_injection_and_control_chars_in_signing_key() {
         )
         .expect_err(&format!("must reject signing key {bad:?}"));
         assert!(
-            err.to_string().contains("Signing key"),
-            "unexpected error for {bad:?}: {err}"
+            err.message().contains("Signing key"),
+            "unexpected error for {bad:?}: {}",
+            err.message()
         );
     }
 }

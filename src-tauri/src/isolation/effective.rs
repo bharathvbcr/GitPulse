@@ -127,6 +127,7 @@ where
     Ok(())
 }
 
+#[derive(Debug)]
 pub(crate) struct VerifiedFloor {
     pub(crate) floor: EnterprisePostureFloor,
     pub(crate) org_id: String,

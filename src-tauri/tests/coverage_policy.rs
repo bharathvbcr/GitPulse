@@ -2,6 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use waylode_lib::procguard::LockedSpawn;
 
 use waylode_lib::analyzer::coverage::CoverageScanner;
 use waylode_lib::analyzer::coverage_policy::glob_matches;
@@ -24,7 +25,7 @@ impl TempRepo {
         let status = Command::new("git")
             .args(["init", "-q"])
             .current_dir(&dir)
-            .status()
+            .status_locked()
             .expect("git init");
         assert!(status.success());
         Self { dir }
@@ -42,7 +43,7 @@ impl TempRepo {
         let status = Command::new("git")
             .args(["add", "."])
             .current_dir(&self.dir)
-            .status()
+            .status_locked()
             .expect("git add");
         assert!(status.success());
     }

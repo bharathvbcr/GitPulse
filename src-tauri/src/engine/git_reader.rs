@@ -11637,7 +11637,7 @@ mod tests {
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
-            .spawn()
+            .spawn_locked()
             .expect("spawn git update-ref --stdin");
         {
             use std::io::Write as _;
@@ -20941,7 +20941,7 @@ diff --git \"a/\\\"lead.txt\" \"b/\\\"lead.txt\"\nnew file mode 100644\nindex 0.
                 .env("GIT_AUTHOR_DATE", &date)
                 .env("GIT_COMMITTER_DATE", &date)
                 .current_dir(dir)
-                .status()
+                .status_locked()
                 .expect("spawn git commit");
             assert!(status.success(), "git commit failed");
         }
@@ -21140,7 +21140,7 @@ diff --git \"a/\\\"lead.txt\" \"b/\\\"lead.txt\"\nnew file mode 100644\nindex 0.
                     .env("GIT_COMMITTER_NAME", "Repl")
                     .env("GIT_COMMITTER_EMAIL", "repl@example.com")
                     .current_dir(&root)
-                    .output()
+                    .output_locked()
                     .expect("commit-tree");
                 assert!(out.status.success());
                 let repl_commit = String::from_utf8(out.stdout).unwrap().trim().to_string();
@@ -21251,7 +21251,7 @@ diff --git \"a/\\\"lead.txt\" \"b/\\\"lead.txt\"\nnew file mode 100644\nindex 0.
                     repo_root.to_str().unwrap(),
                     clone_dir.to_str().unwrap(),
                 ])
-                .status()
+                .status_locked()
                 .expect("git clone");
             assert!(status.success(), "git clone failed");
             let root = clone_dir.canonicalize().unwrap();

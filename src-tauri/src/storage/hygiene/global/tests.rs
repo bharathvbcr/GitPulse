@@ -4958,7 +4958,7 @@ fn hygiene_runner_sweeps_internal_refs_across_repos_and_preserves_active_state()
         let out = std::process::Command::new("git")
             .args(args)
             .current_dir(r)
-            .output()
+            .output_locked()
             .unwrap();
         assert!(
             out.status.success(),
@@ -4989,7 +4989,7 @@ fn hygiene_runner_sweeps_internal_refs_across_repos_and_preserves_active_state()
             .env("GIT_AUTHOR_DATE", &date)
             .env("GIT_COMMITTER_DATE", &date)
             .current_dir(r)
-            .output()
+            .output_locked()
             .unwrap();
         assert!(out.status.success());
         String::from_utf8_lossy(&out.stdout).trim().to_string()

@@ -458,6 +458,7 @@ pub fn read_clipboard_file_paths() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::procguard::LockedSpawn;
 
     fn sample_png() -> Vec<u8> {
         let mut buf = PNG_SIGNATURE.to_vec();
@@ -553,7 +554,7 @@ mod tests {
                 .env("GIT_AUTHOR_EMAIL", "test@waylode.local")
                 .env("GIT_COMMITTER_NAME", "Waylode Test")
                 .env("GIT_COMMITTER_EMAIL", "test@waylode.local")
-                .status()
+                .status_locked()
                 .expect("run git");
             assert!(status.success(), "git {args:?} failed");
         };
@@ -568,7 +569,7 @@ mod tests {
         let out = std::process::Command::new("git")
             .current_dir(dir)
             .args(["status", "--porcelain"])
-            .output()
+            .output_locked()
             .expect("git status");
         assert!(out.status.success(), "git status failed");
         String::from_utf8_lossy(&out.stdout).into_owned()
@@ -589,7 +590,7 @@ mod tests {
                 "feature",
                 linked_wt.to_str().unwrap(),
             ])
-            .status()
+            .status_locked()
             .expect("git worktree add");
         assert!(status.success());
 
@@ -679,7 +680,7 @@ mod tests {
         let status = std::process::Command::new("git")
             .current_dir(&bare)
             .args(["init", "--bare"])
-            .status()
+            .status_locked()
             .unwrap();
         assert!(status.success());
         let bare_str = bare.to_string_lossy().into_owned();
@@ -787,7 +788,7 @@ mod tests {
                 "revoke-branch",
                 linked_wt.to_str().unwrap(),
             ])
-            .status()
+            .status_locked()
             .unwrap();
         assert!(status.success());
 

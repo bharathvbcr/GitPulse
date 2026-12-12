@@ -19,6 +19,7 @@
 //!   shell ([`quote`]). Nothing the page sends is pasted into a command line
 //!   unquoted.
 
+use std::io::Read as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -427,7 +428,8 @@ pub(crate) fn run_remote_with_stdin(
     }
     let program = crate::engine::process::find_external_tool("ssh")
         .ok_or_else(|| "ssh is not installed on this computer.".to_string())?;
-    let args = ssh_args(host, remote);
+    // A bounded upload is a batch-style call, so it may reuse a warm master.
+    let args = ssh_args(host, remote, true);
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let path_var = std::env::var_os("PATH");
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
@@ -813,6 +815,9 @@ pub(crate) fn probe_script_for(dir: &str, binary: &str) -> String {
 }
 
 /// Turns what ssh printed into a typed answer. Pure, so every branch is tested.
+/// Production probes go through [`classify_probe_for`] with the backend's
+/// binary and label; this Claude-only form remains for the classifier tests.
+#[cfg(test)]
 pub(crate) fn classify_probe(
     exit: Option<i32>,
     stdout: &str,
@@ -1991,14 +1996,14 @@ exec /usr/bin/stat -f "$fmt" -- "$@""#,
         assert!(Command::new("git")
             .args(["init", "-q"])
             .current_dir(&repo)
-            .status()
+            .status_locked()
             .unwrap()
             .success());
         std::fs::write(repo.join("alpha.txt"), "line1\n").unwrap();
         assert!(Command::new("git")
             .args(["add", "-A"])
             .current_dir(&repo)
-            .status()
+            .status_locked()
             .unwrap()
             .success());
         assert!(Command::new("git")
@@ -2014,7 +2019,7 @@ exec /usr/bin/stat -f "$fmt" -- "$@""#,
                 "init",
             ])
             .current_dir(&repo)
-            .status()
+            .status_locked()
             .unwrap()
             .success());
         let canonical = repo.canonicalize().unwrap();

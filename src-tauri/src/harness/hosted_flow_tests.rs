@@ -1064,8 +1064,8 @@ exit 0
         (shared, pid, start_us)
     };
 
-    let launched_envs: Arc<Mutex<Vec<std::collections::HashMap<String, Option<String>>>>> =
-        Arc::new(Mutex::new(Vec::new()));
+    type LaunchedEnv = std::collections::HashMap<String, Option<String>>;
+    let launched_envs: Arc<Mutex<Vec<LaunchedEnv>>> = Arc::new(Mutex::new(Vec::new()));
     let launched_envs_slot = launched_envs.clone();
     let launch: hosted::Launcher = Arc::new(move |command, paths: &hosted::HostPaths| {
         let envs = command

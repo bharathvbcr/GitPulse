@@ -1429,14 +1429,14 @@ mod tests {
         let status = std::process::Command::new("git")
             .args(["init", "-q", "-b", "main"])
             .current_dir(repo)
-            .status()
+            .status_locked()
             .expect("git init");
         assert!(status.success());
         std::fs::write(repo.join("README.md"), "hello\n").unwrap();
         let status = std::process::Command::new("git")
             .args(["add", "README.md"])
             .current_dir(repo)
-            .status()
+            .status_locked()
             .expect("git add");
         assert!(status.success());
         let status = std::process::Command::new("git")
@@ -1451,7 +1451,7 @@ mod tests {
                 "init",
             ])
             .current_dir(repo)
-            .status()
+            .status_locked()
             .expect("git commit");
         assert!(status.success());
 

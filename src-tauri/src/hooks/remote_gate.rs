@@ -474,7 +474,7 @@ mod tests {
 
         // Verify with ed25519_dalek strict verification against the signer's verifying key.
         let mut sig_bytes = [0u8; 64];
-        for (i, chunk) in verdict.sig.as_bytes().chunks_exact(2).enumerate() {
+        for (i, chunk) in verdict.sig.as_bytes().as_chunks::<2>().0.iter().enumerate() {
             let hi = (chunk[0] as char).to_digit(16).unwrap() as u8;
             let lo = (chunk[1] as char).to_digit(16).unwrap() as u8;
             sig_bytes[i] = (hi << 4) | lo;

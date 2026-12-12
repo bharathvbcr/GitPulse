@@ -1155,6 +1155,7 @@ pub async fn cmd_ci_local(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::procguard::LockedSpawn;
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
@@ -1167,7 +1168,7 @@ mod tests {
         let init = std::process::Command::new("git")
             .args(["init", "-q"])
             .current_dir(&repo_dir)
-            .status()
+            .status_locked()
             .expect("git init");
         assert!(init.success(), "git init must succeed");
         crate::test_support::trust_repo(&repo_dir);

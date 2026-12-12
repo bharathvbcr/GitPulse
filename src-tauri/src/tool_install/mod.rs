@@ -3889,7 +3889,7 @@ esac"#,
         fs::write(&fake_devmap, "not-an-executable").unwrap();
         fs::write(&fake_manvi, "not-an-executable").unwrap();
 
-        let _env = crate::test_support::EnvGuard::new()
+        let _env = crate::test_support::env::bind_env_owned(crate::test_support::env::env_serial())
             .remove("WAYLODE_DEVMAP_BIN")
             .remove("GITPULSE_DEVMAP_BIN")
             .remove("WAYLODE_MANVI_BIN")
@@ -3952,7 +3952,7 @@ esac"#,
         let tmp = TempDir::new().unwrap();
         let missing = tmp.path().join("does-not-exist");
 
-        let _env = crate::test_support::EnvGuard::new()
+        let _env = crate::test_support::env::bind_env_owned(crate::test_support::env::env_serial())
             .set("WAYLODE_DEVMAP_BIN", missing.to_str().unwrap())
             .remove("GITPULSE_DEVMAP_BIN")
             .remove("WAYLODE_MANVI_BIN")

@@ -470,8 +470,7 @@ fn enforce_floor_verifies_ed25519_key_id_and_trust_levels() {
     #[cfg(unix)]
     {
         let err = read_and_verify_floor_in_dir(dir.path(), true)
-            .err()
-            .expect("user-owned path must fail admin ownership check");
+            .expect_err("user-owned path must fail admin ownership check");
         assert!(err.contains("root-owned/non-writable"), "{err}");
     }
     let managed_parent = dir.path().join("parent");
@@ -496,9 +495,8 @@ fn enforce_floor_verifies_ed25519_key_id_and_trust_levels() {
 
     // Key-id mismatch must be rejected even with a valid signature for another key_id.
     std::fs::write(dir.path().join(ENTERPRISE_KEY_ID_FILE), "wrong-key-id\n").unwrap();
-    let mismatch_err = read_and_verify_floor_in_dir(dir.path(), false)
-        .err()
-        .expect("key_id mismatch must fail");
+    let mismatch_err =
+        read_and_verify_floor_in_dir(dir.path(), false).expect_err("key_id mismatch must fail");
     assert!(
         mismatch_err.contains("does not match pinned key_id"),
         "{mismatch_err}"
@@ -512,9 +510,8 @@ fn enforce_floor_verifies_ed25519_key_id_and_trust_levels() {
         serde_json::to_string_pretty(&bundle).unwrap(),
     )
     .unwrap();
-    let sig_err = read_and_verify_floor_in_dir(dir.path(), false)
-        .err()
-        .expect("invalid signature must fail");
+    let sig_err =
+        read_and_verify_floor_in_dir(dir.path(), false).expect_err("invalid signature must fail");
     assert!(
         sig_err.contains("signature verification failed"),
         "{sig_err}"

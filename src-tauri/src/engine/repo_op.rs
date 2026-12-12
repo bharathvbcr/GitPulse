@@ -1895,7 +1895,7 @@ mod tests {
         // A merge reads no control file, so no path is consulted.
         let paths: Vec<PathBuf> = Vec::new();
         let mut warnings = Vec::new();
-        let head = head_ref_for(repo, OperationKind::Merge, &paths, &mut warnings);
+        let head = head_ref_for(repo, OperationKind::Merge, &paths, None, &mut warnings);
         (head, warnings)
     }
 

@@ -1153,6 +1153,7 @@ fn failed_attach_tracked_restores_viewed_state_and_allows_reattach() {
             dir: dir.path().to_path_buf(),
             binary: Some("/nonexistent/gitpulse-ptyd".into()),
             idle_exit: None,
+            detached_shell_ttl: None,
             log_dir: None,
         },
         Default::default(),
@@ -1194,7 +1195,7 @@ fn failed_attach_tracked_restores_viewed_state_and_allows_reattach() {
 
     // 3. Subsequent HostClient::attach must succeed instead of failing with
     //    "This terminal is already shown in a tab.".
-    let attached = client.attach("term-tracked", 24, 80, sink());
+    let attached = client.attach("term-tracked", 24, 80, None, sink());
     assert!(
         attached.is_ok(),
         "reattach after failed attach_tracked must succeed, got: {attached:?}"

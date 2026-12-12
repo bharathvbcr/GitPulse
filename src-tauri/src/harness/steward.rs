@@ -4901,6 +4901,7 @@ mod tests {
             tick: TickStats::default(),
             problems: Vec::new(),
             previous_boot: None,
+            launch_queue: Vec::new(),
         }
     }
 

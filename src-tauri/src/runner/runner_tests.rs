@@ -2623,12 +2623,12 @@ fn the_bundle_limit_is_one_the_transfer_can_honour() {
     // Bundles up to 256 MiB are streamed in chunks; each chunk must stay well
     // below ssh::run's bounded stdin ceiling, and service/bundle agree on the
     // 256 MiB ceiling.
-    assert!(
-        super::service::BUNDLE_CHUNK_BYTES <= crate::engine::process::MAX_OUTPUT_BYTES,
-        "{} > {}",
-        super::service::BUNDLE_CHUNK_BYTES,
-        crate::engine::process::MAX_OUTPUT_BYTES
-    );
+    const {
+        assert!(
+            super::service::BUNDLE_CHUNK_BYTES <= crate::engine::process::MAX_OUTPUT_BYTES,
+            "a bundle chunk is larger than ssh::run's bounded stdin ceiling"
+        )
+    };
     assert_eq!(
         super::service::MAX_BUNDLE_BYTES,
         super::bundle::MAX_BUNDLE_BYTES
@@ -5380,6 +5380,8 @@ esac
         login_path: "/usr/bin:/bin".into(),
         claude_version: None,
         claude_signed_in: None,
+        waylode_ptyd: None,
+        devmap: None,
     };
     let make_runner = |id: &str, alias: &str, sid: &str| Runner {
         id: id.into(),
@@ -5921,19 +5923,13 @@ fn check_for_secrets_streams_past_40mib_total_and_still_catches_secrets() {
         std::fs::write(r.join(format!("blob_{i:02}.txt")), content.as_bytes()).unwrap();
     }
 
-    let built =
-        super::bundle::build_snapshot_into(r, "refs/waylode/in/s-stream-ok", NOW_MS as u64, false)
-            .expect("streaming scan >40 MiB total must succeed when clean");
+    let built = super::bundle::build_snapshot_into(r, "refs/waylode/in/s-stream-ok", false)
+        .expect("streaming scan >40 MiB total must succeed when clean");
     assert!(built.is_some());
 
     // Now add a secret token and verify fail-closed refusal still triggers.
     write(r, "leaked.txt", &format!("token = {TOKEN}\n"));
-    let err = match super::bundle::build_snapshot_into(
-        r,
-        "refs/waylode/in/s-stream-sec",
-        NOW_MS as u64,
-        false,
-    ) {
+    let err = match super::bundle::build_snapshot_into(r, "refs/waylode/in/s-stream-sec", false) {
         Err(e) => e,
         Ok(_) => panic!("secret must still be refused"),
     };
@@ -5949,12 +5945,8 @@ fn check_for_secrets_streams_past_40mib_total_and_still_catches_secrets() {
     // Replace secret with .env file and verify refuse_env_files still triggers.
     std::fs::remove_file(r.join("leaked.txt")).unwrap();
     write(r, ".env", "API_KEY=plain\n");
-    let env_err = match super::bundle::build_snapshot_into(
-        r,
-        "refs/waylode/in/s-stream-env",
-        NOW_MS as u64,
-        false,
-    ) {
+    let env_err = match super::bundle::build_snapshot_into(r, "refs/waylode/in/s-stream-env", false)
+    {
         Err(e) => e,
         Ok(_) => panic!(".env must still be refused"),
     };

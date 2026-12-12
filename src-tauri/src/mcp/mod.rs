@@ -20360,6 +20360,7 @@ mod tests {
 #[cfg(test)]
 mod deferral_retry_tests {
     use super::*;
+    use crate::procguard::LockedSpawn;
 
     /// A retry harness with no real clock, sleep or randomness: `jitter` is
     /// what the injected RNG returns, `deadline_in` how far away the request's
@@ -21008,7 +21009,7 @@ mod deferral_retry_tests {
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
-            .spawn()
+            .spawn_locked()
             .expect("spawn git update-ref");
         {
             use std::io::Write;
@@ -21027,7 +21028,7 @@ mod deferral_retry_tests {
         );
 
         let stack_schema = catalog()
-            .into_iter()
+            .iter()
             .find(|t| t["name"] == "waylode_stack_info")
             .expect("waylode_stack_info advertised")["outputSchema"]
             .clone();
@@ -21131,7 +21132,7 @@ mod deferral_retry_tests {
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
-            .spawn()
+            .spawn_locked()
             .expect("spawn git fast-import");
         {
             use std::io::Write;
@@ -22279,7 +22280,7 @@ done
         let repo = dir.path().to_string_lossy().into_owned();
         assert!(std::process::Command::new("git")
             .args(["init", "-q", &repo])
-            .status()
+            .status_locked()
             .unwrap()
             .success());
         std::fs::create_dir_all(dir.path().join("src")).unwrap();
@@ -22291,7 +22292,7 @@ done
         std::fs::write(dir.path().join("src/lib.rs"), "pub fn hi() {}\n").unwrap();
         assert!(std::process::Command::new("git")
             .args(["-C", &repo, "add", "."])
-            .status()
+            .status_locked()
             .unwrap()
             .success());
         std::fs::create_dir_all(dir.path().join("coverage")).unwrap();

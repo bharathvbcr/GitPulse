@@ -1333,6 +1333,7 @@ done
             provider: Some("acp".into()),
             egress_proxy_addr: None,
             degraded_reason: None,
+            reject_degraded_isolation: false,
         });
 
         let built = build_acp_command_with_binary_check(&cfg, |_| true);
@@ -1412,6 +1413,7 @@ done
             provider: Some("acp".into()),
             egress_proxy_addr: None,
             degraded_reason: None,
+            reject_degraded_isolation: false,
         });
 
         let err = build_acp_command_with_binary_check(&cfg, |_| false)

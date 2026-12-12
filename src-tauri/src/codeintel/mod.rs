@@ -5736,7 +5736,7 @@ pub(crate) mod tests {
         // When pending paths are queued, lazy verification cannot certify
         // freshness and every query envelope must preserve `fresh: null` with a
         // reason rather than fabricating a boolean verdict.
-        let store = Store::open(&map_path(repo.path())).expect("reopen fixture store");
+        let store = Store::open(map_path(repo.path())).expect("reopen fixture store");
         store
             .enqueue_pending_paths(&["src/caller.rs".to_string()])
             .expect("enqueue pending path");

@@ -13128,7 +13128,7 @@ mod tests {
 
     #[test]
     fn stash_save_rejects_clean_tree_noop_instead_of_succeeding_silently() {
-        let dir = init_test_repo();
+        let dir = init_repo_with_commit();
         let err = GitWriter::stash_save(&repo_path(&dir), None).unwrap_err();
         assert_eq!(err.message(), "No local changes to stash.");
         assert!(is_stash_noop_output("No local changes to save\n"));
@@ -15146,6 +15146,7 @@ mod bound_to_checked_state {
 #[cfg(test)]
 mod move_path_leftovers {
     use super::*;
+    use crate::procguard::LockedSpawn;
 
     fn repo() -> tempfile::TempDir {
         let dir = tempfile::TempDir::new().unwrap();
@@ -15410,7 +15411,7 @@ mod move_path_leftovers {
         let init = std::process::Command::new("git")
             .args(["init", "-q", "-b", "main"])
             .current_dir(root)
-            .status()
+            .status_locked()
             .unwrap();
         assert!(init.success(), "git init failed");
         crate::test_support::trust_repo(root);
@@ -15488,13 +15489,14 @@ mod commit_graph_adv_tests;
 #[cfg(test)]
 mod cooperative_cancel_tests {
     use super::*;
+    use crate::procguard::LockedSpawn;
     use std::process::Command;
 
     fn run_git(dir: &Path, args: &[&str]) -> String {
         let out = Command::new("git")
             .args(args)
             .current_dir(dir)
-            .output()
+            .output_locked()
             .expect("spawn git");
         assert!(
             out.status.success(),

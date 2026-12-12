@@ -1,4 +1,5 @@
 use super::*;
+use crate::procguard::LockedSpawn;
 use crate::sysload::Binding;
 
 fn verdict(tier: Tier, admit: bool) -> Load {
@@ -794,7 +795,7 @@ fn posix_descriptor_guard_preserves_lock_across_in_process_board_scan() {
     );
     if let Ok(output) = std::process::Command::new("python3")
         .args(["-c", &script])
-        .output()
+        .output_locked()
     {
         assert_eq!(
             output.status.code(),

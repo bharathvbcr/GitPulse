@@ -1116,6 +1116,6 @@ mod tests {
             json,
         )
         .expect_err("GraphQL error must fail");
-        assert!(err.message.contains("one pending review"));
+        assert!(err.message().contains("one pending review"));
     }
 }

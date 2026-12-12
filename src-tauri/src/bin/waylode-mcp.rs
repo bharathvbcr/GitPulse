@@ -2072,7 +2072,7 @@ fn execute_collisions<F>(
     json_output: bool,
     compact: bool,
     timeout: Duration,
-    mut run: F,
+    run: F,
 ) -> CliOutput
 where
     F: FnMut(Ready) -> JsonRpcResponse + Clone + Send + 'static,
@@ -2126,7 +2126,7 @@ where
             json!({ "repo_path": repo_path }),
             deadline,
             timeout,
-            move |ready| run(ready),
+            run,
         ) {
             Ok(payload) => Some(payload),
             Err(output) => return output,
@@ -2151,7 +2151,7 @@ fn run_collision_tool<F>(
     arguments: Value,
     deadline: Instant,
     total_timeout: Duration,
-    mut run: F,
+    run: F,
 ) -> Result<Value, CliOutput>
 where
     F: FnMut(Ready) -> JsonRpcResponse + Send + 'static,
@@ -2164,7 +2164,7 @@ where
         "tools/call",
         json!({ "name": tool, "arguments": arguments }),
     );
-    let response = match run_bounded(request, remaining, move |ready| run(ready)) {
+    let response = match run_bounded(request, remaining, run) {
         Bounded::Answered(response) => response,
         Bounded::TimedOut => return Err(timed_out_outcome(tool, total_timeout)),
     };
@@ -2219,18 +2219,13 @@ fn has_conflicts(payload: &Value) -> bool {
                 return true;
             }
         }
-        if obj
-            .get("items")
+        obj.get("items")
             .and_then(Value::as_array)
             .is_some_and(|items| {
                 items
                     .iter()
                     .any(|item| item["verdict"]["state"].as_str() == Some("conflict"))
             })
-        {
-            return true;
-        }
-        false
     }
 
     let Some(obj) = payload.as_object() else {

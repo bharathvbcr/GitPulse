@@ -1107,6 +1107,14 @@ mod tests {
         crate::test_support::trust_repo(root);
     }
 
+    /// A trusted repository with one commit at `<dir>/repo`.
+    fn git_repo(dir: &Path) -> std::path::PathBuf {
+        let root = dir.join("repo");
+        init(&root);
+        commit(&root);
+        root
+    }
+
     fn commit(root: &Path) {
         git_text(
             root,

@@ -9372,12 +9372,13 @@ fn cas_delete_backup_ref(
 #[cfg(test)]
 mod backup_ref_sweep_tests {
     use super::*;
+    use crate::procguard::LockedSpawn;
 
     fn git(repo: &Path, args: &[&str]) -> String {
         let out = std::process::Command::new("git")
             .args(args)
             .current_dir(repo)
-            .output()
+            .output_locked()
             .unwrap();
         assert!(
             out.status.success(),
@@ -19762,6 +19763,7 @@ mod scan_once_tests {
     use super::*;
     use crate::engine::process::spawn_log::spawns_in;
     use crate::engine::ref_cache::ManualClock;
+    use crate::procguard::LockedSpawn;
     use crate::test_support::{git_in, repo_with_worktrees};
 
     fn plain(path: &Path) -> PathBuf {
@@ -20360,14 +20362,14 @@ mod scan_once_tests {
         let add = std::process::Command::new("git")
             .args(["add", "active-work.txt"])
             .current_dir(&active)
-            .output()
+            .output_locked()
             .unwrap();
         assert!(add.status.success(), "{add:?}");
 
         let head_oid = std::process::Command::new("git")
             .args(["rev-parse", "HEAD"])
             .current_dir(&active)
-            .output()
+            .output_locked()
             .unwrap();
         assert!(head_oid.status.success());
         let oid = String::from_utf8_lossy(&head_oid.stdout).trim().to_string();
@@ -20378,7 +20380,7 @@ mod scan_once_tests {
                 &oid,
             ])
             .current_dir(&active)
-            .output()
+            .output_locked()
             .unwrap();
         assert!(checkpoint.status.success(), "{checkpoint:?}");
 
@@ -20603,6 +20605,7 @@ mod worktree_list_porcelain_tests {
 mod scan_once_adversarial_tests {
     use super::*;
     use crate::engine::ref_cache::ManualClock;
+    use crate::procguard::LockedSpawn;
     use crate::test_support::env::{bind_env, env_serial};
     use crate::test_support::{git_in, repo_with_worktrees};
     use std::sync::Arc;
@@ -20950,7 +20953,7 @@ mod scan_once_adversarial_tests {
             let output = std::process::Command::new("git")
                 .current_dir(cwd)
                 .args(args)
-                .output()
+                .output_locked()
                 .expect("spawn git");
             assert!(
                 output.status.success(),

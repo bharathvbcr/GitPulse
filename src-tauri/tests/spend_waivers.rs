@@ -10,13 +10,14 @@ use waylode_lib::insights::spend::{
 };
 use waylode_lib::ledger::ids::{iso8601_utc, now_millis};
 use waylode_lib::ledger::{append, ActorKind, Draft, Outcome};
+use waylode_lib::procguard::LockedSpawn;
 
 fn init_temp_repo() -> (tempfile::TempDir, String) {
     let repo = tempfile::tempdir().unwrap();
     let status = Command::new("git")
         .args(["init", "-q"])
         .current_dir(repo.path())
-        .status()
+        .status_locked()
         .expect("git init");
     assert!(status.success());
     common::trust_repo(repo.path());
@@ -162,7 +163,7 @@ fn waivers_unblock_hooks_log_ledger_events_revoke_and_prune_expired() {
         session_cap_usd: None,
         active_waivers: vec![expired],
     };
-    let status = evaluate_breakers_at(&cfg_with_expired, 2.0, &[], now);
+    let status = evaluate_breakers_at(&cfg_with_expired, 2.0, &[], None, now);
     assert!(status.daily_tripped);
     assert!(!status.waived);
     assert!(status.active_waivers.is_empty());
@@ -188,12 +189,12 @@ fn daily_temp_cap_delta_raises_effective_cap_and_validation_enforces_bounds() {
             created_at_utc: None,
         }],
     };
-    let under = evaluate_breakers_at(&cfg, 30.0, &[], now);
+    let under = evaluate_breakers_at(&cfg, 30.0, &[], None, now);
     assert!(!under.daily_tripped);
     assert!(under.waived);
     assert_eq!(under.effective_daily_cap_usd, Some(35.0));
 
-    let over = evaluate_breakers_at(&cfg, 36.0, &[], now);
+    let over = evaluate_breakers_at(&cfg, 36.0, &[], None, now);
     assert!(over.daily_tripped);
     assert!(over.tripped);
     assert_eq!(over.effective_daily_cap_usd, Some(35.0));

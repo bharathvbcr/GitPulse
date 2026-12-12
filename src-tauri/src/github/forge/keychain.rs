@@ -444,58 +444,6 @@ fn windows_cred_delete_script(target: &str) -> String {
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn validates_keychain_fields_and_rejects_control_chars() {
-        assert!(validate_keychain_field("com.gitpulse.desktop.forge.gitlab").is_ok());
-        assert!(validate_keychain_field("").is_err());
-        assert!(validate_keychain_field("bad\nfield").is_err());
-        assert!(validate_keychain_field(&"a".repeat(257)).is_err());
-    }
-
-    #[test]
-    fn escapes_security_and_powershell_arguments_safely() {
-        assert_eq!(escape_security_arg(r#"tok"en\1"#), r#""tok\"en\\1""#);
-        assert_eq!(escape_ps_single_quoted("o'reilly"), "o''reilly");
-        let script = windows_cred_write_script("svc:host", "host");
-        assert!(script.contains("CredWrite"));
-        assert!(script.contains("Console]::In.ReadToEnd()"));
-    }
-
-    #[test]
-    fn validates_keychain_fields_and_secrets() {
-        assert!(validate_keychain_field("com.gitpulse.desktop.tracker.linear").is_ok());
-        assert!(validate_keychain_field("").is_err());
-        assert!(validate_keychain_field("bad\nfield").is_err());
-
-        assert_eq!(
-            validate_keychain_secret("  lin_api_123  ").unwrap(),
-            "lin_api_123"
-        );
-        assert!(validate_keychain_secret("   ").is_err());
-        assert!(validate_keychain_secret("bad\ntoken").is_err());
-        assert!(validate_keychain_secret("bad\0token").is_err());
-    }
-
-    #[test]
-    fn save_rejects_invalid_inputs_before_touching_keychain() {
-        assert!(save_non_interactive("", "linear", "lin_api_123").is_err());
-        assert!(
-            save_non_interactive("com.gitpulse.desktop.tracker.linear", "", "lin_api_123").is_err()
-        );
-        assert!(
-            save_non_interactive("com.gitpulse.desktop.tracker.linear", "linear", "  ").is_err()
-        );
-        assert!(
-            save_non_interactive("com.gitpulse.desktop.tracker.linear", "linear", "bad\ntok")
-                .is_err()
-        );
-    }
-}
-
 /// Stores a secret in the OS Keychain for `(service, account)` without exposing the secret
 /// on command-line arguments.
 pub(crate) fn save_non_interactive(
@@ -560,5 +508,62 @@ pub(crate) fn save_non_interactive(
     {
         let _ = clean_secret;
         Err("Saving tokens to the OS Keychain is not supported on this platform yet".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_keychain_fields_and_rejects_control_chars() {
+        assert!(validate_keychain_field("com.gitpulse.desktop.forge.gitlab").is_ok());
+        assert!(validate_keychain_field("").is_err());
+        assert!(validate_keychain_field("bad\nfield").is_err());
+        assert!(validate_keychain_field(&"a".repeat(257)).is_err());
+    }
+
+    #[test]
+    fn escapes_security_and_powershell_arguments_safely() {
+        assert_eq!(escape_security_arg(r#"tok"en\1"#), r#""tok\"en\\1""#);
+        assert_eq!(escape_ps_single_quoted("o'reilly"), "o''reilly");
+        let script = windows_cred_write_script("svc:host", "host");
+        assert!(script.contains("CredWrite"));
+        assert!(script.contains("Console]::In.ReadToEnd()"));
+        // A quote in the target cannot close the PowerShell string it sits in.
+        let read = windows_cred_read_script("svc:o'host");
+        assert!(read.contains("CredRead('svc:o''host', 1, 0"));
+        let delete = windows_cred_delete_script("svc:o'host");
+        assert!(delete.contains("CredDelete('svc:o''host', 1, 0)"));
+    }
+
+    #[test]
+    fn validates_keychain_fields_and_secrets() {
+        assert!(validate_keychain_field("com.gitpulse.desktop.tracker.linear").is_ok());
+        assert!(validate_keychain_field("").is_err());
+        assert!(validate_keychain_field("bad\nfield").is_err());
+
+        assert_eq!(
+            validate_keychain_secret("  lin_api_123  ").unwrap(),
+            "lin_api_123"
+        );
+        assert!(validate_keychain_secret("   ").is_err());
+        assert!(validate_keychain_secret("bad\ntoken").is_err());
+        assert!(validate_keychain_secret("bad\0token").is_err());
+    }
+
+    #[test]
+    fn save_rejects_invalid_inputs_before_touching_keychain() {
+        assert!(save_non_interactive("", "linear", "lin_api_123").is_err());
+        assert!(
+            save_non_interactive("com.gitpulse.desktop.tracker.linear", "", "lin_api_123").is_err()
+        );
+        assert!(
+            save_non_interactive("com.gitpulse.desktop.tracker.linear", "linear", "  ").is_err()
+        );
+        assert!(
+            save_non_interactive("com.gitpulse.desktop.tracker.linear", "linear", "bad\ntok")
+                .is_err()
+        );
     }
 }

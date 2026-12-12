@@ -2870,13 +2870,14 @@ mod tests {
             session_id: "sess-1".into(),
             dedup_key: "dedup-1".into(),
             tool_name: "Bash".into(),
-            tool_summary: Some(sensitive_command_arg.into()),
+            tool_summary: sensitive_command_arg.into(),
             cwd: "/Users/dev/src/GitPulse".into(),
             input_sha256: "a".repeat(64),
             canonical_input: format!("{{\"command\":\"{sensitive_command_arg}\"}}"),
             waiter_count: 1,
             issued_at: 1_800_000_000,
             expires_at: 1_800_000_300,
+            requester_sub: None,
         };
 
         let frames = host_mgr.build_approval_wake_frames(&host_ed_seed, &ticket, 11);
@@ -2906,7 +2907,7 @@ mod tests {
 
         let opened = open_preview(&ct_bytes, &mob_x_secret, &host_ed_pub, "host-mac-1")
             .expect("mobile device must open sealed preview with pinned host Ed25519 pubkey");
-        let opened_str = String::from_utf8(opened).expect("utf8 preview json");
+        let opened_str = String::from_utf8(opened.to_vec()).expect("utf8 preview json");
         assert!(
             !opened_str.contains("waylode-test-fixture") && !opened_str.contains("--dry-run"),
             "Opus R8 violation: preview plaintext must never include full command arguments"

@@ -7,7 +7,7 @@ use source::RecordParser;
 
 fn parser() -> Box<dyn RecordParser> {
     let codex = source::sources()
-        .into_iter()
+        .iter()
         .find(|s| s.actor_id() == "codex")
         .unwrap();
     codex

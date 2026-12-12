@@ -5,6 +5,7 @@
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use waylode_lib::procguard::LockedSpawn;
 
 use waylode_lib::engine::turn_checkpoint::{
     capture_worktree_tree, diff_tree_to_tree, diff_tree_to_worktree, read_tree_file,
@@ -23,7 +24,7 @@ fn git(repo: &Path, args: &[&str]) -> String {
         ])
         .args(args)
         .current_dir(repo)
-        .output()
+        .output_locked()
         .expect("git command should run");
     assert!(
         out.status.success(),

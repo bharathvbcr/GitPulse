@@ -887,6 +887,7 @@ impl InvestigationEngine {
 mod tests {
     use super::*;
     use crate::engine::git_reader::GitReader;
+    use crate::procguard::LockedSpawn;
     use std::fs;
     use std::process::Command;
     use tempfile::TempDir;
@@ -899,7 +900,7 @@ mod tests {
             .env("GIT_COMMITTER_NAME", "Tester")
             .env("GIT_COMMITTER_EMAIL", "tester@example.invalid")
             .args(args)
-            .output()
+            .output_locked()
             .expect("git command should run");
         assert!(
             out.status.success(),

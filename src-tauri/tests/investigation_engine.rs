@@ -7,6 +7,7 @@ use waylode_lib::engine::investigation::{
     build_blame_args, BlameOptions, FileHistoryOptions, InvestigationEngine, LineHistoryOptions,
     PickaxeMode, PickaxeOptions,
 };
+use waylode_lib::procguard::LockedSpawn;
 
 fn run_git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -16,7 +17,7 @@ fn run_git(dir: &Path, args: &[&str]) -> String {
         .env("GIT_COMMITTER_NAME", "Tester")
         .env("GIT_COMMITTER_EMAIL", "tester@example.invalid")
         .args(args)
-        .output()
+        .output_locked()
         .expect("git command should run");
     assert!(
         out.status.success(),

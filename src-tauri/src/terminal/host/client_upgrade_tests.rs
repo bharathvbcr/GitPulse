@@ -142,6 +142,7 @@ fn retire_slow_flush_completes_via_eof_handoff_without_occupied() {
     let cfg = super::super::server::ServeConfig {
         dir: dir.path().to_path_buf(),
         idle_exit: Duration::from_secs(60),
+        detached_shell_ttl: super::super::server::DEFAULT_DETACHED_SHELL_TTL,
         wakeups: None,
     };
     let (done_tx, done_rx) = mpsc::channel();

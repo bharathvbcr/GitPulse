@@ -818,7 +818,7 @@ mod tests {
 
     fn open_store() -> (TempDir, Store) {
         let dir = TempDir::new().unwrap();
-        let store = Store::open(&dir.path().join("workbench.sqlite")).unwrap();
+        let store = Store::open(dir.path().join("workbench.sqlite")).unwrap();
         query(
             &store,
             "repositories.put",

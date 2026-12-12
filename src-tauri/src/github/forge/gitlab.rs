@@ -1007,6 +1007,7 @@ fn map_gitlab_pipeline_status(status: &str) -> (&'static str, &'static str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::procguard::LockedSpawn;
 
     #[test]
     fn encodes_nested_gitlab_subgroup_project_path() {
@@ -1121,7 +1122,7 @@ mod tests {
         let status = std::process::Command::new("git")
             .args(["init", "-q"])
             .current_dir(dir.path())
-            .status()
+            .status_locked()
             .expect("git init");
         assert!(status.success());
         let status = std::process::Command::new("git")
@@ -1132,7 +1133,7 @@ mod tests {
                 "git@gitlab.untrusted.invalid:team/repo.git",
             ])
             .current_dir(dir.path())
-            .status()
+            .status_locked()
             .expect("git remote add");
         assert!(status.success());
         crate::test_support::trust_repo(dir.path());

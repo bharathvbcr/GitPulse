@@ -863,6 +863,7 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::procguard::LockedSpawn;
 
     /// The body of the function `signature` begins, from `from` on in this
     /// file, up to the end of its outermost block at `indent`.
@@ -936,7 +937,7 @@ mod tests {
         let status = std::process::Command::new("git")
             .current_dir(&repo)
             .args(["init", "-b", "main"])
-            .status()
+            .status_locked()
             .unwrap();
         assert!(status.success());
         let repo_str = repo.to_string_lossy().into_owned();

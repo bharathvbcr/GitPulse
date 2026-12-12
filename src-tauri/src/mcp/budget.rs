@@ -32,7 +32,7 @@ pub(super) fn tool_budget(id: &Value) -> usize {
 mod tests {
     use super::*;
     use devmap_wire_budget::{compact_len, escaped_compact_len};
-    use serde_json::json;
+    use serde_json::{json, Map};
 
     const MARKER_ENTRIES: usize = 64;
 
@@ -372,7 +372,7 @@ mod tests {
             "events": (1..=40).map(|id| json!({ "id": id, "blob": "b".repeat(2000) })).collect::<Vec<_>>(),
             "others": (1..=40).map(|id| json!({ "id": id, "blob": "b".repeat(2000) })).collect::<Vec<_>>(),
         });
-        let message = fit(true, two, 20_000).err().expect("refused");
+        let message = fit(true, two, 20_000).expect_err("refused");
         assert!(message.contains("smaller `limit`"), "{message}");
         // One id-bearing list and one without ids: the cursor is that one's.
         let one = json!({
@@ -462,8 +462,7 @@ mod tests {
     fn oversized_refusal_for_known_tool_names_real_narrowing_parameters() {
         let payload = json!({ "blob": "x".repeat(200_000) });
         let err = fit_for_tool(Some("waylode_codeintel_status"), true, payload, 10_000)
-            .err()
-            .expect("refused");
+            .expect_err("refused");
         assert!(err.contains("`summary`"), "{err}");
     }
 }

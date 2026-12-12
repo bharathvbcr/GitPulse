@@ -6,6 +6,7 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use waylode_lib::procguard::LockedSpawn;
 
 use waylode_lib::hooks::guard_shim::{
     bin_dir, ensure_links, BIN_ENV, EXIT_DENIED, HELD_ENV, PROGRAMS,
@@ -64,7 +65,7 @@ impl ShimFixture {
 
 #[test]
 fn version_advertises_guard_shim_and_ensure_links_populates_guard_bin() {
-    let out = Command::new(HOOK).arg("--version").output().unwrap();
+    let out = Command::new(HOOK).arg("--version").output_locked().unwrap();
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
@@ -90,7 +91,7 @@ fn permitted_git_command_execs_real_binary_with_reentry_guard_and_stripped_path(
         .env(BIN_ENV, &fx.guard_bin)
         .env("WAYLODE_TERMINAL_SESSION", "term-test-1")
         .env("FAKE_EXIT_CODE", "7")
-        .output()
+        .output_locked()
         .unwrap();
 
     // Exit code from real binary is preserved verbatim.
@@ -126,7 +127,7 @@ fn reentry_guard_bypasses_policy_and_execs_real_binary() {
         .env(BIN_ENV, &fx.guard_bin)
         .env("WAYLODE_TERMINAL_SESSION", "term-test-2")
         .env(HELD_ENV, "1")
-        .output()
+        .output_locked()
         .unwrap();
 
     assert!(out.status.success(), "re-entry should bypass policy");
@@ -148,7 +149,7 @@ fn standalone_terminal_without_waylode_env_bypasses_shim_transparently() {
         .env_clear()
         .env("HOME", fx.config.parent().unwrap())
         .env("PATH", fx.shimmed_path())
-        .output()
+        .output_locked()
         .unwrap();
 
     assert!(
@@ -175,7 +176,7 @@ fn signal_guard_blocks_dangerous_pkill_before_real_binary_executes() {
     write_exec(&decoy_bin, "#!/bin/sh\nsleep 30\n");
     let mut decoy = Command::new(&decoy_bin)
         .arg("guard-shim-decoy-token")
-        .spawn()
+        .spawn_locked()
         .expect("spawn decoy waylode process");
 
     // Give the kernel a brief moment to register the process argv.
@@ -189,7 +190,7 @@ fn signal_guard_blocks_dangerous_pkill_before_real_binary_executes() {
         .env(BIN_ENV, &fx.guard_bin)
         .env("WAYLODE_TERMINAL_SESSION", "term-test-3")
         .env("WAYLODE_AGENT_KIND", "grok")
-        .output()
+        .output_locked()
         .unwrap();
 
     let _ = decoy.kill();
@@ -221,7 +222,16 @@ fn pure_helpers_and_peer_capabilities_cover_all_guard_shim_contracts() {
         reconstruct_command, should_inject_guard_bin, strip_dirs_from_path, InvocationMode,
         ShimAction,
     };
-    use waylode_lib::hooks::{decision, HookOutput, PermissionDecision, PRE_TOOL_USE};
+    use waylode_lib::hooks::{HookOutput, HookSpecificOutput, PermissionDecision, PRE_TOOL_USE};
+
+    // `hooks::decision` is private to the hooks module; build the same
+    // permission verdict from the public fields.
+    let decision = |event: &str, decision: PermissionDecision, reason: String| HookSpecificOutput {
+        hook_event_name: event.to_string(),
+        permission_decision: Some(decision),
+        permission_decision_reason: Some(reason),
+        additional_context: None,
+    };
 
     let os = |xs: &[&str]| xs.iter().map(OsString::from).collect::<Vec<_>>();
 
@@ -358,8 +368,6 @@ fn pure_helpers_and_peer_capabilities_cover_all_guard_shim_contracts() {
         current_task_summary: None,
         workspace_paths: Vec::new(),
         artifact_dir: None,
-        agent_role: None,
-        profile_id: None,
     };
     assert_eq!(
         default_capabilities_for_peer(&make_peer("claude", "terminal", Some("t1")))

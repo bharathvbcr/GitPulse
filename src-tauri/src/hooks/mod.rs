@@ -9569,7 +9569,7 @@ mod tests {
         };
         let rendered_ask: Value = serde_json::from_str(
             &ask_out
-                .render_for_host(HostKind::Cursor, PRE_TOOL_USE)
+                .render_for_host_kind(HostKind::Cursor, PRE_TOOL_USE)
                 .expect("Cursor ask renders JSON"),
         )
         .unwrap();
@@ -9593,7 +9593,7 @@ mod tests {
         };
         let rendered_deny: Value = serde_json::from_str(
             &deny_out
-                .render_for_host(HostKind::Cursor, PRE_TOOL_USE)
+                .render_for_host_kind(HostKind::Cursor, PRE_TOOL_USE)
                 .expect("Cursor deny renders JSON"),
         )
         .unwrap();
@@ -9606,7 +9606,7 @@ mod tests {
         // Fail-safe invariant: clean / no-decision outputs never emit "allow".
         let clean = HookOutput::default();
         assert!(clean
-            .render_for_host(HostKind::Cursor, PRE_TOOL_USE)
+            .render_for_host_kind(HostKind::Cursor, PRE_TOOL_USE)
             .is_none());
     }
 
@@ -13402,6 +13402,8 @@ done
                 path: "src/clean_planned.rs".into(),
                 worktree: "/repo/.claude/worktrees/feature".into(),
                 ts_ms: 100,
+                boot_id: None,
+                mono_ms: None,
                 cwd: None,
             },
             // Duplicate of the same (path, holder, worktree) should be collapsed.
@@ -13412,6 +13414,8 @@ done
                 path: "src/clean_planned.rs".into(),
                 worktree: "/repo/.claude/worktrees/feature".into(),
                 ts_ms: 200,
+                boot_id: None,
+                mono_ms: None,
                 cwd: None,
             },
             FileClaim {
@@ -13421,6 +13425,8 @@ done
                 path: "src/other.rs".into(),
                 worktree: "/repo/.claude/worktrees/other-lane".into(),
                 ts_ms: 300,
+                boot_id: None,
+                mono_ms: None,
                 cwd: None,
             },
             // Neither session_id nor run_id: falls back to worktree label instead of dropping path.
@@ -13431,6 +13437,8 @@ done
                 path: "src/anon_claim.rs".into(),
                 worktree: "/repo/.claude/worktrees/feature".into(),
                 ts_ms: 400,
+                boot_id: None,
+                mono_ms: None,
                 cwd: None,
             },
         ];
@@ -13474,6 +13482,8 @@ done
                 path: format!("src/file_{i}.rs"),
                 worktree: "/repo/.claude/worktrees/feature".into(),
                 ts_ms: 100 + i as u64,
+                boot_id: None,
+                mono_ms: None,
                 cwd: None,
             })
             .collect();
@@ -13527,6 +13537,8 @@ done
                 path: files[i].clone(),
                 worktree: "/repo".into(),
                 ts_ms: 10 + i as u64,
+                boot_id: None,
+                mono_ms: None,
                 cwd: None,
             })
             .collect();
@@ -13538,6 +13550,8 @@ done
             path: "src/dirty_0.rs".into(),
             worktree: "/repo".into(),
             ts_ms: 99,
+            boot_id: None,
+            mono_ms: None,
             cwd: None,
         });
         snapshot.collisions.file_claims.push(FileClaim {
@@ -13547,6 +13561,8 @@ done
             path: "src/not_dirty.rs".into(),
             worktree: "/repo".into(),
             ts_ms: 100,
+            boot_id: None,
+            mono_ms: None,
             cwd: None,
         });
 
@@ -13578,6 +13594,8 @@ done
                 ),
                 worktree: "/repo/.claude/worktrees/feature".into(),
                 ts_ms: i as u64,
+                boot_id: None,
+                mono_ms: None,
                 cwd: None,
             })
             .collect();

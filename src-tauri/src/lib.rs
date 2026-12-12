@@ -1665,6 +1665,7 @@ mod pulse_gate_tests {
             disk_total_bytes: None,
             disk_write_rate: None,
             disk_fill_rate: None,
+            launch_queue: Vec::new(),
         }
     }
 

@@ -948,6 +948,7 @@ pub(super) fn repo_facet(facet: &str, repo: &str) -> Result<Value, ReadError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::procguard::LockedSpawn;
 
     /// Every `"name" =>` match arm in this file.
     fn dispatch_arms() -> std::collections::BTreeSet<String> {
@@ -1532,7 +1533,7 @@ mod tests {
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
-            .spawn()
+            .spawn_locked()
             .expect("spawn git update-ref");
         {
             use std::io::Write;
@@ -1918,7 +1919,7 @@ mod tests {
         .unwrap();
         assert!(std::process::Command::new("git")
             .args(["-C", &repo, "add", "."])
-            .status()
+            .status_locked()
             .unwrap()
             .success());
         let cov_dir = dir.path().join("coverage");
@@ -1962,7 +1963,7 @@ mod tests {
         let repo = dir.path().to_string_lossy().into_owned();
         assert!(std::process::Command::new("git")
             .args(["init", "-q", &repo])
-            .status()
+            .status_locked()
             .unwrap()
             .success());
         let uri = format!("waylode://coverage{}", uri::encode_path(&repo));

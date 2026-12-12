@@ -3,7 +3,16 @@
 mod common;
 
 use common::run_git;
+use waylode_lib::analyzer::HistoryFilterSpec;
 use waylode_lib::engine::git_reader::GitReader;
+
+/// A history filter that only restricts the walk to `path`.
+fn path_filter(path: &str) -> HistoryFilterSpec {
+    HistoryFilterSpec {
+        path: Some(path.to_string()),
+        ..Default::default()
+    }
+}
 
 fn repo() -> tempfile::TempDir {
     common::unmetered_spawns();
@@ -92,9 +101,15 @@ fn diff_links_as_git_objects_without_reading_their_targets() {
             .unwrap()
             .text
             .contains("120000"));
-        let history =
-            GitReader::read_commit_history_paged(path, 0, 10, None, Some(name), RefScope::Named)
-                .unwrap();
+        let history = GitReader::read_commit_history_paged(
+            path,
+            0,
+            10,
+            None,
+            Some(&path_filter(name)),
+            RefScope::Named,
+        )
+        .unwrap();
         assert_eq!(history.len(), 1);
         let blob = GitReader::get_file_content(path, name, Some(oid.trim())).unwrap();
         assert!(!blob.contains("PRIVATE CONTENT"));
@@ -179,7 +194,7 @@ fn historical_reads_ignore_replaced_working_tree_directories() {
             0,
             10,
             None,
-            Some("src/file.rs"),
+            Some(&path_filter("src/file.rs")),
             RefScope::Named
         )
         .unwrap()

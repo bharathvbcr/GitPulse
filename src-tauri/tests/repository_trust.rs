@@ -448,6 +448,7 @@ fn health_watchers_pty_and_mcp_are_denied_before_work_starts() {
             dir: _host_dir.path().to_path_buf(),
             binary: Some(env!("CARGO_BIN_EXE_waylode-ptyd").into()),
             idle_exit: Some(std::time::Duration::from_secs(3)),
+            detached_shell_ttl: None,
             // Passed to gitpulse-ptyd as GITPULSE_LOG_DIR (logging::LOG_DIR_ENV),
             // so the host logs into this temp directory, never the user's real log.
             log_dir: Some(_host_dir.path().join("logs")),
@@ -1141,6 +1142,7 @@ fn an_inert_repository_answers_git_and_reads_and_is_refused_everything_else() {
             dir: _host_dir.path().to_path_buf(),
             binary: Some(env!("CARGO_BIN_EXE_waylode-ptyd").into()),
             idle_exit: Some(std::time::Duration::from_secs(3)),
+            detached_shell_ttl: None,
             log_dir: Some(_host_dir.path().join("logs")),
         },
     );

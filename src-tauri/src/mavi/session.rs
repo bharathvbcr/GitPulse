@@ -5798,9 +5798,9 @@ done
         let now = 1_700_000_000_000u64;
         // Omitted reset time: 30s floor, exponential growth, 15m ceiling.
         let (d1, _) = compute_rate_limit_delay_ms(now, None, None, 1);
-        assert!(d1 >= 30_000 && d1 <= 33_000, "attempt 1 delay: {d1}");
+        assert!((30_000..=33_000).contains(&d1), "attempt 1 delay: {d1}");
         let (d2, _) = compute_rate_limit_delay_ms(now, None, None, 2);
-        assert!(d2 >= 60_000 && d2 <= 66_000, "attempt 2 delay: {d2}");
+        assert!((60_000..=66_000).contains(&d2), "attempt 2 delay: {d2}");
         let (d10, _) = compute_rate_limit_delay_ms(now, None, None, 10);
         assert_eq!(d10, 900_000, "attempt 10 capped at 15m");
 
@@ -5808,7 +5808,7 @@ done
         let reset_at = now + 120_000;
         let (d_reset, resume_at) = compute_rate_limit_delay_ms(now, Some(reset_at), None, 1);
         assert!(
-            d_reset >= 121_500 && d_reset <= 125_000,
+            (121_500..=125_000).contains(&d_reset),
             "reset delay: {d_reset}"
         );
         assert_eq!(resume_at, now + d_reset);

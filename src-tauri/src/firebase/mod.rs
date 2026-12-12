@@ -743,6 +743,7 @@ pub fn validate_project_id(project_id: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::procguard::LockedSpawn;
 
     /// Exactly what firebase-tools 15.25.1 printed for
     /// `firebase apphosting:rollouts --help` on a stock install — captured,
@@ -1110,7 +1111,7 @@ Commands:
         let init = std::process::Command::new("git")
             .args(["init", "-q"])
             .current_dir(repo_root)
-            .status()
+            .status_locked()
             .expect("git init");
         assert!(init.success(), "git init must succeed");
         crate::test_support::trust_repo(repo_root);

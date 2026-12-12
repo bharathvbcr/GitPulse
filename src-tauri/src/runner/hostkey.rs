@@ -1018,6 +1018,7 @@ mod tests {
 #[cfg(test)]
 mod pinned_fingerprint_tests {
     use super::*;
+    use crate::procguard::LockedSpawn;
 
     /// Not real keys: a well-formed `ssh-ed25519` blob around 32 filler bytes.
     fn key(fill: u8) -> String {
@@ -1105,7 +1106,7 @@ mod pinned_fingerprint_tests {
         // Hash the known_hosts file with real ssh-keygen -H and verify lookup still succeeds.
         let status = std::process::Command::new(ssh_keygen)
             .args(["-H", "-f", kh.to_str().unwrap()])
-            .status()
+            .status_locked()
             .unwrap();
         assert!(status.success());
         let pinned_hashed = lookup_user_known_hosts(&env, cfg.as_bytes(), "dev.example.com", "22")

@@ -1645,6 +1645,7 @@ fn two_phase_pty_unlock_authorizes_noise_input_until_expiry_or_revocation_and_au
         "unlock-nonce-1",
         now - 5,
         now + 60,
+        true,
     )
     .unwrap();
     let unlock_req = PtyUnlockSessionRequest {
@@ -2720,7 +2721,7 @@ fn platform_trust_anchor_reads_32_byte_keys_from_generic_passwords_and_validates
 #[test]
 fn crypto_audit_gate_fails_closed_by_default_until_t11() {
     use super::config::{evaluate_secret_bundle_crypto_audit_gate, CRYPTO_AUDIT_APPROVED};
-    assert!(!CRYPTO_AUDIT_APPROVED);
+    const { assert!(!CRYPTO_AUDIT_APPROVED) };
     let err = evaluate_secret_bundle_crypto_audit_gate(false).unwrap_err();
     assert!(err.message.contains("crypto_audit_gate_active"));
     assert!(err.message.contains("T-11"));
@@ -3215,11 +3216,12 @@ async fn tunnel_accepts_noise_ik_init_replies_with_noise_ik_resp_and_emits_inbox
 
     let init_frame = RelayWireMessage::NoiseIkInit(NoiseIkInitFrame {
         v: 1,
+        msg_type: "noise_ik_init".into(),
         stream_id: stream_id.clone(),
         from_device: mobile_cert.device_id.clone(),
         to_devices: vec!["host-mac-1".into()],
         handshake_init_b64: base64::engine::general_purpose::STANDARD.encode(&init_bytes),
-        certificate_b64: base64::engine::general_purpose::STANDARD.encode(&cert_json),
+        certificate_b64: Some(base64::engine::general_purpose::STANDARD.encode(&cert_json)),
     });
 
     let expected_stream_id = stream_id.clone();
@@ -3232,9 +3234,11 @@ async fn tunnel_accepts_noise_ik_init_replies_with_noise_ik_resp_and_emits_inbox
         let (mut sink, mut rx) = ws.split();
 
         // Send noise_ik_init from the mobile companion.
-        sink.send(Message::Text(serde_json::to_string(&init_frame).unwrap()))
-            .await
-            .unwrap();
+        sink.send(Message::Text(
+            serde_json::to_string(&init_frame).unwrap().into(),
+        ))
+        .await
+        .unwrap();
 
         // 1. Expect noise_ik_resp back from the host.
         let resp_msg = rx.next().await.unwrap().unwrap();
@@ -3683,6 +3687,7 @@ fn edition_contract_schema_matches_rust_tier_and_capability_gates() {
                 allow_unreviewed_crypto: false,
                 keychain_access_group: super::config::DEFAULT_KEYCHAIN_ACCESS_GROUP.to_string(),
                 org_id: None,
+                allowed_siem_sinks: Vec::new(),
                 workspace_roots: Vec::new(),
             };
             assert!(!signed_out_eff.allows_capability(RelayCapability::ShareReceivingInbox));
@@ -3838,8 +3843,10 @@ fn remote_config_save_to_dir_is_atomic_0600_and_roundtrips() {
         version: 1,
         tier: Tier::Pro,
         remote_control_enabled: true,
+        signed_in: false,
         relay_url: Some("wss://relay.waylode.dev".into()),
         pty_input_entitled: false,
+        allow_unreviewed_crypto: false,
         keychain_access_group: "dev.waylode.remote".into(),
         org_policy_bundle: None,
         workspace_roots: Vec::new(),

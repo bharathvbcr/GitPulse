@@ -7,6 +7,7 @@ use std::process::Command;
 use waylode_lib::analyzer::coverage::{
     CoverageReport, CoverageScanner, CoveredLine, DiffLineRange, ScanLimits,
 };
+use waylode_lib::procguard::LockedSpawn;
 
 fn init_git_repo() -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -24,7 +25,7 @@ fn run_git(repo: &Path, args: &[&str]) {
         .env("GIT_AUTHOR_EMAIL", "test@example.com")
         .env("GIT_COMMITTER_NAME", "Test")
         .env("GIT_COMMITTER_EMAIL", "test@example.com")
-        .output()
+        .output_locked()
         .expect("git spawn");
     assert!(
         output.status.success(),

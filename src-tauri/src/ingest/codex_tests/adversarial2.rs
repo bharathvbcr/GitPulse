@@ -7,7 +7,7 @@ use source::RecordParser;
 
 fn parser() -> Box<dyn RecordParser> {
     source::sources()
-        .into_iter()
+        .iter()
         .find(|s| s.actor_id() == "codex")
         .unwrap()
         .open(
@@ -410,7 +410,7 @@ fn r03_bench_resume_replay_cost() {
     write_lines(&path, &lines);
     let len = std::fs::metadata(&path).unwrap().len();
     let codex = source::sources()
-        .into_iter()
+        .iter()
         .find(|s| s.actor_id() == "codex")
         .unwrap();
     let mut times = Vec::new();

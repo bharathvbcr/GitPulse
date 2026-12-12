@@ -2,6 +2,7 @@ use super::*;
 use crate::engine::process::{mark_user_action, refusal_message, Refusal};
 use crate::engine::stash::STALE_STACK_HINT;
 use crate::ipc_error::CommandError;
+use crate::procguard::LockedSpawn;
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -625,7 +626,7 @@ fn push_planned_classifies_non_fast_forward_only_when_not_forced() {
         let out = Command::new("git")
             .args(args)
             .current_dir(dir)
-            .output()
+            .output_locked()
             .expect("git runs");
         assert!(
             out.status.success(),

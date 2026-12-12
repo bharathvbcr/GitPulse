@@ -12977,8 +12977,6 @@ mod tests {
             current_task_summary: None,
             workspace_paths: Vec::new(),
             artifact_dir: None,
-            agent_role: None,
-            profile_id: None,
         };
 
         // Claude stays hook_gated on every surface.
@@ -13233,7 +13231,7 @@ mod tests {
                 head_commit: None,
                 files: vec!["src/auth.rs".into()],
                 symbols: vec![],
-                acceptance: vec![format!("Verify Authorization: Bearer accsecret77")],
+                acceptance: vec!["Verify Authorization: Bearer accsecret77".to_string()],
                 verification_commands: vec!["cargo test --token supersecretflag".into()],
                 steps: vec!["Use https://user:urlpass99@example.com/repo".into()],
                 notes: Some(format!("note with {pat}")),

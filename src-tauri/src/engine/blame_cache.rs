@@ -204,6 +204,7 @@ pub(crate) fn forget(repo: &std::path::Path) {
 mod tests {
     use super::*;
     use crate::engine::ref_cache::blame_env_stamp;
+    use crate::procguard::LockedSpawn;
 
     fn sample_summary(blob_oid: &str, extra_authors: usize) -> FileBlameSummary {
         let author_lines: Vec<AuthorLineCount> = (0..extra_authors.max(1))
@@ -228,7 +229,7 @@ mod tests {
         std::process::Command::new("git")
             .args(["init", "-q", "-b", "main"])
             .current_dir(dir.path())
-            .status()
+            .status_locked()
             .unwrap();
         let env_stamp = blame_env_stamp(dir.path()).expect("stamp");
         let mut files = HashMap::new();

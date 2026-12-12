@@ -298,6 +298,8 @@ impl SupervisionReplayBuffer {
     }
 }
 
+// `Flush` exists only in tests, so only a test build sees two variants to compare.
+#[cfg_attr(test, allow(clippy::large_enum_variant))]
 enum LedgerJob {
     Record {
         repo_path: String,

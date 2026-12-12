@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
 use waylode_lib::analyzer::CoverageScanner;
+use waylode_lib::analyzer::HistoryFilterSpec;
 use waylode_lib::diff::PatchBuilder;
 use waylode_lib::diff::{DiffLineType, FilePatch, UnifiedDiffHunk, UnifiedDiffLine};
 use waylode_lib::engine::git_cli::{resolve_git_dir, sandbox_join, sandbox_write, validate_repo};
@@ -13,6 +14,14 @@ use waylode_lib::engine::{GitReader, GitWriter, RebaseActionKind, RebaseStep};
 use waylode_lib::github::parse_github_remote_url;
 use waylode_lib::graph::{LaneSolver, RefScope};
 use waylode_lib::procguard::LockedSpawn;
+
+/// A history filter that only restricts the walk to `path`.
+fn path_filter(path: &str) -> HistoryFilterSpec {
+    HistoryFilterSpec {
+        path: Some(path.to_string()),
+        ..Default::default()
+    }
+}
 
 mod common;
 use common::run_git;
@@ -590,7 +599,7 @@ fn path_walk_honors_all_and_selected_revision() {
         0,
         10,
         None,
-        Some("shared.txt"),
+        Some(&path_filter("shared.txt")),
         RefScope::Named,
     )
     .expect("--all walk");
@@ -607,7 +616,7 @@ fn path_walk_honors_all_and_selected_revision() {
         0,
         10,
         Some("HEAD"),
-        Some("shared.txt"),
+        Some(&path_filter("shared.txt")),
         RefScope::Named,
     )
     .expect("HEAD walk");
@@ -648,9 +657,15 @@ fn path_walk_rewrites_parents_to_the_nearest_surviving_ancestor() {
     let c_id = tip();
 
     let path = repo.path_str();
-    let rows =
-        GitReader::read_commit_history_paged(&path, 0, 50, None, Some("f.txt"), RefScope::Named)
-            .expect("path walk");
+    let rows = GitReader::read_commit_history_paged(
+        &path,
+        0,
+        50,
+        None,
+        Some(&path_filter("f.txt")),
+        RefScope::Named,
+    )
+    .expect("path walk");
     let ids: Vec<&str> = rows.iter().map(|c| c.id.as_str()).collect();
     assert_eq!(
         ids,
@@ -709,9 +724,15 @@ fn path_walk_relinks_across_a_simplified_merge() {
     repo.commit_all("feat: C touches f");
 
     let path = repo.path_str();
-    let rows =
-        GitReader::read_commit_history_paged(&path, 0, 50, None, Some("f.txt"), RefScope::Named)
-            .expect("path walk");
+    let rows = GitReader::read_commit_history_paged(
+        &path,
+        0,
+        50,
+        None,
+        Some(&path_filter("f.txt")),
+        RefScope::Named,
+    )
+    .expect("path walk");
     let summaries: Vec<&str> = rows.iter().map(|c| c.summary.as_str()).collect();
     assert_eq!(
         summaries,
@@ -1910,9 +1931,15 @@ fn test_glob_shaped_paths_match_literally() {
 
     // A widened glob would match both files' history; literal matches only
     // the star-named file's single commit.
-    let touching =
-        GitReader::read_commit_history_paged(&path, 0, 10, None, Some(globbish), RefScope::Named)
-            .expect("log pathspec");
+    let touching = GitReader::read_commit_history_paged(
+        &path,
+        0,
+        10,
+        None,
+        Some(&path_filter(globbish)),
+        RefScope::Named,
+    )
+    .expect("log pathspec");
     assert_eq!(
         touching.len(),
         1,
@@ -1964,7 +1991,7 @@ fn test_reader_read_paths_refuse_symlink_escape() {
         0,
         10,
         None,
-        Some("leak/secret.txt"),
+        Some(&path_filter("leak/secret.txt")),
         RefScope::Named
     )
     .expect("Git-only history query")

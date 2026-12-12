@@ -190,7 +190,7 @@ pub async fn cmd_unwatch_repo(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::CommandExtLocked;
+    use crate::procguard::LockedSpawn;
     use std::process::Command;
 
     fn init_repo(dir: &std::path::Path) {

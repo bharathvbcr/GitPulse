@@ -5,6 +5,7 @@
 //! - `waylode audit export` and `waylode audit verify` CLI subcommands
 
 use std::ffi::OsString;
+use waylode_lib::procguard::LockedSpawn;
 
 #[path = "../src/cli/audit.rs"]
 mod cli_audit;
@@ -22,7 +23,7 @@ fn init_trusted_repo() -> (tempfile::TempDir, String) {
     let status = std::process::Command::new("git")
         .args(["init", "-q"])
         .current_dir(dir.path())
-        .status()
+        .status_locked()
         .expect("git init");
     assert!(status.success(), "git init failed");
     let repo_str = dir

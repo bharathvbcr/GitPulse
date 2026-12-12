@@ -21,6 +21,12 @@
 //! 4. **Zero secret leakage**: [`ResolvedSecretEnv`] redacts all values in
 //!    `Debug` output, and errors never include secret values or private keys.
 
+// No command reaches this module yet: every entry point fails closed behind the
+// crypto-audit gate until `[T-11]` is signed off, and wiring them to the app is
+// held for that. The tests below exercise each of them, so only a non-test
+// build sees them as unused.
+#![cfg_attr(not(test), allow(dead_code))]
+
 use crate::remote::config::{evaluate_secret_bundle_crypto_audit_gate, CryptoAuditGateError};
 use crate::secitem::GenericPasswords;
 use ed25519_dalek::SigningKey as EdSigningKey;
@@ -714,6 +720,7 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), SecretBundleError>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::procguard::LockedSpawn;
     use crate::secitem::MemGenericPasswords;
 
     #[test]
@@ -927,7 +934,7 @@ mod tests {
             let mut cmd = Command::new("/bin/sh");
             cmd.args(["-c", "printf '%s|%s' \"$API_SECRET\" \"$DB_HOST\""]);
             resolved.apply_to_command(&mut cmd);
-            let output = cmd.output().unwrap();
+            let output = cmd.output_locked().unwrap();
             assert!(output.status.success());
             assert_eq!(
                 String::from_utf8_lossy(&output.stdout),

@@ -28,6 +28,8 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 
+#[cfg(test)]
+use super::{DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH};
 use crate::browser::patch::{
     escape_html_text, merge_class_list, merge_inline_style, BrowserPatchOps,
 };

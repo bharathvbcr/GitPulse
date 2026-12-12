@@ -669,6 +669,7 @@ mod tests {
     use crate::browser::daemon::cdp::MockBackend;
     use crate::browser::daemon::client;
     use crate::browser::patch::build_patch_ops;
+    use crate::procguard::LockedSpawn;
 
     #[test]
     fn enforces_worktree_and_owner_isolation_and_caps() {
@@ -821,7 +822,7 @@ mod tests {
 
         // Spawn a short-lived child process so we have a guaranteed dead PID.
         let mut child = std::process::Command::new("true")
-            .spawn()
+            .spawn_locked()
             .expect("spawn true");
         let dead_pid = child.id();
         let _ = child.wait();

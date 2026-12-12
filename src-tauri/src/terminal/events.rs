@@ -250,6 +250,7 @@ mod tests {
             ended_by_gitpulse: false,
             program: "claude".into(),
             cwd: repo.to_string_lossy().into_owned(),
+            kill_origin: None,
         });
 
         // terminal-exit must already have been emitted synchronously by the time exit() returns.

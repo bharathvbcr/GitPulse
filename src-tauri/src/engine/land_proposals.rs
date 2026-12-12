@@ -2301,6 +2301,7 @@ pub fn extract_conflict_keys(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::procguard::LockedSpawn;
     use std::fs;
 
     fn init_test_repo() -> (tempfile::TempDir, PathBuf) {
@@ -2961,7 +2962,7 @@ mod tests {
             let out = std::process::Command::new("git")
                 .args(args)
                 .current_dir(repo)
-                .output()
+                .output_locked()
                 .unwrap();
             assert!(
                 out.status.success(),
@@ -2990,7 +2991,7 @@ mod tests {
                 .env("GIT_AUTHOR_DATE", &date)
                 .env("GIT_COMMITTER_DATE", &date)
                 .current_dir(repo)
-                .output()
+                .output_locked()
                 .unwrap();
             assert!(out.status.success());
             String::from_utf8_lossy(&out.stdout).trim().to_string()

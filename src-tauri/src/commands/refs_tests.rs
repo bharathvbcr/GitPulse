@@ -175,7 +175,10 @@ fn turn_checkpoint_settings_commands_persist_toggle() {
 
     let enabled =
         tauri::async_runtime::block_on(crate::commands::cmd_turn_checkpoint_settings_save(
-            crate::tool_config::TurnCheckpointSettings { enabled: true },
+            crate::tool_config::TurnCheckpointSettings {
+                enabled: true,
+                ..Default::default()
+            },
         ))
         .expect("save enabled=true");
     assert!(enabled.enabled);
@@ -190,7 +193,10 @@ fn turn_checkpoint_settings_commands_persist_toggle() {
 
     let disabled =
         tauri::async_runtime::block_on(crate::commands::cmd_turn_checkpoint_settings_save(
-            crate::tool_config::TurnCheckpointSettings { enabled: false },
+            crate::tool_config::TurnCheckpointSettings {
+                enabled: false,
+                ..Default::default()
+            },
         ))
         .expect("save enabled=false");
     assert!(!disabled.enabled);
@@ -236,7 +242,7 @@ fn preview_turn_checkpoint_restore_is_read_only_and_undo_reverts_restore() {
     std::fs::write(repo.join("session.ts"), "export const s = 2;\n").unwrap();
 
     let ops_before =
-        tauri::async_runtime::block_on(cmd_list_op_snapshots(repo_str.clone(), Some(50)))
+        tauri::async_runtime::block_on(cmd_list_op_snapshots(repo_str.clone(), Some(50), None))
             .expect("list ops before preview");
 
     let preview = tauri::async_runtime::block_on(cmd_preview_turn_checkpoint_restore(
@@ -263,7 +269,7 @@ fn preview_turn_checkpoint_restore_is_read_only_and_undo_reverts_restore() {
         "export const v = 3;\n"
     );
     let ops_after_preview =
-        tauri::async_runtime::block_on(cmd_list_op_snapshots(repo_str.clone(), Some(50)))
+        tauri::async_runtime::block_on(cmd_list_op_snapshots(repo_str.clone(), Some(50), None))
             .expect("list ops after preview");
     assert_eq!(
         ops_before.entries.len(),
@@ -289,7 +295,7 @@ fn preview_turn_checkpoint_restore_is_read_only_and_undo_reverts_restore() {
     );
 
     let ops_after_restore =
-        tauri::async_runtime::block_on(cmd_list_op_snapshots(repo_str.clone(), Some(50)))
+        tauri::async_runtime::block_on(cmd_list_op_snapshots(repo_str.clone(), Some(50), None))
             .expect("list ops after restore");
     let snap = ops_after_restore
         .entries
