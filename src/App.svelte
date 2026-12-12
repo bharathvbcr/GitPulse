@@ -20,7 +20,12 @@
   import { hostPlatform } from "./lib/stores/platformStore";
   import { toastStore } from "./lib/stores/toastStore";
   import { watchIncidents } from "./lib/terminal/incidentWatch";
-  import { preflightProblem } from "./lib/repos/gitPreflight";
+  import {
+    preflightCloneHint,
+    preflightNeedsRecheck,
+    preflightProblem,
+    preflightUncheckedHint,
+  } from "./lib/repos/gitPreflight";
   import { harnessStore } from "./lib/stores/harnessStore";
   import { applyPlatformClass, isMacOS, isTauri } from "./lib/platform";
   import { displayName } from "./lib/repos/paths";
@@ -798,15 +803,40 @@
 
     // Every feature assumes a git it can drive. Say so once, plainly, rather
     // than letting the first command fail with "no such program" or an
-    // unknown `git switch`. A probe shed under load says nothing either way
-    // and is not reported as a problem.
-    void repoStore.gitPreflight().then(
-      (preflight) => {
-        const problem = preflightProblem(preflight);
-        if (problem && !listeners.disposed) toastStore.error(problem, undefined, 0);
-      },
-      (error) => diagnostics.warn("boot:git-preflight", error),
-    );
+    // unknown `git switch`. When the probe was deferred under load, offer an
+    // inline Recheck action; when Git is below 2.45.1, warn that cloning needs
+    // an upgrade.
+    const runStartupGitPreflight = () => {
+      void repoStore.gitPreflight().then(
+        (preflight) => {
+          if (listeners.disposed) return;
+          const problem = preflightProblem(preflight);
+          if (problem) {
+            toastStore.error(problem, undefined, 0);
+            return;
+          }
+          if (preflightNeedsRecheck(preflight)) {
+            toastStore.warning(
+              preflightUncheckedHint(preflight) ?? "Git couldn't be checked yet.",
+              {
+                label: "Recheck",
+                onClick: () => {
+                  runStartupGitPreflight();
+                },
+              },
+              0,
+            );
+            return;
+          }
+          const cloneHint = preflightCloneHint(preflight);
+          if (cloneHint) {
+            toastStore.warning(cloneHint);
+          }
+        },
+        (error) => diagnostics.warn("boot:git-preflight", error),
+      );
+    };
+    runStartupGitPreflight();
     // Opt-in per repository; with nothing enabled each tick does no work.
     track(repoStore.startAutoFetch());
 

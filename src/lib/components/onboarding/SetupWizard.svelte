@@ -59,6 +59,7 @@
   import { trapFocus } from "../../ui/focusTrap";
   import { isImeComposition } from "../../keyboard/imeGuard";
   import BrandMark from "../BrandMark.svelte";
+  import DoctorSummaryCard from "./DoctorSummaryCard.svelte";
 
   const wizard = onboardingStore.wizard;
   const status = onboardingStore.status;
@@ -563,6 +564,7 @@
           {:else}
             <p class="text-textMuted">{t("setup.checking")}</p>
           {/if}
+          <DoctorSummaryCard />
 
         {:else if $wizard.step === "install"}
           {#if $wizard.tool !== "devmap" || $wizard.preset !== "all"}

@@ -37,6 +37,7 @@ pub mod desktop;
 pub mod devmap;
 pub mod diff;
 pub mod docs;
+pub mod doctor_summary;
 pub mod engine;
 pub mod env_compat;
 pub mod firebase;
@@ -822,6 +823,7 @@ pub fn run() {
             cmd_list_submodules,
             cmd_submodule_change,
             cmd_discard_changes,
+            cmd_gh_auth_status,
             cmd_github_context,
             cmd_github_runs,
             cmd_github_dependabot_alerts,
@@ -1071,6 +1073,7 @@ pub fn run() {
             cmd_verify_status_post,
             cmd_tool_ladder,
             cmd_tool_preflight,
+            cmd_waylode_doctor_summary,
             cmd_tool_verify,
             cmd_onboarding_clone_source,
             cmd_tool_capability_refresh,
