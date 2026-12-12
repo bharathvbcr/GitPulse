@@ -55,8 +55,8 @@
   import type { MaviAttachmentDraft } from "../../mavi/types";
   import { openApprovals } from "../../mavi/reduce";
   import { collectChanges, hasAnyChange } from "../../mavi/changes";
-  import { STATUS_LABEL, statusTone, targetLabel } from "../../mavi/threads";
-  import { maviPrefs } from "../../mavi/prefs.svelte";
+  import { STATUS_LABEL, backendDisplayName, statusTone, targetLabel, threadBackend } from "../../mavi/threads";
+  import { maviPrefs, type MaviDefaultAgent } from "../../mavi/prefs.svelte";
   import { LAYERS } from "../../ui/layers";
   import MaviTimeline from "./MaviTimeline.svelte";
   import MaviComposer from "./MaviComposer.svelte";
@@ -116,7 +116,7 @@
   let resumeAck = $state(false);
   let resumeError = $state<string | null>(null);
   let resuming = $state(false);
-  let pendingHandoff = $state<{ agent: "claude" | "agy"; model: string | null } | null>(null);
+  let pendingHandoff = $state<{ agent: MaviDefaultAgent; model: string | null; launcherId?: string } | null>(null);
 
   let paneEl: HTMLElement | undefined = $state();
   let newThreadRef: ReturnType<typeof MaviNewThread> | undefined = $state();
@@ -144,8 +144,9 @@
   // thread from the rail, or a hand-off to another agent.
   let prefill = $state("");
   let preferWorktree = $state(false);
-  let initialAgent = $state<"claude" | "agy" | undefined>(undefined);
+  let initialAgent = $state<MaviDefaultAgent | undefined>(undefined);
   let initialModel = $state<string | undefined>(undefined);
+  let initialLauncherId = $state<string | undefined>(undefined);
   let handoffAttachments = $state<readonly MaviAttachmentDraft[] | undefined>(undefined);
   let composeId = $state(0);
 
@@ -156,6 +157,7 @@
     preferWorktree = request.newWorktree;
     initialAgent = undefined;
     initialModel = undefined;
+    initialLauncherId = undefined;
     handoffAttachments = undefined;
     pendingHandoff = null;
     composing = true;
@@ -167,6 +169,7 @@
     preferWorktree = false;
     initialAgent = undefined;
     initialModel = undefined;
+    initialLauncherId = undefined;
     handoffAttachments = undefined;
     pendingHandoff = null;
     composing = true;
@@ -196,10 +199,11 @@
     // The thread is fixed now: the pane can change thread while the dialog is up.
     const key = record.key;
     const bypass = record.mode === "bypass";
+    const tabAgent = threadBackend(record) === "codex" ? "Codex" : "Claude Code";
     const ok = await askConfirm({
       title: "Continue in a terminal",
       message:
-        `Moves this conversation to a Claude Code tab in the terminal dock, in ${targetLabel(record.target)}. ` +
+        `Moves this conversation to a ${tabAgent} tab in the terminal dock, in ${targetLabel(record.target)}. ` +
         "Mavi's agent for it ends first; the terminal resumes the same conversation with the same permission mode" +
         (bypass ? " (Bypass: the tab will ask you to acknowledge it again)." : ".") +
         " You can bring it back to Mavi once the terminal session ends.",
@@ -281,8 +285,8 @@
     }
   }
 
-  function handlePickAgentModel(nextAgent: "claude" | "agy", nextModel: string | null) {
-    pendingHandoff = { agent: nextAgent, model: nextModel };
+  function handlePickAgentModel(nextAgent: MaviDefaultAgent, nextModel: string | null, nextLauncherId?: string) {
+    pendingHandoff = { agent: nextAgent, model: nextModel, launcherId: nextLauncherId };
   }
 
   function confirmHandoff() {
@@ -294,6 +298,7 @@
     preferWorktree = false;
     initialAgent = chosen.agent;
     initialModel = chosen.model ?? "";
+    initialLauncherId = chosen.launcherId;
     handoffAttachments = record ? maviStore.draftAttachments[record.key] : undefined;
     pendingHandoff = null;
     composing = true;
@@ -444,6 +449,8 @@
   }
 
   let record = $derived(threadKey ? maviStore.record(threadKey) : undefined);
+  let backend = $derived(record ? threadBackend(record) : "claude");
+  let backendLabel = $derived(backendDisplayName(backend, record?.launcherId));
   let summary = $derived(record ? maviStore.summaryOf(record) : null);
   let thread = $derived(record ? maviStore.timelines[record.key] : undefined);
   let root = $derived(record?.target.kind === "local" ? record.target.root : null);
@@ -607,6 +614,14 @@
         <div class="min-w-0 flex-1">
           <div class="flex items-center gap-2 min-w-0">
             <span class="text-xs font-medium text-textPrimary truncate">{record.title}</span>
+            <span
+              class="gp-chip shrink-0"
+              data-kind="label"
+              data-tone={backend === "codex" ? "accent" : "neutral"}
+              data-testid="mavi-pane-backend-badge"
+            >
+              {backendLabel}
+            </span>
             {#if status}
               {@const tone = statusTone(status)}
               <span class="gp-chip shrink-0" data-tone={tone === "muted" ? "neutral" : tone}>
@@ -633,7 +648,9 @@
                 data-size="sm"
                 disabled={!movable.ok || moving}
                 aria-label="Continue in terminal"
-                title={movable.ok ? "Move this conversation to a Claude Code tab in the terminal dock" : movable.reason}
+                title={movable.ok
+                  ? `Move this conversation to a ${backend === "codex" ? "Codex" : "Claude Code"} tab in the terminal dock`
+                  : movable.reason}
                 onclick={moveToTerminal}
               >
                 <ArrowRightLeft size={11} aria-hidden="true" /> <span class="mavi-head-label">Continue in terminal</span>
@@ -715,7 +732,7 @@
               </div>
               <h1 class="text-base font-semibold text-textPrimary">Work with an agent in a conversation</h1>
               <p class="text-xs text-textMuted mt-1.5 leading-relaxed">
-                Start with Claude Code or Antigravity as a live timeline — file reads, commands, edits, and inline permission requests alongside every changed file.
+                Start with Claude Code, Codex, an ACP launcher, or Antigravity as a live timeline — file reads, commands, edits, and inline permission requests alongside every changed file.
               </p>
             </div>
           {:else}
@@ -728,6 +745,7 @@
               {preferWorktree}
               {initialAgent}
               {initialModel}
+              {initialLauncherId}
               initialAttachments={handoffAttachments}
               dropActive={osDropActive || inAppDropActive}
               {onOpenCustomize}

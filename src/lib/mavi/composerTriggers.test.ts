@@ -248,6 +248,7 @@ describe("buildAgentModelOptions & filterAgentModels", () => {
     const defaults = options.filter((o) => o.isAgentDefault);
     expect(defaults.map((d) => ({ agent: d.agent, label: d.label, model: d.model }))).toEqual([
       { agent: "claude", label: "Claude Code", model: null },
+      { agent: "codex", label: "Codex", model: null },
       { agent: "agy", label: "Antigravity", model: null },
     ]);
 
@@ -280,5 +281,28 @@ describe("buildAgentModelOptions & filterAgentModels", () => {
     expect(filterAgentModels(options, "antigravity").every((o) => o.agent === "agy")).toBe(true);
     expect(filterAgentModels(options, "opus").map((o) => o.id)).toEqual(["claude:opus"]);
     expect(filterAgentModels(options, "agy-model-12").map((o) => o.model)).toEqual(["agy-model-12"]);
+  });
+
+  it("includes Codex models and configured ACP launcher profiles", () => {
+    const options = buildAgentModelOptions({
+      codex: [{ id: "o3-mini", label: "o3-mini" }],
+      acp: [
+        { id: "dev-acp", label: "Dev ACP", mode: "acp" },
+        { id: "term-only", label: "Terminal Only", mode: "terminal" },
+      ],
+    });
+
+    expect(options.find((o) => o.id === "codex:o3-mini")).toMatchObject({
+      agent: "codex",
+      model: "o3-mini",
+      label: "o3-mini",
+    });
+    expect(options.find((o) => o.id === "acp:dev-acp")).toMatchObject({
+      agent: "acp",
+      launcherId: "dev-acp",
+      label: "Dev ACP",
+    });
+    expect(options.find((o) => o.id === "acp:term-only")).toBeUndefined();
+    expect(filterAgentModels(options, "dev-acp").map((o) => o.id)).toEqual(["acp:dev-acp"]);
   });
 });

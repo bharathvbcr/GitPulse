@@ -316,6 +316,9 @@ impl PendingApprovals {
 /// Active `codex app-server` JSON-RPC stdio client owned by `wayloded`.
 pub struct CodexAppServerClient {
     config: CodexLaunchConfig,
+    /// Host-owned approval policy and sandbox mode. Only updatable via local
+    /// host control (`set_host_policy`); remote callers remain strictly blocked.
+    policy: Mutex<(CodexApprovalPolicy, CodexSandboxMode)>,
     child: Mutex<Option<(Child, Registration)>>,
     stdin: Arc<tokio::sync::Mutex<ChildStdin>>,
     next_id: AtomicU64,
@@ -446,8 +449,10 @@ impl CodexAppServerClient {
             return Err(CodexError::SpawnFailed(format!("reader thread: {e}")));
         }
 
+        let initial_policy = (config.approval_policy, config.sandbox_mode);
         Ok(Self {
             config,
+            policy: Mutex::new(initial_policy),
             child: Mutex::new(Some((child, registration))),
             stdin: Arc::new(tokio::sync::Mutex::new(stdin)),
             next_id: AtomicU64::new(1),
@@ -459,11 +464,31 @@ impl CodexAppServerClient {
     }
 
     pub fn approval_policy(&self) -> CodexApprovalPolicy {
-        self.config.approval_policy
+        self.policy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0
     }
 
     pub fn sandbox_mode(&self) -> CodexSandboxMode {
-        self.config.sandbox_mode
+        self.policy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .1
+    }
+
+    /// Updates the host-owned `approval_policy` and `sandbox_mode` for
+    /// subsequent turns. Must only be called by trusted local host UI actions
+    /// (never from remote RPC payloads).
+    pub fn set_host_policy(
+        &self,
+        approval_policy: CodexApprovalPolicy,
+        sandbox_mode: CodexSandboxMode,
+    ) {
+        *self
+            .policy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = (approval_policy, sandbox_mode);
     }
 
     /// Performs the JSON-RPC `initialize` handshake + `initialized` notification.
@@ -500,10 +525,11 @@ impl CodexAppServerClient {
         &self,
         model: Option<&str>,
     ) -> Result<String, CodexError> {
+        let (approval_policy, sandbox_mode) = (self.approval_policy(), self.sandbox_mode());
         let mut params = json!({
             "cwd": self.config.cwd.to_string_lossy(),
-            "approvalPolicy": self.config.approval_policy.as_wire_str(),
-            "sandbox": self.config.sandbox_mode.as_wire_str(),
+            "approvalPolicy": approval_policy.as_wire_str(),
+            "sandbox": sandbox_mode.as_wire_str(),
         });
         if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
             if let Some(obj) = params.as_object_mut() {
@@ -518,14 +544,15 @@ impl CodexAppServerClient {
     /// Resumes an existing Codex thread by `thread_id` under the host's
     /// immutable `approval_policy` and `sandbox_mode`.
     pub async fn thread_resume(&self, thread_id: &str) -> Result<String, CodexError> {
+        let (approval_policy, sandbox_mode) = (self.approval_policy(), self.sandbox_mode());
         let result = self
             .call(
                 "thread/resume",
                 json!({
                     "threadId": thread_id,
                     "cwd": self.config.cwd.to_string_lossy(),
-                    "approvalPolicy": self.config.approval_policy.as_wire_str(),
-                    "sandbox": self.config.sandbox_mode.as_wire_str(),
+                    "approvalPolicy": approval_policy.as_wire_str(),
+                    "sandbox": sandbox_mode.as_wire_str(),
                 }),
             )
             .await?;
@@ -533,8 +560,8 @@ impl CodexAppServerClient {
             .unwrap_or_else(|| thread_id.to_string()))
     }
 
-    /// Starts a new turn on `thread_id` — wakes an idle thread cleanly (**true
-    /// idle wake**) or steers an existing thread.
+    /// Starts a new turn on `thread_id` with a single text prompt — wakes an
+    /// idle thread cleanly (**true idle wake**) or steers an existing thread.
     ///
     /// Strictly refuses any `remote_extra_params` attempting to set or relax
     /// `approval_policy` or `sandbox_mode`.
@@ -542,6 +569,23 @@ impl CodexAppServerClient {
         &self,
         thread_id: &str,
         prompt: &str,
+        remote_extra_params: Option<&Value>,
+    ) -> Result<String, CodexError> {
+        self.turn_start_with_input(
+            thread_id,
+            vec![json!({ "type": "text", "text": prompt })],
+            remote_extra_params,
+        )
+        .await
+    }
+
+    /// Starts a new turn on `thread_id` with structured `input` blocks (text,
+    /// images, file references), always applying the host-owned policy and
+    /// strictly refusing any `remote_extra_params` policy overrides.
+    pub async fn turn_start_with_input(
+        &self,
+        thread_id: &str,
+        input: Vec<Value>,
         remote_extra_params: Option<&Value>,
     ) -> Result<String, CodexError> {
         let mut params = serde_json::Map::new();
@@ -553,8 +597,14 @@ impl CodexAppServerClient {
                 }
             }
         }
+        let (approval_policy, sandbox_mode) = (self.approval_policy(), self.sandbox_mode());
         params.insert("threadId".into(), json!(thread_id));
-        params.insert("input".into(), json!([{ "type": "text", "text": prompt }]));
+        params.insert("input".into(), Value::Array(input));
+        params.insert(
+            "approvalPolicy".into(),
+            json!(approval_policy.as_wire_str()),
+        );
+        params.insert("sandbox".into(), json!(sandbox_mode.as_wire_str()));
 
         let result = self.call("turn/start", Value::Object(params)).await?;
         extract_id(&result, &["turnId", "turn_id", "id"])

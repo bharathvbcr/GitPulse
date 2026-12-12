@@ -286,10 +286,32 @@ opt-in test against a real host
 (`WAYLODE_TEST_MAVI_SSH_HOST=<alias> cargo test --lib -- --ignored a_live_host_fingerprints`);
 CI runs no sshd.
 
+## Multi-backend parity (Claude Code, Codex, and ACP)
+
+Mavi supports three native conversation backends behind the same timeline,
+changes, and composer workflow:
+
+- **Claude Code** (`claude --output-format stream-json`): local or SSH,
+  multimodal attachments (images + file paths), live permission mode switching,
+  transcript replay from Claude Code's JSONL files, and bidirectional terminal
+  handoff.
+- **Codex** (`codex app-server`): local repositories, multimodal attachments
+  (images as data URLs + file path context), live permission mode switching
+  enforced by host-owned `approvalPolicy`/`sandbox` policy (remote policy
+  relaxation is never allowed; `bypass` always requires explicit user
+  acknowledgement), bounded local NDJSON history persistence and replay on
+  resume, and bidirectional terminal handoff (`codex resume <id>`).
+- **ACP** (BYO ACP custom launchers from Settings → Platform): local
+  repositories, multimodal attachments (ACP `image` + `text` content blocks),
+  live permission mode switching via host-owned ACP permission callbacks
+  (`bypass` requires explicit user acknowledgement), and bounded local NDJSON
+  history persistence and replay on resume.
+
 ## Not yet
 
-Codex (`codex app-server`), image attachments, restoring files to a turn,
-and a remote daemon that keeps the agent alive across disconnects.
+SSH execution for Codex/ACP (SSH threads remain Claude Code only), terminal
+resume for ACP custom launchers, restoring files to a turn, and a remote daemon
+that keeps the agent alive across disconnects.
 
 ## Design sources
 
