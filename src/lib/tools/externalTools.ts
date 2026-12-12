@@ -130,11 +130,40 @@ export interface VerifyReport {
   manvi_posture?: string;
 }
 
+export type ToolInstallPhase = "downloading" | "verifying" | "extracting";
+
 /** Rate-limited progress event from `tool-install-progress`. */
 export interface ToolInstallProgress {
   tool: string;
   line: string;
   rung?: string;
+  phase?: ToolInstallPhase | null;
+  bytes_downloaded?: number | null;
+  bytes_total?: number | null;
+  percent?: number | null;
+  retry_attempt?: number | null;
+}
+
+/** Formats downloaded/total byte counters as e.g. `14.2 / 21.8 MB` or `640 KB`. */
+export function formatByteProgress(
+  downloaded?: number | null,
+  total?: number | null,
+): string | null {
+  if (downloaded == null || downloaded < 0) return null;
+  const formatSingle = (bytes: number): string => {
+    if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
+    return `${bytes} B`;
+  };
+  if (total != null && total > 0) {
+    if (total >= 1024 * 1024) {
+      const d = (downloaded / (1024 * 1024)).toFixed(1);
+      const t = (total / (1024 * 1024)).toFixed(1);
+      return `${d} / ${t} MB`;
+    }
+    return `${formatSingle(downloaded)} / ${formatSingle(total)}`;
+  }
+  return formatSingle(downloaded);
 }
 
 export interface LadderAssessment {

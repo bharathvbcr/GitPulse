@@ -84,4 +84,13 @@ describe("SetupWizard dialog accessibility", () => {
     expect(source).toContain('$wizard.preset !== "all"');
     expect(source).toContain("Install DevCouncil & Manvi");
   });
+
+  it("renders structured install progress, Try download again recovery, and non-repo Open a repository action", () => {
+    expect(source).toContain("InstallProgressBar");
+    expect(source).toContain("Try download again");
+    expect(source).toContain('data-testid="setup-retry-banner"');
+    expect(source).toContain('data-testid="setup-recovery-footer"');
+    expect(source).toContain('data-testid="open-repo-recovery-btn"');
+    expect(source).toContain("openRepositoryFromWizard");
+  });
 });

@@ -7,6 +7,7 @@
    * path answered or what command runs.
    */
   import { onMount } from "svelte";
+  import { listen } from "@tauri-apps/api/event";
   import { Download, RefreshCw, X } from "@lucide/svelte";
   import { formatError } from "../ui/formatError";
   import {
@@ -18,12 +19,14 @@
     toolStatusSummary,
     type ExternalTool,
     type InstallOutcome,
+    type ToolInstallProgress,
     type ToolStatus,
     type ToolsStatus,
   } from "../tools/externalTools";
   import { openSetupWizard } from "../tools/onboardingStore";
   import { confirmAndUninstall } from "../tools/confirmUninstall";
   import BrandMark from "./BrandMark.svelte";
+  import InstallProgressBar from "./onboarding/InstallProgressBar.svelte";
 
   let {
     /** When set, only this tool's row is shown (Map → devmap, MANVI → manvi). */
@@ -40,6 +43,20 @@
   let loadError = $state<string | null>(null);
   let installing = $state<ExternalTool | null>(null);
   let lastOutcome = $state<InstallOutcome | null>(null);
+  let progress = $state<ToolInstallProgress | null>(null);
+  let active = true;
+  let unlistenProgress: (() => void) | null = null;
+
+  function stopProgressListener() {
+    const fn = unlistenProgress;
+    unlistenProgress = null;
+    if (!fn) return;
+    try {
+      fn();
+    } catch {
+      // Mocked or torn-down WebView environments may omit `__TAURI_EVENT_PLUGIN_INTERNALS__`.
+    }
+  }
 
   const rows = $derived.by((): ToolStatus[] => {
     if (!status) return [];
@@ -62,6 +79,24 @@
     if (installing) return;
     installing = tool;
     lastOutcome = null;
+    progress = null;
+    stopProgressListener();
+    try {
+      const fn = await listen<ToolInstallProgress>("tool-install-progress", (event) => {
+        if (active && event.payload.tool === tool) progress = event.payload;
+      });
+      if (active) {
+        unlistenProgress = fn;
+      } else {
+        try {
+          fn();
+        } catch {
+          // Ignore teardown errors if unmounted before registration resolved.
+        }
+      }
+    } catch {
+      // Progress streaming is a courtesy; installation still proceeds without it.
+    }
     try {
       const outcome = await installExternalTool(tool);
       lastOutcome = outcome;
@@ -84,7 +119,9 @@
         reason: formatError(error),
       };
     } finally {
+      stopProgressListener();
       installing = null;
+      progress = null;
     }
   }
 
@@ -110,7 +147,12 @@
   }
 
   onMount(() => {
+    active = true;
     void refresh();
+    return () => {
+      active = false;
+      stopProgressListener();
+    };
   });
 </script>
 
@@ -208,7 +250,7 @@
 
   {#if lastOutcome && (!only || lastOutcome.tool === only)}
     <div
-      class="rounded-lg border px-2 py-1.5 text-micro leading-snug {lastOutcome.ok
+      class="rounded-lg border px-2 py-1.5 text-micro leading-snug space-y-1.5 {lastOutcome.ok
         ? 'border-ok/35 text-ok'
         : 'border-danger/35 text-danger'}"
     >
@@ -217,15 +259,27 @@
       {:else if lastOutcome.cancelled}
         Install canceled.
       {:else}
-        {lastOutcome.reason ?? (lastOutcome.stderr || "Install failed")}
+        <p>{lastOutcome.reason ?? (lastOutcome.stderr || "Install failed")}</p>
+        <button
+          type="button"
+          class="gp-btn px-2! text-micro inline-flex items-center gap-1"
+          data-size="sm"
+          disabled={installing !== null}
+          onclick={() => lastOutcome && void runInstall(lastOutcome.tool)}
+        >
+          <RefreshCw size={10} />
+          Try download again
+        </button>
       {/if}
     </div>
   {/if}
 
   {#if installing}
-    <p class="text-textMuted text-micro flex items-center gap-1.5">
-      <RefreshCw size={10} class="animate-spin" />
-      Installing {installing}… this can take several minutes.
-    </p>
+    <InstallProgressBar
+      tool={installing}
+      {progress}
+      onCancel={() => void cancel()}
+      compact={compact}
+    />
   {/if}
 </div>

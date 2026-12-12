@@ -6,6 +6,7 @@ import {
   cancelExternalToolInstall,
   classifyMapFailure,
   cloneToolSource,
+  formatByteProgress,
   getExternalToolsStatus,
   getToolConfig,
   getToolLadder,
@@ -305,5 +306,14 @@ describe("the tools probe as an invalidation signal", () => {
     await expect(getExternalToolsStatus()).resolves.toEqual({});
     expect(notify).not.toHaveBeenCalled();
     notify.mockRestore();
+  });
+});
+
+describe("formatByteProgress", () => {
+  it("formats MB totals cleanly for progress bars", () => {
+    expect(formatByteProgress(14.2 * 1024 * 1024, 21.8 * 1024 * 1024)).toBe("14.2 / 21.8 MB");
+    expect(formatByteProgress(640 * 1024, null)).toBe("640 KB");
+    expect(formatByteProgress(512, 1024)).toBe("512 B / 1 KB");
+    expect(formatByteProgress(null, 1024)).toBeNull();
   });
 });

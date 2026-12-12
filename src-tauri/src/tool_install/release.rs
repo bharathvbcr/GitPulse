@@ -16,8 +16,8 @@ use std::fs;
 #[cfg(test)]
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// curl follows redirects (`-L`), and by default would follow one to `http`,
 /// `ftp` or `file`. These pin both the first request and every hop to https.
@@ -30,6 +30,70 @@ const DOWNLOAD_DEADLINE: Duration = Duration::from_secs(5 * 60);
 /// failed every download before it started.
 const DOWNLOAD_CAP: usize = 256 * 1024 * 1024;
 const DOWNLOAD_OUTPUT_CAP: usize = 64 * 1024;
+const PROGRESS_POLL_INTERVAL: Duration = Duration::from_millis(120);
+
+/// Structured progress emitted during prebuilt download, verification, and extraction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadProgress {
+    pub phase: &'static str,
+    pub line: String,
+    pub bytes_downloaded: Option<u64>,
+    pub bytes_total: Option<u64>,
+    pub percent: Option<u8>,
+    pub retry_attempt: Option<u32>,
+}
+
+/// Bounded retry configuration for transient network failures during downloads.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RetryPolicy {
+    pub max_retries: u32,
+    pub initial_backoff: Duration,
+}
+
+impl RetryPolicy {
+    pub const DEFAULT: Self = Self {
+        max_retries: 3,
+        initial_backoff: Duration::from_millis(500),
+    };
+
+    pub(crate) fn backoff_for(&self, retry_attempt: u32) -> Duration {
+        let factor = 1u32
+            .checked_shl(retry_attempt.saturating_sub(1))
+            .unwrap_or(8)
+            .min(8);
+        self.initial_backoff.saturating_mul(factor)
+    }
+}
+
+/// Curl exit codes that indicate a transient transport/network failure where
+/// resuming from the `.part` file may succeed.
+pub(crate) fn is_retryable_curl_exit(code: i32) -> bool {
+    matches!(code, 6 | 7 | 18 | 28 | 35 | 52 | 55 | 56 | 92)
+}
+
+/// Curl exit 33 indicates an HTTP range failure (e.g. HTTP 416 when a stale
+/// `.part` file is larger than the remote asset). Clearing `.part` and retrying
+/// from byte 0 recovers cleanly.
+pub(crate) fn is_range_error_curl_exit(code: i32) -> bool {
+    code == 33
+}
+
+/// Staging path used while downloading an archive so interrupted transfers can
+/// resume with `curl -C -` without leaving a partial final file.
+pub(crate) fn part_path(dest: &Path) -> PathBuf {
+    let mut name = dest
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("download"));
+    name.push(".part");
+    dest.with_file_name(name)
+}
+
+fn compute_percent(downloaded: u64, total: Option<u64>) -> Option<u8> {
+    let total = total.filter(|&t| t > 0)?;
+    let pct = downloaded.saturating_mul(100) / total;
+    Some(pct.min(100) as u8)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -96,6 +160,14 @@ pub(crate) fn binary_name(tool: ExternalTool) -> &'static str {
         }
     } else {
         tool.as_str()
+    }
+}
+
+pub(crate) fn binary_name_for(id: &str) -> String {
+    if cfg!(windows) {
+        format!("{id}.exe")
+    } else {
+        id.to_string()
     }
 }
 
@@ -371,7 +443,7 @@ fn head_verdict(success: bool, stdout: &[u8]) -> Result<bool, String> {
 }
 
 fn curl_download_args(url: &str, dest: &Path) -> Vec<String> {
-    let mut args: Vec<String> = ["-q", "-fsSL", "-L"].map(String::from).into();
+    let mut args: Vec<String> = ["-q", "-fsSL", "-L", "-C", "-"].map(String::from).into();
     args.extend(CURL_HTTPS_ONLY.map(String::from));
     args.extend([
         "--max-redirs".to_string(),
@@ -387,6 +459,37 @@ fn curl_download_args(url: &str, dest: &Path) -> Vec<String> {
         url.to_string(),
     ]);
     args
+}
+
+/// Parse the final `Content-Length` header from `curl -sI -L` output, if present.
+fn head_content_length(stdout: &[u8]) -> Option<u64> {
+    let text = String::from_utf8_lossy(stdout);
+    let mut length = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some((name, val)) = trimmed.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                if let Ok(parsed) = val.trim().parse::<u64>() {
+                    if parsed > 0 {
+                        length = Some(parsed);
+                    }
+                }
+            }
+        }
+    }
+    length
+}
+
+fn http_head_content_length(url: &str) -> Option<u64> {
+    let curl = process::find_external_tool("curl")?;
+    let mut cmd = Command::new(&curl);
+    cmd.args(curl_head_args_with_timeout(url, DEFAULT_HEAD_TIMEOUT));
+    let run = process::run_bounded_capped(cmd, "curl head", DEFAULT_HEAD_TIMEOUT, None, 64 * 1024)
+        .ok()?;
+    if !run.success {
+        return None;
+    }
+    head_content_length(&run.stdout)
 }
 
 pub(crate) fn http_head_ok(url: &str) -> Result<bool, CommandError> {
@@ -415,41 +518,241 @@ pub(crate) fn http_head_ok_with_timeout(
         .map_err(CommandError::from)
 }
 
-fn download_to(url: &str, dest: &Path) -> Result<(), CommandError> {
-    let curl =
-        process::find_external_tool("curl").ok_or_else(|| "curl is not installed".to_string())?;
+#[derive(Debug)]
+pub(crate) struct DownloadAttemptResult {
+    pub success: bool,
+    pub exit_code: i32,
+    pub stderr: String,
+    pub cancelled: bool,
+}
+
+fn run_curl_attempt<F, C>(
+    curl: &str,
+    url: &str,
+    part: &Path,
+    expected_total: Option<u64>,
+    retry_attempt: u32,
+    is_cancelled: &C,
+    on_progress: &mut F,
+) -> Result<DownloadAttemptResult, CommandError>
+where
+    F: FnMut(DownloadProgress),
+    C: Fn() -> bool,
+{
+    let mut child = Command::new(curl)
+        .args(curl_download_args(url, part))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn curl: {e}"))?;
+
+    let started = Instant::now();
+    let mut last_reported: Option<u64> = None;
+
+    loop {
+        if is_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(DownloadAttemptResult {
+                success: false,
+                exit_code: -1,
+                stderr: "download cancelled".into(),
+                cancelled: true,
+            });
+        }
+        if started.elapsed() > DOWNLOAD_DEADLINE {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(DownloadAttemptResult {
+                success: false,
+                exit_code: 28,
+                stderr: "download timed out".into(),
+                cancelled: false,
+            });
+        }
+
+        let current_bytes = fs::metadata(part).map(|m| m.len()).unwrap_or(0);
+        if last_reported != Some(current_bytes) {
+            last_reported = Some(current_bytes);
+            let percent = compute_percent(current_bytes, expected_total);
+            on_progress(DownloadProgress {
+                phase: "downloading",
+                line: format!("downloading ({current_bytes} bytes)…"),
+                bytes_downloaded: Some(current_bytes),
+                bytes_total: expected_total,
+                percent,
+                retry_attempt: if retry_attempt > 0 {
+                    Some(retry_attempt)
+                } else {
+                    None
+                },
+            });
+        }
+
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut stderr_buf = Vec::new();
+                if let Some(mut err) = child.stderr.take() {
+                    use std::io::Read;
+                    let _ = err
+                        .by_ref()
+                        .take(DOWNLOAD_OUTPUT_CAP as u64)
+                        .read_to_end(&mut stderr_buf);
+                }
+                let final_bytes = fs::metadata(part).map(|m| m.len()).unwrap_or(0);
+                if status.success() {
+                    on_progress(DownloadProgress {
+                        phase: "downloading",
+                        line: format!("downloaded ({final_bytes} bytes)"),
+                        bytes_downloaded: Some(final_bytes),
+                        bytes_total: expected_total.or(Some(final_bytes)),
+                        percent: Some(100),
+                        retry_attempt: if retry_attempt > 0 {
+                            Some(retry_attempt)
+                        } else {
+                            None
+                        },
+                    });
+                }
+                return Ok(DownloadAttemptResult {
+                    success: status.success(),
+                    exit_code: status.code().unwrap_or(-1),
+                    stderr: String::from_utf8_lossy(&stderr_buf).into_owned(),
+                    cancelled: false,
+                });
+            }
+            Ok(None) => std::thread::sleep(PROGRESS_POLL_INTERVAL),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("wait curl: {e}").into());
+            }
+        }
+    }
+}
+
+pub(crate) fn download_to_with_runner<R, F, C>(
+    dest: &Path,
+    expected_total: Option<u64>,
+    policy: RetryPolicy,
+    is_cancelled: &C,
+    on_progress: &mut F,
+    mut run_attempt: R,
+) -> Result<(), CommandError>
+where
+    R: FnMut(&Path, u64, u32, &mut F) -> Result<DownloadAttemptResult, CommandError>,
+    F: FnMut(DownloadProgress),
+    C: Fn() -> bool,
+{
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
-    let mut cmd = Command::new(&curl);
-    cmd.args(curl_download_args(url, dest));
-    let run = process::run_bounded_capped(
-        cmd,
-        "curl download",
-        DOWNLOAD_DEADLINE,
-        None,
-        DOWNLOAD_OUTPUT_CAP,
-    )?;
-    if !run.success {
-        let err = String::from_utf8_lossy(&run.stderr);
+    let part = part_path(dest);
+
+    // Never try to resume an oversized staging file.
+    if let Ok(meta) = fs::metadata(&part) {
+        if meta.len() > DOWNLOAD_CAP as u64 {
+            let _ = fs::remove_file(&part);
+        }
+    }
+
+    let mut attempt: u32 = 0;
+    loop {
+        if is_cancelled() {
+            return Err("download cancelled".into());
+        }
+        let existing_bytes = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+        let outcome = run_attempt(&part, existing_bytes, attempt, on_progress)?;
+        if outcome.cancelled || is_cancelled() {
+            return Err("download cancelled".into());
+        }
+        if outcome.success {
+            break;
+        }
+
+        let range_error = is_range_error_curl_exit(outcome.exit_code);
+        let retryable = range_error || is_retryable_curl_exit(outcome.exit_code);
+        if retryable && attempt < policy.max_retries {
+            if range_error {
+                let _ = fs::remove_file(&part);
+            }
+            attempt += 1;
+            let bytes_so_far = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+            on_progress(DownloadProgress {
+                phase: "downloading",
+                line: format!(
+                    "connection interrupted; retrying download (attempt {}/{})…",
+                    attempt, policy.max_retries
+                ),
+                bytes_downloaded: Some(bytes_so_far),
+                bytes_total: expected_total,
+                percent: compute_percent(bytes_so_far, expected_total),
+                retry_attempt: Some(attempt),
+            });
+            let backoff = policy.backoff_for(attempt);
+            let deadline = Instant::now() + backoff;
+            while Instant::now() < deadline {
+                if is_cancelled() {
+                    return Err("download cancelled".into());
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(remaining.min(Duration::from_millis(50)));
+            }
+            continue;
+        }
+
         return Err(format!(
             "download failed (exit {}): {}",
-            run.status_code,
-            err.chars().take(240).collect::<String>()
+            outcome.exit_code,
+            outcome.stderr.chars().take(240).collect::<String>()
         )
         .into());
     }
-    if !dest.is_file() {
-        return Err(format!("download produced no file at {}", dest.display()).into());
+
+    if !part.is_file() {
+        return Err(format!("download produced no file at {}", part.display()).into());
     }
     // `--max-filesize` only acts on a declared Content-Length, so the file that
     // actually landed is measured too.
-    let size = fs::metadata(dest).map_err(|e| e.to_string())?.len();
+    let size = fs::metadata(&part).map_err(|e| e.to_string())?.len();
     if size > DOWNLOAD_CAP as u64 {
-        let _ = fs::remove_file(dest);
+        let _ = fs::remove_file(&part);
         return Err(format!("download is {size} bytes, over the {DOWNLOAD_CAP} byte cap").into());
     }
+    fs::rename(&part, dest)
+        .map_err(|e| format!("finalize {} -> {}: {e}", part.display(), dest.display()))?;
     Ok(())
+}
+
+pub(crate) fn download_to_resumable<F, C>(
+    url: &str,
+    dest: &Path,
+    expected_total: Option<u64>,
+    is_cancelled: &C,
+    on_progress: &mut F,
+) -> Result<(), CommandError>
+where
+    F: FnMut(DownloadProgress),
+    C: Fn() -> bool,
+{
+    let curl =
+        process::find_external_tool("curl").ok_or_else(|| "curl is not installed".to_string())?;
+    download_to_with_runner(
+        dest,
+        expected_total,
+        RetryPolicy::DEFAULT,
+        is_cancelled,
+        on_progress,
+        |part, _existing, attempt, cb| {
+            run_curl_attempt(&curl, url, part, expected_total, attempt, is_cancelled, cb)
+        },
+    )
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+fn download_to(url: &str, dest: &Path) -> Result<(), CommandError> {
+    download_to_resumable(url, dest, None, &|| false, &mut |_| {})
 }
 
 /// Parse a `.sha256` file: either `hex  filename` or a bare 64-char hex.
@@ -559,18 +862,55 @@ pub fn app_bin_dir() -> Result<PathBuf, String> {
 /// Put the executable from a verified `archive` at `dest`, as `format` says it
 /// is packaged. The tar flag is explicit per format (no auto-detection), so an
 /// asset that is not what its pin declares fails instead of being guessed at.
+#[cfg(test)]
 fn unpack_asset(
     archive: &Path,
     format: AssetFormat,
     tool: ExternalTool,
     dest: &Path,
 ) -> Result<(), CommandError> {
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let dest_dir = dest
+        .parent()
+        .ok_or_else(|| format!("invalid destination path {}", dest.display()))?;
+    let installed =
+        unpack_named_binaries(archive, format, tool.as_str(), &[tool.as_str()], dest_dir)?;
+    if let Some(first) = installed.first() {
+        if first != dest {
+            fs::rename(first, dest).map_err(|e| format!("move binary: {e}"))?;
+        }
     }
+    Ok(())
+}
+
+/// Extract one or more named executables from a verified `archive` into
+/// `dest_dir`. Every requested binary is located via symlink-safe
+/// [`find_named_file`] before any file is copied into `dest_dir`, so a missing
+/// binary never leaves a half-installed suite behind.
+pub(crate) fn unpack_named_binaries(
+    archive: &Path,
+    format: AssetFormat,
+    tag: &str,
+    binary_ids: &[&str],
+    dest_dir: &Path,
+) -> Result<Vec<PathBuf>, CommandError> {
+    if binary_ids.is_empty() {
+        return Err("no binaries requested for extraction".into());
+    }
+    fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
+    let mut installed = Vec::with_capacity(binary_ids.len());
+
     match format {
         AssetFormat::Raw => {
-            fs::copy(archive, dest).map_err(|e| format!("copy binary: {e}"))?;
+            if binary_ids.len() != 1 {
+                return Err(format!(
+                    "raw prebuilt asset cannot provide multiple binaries ({})",
+                    binary_ids.join(", ")
+                )
+                .into());
+            }
+            let dest = dest_dir.join(binary_name_for(binary_ids[0]));
+            fs::copy(archive, &dest).map_err(|e| format!("copy binary: {e}"))?;
+            installed.push(dest);
         }
         AssetFormat::TarGz | AssetFormat::TarXz => {
             let flag = if format == AssetFormat::TarGz {
@@ -583,7 +923,7 @@ fn unpack_asset(
             let tmp = archive
                 .parent()
                 .unwrap_or_else(|| Path::new("."))
-                .join(format!("extract-{}", tool.as_str()));
+                .join(format!("extract-{tag}"));
             let _ = fs::remove_dir_all(&tmp);
             fs::create_dir_all(&tmp).map_err(|e| format!("extract dir: {e}"))?;
             let mut cmd = Command::new(&tar);
@@ -601,25 +941,46 @@ fn unpack_asset(
                 64 * 1024,
             )?;
             if !run.success {
+                let _ = fs::remove_dir_all(&tmp);
                 return Err(format!(
                     "tar extract failed: {}",
                     String::from_utf8_lossy(&run.stderr)
                 )
                 .into());
             }
-            let found = find_named_file(&tmp, binary_name(tool))?;
-            fs::copy(&found, dest).map_err(|e| format!("copy binary: {e}"))?;
+
+            // Locate every requested binary before copying any so a missing
+            // binary never leaves a partial suite in dest_dir.
+            let mut located = Vec::with_capacity(binary_ids.len());
+            for id in binary_ids {
+                let file_name = binary_name_for(id);
+                match find_named_file(&tmp, &file_name) {
+                    Ok(found) => located.push((file_name, found)),
+                    Err(e) => {
+                        let _ = fs::remove_dir_all(&tmp);
+                        return Err(e.into());
+                    }
+                }
+            }
+            for (file_name, found) in located {
+                let dest = dest_dir.join(file_name);
+                fs::copy(&found, &dest).map_err(|e| format!("copy binary: {e}"))?;
+                installed.push(dest);
+            }
             let _ = fs::remove_dir_all(&tmp);
         }
     }
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(dest).map_err(|e| e.to_string())?.permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(dest, perms).map_err(|e| e.to_string())?;
+        for dest in &installed {
+            let mut perms = fs::metadata(dest).map_err(|e| e.to_string())?.permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(dest, perms).map_err(|e| e.to_string())?;
+        }
     }
-    Ok(())
+    Ok(installed)
 }
 
 fn find_named_file(root: &Path, name: &str) -> Result<PathBuf, String> {
@@ -665,7 +1026,28 @@ pub fn install_work_dir() -> Result<PathBuf, String> {
 /// Download the pinned asset, verify it against the digest recorded in this
 /// repository (refuse on mismatch), refuse a downgrade, install into the app
 /// bin dir.
+#[allow(dead_code)]
 pub fn install_prebuilt(tool: ExternalTool) -> Result<PathBuf, CommandError> {
+    let paths = install_prebuilt_binaries(tool, &[tool.as_str()], &|| false, &mut |_| {})?;
+    paths
+        .into_iter()
+        .next()
+        .ok_or_else(|| CommandError::from("prebuilt install produced no binary"))
+}
+
+/// Download the pinned asset for `tool`, verify its SHA-256 checksum (removing
+/// any corrupt archive or `.part` staging file on mismatch), refuse a downgrade,
+/// and install all requested `binary_ids` into `app_bin_dir()`.
+pub fn install_prebuilt_binaries<F, C>(
+    tool: ExternalTool,
+    binary_ids: &[&str],
+    is_cancelled: &C,
+    on_progress: &mut F,
+) -> Result<Vec<PathBuf>, CommandError>
+where
+    F: FnMut(DownloadProgress),
+    C: Fn() -> bool,
+{
     let availability = probe_release(tool);
     let ReleaseAvailability::Available {
         asset_url,
@@ -680,20 +1062,6 @@ pub fn install_prebuilt(tool: ExternalTool) -> Result<PathBuf, CommandError> {
         return Err(reason.into());
     };
 
-    let dest = app_bin_dir()?.join(binary_name(tool));
-    if dest.is_file() {
-        let installed = super::probe_version(&dest.display().to_string(), tool);
-        refuse_downgrade(installed.as_deref(), &version)?;
-    }
-
-    let work = app_bin_dir()?.join(format!(".download-{}", tool.as_str()));
-    fs::create_dir_all(&work).map_err(|e| e.to_string())?;
-    let archive = work.join(&asset_name);
-    download_to(&asset_url, &archive)?;
-
-    // Verify before trusting — mismatch refuses; never fall back.
-    verify_checksum(&archive, &sha256)?;
-
     let format = pinned_for(PINNED_RELEASES, tool, platform_target())
         .map(|pin| pin.format)
         .ok_or_else(|| {
@@ -703,9 +1071,108 @@ pub fn install_prebuilt(tool: ExternalTool) -> Result<PathBuf, CommandError> {
                 platform_target()
             )
         })?;
-    unpack_asset(&archive, format, tool, &dest)?;
+
+    let bin_dir = app_bin_dir()?;
+    let primary_dest = bin_dir.join(binary_name(tool));
+    if primary_dest.is_file() {
+        let installed = super::probe_version(&primary_dest.display().to_string(), tool);
+        refuse_downgrade(installed.as_deref(), &version)?;
+    }
+
+    let expected_total = http_head_content_length(&asset_url);
+    let work = bin_dir.join(format!(".download-{}", tool.as_str()));
+    fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+    let archive = work.join(&asset_name);
+
+    on_progress(DownloadProgress {
+        phase: "downloading",
+        line: format!(
+            "Downloading {} {version} (prebuilt release)…",
+            tool.as_str()
+        ),
+        bytes_downloaded: Some(
+            fs::metadata(part_path(&archive))
+                .map(|m| m.len())
+                .unwrap_or(0),
+        ),
+        bytes_total: expected_total,
+        percent: compute_percent(
+            fs::metadata(part_path(&archive))
+                .map(|m| m.len())
+                .unwrap_or(0),
+            expected_total,
+        ),
+        retry_attempt: None,
+    });
+
+    download_to_resumable(
+        &asset_url,
+        &archive,
+        expected_total,
+        is_cancelled,
+        on_progress,
+    )?;
+
+    verify_and_unpack_prebuilt(
+        &archive,
+        &sha256,
+        format,
+        tool.as_str(),
+        &version,
+        binary_ids,
+        &bin_dir,
+        on_progress,
+    )?;
+
     let _ = fs::remove_dir_all(&work);
-    Ok(dest)
+    Ok(binary_ids
+        .iter()
+        .map(|id| bin_dir.join(binary_name_for(id)))
+        .collect())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_and_unpack_prebuilt<F>(
+    archive: &Path,
+    expected_sha256: &str,
+    format: AssetFormat,
+    tag: &str,
+    version: &str,
+    binary_ids: &[&str],
+    dest_dir: &Path,
+    on_progress: &mut F,
+) -> Result<Vec<PathBuf>, CommandError>
+where
+    F: FnMut(DownloadProgress),
+{
+    let size = fs::metadata(archive).map(|m| m.len()).ok();
+    on_progress(DownloadProgress {
+        phase: "verifying",
+        line: format!("Verifying SHA-256 checksum for {tag} {version}…"),
+        bytes_downloaded: size,
+        bytes_total: size,
+        percent: Some(100),
+        retry_attempt: None,
+    });
+
+    // Verify before trusting — mismatch refuses, removes any corrupt archive
+    // and `.part` staging file, and never falls back.
+    if let Err(err) = verify_checksum(archive, expected_sha256) {
+        let _ = fs::remove_file(archive);
+        let _ = fs::remove_file(part_path(archive));
+        return Err(err);
+    }
+
+    on_progress(DownloadProgress {
+        phase: "extracting",
+        line: format!("Extracting {} ({})…", binary_ids.join(", "), version),
+        bytes_downloaded: size,
+        bytes_total: size,
+        percent: Some(100),
+        retry_attempt: None,
+    });
+
+    unpack_named_binaries(archive, format, tag, binary_ids, dest_dir)
 }
 
 /// Test seam: write bytes and refuse when checksum disagrees.
@@ -1243,5 +1710,216 @@ mod tests {
             PINNED_RELEASES.iter().all(|pin| pin.tool != "devmap"),
             "a devmap pin ships a binary this build rejects"
         );
+    }
+
+    #[test]
+    fn curl_download_args_includes_http_resume_flag() {
+        let args = curl_download_args(
+            "https://example.com/archive.tar.xz",
+            Path::new("/tmp/a.part"),
+        );
+        let pos = args.iter().position(|a| a == "-C").expect("-C flag");
+        assert_eq!(args.get(pos + 1).map(String::as_str), Some("-"));
+    }
+
+    #[test]
+    fn head_content_length_parses_final_redirect_header() {
+        let headers = b"HTTP/2 302 \r\ncontent-length: 0\r\nlocation: https://cdn.example/a\r\n\r\nHTTP/2 200 \r\nContent-Length: 22858956\r\n\r\n";
+        assert_eq!(head_content_length(headers), Some(22_858_956));
+        assert_eq!(head_content_length(b"HTTP/2 200 \r\n\r\n"), None);
+    }
+
+    #[test]
+    fn download_resumes_from_part_file_after_mid_transfer_disconnect() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let dest = dir.path().join("devmap.tar.xz");
+        let part = part_path(&dest);
+        let policy = RetryPolicy {
+            max_retries: 3,
+            initial_backoff: Duration::from_millis(1),
+        };
+        let mut progress_events = Vec::new();
+        let mut attempts = 0u32;
+        let mut observed_offsets = Vec::new();
+
+        download_to_with_runner(
+            &dest,
+            Some(12),
+            policy,
+            &|| false,
+            &mut |p| progress_events.push(p),
+            |p, existing, _attempt, _cb| {
+                attempts += 1;
+                observed_offsets.push(existing);
+                if attempts == 1 {
+                    // Simulate writing half the bytes before a mid-transfer drop (curl exit 18).
+                    fs::write(p, b"first-").unwrap();
+                    Ok(DownloadAttemptResult {
+                        success: false,
+                        exit_code: 18,
+                        stderr: "transfer closed with 6 bytes remaining".into(),
+                        cancelled: false,
+                    })
+                } else {
+                    // Resume by appending from existing offset without restarting from 0.
+                    let mut f = fs::OpenOptions::new().append(true).open(p).unwrap();
+                    f.write_all(b"second").unwrap();
+                    Ok(DownloadAttemptResult {
+                        success: true,
+                        exit_code: 0,
+                        stderr: String::new(),
+                        cancelled: false,
+                    })
+                }
+            },
+        )
+        .unwrap();
+
+        assert_eq!(attempts, 2);
+        assert_eq!(observed_offsets, vec![0, 6]);
+        assert_eq!(fs::read(&dest).unwrap(), b"first-second");
+        assert!(
+            !part.exists(),
+            ".part staging file should be renamed to dest"
+        );
+        assert!(
+            progress_events
+                .iter()
+                .any(|p| p.retry_attempt == Some(1) && p.bytes_downloaded == Some(6)),
+            "expected retry progress event with saved byte offset: {progress_events:?}"
+        );
+    }
+
+    #[test]
+    fn download_recovers_from_range_error_by_clearing_stale_part_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let dest = dir.path().join("manvi");
+        let part = part_path(&dest);
+        fs::write(&part, b"stale-oversized-partial-bytes").unwrap();
+        let policy = RetryPolicy {
+            max_retries: 2,
+            initial_backoff: Duration::from_millis(1),
+        };
+        let mut attempts = 0u32;
+        let mut offsets = Vec::new();
+
+        download_to_with_runner(
+            &dest,
+            Some(4),
+            policy,
+            &|| false,
+            &mut |_| {},
+            |p, existing, _attempt, _cb| {
+                attempts += 1;
+                offsets.push(existing);
+                if attempts == 1 {
+                    Ok(DownloadAttemptResult {
+                        success: false,
+                        exit_code: 33,
+                        stderr: "HTTP 416 Range Not Satisfiable".into(),
+                        cancelled: false,
+                    })
+                } else {
+                    fs::write(p, b"good").unwrap();
+                    Ok(DownloadAttemptResult {
+                        success: true,
+                        exit_code: 0,
+                        stderr: String::new(),
+                        cancelled: false,
+                    })
+                }
+            },
+        )
+        .unwrap();
+
+        assert_eq!(attempts, 2);
+        assert_eq!(offsets, vec![29, 0]);
+        assert_eq!(fs::read(&dest).unwrap(), b"good");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checksum_mismatch_removes_corrupt_archive_and_part_without_extracting() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let archive = fixture_archive(dir.path(), "-czf", "suite.tar.gz", "devmap");
+        let part = part_path(&archive);
+        fs::write(&part, b"corrupt-part").unwrap();
+        let dest_dir = dir.path().join("bin");
+
+        let err = verify_and_unpack_prebuilt(
+            &archive,
+            &"0".repeat(64),
+            AssetFormat::TarGz,
+            "devmap",
+            "v0.3.0",
+            &["devmap"],
+            &dest_dir,
+            &mut |_| {},
+        )
+        .unwrap_err();
+
+        assert!(
+            err.message().contains("checksum mismatch"),
+            "{}",
+            err.message()
+        );
+        assert!(!archive.exists(), "corrupt archive must be removed");
+        assert!(!part.exists(), "corrupt .part file must be removed");
+        assert!(
+            !dest_dir.join("devmap").exists(),
+            "unverified binary must not be installed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prebuilt_analysis_suite_extracts_all_four_binaries_without_cargo() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let src = dir.path().join("src").join("devcouncil-suite");
+        fs::create_dir_all(&src).unwrap();
+        let suite_bins = ["devmap", "dcstore", "dcverify", "dcgrep"];
+        for bin in suite_bins {
+            fs::write(src.join(bin), format!("#!/bin/sh\necho {bin}\n")).unwrap();
+        }
+        let archive = dir.path().join("devcouncil-analysis.tar.gz");
+        let mut cmd = Command::new("tar");
+        cmd.arg("-czf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(dir.path().join("src"))
+            .arg("devcouncil-suite");
+        let run = process::run_bounded_capped(
+            cmd,
+            "tar create",
+            Duration::from_secs(30),
+            None,
+            64 * 1024,
+        )
+        .unwrap();
+        assert!(run.success);
+
+        let digest = file_sha256_hex(&archive).unwrap();
+        let dest_dir = dir.path().join("app-bin");
+        let mut phases = Vec::new();
+        let installed = verify_and_unpack_prebuilt(
+            &archive,
+            &digest,
+            AssetFormat::TarGz,
+            "devmap",
+            "v0.3.0",
+            &suite_bins,
+            &dest_dir,
+            &mut |p| phases.push(p.phase),
+        )
+        .unwrap();
+
+        assert_eq!(installed.len(), 4);
+        assert_eq!(phases, vec!["verifying", "extracting"]);
+        for bin in suite_bins {
+            let path = dest_dir.join(bin);
+            assert!(path.is_file(), "{bin} must be installed into app bin dir");
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(text.contains(&format!("echo {bin}")));
+        }
     }
 }
