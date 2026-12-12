@@ -1,7 +1,7 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import {
   compileWireSchemaBundle,
   loadWireSchemaBundleFromCargo,
@@ -13,9 +13,19 @@ const GENERATED_DIR = path.resolve(
   "../packages/waylode-core/src/protocol/generated",
 );
 
-describe("generate-wire-schemas.mjs", () => {
+// Cold Cargo builds of `waylode-protocol --features schema-export` (e.g. in
+// coverage.yml or frontend-only CI jobs where waylode-protocol/target is not
+// cached) take ~20-60s, exceeding Vitest's default 5s test timeout.
+const CARGO_SCHEMA_LOAD_TIMEOUT_MS = 180_000;
+
+describe("generate-wire-schemas.mjs", { timeout: 30_000 }, () => {
+  let bundle: ReturnType<typeof loadWireSchemaBundleFromCargo>;
+
+  beforeAll(() => {
+    bundle = loadWireSchemaBundleFromCargo();
+  }, CARGO_SCHEMA_LOAD_TIMEOUT_MS);
+
   it("matches checked-in generated files deterministically with zero drift", () => {
-    const bundle = loadWireSchemaBundleFromCargo();
     const first = compileWireSchemaBundle(bundle);
     const second = compileWireSchemaBundle(bundle);
     expect(first).toEqual(second);
@@ -37,7 +47,6 @@ describe("generate-wire-schemas.mjs", () => {
   it("detects schema drift when a Rust wire field name diverges from generated files", () => {
     const tempDir = mkdtempSync(path.join(tmpdir(), "waylode-wire-drift-"));
     try {
-      const bundle = loadWireSchemaBundleFromCargo();
       const generated = runGenerateWireSchemas({ check: false, outputDir: tempDir, bundle });
       expect(generated.ok).toBe(false); // newly written into empty dir
 
