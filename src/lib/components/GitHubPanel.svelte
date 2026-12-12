@@ -1624,8 +1624,11 @@
             {:else}
               <div class="space-y-2">
                 {#each visiblePrs as pr (pr.number)}
+                  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
                   <div
                     class="gp-card p-3.5 transition-colors hover:border-accent/35"
+                    role="group"
+                    aria-label={`Pull request #${pr.number}: ${pr.title}`}
                     data-testid="github-pr-row"
                     onmouseenter={() => schedulePrPreview(pr.number)}
                     onmouseleave={() => schedulePrPreviewClose(pr.number)}

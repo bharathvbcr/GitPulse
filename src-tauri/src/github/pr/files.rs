@@ -451,7 +451,10 @@ mod tests {
         let page = parse_pr_files_page(42, 1, 2, raw).unwrap();
         assert_eq!(page.files.len(), 2);
         assert!(page.has_next_page);
-        assert_eq!(page.files[0].previous_filename.as_deref(), Some("src/old.rs"));
+        assert_eq!(
+            page.files[0].previous_filename.as_deref(),
+            Some("src/old.rs")
+        );
         assert!(page.files[0].patch.is_some());
         assert!(page.files[1].patch.is_none());
     }

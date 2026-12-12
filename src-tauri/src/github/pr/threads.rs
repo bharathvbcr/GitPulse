@@ -11,8 +11,8 @@ use std::time::Duration;
 use super::{safe_http_url, PR_BODY_DISPLAY_BYTES};
 use crate::github::{
     api_host_flags, bounded_error, capture_gh_graphql, discover_github_remote,
-    gh_api_error_message, gh_unavailable_reason, probe_gh_cli, sanitize_gh_body,
-    validate_gh_body, GitHubRepoRef, PrReviewVerdict,
+    gh_api_error_message, gh_unavailable_reason, probe_gh_cli, sanitize_gh_body, validate_gh_body,
+    GitHubRepoRef, PrReviewVerdict,
 };
 
 /// One issue comment or inline review thread comment on a pull request.
