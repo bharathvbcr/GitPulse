@@ -110,37 +110,49 @@ export function clampTerminalDockWidth(px: number): number {
 
 /**
  * The largest right-dock width that still leaves the main view beside it usable.
+ *
+ * When a narrow workspace cannot satisfy both the nominal dock minimum and
+ * `minViewWidth`, the main-view reserve wins so the workspace does not collapse
+ * below `minViewWidth`. An unmeasured container (`<= 0` or non-finite) returns
+ * the clamped request.
  */
 export function fitTerminalDockWidth(
   requested: number,
   containerWidth: number,
   minViewWidth = TERMINAL_DOCK_MIN_VIEW_WIDTH,
 ): number {
-  return fitPaneHeight(requested, containerWidth, minViewWidth, TERMINAL_DOCK_WIDTH_BOUNDS);
+  const clamped = clampTerminalDockWidth(requested);
+  if (!Number.isFinite(containerWidth) || containerWidth <= 0) return clamped;
+  const ceiling = Math.max(0, Math.round(containerWidth - minViewWidth));
+  return Math.min(clamped, ceiling);
 }
 
 /**
  * `fitTerminalDockWidth` as a CSS length, resolved against the workspace row in
  * the same layout pass as height so window resizes fit the PTY once.
+ *
+ * Uses `max(0px, min(wanted, 100% - minViewWidth))` so narrow workspaces keep
+ * the main-view reserve intact rather than letting the dock's nominal minimum
+ * override the viewport-derived cap.
  */
 export function terminalDockCssWidth(
   requested: number,
   minViewWidth = TERMINAL_DOCK_MIN_VIEW_WIDTH,
 ): string {
   const wanted = clampTerminalDockWidth(requested);
-  return `max(${TERMINAL_DOCK_MIN_WIDTH}px, min(${wanted}px, calc(100% - ${minViewWidth}px)))`;
+  return `max(0px, min(${wanted}px, calc(100% - ${minViewWidth}px)))`;
 }
 
 /**
- * The CSS width the right-docked box is given: expanded fills the workspace
- * (reserve 0), an active drag renders its own value, and otherwise the stored
- * preference renders.
+ * The CSS width the right-docked box is given: expanded fills the entire
+ * workspace (`100%`, uncapped by `TERMINAL_DOCK_MAX_WIDTH`), an active drag
+ * renders its own value, and otherwise the stored preference renders.
  */
 export function renderedTerminalDockCssWidth(
   expanded: boolean,
   dragWidth: number | null,
   storedWidth: number,
 ): string {
-  if (expanded) return terminalDockCssWidth(TERMINAL_DOCK_MAX_WIDTH, 0);
+  if (expanded) return "100%";
   return terminalDockCssWidth(dragWidth !== null ? dragWidth : storedWidth);
 }

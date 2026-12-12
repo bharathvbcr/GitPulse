@@ -148,23 +148,39 @@ describe("clampTerminalDockWidth", () => {
 });
 
 describe("fitTerminalDockWidth", () => {
-  it("honours the request when the workspace has room, and protects minViewWidth", () => {
+  it("honours the request when the workspace has room, and protects minViewWidth even in narrow workspaces", () => {
     expect(fitTerminalDockWidth(480, 1280)).toBe(480);
     expect(fitTerminalDockWidth(800, 920)).toBe(920 - TERMINAL_DOCK_MIN_VIEW_WIDTH);
-    expect(fitTerminalDockWidth(500, 400)).toBe(TERMINAL_DOCK_MIN_WIDTH);
+    // Narrow workspace (e.g. 900px window minus 360px sidebar = 540px): view reserve wins.
+    expect(fitTerminalDockWidth(480, 540)).toBe(540 - TERMINAL_DOCK_MIN_VIEW_WIDTH);
+    expect(fitTerminalDockWidth(500, 400)).toBe(400 - TERMINAL_DOCK_MIN_VIEW_WIDTH);
+    expect(fitTerminalDockWidth(480, 280)).toBe(0);
+    // Unmeasured container falls back to the clamped request.
     expect(fitTerminalDockWidth(480, 0)).toBe(480);
   });
 });
 
 describe("terminalDockCssWidth and renderedTerminalDockCssWidth", () => {
-  it("resolves width against the workspace row with minViewWidth reserve or 0 when expanded", () => {
+  const evaluate = (css: string, row: number): number => {
+    const m = /^max\(0px, min\((\d+)px, calc\(100% - (\d+)px\)\)\)$/.exec(css);
+    if (!m) throw new Error(`unexpected shape: ${css}`);
+    return Math.max(0, Math.min(Number(m[1]), row - Number(m[2])));
+  };
+
+  it("resolves width against the workspace row, agrees with fitTerminalDockWidth, and uses 100% when expanded", () => {
     expect(terminalDockCssWidth(480)).toBe(
-      `max(${TERMINAL_DOCK_MIN_WIDTH}px, min(480px, calc(100% - ${TERMINAL_DOCK_MIN_VIEW_WIDTH}px)))`,
+      `max(0px, min(480px, calc(100% - ${TERMINAL_DOCK_MIN_VIEW_WIDTH}px)))`,
     );
+    for (const requested of [100, 300, 480, 900, 5000]) {
+      for (const row of [280, 320, 400, 540, 620, 920, 1280, 3000]) {
+        expect(evaluate(terminalDockCssWidth(requested), row)).toBe(
+          fitTerminalDockWidth(requested, row),
+        );
+      }
+    }
     expect(renderedTerminalDockCssWidth(false, 620, 480)).toBe(terminalDockCssWidth(620));
     expect(renderedTerminalDockCssWidth(false, null, 480)).toBe(terminalDockCssWidth(480));
-    expect(renderedTerminalDockCssWidth(true, null, 480)).toBe(
-      terminalDockCssWidth(TERMINAL_DOCK_MAX_WIDTH, 0),
-    );
+    expect(renderedTerminalDockCssWidth(true, null, 480)).toBe("100%");
+    expect(renderedTerminalDockCssWidth(true, 620, 480)).toBe("100%");
   });
 });

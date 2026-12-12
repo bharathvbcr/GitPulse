@@ -113,7 +113,9 @@ describe("TerminalDock", () => {
     expect(source).toContain("fitTerminalDockHeight($interfaceStore.terminalDockHeight");
     expect(source).toContain("fitTerminalDockHeight(TERMINAL_DOCK_MAX_HEIGHT, containerHeight, 0)");
     expect(source).toContain("fitTerminalDockWidth($interfaceStore.terminalDockWidth");
-    expect(source).toContain("fitTerminalDockWidth(TERMINAL_DOCK_MAX_WIDTH, containerWidth, 0)");
+    expect(source).toContain("fitTerminalDockWidth(TERMINAL_DOCK_MAX_WIDTH, containerWidth, TERMINAL_DOCK_MIN_VIEW_WIDTH)");
+    expect(source).toContain("Math.round(containerWidth)");
+    expect(source).toContain("aria-valuemin={isRight ? Math.min(TERMINAL_DOCK_MIN_WIDTH, widthCeiling) : TERMINAL_DOCK_MIN_HEIGHT}");
     expect(source).toContain("aria-valuemax={isRight ? widthCeiling : heightCeiling}");
   });
 
@@ -184,10 +186,12 @@ describe("TerminalDock", () => {
     // The rendered height and width follow the pending drag value while one exists.
     expect(source).toContain("fitTerminalDockHeight(dragHeight, containerHeight)");
     expect(source).toContain("fitTerminalDockWidth(dragWidth, containerWidth)");
-    // Keyboard nudges still write straight through.
+    // Keyboard nudges fit to the current container and clear any in-flight drag preview.
     const keys = source.slice(stop);
     expect(keys).toContain("nudgedPaneWidth(event.key, currentWidth, TERMINAL_DOCK_RESIZE_STEP)");
-    expect(keys).toContain("interfaceStore.setTerminalDockWidth(next)");
+    expect(keys).toContain("dragWidth = null;");
+    expect(keys).toContain("interfaceStore.setTerminalDockWidth(fitTerminalDockWidth(next, containerWidth))");
+    expect(source).toContain("interfaceStore.setTerminalDockWidth(fitTerminalDockWidth(dragWidth, containerWidth))");
     expect(keys).toContain("nudgedPaneHeight(event.key, currentHeight, TERMINAL_DOCK_RESIZE_STEP)");
     expect(keys).toContain("interfaceStore.setTerminalDockHeight(next)");
   });
@@ -244,7 +248,7 @@ describe("TerminalDock modes", () => {
       const expandedBody = render(TerminalDock, {
         props: { open: true, expanded: true, onClose: () => {}, load: loader },
       }).body;
-      expect(expandedBody).toContain(`style="width: ${terminalDockCssWidth(TERMINAL_DOCK_MAX_WIDTH, 0)};`);
+      expect(expandedBody).toContain('style="width: 100%;');
 
       expect(source).toContain("matrix.m41");
       expect(source).toContain("dockPosition: $interfaceStore.terminalDockPosition");

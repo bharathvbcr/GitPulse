@@ -467,11 +467,15 @@
   );
 
   let widthCeiling = $derived(
-    fitTerminalDockWidth(TERMINAL_DOCK_MAX_WIDTH, containerWidth, expanded ? 0 : TERMINAL_DOCK_MIN_VIEW_WIDTH),
+    expanded
+      ? containerWidth > 0
+        ? Math.round(containerWidth)
+        : TERMINAL_DOCK_MAX_WIDTH
+      : fitTerminalDockWidth(TERMINAL_DOCK_MAX_WIDTH, containerWidth, TERMINAL_DOCK_MIN_VIEW_WIDTH),
   );
   let width = $derived(
     expanded
-      ? fitTerminalDockWidth(TERMINAL_DOCK_MAX_WIDTH, containerWidth, 0)
+      ? widthCeiling
       : dragWidth !== null
         ? fitTerminalDockWidth(dragWidth, containerWidth)
         : fitTerminalDockWidth($interfaceStore.terminalDockWidth, containerWidth),
@@ -553,10 +557,10 @@
     dragHeight = null;
   }
 
-  /** One store write per horizontal drag, not one per pointermove. */
+  /** One store write per horizontal drag, fitted to what the drag actually displayed. */
   function commitDragWidth() {
     if (dragWidth === null) return;
-    interfaceStore.setTerminalDockWidth(dragWidth);
+    interfaceStore.setTerminalDockWidth(fitTerminalDockWidth(dragWidth, containerWidth));
     dragWidth = null;
   }
 
@@ -566,8 +570,11 @@
       const next = nudgedPaneWidth(event.key, currentWidth, TERMINAL_DOCK_RESIZE_STEP);
       if (next === null) return;
       if (expanded) expanded = false;
+      // Clear any in-flight drag preview so the keyboard resize takes effect
+      // immediately and cannot be overwritten when the pointer releases.
+      dragWidth = null;
       event.preventDefault();
-      interfaceStore.setTerminalDockWidth(next);
+      interfaceStore.setTerminalDockWidth(fitTerminalDockWidth(next, containerWidth));
       return;
     }
     const currentHeight = height;
@@ -627,7 +634,7 @@
       aria-orientation={isRight ? "vertical" : "horizontal"}
       aria-label="Resize the dock"
       aria-valuenow={isRight ? width : height}
-      aria-valuemin={isRight ? TERMINAL_DOCK_MIN_WIDTH : TERMINAL_DOCK_MIN_HEIGHT}
+      aria-valuemin={isRight ? Math.min(TERMINAL_DOCK_MIN_WIDTH, widthCeiling) : TERMINAL_DOCK_MIN_HEIGHT}
       aria-valuemax={isRight ? widthCeiling : heightCeiling}
       title={isRight ? "Drag to resize · ←/→ to nudge" : "Drag to resize · ↑/↓ to nudge"}
       tabindex="0"

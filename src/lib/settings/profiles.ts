@@ -10,6 +10,7 @@ import { formatHex, parseHex } from "../ui/color/oklch";
 import { normalizeFamily } from "../ui/appearance/fonts";
 import { sanitizeHiddenSections, sanitizeHiddenViews } from "../views/viewVisibility";
 import { sanitizeViewOrder } from "../views/viewNav";
+import { clampTerminalDockWidth } from "../terminal/dockMetrics";
 import type { InterfacePrefs, SavedInterfaceProfile } from "../stores/interfaceStore";
 
 export const PROFILE_SCHEMA_ID = "waylode-profile/1" as const;
@@ -94,6 +95,7 @@ export const PROFILE_ALLOWLIST_KEYS = [
   "statusBarWidgets",
   "sidebarSide",
   "terminalDockPosition",
+  "terminalDockWidth",
   "zenMode",
   "hiddenViews",
   "hiddenSections",
@@ -250,6 +252,11 @@ export function validateProfileImport(
       case "terminalDockPosition":
         if (val === "bottom" || val === "right") patch.terminalDockPosition = val;
         else skippedFields.push(key);
+        break;
+      case "terminalDockWidth":
+        if (typeof val === "number" && Number.isFinite(val)) {
+          patch.terminalDockWidth = clampTerminalDockWidth(val);
+        } else skippedFields.push(key);
         break;
       case "zenMode":
       case "reduceMotion":

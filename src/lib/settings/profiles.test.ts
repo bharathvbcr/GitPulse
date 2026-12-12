@@ -16,10 +16,14 @@ describe("profiles export/import and presets", () => {
   it("exports an allow-listed profile and round-trips valid fields while skipping invalid or extra keys", () => {
     interfaceStore.reset();
     interfaceStore.setSidebarSide("right");
+    interfaceStore.setTerminalDockPosition("right");
+    interfaceStore.setTerminalDockWidth(640);
 
     const doc = exportProfileDocument(get(interfaceStore), "Workstation", ["view:mavi"]);
     expect(doc.schema).toBe(PROFILE_SCHEMA_ID);
     expect(doc.settings.sidebarSide).toBe("right");
+    expect(doc.settings.terminalDockPosition).toBe("right");
+    expect(doc.settings.terminalDockWidth).toBe(640);
     expect(doc.settings.disabledFeatures).toEqual(["view:mavi"]);
 
     const dirtyDoc = {
@@ -34,11 +38,26 @@ describe("profiles export/import and presets", () => {
     const validated = validateProfileImport(dirtyDoc);
     expect(validated.ok).toBe(true);
     expect(validated.patch.sidebarSide).toBe("right");
+    expect(validated.patch.terminalDockPosition).toBe("right");
+    expect(validated.patch.terminalDockWidth).toBe(640);
     expect(validated.patch.zenMode).toBe(true);
     expect(validated.patch.uiFontScale).toBeUndefined();
     expect(validated.disabledFeatures).toEqual(["view:mavi"]);
     expect(validated.skippedFields).toEqual(expect.arrayContaining(["uiFontScale", "evilSecretKey"]));
     expect((validated.patch as Record<string, unknown>).evilSecretKey).toBeUndefined();
+
+    const clampedWidth = validateProfileImport({
+      schema: PROFILE_SCHEMA_ID,
+      settings: { terminalDockWidth: 50 },
+    });
+    expect(clampedWidth.patch.terminalDockWidth).toBe(300);
+
+    const badWidth = validateProfileImport({
+      schema: PROFILE_SCHEMA_ID,
+      settings: { terminalDockWidth: "wide" },
+    });
+    expect(badWidth.patch.terminalDockWidth).toBeUndefined();
+    expect(badWidth.skippedFields).toContain("terminalDockWidth");
   });
 
   it("filters imported disabled ids through the catalog so one bad id cannot fail the whole save", () => {
