@@ -227,9 +227,9 @@ export function createWatchCoordinator(deps: WatchCoordinatorDeps) {
     changedPath?: string | null,
     change?: RepoChange | null,
   ): Promise<void> {
-    invalidateSharedReads();
     if (!changedPath) {
       if (deps.activeSession()?.trustRequired) return;
+      invalidateSharedReads();
       scheduleWatcherRefresh("", () => void deps.refresh(undefined, "all"));
       return;
     }
@@ -237,7 +237,10 @@ export function createWatchCoordinator(deps: WatchCoordinatorDeps) {
     if (!session || session.trustRequired) return;
     if (isEchoOfOwnWrite(session.path)) return;
 
+    invalidateSharedReads(session.path);
+
     const incomingFacet = facetForChange(change);
+    if (incomingFacet === null) return;
     const existingFacet = pendingFacets.get(session.path);
     pendingFacets.set(session.path, mergeFacets(existingFacet, incomingFacet));
 

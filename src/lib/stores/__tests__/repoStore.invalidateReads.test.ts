@@ -14,6 +14,7 @@ vi.mock("../../ipc/invoke", async (importOriginal) => ({
 }));
 
 import { createRepoStore, type InvokeFn } from "../repoStore";
+import { IpcError } from "../../ipc/invoke";
 import { memoryStorage } from "../../repos/persist";
 
 const invoke: InvokeFn = async (cmd, args) => {
@@ -40,16 +41,66 @@ function makeStore() {
 }
 
 describe("watcher events end the join generation", () => {
-  it("for an open repository, a path nobody has open, and an event with no path", async () => {
+  it("scopes invalidation to open trusted sessions and skips non-open, untrusted, and echo events", async () => {
     const store = makeStore();
     await store.openRepo("/r/open");
     invalidate.mockClear();
 
+    // Open trusted repository: scoped invalidation with session.path.
     await store.handleRepoChanged("/r/open");
     expect(invalidate).toHaveBeenCalledTimes(1);
+    expect(invalidate).toHaveBeenLastCalledWith("/r/open");
+
+    // Non-open path: ignored before invalidation.
     await store.handleRepoChanged("/r/not-open");
-    expect(invalidate).toHaveBeenCalledTimes(2);
+    expect(invalidate).toHaveBeenCalledTimes(1);
+
+    // Pathless event: global invalidation.
     await store.handleRepoChanged(null);
-    expect(invalidate).toHaveBeenCalledTimes(3);
+    expect(invalidate).toHaveBeenCalledTimes(2);
+    expect(invalidate).toHaveBeenLastCalledWith();
+  });
+
+  it("does not invalidate reads for untrusted sessions or echoes of own writes", async () => {
+    const trustInvoke: InvokeFn = async (cmd, args) => {
+      const path = String(args?.repoPath ?? "");
+      if (cmd === "cmd_resolve_repo" && path === "/r/untrusted") {
+        throw new IpcError("repository_trust_required", "REPOSITORY_TRUST_REQUIRED: trust required");
+      }
+      return invoke(cmd, args);
+    };
+    const store = createRepoStore({
+      invoke: trustInvoke,
+      storage: memoryStorage(),
+      caseInsensitive: true,
+      graph: { showRepo: () => {}, loadGraph: async () => {}, evict: () => {} },
+      filter: {
+        subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe,
+        setSearch: () => {},
+        selectBranch: () => {},
+        clear: () => {},
+      },
+      terminals: { countFor: () => 0, hostedFor: () => 0 },
+    });
+
+    await store.openRepo("/r/open");
+    await store.openRepo("/r/untrusted", { deferTrust: true });
+    invalidate.mockClear();
+
+    // Untrusted session must not invalidate shared reads.
+    await store.handleRepoChanged("/r/untrusted");
+    expect(invalidate).not.toHaveBeenCalled();
+
+    // Pathless event when active session is untrusted must not invalidate.
+    await store.handleRepoChanged(null);
+    expect(invalidate).not.toHaveBeenCalled();
+
+    // Switch back to trusted repo and trigger an own write so echo suppression is active.
+    await store.openRepo("/r/open");
+    await store.stageFile("a.ts");
+    invalidate.mockClear();
+
+    await store.handleRepoChanged("/r/open");
+    expect(invalidate).not.toHaveBeenCalled();
   });
 });

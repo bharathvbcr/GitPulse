@@ -187,6 +187,60 @@ describe("a read is joined only within one generation", () => {
     void b.invoke("cmd_get_status", { repoPath: "/r" });
     expect(b.raw).toHaveBeenCalledTimes(2);
   });
+
+  it("invalidateSharedReads(repoPath) only invalidates that repository and leaves other worktrees coalesced", async () => {
+    const b = backend();
+    const a1 = b.invoke<string>("cmd_get_status", { repoPath: "/wt/a" });
+    const b1 = b.invoke<string>("cmd_get_status", { repoPath: "/wt/b" });
+    expect(b.raw).toHaveBeenCalledTimes(2);
+
+    invalidateSharedReads("/wt/a");
+
+    // Worktree B's in-flight read is still joined by a second caller.
+    const b2 = b.invoke<string>("cmd_get_status", { repoPath: "/wt/b" });
+    expect(b.raw).toHaveBeenCalledTimes(2);
+
+    // Worktree A's in-flight read is NOT joined; a fresh backend call goes out.
+    const a2 = b.invoke<string>("cmd_get_status", { repoPath: "/wt/a" });
+    expect(b.raw).toHaveBeenCalledTimes(3);
+
+    b.pending[0].answer("a-old");
+    b.pending[1].answer("b-shared");
+    b.pending[2].answer("a-new");
+    await expect(Promise.all([a1, a2, b1, b2])).resolves.toEqual([
+      "a-old",
+      "a-new",
+      "b-shared",
+      "b-shared",
+    ]);
+  });
+
+  it("a write with repoPath only invalidates that repository, while a pathless write invalidates all repositories", async () => {
+    const b = backend();
+    void b.invoke("cmd_get_status", { repoPath: "/wt/a" });
+    void b.invoke("cmd_get_status", { repoPath: "/wt/b" });
+    expect(b.raw).toHaveBeenCalledTimes(2);
+
+    // Scoped write on /wt/a does not break coalescing for /wt/b.
+    const scopedWrite = b.invoke("cmd_stage_file", { repoPath: "/wt/a", path: "file.ts" });
+    void b.invoke("cmd_get_status", { repoPath: "/wt/b" });
+    void b.invoke("cmd_get_status", { repoPath: "/wt/a" });
+    expect(b.raw.mock.calls.map((c) => [c[0], (c[1] as { repoPath?: string })?.repoPath])).toEqual([
+      ["cmd_get_status", "/wt/a"],
+      ["cmd_get_status", "/wt/b"],
+      ["cmd_stage_file", "/wt/a"],
+      ["cmd_get_status", "/wt/a"],
+    ]);
+    b.pending[2].answer(null);
+    await scopedWrite;
+
+    // A pathless write bumps the global epoch and invalidates /wt/b too.
+    const globalWrite = b.invoke("cmd_save_global_setting", { value: true });
+    void b.invoke("cmd_get_status", { repoPath: "/wt/b" });
+    expect(b.raw).toHaveBeenCalledTimes(6);
+    b.pending[4].answer(null);
+    await globalWrite;
+  });
 });
 
 describe("the shared-read allowlist", () => {

@@ -505,10 +505,10 @@ mod live {
             assert_eq!(registration.scope(), WatchScope::Whole);
             assert!(!registration.narrowed());
             assert_eq!(registration.reregistrations(), 1);
-            assert_eq!(
-                registration.registered_paths(),
-                vec![git_dir, root.to_path_buf()]
-            );
+            let paths = registration.registered_paths();
+            assert!(paths.contains(&git_dir));
+            assert!(paths.contains(&root.to_path_buf()));
+            assert!(!paths.contains(&git_dir.join("objects")));
             again(Some(WatchScope::Narrow));
             assert_eq!(registration.scope(), WatchScope::Narrow);
             assert!(registration.narrowed());
@@ -530,15 +530,15 @@ mod live {
             WatchScope::Whole,
         )
         .unwrap();
-        assert_eq!(
-            whole.registration().registered_paths(),
-            vec![git_dir.clone(), root.clone()]
-        );
+        let whole_paths = whole.registration().registered_paths();
+        assert!(whole_paths.contains(&git_dir) && whole_paths.contains(&root));
+        assert!(!whole_paths.contains(&git_dir.join("objects")));
         // The default is the narrowed set: no root, the files and directories in it.
         let narrow = RepoFileWatcher::watch_repo(&git_dir, Some(&root), None).unwrap();
         let paths = narrow.registration().registered_paths();
         assert!(narrow.registration().narrowed());
         assert!(!paths.contains(&root) && !paths.contains(&root.join("target")));
+        assert!(!paths.contains(&git_dir.join("objects")));
         assert!(paths.contains(&git_dir) && paths.contains(&root.join("a.txt")));
         // A registration over a non-recursive root is never narrowed.
         let flat = RepoFileWatcher::watch_repo_with(
@@ -548,7 +548,9 @@ mod live {
             notify::RecursiveMode::NonRecursive,
         )
         .unwrap();
-        assert_eq!(flat.registration().registered_paths(), vec![git_dir, root]);
+        let flat_paths = flat.registration().registered_paths();
+        assert!(flat_paths.contains(&git_dir) && flat_paths.contains(&root));
+        assert!(!flat_paths.contains(&git_dir.join("objects")));
     }
 
     /// Startup costs one listing: the loop reuses the registration's.
@@ -656,9 +658,11 @@ fn the_scope_changes_no_registration_where_the_root_watch_is_not_recursive() {
         let watcher =
             RepoFileWatcher::watch_repo_scoped(&git_dir, Some(&root), None, scope).unwrap();
         assert!(!watcher.registration().narrowed());
-        assert_eq!(
-            watcher.registration().registered_paths(),
-            vec![git_dir.clone(), root.clone()]
+        let paths = watcher.registration().registered_paths();
+        assert!(paths.contains(&git_dir) && paths.contains(&root));
+        assert!(
+            !paths.contains(&git_dir.join("objects")),
+            "objects/ must never be registered on main git_dir: {paths:?}"
         );
         watcher.registration().set_scope(WatchScope::Narrow);
         assert_eq!(watcher.registration().reregistrations(), 0);

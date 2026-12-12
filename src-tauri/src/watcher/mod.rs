@@ -110,6 +110,10 @@ pub struct WatchSession {
     /// can re-register this live watch. `None` only for a slot reserved
     /// without a backend.
     registration: Option<Arc<debouncer::Registration>>,
+    /// The shared common-directory watcher this session subscribes to, when
+    /// watching a linked worktree. Kept so `diagnostics()` surfaces shared
+    /// common-watcher degradation on every subscribed session.
+    common_watcher: Option<Arc<debouncer::SharedCommonWatcher>>,
 }
 
 impl Drop for WatchSession {
@@ -124,6 +128,10 @@ pub struct WatcherState {
     /// repository vanishes under it (audit D1). An Arc keeps that handoff
     /// cheap while every other caller keeps using `&WatcherState`.
     sessions: std::sync::Arc<Mutex<HashMap<String, WatchSession>>>,
+    /// Ref-counted common-directory watcher registry keyed by canonical
+    /// `common_dir`. Linked worktrees in the same repository family share one
+    /// selective common watcher instead of spawning one per tab.
+    common_watchers: debouncer::CommonWatcherRegistry,
 }
 
 /// Diagnostic snapshot for one active repository watch session.
@@ -145,7 +153,13 @@ impl WatcherState {
                 degraded: session
                     .registration
                     .as_ref()
-                    .and_then(|reg| reg.degradation()),
+                    .and_then(|reg| reg.degradation())
+                    .or_else(|| {
+                        session
+                            .common_watcher
+                            .as_ref()
+                            .and_then(|shared| shared.degradation())
+                    }),
             })
             .collect();
         out.sort_by(|a, b| a.path.cmp(&b.path));
@@ -369,6 +383,7 @@ fn insert_watch_session(
             aliases,
             filter: None,
             registration: None,
+            common_watcher: None,
         },
     );
     Ok(Some(stop))
@@ -965,7 +980,26 @@ pub(crate) fn is_git_internal_noise(path: &Path, internal_roots: &[std::path::Pa
     if is_turn_checkpoint_ref(path, internal_roots) {
         return true;
     }
+    if is_object_store_path(path, internal_roots) {
+        return true;
+    }
     is_noise_leaf_name(path)
+}
+
+/// Writes under `<common>/objects/**` (loose objects created by `git add`,
+/// packfiles, etc.) never move branch refs or another checkout's working tree
+/// on their own; real staging/commit/branch operations always emit `index` or
+/// `refs/` events. Filtering `objects/**` ensures sibling object writes never
+/// wake unrelated worktrees.
+fn is_object_store_path(path: &Path, internal_roots: &[PathBuf]) -> bool {
+    internal_roots.iter().any(|root| {
+        path.strip_prefix(root).is_ok_and(|relative| {
+            relative
+                .components()
+                .next()
+                .is_some_and(|c| c.as_os_str() == "objects")
+        })
+    })
 }
 
 /// A write under `refs/gitpulse/turns/` (or its reflog): a turn checkpoint
@@ -1410,6 +1444,13 @@ where
         match env.recv(watcher, wait) {
             // A stop wakes the loop with a path-less event; it is not a change.
             Ok(_) if stop.is_stopped() => break,
+            // A shared or local backend dying unexpectedly wakes the loop so
+            // EventStreamClosed is observed immediately rather than waiting
+            // for the next idle heartbeat timeout.
+            Ok(_) if !watcher.backend_alive() => {
+                exit = WatchLoopExit::EventStreamClosed;
+                break;
+            }
             Ok(Ok(event)) => {
                 // Noise gate before any accumulation: a batch whose every
                 // path is git-internal churn must not open or extend the
@@ -1713,17 +1754,18 @@ where
     };
     #[cfg(test)]
     eprintln!("watch setup {repo_path}: register native backend");
-    let mut watcher = RepoFileWatcher::watch_repo_scoped(
+    let mut watcher = RepoFileWatcher::watch_repo_scoped_with_common(
         &git_dir,
         worktree_root.as_deref(),
         common_dir.as_deref(),
         scope.unwrap_or_default(),
+        Some(&state.common_watchers),
     )?;
 
     #[cfg(test)]
     eprintln!("watch setup {repo_path}: reserve and launch session");
     let (retired_tx, retired_rx) = std::sync::mpsc::channel();
-    let stop = {
+    let inserted = {
         let mut guard = state.lock_sessions()?;
         match insert_watch_session(
             &mut guard,
@@ -1731,15 +1773,21 @@ where
             std::slice::from_ref(&repo_path),
             Some(retired_rx),
         )? {
-            None => return Ok(key),
+            None => None,
             Some(stop) => {
                 if let Some(session) = guard.get_mut(&key) {
                     session.filter = Some(watcher.filter());
                     session.registration = Some(watcher.registration());
+                    session.common_watcher = watcher.common_watcher();
                 }
-                stop
+                Some(stop)
             }
         }
+    };
+    let Some(stop) = inserted else {
+        // Release the redundant watcher outside the sessions mutex.
+        drop(watcher);
+        return Ok(key);
     };
     // Before the loop exists: a stop that lands in between is replayed here.
     stop.arm(watcher.waker());
@@ -7134,5 +7182,288 @@ mod tests {
             }
             assert_eq!(reads_of(reads), 4);
         });
+    }
+
+    fn add_linked_worktree(main_repo: &Path, parent: &Path, name: &str, branch: &str) -> PathBuf {
+        let work_path = parent.join(name);
+        let output = Command::new("git")
+            .args([
+                "-c",
+                "user.name=GitPulse",
+                "-c",
+                "user.email=gitpulse@test.local",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(["worktree", "add", "-b", branch])
+            .arg(&work_path)
+            .current_dir(main_repo)
+            .output_locked()
+            .expect("spawn git worktree add");
+        assert!(
+            output.status.success(),
+            "git worktree add {name} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        crate::test_support::trust_repo(&work_path);
+        work_path
+    }
+
+    #[test]
+    fn objects_paths_are_filtered_as_git_internal_noise() {
+        let tmp = TempDir::new().unwrap();
+        let common = tmp.path().join(".git");
+        let private = common.join("worktrees").join("wt-a");
+        let roots = vec![private.clone(), common.clone()];
+
+        assert!(is_git_internal_noise(
+            &common.join("objects/ab/cdef0123456789"),
+            &roots
+        ));
+        assert!(is_git_internal_noise(
+            &common.join("objects/pack/pack-1234.pack"),
+            &roots
+        ));
+        assert!(is_git_internal_noise(&common.join("objects"), &roots));
+
+        // Branch named `objects` and worktree files under `objects/` stay signal.
+        assert!(!is_git_internal_noise(
+            &common.join("refs/heads/objects"),
+            &roots
+        ));
+        assert!(!is_git_internal_noise(
+            &tmp.path().join("objects/data.json"),
+            &roots
+        ));
+    }
+
+    #[test]
+    fn eight_linked_worktrees_share_one_common_watcher_without_objects() {
+        let main = TempDir::new().unwrap();
+        git_init(main.path(), false);
+        git_in(main.path(), &["commit", "--allow-empty", "-m", "init"]);
+        let work_parent = TempDir::new().unwrap();
+        let common_dir = main.path().join(".git").canonicalize().unwrap();
+
+        let state = WatcherState::default();
+        let mut keys = Vec::new();
+        for i in 0..8 {
+            let wt = add_linked_worktree(
+                main.path(),
+                work_parent.path(),
+                &format!("wt-{i}"),
+                &format!("branch-{i}"),
+            );
+            let key = start_watch_inner(&state, wt.to_string_lossy().into_owned(), |_| {}).unwrap();
+            keys.push(key);
+        }
+
+        assert_eq!(
+            state.common_watchers.active_count(),
+            1,
+            "8 linked worktrees must share exactly 1 common-directory watcher"
+        );
+        let shared = state
+            .common_watchers
+            .entry_for(&common_dir)
+            .expect("shared common watcher entry");
+        let shared_paths = shared.registered_paths();
+        assert!(
+            shared_paths.contains(&(common_dir.clone(), notify::RecursiveMode::NonRecursive)),
+            "common dir must be watched non-recursively: {shared_paths:?}"
+        );
+        assert!(
+            shared_paths.contains(&(common_dir.join("refs"), notify::RecursiveMode::Recursive)),
+            "common/refs must be watched recursively: {shared_paths:?}"
+        );
+        assert!(
+            shared_paths.contains(&(common_dir.join("info"), notify::RecursiveMode::Recursive)),
+            "common/info must be watched recursively: {shared_paths:?}"
+        );
+        assert!(
+            shared_paths.contains(&(
+                common_dir.join("worktrees"),
+                notify::RecursiveMode::NonRecursive
+            )),
+            "common/worktrees must be watched non-recursively: {shared_paths:?}"
+        );
+        assert!(
+            !shared_paths
+                .iter()
+                .any(|(p, _)| p.starts_with(common_dir.join("objects"))),
+            "shared common watcher must not watch common/objects: {shared_paths:?}"
+        );
+
+        // No per-worktree Registration may watch common_dir or common/objects.
+        {
+            let guard = state.lock_sessions().unwrap();
+            for key in &keys {
+                let reg = guard[key].registration.as_ref().unwrap();
+                let paths = reg.registered_paths();
+                assert!(
+                    !paths.contains(&common_dir),
+                    "linked worktree registration must not register common_dir directly: {paths:?}"
+                );
+                assert!(
+                    !paths
+                        .iter()
+                        .any(|p| p.starts_with(common_dir.join("objects"))),
+                    "linked worktree registration must not register objects: {paths:?}"
+                );
+            }
+        }
+
+        // Unwatching one worktree detaches only that subscriber; shared watcher stays alive.
+        unwatch(&state, keys[0].clone()).unwrap();
+        assert_eq!(state.common_watchers.active_count(), 1);
+
+        // Unwatching all remaining worktrees releases the shared common watcher within 3s.
+        let started = Instant::now();
+        unwatch_all(&state).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "unwatch_all exceeded 3s retirement budget: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(state.common_watchers.active_count(), 0);
+    }
+
+    #[test]
+    fn sibling_git_add_produces_zero_events_while_commit_and_branch_deliver_refs() {
+        let main = TempDir::new().unwrap();
+        git_init(main.path(), false);
+        git_in(main.path(), &["commit", "--allow-empty", "-m", "init"]);
+        let work_parent = TempDir::new().unwrap();
+        let wt_a = add_linked_worktree(main.path(), work_parent.path(), "wt-a", "branch-a");
+        let wt_b = add_linked_worktree(main.path(), work_parent.path(), "wt-b", "branch-b");
+
+        let state = WatcherState::default();
+        let (tx_b, rx_b) = std::sync::mpsc::channel();
+        start_watch_inner(&state, wt_a.to_string_lossy().into_owned(), |_| {}).unwrap();
+        start_watch_inner(
+            &state,
+            wt_b.to_string_lossy().into_owned(),
+            move |payload| {
+                let _ = tx_b.send(payload);
+            },
+        )
+        .unwrap();
+
+        // Let the native streams settle and drain any startup noise.
+        thread::sleep(Duration::from_millis(400));
+        while rx_b.try_recv().is_ok() {}
+
+        // `git add` in worktree A writes a loose object under <common>/objects and A's index.
+        std::fs::write(wt_a.join("staged.txt"), "hello from worktree A\n").unwrap();
+        git_in(&wt_a, &["add", "staged.txt"]);
+
+        // Worktree B must receive ZERO repo-changed events from sibling `git add`.
+        let unexpected = rx_b.recv_timeout(Duration::from_millis(1000));
+        assert!(
+            unexpected.is_err(),
+            "sibling git add in worktree A must not wake worktree B, got: {unexpected:?}"
+        );
+
+        // `git commit` in worktree A updates <common>/refs/heads/branch-a -> B receives Refs.
+        git_in(&wt_a, &["commit", "-m", "commit in worktree A"]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_refs = false;
+        while Instant::now() < deadline {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match rx_b.recv_timeout(left) {
+                Ok(payload) => {
+                    if payload.change.kinds.contains(&ChangeKind::Refs) {
+                        saw_refs = true;
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        assert!(
+            saw_refs,
+            "git commit in worktree A must deliver ChangeKind::Refs to worktree B via shared common watcher"
+        );
+
+        // Drain, then verify `git branch` in worktree A also delivers ChangeKind::Refs to B.
+        thread::sleep(Duration::from_millis(300));
+        while rx_b.try_recv().is_ok() {}
+        git_in(&wt_a, &["branch", "from-worktree-a"]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_branch_refs = false;
+        while Instant::now() < deadline {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match rx_b.recv_timeout(left) {
+                Ok(payload) => {
+                    if payload.change.kinds.contains(&ChangeKind::Refs) {
+                        saw_branch_refs = true;
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        assert!(
+            saw_branch_refs,
+            "git branch in worktree A must deliver ChangeKind::Refs to worktree B via shared common watcher"
+        );
+
+        unwatch_all(&state).unwrap();
+        assert_eq!(state.common_watchers.active_count(), 0);
+    }
+
+    #[test]
+    fn shared_common_watcher_degradation_and_closure_surface_to_all_subscribers() {
+        let main = TempDir::new().unwrap();
+        git_init(main.path(), false);
+        git_in(main.path(), &["commit", "--allow-empty", "-m", "init"]);
+        let work_parent = TempDir::new().unwrap();
+        let common_dir = main.path().join(".git").canonicalize().unwrap();
+        let wt_a = add_linked_worktree(main.path(), work_parent.path(), "wt-a", "branch-a");
+        let wt_b = add_linked_worktree(main.path(), work_parent.path(), "wt-b", "branch-b");
+
+        let state = WatcherState::default();
+        let key_a = start_watch_inner(&state, wt_a.to_string_lossy().into_owned(), |_| {}).unwrap();
+        let key_b = start_watch_inner(&state, wt_b.to_string_lossy().into_owned(), |_| {}).unwrap();
+
+        let shared = state
+            .common_watchers
+            .entry_for(&common_dir)
+            .expect("shared common watcher");
+        let diag = WatchDegradation {
+            kind: WatchDegradationKind::InotifyWatchLimit,
+            fallback_non_recursive: true,
+            message: "simulated shared ENOSPC".into(),
+        };
+        shared.simulate_degradation(diag.clone());
+
+        let diagnostics = watch_diagnostics(&state);
+        assert_eq!(diagnostics.len(), 2);
+        for item in &diagnostics {
+            assert!(item.path == key_a || item.path == key_b);
+            assert_eq!(
+                item.degraded.as_ref(),
+                Some(&diag),
+                "shared common degradation must surface on every subscribed session"
+            );
+        }
+
+        // Simulating backend closure on the shared common watcher must wake
+        // both subscribed watch loops to exit with EventStreamClosed and reap
+        // their sessions.
+        shared.simulate_backend_closed();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if state.watch_count().unwrap() == 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(
+            state.watch_count().unwrap(),
+            0,
+            "shared common backend closure must reap every subscribed session"
+        );
+        assert_eq!(state.common_watchers.active_count(), 0);
     }
 }

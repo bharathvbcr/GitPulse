@@ -5,6 +5,7 @@ use crate::supervisor::lock_or_recover;
 use notify::event::{CreateKind, ModifyKind, RemoveKind};
 use notify::{Config, ErrorKind, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TrySendError};
@@ -23,6 +24,7 @@ const MAX_ANNOUNCED_ENTRIES: usize = 32;
 
 pub struct RepoFileWatcher {
     registration: Arc<Registration>,
+    common_subscription: Option<CommonSubscription>,
     retired: Receiver<()>,
     pub receiver: Receiver<Result<Event, notify::Error>>,
     overflow: Arc<AtomicBool>,
@@ -46,10 +48,17 @@ pub(crate) struct Forwarder {
 }
 
 impl Forwarder {
-    fn deliver(&self, res: Result<Event, notify::Error>) {
+    pub(crate) fn deliver(&self, res: Result<Event, notify::Error>) {
         if self.filter.admit(&res) {
             forward_event(&self.tx, &self.overflow, res);
         }
+    }
+
+    /// Wakes the subscriber's debounce loop without altering event filtering.
+    /// Used when a shared common-watcher backend closes unexpectedly so every
+    /// subscribed loop notices `!backend_alive()` immediately.
+    fn wake(&self) {
+        let _ = self.tx.try_send(Ok(Event::new(EventKind::Other)));
     }
 }
 
@@ -91,6 +100,521 @@ pub(crate) fn degrade_paths_non_recursive(
         .iter()
         .map(|(path, _)| (path.clone(), RecursiveMode::NonRecursive))
         .collect()
+}
+
+/// Selective watch targets for a shared common Git directory.
+///
+/// Instead of watching `<common>` recursively (which allocates 256+ inotify
+/// descriptors for `objects/00..ff` on Linux and delivers sibling loose-object
+/// writes), watch only the shared metadata surfaces:
+/// - `<common>` non-recursively (`packed-refs`, `config`, `HEAD`)
+/// - `<common>/refs` recursively (branches, tags, remotes)
+/// - `<common>/info` recursively (`exclude`, sparse-checkout rules)
+/// - `<common>/worktrees` non-recursively (worktree additions/removals)
+pub(crate) fn selective_common_dir_paths(common_dir: &Path) -> Vec<(PathBuf, RecursiveMode)> {
+    let mut paths = vec![(common_dir.to_path_buf(), RecursiveMode::NonRecursive)];
+    for (sub, mode) in [
+        ("refs", RecursiveMode::Recursive),
+        ("info", RecursiveMode::Recursive),
+        ("worktrees", RecursiveMode::NonRecursive),
+    ] {
+        let child = common_dir.join(sub);
+        if child.exists() {
+            paths.push((child, mode));
+        }
+    }
+    paths
+}
+
+/// Watch targets for a checkout's own `git_dir`.
+///
+/// When `git_dir` holds an `objects/` subdirectory (a main checkout or bare
+/// repository), `<git_dir>` is watched non-recursively and its child
+/// directories are watched selectively with `objects` excluded (and `worktrees`
+/// watched non-recursively) so loose object fanout directories never consume
+/// recursive descriptors. Linked worktrees' private git directories have no
+/// `objects/` subdirectory and stay recursively watched.
+pub(crate) fn selective_git_dir_paths(git_dir: &Path) -> Vec<(PathBuf, RecursiveMode)> {
+    if !git_dir.join("objects").is_dir() {
+        return vec![(git_dir.to_path_buf(), RecursiveMode::Recursive)];
+    }
+    let mut paths = vec![(git_dir.to_path_buf(), RecursiveMode::NonRecursive)];
+    let Ok(entries) = std::fs::read_dir(git_dir) else {
+        let mut fallback = selective_common_dir_paths(git_dir);
+        let logs = git_dir.join("logs");
+        if logs.exists() {
+            fallback.push((logs, RecursiveMode::Recursive));
+        }
+        return fallback;
+    };
+    let mut children: Vec<(PathBuf, RecursiveMode)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str == "objects"
+            || name_str == "fsmonitor--daemon"
+            || name_str == crate::engine::worktree::TEARDOWN_DIR
+        {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let mode = if name_str == "worktrees" {
+            RecursiveMode::NonRecursive
+        } else {
+            RecursiveMode::Recursive
+        };
+        children.push((entry.path(), mode));
+    }
+    children.sort_by(|a, b| a.0.cmp(&b.0));
+    paths.extend(children);
+    paths
+}
+
+/// Ref-counted registry of shared common-directory watchers, keyed by canonical
+/// `common_dir`. Every linked worktree in the same repository family subscribes
+/// its [`Forwarder`] to one shared [`RecommendedWatcher`] instead of spawning
+/// its own recursive watch on `<common>`.
+#[derive(Clone, Default)]
+pub(crate) struct CommonWatcherRegistry {
+    entries: Arc<Mutex<HashMap<PathBuf, Arc<SharedCommonWatcher>>>>,
+}
+
+struct SharedSubscribers {
+    closed: bool,
+    map: HashMap<u64, Arc<Forwarder>>,
+}
+
+enum SharedNativeState {
+    Starting,
+    Running {
+        watcher: RecommendedWatcher,
+        retired: Receiver<()>,
+    },
+    Failed(String),
+    ShutDown,
+}
+
+/// Held solely by the shared common watcher's native callback so dropping the
+/// backend (either during planned shutdown or unexpected stream closure) marks
+/// `backend_dead`, releases `retired`, and wakes every subscribed loop.
+struct CommonBackendGuard {
+    _tx: Sender<()>,
+    dead: Arc<AtomicBool>,
+    planned_shutdown: Arc<AtomicBool>,
+    subscribers: Arc<Mutex<SharedSubscribers>>,
+}
+
+impl Drop for CommonBackendGuard {
+    fn drop(&mut self) {
+        self.dead.store(true, Ordering::Release);
+        if !self.planned_shutdown.load(Ordering::Acquire) {
+            let snapshot: Vec<Arc<Forwarder>> = {
+                let subs = lock_or_recover(&self.subscribers);
+                subs.map.values().cloned().collect()
+            };
+            for forwarder in snapshot {
+                forwarder.wake();
+            }
+        }
+    }
+}
+
+pub(crate) struct SharedCommonWatcher {
+    common_dir: PathBuf,
+    subscribers: Arc<Mutex<SharedSubscribers>>,
+    next_id: AtomicU64,
+    native: Mutex<SharedNativeState>,
+    degradation: Arc<Mutex<Option<WatchDegradation>>>,
+    registered: Mutex<Vec<(PathBuf, RecursiveMode)>>,
+    backend_dead: Arc<AtomicBool>,
+    planned_shutdown: Arc<AtomicBool>,
+}
+
+impl SharedCommonWatcher {
+    fn new(common_dir: PathBuf, first_id: u64, first_forwarder: Arc<Forwarder>) -> Arc<Self> {
+        let mut map = HashMap::new();
+        map.insert(first_id, first_forwarder);
+        Arc::new(Self {
+            common_dir,
+            subscribers: Arc::new(Mutex::new(SharedSubscribers { closed: false, map })),
+            next_id: AtomicU64::new(first_id + 1),
+            native: Mutex::new(SharedNativeState::Starting),
+            degradation: Arc::new(Mutex::new(None)),
+            registered: Mutex::new(Vec::new()),
+            backend_dead: Arc::new(AtomicBool::new(false)),
+            planned_shutdown: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    pub(crate) fn degradation(&self) -> Option<WatchDegradation> {
+        lock_or_recover(&self.degradation).clone()
+    }
+
+    pub(crate) fn backend_alive(&self) -> bool {
+        !self.backend_dead.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn registered_paths(&self) -> Vec<(PathBuf, RecursiveMode)> {
+        lock_or_recover(&self.registered).clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn simulate_degradation(&self, diag: WatchDegradation) {
+        *lock_or_recover(&self.degradation) = Some(diag);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn simulate_backend_closed(&self) {
+        self.backend_dead.store(true, Ordering::Release);
+        let snapshot: Vec<Arc<Forwarder>> = {
+            let subs = lock_or_recover(&self.subscribers);
+            subs.map.values().cloned().collect()
+        };
+        for forwarder in snapshot {
+            forwarder.wake();
+        }
+    }
+
+    fn ensure_started(&self) -> Result<(), String> {
+        let mut state = lock_or_recover(&self.native);
+        match &*state {
+            SharedNativeState::Running { .. } => return Ok(()),
+            SharedNativeState::Failed(err) => return Err(err.clone()),
+            SharedNativeState::ShutDown => {
+                return Err("shared common watcher has been shut down".into());
+            }
+            SharedNativeState::Starting => {}
+        }
+
+        let paths = selective_common_dir_paths(&self.common_dir);
+        match self.build_with_fallback(&paths) {
+            Ok((watcher, retired, effective_paths, degradation)) => {
+                *lock_or_recover(&self.registered) = effective_paths;
+                if degradation.is_some() {
+                    *lock_or_recover(&self.degradation) = degradation;
+                }
+                *state = SharedNativeState::Running { watcher, retired };
+                Ok(())
+            }
+            Err(err) => {
+                *state = SharedNativeState::Failed(err.clone());
+                Err(err)
+            }
+        }
+    }
+
+    fn build_with_fallback(
+        &self,
+        paths: &[(PathBuf, RecursiveMode)],
+    ) -> Result<
+        (
+            RecommendedWatcher,
+            Receiver<()>,
+            Vec<(PathBuf, RecursiveMode)>,
+            Option<WatchDegradation>,
+        ),
+        String,
+    > {
+        let mut effective = paths.to_vec();
+        match self.try_build_exact(&effective) {
+            Ok((watcher, retired)) => Ok((watcher, retired, effective, None)),
+            Err((err, detail)) => {
+                let has_recursive = effective
+                    .iter()
+                    .any(|(_, mode)| *mode == RecursiveMode::Recursive);
+                if has_recursive && is_inotify_watch_limit_error(&err) {
+                    effective = degrade_paths_non_recursive(&effective);
+                    let diag = WatchDegradation {
+                        kind: WatchDegradationKind::InotifyWatchLimit,
+                        fallback_non_recursive: true,
+                        message: format!(
+                            "inotify watch limit reached (ENOSPC) on shared common git directory; degraded to non-recursive watch with poll fallback (raise fs.inotify.max_user_watches): {detail}"
+                        ),
+                    };
+                    log::warn!(
+                        target: "watcher",
+                        "{}: {}",
+                        self.common_dir.display(),
+                        diag.message
+                    );
+                    match self.try_build_exact(&effective) {
+                        Ok((watcher, retired)) => Ok((watcher, retired, effective, Some(diag))),
+                        Err((fallback_err, fallback_detail)) => {
+                            if is_inotify_watch_limit_error(&fallback_err) {
+                                Err(format!(
+                                    "inotify watch limit reached (ENOSPC) on shared common git directory even after non-recursive fallback; raise fs.inotify.max_user_watches: {fallback_detail}"
+                                ))
+                            } else {
+                                Err(fallback_detail)
+                            }
+                        }
+                    }
+                } else if is_inotify_watch_limit_error(&err) {
+                    Err(format!(
+                        "inotify watch limit reached (ENOSPC) on shared common git directory; raise fs.inotify.max_user_watches: {detail}"
+                    ))
+                } else {
+                    Err(detail)
+                }
+            }
+        }
+    }
+
+    fn try_build_exact(
+        &self,
+        paths: &[(PathBuf, RecursiveMode)],
+    ) -> Result<(RecommendedWatcher, Receiver<()>), (notify::Error, String)> {
+        let (tx, retired) = channel::<()>();
+        let guard = CommonBackendGuard {
+            _tx: tx,
+            dead: Arc::clone(&self.backend_dead),
+            planned_shutdown: Arc::clone(&self.planned_shutdown),
+            subscribers: Arc::clone(&self.subscribers),
+        };
+        let subscribers = Arc::clone(&self.subscribers);
+        let degradation = Arc::clone(&self.degradation);
+        let common_dir = self.common_dir.clone();
+
+        let mut watcher = RecommendedWatcher::new(
+            move |res: Result<Event, notify::Error>| {
+                std::hint::black_box(&guard);
+                let snapshot: Vec<Arc<Forwarder>> = {
+                    let subs = lock_or_recover(&subscribers);
+                    subs.map.values().cloned().collect()
+                };
+                match res {
+                    Ok(event) => {
+                        for forwarder in snapshot {
+                            #[cfg(all(test, target_os = "macos"))]
+                            forwarder.filter.count_callback();
+                            forwarder.deliver(Ok(event.clone()));
+                        }
+                    }
+                    Err(err) => {
+                        let is_limit = is_inotify_watch_limit_error(&err);
+                        let detail = err.to_string();
+                        if is_limit {
+                            let mut slot = lock_or_recover(&degradation);
+                            if slot.is_none() {
+                                let message = format!(
+                                    "inotify watch limit reached (ENOSPC) on shared common git directory; watch degraded (raise fs.inotify.max_user_watches): {detail}"
+                                );
+                                log::warn!(target: "watcher", "{}: {message}", common_dir.display());
+                                *slot = Some(WatchDegradation {
+                                    kind: WatchDegradationKind::InotifyWatchLimit,
+                                    fallback_non_recursive: false,
+                                    message,
+                                });
+                            }
+                        }
+                        for forwarder in snapshot {
+                            #[cfg(all(test, target_os = "macos"))]
+                            forwarder.filter.count_callback();
+                            let forwarded = if is_limit {
+                                Err(notify::Error::new(ErrorKind::MaxFilesWatch))
+                            } else {
+                                Err(notify::Error::generic(&detail))
+                            };
+                            forwarder.deliver(forwarded);
+                        }
+                    }
+                }
+            },
+            Config::default().with_poll_interval(Duration::from_millis(150)),
+        )
+        .map_err(|e| {
+            let msg = format!("Failed to create shared common filesystem watcher: {e}");
+            (e, msg)
+        })?;
+
+        let mut registrar = watcher.paths_mut();
+        for (path, mode) in paths {
+            registrar.add(path, *mode).map_err(|e| {
+                let msg = format!(
+                    "Failed to watch shared common git directory {}: {e}",
+                    path.display()
+                );
+                (e, msg)
+            })?;
+        }
+        registrar.commit().map_err(|e| {
+            let msg = format!("Failed to install shared common repository watches: {e}");
+            (e, msg)
+        })?;
+
+        Ok((watcher, retired))
+    }
+
+    /// Drops the native watcher outside any registry/session lock and waits for
+    /// the backend to release its callback within `budget`.
+    fn shutdown_native(&self, budget: Duration) -> Result<(), String> {
+        self.planned_shutdown.store(true, Ordering::Release);
+        let taken = {
+            let mut state = lock_or_recover(&self.native);
+            match std::mem::replace(&mut *state, SharedNativeState::ShutDown) {
+                SharedNativeState::Running { watcher, retired } => Some((watcher, retired)),
+                _ => None,
+            }
+        };
+        if let Some((watcher, retired)) = taken {
+            drop(watcher);
+            match retired.recv_timeout(budget) {
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(()),
+                _ => Err(
+                    "Shared common filesystem watcher did not release its native resources in time"
+                        .into(),
+                ),
+            }
+        } else {
+            Ok(())
+        }
+    }
+}
+
+pub(crate) struct CommonSubscription {
+    registry: CommonWatcherRegistry,
+    shared: Arc<SharedCommonWatcher>,
+    id: u64,
+    active: AtomicBool,
+}
+
+impl CommonSubscription {
+    pub(crate) fn shared(&self) -> Arc<SharedCommonWatcher> {
+        Arc::clone(&self.shared)
+    }
+
+    pub(crate) fn backend_alive(&self) -> bool {
+        self.shared.backend_alive()
+    }
+
+    pub(crate) fn unsubscribe(&self, budget: Duration) -> Result<(), String> {
+        if !self.active.swap(false, Ordering::AcqRel) {
+            return Ok(());
+        }
+        let should_shutdown = {
+            let mut entries = lock_or_recover(&self.registry.entries);
+            let mut subs = lock_or_recover(&self.shared.subscribers);
+            subs.map.remove(&self.id);
+            if subs.map.is_empty() && !subs.closed {
+                subs.closed = true;
+                if entries
+                    .get(&self.shared.common_dir)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &self.shared))
+                {
+                    entries.remove(&self.shared.common_dir);
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if should_shutdown {
+            self.shared.shutdown_native(budget)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Drop for CommonSubscription {
+    fn drop(&mut self) {
+        if let Err(error) = self.unsubscribe(Duration::from_secs(2)) {
+            log::warn!(target: "watcher", "{error}");
+        }
+    }
+}
+
+impl CommonWatcherRegistry {
+    fn canonical_key(common_dir: &Path) -> PathBuf {
+        common_dir
+            .canonicalize()
+            .unwrap_or_else(|_| common_dir.to_path_buf())
+    }
+
+    /// Subscribes `forwarder` to the shared common watcher for `common_dir`,
+    /// creating the native watcher outside the registry mutex if none exists.
+    pub(crate) fn subscribe(
+        &self,
+        common_dir: &Path,
+        forwarder: Arc<Forwarder>,
+    ) -> Result<CommonSubscription, String> {
+        let key = Self::canonical_key(common_dir);
+        loop {
+            let (shared, id) = {
+                let mut entries = lock_or_recover(&self.entries);
+                let reusable = entries.get(&key).and_then(|existing| {
+                    let mut subs = lock_or_recover(&existing.subscribers);
+                    if subs.closed {
+                        None
+                    } else {
+                        let id = existing.next_id.fetch_add(1, Ordering::Relaxed);
+                        subs.map.insert(id, Arc::clone(&forwarder));
+                        Some((Arc::clone(existing), id))
+                    }
+                });
+                if let Some(pair) = reusable {
+                    pair
+                } else {
+                    let shared = SharedCommonWatcher::new(key.clone(), 1, Arc::clone(&forwarder));
+                    entries.insert(key.clone(), Arc::clone(&shared));
+                    (shared, 1)
+                }
+            };
+
+            match shared.ensure_started() {
+                Ok(()) => {
+                    return Ok(CommonSubscription {
+                        registry: self.clone(),
+                        shared,
+                        id,
+                        active: AtomicBool::new(true),
+                    });
+                }
+                Err(err) => {
+                    let should_remove = {
+                        let mut entries = lock_or_recover(&self.entries);
+                        let mut subs = lock_or_recover(&shared.subscribers);
+                        subs.map.remove(&id);
+                        if subs.map.is_empty() {
+                            subs.closed = true;
+                            if entries
+                                .get(&key)
+                                .is_some_and(|cur| Arc::ptr_eq(cur, &shared))
+                            {
+                                entries.remove(&key);
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if err == "shared common watcher has been shut down" && !should_remove {
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_count(&self) -> usize {
+        lock_or_recover(&self.entries).len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn entry_for(&self, common_dir: &Path) -> Option<Arc<SharedCommonWatcher>> {
+        let key = Self::canonical_key(common_dir);
+        lock_or_recover(&self.entries).get(&key).cloned()
+    }
 }
 
 /// Where a registration watches, fixed for its life.
@@ -174,10 +698,10 @@ struct BuiltWatcher {
 impl Registration {
     fn whole_paths(&self) -> Vec<(PathBuf, RecursiveMode)> {
         let target = &self.target;
-        let mut paths = vec![(target.git_dir.clone(), RecursiveMode::Recursive)];
+        let mut paths = selective_git_dir_paths(&target.git_dir);
         if let Some(common) = &target.common {
             if *common != target.git_dir && common.exists() {
-                paths.push((common.clone(), RecursiveMode::Recursive));
+                paths.extend(selective_common_dir_paths(common));
             }
         }
         if let Some(root) = &target.root {
@@ -812,19 +1336,32 @@ impl RepoFileWatcher {
         Arc::clone(&self.registration)
     }
 
+    /// The shared common-directory watcher this watch subscribes to, if any.
+    pub(crate) fn common_watcher(&self) -> Option<Arc<SharedCommonWatcher>> {
+        self.common_subscription
+            .as_ref()
+            .map(CommonSubscription::shared)
+    }
+
     /// A sender onto this watcher's event channel, for waking its reader.
     pub(crate) fn waker(&self) -> SyncSender<Result<Event, notify::Error>> {
         self.wake.clone()
     }
 
-    /// False once the native backend has released its callback, which is what
-    /// the channel's disconnecting used to say before it had a second sender.
-    /// A watcher whose backend was shut down on purpose is not alive either.
+    /// False once the native backend (local or shared common) has released its
+    /// callback, which is what the channel's disconnecting used to say before
+    /// it had a second sender. A watcher whose backend was shut down on purpose
+    /// is not alive either.
     pub(crate) fn backend_alive(&self) -> bool {
-        !matches!(
+        let local_alive = !matches!(
             self.retired.try_recv(),
             Err(std::sync::mpsc::TryRecvError::Disconnected)
-        )
+        );
+        let common_alive = self
+            .common_subscription
+            .as_ref()
+            .is_none_or(CommonSubscription::backend_alive);
+        local_alive && common_alive
     }
 
     #[cfg(test)]
@@ -846,17 +1383,27 @@ impl RepoFileWatcher {
         // Whatever this watch said before it ended is not to be relied on after.
         self.filter.skip().end();
         let started = Instant::now();
+        let mut errors = Vec::new();
+        if let Some(sub) = self.common_subscription.take() {
+            let budget = Duration::from_secs(2).saturating_sub(started.elapsed());
+            if let Err(err) = sub.unsubscribe(budget) {
+                errors.push(err);
+            }
+        }
         if self.registration.shutdown() {
             let budget = Duration::from_secs(2).saturating_sub(started.elapsed());
             match self.retired.recv_timeout(budget) {
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(()),
-                _ => Err(
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
+                _ => errors.push(
                     "Filesystem watcher did not release its native resources within 2 seconds"
                         .into(),
                 ),
             }
-        } else {
+        }
+        if errors.is_empty() {
             Ok(())
+        } else {
+            Err(errors.join("; "))
         }
     }
 
@@ -933,7 +1480,34 @@ impl RepoFileWatcher {
         common_dir: Option<&Path>,
         scope: WatchScope,
     ) -> Result<Self, String> {
-        Self::watch_repo_inner(git_dir, worktree_root, common_dir, ROOT_WATCH_MODE, scope)
+        Self::watch_repo_inner(
+            git_dir,
+            worktree_root,
+            common_dir,
+            ROOT_WATCH_MODE,
+            scope,
+            None,
+        )
+    }
+
+    /// [`Self::watch_repo_scoped`] using a shared [`CommonWatcherRegistry`] so
+    /// linked worktrees in the same repository family multiplex one selective
+    /// common-directory watcher instead of spawning one per tab.
+    pub(crate) fn watch_repo_scoped_with_common(
+        git_dir: &Path,
+        worktree_root: Option<&Path>,
+        common_dir: Option<&Path>,
+        scope: WatchScope,
+        common_registry: Option<&CommonWatcherRegistry>,
+    ) -> Result<Self, String> {
+        Self::watch_repo_inner(
+            git_dir,
+            worktree_root,
+            common_dir,
+            ROOT_WATCH_MODE,
+            scope,
+            common_registry,
+        )
     }
 
     /// [`Self::watch_repo`] with the worktree root's mode named, so a test can
@@ -951,6 +1525,7 @@ impl RepoFileWatcher {
             common_dir,
             root_mode,
             WatchScope::default(),
+            None,
         )
     }
 
@@ -960,6 +1535,7 @@ impl RepoFileWatcher {
         common_dir: Option<&Path>,
         root_mode: RecursiveMode,
         scope: WatchScope,
+        common_registry: Option<&CommonWatcherRegistry>,
     ) -> Result<Self, String> {
         if !git_dir.exists() {
             return Err(format!(
@@ -998,19 +1574,40 @@ impl RepoFileWatcher {
             overflow: Arc::clone(&overflow),
             filter: Arc::clone(&filter),
         });
+
+        let separate_common = common_dir.filter(|common| {
+            let git_canon = git_dir.canonicalize().ok();
+            let common_canon = common.canonicalize().ok();
+            let same = match (&git_canon, &common_canon) {
+                (Some(g), Some(c)) => g == c,
+                _ => *common == git_dir,
+            };
+            !same && common.exists()
+        });
+        let use_shared_common = common_registry.is_some() && separate_common.is_some();
+
         let target = Target {
             git_dir: git_dir.to_path_buf(),
-            common: common_dir.map(Path::to_path_buf),
+            common: if use_shared_common {
+                None
+            } else {
+                separate_common.map(Path::to_path_buf)
+            },
             root: root.map(Path::to_path_buf),
             root_mode,
             narrowable: cfg!(target_os = "macos")
                 && root_mode == RecursiveMode::Recursive
                 && root.is_some(),
         };
-        let registration = Registration::start(target, forwarder, lifetime, scope)?;
+        let registration = Registration::start(target, Arc::clone(&forwarder), lifetime, scope)?;
+        let common_subscription = match (common_registry, separate_common) {
+            (Some(registry), Some(common)) => Some(registry.subscribe(common, forwarder)?),
+            _ => None,
+        };
 
         Ok(Self {
             registration,
+            common_subscription,
             retired,
             receiver: rx,
             overflow,

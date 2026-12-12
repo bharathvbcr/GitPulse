@@ -372,12 +372,40 @@ describe("Faceted Hydration Pipeline Adversarial Stress Tests", () => {
       expect(facetForChange({ kinds: ["documents", "ignore"], paths: [".gitignore"], paths_truncated: false })).toBe("status");
       expect(facetForChange({ kinds: ["refs"], paths: ["heads"], paths_truncated: false })).toBe("branches");
       expect(facetForChange({ kinds: ["git_state"], paths: ["MERGE_HEAD"], paths_truncated: false })).toBe("branches");
-      expect(facetForChange({ kinds: ["objects"], paths: ["pack"], paths_truncated: false })).toBe("branches");
+      expect(facetForChange({ kinds: ["objects"], paths: ["pack"], paths_truncated: false })).toBeNull();
+      expect(facetForChange({ kinds: ["worktree", "objects"], paths: ["a.ts"], paths_truncated: false })).toBe("status");
+      expect(facetForChange({ kinds: ["unknown"], paths: [], paths_truncated: false })).toBe("all");
       expect(facetForChange({ kinds: ["config"], paths: [".git/config"], paths_truncated: false })).toBe("metadata");
 
       // Mixed kinds classify as "all"
       expect(facetForChange({ kinds: ["worktree", "refs"], paths: [], paths_truncated: false })).toBe("all");
       expect(facetForChange({ kinds: ["worktree", "config"], paths: [], paths_truncated: false })).toBe("all");
+    });
+
+    it("object-store events trigger zero cmd_list_branches and zero cmd_branch_stats calls", async () => {
+      vi.useFakeTimers();
+      const { store, counters } = makeHarness();
+
+      await store.openRepo("/repo/objects");
+      await vi.advanceTimersByTimeAsync(300);
+
+      const branchesBefore = counters.calls.cmd_list_branches ?? 0;
+      const statsBefore = counters.calls.cmd_branch_stats ?? 0;
+      const statusBefore = counters.calls.cmd_get_status ?? 0;
+
+      for (let i = 0; i < 20; i++) {
+        void store.handleRepoChanged("/repo/objects", {
+          kinds: ["objects"],
+          paths: [],
+          paths_truncated: false,
+        });
+        await vi.advanceTimersByTimeAsync(10);
+      }
+      await vi.advanceTimersByTimeAsync(500);
+
+      expect((counters.calls.cmd_list_branches ?? 0) - branchesBefore).toBe(0);
+      expect((counters.calls.cmd_branch_stats ?? 0) - statsBefore).toBe(0);
+      expect((counters.calls.cmd_get_status ?? 0) - statusBefore).toBe(0);
     });
 
     it("merges facets deterministically without losing required refreshes", () => {

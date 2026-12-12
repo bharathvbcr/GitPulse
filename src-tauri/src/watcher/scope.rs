@@ -374,10 +374,10 @@ fn layout(
             }
         }
     }
-    let mut paths = vec![(git_dir.to_path_buf(), RecursiveMode::Recursive)];
+    let mut paths = super::debouncer::selective_git_dir_paths(git_dir);
     if let Some(common) = common {
         if common != git_dir && common.exists() {
-            paths.push((common.to_path_buf(), RecursiveMode::Recursive));
+            paths.extend(super::debouncer::selective_common_dir_paths(common));
         }
     }
     let mut entries = BTreeMap::new();
