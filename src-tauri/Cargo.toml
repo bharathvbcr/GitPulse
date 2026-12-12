@@ -321,6 +321,10 @@ objc2-user-notifications = { version = "0.3.2", default-features = false, featur
 # Tauri's runtime uses ([patch.crates-io] below), with the same features, so
 # nothing extra is compiled. Owner-approved 2026-11-09 for M0.
 wry = { version = "0.58.2", default-features = false, features = ["os-webview"], optional = true }
+# Mach kernel bindings for macOS sysload probes (`mach_host_self`,
+# `mach_task_self`, `mach_port_deallocate`, `mach_timebase_info`), replacing
+# deprecated `libc` symbols.
+mach2 = "0.8.0"
 
 [build-dependencies]
 tauri-build = { git = "https://github.com/tauri-apps/tauri", rev = "9379ff12ec0d87b969bb3e845acc5e34f19f5b31", features = [], optional = true }

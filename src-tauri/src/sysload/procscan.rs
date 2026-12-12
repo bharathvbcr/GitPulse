@@ -4104,13 +4104,10 @@ mod os {
         }
     }
 
-    // Deprecated in `libc` in favour of the `mach2` crate, which this build
-    // does not depend on; the call and its layout are stable.
-    #[allow(deprecated)]
     fn timebase() -> (u32, u32) {
-        let mut tb = libc::mach_timebase_info { numer: 0, denom: 0 };
-        // SAFETY: a live mach_timebase_info.
-        if unsafe { libc::mach_timebase_info(&mut tb) } != 0 || tb.denom == 0 {
+        let mut tb = mach2::mach_time::mach_timebase_info_data_t { numer: 0, denom: 0 };
+        // SAFETY: `tb` is a live `mach_timebase_info_data_t`.
+        if unsafe { mach2::mach_time::mach_timebase_info(&mut tb) } != 0 || tb.denom == 0 {
             return (1, 1);
         }
         (tb.numer, tb.denom)
