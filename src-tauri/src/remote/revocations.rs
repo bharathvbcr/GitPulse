@@ -125,6 +125,7 @@ impl PlatformTrustAnchor {
     /// Ordered Keychain access groups checked on read. When using the default
     /// Waylode access group, falls back to the legacy GitPulse access group so
     /// upgraded installations continue to find existing trust anchors.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn access_groups_for_read(&self) -> Vec<&str> {
         if self.access_group == crate::remote::config::DEFAULT_KEYCHAIN_ACCESS_GROUP {
             vec![

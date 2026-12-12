@@ -1952,6 +1952,7 @@ fn relay_tls_fails_closed_on_malformed_ca_or_client_key_without_leaking_secrets(
         format!("-----BEGIN PRIVATE KEY-----\n{sentinel}\n-----END PRIVATE KEY-----\n"),
     )
     .unwrap();
+    use crate::procguard::LockedSpawn as _;
     let out = std::process::Command::new("openssl")
         .args([
             "req",
@@ -1968,7 +1969,7 @@ fn relay_tls_fails_closed_on_malformed_ca_or_client_key_without_leaking_secrets(
             "-subj",
             "/CN=test-client",
         ])
-        .output()
+        .output_locked()
         .expect("run openssl");
     assert!(out.status.success());
     let err = relay_tls_client_config_with_options(&RelayTlsOptions {
@@ -2032,11 +2033,12 @@ fn tunnel_completes_custom_ca_mtls_through_http_connect_proxy() {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use crate::procguard::LockedSpawn as _;
     let dir = tempfile::tempdir().expect("pki tempdir");
     let run_openssl = |args: &[&str]| {
         let out = std::process::Command::new("openssl")
             .args(args)
-            .output()
+            .output_locked()
             .expect("spawn openssl");
         assert!(out.status.success(), "openssl failed: {:?}", args);
     };
@@ -2195,7 +2197,7 @@ fn tunnel_completes_custom_ca_mtls_through_http_connect_proxy() {
             }
             msg.extend_from_slice(&bit_len.to_be_bytes());
             let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
-            for chunk in msg.chunks_exact(64) {
+            for chunk in msg.as_chunks::<64>().0 {
                 let mut w = [0u32; 80];
                 for i in 0..16 {
                     w[i] = u32::from_be_bytes([

@@ -517,43 +517,6 @@ where
     Ok(Some(policy))
 }
 
-#[cfg(test)]
-mod test_override {
-    use super::ManagedRelayPolicy;
-    use std::cell::RefCell;
-
-    thread_local! {
-        static OVERRIDE: RefCell<Option<Result<Option<ManagedRelayPolicy>, String>>> =
-            const { RefCell::new(None) };
-    }
-
-    pub(crate) fn current() -> Option<Result<Option<ManagedRelayPolicy>, String>> {
-        OVERRIDE.with(|cell| cell.borrow().clone())
-    }
-
-    pub struct ManagedPolicyTestGuard {
-        prev: Option<Result<Option<ManagedRelayPolicy>, String>>,
-    }
-
-    impl Drop for ManagedPolicyTestGuard {
-        fn drop(&mut self) {
-            OVERRIDE.with(|cell| {
-                *cell.borrow_mut() = self.prev.take();
-            });
-        }
-    }
-
-    pub fn set_test_managed_relay_policy(
-        value: Result<Option<ManagedRelayPolicy>, String>,
-    ) -> ManagedPolicyTestGuard {
-        let prev = OVERRIDE.with(|cell| cell.borrow_mut().replace(value));
-        ManagedPolicyTestGuard { prev }
-    }
-}
-
-#[cfg(test)]
-pub use test_override::{set_test_managed_relay_policy, ManagedPolicyTestGuard};
-
 /// Loads the active root-owned MDM managed relay policy from the OS enterprise
 /// directories (`/Library/Application Support/Waylode/managed` on macOS,
 /// `/etc/waylode` on Linux) and macOS Managed Preferences plist.
@@ -708,4 +671,41 @@ where
     }
 
     None
+}
+
+#[cfg(test)]
+pub use test_override::{set_test_managed_relay_policy, ManagedPolicyTestGuard};
+
+#[cfg(test)]
+mod test_override {
+    use super::ManagedRelayPolicy;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static OVERRIDE: RefCell<Option<Result<Option<ManagedRelayPolicy>, String>>> =
+            const { RefCell::new(None) };
+    }
+
+    pub(crate) fn current() -> Option<Result<Option<ManagedRelayPolicy>, String>> {
+        OVERRIDE.with(|cell| cell.borrow().clone())
+    }
+
+    pub struct ManagedPolicyTestGuard {
+        prev: Option<Result<Option<ManagedRelayPolicy>, String>>,
+    }
+
+    impl Drop for ManagedPolicyTestGuard {
+        fn drop(&mut self) {
+            OVERRIDE.with(|cell| {
+                *cell.borrow_mut() = self.prev.take();
+            });
+        }
+    }
+
+    pub fn set_test_managed_relay_policy(
+        value: Result<Option<ManagedRelayPolicy>, String>,
+    ) -> ManagedPolicyTestGuard {
+        let prev = OVERRIDE.with(|cell| cell.borrow_mut().replace(value));
+        ManagedPolicyTestGuard { prev }
+    }
 }
