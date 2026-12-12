@@ -77,6 +77,31 @@ export const SYNTAX_KEYS = [
 export type SyntaxKey = (typeof SYNTAX_KEYS)[number];
 
 /**
+ * The 16 terminal ANSI roles (`--gp-ansi-*`). Returned as `rgb()` colours
+ * guarded against the terminal surfaces (`--c-bg` and `--c-surface`).
+ */
+export const ANSI_KEYS = [
+  "--gp-ansi-black",
+  "--gp-ansi-red",
+  "--gp-ansi-green",
+  "--gp-ansi-yellow",
+  "--gp-ansi-blue",
+  "--gp-ansi-magenta",
+  "--gp-ansi-cyan",
+  "--gp-ansi-white",
+  "--gp-ansi-bright-black",
+  "--gp-ansi-bright-red",
+  "--gp-ansi-bright-green",
+  "--gp-ansi-bright-yellow",
+  "--gp-ansi-bright-blue",
+  "--gp-ansi-bright-magenta",
+  "--gp-ansi-bright-cyan",
+  "--gp-ansi-bright-white",
+] as const;
+
+export type AnsiKey = (typeof ANSI_KEYS)[number];
+
+/**
  * The syntax colours app.css ships, per appearance, as the OKLCH it declares.
  * Transcribed; `derive.syntax.test.ts` compares every one with the stylesheet.
  * They are the starting point for a custom palette: the guard moves lightness
@@ -111,8 +136,68 @@ export const SHIPPED_SYNTAX: Readonly<Record<Appearance, Readonly<Record<SyntaxK
   },
 };
 
-/** Alpha of the diff row tints and the selected-line tint that code is read over. */
-export const CODE_TINT_ALPHA = 0.15;
+/**
+ * Verified alpha budget for every tint layer painted behind syntax-coloured
+ * code in DiffViewer and CodeViewer. Stacked combinations (hover + word-diff,
+ * hover + search match) stay within this budget so all 11 syntax roles hold
+ * 4.5:1 without clipping.
+ */
+export const CODE_TINT_BUDGET = {
+  diffRow: 0.08,
+  diffRowHover: 0.1,
+  wordDiff: 0.08,
+  searchMatch: 0.08,
+  selectedLine: 0.15,
+} as const;
+
+function compositeOver(fg: Rgb, alpha: number, bg: Rgb): Rgb {
+  return [
+    fg[0] * alpha + bg[0] * (1 - alpha),
+    fg[1] * alpha + bg[1] * (1 - alpha),
+    fg[2] * alpha + bg[2] * (1 - alpha),
+  ];
+}
+
+/**
+ * Every background paint code can be read over: the three surfaces plus diff
+ * rows, hovered diff rows, stacked word-diff highlights, non-active search
+ * matches (alone and over diff/hovered rows), and the selected-line tint.
+ */
+export function buildCodeBackgrounds(
+  surfaces: readonly Rgb[],
+  fills: {
+    readonly ok: Rgb;
+    readonly danger: Rgb;
+    readonly warn: Rgb;
+    readonly accent: Rgb;
+  },
+): Rgb[] {
+  const out: Rgb[] = [...surfaces];
+  const { diffRow, diffRowHover, wordDiff, searchMatch, selectedLine } = CODE_TINT_BUDGET;
+  for (const surfaceRgb of surfaces) {
+    const okRow = compositeOver(fills.ok, diffRow, surfaceRgb);
+    const dangerRow = compositeOver(fills.danger, diffRow, surfaceRgb);
+    const okHover = compositeOver(fills.ok, diffRowHover, surfaceRgb);
+    const dangerHover = compositeOver(fills.danger, diffRowHover, surfaceRgb);
+    out.push(
+      okRow,
+      dangerRow,
+      okHover,
+      dangerHover,
+      compositeOver(fills.ok, wordDiff, okRow),
+      compositeOver(fills.danger, wordDiff, dangerRow),
+      compositeOver(fills.ok, wordDiff, okHover),
+      compositeOver(fills.danger, wordDiff, dangerHover),
+      compositeOver(fills.warn, searchMatch, surfaceRgb),
+      compositeOver(fills.warn, searchMatch, okRow),
+      compositeOver(fills.warn, searchMatch, dangerRow),
+      compositeOver(fills.warn, searchMatch, okHover),
+      compositeOver(fills.warn, searchMatch, dangerHover),
+      compositeOver(fills.accent, selectedLine, surfaceRgb),
+    );
+  }
+  return out;
+}
 
 /** The syntax floor: 4.5:1 plus headroom for the rounding to whole `rgb()` channels. */
 export const SYNTAX_MIN = TEXT_MIN + 0.05;
@@ -130,6 +215,10 @@ export interface DeriveInputs {
   readonly info?: string;
   readonly text?: string;
   readonly textMuted?: string;
+  /** Optional hex overrides for syntax roles; guarded against `buildCodeBackgrounds` at `SYNTAX_MIN`. */
+  readonly syntax?: Readonly<Partial<Record<SyntaxKey, string>>>;
+  /** Optional hex overrides for terminal ANSI roles; guarded against `--c-bg` and `--c-surface` at `TEXT_MIN`. */
+  readonly ansi?: Readonly<Partial<Record<AnsiKey, string>>>;
 }
 
 /**
@@ -244,7 +333,7 @@ export function ladderOffsets(appearance: Appearance): Readonly<Record<LadderRol
 }
 
 export interface GuardReportEntry {
-  readonly key: TokenKey | SyntaxKey;
+  readonly key: TokenKey | SyntaxKey | AnsiKey;
   /** The colour before the guard, as `#rrggbb`. */
   readonly requested: Rgb;
   readonly minimum: number;
@@ -268,6 +357,8 @@ export type DeriveResult =
       readonly tokens: Readonly<Record<TokenKey, string>>;
       /** `rgb()` colours for the code roles, each held to 4.5:1 on the derived code background. */
       readonly syntax: Readonly<Record<SyntaxKey, string>>;
+      /** `rgb()` colours for the 16 terminal ANSI roles, each held to 4.5:1 on terminal grounds. */
+      readonly ansi: Readonly<Record<AnsiKey, string>>;
       /** One entry per guarded token: what the guard measured and whether it moved. */
       readonly report: readonly GuardReportEntry[];
     }
@@ -323,6 +414,26 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
     text: optional("text"),
     textMuted: optional("textMuted"),
   };
+  const syntaxOverrides = new Map<SyntaxKey, Rgb>();
+  if (inputs.syntax) {
+    for (const key of SYNTAX_KEYS) {
+      const value = inputs.syntax[key];
+      if (value !== undefined) {
+        const rgb = parsed(key, value);
+        if (rgb) syntaxOverrides.set(key, rgb);
+      }
+    }
+  }
+  const ansiOverrides = new Map<AnsiKey, Rgb>();
+  if (inputs.ansi) {
+    for (const key of ANSI_KEYS) {
+      const value = inputs.ansi[key];
+      if (value !== undefined) {
+        const rgb = parsed(key, value);
+        if (rgb) ansiOverrides.set(key, rgb);
+      }
+    }
+  }
   if (typeof inputs.contrast !== "number" || !Number.isFinite(inputs.contrast) || inputs.contrast < 0 || inputs.contrast > 1) {
     failures.push({ key: "contrast", message: "must be a number from 0 to 1" });
   }
@@ -339,7 +450,7 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
   const border = oklchToRgb(placeAt(anchor, offsets.border, scale));
   const surfaces: readonly Rgb[] = [bg, surface, surfaceHover];
 
-  const resolved = new Map<TokenKey | SyntaxKey, Rgb>([
+  const resolved = new Map<TokenKey | SyntaxKey | AnsiKey, Rgb>([
     ["--c-bg", bg],
     ["--c-surface", surface],
     ["--c-surface-hover", surfaceHover],
@@ -349,7 +460,7 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
 
   /** Runs `requested` through the guard against the worst of `against`. */
   const guard = (
-    key: TokenKey | SyntaxKey,
+    key: TokenKey | SyntaxKey | AnsiKey,
     requested: Rgb,
     against: readonly Rgb[],
     minimum: number,
@@ -427,24 +538,53 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
   inkOn("--c-on-unknown", unknown);
 
   // Code. It is read over the three surfaces and over the paints the viewers
-  // lay on them: the added and removed row tints and the selected-line tint.
-  // The same guard, against the worst of those, so a palette that moves the
-  // code background cannot strand the syntax colours that were tuned for the
-  // shipped one.
-  const tintFills = (["--c-ok", "--c-danger", "--c-accent"] as const).map((key) => resolved.get(key));
+  // lay on them: diff rows, hovered diff rows, stacked word-diff highlights,
+  // non-active search matches, and the selected-line tint.
+  const okFill = resolved.get("--c-ok");
+  const dangerFill = resolved.get("--c-danger");
+  const warnFill = resolved.get("--c-warn");
+  const accentFill = resolved.get("--c-accent");
   // A refused status or accent colour has already failed the palette; there is
   // no tint to measure against, and the palette is not applied either way.
-  if (failures.length === 0 && tintFills.every((fill) => fill !== undefined)) {
-    const codeBackgrounds: Rgb[] = [...surfaces];
-    for (const surfaceRgb of surfaces) {
-      for (const fill of tintFills) {
-        if (!fill) continue;
-        const mix = (i: 0 | 1 | 2): number => fill[i] * CODE_TINT_ALPHA + surfaceRgb[i] * (1 - CODE_TINT_ALPHA);
-        codeBackgrounds.push([mix(0), mix(1), mix(2)]);
-      }
-    }
+  if (failures.length === 0 && okFill && dangerFill && warnFill && accentFill) {
+    const codeBackgrounds = buildCodeBackgrounds(surfaces, {
+      ok: okFill,
+      danger: dangerFill,
+      warn: warnFill,
+      accent: accentFill,
+    });
     for (const key of SYNTAX_KEYS) {
-      guard(key, oklchToRgb(clampToGamut(SHIPPED_SYNTAX[appearance][key])), codeBackgrounds, SYNTAX_MIN);
+      const requested = syntaxOverrides.get(key) ?? oklchToRgb(clampToGamut(SHIPPED_SYNTAX[appearance][key]));
+      guard(key, requested, codeBackgrounds, SYNTAX_MIN);
+    }
+  }
+
+  // Terminal ANSI 16. Guarded against terminal surfaces (`--c-bg` and `--c-surface`)
+  // at `TEXT_MIN`, matching the default token mapping in app.css.
+  if (failures.length === 0) {
+    const terminalSurfaces: readonly Rgb[] = [bg, surface];
+    const ansiDefaults: Readonly<Record<AnsiKey, Rgb | undefined>> = {
+      "--gp-ansi-black": resolved.get("--c-text-faint"),
+      "--gp-ansi-red": resolved.get("--c-danger"),
+      "--gp-ansi-green": resolved.get("--c-ok"),
+      "--gp-ansi-yellow": resolved.get("--c-warn"),
+      "--gp-ansi-blue": resolved.get("--c-info"),
+      "--gp-ansi-magenta": resolved.get("--c-syntax-keyword"),
+      "--gp-ansi-cyan": resolved.get("--c-syntax-type"),
+      "--gp-ansi-white": resolved.get("--c-text"),
+      "--gp-ansi-bright-black": resolved.get("--c-text-muted"),
+      "--gp-ansi-bright-red": resolved.get("--c-danger"),
+      "--gp-ansi-bright-green": resolved.get("--c-ok"),
+      "--gp-ansi-bright-yellow": resolved.get("--c-warn"),
+      "--gp-ansi-bright-blue": resolved.get("--c-info"),
+      "--gp-ansi-bright-magenta": resolved.get("--c-syntax-keyword"),
+      "--gp-ansi-bright-cyan": resolved.get("--c-syntax-type"),
+      "--gp-ansi-bright-white": resolved.get("--c-text"),
+    };
+    for (const key of ANSI_KEYS) {
+      const requested = ansiOverrides.get(key) ?? ansiDefaults[key];
+      if (!requested) throw new Error(`deriveTokens missing default for ${key}`);
+      guard(key, requested, terminalSurfaces, TEXT_MIN);
     }
   }
 
@@ -477,23 +617,41 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
     "--c-unknown": pick("--c-unknown"),
     "--c-on-unknown": pick("--c-on-unknown"),
   };
-  const pickSyntax = (key: SyntaxKey): string => {
+  const pickRgb = (key: SyntaxKey | AnsiKey): string => {
     const rgb = resolved.get(key);
     if (!rgb) throw new Error(`deriveTokens did not produce ${key}`);
     return `rgb(${formatTriplet(rgb)})`;
   };
   const syntax: Record<SyntaxKey, string> = {
-    "--c-syntax-keyword": pickSyntax("--c-syntax-keyword"),
-    "--c-syntax-type": pickSyntax("--c-syntax-type"),
-    "--c-syntax-string": pickSyntax("--c-syntax-string"),
-    "--c-syntax-number": pickSyntax("--c-syntax-number"),
-    "--c-syntax-function": pickSyntax("--c-syntax-function"),
-    "--c-syntax-operator": pickSyntax("--c-syntax-operator"),
-    "--c-syntax-attribute": pickSyntax("--c-syntax-attribute"),
-    "--c-syntax-property": pickSyntax("--c-syntax-property"),
-    "--c-syntax-regex": pickSyntax("--c-syntax-regex"),
-    "--c-syntax-variable": pickSyntax("--c-syntax-variable"),
-    "--c-syntax-punctuation": pickSyntax("--c-syntax-punctuation"),
+    "--c-syntax-keyword": pickRgb("--c-syntax-keyword"),
+    "--c-syntax-type": pickRgb("--c-syntax-type"),
+    "--c-syntax-string": pickRgb("--c-syntax-string"),
+    "--c-syntax-number": pickRgb("--c-syntax-number"),
+    "--c-syntax-function": pickRgb("--c-syntax-function"),
+    "--c-syntax-operator": pickRgb("--c-syntax-operator"),
+    "--c-syntax-attribute": pickRgb("--c-syntax-attribute"),
+    "--c-syntax-property": pickRgb("--c-syntax-property"),
+    "--c-syntax-regex": pickRgb("--c-syntax-regex"),
+    "--c-syntax-variable": pickRgb("--c-syntax-variable"),
+    "--c-syntax-punctuation": pickRgb("--c-syntax-punctuation"),
   };
-  return { ok: true, tokens, syntax, report };
+  const ansi: Record<AnsiKey, string> = {
+    "--gp-ansi-black": pickRgb("--gp-ansi-black"),
+    "--gp-ansi-red": pickRgb("--gp-ansi-red"),
+    "--gp-ansi-green": pickRgb("--gp-ansi-green"),
+    "--gp-ansi-yellow": pickRgb("--gp-ansi-yellow"),
+    "--gp-ansi-blue": pickRgb("--gp-ansi-blue"),
+    "--gp-ansi-magenta": pickRgb("--gp-ansi-magenta"),
+    "--gp-ansi-cyan": pickRgb("--gp-ansi-cyan"),
+    "--gp-ansi-white": pickRgb("--gp-ansi-white"),
+    "--gp-ansi-bright-black": pickRgb("--gp-ansi-bright-black"),
+    "--gp-ansi-bright-red": pickRgb("--gp-ansi-bright-red"),
+    "--gp-ansi-bright-green": pickRgb("--gp-ansi-bright-green"),
+    "--gp-ansi-bright-yellow": pickRgb("--gp-ansi-bright-yellow"),
+    "--gp-ansi-bright-blue": pickRgb("--gp-ansi-bright-blue"),
+    "--gp-ansi-bright-magenta": pickRgb("--gp-ansi-bright-magenta"),
+    "--gp-ansi-bright-cyan": pickRgb("--gp-ansi-bright-cyan"),
+    "--gp-ansi-bright-white": pickRgb("--gp-ansi-bright-white"),
+  };
+  return { ok: true, tokens, syntax, ansi, report };
 }

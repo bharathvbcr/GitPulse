@@ -14,8 +14,8 @@
  * the stylesheet so a drifted constant fails instead of quietly measuring a
  * material the app no longer ships.
  */
-import { SHIPPED_LADDER, type Appearance } from "../color/derive";
-import { contrastRatio, type Rgb } from "../color/oklch";
+import { SHIPPED_LADDER, SHIPPED_SYNTAX, SYNTAX_KEYS, type Appearance, type SyntaxKey } from "../color/derive";
+import { clampToGamut, contrastRatio, oklchToRgb, type Rgb } from "../color/oklch";
 import { TEXT_MIN } from "../color/guard";
 
 /** The shipped alpha of one layer, and the alpha it reaches at intensity 1. */
@@ -79,9 +79,76 @@ export const SHIPPED_STACK: Readonly<Record<Appearance, MaterialStack>> = {
   },
 };
 
+export type StatusRole = "ok" | "warn" | "danger" | "info" | "unknown";
+export const STATUS_ROLES: readonly StatusRole[] = ["ok", "warn", "danger", "info", "unknown"];
+
+/**
+ * Shipped non-ladder foreground triplets transcribed from app.css `html.dark`
+ * and `html.light`. `materialModel.test.ts` compares every one with app.css.
+ */
+export const SHIPPED_FOREGROUND_ROLES: Readonly<
+  Record<
+    Appearance,
+    {
+      readonly textFaint: Rgb;
+      readonly accent: Rgb;
+      readonly status: Readonly<Record<StatusRole, Rgb>>;
+    }
+  >
+> = {
+  dark: {
+    textFaint: [130, 143, 171],
+    accent: [128, 158, 255],
+    status: {
+      ok: [103, 210, 131],
+      warn: [239, 168, 49],
+      danger: [255, 148, 149],
+      info: [100, 193, 255],
+      unknown: [158, 158, 158],
+    },
+  },
+  light: {
+    textFaint: [99, 108, 134],
+    accent: [48, 64, 175],
+    status: {
+      ok: [0, 113, 49],
+      warn: [126, 84, 0],
+      danger: [157, 52, 59],
+      info: [0, 100, 149],
+      unknown: [99, 99, 99],
+    },
+  },
+};
+
+function mapSyntaxRecord(resolve: (key: SyntaxKey) => Rgb): Readonly<Record<SyntaxKey, Rgb>> {
+  return {
+    "--c-syntax-keyword": resolve("--c-syntax-keyword"),
+    "--c-syntax-type": resolve("--c-syntax-type"),
+    "--c-syntax-string": resolve("--c-syntax-string"),
+    "--c-syntax-number": resolve("--c-syntax-number"),
+    "--c-syntax-function": resolve("--c-syntax-function"),
+    "--c-syntax-operator": resolve("--c-syntax-operator"),
+    "--c-syntax-attribute": resolve("--c-syntax-attribute"),
+    "--c-syntax-property": resolve("--c-syntax-property"),
+    "--c-syntax-regex": resolve("--c-syntax-regex"),
+    "--c-syntax-variable": resolve("--c-syntax-variable"),
+    "--c-syntax-punctuation": resolve("--c-syntax-punctuation"),
+  };
+}
+
+function shippedSyntaxRgb(appearance: Appearance): Readonly<Record<SyntaxKey, Rgb>> {
+  return mapSyntaxRecord((key) => oklchToRgb(clampToGamut(SHIPPED_SYNTAX[appearance][key])));
+}
+
+const SHIPPED_SYNTAX_RGB: Readonly<Record<Appearance, Readonly<Record<SyntaxKey, Rgb>>>> = {
+  dark: shippedSyntaxRgb("dark"),
+  light: shippedSyntaxRgb("light"),
+};
+
 /**
  * Everything the measurement reads that a palette decides: the layer stack, the
- * colour the shell veil is painted in (`--c-bg`), and the two inks. The shipped
+ * colour the shell veil is painted in (`--c-bg`), and every foreground role
+ * (body, muted, faint, accent, status, and all 11 syntax roles). The shipped
  * palette is the stylesheet's; an applied theme (an import or a built-in
  * preset) brings its own derived ladder and field, and its floor is measured
  * over that rather than assumed from the shipped one.
@@ -91,29 +158,63 @@ export interface Palette {
   readonly shell: Rgb;
   readonly text: Rgb;
   readonly textMuted: Rgb;
+  readonly textFaint: Rgb;
+  readonly accent: Rgb;
+  readonly status: Readonly<Record<StatusRole, Rgb>>;
+  readonly syntax: Readonly<Record<SyntaxKey, Rgb>>;
+}
+
+/** Every foreground colour a translucent window must keep at 4.5:1 or higher. */
+export function paletteForegrounds(palette: Palette): readonly Rgb[] {
+  return [
+    palette.text,
+    palette.textMuted,
+    palette.textFaint,
+    palette.accent,
+    ...STATUS_ROLES.map((role) => palette.status[role]),
+    ...SYNTAX_KEYS.map((key) => palette.syntax[key]),
+  ];
 }
 
 export function shippedPalette(appearance: Appearance): Palette {
+  const roles = SHIPPED_FOREGROUND_ROLES[appearance];
   return {
     stack: SHIPPED_STACK[appearance],
     shell: L[appearance].bg,
     text: L[appearance].text,
     textMuted: L[appearance].textMuted,
+    textFaint: roles.textFaint,
+    accent: roles.accent,
+    status: roles.status,
+    syntax: SHIPPED_SYNTAX_RGB[appearance],
   };
 }
 
-/** The `--c-*` triplets a derived palette carries that the stack reads. */
+/** The `--c-*` triplets a derived palette carries that the stack and floor read. */
 export interface PaletteTokens {
   readonly "--c-bg": string;
   readonly "--c-surface": string;
   readonly "--c-surface-hover": string;
   readonly "--c-text": string;
   readonly "--c-text-muted": string;
+  readonly "--c-text-faint": string;
+  readonly "--c-accent": string;
+  readonly "--c-ok": string;
+  readonly "--c-warn": string;
+  readonly "--c-danger": string;
+  readonly "--c-info": string;
+  readonly "--c-unknown": string;
 }
 
 function triplet(value: string): Rgb {
   const [r, g, b] = value.trim().split(/\s+/).map(Number);
   return [r, g, b];
+}
+
+function parseRgbColor(value: string): Rgb {
+  const match = value.trim().match(/^rgb\(\s*(\d+)\s+(\d+)\s+(\d+)\s*\)$/);
+  if (match) return [Number(match[1]), Number(match[2]), Number(match[3])];
+  return triplet(value);
 }
 
 /**
@@ -125,9 +226,13 @@ export function derivedPalette(
   appearance: Appearance,
   tokens: PaletteTokens,
   field: { readonly blobs: readonly Rgb[]; readonly gain: number },
+  syntaxTokens?: Readonly<Record<SyntaxKey, string>>,
 ): Palette {
   const shipped = SHIPPED_STACK[appearance];
   const bg = triplet(tokens["--c-bg"]);
+  const syntax: Readonly<Record<SyntaxKey, Rgb>> = syntaxTokens
+    ? mapSyntaxRecord((key) => parseRgbColor(syntaxTokens[key]))
+    : SHIPPED_SYNTAX_RGB[appearance];
   return {
     stack: {
       ...shipped,
@@ -141,6 +246,16 @@ export function derivedPalette(
     shell: bg,
     text: triplet(tokens["--c-text"]),
     textMuted: triplet(tokens["--c-text-muted"]),
+    textFaint: triplet(tokens["--c-text-faint"]),
+    accent: triplet(tokens["--c-accent"]),
+    status: {
+      ok: triplet(tokens["--c-ok"]),
+      warn: triplet(tokens["--c-warn"]),
+      danger: triplet(tokens["--c-danger"]),
+      info: triplet(tokens["--c-info"]),
+      unknown: triplet(tokens["--c-unknown"]),
+    },
+    syntax,
   };
 }
 
@@ -238,29 +353,53 @@ export function inks(appearance: Appearance): { text: Rgb; textMuted: Rgb } {
 /** Intensity steps searched, coarse enough to read and fine enough to clamp to. */
 export const INTENSITY_STEP = 0.05;
 
+export interface FloorSnapshot {
+  readonly text: Worst;
+  readonly textMuted: Worst;
+  readonly textFaint: Worst;
+  readonly accent: Worst;
+  readonly worstStatus: Worst;
+  readonly worstSyntax: Worst;
+  readonly worstOverall: Worst;
+}
+
 export interface FloorMeasurement {
   readonly appearance: Appearance;
-  /** Lowest intensity at which text and muted text both reach 4.5:1 everywhere. */
+  /** Lowest intensity at which every foreground role reaches 4.5:1 everywhere. */
   readonly floor: number;
   /** Worst ratios at the shipped alphas (intensity 0). */
-  readonly atShipped: { readonly text: Worst; readonly textMuted: Worst };
+  readonly atShipped: FloorSnapshot;
   /** Worst ratios at the floor. */
-  readonly atFloor: { readonly text: Worst; readonly textMuted: Worst };
+  readonly atFloor: FloorSnapshot;
+}
+
+function pickWorst(candidates: readonly Worst[]): Worst {
+  let worst = candidates[0];
+  for (let i = 1; i < candidates.length; i += 1) {
+    if (candidates[i].ratio < worst.ratio) worst = candidates[i];
+  }
+  return worst;
 }
 
 export function measureFloor(
   appearance: Appearance,
   palette: Palette = shippedPalette(appearance),
 ): FloorMeasurement {
-  const ink = { text: palette.text, textMuted: palette.textMuted };
-  const at = (t: number) => ({
-    text: worstContrast(appearance, t, ink.text, palette),
-    textMuted: worstContrast(appearance, t, ink.textMuted, palette),
-  });
-  const passes = (t: number) => {
-    const worst = at(t);
-    return worst.text.ratio >= TEXT_MIN && worst.textMuted.ratio >= TEXT_MIN;
+  const at = (t: number): FloorSnapshot => {
+    const text = worstContrast(appearance, t, palette.text, palette);
+    const textMuted = worstContrast(appearance, t, palette.textMuted, palette);
+    const textFaint = worstContrast(appearance, t, palette.textFaint, palette);
+    const accent = worstContrast(appearance, t, palette.accent, palette);
+    const worstStatus = pickWorst(
+      STATUS_ROLES.map((role) => worstContrast(appearance, t, palette.status[role], palette)),
+    );
+    const worstSyntax = pickWorst(
+      SYNTAX_KEYS.map((key) => worstContrast(appearance, t, palette.syntax[key], palette)),
+    );
+    const worstOverall = pickWorst([text, textMuted, textFaint, accent, worstStatus, worstSyntax]);
+    return { text, textMuted, textFaint, accent, worstStatus, worstSyntax, worstOverall };
   };
+  const passes = (t: number) => at(t).worstOverall.ratio >= TEXT_MIN;
   let floor = 0;
   while (floor < 1 && !passes(floor)) floor = Math.round((floor + INTENSITY_STEP) * 100) / 100;
   return { appearance, floor, atShipped: at(0), atFloor: at(floor) };

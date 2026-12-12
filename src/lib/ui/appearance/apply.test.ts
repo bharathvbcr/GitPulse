@@ -22,7 +22,7 @@ import {
 } from "./apply";
 import { setAccentOverride } from "../accents";
 import { contrastRatio, parseHex } from "../color/oklch";
-import { SHIPPED_LADDER, SYNTAX_KEYS } from "../color/derive";
+import { ANSI_KEYS, SHIPPED_LADDER, SYNTAX_KEYS } from "../color/derive";
 import { TEXT_MIN } from "../color/guard";
 import { TRANSPARENCY_ATTRIBUTE, applyTransparency, setUserTransparencyReduced } from "../transparencyPreference";
 import { exportTheme } from "./themeSchema";
@@ -62,9 +62,9 @@ afterEach(() => {
 });
 
 describe("planAppearance: defaults", () => {
-  it("changes nothing a fresh install does not already draw", () => {
+  it("changes only the dark material floor clamp on native material hosts", () => {
     const plan = planAppearance(prefs(), mac);
-    expect(plan.vars).toEqual({});
+    expect(plan.vars).toEqual({ "--gp-material": String(MATERIAL_FLOOR.dark) });
     expect(plan.accentOverride).toBeNull();
     expect(plan.transparencyReduced).toBe(false);
     expect(plan.attributes).toEqual({
@@ -103,10 +103,13 @@ describe("planAppearance: material intensity", () => {
     expect(plan.notes.map((note) => note.id)).toContain("material-floor");
   });
 
-  it("lets the dark theme sit at the shipped alphas with no note", () => {
-    const plan = planAppearance(prefs({ materialIntensity: both(0) }), mac);
-    expect(plan.vars["--gp-material"]).toBeUndefined();
-    expect(plan.notes).toEqual([]);
+  it("clamps the dark theme to its measured floor when requested lower, and sits silently at the floor", () => {
+    const below = planAppearance(prefs({ materialIntensity: both(0) }), mac);
+    expect(Number(below.vars["--gp-material"])).toBeCloseTo(MATERIAL_FLOOR.dark, 5);
+    expect(below.notes.map((note) => note.id)).toContain("material-floor");
+    const atFloor = planAppearance(prefs({ materialIntensity: both(MATERIAL_FLOOR.dark) }), mac);
+    expect(Number(atFloor.vars["--gp-material"])).toBeCloseTo(MATERIAL_FLOOR.dark, 5);
+    expect(atFloor.notes).toEqual([]);
   });
 
   it("passes a higher intensity through unchanged", () => {
@@ -290,6 +293,48 @@ describe("imported theme", () => {
     expect(note?.tone).toBe("warn");
     expect(note?.text).toContain("Mid");
   });
+
+  it("guards custom syntax and ANSI hex overrides via deriveTokens and emits an info note when adjusted", () => {
+    const custom = exportTheme({
+      name: "Dim Overrides",
+      appearance: "dark",
+      colors: { base: "#0b0e17", accent: "#809eff", contrast: 0.5 },
+      syntax: { keyword: "#58427a" },
+      ansi: { blue: "#2d4375" },
+    });
+    if (!custom.ok) throw new Error("fixture theme invalid");
+    const plan = planAppearance(prefs({ customTheme: custom.theme }), mac);
+    expect(plan.notes.some((note) => note.id === "theme-refused")).toBe(false);
+    expect(plan.notes.some((note) => note.id === "theme-colors-adjusted" && note.tone === "info")).toBe(true);
+    // Raw low-contrast hex values are never written to CSS variables.
+    expect(plan.vars["--c-syntax-keyword"]).not.toBe("#58427a");
+    expect(plan.vars["--c-syntax-keyword"]).toMatch(/^rgb\(\d+ \d+ \d+\)$/);
+    expect(plan.vars["--gp-ansi-blue"]).not.toBe("#2d4375");
+    expect(plan.vars["--gp-ansi-blue"]).toMatch(/^rgb\(\d+ \d+ \d+\)$/);
+    for (const key of ANSI_KEYS) {
+      expect(plan.vars[key], key).toMatch(/^rgb\(\d+ \d+ \d+\)$/);
+      expect(MANAGED_VARS).toContain(key);
+    }
+    const bg = plan.vars["--c-bg"].split(" ").map(Number) as [number, number, number];
+    const surface = plan.vars["--c-surface"].split(" ").map(Number) as [number, number, number];
+    const blue = plan.vars["--gp-ansi-blue"].match(/\d+/g)!.map(Number) as [number, number, number];
+    expect(contrastRatio(blue, bg)).toBeGreaterThanOrEqual(TEXT_MIN);
+    expect(contrastRatio(blue, surface)).toBeGreaterThanOrEqual(TEXT_MIN);
+  });
+
+  it("refuses a custom theme with an unfixable ANSI or syntax color and never writes the raw hex", () => {
+    const broken = exportTheme({
+      name: "Unreadable ANSI",
+      appearance: "dark",
+      colors: { base: "#0b0e17", accent: "#809eff", contrast: 0.5 },
+      ansi: { black: "#000000" },
+    });
+    if (!broken.ok) throw new Error("fixture theme invalid");
+    const plan = planAppearance(prefs({ customTheme: broken.theme }), mac);
+    expect(plan.notes.some((note) => note.id === "theme-refused" && note.tone === "warn")).toBe(true);
+    expect(plan.vars["--gp-ansi-black"]).toBeUndefined();
+    expect(plan.vars["--c-bg"]).toBeUndefined();
+  });
 });
 
 describe("writeAppearance", () => {
@@ -300,7 +345,8 @@ describe("writeAppearance", () => {
     expect(root.values.get("--gp-material")).toBe("0.5");
     expect(root.attributes.get("data-density")).toBe("compact");
     writeAppearance(planAppearance(prefs(), mac), root);
-    expect(root.values.size).toBe(0);
+    expect(root.values.get("--gp-material")).toBe(String(MATERIAL_FLOOR.dark));
+    expect(root.values.size).toBe(1);
     expect(root.attributes.has("data-float-blur")).toBe(false);
     expect(root.attributes.get("data-density")).toBe("comfortable");
   });
@@ -412,7 +458,7 @@ describe("installAppearance", () => {
     const stop = installAppearance({ prefs: store, theme, platform, target: root });
     expect(root.attributes.get("data-density")).toBe("comfortable");
     store.set(prefs({ materialIntensity: both(0) }));
-    expect(root.values.has("--gp-material")).toBe(false);
+    expect(Number(root.values.get("--gp-material"))).toBeCloseTo(MATERIAL_FLOOR.dark, 5);
     theme.set("light");
     expect(Number(root.values.get("--gp-material"))).toBeCloseTo(MATERIAL_FLOOR.light, 5);
     expect(get(appearanceNotes).map((note) => note.id)).toContain("material-floor");
@@ -480,7 +526,10 @@ describe("the wallpaper", () => {
   });
 
   it("draws the reader's image only once it is ready, and says so when it is gone", () => {
-    const loading = planAppearance(prefs({ backdrop: "custom" }), { ...mac, customBackdrop: { status: "loading" } });
+    const loading = planAppearance(prefs({ backdrop: "custom", materialIntensity: both(MATERIAL_FLOOR.dark) }), {
+      ...mac,
+      customBackdrop: { status: "loading" },
+    });
     expect(loading.vars["--gp-backdrop"]).toBeUndefined();
     expect(loading.notes).toEqual([]);
     const ready = planAppearance(prefs({ backdrop: "custom" }), {

@@ -1269,7 +1269,7 @@
                         class="{tokenClass(span.type)} {span.match === 'active'
                           ? 'rounded-sm bg-warn text-onWarn'
                           : span.match === 'match'
-                            ? 'rounded-sm bg-warn/30'
+                            ? 'rounded-sm bg-warn/8 ring-1 ring-inset ring-warn/55'
                             : ''}"
                       >
                         {#if showWhitespace}

@@ -30,14 +30,17 @@ import {
   type AccentId,
 } from "../accents";
 import {
+  ANSI_KEYS,
   SHIPPED_BASE_HEX,
   SHIPPED_CONTRAST,
   SYNTAX_KEYS,
   TOKEN_KEYS,
   deriveTokens,
+  type AnsiKey,
   type Appearance,
   type DeriveInputs,
   type GuardReportEntry,
+  type SyntaxKey,
 } from "../color/derive";
 import {
   clampToGamut,
@@ -417,6 +420,24 @@ export const MANAGED_ATTRIBUTES: readonly string[] = [
 
 function themeInputs(theme: GitPulseTheme, accent: string): DeriveInputs {
   const { colors } = theme;
+  let syntax: Partial<Record<SyntaxKey, string>> | undefined;
+  if (theme.syntax) {
+    const mapped: Partial<Record<SyntaxKey, string>> = {};
+    for (const key of THEME_SYNTAX_KEYS) {
+      const hex = theme.syntax[key];
+      if (hex !== undefined) mapped[`--c-syntax-${key}`] = hex;
+    }
+    if (Object.keys(mapped).length > 0) syntax = mapped;
+  }
+  let ansi: Partial<Record<AnsiKey, string>> | undefined;
+  if (theme.ansi) {
+    const mapped: Partial<Record<AnsiKey, string>> = {};
+    for (const key of ANSI_COLOR_KEYS) {
+      const hex = theme.ansi[key];
+      if (hex !== undefined) mapped[ansiVarName(key) as AnsiKey] = hex;
+    }
+    if (Object.keys(mapped).length > 0) ansi = mapped;
+  }
   return {
     base: colors.base,
     accent,
@@ -427,6 +448,8 @@ function themeInputs(theme: GitPulseTheme, accent: string): DeriveInputs {
     ...(colors.info === undefined ? {} : { info: colors.info }),
     ...(colors.text === undefined ? {} : { text: colors.text }),
     ...(colors.textMuted === undefined ? {} : { textMuted: colors.textMuted }),
+    ...(syntax === undefined ? {} : { syntax }),
+    ...(ansi === undefined ? {} : { ansi }),
   };
 }
 
@@ -474,35 +497,42 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
         : null;
   let themeApplied = false;
   let appliedTokens: Readonly<Record<(typeof TOKEN_KEYS)[number], string>> | null = null;
+  let appliedSyntax: Readonly<Record<SyntaxKey, string>> | null = null;
   if (themeActive && customTheme !== null) {
-    const result = deriveTokens(themeInputs(customTheme, requestedAccent ?? customTheme.colors.accent), theme);
+    const inputs = themeInputs(customTheme, requestedAccent ?? customTheme.colors.accent);
+    const result = deriveTokens(inputs, theme);
     if (result.ok) {
       themeApplied = true;
       appliedTokens = result.tokens;
+      appliedSyntax = result.syntax;
       for (const key of TOKEN_KEYS) {
         if (key === "--c-accent") accentOverride = result.tokens[key];
         else vars[key] = result.tokens[key];
       }
-      // The code colours follow the palette: guarded against its own code background.
+      // Syntax and ANSI colours follow the palette: every custom override was
+      // guarded inside deriveTokens, so no raw failing hex reaches CSS.
       for (const key of SYNTAX_KEYS) vars[key] = result.syntax[key];
-      if (customTheme.syntax) {
-        for (const key of THEME_SYNTAX_KEYS) {
-          const hex = customTheme.syntax[key];
-          if (hex) vars[`--c-syntax-${key}`] = hex;
-        }
-      }
-      if (customTheme.ansi) {
-        for (const key of ANSI_COLOR_KEYS) {
-          const hex = customTheme.ansi[key];
-          if (hex) vars[ansiVarName(key)] = hex;
-        }
-      }
+      for (const key of ANSI_KEYS) vars[key] = result.ansi[key];
       const entry = accentEntry(result.report);
       if (entry?.adjusted) {
         notes.push({
           id: "accent-adjusted",
           tone: "info",
           text: `The accent was adjusted to ${entry.ratio.toFixed(1)}:1 so it stays readable on this theme.`,
+        });
+      }
+      const customOverriddenKeys = new Set<string>([
+        ...Object.keys(inputs.syntax ?? {}),
+        ...Object.keys(inputs.ansi ?? {}),
+      ]);
+      const adjustedCustom = result.report.filter(
+        (item) => item.adjusted && customOverriddenKeys.has(item.key),
+      );
+      if (adjustedCustom.length > 0) {
+        notes.push({
+          id: "theme-colors-adjusted",
+          tone: "info",
+          text: `${adjustedCustom.length} custom theme ${adjustedCustom.length === 1 ? "color was" : "colors were"} adjusted to stay at 4.5:1 or higher.`,
         });
       }
     } else {
@@ -573,10 +603,15 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
       ? MATERIAL_FLOOR[theme]
       : measureFloor(
           theme,
-          derivedPalette(theme, appliedTokens, {
-            blobs: hues.map((hue) => rotateHue(hue as Rgb, prefs.fieldHue)),
-            gain: shipped.gain * share,
-          }),
+          derivedPalette(
+            theme,
+            appliedTokens,
+            {
+              blobs: hues.map((hue) => rotateHue(hue as Rgb, prefs.fieldHue)),
+              gain: shipped.gain * share,
+            },
+            appliedSyntax ?? undefined,
+          ),
         ).floor;
 
   // Material, float blur, background field: the `html.macos` tokens.

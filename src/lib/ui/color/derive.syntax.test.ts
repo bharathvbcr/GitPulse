@@ -3,11 +3,12 @@ import { describe, expect, it } from "vitest";
 import { ACCENTS } from "../accents";
 import { TEXT_MIN } from "./guard";
 import {
-  CODE_TINT_ALPHA,
+  ANSI_KEYS,
   SHIPPED_BASE_HEX,
   SHIPPED_CONTRAST,
   SHIPPED_SYNTAX,
   SYNTAX_KEYS,
+  buildCodeBackgrounds,
   deriveTokens,
   type Appearance,
   type DeriveInputs,
@@ -28,20 +29,15 @@ function rgbFunction(text: string): Rgb {
   return [Number(match[1]), Number(match[2]), Number(match[3])];
 }
 
-function mix(fill: Rgb, surface: Rgb): Rgb {
-  const at = (i: 0 | 1 | 2) => fill[i] * CODE_TINT_ALPHA + surface[i] * (1 - CODE_TINT_ALPHA);
-  return [at(0), at(1), at(2)];
-}
-
 /** Every paint code is read over, built from a derived palette's own tokens. */
 function codeBackgrounds(tokens: Record<string, string>): Rgb[] {
   const surfaces = ["--c-bg", "--c-surface", "--c-surface-hover"].map((key) => triplet(tokens[key]));
-  return [
-    ...surfaces,
-    ...surfaces.flatMap((surface) =>
-      ["--c-ok", "--c-danger", "--c-accent"].map((key) => mix(triplet(tokens[key]), surface)),
-    ),
-  ];
+  return buildCodeBackgrounds(surfaces, {
+    ok: triplet(tokens["--c-ok"]),
+    danger: triplet(tokens["--c-danger"]),
+    warn: triplet(tokens["--c-warn"]),
+    accent: triplet(tokens["--c-accent"]),
+  });
 }
 
 function themeBlock(appearance: Appearance): string {
@@ -141,6 +137,85 @@ describe("syntax colours under a custom palette", () => {
           expect(contrastRatio(rgbFunction(result.syntax[key]), bg), `${preset.id} ${key}`).toBeGreaterThanOrEqual(TEXT_MIN);
         }
       }
+    }
+  });
+});
+
+describe("custom syntax and ANSI overrides in deriveTokens", () => {
+  it.each(["dark", "light"] as const)("guards all 16 default ANSI tokens against --c-bg and --c-surface (%s)", (appearance) => {
+    const result = deriveTokens(
+      {
+        base: SHIPPED_BASE_HEX[appearance],
+        accent: formatHex(ACCENTS[0].rgb[appearance]),
+        contrast: SHIPPED_CONTRAST,
+      },
+      appearance,
+    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(Object.keys(result.ansi).sort()).toEqual([...ANSI_KEYS].sort());
+    const grounds = [triplet(result.tokens["--c-bg"]), triplet(result.tokens["--c-surface"])];
+    for (const key of ANSI_KEYS) {
+      const color = rgbFunction(result.ansi[key]);
+      for (const ground of grounds) {
+        expect(contrastRatio(color, ground), `${key} (${appearance})`).toBeGreaterThanOrEqual(TEXT_MIN);
+      }
+    }
+  });
+
+  it("nudges low-contrast custom syntax and ANSI hex overrides to 4.5:1 and reports them adjusted", () => {
+    const result = deriveTokens(
+      {
+        base: SHIPPED_BASE_HEX.dark,
+        accent: "#809eff",
+        contrast: SHIPPED_CONTRAST,
+        syntax: { "--c-syntax-keyword": "#58427a" },
+        ansi: { "--gp-ansi-blue": "#2d4375" },
+      },
+      "dark",
+    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const kwReport = result.report.find((entry) => entry.key === "--c-syntax-keyword");
+    const ansiReport = result.report.find((entry) => entry.key === "--gp-ansi-blue");
+    expect(kwReport?.adjusted).toBe(true);
+    expect(ansiReport?.adjusted).toBe(true);
+    const backgrounds = codeBackgrounds(result.tokens);
+    for (const bg of backgrounds) {
+      expect(contrastRatio(rgbFunction(result.syntax["--c-syntax-keyword"]), bg)).toBeGreaterThanOrEqual(TEXT_MIN);
+    }
+    for (const ground of [triplet(result.tokens["--c-bg"]), triplet(result.tokens["--c-surface"])]) {
+      expect(contrastRatio(rgbFunction(result.ansi["--gp-ansi-blue"]), ground)).toBeGreaterThanOrEqual(TEXT_MIN);
+    }
+  });
+
+  it("refuses unfixable or malformed syntax and ANSI overrides", () => {
+    const refused = deriveTokens(
+      {
+        base: SHIPPED_BASE_HEX.dark,
+        accent: "#809eff",
+        contrast: SHIPPED_CONTRAST,
+        ansi: { "--gp-ansi-black": "#000000" },
+      },
+      "dark",
+    );
+    expect(refused.ok).toBe(false);
+    if (!refused.ok) {
+      expect(refused.failures.some((f) => f.key === "--gp-ansi-black")).toBe(true);
+    }
+
+    const malformed = deriveTokens(
+      {
+        base: SHIPPED_BASE_HEX.dark,
+        accent: "#809eff",
+        contrast: SHIPPED_CONTRAST,
+        syntax: { "--c-syntax-string": "not-a-hex" },
+      },
+      "dark",
+    );
+    expect(malformed.ok).toBe(false);
+    if (!malformed.ok) {
+      expect(malformed.failures.some((f) => f.key === "--c-syntax-string")).toBe(true);
     }
   });
 });

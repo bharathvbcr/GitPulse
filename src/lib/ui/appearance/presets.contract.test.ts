@@ -4,7 +4,7 @@ import { TEXT_MIN } from "../color/guard";
 import { contrastRatio } from "../color/oklch";
 import { APPEARANCE_DEFAULTS, planAppearance, type AppearancePrefs } from "./apply";
 import { isBackdropId } from "./backdrops";
-import { derivedPalette, measureFloor, shippedPalette, worstContrast } from "./materialModel";
+import { derivedPalette, measureFloor, paletteForegrounds, shippedPalette, worstContrast } from "./materialModel";
 import { THEME_PRESETS, presetById, presetPatch, sameTheme, themeSelectionPatch } from "./presets";
 import { validateTheme } from "./themeSchema";
 import { parseHex } from "../color/oklch";
@@ -108,12 +108,17 @@ describe.each(THEME_PRESETS.map((preset) => [preset.id, preset] as const))("pres
     );
     if (!result.ok) throw new Error("derive refused");
     const field = preset.theme.field!;
-    const palette = derivedPalette(preset.theme.appearance, result.tokens, {
-      blobs: field.hues.map((hex) => parseHex(hex)!),
-      gain: (preset.theme.appearance === "dark" ? 1 : 0.5) * field.gain,
-    });
+    const palette = derivedPalette(
+      preset.theme.appearance,
+      result.tokens,
+      {
+        blobs: field.hues.map((hex) => parseHex(hex)!),
+        gain: (preset.theme.appearance === "dark" ? 1 : 0.5) * field.gain,
+      },
+      result.syntax,
+    );
     const intensity = Math.max(preset.material, plan.materialFloor);
-    for (const ink of [palette.text, palette.textMuted]) {
+    for (const ink of paletteForegrounds(palette)) {
       expect(worstContrast(preset.theme.appearance, intensity, ink, palette).ratio).toBeGreaterThanOrEqual(TEXT_MIN);
     }
     expect(measureFloor(preset.theme.appearance, palette).floor).toBe(plan.materialFloor);
@@ -154,13 +159,19 @@ describe("a wallpaper is any picture under the veil", () => {
         entry.appearance,
       );
       if (!result.ok) throw new Error("derive refused");
-      palette = derivedPalette(entry.appearance, result.tokens, {
-        blobs: preset.theme.field!.hues.map((hex) => parseHex(hex)!),
-        gain: (entry.appearance === "dark" ? 1 : 0.5) * preset.theme.field!.gain,
-      });
+      palette = derivedPalette(
+        entry.appearance,
+        result.tokens,
+        {
+          blobs: preset.theme.field!.hues.map((hex) => parseHex(hex)!),
+          gain: (entry.appearance === "dark" ? 1 : 0.5) * preset.theme.field!.gain,
+        },
+        result.syntax,
+      );
       expect(triplet("--c-bg")).toEqual(palette.shell.map(Math.round));
     }
     const p = palette ?? shippedPalette(entry.appearance);
+    const foregrounds = paletteForegrounds(p);
     const { stack } = p;
     const thick = (a: number) => a + (1 - a) * t;
     const mix = (c: readonly number[], a: number, under: readonly number[]) => c.map((v, i) => v * a + under[i] * (1 - a));
@@ -174,7 +185,7 @@ describe("a wallpaper is any picture under the veil", () => {
         const inset = mix(stack.fillBg.color, thick(stack.fillBg.alpha), plate);
         const hover = mix(stack.hover.color, thick(stack.hover.alpha), panel);
         for (const ground of [panel, inset, hover]) {
-          for (const ink of [p.text, p.textMuted]) {
+          for (const ink of foregrounds) {
             worst = Math.min(worst, contrastRatio(ink, ground as [number, number, number]));
           }
         }

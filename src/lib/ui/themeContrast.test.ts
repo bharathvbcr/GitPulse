@@ -3,7 +3,15 @@ import { describe, expect, it } from "vitest";
 import { tokenClass } from "../files/syntaxHighlight";
 import { ACCENTS } from "./accents";
 import { TEXT_MIN } from "./color/guard";
-import { SHIPPED_BASE_HEX, SHIPPED_CONTRAST, deriveTokens, type TokenKey } from "./color/derive";
+import {
+  ANSI_KEYS,
+  CODE_TINT_BUDGET,
+  SHIPPED_BASE_HEX,
+  SHIPPED_CONTRAST,
+  buildCodeBackgrounds,
+  deriveTokens,
+  type TokenKey,
+} from "./color/derive";
 import { contrastRatio, formatHex, inSrgbGamut, oklchToRgb, type Rgb } from "./color/oklch";
 
 const css = readFileSync(new URL("../../app.css", import.meta.url), "utf8");
@@ -160,17 +168,16 @@ describe("foundation color roles meet the contrast guard in both themes", () => 
     });
 
     describe("syntax roles", () => {
-      // The code background (viewer pane, panels it can sit in) plus the paints
-      // that land under code: the added and removed row tints the diff viewer
-      // uses (bg-ok/15, bg-danger/15) and the selected-line accent tint.
-      const codeBackgrounds: Rgb[] = [
-        ...surfaces,
-        ...surfaces.flatMap((surface) => [
-          over(triplet(theme, "c-ok"), surface, 0.15),
-          over(triplet(theme, "c-danger"), surface, 0.15),
-          over(triplet(theme, "c-accent"), surface, 0.15),
-        ]),
-      ];
+      // The code background (viewer pane, panels it can sit in) plus every tint
+      // layer the diff and code viewers paint under syntax-coloured tokens:
+      // diff rows, hovered diff rows, stacked word-diff highlights, non-active
+      // search matches (alone and over diff/hovered rows), and selected lines.
+      const codeBackgrounds: Rgb[] = buildCodeBackgrounds(surfaces, {
+        ok: triplet(theme, "c-ok"),
+        danger: triplet(theme, "c-danger"),
+        warn: triplet(theme, "c-warn"),
+        accent: triplet(theme, "c-accent"),
+      });
 
       function syntaxColour(name: string): Rgb {
         const match = blocks[theme].match(
@@ -197,11 +204,43 @@ describe("foundation color roles meet the contrast guard in both themes", () => 
         }
       });
 
-      it.each(names)("keeps %s at 4.5:1 on the code background, the diff row tints and a selected line", (name) => {
-        const colour = syntaxColour(name);
-        for (const bg of codeBackgrounds) {
-          expect(contrastRatio(colour, bg), `${name} on rgb(${bg.map(Math.round).join(" ")})`).toBeGreaterThanOrEqual(TEXT_MIN);
-        }
+      it.each(names)(
+        "keeps %s at 4.5:1 on code surfaces, diff rows, hover rows, stacked word-diffs, search matches, and selected lines",
+        (name) => {
+          const colour = syntaxColour(name);
+          for (const bg of codeBackgrounds) {
+            expect(contrastRatio(colour, bg), `${name} on rgb(${bg.map(Math.round).join(" ")})`).toBeGreaterThanOrEqual(TEXT_MIN);
+          }
+        },
+      );
+
+      it("pins DiffViewer and CodeViewer tint classes to CODE_TINT_BUDGET so they cannot drift past 4.5:1", () => {
+        const diffViewer = readFileSync(new URL("../components/DiffViewer.svelte", import.meta.url), "utf8");
+        const codeViewer = readFileSync(new URL("../components/files/CodeViewer.svelte", import.meta.url), "utf8");
+        const pct = (alpha: number) => Math.round(alpha * 100);
+        const rowPct = pct(CODE_TINT_BUDGET.diffRow);
+        const hoverPct = pct(CODE_TINT_BUDGET.diffRowHover);
+        const wordPct = pct(CODE_TINT_BUDGET.wordDiff);
+        const searchPct = pct(CODE_TINT_BUDGET.searchMatch);
+
+        // DiffViewer row rest, hover, word-diff, and non-active search match classes.
+        expect(diffViewer).toContain(`"bg-ok/${rowPct}"`);
+        expect(diffViewer).toContain(`"bg-danger/${rowPct}"`);
+        expect(diffViewer).toContain(`hover:bg-ok/${hoverPct}`);
+        expect(diffViewer).toContain(`hover:bg-danger/${hoverPct}`);
+        expect(diffViewer).toContain(`bg-ok/${wordPct} ring-1 ring-inset ring-ok/50 font-semibold`);
+        expect(diffViewer).toContain(`bg-danger/${wordPct} ring-1 ring-inset ring-danger/50 font-semibold`);
+        expect(diffViewer).toContain(`bg-warn/${searchPct} ring-1 ring-inset ring-warn/55`);
+        // Legacy over-budget classes must not return.
+        expect(diffViewer).not.toContain("bg-ok/35");
+        expect(diffViewer).not.toContain("bg-danger/35");
+        expect(diffViewer).not.toContain("hover:bg-ok/25");
+        expect(diffViewer).not.toContain("hover:bg-danger/25");
+        expect(diffViewer).not.toContain("bg-warn/30");
+
+        // CodeViewer non-active search match class.
+        expect(codeViewer).toContain(`bg-warn/${searchPct} ring-1 ring-inset ring-warn/55`);
+        expect(codeViewer).not.toContain("bg-warn/30");
       });
 
       it("resolves every colour class tokenClass returns to a defined role", () => {
@@ -214,6 +253,43 @@ describe("foundation color roles meet the contrast guard in both themes", () => 
           const role = colour?.match(/^text-syntax-([a-z]+)$/)?.[1];
           if (role) expect(names, `${type} -> ${colour}`).toContain(role);
           else expect(colour, type).toMatch(/^text-(faint|textPrimary\/90)$/);
+        }
+      });
+    });
+
+    describe("terminal ANSI 16 roles", () => {
+      const terminalSurfaces = ["c-bg", "c-surface"].map((name) => triplet(theme, name));
+
+      function resolveCssColor(varName: string): Rgb {
+        const match = blocks[theme].match(new RegExp(`${varName}:\\s*([^;]+);`));
+        if (!match) throw new Error(`missing ${varName} in the ${theme} theme`);
+        const raw = match[1].trim();
+        const rgbVar = raw.match(/^rgb\(var\(--([a-z-]+)\)\)$/);
+        if (rgbVar) return triplet(theme, rgbVar[1]);
+        const plainVar = raw.match(/^var\(--c-syntax-([a-z]+)\)$/);
+        if (plainVar) {
+          const syn = blocks[theme].match(
+            new RegExp(`--c-syntax-${plainVar[1]}:\\s*oklch\\(([\\d.]+)\\s+([\\d.]+)\\s+([\\d.]+)\\)`),
+          );
+          if (!syn) throw new Error(`missing --c-syntax-${plainVar[1]} in ${theme}`);
+          return oklchToRgb({ l: Number(syn[1]), c: Number(syn[2]), h: Number(syn[3]) });
+        }
+        const rgbLit = raw.match(/^rgb\((\d+)\s+(\d+)\s+(\d+)\)$/);
+        if (rgbLit) return [Number(rgbLit[1]), Number(rgbLit[2]), Number(rgbLit[3])];
+        throw new Error(`unrecognised ANSI declaration for ${varName}: ${raw}`);
+      }
+
+      it("does not map --gp-ansi-black to --c-surface", () => {
+        expect(blocks[theme]).not.toMatch(/--gp-ansi-black:\s*rgb\(var\(--c-surface\)\)/);
+      });
+
+      it.each(ANSI_KEYS)("keeps %s at 4.5:1 against terminal grounds (--c-bg and --c-surface)", (ansiVar) => {
+        const colour = resolveCssColor(ansiVar);
+        for (const surface of terminalSurfaces) {
+          expect(
+            contrastRatio(colour, surface),
+            `${ansiVar} (${theme}) on rgb(${surface.join(" ")})`,
+          ).toBeGreaterThanOrEqual(TEXT_MIN);
         }
       });
     });

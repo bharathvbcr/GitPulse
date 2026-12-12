@@ -66,12 +66,16 @@ describe("the measured floor", () => {
     expect(new Set(all.map((ground) => ground.blob)).size).toBe(5);
   });
 
-  it("holds the dark theme at the shipped alphas over both desktops (the documented 4.9:1)", () => {
-    const worst = worstContrast("dark", 0, inks("dark").textMuted);
-    expect(worst.ratio).toBeGreaterThanOrEqual(TEXT_MIN);
-    expect(worst.ratio).toBeCloseTo(4.93, 1);
-    expect(worst.ground.desktop).toBe("white");
-    expect(measureFloor("dark").floor).toBe(0);
+  it("clamps the dark theme above shipped alphas so --c-text-faint holds 4.5:1 over a white desktop", () => {
+    const worstMuted = worstContrast("dark", 0, inks("dark").textMuted);
+    expect(worstMuted.ratio).toBeGreaterThanOrEqual(TEXT_MIN);
+    expect(worstMuted.ratio).toBeCloseTo(4.93, 1);
+    expect(worstMuted.ground.desktop).toBe("white");
+    const dark = measureFloor("dark");
+    expect(dark.atShipped.textFaint.ratio).toBeLessThan(TEXT_MIN);
+    expect(dark.atShipped.textFaint.ground.desktop).toBe("white");
+    expect(dark.floor).toBeCloseTo(0.2, 5);
+    expect(dark.atFloor.worstOverall.ratio).toBeGreaterThanOrEqual(TEXT_MIN);
   });
 
   it("finds the light theme under AA at the shipped alphas over a black desktop", () => {
@@ -106,8 +110,11 @@ describe("the measured floor", () => {
   });
 
   it("is what the applier clamps to", () => {
-    expect(MATERIAL_FLOOR).toEqual({ dark: 0, light: measureFloor("light").floor });
-    expect(materialIntensityFloor()).toBe(MATERIAL_FLOOR.light);
+    expect(MATERIAL_FLOOR).toEqual({
+      dark: measureFloor("dark").floor,
+      light: measureFloor("light").floor,
+    });
+    expect(materialIntensityFloor()).toBe(Math.max(MATERIAL_FLOOR.dark, MATERIAL_FLOOR.light));
   });
 });
 
@@ -124,7 +131,7 @@ describe("a derived palette", () => {
       );
       if (!derived.ok) throw new Error("shipped palette refused");
       const stack = SHIPPED_STACK[appearance];
-      const palette = derivedPalette(appearance, derived.tokens, { blobs: stack.blobs, gain: stack.gain });
+      const palette = derivedPalette(appearance, derived.tokens, { blobs: stack.blobs, gain: stack.gain }, derived.syntax);
       expect(measureFloor(appearance, palette).floor).toBe(measureFloor(appearance).floor);
       expect(worstContrast(appearance, 0, palette.textMuted, palette).ratio).toBeCloseTo(
         worstContrast(appearance, 0, inks(appearance).textMuted).ratio,
@@ -136,14 +143,21 @@ describe("a derived palette", () => {
   it("measures a palette with weaker muted text to a higher floor than the shipped one", async () => {
     const { derivedPalette } = await import("./materialModel");
     const stack = SHIPPED_STACK.dark;
-    // The shipped dark ladder with its muted ink pulled toward the ground: a
-    // theme like that cannot be held to the shipped 0 floor.
+    // The shipped dark ladder with its muted and faint inks pulled toward the ground:
+    // a theme like that cannot be held to the shipped dark floor.
     const tokens = {
       "--c-bg": "11 14 23",
       "--c-surface": "20 26 41",
       "--c-surface-hover": "31 39 58",
       "--c-text": "233 237 248",
-      "--c-text-muted": "128 140 168",
+      "--c-text-muted": "115 126 152",
+      "--c-text-faint": "115 126 152",
+      "--c-accent": "128 158 255",
+      "--c-ok": "103 210 131",
+      "--c-warn": "239 168 49",
+      "--c-danger": "255 148 149",
+      "--c-info": "100 193 255",
+      "--c-unknown": "158 158 158",
     };
     const palette = derivedPalette("dark", tokens, { blobs: stack.blobs, gain: stack.gain });
     expect(measureFloor("dark", palette).floor).toBeGreaterThan(measureFloor("dark").floor);

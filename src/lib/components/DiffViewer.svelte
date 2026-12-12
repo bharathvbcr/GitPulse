@@ -3262,12 +3262,12 @@
     >{#each rowSpans(line, index) as span}<!-- Justified: Cmd/Ctrl+click navigates to symbol definition without adding thousands of tab stops. --><!-- svelte-ignore a11y_no_static_element_interactions --><!-- svelte-ignore a11y_click_events_have_key_events --><span
         class="{syntaxActive ? tokenClass(span.token) : ''} {span.changed
           ? line.type === 'del'
-            ? 'rounded-sm bg-danger/35 font-semibold'
-            : 'rounded-sm bg-ok/35 font-semibold'
+            ? 'rounded-sm bg-danger/8 ring-1 ring-inset ring-danger/50 font-semibold'
+            : 'rounded-sm bg-ok/8 ring-1 ring-inset ring-ok/50 font-semibold'
           : ''} {span.match
           ? activeMatch?.lineIndex === index
             ? 'rounded-sm bg-warn text-onWarn'
-            : 'rounded-sm bg-warn/30'
+            : 'rounded-sm bg-warn/8 ring-1 ring-inset ring-warn/55'
           : ''} {span.token === 'variable' || span.token === 'property' || span.token === 'type' || span.token === 'function' ? 'hover:underline decoration-accent/50' : ''}"
         onclick={(e) => handleDiffTokenClick(e, line, span.text)}>{span.text}</span
       >{/each}</span
@@ -3300,9 +3300,9 @@
   {@const selected = selectedLines.has(index)}
   {@const tint =
     line.type === "add"
-      ? "bg-ok/15"
+      ? "bg-ok/8"
       : line.type === "del"
-        ? "bg-danger/15"
+        ? "bg-danger/8"
         : line.type === "hdr" || line.type === "meta"
           ? "bg-surfaceHover/70"
           : line.type === "binary"
@@ -3311,7 +3311,7 @@
   <div
     class="group/diffrow flex w-full {wrapping ? 'items-start' : 'items-center'} {tint} {selected
       ? 'ring-1 ring-inset ring-accent/60'
-      : ''} {line.type === 'add' ? 'hover:bg-ok/25' : line.type === 'del' ? 'hover:bg-danger/25' : 'hover:bg-surfaceHover/40'}"
+      : ''} {line.type === 'add' ? 'hover:bg-ok/10' : line.type === 'del' ? 'hover:bg-danger/10' : 'hover:bg-surfaceHover/40'}"
     style={wrapping ? `min-height: ${ROW_HEIGHT}px` : `height: ${ROW_HEIGHT}px`}
     role="presentation"
     onpointerdown={(e) => onLinePointerDown(index, e)}
@@ -3484,9 +3484,9 @@
     !line
       ? "bg-surfaceHover/25"
       : line.type === "add"
-        ? "bg-ok/15"
+        ? "bg-ok/8"
         : line.type === "del"
-          ? "bg-danger/15"
+          ? "bg-danger/8"
           : ""}
   <div
     class="group/diffrow flex min-w-0 flex-1 {wrapping ? 'items-start' : 'items-center'} {tint} {selected

@@ -1138,7 +1138,7 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     --c-syntax-punctuation: oklch(0.76 0.03 265);
 
     /* Terminal ANSI defaults (overridden by `.waylode-theme.json` / mod themes). */
-    --gp-ansi-black: rgb(var(--c-surface));
+    --gp-ansi-black: rgb(var(--c-text-faint));
     --gp-ansi-red: rgb(var(--c-danger));
     --gp-ansi-green: rgb(var(--c-ok));
     --gp-ansi-yellow: rgb(var(--c-warn));
@@ -1227,7 +1227,7 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     --c-syntax-punctuation: oklch(0.45 0.03 265);
 
     /* Terminal ANSI defaults (overridden by `.waylode-theme.json` / mod themes). */
-    --gp-ansi-black: rgb(var(--c-surface));
+    --gp-ansi-black: rgb(var(--c-text-faint));
     --gp-ansi-red: rgb(var(--c-danger));
     --gp-ansi-green: rgb(var(--c-ok));
     --gp-ansi-yellow: rgb(var(--c-warn));
