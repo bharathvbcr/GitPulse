@@ -487,10 +487,18 @@ struct ActiveSession {
     pending: PendingMap,
     alive: Arc<AtomicBool>,
     close_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    stderr_tail: Option<Arc<Mutex<String>>>,
+    close_error: Mutex<Option<TunnelError>>,
 }
 
 impl ActiveSession {
     fn close(&self, error: TunnelError) {
+        {
+            let mut slot = lock(&self.close_error);
+            if slot.is_none() {
+                *slot = Some(error.clone());
+            }
+        }
         self.alive.store(false, Ordering::Release);
         if let Some(hook) = lock(&self.close_hook).take() {
             hook();
@@ -499,6 +507,17 @@ impl ActiveSession {
         for (_, tx) in waiters {
             let _ = tx.send(Err(error.clone()));
         }
+    }
+
+    fn disconnect_error(&self, fallback: TunnelError) -> TunnelError {
+        if let Some(err) = lock(&self.close_error).clone() {
+            return err;
+        }
+        let tail = read_stderr_tail_bounded(&self.stderr_tail);
+        if !tail.is_empty() {
+            return classify_ssh_disconnect(&tail);
+        }
+        fallback
     }
 }
 
@@ -712,6 +731,8 @@ impl RemoteWorkspaceClient {
             pending: Arc::clone(&pending),
             alive: Arc::clone(&alive),
             close_hook: Mutex::new(stream.close_hook),
+            stderr_tail: stream.stderr_tail.clone(),
+            close_error: Mutex::new(None),
         });
 
         let reader_session = Arc::clone(&session);
@@ -1046,10 +1067,10 @@ impl RemoteWorkspaceClient {
         timeout: Duration,
     ) -> Result<Value, TunnelError> {
         if !session.alive.load(Ordering::Acquire) {
-            return Err(TunnelError::Transport {
+            return Err(session.disconnect_error(TunnelError::Transport {
                 message: "session is disconnected".to_string(),
                 transient: true,
-            });
+            }));
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::sync_channel(1);
@@ -1079,14 +1100,28 @@ impl RemoteWorkspaceClient {
         };
         if let Err(err) = write_res {
             lock(&session.pending).remove(&id);
-            let transport_err = TunnelError::Transport {
+            let transport_err = session.disconnect_error(TunnelError::Transport {
                 message: format!("write failed: {err}"),
                 transient: true,
-            };
+            });
             let was_alive = session.alive.load(Ordering::Acquire);
             session.close(transport_err.clone());
             if was_alive {
-                self.record_disconnect(DisconnectCause::NetworkDrop);
+                let now = self.now_ms();
+                let cause = disconnect_cause_for_error(&transport_err);
+                let snap = {
+                    let mut reg = lock(&self.supervisor_registry);
+                    let sup = reg.ensure_machine(&self.machine_id, self.posture, now);
+                    if sup.state() == MachineConnectionState::Connected {
+                        sup.on_disconnect(cause, now);
+                        Some(sup.snapshot(now))
+                    } else {
+                        None
+                    }
+                };
+                if let Some(snap) = snap {
+                    self.notify_snapshot(snap);
+                }
             }
             return Err(transport_err);
         }
@@ -1103,10 +1138,10 @@ impl RemoteWorkspaceClient {
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 lock(&session.pending).remove(&id);
-                Err(TunnelError::Transport {
+                Err(session.disconnect_error(TunnelError::Transport {
                     message: "tunnel reader disconnected".to_string(),
                     transient: true,
-                })
+                }))
             }
         }
     }
