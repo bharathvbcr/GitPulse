@@ -2725,7 +2725,7 @@
   {@const canMoveUp = !busy && !reorderLocked && cardIndex > 0}
   {@const canMoveDown = !busy && !reorderLocked && cardIndex !== -1 && cardIndex < columnItems.length - 1}
   <div
-    class="card-shell bg-surface"
+    class="card-shell"
     class:dragging={drag?.card.id === card.id}
     class:selected={selected.has(card.id)}
     class:open={openCardIds.has(card.id)}
@@ -2733,7 +2733,7 @@
   >
     <button
       type="button"
-      class="card"
+      class="card bg-surface"
       class:dragging={drag?.card.id === card.id}
       class:selected={selected.has(card.id)}
       class:open={openCardIds.has(card.id)}
@@ -2772,7 +2772,7 @@
       {#if face.labels.length && cardFields.has("labels")}<div class="labels">{#each face.labels as label}<span class="gp-chip" data-kind="label" data-tone="neutral">{label}</span>{/each}{#if chrome.extraLabels}<span class="gp-chip" data-kind="label" data-tone="neutral">+{chrome.extraLabels}</span>{/if}</div>{/if}
       {@render matchHint(card)}
     </button>
-    <div class="card-reorder" role="group" aria-label={`Reorder ${face.title}`}>
+    <div class="card-reorder bg-surface" role="group" aria-label={`Reorder ${face.title}`}>
       <button
         type="button"
         tabindex="-1"
@@ -3823,11 +3823,11 @@
   .column-title{display:flex;align-items:center;justify-content:space-between;font-weight:600;font-size:var(--text-xs);padding:8px 10px}
   .column-meta{display:flex;align-items:center;gap:4px;color:rgb(var(--c-text-muted));font-weight:400}
   .cards{padding:6px;overflow:auto;flex:1;min-height:80px}
-  .card-shell{display:flex;align-items:flex-start;border:1px solid rgb(var(--c-border) / 0.65);border-radius:var(--gp-r-md);margin-bottom:6px}
+  .card-shell{display:flex;align-items:stretch;border:1px solid rgb(var(--c-border) / 0.65);border-radius:var(--gp-r-md);margin-bottom:6px}
   .card-shell.dragging{opacity:.35;cursor:grabbing}
   .card-shell.selected,.card-shell.open{border-color:rgb(var(--c-accent));box-shadow:inset 0 0 0 1px rgb(var(--c-accent) / 0.35)}
   .card-shell .card{flex:1;min-width:0;border:none;margin-bottom:0;border-radius:var(--gp-r-md) 0 0 var(--gp-r-md)}
-  .card-reorder{display:flex;flex-direction:column;gap:2px;padding:4px 4px 4px 0;flex-shrink:0}
+  .card-reorder{display:flex;flex-direction:column;gap:2px;padding:4px 4px 4px 0;flex-shrink:0;border-radius:0 var(--gp-r-md) var(--gp-r-md) 0}
   .card{border:1px solid rgb(var(--c-border) / 0.65);border-radius:var(--gp-r-md)}
   .card,.row{width:100%;display:block;text-align:left;padding:8px 9px;margin-bottom:6px;cursor:grab;touch-action:none;user-select:none}
   .row{cursor:pointer;display:grid;grid-template-columns:7rem minmax(0,1fr) auto auto auto;gap:8px;align-items:center}

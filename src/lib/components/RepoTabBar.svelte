@@ -2232,32 +2232,8 @@
         }}
       />
       <span class="gp-menu-sep" aria-hidden="true"></span>
-      <button
-        role="menuitem"
-        class="gp-menu-item {canMoveLeft ? '' : 'opacity-40 pointer-events-none'}"
-        aria-disabled={!canMoveLeft}
-        onclick={() => {
-          if (!canMoveLeft) return;
-          moveFocusedTabBy(tab.id, -1);
-          closeMenu();
-        }}
-      >
-        <ChevronLeft size={12} class="shrink-0 text-textMuted" />
-        <span>Move left</span>
-      </button>
-      <button
-        role="menuitem"
-        class="gp-menu-item {canMoveRight ? '' : 'opacity-40 pointer-events-none'}"
-        aria-disabled={!canMoveRight}
-        onclick={() => {
-          if (!canMoveRight) return;
-          moveFocusedTabBy(tab.id, 1);
-          closeMenu();
-        }}
-      >
-        <ChevronRight size={12} class="shrink-0 text-textMuted" />
-        <span>Move right</span>
-      </button>
+      <!-- One step left or right is the inline tab steppers, Ctrl+Shift+←/→,
+           the palette, or a drag; only the jumps to either end live here. -->
       <button
         role="menuitem"
         class="gp-menu-item {canMoveLeft ? '' : 'opacity-40 pointer-events-none'}"
