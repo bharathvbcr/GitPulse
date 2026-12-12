@@ -840,6 +840,7 @@
     track(() => window.removeEventListener("gitpulse:palette", openDeferredPalette));
 
     const openSettings = () => {
+      if (isHostOpsOpen) isHostOpsOpen = false;
       isSettingsModalOpen = true;
     };
     window.addEventListener("gitpulse:settings", openSettings);
@@ -848,6 +849,7 @@
     const openSettingsWithSection = (event: Event) => {
       const section = (event as CustomEvent<{ section?: unknown }>).detail?.section;
       if (typeof section !== "string" || section.length === 0) return;
+      if (isHostOpsOpen) isHostOpsOpen = false;
       const typed = section as SettingsSectionId;
       requestedSettingsSection = typed;
       if (!isSettingsModalOpen) {
@@ -2156,6 +2158,25 @@
     {#if cloneMounted}
       <LazyMount load={loadCloneModal} name="The clone dialog" props={{ isOpen: isCloneModalOpen, onClose: () => (isCloneModalOpen = false) }} />
     {/if}
+    {#if hostOpsMounted}
+      <LazyMount
+        load={loadHostOpsDrawer}
+        name="Host operations"
+        onLoadError={() => {
+          isHostOpsOpen = false;
+          hostOpsMounted = false;
+          hostOpsReturnFocus = null;
+        }}
+        props={{
+          isOpen: isHostOpsOpen,
+          returnFocusTo: hostOpsReturnFocus,
+          onClose: () => {
+            isHostOpsOpen = false;
+            hostOpsReturnFocus = null;
+          },
+        }}
+      />
+    {/if}
     {#if settingsMounted}
       <LazyMount load={loadSettingsModal} name="Settings" props={{ isOpen: isSettingsModalOpen, requestedSection: requestedSettingsSection, onClose: () => { isSettingsModalOpen = false; requestedSettingsSection = null; } }} />
     {/if}
@@ -2167,20 +2188,6 @@
     {/if}
     {#if branchCleanupMounted}
       <LazyMount load={loadBranchCleanupModal} name="Branch cleanup" props={{ isOpen: isBranchCleanupOpen, onClose: () => (isBranchCleanupOpen = false) }} />
-    {/if}
-    {#if hostOpsMounted}
-      <LazyMount
-        load={loadHostOpsDrawer}
-        name="Host operations"
-        props={{
-          isOpen: isHostOpsOpen,
-          returnFocusTo: hostOpsReturnFocus,
-          onClose: () => {
-            isHostOpsOpen = false;
-            hostOpsReturnFocus = null;
-          },
-        }}
-      />
     {/if}
     <LeaderHud />
     <Tooltip />

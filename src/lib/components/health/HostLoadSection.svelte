@@ -58,6 +58,13 @@
   import { hostPlatform } from "../../stores/platformStore";
   import { fileManagerName } from "../../ui/platformCopy";
 
+  let {
+    onBeforeOpenSettings,
+  }: {
+    /** Optional hook invoked right before opening steward Settings (e.g. to close an enclosing modal drawer). */
+    onBeforeOpenSettings?: () => void;
+  } = $props();
+
   const REFRESH_MS = 4_000;
   const SESSION_COLUMNS = Object.freeze([
     { label: "Agent" },
@@ -480,7 +487,10 @@
             class="gp-btn"
             data-size="sm"
             data-testid="host-load-steward-configure"
-            onclick={() => openManviFocus("steward")}
+            onclick={() => {
+              onBeforeOpenSettings?.();
+              openManviFocus("steward");
+            }}
             title={manviFocusHint("steward")}
           >
             Open Settings

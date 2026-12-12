@@ -171,6 +171,7 @@ describe("HostLoadSegment", () => {
     expect(source).toContain('align: "end" as const');
     expect(source).toContain('new CustomEvent("gitpulse:host-ops", { detail: { returnFocusTo } })');
     expect(source).not.toContain('repoStore.setActiveTab("insights", "health")');
+    expect(source).toContain("startResourceBudgets()");
     expect(source).toContain("pollHostLoad()");
     expect(source).toContain("openHostOpsBtnEl?.focus()");
     expect(source).toContain("{#if bar.visible && open && panelModel}");

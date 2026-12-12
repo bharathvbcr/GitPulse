@@ -360,4 +360,33 @@ describe("Dialog trap behavior through trapFocus", () => {
     action.destroy();
     expect(active()).toBe(field);
   });
+
+  it("restores focus to an explicit returnFocusTo captured on mount even if caller state clears", () => {
+    const { card, field } = setup();
+    const trigger = new Fake("trigger");
+    const opts = {
+      initial: () => field as unknown as HTMLElement,
+      returnFocusTo: trigger as unknown as HTMLElement | null,
+    };
+    const action = trapFocus(card as unknown as HTMLElement, opts);
+    expect(active()).toBe(field);
+    // Simulate caller clearing returnFocusTo when closing before outro teardown.
+    opts.returnFocusTo = null;
+    action.destroy();
+    expect(active()).toBe(trigger);
+  });
+
+  it("skips focus restoration when restoreFocus returns false for modal handoff", () => {
+    const { card, field } = setup();
+    const trigger = new Fake("trigger");
+    let suppress = false;
+    const action = trapFocus(card as unknown as HTMLElement, {
+      initial: () => field as unknown as HTMLElement,
+      returnFocusTo: trigger as unknown as HTMLElement,
+      restoreFocus: () => !suppress,
+    });
+    suppress = true;
+    action.destroy();
+    expect(active()).toBe(field);
+  });
 });

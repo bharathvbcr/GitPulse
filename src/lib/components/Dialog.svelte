@@ -99,17 +99,28 @@
   let {
     open = $bindable(false),
     title,
+    subtitle,
     children,
     footer,
     size = "md",
     edge = "right",
+    sheetWidth = "md",
+    bodyClass = "",
     dismissable = true,
     onclose,
     initialFocus,
+    returnFocusTo,
+    restoreFocus,
+    panelTestId,
+    backdropTestId,
+    closeTestId,
+    closeLabel = "Close",
   }: {
     open?: boolean;
     /** Plain text, or a snippet for a title with an icon. */
     title: string | Snippet;
+    /** Optional secondary description rendered directly under the title. */
+    subtitle?: string;
     /** The body. */
     children: Snippet;
     /** Buttons row; omitted when the dialog has no actions of its own. */
@@ -117,10 +128,22 @@
     size?: DialogSize;
     /** Which edge a `sheet` is anchored to. Ignored for `md` and `lg`. */
     edge?: SheetEdge;
+    /** Sheet max-width preset: `md` (480px) or `wide` (max-w-2xl). Ignored for `md` and `lg`. */
+    sheetWidth?: "md" | "wide";
+    /** Extra utility classes appended to `[data-dialog-body]`. */
+    bodyClass?: string;
     dismissable?: boolean;
     onclose?: () => void;
     /** Preferred element to focus on open; the first focusable otherwise. */
     initialFocus?: () => HTMLElement | null;
+    /** Explicit element to restore focus to on close (captured on mount). */
+    returnFocusTo?: HTMLElement | null;
+    /** Return false to suppress focus restoration on destroy (e.g. modal handoff). */
+    restoreFocus?: () => boolean;
+    panelTestId?: string;
+    backdropTestId?: string;
+    closeTestId?: string;
+    closeLabel?: string;
   } = $props();
 
   const uid = $props.id();
@@ -160,6 +183,8 @@
         const preferred = preferredFocus(card);
         return preferred instanceof HTMLElement ? preferred : card;
       },
+      returnFocusTo,
+      restoreFocus,
     });
   }
 
@@ -182,6 +207,7 @@
   <div
     role="presentation"
     data-dialog-scrim
+    data-testid={backdropTestId}
     onpointerdown={onScrimPointerDown}
     onclick={onScrimClick}
     in:fade={backdropFade()}
@@ -200,11 +226,14 @@
         aria-labelledby={titleId}
         tabindex="-1"
         data-dialog-size={size}
+        data-testid={panelTestId}
         use:trapped
         onkeydown={onKeydown}
         in:sheetSlide|global={{ edge }}
         out:sheetSlide|global={{ edge, outro: true }}
-        class="gp-card gp-gpu flex h-full w-full max-w-120 select-text flex-col overflow-hidden shadow-float"
+        class="gp-card gp-gpu flex h-full w-full {sheetWidth === 'wide'
+          ? 'max-w-2xl'
+          : 'max-w-120'} select-text flex-col overflow-hidden shadow-float"
         style="border-radius: {sheetRadius}; --gp-r-outer: var(--gp-r-xl);"
       >
         {@render shell()}
@@ -216,6 +245,7 @@
         aria-labelledby={titleId}
         tabindex="-1"
         data-dialog-size={size}
+        data-testid={panelTestId}
         use:trapped
         onkeydown={onKeydown}
         in:scale|global={cardScale()}
@@ -233,16 +263,21 @@
 
 {#snippet shell()}
   <div class="flex shrink-0 items-start gap-3 px-5 pt-5 pb-3">
-    <h2 id={titleId} class="m-0 min-w-0 flex-1 text-lg font-semibold text-textPrimary">
-      {#if typeof title === "string"}{title}{:else}{@render title()}{/if}
-    </h2>
+    <div class="min-w-0 flex-1">
+      <h2 id={titleId} class="m-0 text-lg font-semibold text-textPrimary">
+        {#if typeof title === "string"}{title}{:else}{@render title()}{/if}
+      </h2>
+      {#if subtitle}
+        <p class="mt-0.5 text-meta text-textMuted">{subtitle}</p>
+      {/if}
+    </div>
     {#if dismissable}
-      <button type="button" class="gp-icon-btn -mr-1.5 -mt-1 shrink-0" data-size="md" aria-label="Close" onclick={close}>
-        <X size={16} />
+      <button type="button" class="gp-icon-btn -mr-1.5 -mt-1 shrink-0" data-size="md" data-testid={closeTestId} aria-label={closeLabel} onclick={close}>
+        <X size={16} aria-hidden="true" />
       </button>
     {/if}
   </div>
-  <div data-dialog-body class="min-h-0 flex-1 overflow-y-auto px-5 py-2 text-xs text-textPrimary">
+  <div data-dialog-body class="min-h-0 flex-1 overflow-y-auto px-5 py-2 text-xs text-textPrimary {bodyClass}">
     {@render children()}
   </div>
   {#if footer}

@@ -31,22 +31,25 @@ describe("HostOpsDrawer", () => {
     expect(body).toContain('data-testid="host-ops-close"');
   });
 
-  it("closes on Escape, backdrop click, and close button while restoring focus to the trigger control", () => {
-    expect(drawerSource).toContain("closesOnKey(event, true)");
-    expect(drawerSource).toContain("onpointerdown={onScrimPointerDown}");
-    expect(drawerSource).toContain("onclick={onScrimClick}");
-    expect(drawerSource).toContain("use:drawerFocusTrap");
-    expect(drawerSource).toContain("if (returnFocusTo?.isConnected)");
-    expect(drawerSource).toContain("returnFocusTo.focus()");
-    expect(drawerSource).toContain("data-testid=\"host-ops-close\"");
+  it("composes the shared Dialog sheet shell and hands off cleanly to steward Settings", () => {
+    expect(drawerSource).toContain('import Dialog from "./Dialog.svelte"');
+    expect(drawerSource).toContain('size="sheet"');
+    expect(drawerSource).toContain('sheetWidth="wide"');
+    expect(drawerSource).toContain("{returnFocusTo}");
+    expect(drawerSource).toContain("restoreFocus={() => !suppressFocusRestore}");
+    expect(drawerSource).toContain("onBeforeOpenSettings={handoffToSettings}");
+    expect(drawerSource).not.toContain("svelte-ignore");
   });
 
-  it("mounts outside the repository surface in App.svelte and exposes HostLoadSegment in the title bar off the repository surface", () => {
+  it("mounts outside the repository surface in App.svelte, before Settings, with load-error recovery", () => {
     const repoBlockEnd = appSource.indexOf("<!-- The gate reads the saved tour at launch");
     const hostOpsMount = appSource.indexOf("load={loadHostOpsDrawer}");
+    const settingsMount = appSource.indexOf("load={loadSettingsModal}");
     expect(repoBlockEnd).toBeGreaterThan(-1);
     expect(hostOpsMount).toBeGreaterThan(repoBlockEnd);
+    expect(hostOpsMount).toBeLessThan(settingsMount);
     expect(appSource).toContain('window.addEventListener("gitpulse:host-ops", openHostOps)');
+    expect(appSource).toContain("onLoadError={() => {");
     expect(appSource).toContain('{#if !hostLoadInStatusBar && $interfaceStore.statusBarWidgets.host_load && !elementHidden("host-load", $featureStore.disabled)}');
   });
 });

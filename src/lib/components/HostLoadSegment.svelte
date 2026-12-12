@@ -11,6 +11,7 @@
     Thermometer,
   } from "@lucide/svelte";
   import { portal } from "../dom/portal";
+  import { diagnostics } from "../diagnostics/diagnostics";
   import { bytes } from "../health/hostLoad";
   import {
     bottomBarMetrics,
@@ -53,6 +54,14 @@
 
   onMount(() => {
     startHostLoad();
+    // Loaded, not imported, matching StatusBar: keeps the terminal GPU
+    // renderer out of the entry chunk while ensuring non-repository surfaces
+    // (Fleet, Agents, Tasks, Welcome) still size caches from the host profile.
+    void import("../stores/resourceBudgetWiring")
+      .then(({ startResourceBudgets }) => startResourceBudgets())
+      .catch((error) =>
+        diagnostics.warn("hostLoad", `couldn't size caches from the resource profile: ${String(error)}`),
+      );
   });
 
   let bar = $derived(bottomBarMetrics($hostLoadPulse, detail, reliefChipInput($hostRelief)));

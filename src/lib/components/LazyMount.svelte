@@ -61,9 +61,11 @@
     name: string;
     /** Spread onto the component once it resolves. */
     props?: Record<string, unknown>;
+    /** Called when the dynamic import fails so callers can reset open-modal state and allow retry. */
+    onLoadError?: (error: unknown) => void;
   }
 
-  let { load, name, props = {} }: Props = $props();
+  let { load, name, props = {}, onLoadError }: Props = $props();
 
   let view = $derived(resolved.get(load));
 
@@ -84,6 +86,7 @@
         toastStore.error(
           `${name} couldn't be loaded. It ships as its own chunk, so this means the install is incomplete — reopening the window retries it.`,
         );
+        onLoadError?.(error);
       },
     );
     return () => {

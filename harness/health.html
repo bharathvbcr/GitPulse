@@ -706,6 +706,9 @@
             !section("host-load") && !section("terminal-incidents") && !root.querySelector('[data-testid="host-load"]'));
 
           const HostOpsDrawer = (await import("../src/lib/components/HostOpsDrawer.svelte")).default;
+          const HostLoadSegment = (await import("../src/lib/components/HostLoadSegment.svelte")).default;
+          const { hostLoadStatusFixture } = await import("./hostLoadFixture.ts");
+          const { publishHostLoadPulseForTests, pulseOf, resetHostLoadForTests } = await import("../src/lib/stores/hostLoadStore");
           await detach();
           let drawer = mount(HostOpsDrawer, { target: root, props: { isOpen: true, onClose: () => {} } });
           await tick();
@@ -720,8 +723,100 @@
             await runHostLoadChecks({ check, root, section: drawerSection, has, flat, wait, until, tick, knobs, remount: drawerRemount });
           } finally {
             await unmount(drawer);
-            await attach();
           }
+
+          // Interactive HostOpsDrawer & HostLoadSegment checks:
+          // 1. Closed drawer must not poll or mount host-load listeners.
+          const ipcBeforeClosed = ipcLog.length;
+          const closedDrawer = mount(HostOpsDrawer, { target: root, props: { isOpen: false, onClose: () => {} } });
+          await tick();
+          await wait(50);
+          const closedPolls = ipcLog.slice(ipcBeforeClosed).filter(e => e.cmd === "cmd_host_load_status" || e.cmd === "cmd_host_relief_status");
+          check("closed HostOpsDrawer does not render or poll host load", () =>
+            !root.querySelector('[data-testid="host-ops-drawer"]') && closedPolls.length === 0);
+          await unmount(closedDrawer);
+
+          // 2. HostLoadSegment Open Host Operations button dispatches gitpulse:host-ops with trigger as returnFocusTo.
+          const segHost = document.createElement("div");
+          root.appendChild(segHost);
+          resetHostLoadForTests();
+          publishHostLoadPulseForTests({ ...pulseOf(hostLoadStatusFixture()), snapshot_seq: 901 });
+          const seg = mount(HostLoadSegment, { target: segHost, props: { detail: "full", open: true } });
+          await tick();
+          let dispatchedDetail = null;
+          const onHostOpsEvent = (ev) => { dispatchedDetail = ev.detail; };
+          window.addEventListener("gitpulse:host-ops", onHostOpsEvent);
+          const segTrigger = segHost.querySelector('[data-testid="status-host-load"]');
+          const openOpsBtn = document.querySelector('[data-testid="host-load-open-host-ops"]');
+          openOpsBtn?.click();
+          await tick();
+          window.removeEventListener("gitpulse:host-ops", onHostOpsEvent);
+          check("HostLoadSegment dispatches gitpulse:host-ops with trigger as returnFocusTo", () =>
+            !!segTrigger && dispatchedDetail?.returnFocusTo === segTrigger);
+          await unmount(seg);
+          segHost.remove();
+          resetHostLoadForTests();
+
+          // 3. HostOpsDrawer closes via Escape, backdrop click, and close button while restoring focus to trigger.
+          const triggerBtn = document.createElement("button");
+          triggerBtn.type = "button";
+          triggerBtn.textContent = "System load trigger";
+          root.appendChild(triggerBtn);
+          const mountInteractiveDrawer = async (onCloseFn) => {
+            triggerBtn.focus();
+            const instance = mount(HostOpsDrawer, {
+              target: root,
+              props: { isOpen: true, returnFocusTo: triggerBtn, onClose: onCloseFn },
+            });
+            await tick();
+            return instance;
+          };
+          let closeCount = 0;
+          let d1 = await mountInteractiveDrawer(() => { closeCount += 1; });
+          const dialog1 = root.querySelector('[data-testid="host-ops-drawer"]');
+          dialog1?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+          await unmount(d1);
+          await tick();
+          check("HostOpsDrawer closes on Escape and restores focus to trigger", () =>
+            closeCount === 1 && document.activeElement === triggerBtn);
+
+          let d2 = await mountInteractiveDrawer(() => { closeCount += 1; });
+          const scrim2 = root.querySelector('[data-testid="host-ops-backdrop"]');
+          scrim2?.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+          scrim2?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+          await unmount(d2);
+          await tick();
+          check("HostOpsDrawer closes on backdrop click and restores focus to trigger", () =>
+            closeCount === 2 && document.activeElement === triggerBtn);
+
+          let d3 = await mountInteractiveDrawer(() => { closeCount += 1; });
+          root.querySelector('[data-testid="host-ops-close"]')?.click();
+          await unmount(d3);
+          await tick();
+          check("HostOpsDrawer closes on close button and restores focus to trigger", () =>
+            closeCount === 3 && document.activeElement === triggerBtn);
+
+          // 4. Open Settings handoff closes drawer, dispatches gitpulse:settings, and does not steal focus back to trigger.
+          knobs.hostLoad = () => hostLoadStatusFixture();
+          let settingsEvents = 0;
+          const onSettingsEvent = () => { settingsEvents += 1; };
+          window.addEventListener("gitpulse:settings", onSettingsEvent);
+          let d4 = await mountInteractiveDrawer(() => { closeCount += 1; });
+          await until(() => !!root.querySelector('[data-testid="host-load-steward-configure"]'));
+          const fakeSettingsFocus = document.createElement("button");
+          fakeSettingsFocus.type = "button";
+          root.appendChild(fakeSettingsFocus);
+          root.querySelector('[data-testid="host-load-steward-configure"]')?.click();
+          fakeSettingsFocus.focus();
+          await unmount(d4);
+          await tick();
+          window.removeEventListener("gitpulse:settings", onSettingsEvent);
+          knobs.hostLoad = null;
+          check("HostOpsDrawer closes before Settings and does not steal focus on teardown", () =>
+            closeCount === 4 && settingsEvents === 1 && document.activeElement === fakeSettingsFocus);
+          fakeSettingsFocus.remove();
+          triggerBtn.remove();
+          await attach();
           check("no unhandled runtime errors", () => errors.length === 0);
           checksButton.textContent = `${results.length}/${results.length} health checks passed`;
         } catch (error) {

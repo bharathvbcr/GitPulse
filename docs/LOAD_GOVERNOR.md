@@ -819,9 +819,9 @@ build's own children, and a proxy's child (rustup's `cargo`) are not counted.
 Session key: `terminal:<GITPULSE_TERMINAL_SESSION>`, `run:<GITPULSE_RUN_ID>`,
 `agent:<pid>-<start>` (the nearest agent ancestor), or `process:<ppid>-<start>`.
 
-### Health, Settings, the terminal pill
+### Host Operations, Settings, the terminal pill
 
-Health, under Host load: **Build slots** (the effective count and why, holders
+The **Host Operations** drawer (opened from the System load popover or Command Palette), under Host load: **Build slots** (the effective count and why, holders
 with age, the queue, builds that ran unleased, running builds that hold no
 slot, a missing wrapper link) and **Idle sessions**. Settings, under Host load:
 Queue or Off, the slot count, and "Turn incremental compilation off for leased
@@ -1335,9 +1335,11 @@ reboot a reused pid starts no walk, and its children are not restored.
   taking the action lock before the generation is read; the interleaving itself
   is tested only by holding that lock, not by a scheduler that forces it.
 
-## Health and the status bar
+## Host Operations and the status bar
 
-Health → **Host load** (machine-wide, under every repository's Health) shows:
+The global **Host Operations** drawer — opened from the **System load** popover
+(**Open Host Operations**) or the Command Palette (**Open Host Operations**) on
+any surface without needing an open repository — shows:
 
 - memory pressure with the sensor state and age;
 - the platform tier;
@@ -1361,7 +1363,7 @@ in `minimal` and `hidden` modes it stays quiet unless pressure is `warn` or
 `critical`, the compressor is thrashing, the governor is refusing/shedding, or
 the sampler has stopped ("Load sensor: no sampler"). Clicking the indicator strip
 opens a live popover with 60-sample (2-minute) sparkline charts, Activity
-Monitor memory breakdown, thermal steps, disk usage, and an **Open Health** jump.
+Monitor memory breakdown, thermal steps, disk usage, and an **Open Host Operations** jump.
 
 ## Settings
 

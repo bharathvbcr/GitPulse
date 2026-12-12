@@ -112,6 +112,19 @@ export interface TrapFocusOptions {
   autofocus?: boolean;
   /** Preferred initial-focus target; consulted only when autofocus is set. */
   initial?: () => HTMLElement | null;
+  /**
+   * Explicit element to restore focus to on destroy instead of the element
+   * that held focus at mount (e.g. a trigger whose intermediate popover closed
+   * before this dialog mounted). Captured on mount so clearing caller state on
+   * close during an outro cannot drop the target.
+   */
+  returnFocusTo?: HTMLElement | null;
+  /**
+   * Optional predicate checked on destroy before restoring focus. Return
+   * `false` when handing off to another modal (e.g. Settings) so teardown does
+   * not steal focus back.
+   */
+  restoreFocus?: () => boolean;
 }
 
 /**
@@ -128,9 +141,11 @@ export function trapFocus(node: HTMLElement, options: TrapFocusOptions = {}) {
     return { update(_next: TrapFocusOptions) {}, destroy() {} };
   }
 
-  let previous = isHtmlElement(document.activeElement)
-    ? document.activeElement
-    : null;
+  let previous = isHtmlElement(options.returnFocusTo)
+    ? options.returnFocusTo
+    : isHtmlElement(document.activeElement)
+      ? document.activeElement
+      : null;
   let config = options;
 
   const placeInitialFocus = () => {
@@ -165,6 +180,7 @@ export function trapFocus(node: HTMLElement, options: TrapFocusOptions = {}) {
     },
     destroy() {
       node.removeEventListener("keydown", onKeyDown);
+      if (config.restoreFocus && !config.restoreFocus()) return;
       if (previous?.isConnected) previous.focus();
     },
   };
