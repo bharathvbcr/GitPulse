@@ -261,7 +261,21 @@ export interface PullRequestInfo {
   head_owner?: string;
 }
 
-/** Mirrors `PullRequestDetail` in src-tauri/src/github/mod.rs (`gh pr view`). */
+/** Mirrors `PullRequestCheck` in src-tauri/src/github/pr/mod.rs (`statusCheckRollup`). */
+export interface PullRequestCheck {
+  name: string;
+  workflow_name: string;
+  status: string;
+  conclusion: string;
+  outcome: RunOutcome;
+  url: string;
+  run_id: number | null;
+  job_id: number | null;
+  started_at: string;
+  completed_at: string;
+}
+
+/** Mirrors `PullRequestDetail` in src-tauri/src/github/pr/mod.rs (`gh pr view`). */
 export interface PullRequestDetail {
   number: number;
   title: string;
@@ -282,14 +296,73 @@ export interface PullRequestDetail {
   merge_state: string;
   review_decision: string;
   ci_status: string;
+  /** Structured check runs and status contexts parsed from `statusCheckRollup`. */
+  checks: PullRequestCheck[];
 }
 
-/** Mirrors `PullRequestDiff` in src-tauri/src/github/mod.rs (`gh pr diff`). */
+/** Mirrors `PullRequestDiff` in src-tauri/src/github/pr/mod.rs (`gh pr diff`). */
 export interface PullRequestDiff {
   number: number;
   patch: string;
   truncated: boolean;
   total_bytes: number;
+}
+
+/** Mirrors `PullRequestComment` in src-tauri/src/github/pr/threads.rs. */
+export interface PullRequestComment {
+  id: string;
+  author: string;
+  body: string;
+  created_at: string;
+  url: string;
+}
+
+/** Mirrors `PullRequestReviewSummary` in src-tauri/src/github/pr/threads.rs. */
+export interface PullRequestReviewSummary {
+  id: string;
+  author: string;
+  state: string;
+  body: string;
+  submitted_at: string;
+  url: string;
+}
+
+/** Mirrors `PullRequestReviewThread` in src-tauri/src/github/pr/threads.rs. */
+export interface PullRequestReviewThread {
+  id: string;
+  path: string;
+  line: number | null;
+  original_line: number | null;
+  side: string;
+  is_resolved: boolean;
+  is_outdated: boolean;
+  comments: PullRequestComment[];
+}
+
+/** Mirrors `PullRequestThreads` in src-tauri/src/github/pr/threads.rs (`gh api graphql`). */
+export interface PullRequestThreads {
+  number: number;
+  comments: PullRequestComment[];
+  reviews: PullRequestReviewSummary[];
+  review_threads: PullRequestReviewThread[];
+  truncated: boolean;
+}
+
+/** Mirrors `PrInlineReviewComment` in src-tauri/src/github/pr/threads.rs. */
+export interface PrInlineReviewComment {
+  path: string;
+  line: number;
+  side: string;
+  body: string;
+}
+
+/** Mirrors `PrSubmitReviewInput` in src-tauri/src/github/pr/threads.rs. */
+export interface PrSubmitReviewInput {
+  number: number;
+  verdict: PrReviewVerdict;
+  body: string;
+  head_oid: string;
+  comments: PrInlineReviewComment[];
 }
 
 export type PrReviewVerdict = "approve" | "request_changes" | "comment";

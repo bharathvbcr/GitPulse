@@ -12,8 +12,12 @@ pub mod outcome;
 pub mod pr;
 pub mod pr_worktree;
 pub use pr::{
-    fetch_pull_request_diff, parse_pr_diff, pr_diff_leading_args, view_pull_request,
-    PullRequestDetail, PullRequestDiff, MAX_PR_DIFF_BYTES, PR_BODY_DISPLAY_BYTES,
+    build_pr_submit_review_payload, fetch_pull_request_diff, fetch_pull_request_threads,
+    parse_actions_ids_from_url, parse_checks, parse_pr_diff, parse_pr_threads,
+    pr_diff_leading_args, pr_submit_review_argv, pr_threads_graphql_query, run_pr_submit_review,
+    view_pull_request, PrInlineReviewComment, PrSubmitReviewInput, PullRequestCheck,
+    PullRequestComment, PullRequestDetail, PullRequestDiff, PullRequestReviewSummary,
+    PullRequestReviewThread, PullRequestThreads, MAX_PR_DIFF_BYTES, PR_BODY_DISPLAY_BYTES,
 };
 #[cfg(test)]
 use pr::{parse_pr_view, pr_view_leading_args};

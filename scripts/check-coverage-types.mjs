@@ -237,7 +237,8 @@ export const CONTRACTS = Object.freeze([
   { label: "ci-local", rustPath: rust("ci_local.rs"), tsPath: ts("github", "types.ts"), structs: ["CiLocalReport"] },
   { label: "workflows", rustPath: rust("github", "actions.rs"), tsPath: ts("github", "types.ts"), structs: ["WorkflowsReport", "WorkflowsPage"] },
   { label: "github", rustPath: rust("github", "mod.rs"), tsPath: ts("github", "types.ts"), structs: ["GitHubContext", "PullRequestInfo", "WorkflowRunInfo", "GitHubRunsReport", "PullRequestsPage", "IssuesPage", "ReleasesPage", "WorkflowRunsPage"] },
-  { label: "github-pr", rustPath: rust("github", "pr", "mod.rs"), tsPath: ts("github", "types.ts"), structs: ["PullRequestDetail", "PullRequestDiff"] },
+  { label: "github-pr", rustPath: rust("github", "pr", "mod.rs"), tsPath: ts("github", "types.ts"), structs: ["PullRequestCheck", "PullRequestDetail", "PullRequestDiff"] },
+  { label: "github-pr-threads", rustPath: rust("github", "pr", "threads.rs"), tsPath: ts("github", "types.ts"), structs: ["PullRequestComment", "PullRequestReviewSummary", "PullRequestReviewThread", "PullRequestThreads", "PrInlineReviewComment", "PrSubmitReviewInput"] },
   // Firebase deployment state. `RolloutCommit.hash` is the join key to local
   // history, so a rename there would silently stop every commit matching and
   // render as "nothing is deployed" rather than as an error.

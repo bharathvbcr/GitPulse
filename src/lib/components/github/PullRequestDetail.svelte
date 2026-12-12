@@ -2,12 +2,13 @@
   /**
    * One pull request, read with `gh pr view`, and the things a reader does
    * to it from here: open it in a new worktree, check it out in place,
-   * approve, comment / request changes, merge.
+   * inspect discussion threads and CI checks, review inline, or merge.
    *
    * Published actions go through `confirmAndRunPrAction`, which names what
-   * will be published before sending it. A merge is pinned to the head commit
-   * this view loaded (`--match-head-commit`), so a push made after the reader
-   * looked makes gh refuse instead of merging what was never shown.
+   * will be published before sending it. A merge or inline review is pinned to
+   * the head commit this view loaded (`--match-head-commit` / `commit_id`), so
+   * a push made after the reader looked makes gh refuse instead of acting on
+   * stale lines.
    */
   import { invoke } from "../../ipc/invoke";
   import { describeFailure } from "../../ui/copy/describeFailure";
@@ -19,10 +20,19 @@
     confirmAndRunPrAction,
     describePrWorktree,
     openPullRequestWorktree,
+    toInlineReviewComments,
     withVerdict,
   } from "../../github/prActions";
-  import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
+  import type {
+    PrMergeMethod,
+    PrReviewVerdict,
+    PullRequestDetail,
+    PullRequestDiff,
+    PullRequestThreads,
+  } from "../../github/types";
   import { shortHash } from "../../format";
+  import PullRequestChecksTab from "./PullRequestChecksTab.svelte";
+  import PullRequestDiscussionTab from "./PullRequestDiscussionTab.svelte";
   import PullRequestFilesTab from "./PullRequestFilesTab.svelte";
   import PullRequestOverviewTab from "./PullRequestOverviewTab.svelte";
   import {
@@ -55,18 +65,9 @@
     slug: string;
     /** A list-row checkout or worktree open is already in flight. */
     locked?: boolean;
-    /**
-     * Called after an action succeeded, so the list can reload, with what the
-     * action reported. The confirmation is the caller's to show: a merged pull
-     * request leaves the list and takes this row with it, so a notice kept here
-     * would vanish with the very thing it confirms.
-     */
     onChanged: (message: string) => void;
-    /** In-place checkout succeeded. The parent refreshes the open checkout. */
     onCheckedOut: (message: string) => void;
-    /** A worktree was opened. The parent refreshes what lists worktrees; `onChanged` is used when absent. */
     onWorktreeOpened?: (message: string) => void;
-    /** Tells the parent whether this row is mid-action, so the list rows lock too. */
     onBusyChange?: (busy: boolean) => void;
   } = $props();
 
@@ -120,8 +121,6 @@
       if (!result) return;
       reviewBody = "";
       onChanged(`${result.output || done}${result.policy ? ` — ${verdictLabel(result.policy)}` : ""}`);
-      // The list reload may drop this pull request and unmount the row; the
-      // effect's teardown then cancels this read, so it is not wasted work.
       await load();
     } catch (error) {
       actionError = action.kind === "merge"
@@ -171,13 +170,24 @@
       `Merged #${number}.`,
     );
   }
-  let activeTab = $state<"overview" | "files">("overview");
+
+  let activeTab = $state<"overview" | "discussion" | "checks" | "files">("overview");
   let diff = $state<PullRequestDiff | null>(null);
   let diffLoading = $state(false);
   let diffError = $state<string | null>(null);
   let diffGuard: AsyncGuard | null = null;
   let loadedDiffKey = "";
   let sendingComments = $state(false);
+
+  let threads = $state<PullRequestThreads | null>(null);
+  let threadsLoading = $state(false);
+  let threadsError = $state<string | null>(null);
+  let threadsGuard: AsyncGuard | null = null;
+  let loadedThreadsKey = "";
+
+  let publishOpen = $state(false);
+  let inlineVerdict = $state<PrReviewVerdict>("comment");
+  let inlineSummary = $state("");
 
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
@@ -214,6 +224,42 @@
     }
   }
 
+  async function publishInlineReview() {
+    if (!detail || busy || locked || prComments.length === 0) return;
+    busy = true;
+    actionError = null;
+    try {
+      const result = await confirmAndRunPrAction(
+        repoPath,
+        {
+          kind: "submit_review",
+          input: {
+            number,
+            verdict: inlineVerdict,
+            body: inlineSummary,
+            head_oid: detail.head_oid,
+            comments: toInlineReviewComments(prComments),
+          },
+        },
+        slug,
+        { pr: detail },
+      );
+      if (!result) return;
+      reviewCommentsStore.clearScope(reviewScopeKey);
+      inlineSummary = "";
+      publishOpen = false;
+      onChanged(
+        `${result.output || "Review published."}${result.policy ? ` — ${verdictLabel(result.policy)}` : ""}`,
+      );
+      await load();
+      void loadThreads(true);
+    } catch (error) {
+      actionError = failure("publish", "the inline review", error);
+    } finally {
+      busy = false;
+    }
+  }
+
   async function loadDiff(force = false) {
     const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
     if (!force && loadedDiffKey === key && diff !== null) return;
@@ -235,21 +281,51 @@
     }
   }
 
-  function selectTab(tab: "overview" | "files") {
+  async function loadThreads(force = false) {
+    const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+    if (!force && loadedThreadsKey === key && threads !== null) return;
+    threadsGuard?.cancel();
+    const guard = createAsyncGuard();
+    threadsGuard = guard;
+    threadsLoading = true;
+    threadsError = null;
+    try {
+      const next = await invoke<PullRequestThreads>("cmd_github_pr_threads", { repoPath, number });
+      if (guard.isLive()) {
+        threads = next;
+        loadedThreadsKey = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+      }
+    } catch (error) {
+      if (guard.isLive()) threadsError = failure("load", `#${number} discussion`, error);
+    } finally {
+      if (guard.isLive()) threadsLoading = false;
+    }
+  }
+
+  function selectTab(tab: "overview" | "discussion" | "checks" | "files") {
     activeTab = tab;
     if (tab === "files") void loadDiff();
+    if (tab === "discussion") void loadThreads();
   }
 
   $effect(() => {
     void `${repoPath}:${number}`;
     diffGuard?.cancel();
+    threadsGuard?.cancel();
     activeTab = "overview";
     diff = null;
     diffLoading = false;
     diffError = null;
     loadedDiffKey = "";
+    threads = null;
+    threadsLoading = false;
+    threadsError = null;
+    loadedThreadsKey = "";
+    publishOpen = false;
+    inlineSummary = "";
     return () => {
       diffGuard?.cancel();
+      threadsGuard?.cancel();
     };
   });
 
@@ -302,6 +378,42 @@
         type="button"
         role="tab"
         class="gp-seg-btn px-2! text-micro"
+        aria-selected={activeTab === "discussion"}
+        data-active={activeTab === "discussion" ? "true" : "false"}
+        onclick={() => selectTab("discussion")}
+      >
+        {#if macos && activeTab === "discussion"}
+          <span
+            class="gp-liquid-selection gp-gpu"
+            aria-hidden="true"
+            in:receiveSelection={{ key: "pr-detail-view" }}
+            out:sendSelection={{ key: "pr-detail-view" }}
+          ></span>
+        {/if}
+        <span>Conversation</span>
+      </button>
+      <button
+        type="button"
+        role="tab"
+        class="gp-seg-btn px-2! text-micro"
+        aria-selected={activeTab === "checks"}
+        data-active={activeTab === "checks" ? "true" : "false"}
+        onclick={() => selectTab("checks")}
+      >
+        {#if macos && activeTab === "checks"}
+          <span
+            class="gp-liquid-selection gp-gpu"
+            aria-hidden="true"
+            in:receiveSelection={{ key: "pr-detail-view" }}
+            out:sendSelection={{ key: "pr-detail-view" }}
+          ></span>
+        {/if}
+        <span>Checks ({(detail.checks ?? []).length})</span>
+      </button>
+      <button
+        type="button"
+        role="tab"
+        class="gp-seg-btn px-2! text-micro"
         aria-selected={activeTab === "files"}
         data-active={activeTab === "files" ? "true" : "false"}
         onclick={() => selectTab("files")}
@@ -317,18 +429,34 @@
         <span>Files ({detail.changed_files})</span>
       </button>
     </div>
-    {#if activeTab === "files"}
+    {#if activeTab === "discussion"}
+      <PullRequestDiscussionTab
+        {threads}
+        {threadsLoading}
+        {threadsError}
+        onRetry={() => void loadThreads(true)}
+      />
+    {:else if activeTab === "checks"}
+      <PullRequestChecksTab checks={detail.checks ?? []} />
+    {:else if activeTab === "files"}
       <PullRequestFilesTab
         {diff}
         {diffLoading}
         {diffError}
         {prComments}
         {sendingComments}
+        {open}
+        {busy}
+        {locked}
+        bind:publishOpen
+        bind:inlineVerdict
+        bind:inlineSummary
         onRetry={() => void loadDiff(true)}
         onAddComment={addPrComment}
         onRemoveComment={removePrComment}
         onSendCommentsToAgent={(target) => void sendPrCommentsToAgent(target)}
         onClearComments={() => reviewCommentsStore.clearScope(reviewScopeKey)}
+        onPublishInlineReview={() => void publishInlineReview()}
       />
     {:else}
       <PullRequestOverviewTab

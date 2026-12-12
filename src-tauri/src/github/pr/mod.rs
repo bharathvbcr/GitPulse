@@ -5,16 +5,199 @@
 //! dedicated module boundary instead of contending on the top-level GitHub
 //! integration file.
 
+pub mod threads;
+pub use threads::{
+    build_pr_submit_review_payload, fetch_pull_request_threads, parse_pr_threads,
+    pr_submit_review_argv, pr_threads_graphql_query, run_pr_submit_review, PrInlineReviewComment,
+    PrSubmitReviewInput, PullRequestComment, PullRequestReviewSummary, PullRequestReviewThread,
+    PullRequestThreads,
+};
+
 use crate::engine::git_cli::validate_repo;
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Duration;
 
+use super::outcome::{self, RunOutcome};
 use super::{
-    discover_github_remote, gh_unavailable_reason, probe_gh_cli, run_gh, sanitize_gh_body,
-    sanitize_gh_title, summarize_checks, GhAuthor,
+    check_state_is_pending, discover_github_remote, gh_unavailable_reason, probe_gh_cli, run_gh,
+    sanitize_gh_body, sanitize_gh_title, summarize_checks, GhAuthor,
 };
+
+pub(crate) fn safe_http_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        trimmed.to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// One structured CI check run or commit status parsed from `statusCheckRollup`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestCheck {
+    pub name: String,
+    pub workflow_name: String,
+    pub status: String,
+    pub conclusion: String,
+    pub outcome: RunOutcome,
+    pub url: String,
+    pub run_id: Option<u64>,
+    pub job_id: Option<u64>,
+    pub started_at: String,
+    pub completed_at: String,
+}
+
+/// Extracts `(run_id, job_id)` from a GitHub Actions details URL such as
+/// `https://github.com/owner/repo/actions/runs/12345/job/67890` (including
+/// GHES hosts). Zero or non-numeric segments are ignored so fabricated ids
+/// never reach `gh run view`.
+pub fn parse_actions_ids_from_url(url: &str) -> (Option<u64>, Option<u64>) {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return (None, None);
+    }
+    let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    let segments: Vec<&str> = without_query.split('/').collect();
+    let mut run_id: Option<u64> = None;
+    let mut job_id: Option<u64> = None;
+    for (idx, seg) in segments.iter().enumerate() {
+        if *seg == "runs" && idx > 0 && segments[idx - 1] == "actions" {
+            if let Some(raw) = segments.get(idx + 1) {
+                if let Ok(id) = raw.parse::<u64>() {
+                    if id > 0 {
+                        run_id = Some(id);
+                    }
+                }
+            }
+        } else if (*seg == "job" || *seg == "jobs") && run_id.is_some() {
+            if let Some(raw) = segments.get(idx + 1) {
+                if let Ok(id) = raw.parse::<u64>() {
+                    if id > 0 {
+                        job_id = Some(id);
+                    }
+                }
+            }
+        }
+    }
+    (run_id, job_id)
+}
+
+/// Parses structured check entries from `gh pr view --json statusCheckRollup`.
+///
+/// Handles both GraphQL `CheckRun` nodes (`name`, `workflowName`, `status`,
+/// `conclusion`, `detailsUrl`) and `StatusContext` nodes (`context`, `state`,
+/// `targetUrl`). Outcome classification is delegated to [`outcome::classify`]
+/// so the frontend never duplicates status/conclusion tables.
+pub fn parse_checks(value: &Option<Value>) -> Vec<PullRequestCheck> {
+    let Some(v) = value else {
+        return Vec::new();
+    };
+    let items: Vec<&Value> = match v {
+        Value::Array(arr) => arr.iter().collect(),
+        Value::Null => return Vec::new(),
+        other => vec![other],
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for check in items {
+        let Some(obj) = check.as_object() else {
+            continue;
+        };
+        let raw_name = obj
+            .get("name")
+            .or_else(|| obj.get("context"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let name = sanitize_gh_title(raw_name);
+        let name = if name.is_empty() {
+            "Unnamed check".to_string()
+        } else {
+            name
+        };
+        let workflow_name = obj
+            .get("workflowName")
+            .and_then(|v| v.as_str())
+            .map(sanitize_gh_title)
+            .unwrap_or_default();
+        let url = obj
+            .get("detailsUrl")
+            .or_else(|| obj.get("targetUrl"))
+            .and_then(|v| v.as_str())
+            .map(safe_http_url)
+            .unwrap_or_default();
+        let started_at = obj
+            .get("startedAt")
+            .or_else(|| obj.get("createdAt"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let completed_at = obj
+            .get("completedAt")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        let (status, conclusion, outcome) = if let Some(state_raw) = obj
+            .get("state")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            let upper = state_raw.trim().to_ascii_uppercase();
+            if check_state_is_pending(&upper) {
+                (
+                    upper.to_ascii_lowercase(),
+                    String::new(),
+                    RunOutcome::InFlight,
+                )
+            } else {
+                let lower = upper.to_ascii_lowercase();
+                let mapped = if lower == "error" {
+                    "failure"
+                } else {
+                    lower.as_str()
+                };
+                let outcome = outcome::classify("completed", mapped);
+                ("completed".to_string(), lower, outcome)
+            }
+        } else {
+            let status = obj
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let conclusion = obj
+                .get("conclusion")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let effective_status = if status.is_empty() && !conclusion.is_empty() {
+                "completed".to_string()
+            } else {
+                status
+            };
+            let outcome = outcome::classify(&effective_status, &conclusion);
+            (effective_status, conclusion, outcome)
+        };
+
+        let (run_id, job_id) = parse_actions_ids_from_url(&url);
+        out.push(PullRequestCheck {
+            name,
+            workflow_name,
+            status,
+            conclusion,
+            outcome,
+            url,
+            run_id,
+            job_id,
+            started_at,
+            completed_at,
+        });
+    }
+    out
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PullRequestDetail {
@@ -42,6 +225,8 @@ pub struct PullRequestDetail {
     pub merge_state: String,
     pub review_decision: String,
     pub ci_status: String,
+    /// Structured check runs and status contexts parsed from `statusCheckRollup`.
+    pub checks: Vec<PullRequestCheck>,
 }
 
 /// How much of a pull request's description the detail view carries.
@@ -107,6 +292,7 @@ pub(crate) fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> 
     } else {
         clean_body
     };
+    let checks = parse_checks(&pr.status_check_rollup);
     Ok(PullRequestDetail {
         number: pr.number,
         title: sanitize_gh_title(&pr.title),
@@ -126,6 +312,7 @@ pub(crate) fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> 
         merge_state: pr.merge_state_status,
         review_decision: pr.review_decision.unwrap_or_default(),
         ci_status: summarize_checks(&pr.status_check_rollup),
+        checks,
     })
 }
 
