@@ -282,8 +282,18 @@ impl CollisionMemo {
         let mut effective_obs_captured_at = obs_captured_at;
         if has_positive {
             let fresh_obs = if let Some(refresh) = refresh_observation {
-                effective_obs_captured_at = None;
-                Some(refresh())
+                let candidate = refresh();
+                let prev_had_ok = observation.iter().any(|k| k.ok);
+                let fresh_has_ok = candidate.iter().any(|k| k.ok);
+                if prev_had_ok && !fresh_has_ok {
+                    // Do not let an all-error recheck erase previously
+                    // observed live sessions; retain the initial observation
+                    // and its capture timestamp.
+                    None
+                } else {
+                    effective_obs_captured_at = None;
+                    Some(candidate)
+                }
             } else {
                 None
             };
@@ -592,6 +602,7 @@ mod tests {
 
     #[test]
     fn observation_age_is_reported_on_negative_and_refreshed_on_positive() {
+        use crate::procguard::LockedSpawn;
         let repo = crate::test_support::git_repo();
         let wt_dir = repo
             .path()
@@ -609,7 +620,7 @@ mod tests {
                 "collision-memo-test-branch",
                 &wt_dir.to_string_lossy(),
             ])
-            .output()
+            .output_locked()
             .expect("git worktree add");
         assert!(
             add.status.success(),
@@ -666,7 +677,7 @@ mod tests {
                 "collision-memo-pos-branch",
                 &pos_wt_dir.to_string_lossy(),
             ])
-            .output()
+            .output_locked()
             .expect("git worktree add");
         assert!(
             pos_add.status.success(),

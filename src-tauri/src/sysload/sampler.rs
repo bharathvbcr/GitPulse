@@ -2846,9 +2846,11 @@ mod tests {
         );
         // A zero max_age bound rejects any previously captured scan (simulating
         // a hibernated snapshot exceeding the caller's max_age).
-        std::thread::sleep(Duration::from_millis(5));
+        let expired = crate::test_support::wait_until(Duration::from_secs(5), || {
+            sampler.latest_session_scan(Duration::ZERO).is_none()
+        });
         assert!(
-            sampler.latest_session_scan(Duration::ZERO).is_none(),
+            expired,
             "expired max_age must return None instead of serving a stale snapshot"
         );
 

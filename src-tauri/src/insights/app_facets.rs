@@ -543,10 +543,22 @@ fn serve_with_observer(
     if !parties.is_empty() || should_refresh_obs {
         let fresh_obs = if should_refresh_obs {
             let refreshed_at = Instant::now();
-            let obs = refresh_observation.map(|refresh_fn| refresh_fn());
-            obs_began = refreshed_at;
-            obs_from_cache = false;
-            obs
+            if let Some(candidate) = refresh_observation.map(|refresh_fn| refresh_fn()) {
+                let prev_had_ok = observation.iter().any(|k| k.ok);
+                let fresh_has_ok = candidate.iter().any(|k| k.ok);
+                if prev_had_ok && !fresh_has_ok {
+                    // Do not let an all-error recheck erase previously
+                    // observed live sessions; retain the initial observation
+                    // and its capture timestamp.
+                    None
+                } else {
+                    obs_began = refreshed_at;
+                    obs_from_cache = false;
+                    Some(candidate)
+                }
+            } else {
+                None
+            }
         } else {
             None
         };

@@ -2005,15 +2005,20 @@ fn cached_identity(
     pid: i32,
     start_us: u64,
     name: &str,
-    read: impl FnOnce() -> Identity,
+    read: impl FnOnce() -> (Identity, bool),
 ) -> Arc<Identity> {
     if let Some((start, ident)) = cache.get(&pid) {
         if *start == start_us && start_us != 0 && ident.name == name {
             return ident.clone();
         }
     }
-    let ident = Arc::new(read());
-    cache.insert(pid, (start_us, ident.clone()));
+    let (raw, complete) = read();
+    let ident = Arc::new(raw);
+    if complete {
+        cache.insert(pid, (start_us, ident.clone()));
+    } else {
+        cache.remove(&pid);
+    }
     ident
 }
 
@@ -4497,15 +4502,22 @@ mod os {
         })
     }
 
-    fn read_identity(pid: i32, basic: &Basic, me: u32, buf: &mut Vec<u8>) -> Identity {
+    fn read_identity(pid: i32, basic: &Basic, me: u32, buf: &mut Vec<u8>) -> (Identity, bool) {
         if basic.uid != me {
-            return Identity::new(basic.name.clone(), None, Vec::new(), None);
+            return (
+                Identity::new(basic.name.clone(), None, Vec::new(), None),
+                true,
+            );
         }
         match procargs(pid, buf) {
-            Some((exec, argv, launch)) => {
-                Identity::new(basic.name.clone(), Some(exec), argv, launch)
-            }
-            None => Identity::new(basic.name.clone(), pidpath(pid), Vec::new(), None),
+            Some((exec, argv, launch)) => (
+                Identity::new(basic.name.clone(), Some(exec), argv, launch),
+                true,
+            ),
+            None => (
+                Identity::new(basic.name.clone(), pidpath(pid), Vec::new(), None),
+                false,
+            ),
         }
     }
 
@@ -4642,7 +4654,7 @@ mod os {
         let me = uid();
         let mut buf = vec![0u8; argmax()];
         facts(pid, me, timebase(), |basic| {
-            Arc::new(read_identity(pid, basic, me, &mut buf))
+            Arc::new(read_identity(pid, basic, me, &mut buf).0)
         })
     }
 
@@ -5119,14 +5131,16 @@ mod os {
         dir.uid() == me && environ.uid() == 0
     }
 
-    fn read_identity(pid: i32, name: String, ours: bool) -> Identity {
+    fn read_identity(pid: i32, name: String, ours: bool) -> (Identity, bool) {
         if !ours {
-            return Identity::new(name, None, Vec::new(), None);
+            return (Identity::new(name, None, Vec::new(), None), true);
         }
         let exec = std::fs::read_link(format!("/proc/{pid}/exe"))
             .ok()
             .map(|p| p.to_string_lossy().into_owned());
-        let argv: Vec<String> = read_bounded(&format!("/proc/{pid}/cmdline"), 1 << 20)
+        let cmdline = read_bounded(&format!("/proc/{pid}/cmdline"), 1 << 20);
+        let complete = cmdline.is_ok();
+        let argv: Vec<String> = cmdline
             .map(|raw| {
                 raw.split(|b| *b == 0)
                     .filter(|s| !s.is_empty())
@@ -5149,7 +5163,7 @@ mod os {
             (_, Some(first)) if first.starts_with('/') => Some(first.clone()),
             _ => exec,
         };
-        Identity::new(name, exec, argv, launch)
+        (Identity::new(name, exec, argv, launch), complete)
     }
 
     fn facts(
@@ -5246,7 +5260,7 @@ mod os {
 
     pub(crate) fn probe_one(pid: i32) -> Option<ProcFacts> {
         facts(pid, uid(), clock_ticks(), page_size(), |name, ours, _| {
-            Arc::new(read_identity(pid, name, ours))
+            Arc::new(read_identity(pid, name, ours).0)
         })
     }
 
@@ -5782,20 +5796,23 @@ mod os {
 
     /// What does not change for the life of a process, for one of this
     /// user's: the image path, command line and launch environment.
-    fn read_identity(live: &Live, name: String) -> Identity {
+    fn read_identity(live: &Live, name: String) -> (Identity, bool) {
         let exec = sys::image_path(&live.handle);
-        let (argv, launch) = if live.readable {
+        let (argv, launch, complete) = if live.readable {
             match sys::Remote::of(&live.handle) {
-                Ok(remote) => (
-                    remote.argv().unwrap_or_default(),
-                    remote.env().ok().and_then(|env| launch_key(&env)),
-                ),
-                Err(_) => (Vec::new(), None),
+                Ok(remote) => {
+                    let launch = remote.env().ok().and_then(|env| launch_key(&env));
+                    match remote.argv() {
+                        Ok(argv) => (argv, launch, true),
+                        Err(_) => (Vec::new(), launch, false),
+                    }
+                }
+                Err(_) => (Vec::new(), None, false),
             }
         } else {
-            (Vec::new(), None)
+            (Vec::new(), None, false)
         };
-        Identity::new(name, exec, argv, launch)
+        (Identity::new(name, exec, argv, launch), complete)
     }
 
     fn facts(
@@ -5860,7 +5877,7 @@ mod os {
             pid,
             i32::try_from(entry.parent).unwrap_or(0),
             &entry.name,
-            |live, name| Arc::new(read_identity(live, name)),
+            |live, name| Arc::new(read_identity(live, name).0),
         )
     }
 
@@ -9622,7 +9639,10 @@ pub(crate) mod tests {
         let reads = std::cell::Cell::new(0);
         let read = |exec: &str| {
             reads.set(reads.get() + 1);
-            Identity::new("x".into(), Some(exec.into()), Vec::new(), None)
+            (
+                Identity::new("x".into(), Some(exec.into()), Vec::new(), None),
+                true,
+            )
         };
         let first = cached_identity(&mut cache, 77, 1_000, "x", || read(CLAUDE));
         assert_eq!(first.kind, Some(AgentKind::Claude));
@@ -9633,7 +9653,10 @@ pub(crate) mod tests {
         // Same pid and start_us, but exec changed the process name: re-read.
         let execed = cached_identity(&mut cache, 77, 1_000, "sleep", || {
             reads.set(reads.get() + 1);
-            Identity::new("sleep".into(), Some("/bin/sleep".into()), Vec::new(), None)
+            (
+                Identity::new("sleep".into(), Some("/bin/sleep".into()), Vec::new(), None),
+                true,
+            )
         });
         assert_eq!(execed.kind, None);
         assert_eq!(reads.get(), 2);
@@ -9645,6 +9668,38 @@ pub(crate) mod tests {
         cached_identity(&mut cache, 88, 0, "x", || read(CLAUDE));
         cached_identity(&mut cache, 88, 0, "x", || read(CLAUDE));
         assert_eq!(reads.get(), 5);
+        // An incomplete identity read (e.g. transient cmdline failure) is not
+        // cached and is retried on the next scan.
+        let incomplete = cached_identity(&mut cache, 99, 3_000, "node", || {
+            reads.set(reads.get() + 1);
+            (
+                Identity::new(
+                    "node".into(),
+                    Some("/usr/bin/node".into()),
+                    Vec::new(),
+                    None,
+                ),
+                false,
+            )
+        });
+        assert_eq!(incomplete.kind, None);
+        let recovered = cached_identity(&mut cache, 99, 3_000, "node", || {
+            reads.set(reads.get() + 1);
+            (
+                Identity::new(
+                    "node".into(),
+                    Some("/usr/bin/node".into()),
+                    vec![
+                        "node".into(),
+                        "/opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/cli.js".into(),
+                    ],
+                    None,
+                ),
+                true,
+            )
+        });
+        assert_eq!(recovered.kind, Some(AgentKind::Claude));
+        assert_eq!(reads.get(), 7);
     }
 
     #[test]
