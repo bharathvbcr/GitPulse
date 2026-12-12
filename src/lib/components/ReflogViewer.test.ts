@@ -43,7 +43,7 @@ describe("ReflogViewer interaction contract", () => {
     expect(functionBody(source, "inspectEntry")).toContain("label: entry.selector");
     const details = readFileSync(new URL("./CommitDetails.svelte", import.meta.url), "utf8");
     expect(details).toContain("createBranchAt(selectedCommit.id, actionLabel)");
-    expect(details).toContain("resetKeepTo(selectedCommit.id, actionLabel)");
+    expect(details).toContain("resetBranchTo(selectedCommit.id, mode, actionLabel)");
     const row = readFileSync(new URL("./CommitRow.svelte", import.meta.url), "utf8");
     expect(row).toContain("await createBranchAt(row.id)");
     expect(row).toContain("await resetKeepTo(row.id)");

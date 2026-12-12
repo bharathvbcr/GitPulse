@@ -293,6 +293,8 @@ pub(super) fn rebase_planned_commands(
         onto_commit.into(),
     ]];
 
+    let mut current_head_msg: Option<String> = None;
+
     for step in steps {
         match &step.action {
             crate::engine::git_writer::RebaseActionKind::Pick
@@ -315,18 +317,33 @@ pub(super) fn rebase_planned_commands(
             crate::engine::git_writer::RebaseActionKind::Drop => {}
         }
         match &step.action {
-            // Squash folds into the picked commit keeping its message;
-            // Fixup keeps it too, discarding the folded commit's own.
-            crate::engine::git_writer::RebaseActionKind::Squash
-            | crate::engine::git_writer::RebaseActionKind::Fixup => {
+            crate::engine::git_writer::RebaseActionKind::Pick => {
+                current_head_msg = Some(git_text(
+                    &repo,
+                    &["log", "-1", "--format=%B", &step.commit_id],
+                )?);
+            }
+            // Squash combines HEAD's message and the squashed commit's message.
+            crate::engine::git_writer::RebaseActionKind::Squash => {
+                let step_msg = git_text(&repo, &["log", "-1", "--format=%B", &step.commit_id])?;
+                let combined = crate::engine::git_writer::combine_squash_messages(
+                    current_head_msg.as_deref().unwrap_or(""),
+                    &step_msg,
+                );
+                current_head_msg = Some(combined.clone());
+                planned.push(commit_amend_argv(&combined, true));
+            }
+            // Fixup discards the folded commit's message via --amend --no-edit.
+            crate::engine::git_writer::RebaseActionKind::Fixup => {
                 planned.push(commit_amend_argv("", true));
             }
             crate::engine::git_writer::RebaseActionKind::Reword(new_msg) => {
                 let original = git_text(&repo, &["log", "-1", "--format=%B", &step.commit_id])?;
                 let message = reworded_message(&original, new_msg);
+                current_head_msg = Some(message.clone());
                 planned.push(commit_amend_argv(&message, true));
             }
-            _ => {}
+            crate::engine::git_writer::RebaseActionKind::Drop => {}
         }
     }
 

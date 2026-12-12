@@ -16,6 +16,7 @@
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
   import { reportPanelError } from "../diagnostics/report";
   import { describeFailure } from "../ui/copy/describeFailure";
+  import { toastStore } from "../stores/toastStore";
   import { GitMerge, Check, AlertCircle, ArrowUp, ArrowDown } from "@lucide/svelte";
 
   let {
@@ -96,6 +97,11 @@
         const failure = describeFailure({ verb: "complete", object: "the rebase" }, result.error ?? "");
         errorMsg = result.error ? `${failure.headline} ${failure.detail ?? result.error}` : failure.headline;
         return;
+      }
+      if ($repoStore.conflictedCount > 0 || $repoStore.operation?.kind === "rebase") {
+        toastStore.warning(
+          "Rebase paused on conflicts. Resolve them in the conflict editor, then Continue, Skip, or Abort from the banner.",
+        );
       }
       onClose?.();
     } catch (err: unknown) {

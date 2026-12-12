@@ -1,7 +1,9 @@
+import { get } from "svelte/store";
 import { hasUnstagedChanges } from "../files/fileStatus";
 import { sectionOff, viewDisabled } from "../features/clamp";
 import { disabledFeatures } from "../features/featureStore";
 import { graphStore, type InvokeFn } from "../stores/graphStore";
+import type { CommitBody } from "../diff/compareTypes";
 import { toastStore } from "../stores/toastStore";
 import { interfaceStore } from "../stores/interfaceStore";
 import { historySelectionLabel, sanitizeHistoryList, type HistoryList } from "../views/historyList";
@@ -36,6 +38,10 @@ export interface ViewNavigationDeps {
   disabledFeatures?: () => readonly string[];
   /** Tells the user a switch was refused. Defaults to one toast linking to Settings → Features. */
   refuseDoor?: (destination: string) => void;
+  /** Reads the active repository's commit message draft. */
+  getCommitDraft?: () => string;
+  /** Writes the active repository's commit message draft. */
+  setCommitDraft?: (value: string) => void;
 }
 
 /** One notice, with a way to the switch that closed the door. */
@@ -372,6 +378,50 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
       const session = deps.activeSession();
       if (!session) return;
       deps.applyToSession(session.id, session.generation, { isAmending });
+      if (!isAmending || !deps.setCommitDraft) return;
+      if ((deps.getCommitDraft?.() ?? "").trim() !== "") return;
+      const graph = get(graphStore);
+      const headCommit =
+        (graph.headId ? graph.commits.find((c) => c.id === graph.headId) : null) ??
+        graph.commits[0] ??
+        null;
+      if (!headCommit) return;
+      const targetSessionId = session.id;
+      const targetGeneration = session.generation;
+      void invokeFn<CommitBody[]>("cmd_get_commit_bodies", {
+        repoPath: session.path,
+        commitIds: [headCommit.id],
+      })
+        .then((bodies) => {
+          const current = deps.activeSession();
+          if (
+            !current ||
+            current.id !== targetSessionId ||
+            current.generation !== targetGeneration ||
+            !current.isAmending
+          ) {
+            return;
+          }
+          if ((deps.getCommitDraft?.() ?? "").trim() !== "") return;
+          const body = bodies[0]?.body?.trim() ?? "";
+          const fullMessage = body ? `${headCommit.summary}\n\n${body}` : headCommit.summary;
+          deps.setCommitDraft?.(fullMessage);
+        })
+        .catch(() => {
+          // Best-effort prefill: if reading the body fails, fall back to the
+          // summary we already have without disrupting the amend toggle.
+          const current = deps.activeSession();
+          if (
+            !current ||
+            current.id !== targetSessionId ||
+            current.generation !== targetGeneration ||
+            !current.isAmending
+          ) {
+            return;
+          }
+          if ((deps.getCommitDraft?.() ?? "").trim() !== "") return;
+          if (headCommit.summary) deps.setCommitDraft?.(headCommit.summary);
+        });
     },
   };
 }

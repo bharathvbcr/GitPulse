@@ -75,7 +75,7 @@ describe("DiffViewer source contracts", () => {
     expect(source).toContain("let stagingBlocked = $derived(truncatedSource || whitespaceView);");
     // Every staging control reads the one flag; none re-derives it from truncation alone.
     expect(source).not.toContain("disabled={truncatedSource}");
-    expect(source.split("disabled={stagingBlocked}").length - 1).toBe(4); // two hunk buttons, two selection buttons
+    expect(source.split("disabled={stagingBlocked}").length - 1).toBe(7); // two hunk buttons, two hunk More buttons, two selection buttons, one selection More button
     // The functions refuse too, so no path but the buttons can send a -w patch.
     expect(source).toContain("if (stagingBlocked || !$repoStore.selectedFilePath) return;");
     expect(source).toContain("if (whitespaceView || !lineSelectable(index)) return;");

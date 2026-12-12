@@ -216,6 +216,69 @@ impl PatchBuilder {
 
         patch_buffer
     }
+
+    /// Builds a unified diff patch for discarding ONLY the selected lines from
+    /// the working tree via `git apply --reverse --unidiff-zero --recount -`.
+    ///
+    /// Because `--reverse` transforms the patch's new side (working tree) back
+    /// into its old side (desired post-discard tree):
+    /// - selected additions are emitted as `+` (removed by `--reverse`);
+    /// - unselected additions stay in the working tree as ` ` context;
+    /// - selected deletions are emitted as `-` (restored by `--reverse`);
+    /// - unselected deletions are omitted (stay deleted in the working tree).
+    pub fn build_discard_patch(file_patch: &FilePatch) -> String {
+        let mut patch_buffer = String::new();
+
+        patch_buffer.push_str(&unified_path_header("---", "a", &file_patch.old_path));
+        patch_buffer.push_str(&unified_path_header("+++", "b", &file_patch.new_path));
+
+        for hunk in &file_patch.hunks {
+            let mut rows: Vec<(char, &UnifiedDiffLine)> = Vec::new();
+            let mut old_count = 0;
+            let mut new_count = 0;
+
+            for line in &hunk.lines {
+                match line.line_type {
+                    DiffLineType::Context => {
+                        rows.push((' ', line));
+                        old_count += 1;
+                        new_count += 1;
+                    }
+                    DiffLineType::Addition => {
+                        if line.is_selected {
+                            rows.push(('+', line));
+                            new_count += 1;
+                        } else {
+                            // Unselected addition stays in the working tree as context.
+                            rows.push((' ', line));
+                            old_count += 1;
+                            new_count += 1;
+                        }
+                    }
+                    DiffLineType::Deletion => {
+                        if line.is_selected {
+                            rows.push(('-', line));
+                            old_count += 1;
+                        } else {
+                            // Unselected deletion stays absent in the working tree.
+                        }
+                    }
+                }
+            }
+
+            if !rows.is_empty() {
+                let start_old = hunk.old_start;
+                let start_new = hunk.new_start;
+                patch_buffer.push_str(&format!(
+                    "@@ -{},{} +{},{} @@\n",
+                    start_old, old_count, start_new, new_count
+                ));
+                render_discard_rows(&rows, &mut patch_buffer);
+            }
+        }
+
+        patch_buffer
+    }
 }
 
 const NO_NEWLINE_MARKER: &str = "\\ No newline at end of file";
@@ -255,6 +318,34 @@ fn render_rows(rows: &[(char, &UnifiedDiffLine)], out: &mut String) {
                 push(out, '+', false);
             }
             ' ' | '+' => push(out, *sign, flagged && is_last_new),
+            _ => push(out, *sign, flagged),
+        }
+    }
+}
+
+/// Mirror of [`render_rows`] for [`PatchBuilder::build_discard_patch`], where
+/// `git apply --reverse` treats the new side (`+`/` `) as the existing working
+/// tree blob and the old side (`-`/` `) as the post-discard result.
+fn render_discard_rows(rows: &[(char, &UnifiedDiffLine)], out: &mut String) {
+    let last_old = rows.iter().rposition(|(sign, _)| *sign != '+');
+    for (i, (sign, line)) in rows.iter().enumerate() {
+        let is_last_old = last_old == Some(i);
+        let flagged = line.no_newline;
+        let push = |out: &mut String, sign: char, marker: bool| {
+            out.push(sign);
+            out.push_str(&line.content);
+            out.push('\n');
+            if marker {
+                out.push_str(NO_NEWLINE_MARKER);
+                out.push('\n');
+            }
+        };
+        match sign {
+            ' ' if flagged && !is_last_old => {
+                push(out, '-', false);
+                push(out, '+', true);
+            }
+            ' ' | '-' => push(out, *sign, flagged && is_last_old),
             _ => push(out, *sign, flagged),
         }
     }
@@ -850,5 +941,49 @@ mod tests {
         );
         let blob = git_in(p, &["show", ":ctx.txt"], None).stdout;
         assert_eq!(blob, b"ONE\ntwo\nthree");
+    }
+
+    #[test]
+    fn discard_selective_patch_reverts_only_selected_additions_and_deletions() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let p = dir.path();
+        git_in(p, &["init", "-q", "-b", "main"], None);
+        git_in(p, &["config", "core.autocrlf", "false"], None);
+        std::fs::write(p.join("f.txt"), "top\ndel_keep\ndel_restore\nbottom\n").unwrap();
+        git_in(p, &["add", "--", "f.txt"], None);
+        // Working tree deletes both del_* lines and adds add_drop and add_keep.
+        std::fs::write(p.join("f.txt"), "top\nadd_drop\nadd_keep\nbottom\n").unwrap();
+
+        let fp = FilePatch {
+            old_path: "f.txt".to_string(),
+            new_path: "f.txt".to_string(),
+            hunks: vec![UnifiedDiffHunk {
+                old_start: 1,
+                old_lines: 4,
+                new_start: 1,
+                new_lines: 4,
+                header: String::new(),
+                lines: vec![
+                    line(DiffLineType::Context, "top", false),
+                    line(DiffLineType::Deletion, "del_keep", false),
+                    line(DiffLineType::Deletion, "del_restore", true),
+                    line(DiffLineType::Addition, "add_drop", true),
+                    line(DiffLineType::Addition, "add_keep", false),
+                    line(DiffLineType::Context, "bottom", false),
+                ],
+            }],
+        };
+
+        PatchBuilder::validate_file_patch(&fp).unwrap();
+        let patch = PatchBuilder::build_discard_patch(&fp);
+        let apply = ["apply", "--reverse", "--unidiff-zero", "--recount", "-"];
+        let out = git_in(p, &apply, Some(&patch));
+        assert!(
+            out.status.success(),
+            "git apply --reverse failed: {}\npatch:\n{patch}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let content = std::fs::read_to_string(p.join("f.txt")).unwrap();
+        assert_eq!(content, "top\ndel_restore\nadd_keep\nbottom\n");
     }
 }
