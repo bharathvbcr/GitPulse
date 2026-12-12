@@ -22,6 +22,7 @@ describe("spendHud", () => {
       repo_path: "/repo",
       period_ym: "2026-11",
       pricing_source: "models.dev",
+      pricing_catalog_version: "2026.12.1-manvi-v1",
       today_cost_usd: 4.5,
       today_cost_nano_usd: 4_500_000_000,
       month_cost_usd: 12.0,
@@ -30,6 +31,7 @@ describe("spendHud", () => {
       total_output_tokens: 18_000,
       total_cache_read_tokens: 50_000,
       total_cache_creation_tokens: 10_000,
+      unpriced_events: 0,
       sessions: [
         {
           session_id: "s1",
@@ -72,6 +74,7 @@ describe("spendHud", () => {
         repo_path: "/repo",
         period_ym: "2026-11",
         pricing_source: "models.dev",
+        pricing_catalog_version: "2026.12.1-manvi-v1",
         today_cost_usd: 26,
         today_cost_nano_usd: 0,
         month_cost_usd: 26,
@@ -80,6 +83,7 @@ describe("spendHud", () => {
         total_output_tokens: 500,
         total_cache_read_tokens: 0,
         total_cache_creation_tokens: 0,
+        unpriced_events: 0,
         sessions: [],
         breakers: { enabled: true, daily_cap_usd: 25, session_cap_usd: 5 },
         breaker_status: {
