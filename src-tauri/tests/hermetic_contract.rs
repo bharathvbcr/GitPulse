@@ -326,6 +326,10 @@ const ALLOWED_ENV_NAMES: &[(&str, &str)] = &[
         "HOSTNAME",
         "read-only host name the daemon's status report shows (falling back to /etc/hostname), no state location",
     ),
+    (
+        "NO_COLOR",
+        "standard terminal display preference read by waylode-collisions for ANSI table output, no state location",
+    ),
 ];
 
 /// Every `const NAME: &str = "literal"` under `src`, by name. A name may be

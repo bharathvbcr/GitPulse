@@ -534,14 +534,21 @@ describe("the package's executables are installable", () => {
     }
   });
 
-  it("pins the five [[bin]] names the release bundles must hold, and every executable the manifests spawn is one", () => {
+  it("pins the six [[bin]] names the release bundles must hold, and every executable the manifests spawn is one", () => {
     // release.yml's verify step requires exactly these names inside each
     // installer (check-release-assets.mjs reads them from this same manifest),
     // so a binary a plugin spawns that is not a [[bin]] would never ship, and a
     // new [[bin]] becomes required in every bundle the moment it is declared.
     const cargo = readFileSync(path.join(ROOT, "src-tauri", "Cargo.toml"), "utf8");
     const bins = declaredBinaryNames(cargo);
-    expect([...bins].sort()).toEqual(["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "wayloded"]);
+    expect([...bins].sort()).toEqual([
+      "waylode",
+      "waylode-collisions",
+      "waylode-hook",
+      "waylode-mcp",
+      "waylode-ptyd",
+      "wayloded",
+    ]);
     for (const bin of spawnedExecutables()) {
       expect(bins, `a manifest spawns ${bin}, which no [[bin]] builds`).toContain(bin);
     }

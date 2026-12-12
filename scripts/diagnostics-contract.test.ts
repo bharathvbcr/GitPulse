@@ -54,6 +54,7 @@ describe("every shipped binary is wired for diagnostics", () => {
     // Without this the loop below passes vacuously on a parser change.
     expect(binaries.map((b) => b.name).sort()).toEqual([
       "waylode",
+      "waylode-collisions",
       "waylode-hook",
       "waylode-mcp",
       "waylode-ptyd",

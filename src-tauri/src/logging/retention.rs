@@ -41,7 +41,7 @@ const MAX_PRUNE_ERRORS: usize = 20;
 const PRUNE_INTERVAL: Duration = Duration::from_secs(DAY_SECS);
 
 /// Every binary this repository ships names its log from this list.
-pub(super) const CURRENT_STEMS: [&str; 5] = super::LOGGED_BINARIES;
+pub(super) const CURRENT_STEMS: [&str; 6] = super::LOGGED_BINARIES;
 /// The same binaries under their transition-era names, still installed beside
 /// the new ones and still writing to the legacy directory.
 pub(super) const LEGACY_STEMS: [&str; 5] = [

@@ -2115,16 +2115,20 @@ fn incomplete_parts(payload: &Value) -> Vec<String> {
     /// that say the *answer* is cut are read there.
     fn says_partial(key: &str, field: &Value, in_row: bool) -> bool {
         match key {
-            "deferred" | "truncated" | "deadline_expired" => *field == true,
+            "deferred" | "truncated" | "deadline_expired" | "claims_truncated" => *field == true,
             resources::RESULT_TRUNCATION_KEY => !field.is_null(),
             "walk_incomplete" => *field == true || field.as_str().is_some_and(|s| !s.is_empty()),
             "ok" => !in_row && *field == false,
             // A tool that could not look says so in words: DevMap's
             // `available: false` (with a `reason`) and a tool's own non-empty
-            // `error`. `error: ""` is the success form of some tools and
-            // `null` is none, so only a non-empty string counts.
+            // `error` / `claims_error`. `error: ""` is the success form of some
+            // tools and `null` is none, so only a non-empty string counts.
             "available" => !in_row && *field == false,
-            "error" => !in_row && field.as_str().is_some_and(|s| !s.is_empty()),
+            "error" | "claims_error" => !in_row && field.as_str().is_some_and(|s| !s.is_empty()),
+            "worktrees_unscanned" | "unscanned_worktrees" => {
+                !in_row && field.as_u64().is_some_and(|n| n > 0)
+            }
+            "scan_errors" => !in_row && field.as_array().is_some_and(|items| !items.is_empty()),
             other => !in_row && other.ends_with("_ok") && *field == false,
         }
     }
@@ -2956,6 +2960,26 @@ mod cli_tests {
                 json!({ "ledger": { "catch_up": { "error": "unreadable" } } }),
                 "ledger.catch_up.error",
             ),
+            (
+                json!({ "ok": true, "claims_error": "file-claims.jsonl unreadable" }),
+                "claims_error",
+            ),
+            (
+                json!({ "ok": true, "claims_truncated": true }),
+                "claims_truncated",
+            ),
+            (
+                json!({ "ok": true, "worktrees_unscanned": 2 }),
+                "worktrees_unscanned",
+            ),
+            (
+                json!({ "ok": true, "unscanned_worktrees": 1 }),
+                "unscanned_worktrees",
+            ),
+            (
+                json!({ "ok": true, "scan_errors": [{ "worktree": "/wt", "error": "boom" }] }),
+                "scan_errors",
+            ),
         ] {
             let outcome = call_outcome(&text_result(&payload), true);
             assert_eq!(
@@ -2979,6 +3003,15 @@ mod cli_tests {
             // `error: ""` is the success form of some tools; `null` is none.
             json!({ "ok": true, "error": "", "available": true }),
             json!({ "error": null, "merged": { "error": null } }),
+            // Empty/zero/false radar & claims markers stay complete.
+            json!({
+                "ok": true,
+                "claims_error": "",
+                "claims_truncated": false,
+                "worktrees_unscanned": 0,
+                "unscanned_worktrees": 0,
+                "scan_errors": []
+            }),
             // A row's own `available` / `error` is that row's verdict.
             json!({ "items": [{ "available": false }, { "error": "this row failed" }] }),
         ] {

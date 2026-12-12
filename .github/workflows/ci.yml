@@ -289,7 +289,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
 
-      # The headless binaries (waylode-hook, waylode-mcp, wayloded, waylode-ptyd)
+      # The headless binaries (waylode-hook, waylode-mcp, wayloded, waylode-ptyd, waylode-collisions)
       # build with no Tauri in the graph (spec 004 T-25). The stand-ins that make
       # that possible (desktop_headless.rs, workbench/*_headless.rs) are compiled
       # only here, so without this step they drift from the real modules unnoticed.
