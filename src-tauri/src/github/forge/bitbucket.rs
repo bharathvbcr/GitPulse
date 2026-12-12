@@ -5,7 +5,8 @@
 
 use super::{
     forge_http_request, lookup_forge_token, validate_https_api_base, ForgeIssue, ForgeKind,
-    ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgeRepoRef,
+    ForgeListResult, ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest,
+    ForgeRepoRef,
 };
 use crate::ipc_error::CommandError;
 use base64::Engine;
@@ -15,6 +16,11 @@ use url::Url;
 
 pub const BITBUCKET_KEYCHAIN_SERVICE: &str = "com.gitpulse.desktop.forge.bitbucket";
 const BITBUCKET_TOKEN_ENVS: &[&str] = &["BITBUCKET_TOKEN", "BITBUCKET_APP_PASSWORD"];
+const BITBUCKET_API_HOST: &str = "api.bitbucket.org";
+/// Per-page size bounded at 100 items so each HTTP response stays within the 512 KiB safety cap.
+pub const BITBUCKET_PAGE_SIZE: usize = 100;
+/// Maximum pages prefetched per listing (up to 200 items total).
+pub const BITBUCKET_MAX_PAGES: usize = 2;
 
 /// One file entry from Bitbucket's `GET /pullrequests/{id}/diffstat` endpoint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,8 +60,7 @@ impl BitbucketProvider {
         }
     }
 
-    fn get_json(&self, repo: &ForgeRepoRef, suffix: &str) -> Result<Vec<u8>, CommandError> {
-        let url = Self::repo_endpoint(repo, suffix)?;
+    fn get_url_json(&self, repo: &ForgeRepoRef, url: Url) -> Result<Vec<u8>, CommandError> {
         let auth = Self::auth_header_value(&repo.host);
         let mut headers = Vec::new();
         if let Some(ref value) = auth {
@@ -79,6 +84,27 @@ impl BitbucketProvider {
         Ok(resp.body)
     }
 
+    fn get_json(&self, repo: &ForgeRepoRef, suffix: &str) -> Result<Vec<u8>, CommandError> {
+        let url = Self::repo_endpoint(repo, suffix)?;
+        self.get_url_json(repo, url)
+    }
+
+    fn list_paginated<T, P>(
+        &self,
+        repo: &ForgeRepoRef,
+        suffix: &str,
+        parse: P,
+    ) -> Result<ForgeListResult<T>, CommandError>
+    where
+        P: Fn(&[u8]) -> Result<BitbucketParsedPage<T>, CommandError>,
+    {
+        let initial_url = Self::repo_endpoint(repo, suffix)?;
+        collect_bitbucket_pages(BITBUCKET_MAX_PAGES, initial_url, |url| {
+            let body = self.get_url_json(repo, url)?;
+            parse(&body)
+        })
+    }
+
     /// Fetches per-file diffstat for a Bitbucket pull request.
     pub fn fetch_pr_diffstat(
         &self,
@@ -90,6 +116,88 @@ impl BitbucketProvider {
     }
 }
 
+pub(crate) struct BitbucketParsedPage<T> {
+    pub items: Vec<T>,
+    pub size: Option<usize>,
+    pub next: Option<String>,
+}
+
+/// Validates a Bitbucket `next` pagination URL against SSRF and ensures it stays
+/// on `api.bitbucket.org` so credentials are never forwarded to another host.
+pub(crate) fn validate_bitbucket_next_url(raw_next: &str) -> Result<Url, CommandError> {
+    let url = validate_https_api_base(raw_next)?;
+    if !url
+        .host_str()
+        .is_some_and(|h| h.eq_ignore_ascii_case(BITBUCKET_API_HOST))
+    {
+        return Err(CommandError::from(
+            "Refusing Bitbucket pagination URL pointing outside api.bitbucket.org",
+        ));
+    }
+    Ok(url)
+}
+
+/// Fetches up to `max_pages` Bitbucket pages, validating each `next` link with
+/// [`validate_bitbucket_next_url`] and stopping gracefully if a follow-up page fails.
+pub(crate) fn collect_bitbucket_pages<T, F>(
+    max_pages: usize,
+    initial_url: Url,
+    mut fetch_url: F,
+) -> Result<ForgeListResult<T>, CommandError>
+where
+    F: FnMut(Url) -> Result<BitbucketParsedPage<T>, CommandError>,
+{
+    let limit = max_pages.max(1);
+    let first = fetch_url(initial_url)?;
+    let mut items = first.items;
+    let mut total_count = first.size;
+    let mut next_raw = first.next;
+    let mut pages_fetched: usize = 1;
+    let mut stopped_early = false;
+
+    while pages_fetched < limit {
+        let Some(candidate) = next_raw
+            .take()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        else {
+            break;
+        };
+        let next_url = match validate_bitbucket_next_url(&candidate) {
+            Ok(url) => url,
+            Err(_) => {
+                stopped_early = true;
+                break;
+            }
+        };
+        match fetch_url(next_url) {
+            Ok(page) => {
+                items.extend(page.items);
+                total_count = total_count.or(page.size);
+                next_raw = page.next;
+                pages_fetched += 1;
+            }
+            Err(_) => {
+                stopped_early = true;
+                break;
+            }
+        }
+    }
+
+    let has_next = next_raw.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let truncated =
+        stopped_early || has_next || total_count.is_some_and(|total| items.len() < total);
+    if !truncated && total_count.is_none() {
+        total_count = Some(items.len());
+    }
+
+    Ok(ForgeListResult {
+        items,
+        truncated,
+        total_count,
+    })
+}
+
 impl ForgeProvider for BitbucketProvider {
     fn kind(&self) -> ForgeKind {
         ForgeKind::Bitbucket
@@ -98,19 +206,34 @@ impl ForgeProvider for BitbucketProvider {
     fn list_pull_requests(
         &self,
         repo: &ForgeRepoRef,
-    ) -> Result<Vec<ForgePullRequest>, CommandError> {
-        let body = self.get_json(repo, "pullrequests?state=OPEN&pagelen=30")?;
-        parse_bitbucket_prs(&body)
+    ) -> Result<ForgeListResult<ForgePullRequest>, CommandError> {
+        self.list_paginated(
+            repo,
+            &format!("pullrequests?state=OPEN&pagelen={BITBUCKET_PAGE_SIZE}"),
+            parse_bitbucket_prs_page,
+        )
     }
 
-    fn list_pipelines(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgePipelineRun>, CommandError> {
-        let body = self.get_json(repo, "pipelines/?pagelen=20&sort=-created_on")?;
-        parse_bitbucket_pipelines(&body)
+    fn list_pipelines(
+        &self,
+        repo: &ForgeRepoRef,
+    ) -> Result<ForgeListResult<ForgePipelineRun>, CommandError> {
+        self.list_paginated(
+            repo,
+            &format!("pipelines/?pagelen={BITBUCKET_PAGE_SIZE}&sort=-created_on"),
+            parse_bitbucket_pipelines_page,
+        )
     }
 
-    fn list_issues(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgeIssue>, CommandError> {
-        let body = self.get_json(repo, "issues?pagelen=30")?;
-        parse_bitbucket_issues(&body)
+    fn list_issues(
+        &self,
+        repo: &ForgeRepoRef,
+    ) -> Result<ForgeListResult<ForgeIssue>, CommandError> {
+        self.list_paginated(
+            repo,
+            &format!("issues?pagelen={BITBUCKET_PAGE_SIZE}"),
+            parse_bitbucket_issues_page,
+        )
     }
 
     fn post_note(
@@ -146,6 +269,10 @@ impl ForgeProvider for BitbucketProvider {
 struct BbPage<T> {
     #[serde(default = "Vec::new")]
     values: Vec<T>,
+    #[serde(default)]
+    size: Option<usize>,
+    #[serde(default)]
+    next: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -298,9 +425,15 @@ struct BbCommentRaw {
 }
 
 pub fn parse_bitbucket_prs(bytes: &[u8]) -> Result<Vec<ForgePullRequest>, CommandError> {
+    Ok(parse_bitbucket_prs_page(bytes)?.items)
+}
+
+pub(crate) fn parse_bitbucket_prs_page(
+    bytes: &[u8],
+) -> Result<BitbucketParsedPage<ForgePullRequest>, CommandError> {
     let page: BbPage<BbPrRaw> = serde_json::from_slice(bytes)
         .map_err(|e| CommandError::from(format!("Invalid Bitbucket PR JSON: {e}")))?;
-    Ok(page
+    let items = page
         .values
         .into_iter()
         .map(|pr| {
@@ -340,7 +473,12 @@ pub fn parse_bitbucket_prs(bytes: &[u8]) -> Result<Vec<ForgePullRequest>, Comman
                 author,
             }
         })
-        .collect())
+        .collect();
+    Ok(BitbucketParsedPage {
+        items,
+        size: page.size,
+        next: page.next,
+    })
 }
 
 pub fn parse_bitbucket_diffstat(bytes: &[u8]) -> Result<Vec<BitbucketDiffStatEntry>, CommandError> {
@@ -367,9 +505,15 @@ pub fn parse_bitbucket_diffstat(bytes: &[u8]) -> Result<Vec<BitbucketDiffStatEnt
 }
 
 pub fn parse_bitbucket_issues(bytes: &[u8]) -> Result<Vec<ForgeIssue>, CommandError> {
+    Ok(parse_bitbucket_issues_page(bytes)?.items)
+}
+
+pub(crate) fn parse_bitbucket_issues_page(
+    bytes: &[u8],
+) -> Result<BitbucketParsedPage<ForgeIssue>, CommandError> {
     let page: BbPage<BbIssueRaw> = serde_json::from_slice(bytes)
         .map_err(|e| CommandError::from(format!("Invalid Bitbucket issues JSON: {e}")))?;
-    Ok(page
+    let items = page
         .values
         .into_iter()
         .map(|issue| {
@@ -404,13 +548,24 @@ pub fn parse_bitbucket_issues(bytes: &[u8]) -> Result<Vec<ForgeIssue>, CommandEr
                 author,
             }
         })
-        .collect())
+        .collect();
+    Ok(BitbucketParsedPage {
+        items,
+        size: page.size,
+        next: page.next,
+    })
 }
 
 pub fn parse_bitbucket_pipelines(bytes: &[u8]) -> Result<Vec<ForgePipelineRun>, CommandError> {
+    Ok(parse_bitbucket_pipelines_page(bytes)?.items)
+}
+
+pub(crate) fn parse_bitbucket_pipelines_page(
+    bytes: &[u8],
+) -> Result<BitbucketParsedPage<ForgePipelineRun>, CommandError> {
     let page: BbPage<BbPipelineRaw> = serde_json::from_slice(bytes)
         .map_err(|e| CommandError::from(format!("Invalid Bitbucket pipelines JSON: {e}")))?;
-    Ok(page
+    let items = page
         .values
         .into_iter()
         .map(|p| {
@@ -453,7 +608,12 @@ pub fn parse_bitbucket_pipelines(bytes: &[u8]) -> Result<Vec<ForgePipelineRun>, 
                 updated_at: p.completed_on.unwrap_or(p.created_on),
             }
         })
-        .collect())
+        .collect();
+    Ok(BitbucketParsedPage {
+        items,
+        size: page.size,
+        next: page.next,
+    })
 }
 
 pub fn parse_bitbucket_comment(bytes: &[u8]) -> Result<ForgeNoteReceipt, CommandError> {
@@ -513,5 +673,111 @@ mod tests {
         .unwrap();
         assert_eq!(comment.id, "77");
         assert_eq!(comment.body, "Looks solid");
+    }
+
+    #[test]
+    fn parses_bitbucket_size_and_next_metadata() {
+        let page = parse_bitbucket_prs_page(
+            br#"{
+                "size": 240,
+                "next": "https://api.bitbucket.org/2.0/repositories/acme/app/pullrequests?page=2&pagelen=100",
+                "values": [{
+                    "id": 12,
+                    "title": "Add pagination",
+                    "state": "OPEN"
+                }]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.size, Some(240));
+        assert_eq!(
+            page.next.as_deref(),
+            Some("https://api.bitbucket.org/2.0/repositories/acme/app/pullrequests?page=2&pagelen=100")
+        );
+    }
+
+    #[test]
+    fn validate_bitbucket_next_url_enforces_https_and_bitbucket_host() {
+        assert!(validate_bitbucket_next_url(
+            "https://api.bitbucket.org/2.0/repositories/acme/app/pullrequests?page=2"
+        )
+        .is_ok());
+        assert!(validate_bitbucket_next_url(
+            "http://api.bitbucket.org/2.0/repositories/acme/app/pullrequests?page=2"
+        )
+        .is_err());
+        assert!(validate_bitbucket_next_url("https://127.0.0.1/2.0/next").is_err());
+        assert!(validate_bitbucket_next_url("https://evil.example/2.0/next").is_err());
+    }
+
+    #[test]
+    fn collect_bitbucket_pages_follows_up_to_two_pages_and_stops_safely() {
+        let initial = Url::parse(
+            "https://api.bitbucket.org/2.0/repositories/acme/app/pullrequests?state=OPEN&pagelen=100",
+        )
+        .unwrap();
+        let page2 = "https://api.bitbucket.org/2.0/repositories/acme/app/pullrequests?state=OPEN&pagelen=100&page=2";
+        let page3 = "https://api.bitbucket.org/2.0/repositories/acme/app/pullrequests?state=OPEN&pagelen=100&page=3";
+
+        // 140 items across 2 pages -> complete, not truncated.
+        let complete = collect_bitbucket_pages(BITBUCKET_MAX_PAGES, initial.clone(), |url| {
+            if url.as_str() == initial.as_str() {
+                Ok(BitbucketParsedPage {
+                    items: (0..100).collect(),
+                    size: Some(140),
+                    next: Some(page2.to_string()),
+                })
+            } else {
+                assert_eq!(url.as_str(), page2);
+                Ok(BitbucketParsedPage {
+                    items: (100..140).collect(),
+                    size: Some(140),
+                    next: None,
+                })
+            }
+        })
+        .unwrap();
+        assert_eq!(complete.items.len(), 140);
+        assert!(!complete.truncated);
+        assert_eq!(complete.total_count, Some(140));
+
+        // 310 items with page 3 remaining -> stops at 200 items, truncated=true.
+        let mut calls = 0;
+        let capped = collect_bitbucket_pages(BITBUCKET_MAX_PAGES, initial.clone(), |url| {
+            calls += 1;
+            if url.as_str() == initial.as_str() {
+                Ok(BitbucketParsedPage {
+                    items: (0..100).collect(),
+                    size: Some(310),
+                    next: Some(page2.to_string()),
+                })
+            } else {
+                Ok(BitbucketParsedPage {
+                    items: (100..200).collect(),
+                    size: Some(310),
+                    next: Some(page3.to_string()),
+                })
+            }
+        })
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(capped.items.len(), 200);
+        assert!(capped.truncated);
+        assert_eq!(capped.total_count, Some(310));
+
+        // Hostile next URL -> refuses page 2, keeps page 1, marks truncated=true.
+        let hostile = collect_bitbucket_pages(BITBUCKET_MAX_PAGES, initial.clone(), |url| {
+            assert_eq!(url.as_str(), initial.as_str());
+            Ok(BitbucketParsedPage {
+                items: (0..100).collect(),
+                size: Some(250),
+                next: Some("https://evil.example/steal-token".to_string()),
+            })
+        })
+        .unwrap();
+        assert_eq!(hostile.items.len(), 100);
+        assert!(hostile.truncated);
+        assert_eq!(hostile.total_count, Some(250));
     }
 }
