@@ -125,6 +125,7 @@
     role="dialog"
     aria-modal="true"
     aria-labelledby="quick-enhance-title"
+    tabindex="-1"
   >
     <header class="px-[18px] pt-4 pb-2.5 flex items-start justify-between gap-3">
       <div class="min-w-0">

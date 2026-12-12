@@ -1,3 +1,5 @@
+import { isDialogEscape } from "../keyboard/dialogEscape";
+
 export interface FocusableProbe {
   hasAttribute(qualifiedName: string): boolean;
   getAttribute(qualifiedName: string): string | null;
@@ -112,6 +114,13 @@ export interface TrapFocusOptions {
   autofocus?: boolean;
   /** Preferred initial-focus target; consulted only when autofocus is set. */
   initial?: () => HTMLElement | null;
+  /**
+   * Called when Escape is pressed inside the dialog (ignoring IME composition).
+   * Calls `preventDefault()` and `stopPropagation()` before invoking the callback.
+   * Because the listener runs in the bubble phase on `node`, an inner control
+   * that calls `event.stopPropagation()` suppresses this callback.
+   */
+  onEscape?: () => void;
 }
 
 /**
@@ -149,6 +158,12 @@ export function trapFocus(node: HTMLElement, options: TrapFocusOptions = {}) {
   };
 
   function onKeyDown(event: KeyboardEvent) {
+    if (config.onEscape && isDialogEscape(event)) {
+      event.preventDefault();
+      event.stopPropagation();
+      config.onEscape();
+      return;
+    }
     if (event.key !== "Tab" || event.altKey || event.ctrlKey || event.metaKey) {
       return;
     }

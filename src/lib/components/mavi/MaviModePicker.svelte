@@ -78,10 +78,13 @@
       escape: "capture",
       resize: true,
     },
-    onDismiss: (reason) => {
+    focus: {
+      enter: true,
+      restoreOnEscape: !isBusy,
+    },
+    onDismiss: () => {
       if (isBusy) return;
       close();
-      if (reason === "escape") restoreFocusTo(triggerEl);
     },
   });
 

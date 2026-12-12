@@ -35,7 +35,9 @@
 
 import type { TransitionConfig } from "svelte/transition";
 import { clampMenuPosition } from "../branches/menuPosition";
+import { isDialogEscape } from "../keyboard/dialogEscape";
 import { shouldDismissOverlay } from "./dismiss";
+import { enumerateFocusables } from "./focusTrap";
 import { headerTransition } from "./headerMotion";
 
 /**
@@ -125,6 +127,24 @@ export interface PopoverDismissOptions {
   escape?: "capture" | "bubble" | "none";
 }
 
+export interface PopoverFocusOptions {
+  /**
+   * Move focus into the panel on mount: `initial()` when it returns an element,
+   * else the first focusable descendant, else the panel itself (adding
+   * `tabindex="-1"` if needed so empty-state dialogs still receive focus).
+   */
+  enter?: boolean;
+  /** Preferred initial-focus target when `enter` is enabled. */
+  initial?: () => HTMLElement | null | undefined;
+  /**
+   * Restore focus when Escape dismisses the popover.
+   * - `true`: restore to `anchor.element` (when element-anchored) or the
+   *   element that held focus when the popover mounted.
+   * - an element or getter: restore to that specific element.
+   */
+  restoreOnEscape?: boolean | HTMLElement | null | (() => HTMLElement | null | undefined);
+}
+
 export interface PopoverOptions {
   /**
    * Where to put the panel. Omitted, the action positions nothing and does
@@ -143,6 +163,8 @@ export interface PopoverOptions {
   inset?: number;
   dismiss?: PopoverDismissOptions;
   onDismiss?: (reason: DismissReason) => void;
+  /** Optional focus-entry on open and focus-restoration on Escape dismissal. */
+  focus?: PopoverFocusOptions;
   /**
    * Re-measure and re-place when this value changes. Position already
    * follows the anchor; this is for content that changes the panel's *size*
@@ -162,6 +184,10 @@ type ListenerKind = "pointer" | "contextmenu" | "scroll" | "resize" | "escape";
  */
 function isNodeLike(value: unknown): value is Node {
   return typeof value === "object" && value !== null && "nodeType" in value;
+}
+
+function isFocusableLike(value: unknown): value is HTMLElement {
+  return typeof value === "object" && value !== null && typeof (value as { focus?: unknown }).focus === "function";
 }
 
 /** One window listener: event name, handler, capture phase. */
@@ -199,8 +225,48 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
 
   let config = options;
   const active = new Map<ListenerKind, () => void>();
+  const activeOnMount = typeof document === "undefined" ? null : (document.activeElement as unknown);
+  const previousFocused = isFocusableLike(activeOnMount) ? activeOnMount : null;
 
   const fire = (reason: DismissReason) => config.onDismiss?.(reason);
+
+  const resolveRestoreTarget = (): HTMLElement | null | undefined => {
+    const opt = config.focus?.restoreOnEscape;
+    if (!opt) return null;
+    if (typeof opt === "function") return opt();
+    if (opt === true) {
+      if (config.anchor?.kind === "element" && config.anchor.element) {
+        return config.anchor.element;
+      }
+      return previousFocused;
+    }
+    return opt;
+  };
+
+  const enterFocus = () => {
+    if (!config.focus?.enter) return;
+    const preferred = config.focus.initial?.() ?? null;
+    if (isFocusableLike(preferred)) {
+      preferred.focus();
+      return;
+    }
+    const first =
+      typeof node.querySelectorAll === "function"
+        ? enumerateFocusables(node).find((el): el is HTMLElement => isFocusableLike(el))
+        : undefined;
+    if (first) {
+      first.focus();
+      return;
+    }
+    if (
+      typeof node.hasAttribute === "function" &&
+      !node.hasAttribute("tabindex") &&
+      typeof node.setAttribute === "function"
+    ) {
+      node.setAttribute("tabindex", "-1");
+    }
+    if (isFocusableLike(node)) node.focus();
+  };
 
   /**
    * A text field inside the panel has focus. Scroll and resize are passive:
@@ -254,10 +320,12 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
   };
 
   const onKey = (event: KeyboardEvent) => {
-    if (event.key !== "Escape") return;
+    if (!isDialogEscape(event)) return;
     event.preventDefault();
     if (config.dismiss?.escape === "capture") event.stopPropagation();
+    const restoreTarget = resolveRestoreTarget();
     fire("escape");
+    if (restoreTarget) restoreFocusTo(restoreTarget);
   };
 
   const place = () => {
@@ -356,6 +424,7 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
 
   syncListeners();
   place();
+  enterFocus();
 
   // Svelte 5 calls action `update()` before inner conditional blocks settle layout,
   // and live-updating popovers can also change box size between ticks. Observe

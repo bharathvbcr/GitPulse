@@ -220,10 +220,11 @@
     out:fade={backdropFadeOut()}
   >
     <div
-      use:trapFocus
+      use:trapFocus={{ onEscape: () => { if (!busy) onClose?.(); } }}
       role="dialog"
       aria-modal="true"
       aria-labelledby="forge-import-modal-title"
+      tabindex="-1"
       class="gp-card w-full max-w-3xl max-h-[85vh] flex flex-col bg-surface shadow-float overflow-hidden"
       in:scale={cardScale()}
       out:scale={cardScaleOut()}

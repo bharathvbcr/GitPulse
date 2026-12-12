@@ -639,6 +639,7 @@
     estimate: { width: 272, height: 220 },
     inset: 8,
     dismiss: { inside: "[data-terminal-recipes-menu], [data-terminal-recipes-btn]", pointer: "pointerdown" as const, escape: "capture" as const },
+    focus: { enter: true, restoreOnEscape: true },
     onDismiss: () => (recipesMenuOpen = false),
   });
   let draggedTabId = $state<string | null>(null);
@@ -8383,6 +8384,7 @@
         style="z-index: {LAYERS.MENU}"
         role="dialog"
         aria-label="Split-pane recipes"
+        tabindex="-1"
       >
         <div class="flex items-center justify-between gap-2">
           <span class="gp-label">Split-pane recipes</span>

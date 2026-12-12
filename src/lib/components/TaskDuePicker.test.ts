@@ -61,7 +61,7 @@ describe("TaskDuePicker", () => {
   });
 
   it("closes without also closing the task sheet behind it", () => {
-    expect(source).toContain('event.key === "Escape"');
+    expect(source).toContain("isDialogEscape(event)");
     expect(source).toContain("event.stopPropagation()");
     expect(source).toContain("shouldDismissOverlay");
     expect(source).toContain("[data-task-due-picker], [data-task-due-popup]");

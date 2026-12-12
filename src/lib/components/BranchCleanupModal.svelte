@@ -323,7 +323,7 @@
       in:scale={cardScale()}
       out:scale={cardScaleOut()}
       onclick={(e) => e.stopPropagation()}
-      use:trapFocus
+      use:trapFocus={{ onEscape: onClose }}
       role="dialog"
       tabindex="-1"
       aria-modal="true"

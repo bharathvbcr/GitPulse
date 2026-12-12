@@ -24,9 +24,10 @@
    * inside it. That dance has no shared owner yet; this is the tenth copy and
    * should be the last before it gets one.
    */
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import { CalendarDays, ChevronDown, ChevronLeft, ChevronRight, Clock, WandSparkles } from "@lucide/svelte";
   import { portal } from "../dom/portal";
+  import { isDialogEscape } from "../keyboard/dialogEscape";
   import { LAYERS } from "../ui/layers";
   import { shouldDismissOverlay } from "../ui/dismiss";
   import { clampMenuPosition } from "../branches/menuPosition";
@@ -62,6 +63,7 @@
   let open = $state(false);
   let triggerEl: HTMLButtonElement | undefined = $state();
   let popupEl: HTMLDivElement | undefined = $state();
+  let phraseInputEl: HTMLInputElement | undefined = $state();
   let pos = $state({ left: 0, top: 0 });
   let phrase = $state("");
   /**
@@ -102,6 +104,7 @@
     if (open) { close(); return; }
     fit({ width: 286, height: 360 });
     open = true;
+    void tick().then(() => phraseInputEl?.focus());
   }
 
   /** Write a new deadline, keeping the clock the reader already chose. */
@@ -149,7 +152,7 @@
     };
     const onKey = (event: KeyboardEvent) => {
       if (!open) return;
-      if (event.key === "Escape") {
+      if (isDialogEscape(event)) {
         // Capture phase, and stopped here: one Escape closes the popover, not
         // the popover and the task sheet behind it.
         event.preventDefault();
@@ -211,6 +214,7 @@
     <div class="phrase-row">
       <WandSparkles size={12} class="shrink-0 text-textMuted" aria-hidden="true" />
       <input
+        bind:this={phraseInputEl}
         class="phrase"
         type="text"
         bind:value={phrase}
