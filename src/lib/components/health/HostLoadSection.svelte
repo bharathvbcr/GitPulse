@@ -23,10 +23,12 @@
   import HostLoadLeases from "./HostLoadLeases.svelte";
   import {
     admitAnyway,
+    cancelQueuedLaunch,
     hostLoadStatus,
     refreshHostLoad,
     terminateOrphan,
     type Orphan,
+    type QueuedLaunch,
   } from "../../stores/hostLoadStore";
   import {
     isMasterStewardEnabled,
@@ -47,9 +49,12 @@
     describeReading,
     fastestWriter,
     formatAge,
+    formatOrdinal,
+    formatQueueWait,
     levelLabel,
     memguardLine,
     previousBootLines,
+    queuedBindingDescription,
     sensorStateLabel,
     traceRow,
   } from "../../health/hostLoad";
@@ -95,6 +100,14 @@
     { label: "Memory" },
     { label: "Action", hideLabel: true, width: "w-32" },
   ]);
+  const LAUNCH_QUEUE_COLUMNS = Object.freeze([
+    { label: "Place" },
+    { label: "Launch" },
+    { label: "Priority" },
+    { label: "Waiting for" },
+    { label: "Elapsed" },
+    { label: "Action", hideLabel: true, width: "w-24" },
+  ]);
 
   /** A failed action as one sentence for an outcome line: headline, then reason. */
   function failureText(action: FailureAction, cause: unknown): string {
@@ -115,6 +128,7 @@
   const host = $derived(snap?.host ?? null);
   const fillLine = $derived(status ? fillRateLine(snap, status.governor.disk_fill) : null);
   const procs = $derived(status?.procs ?? null);
+  const launchQueue = $derived(status?.launch_queue ?? []);
   const fastest = $derived(procs ? fastestWriter(procs.sessions, procs.sessions_truncated) : null);
   const steward = $derived($manviSteward);
   const latestStewardTick = $derived(steward.history.length > 0 ? steward.history[0] : null);
@@ -204,6 +218,23 @@
 
   let admitting = $state(false);
   let admitOutcome = $state("");
+  let cancellingTicket = $state<string | null>(null);
+  let queueOutcome = $state("");
+
+  async function cancelQueued(entry: QueuedLaunch) {
+    cancellingTicket = entry.ticket_id;
+    queueOutcome = "";
+    try {
+      const removed = await cancelQueuedLaunch(entry.ticket_id);
+      queueOutcome = removed
+        ? `Cancelled queued launch (${entry.label}).`
+        : "That launch was already admitted or removed.";
+    } catch (cause) {
+      queueOutcome = failureText({ verb: "cancel", object: "queued launch" }, cause);
+    } finally {
+      cancellingTicket = null;
+    }
+  }
 
   /** A person's "Admit anyway": the backend asks in a native dialog, then admits for two minutes. */
   async function admit() {
@@ -294,7 +325,7 @@
 
     <div class="rounded-2xl border border-edge bg-surface p-3 shadow-card space-y-1" data-testid="host-load-governor">
       <p class="text-textPrimary font-medium" data-testid="host-load-governor-shedding">{governorLine(status.governor)}</p>
-      <p class="{status.governor.verdict.admit ? 'text-textMuted' : 'text-warn'}" data-testid="host-load-governor-admission">{admissionLine(status.governor)}</p>
+      <p class="{status.governor.verdict.admit ? 'text-textMuted' : 'text-warn'}" data-testid="host-load-governor-admission">{admissionLine(status.governor, launchQueue.length)}</p>
       <p class="text-textMuted" data-testid="host-load-exec-latency">{execLatencyLine(status.governor)}</p>
       {#if fillLine}
         <p class="{status.governor.disk_fill?.tier === 'severe' ? 'text-warn' : 'text-textMuted'}" data-testid="host-load-disk-fill">{fillLine}</p>
@@ -319,6 +350,41 @@
         <p class="text-textMuted" data-testid="host-load-admit-outcome">{admitOutcome}</p>
       {/if}
     </div>
+
+    {#if launchQueue.length > 0}
+      <div class="rounded-2xl border border-warn/35 bg-warn/5 p-3 shadow-card space-y-2" data-testid="host-load-launch-queue">
+        <div class="flex items-center justify-between gap-2">
+          <h4 class="gp-label">Queued launches ({launchQueue.length})</h4>
+          <span class="text-textMuted">Admitted one at a time when host load clears</span>
+        </div>
+        <HealthTable caption="Agent launches waiting for host load" columns={LAUNCH_QUEUE_COLUMNS}>
+          {#each keyedList(launchQueue, (entry) => entry.ticket_id) as { item: entry, key } (key)}
+            <tr>
+              <td class="px-3 py-1.5 font-mono text-warn">{formatOrdinal(entry.position)}</td>
+              <td class="px-3 py-1.5 text-textPrimary">{entry.label}</td>
+              <td class="px-3 py-1.5 text-textMuted">{entry.priority === "interactive" ? "Interactive" : "Subagent"}</td>
+              <td class="px-3 py-1.5 text-textMuted">{queuedBindingDescription(entry)}</td>
+              <td class="px-3 py-1.5 font-mono text-textMuted">{formatQueueWait(entry.waited_s)}</td>
+              <td class="px-3 py-1.5">
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-size="sm"
+                  disabled={cancellingTicket === entry.ticket_id}
+                  onclick={() => void cancelQueued(entry)}
+                  data-testid="host-load-cancel-queued"
+                >Cancel</button>
+              </td>
+            </tr>
+          {/each}
+        </HealthTable>
+        {#if queueOutcome}
+          <p class="text-textMuted" data-testid="host-load-queue-outcome">{queueOutcome}</p>
+        {/if}
+      </div>
+    {:else if queueOutcome}
+      <p class="text-textMuted" data-testid="host-load-queue-outcome">{queueOutcome}</p>
+    {/if}
 
     {#if host && snap}
       <dl class="grid grid-cols-2 @2xl:grid-cols-4 gap-2" data-testid="host-load-readings">

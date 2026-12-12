@@ -264,6 +264,20 @@ describe("the agent handoff has one implementation", () => {
       'settings = reconcileHandoff({ provider: pending.provider, kind: pending.kind ?? "external_terminal", permission: pending.permission_mode, keepWarm: settings.keepWarm });'
     );
   });
+
+  it("surfaces queued launches in TaskHandoffQueuedCard and keeps the sheet closable while queued", () => {
+    const queuedCard = readFileSync(new URL("./TaskHandoffQueuedCard.svelte", import.meta.url), "utf8");
+    const compiled = compile(queuedCard, { filename: "TaskHandoffQueuedCard.svelte" });
+    expect(compiled.warnings).toEqual([]);
+    expect(queuedCard).toContain("Queued for host load");
+    expect(queuedCard).toContain("Cancel queue");
+    expect(queuedCard).toContain("Admit anyway");
+    expect(form).toContain("<TaskHandoffQueuedCard");
+    expect(form).toContain("cancelQueuedLaunch(queuedTicket.ticket_id)");
+    expect(form).toContain("LAUNCH_QUEUE_CANCELLED");
+    expect(sheet).toContain("Queued in Host-Load Governor");
+    expect(sheet).toContain('data-testid="handoff-queued-done"');
+  });
 });
 
 

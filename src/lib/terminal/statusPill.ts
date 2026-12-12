@@ -11,7 +11,8 @@
 import { displayName, isCaseInsensitiveFs, sameRepo, type PathIdentityOptions } from "../repos/paths";
 import { describeCheckout, groupSessionsByRepository, type CheckoutTab } from "./checkoutLabel";
 import { waitingLabel } from "../health/leases";
-import type { LeaseWaiter } from "../stores/hostLoadStore";
+import { launchQueuePillLabel } from "../health/hostLoad";
+import type { LeaseWaiter, QueuedLaunch } from "../stores/hostLoadStore";
 import { isProvablyIdle, type TerminalContext } from "./sessionContext";
 import {
   cleanTabName,
@@ -207,6 +208,8 @@ export function terminalPillView(
     activity?: Readonly<Record<string, TerminalContext | null | undefined>>;
     /** Builds waiting for a lease slot; a session at its head of one says so. Absent says nothing. */
     buildQueue?: readonly LeaseWaiter[];
+    /** Agent launches waiting in the Host-Load Governor admission queue. */
+    launchQueue?: readonly QueuedLaunch[];
     identity?: PathIdentityOptions;
     /** Open dock tab count in the current repository (including Browser/File tabs). */
     openTabs?: number;
@@ -299,7 +302,18 @@ export function terminalPillView(
     };
   });
   const focusKey = views.length === 1 && views[0].canReveal ? views[0].key : null;
+  const hostQueueLabel = launchQueuePillLabel(input.launchQueue);
   if (views.length === 0) {
+    if (hostQueueLabel) {
+      return {
+        summary: hostQueueLabel,
+        highlightedLauncher: null,
+        detail: hostQueueLabel,
+        alive: 0,
+        sessions: [],
+        focusKey: null,
+      };
+    }
     const openCount = Math.max(0, Math.trunc(input.openTabs ?? 0));
     if (openCount > 0) {
       const tabsLabel = openCount === 1 ? "1 tab" : `${openCount} tabs`;
@@ -323,11 +337,11 @@ export function terminalPillView(
   }
   if (views.length === 1) {
     const only = views[0];
-    const summary = line(only.name, only.attention || only.phrase);
+    const summary = hostQueueLabel && !only.attention ? hostQueueLabel : line(only.name, only.attention || only.phrase);
     return {
       summary,
       highlightedLauncher: only.launcherKind,
-      detail: summary,
+      detail: hostQueueLabel ? `${line(only.name, only.attention || only.phrase)} · ${hostQueueLabel}` : summary,
       alive: 1,
       sessions: views,
       focusKey,
@@ -338,12 +352,14 @@ export function terminalPillView(
     ? views.find((view) => Boolean(view.isActive) && view.isCurrentRepo)
     : undefined;
   const highlighted = urgent ?? activeHere ?? null;
-  const summary = highlighted
-    ? line(highlighted.name, highlighted.attention || highlighted.phrase)
-    : null;
+  const summary = urgent
+    ? line(urgent.name, urgent.attention || urgent.phrase)
+    : hostQueueLabel ?? (highlighted ? line(highlighted.name, highlighted.attention || highlighted.phrase) : null);
   const detail = urgent
     ? `${views.length} sessions · ${line(urgent.name, urgent.attention || null)}`
-    : `${views.length} sessions`;
+    : hostQueueLabel
+      ? `${views.length} sessions · ${hostQueueLabel}`
+      : `${views.length} sessions`;
   return {
     summary,
     highlightedLauncher: highlighted?.launcherKind ?? null,

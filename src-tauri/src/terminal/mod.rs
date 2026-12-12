@@ -4874,11 +4874,48 @@ pub(crate) fn spawn_at_with_isolation(
     validate_pty_options(program.as_deref(), args.as_deref(), env.as_ref())?;
     let (repo, start) = place.resolve()?;
     // An agent CLI or any orchestrated child is a launch the load governor may
-    // refuse under severe memory pressure; the user's own interactive shell
-    // (no program and not orchestrated) is never gated.
+    // queue under severe memory pressure or the session cap; the user's own
+    // interactive shell (no program and not orchestrated) is never gated.
     if program.as_deref().is_some_and(|p| !p.trim().is_empty()) || orchestrated.is_some() {
-        crate::sysload::admit(crate::sysload::Site::PtySpawn, &repo.to_string_lossy())
-            .map_err(|refused| refused.message())?;
+        let repo_str = repo.to_string_lossy().into_owned();
+        let repo_name = repo
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&repo_str);
+        let (priority, label, prefix) = match &orchestrated {
+            Some(meta) => (
+                crate::sysload::LaunchPriority::Orchestrated,
+                format!("Subagent {} · {repo_name}", meta.launcher),
+                "child",
+            ),
+            None => (
+                crate::sysload::LaunchPriority::Interactive,
+                format!(
+                    "{} · {repo_name}",
+                    program
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .unwrap_or("Agent")
+                ),
+                "pty",
+            ),
+        };
+        let req = crate::sysload::LaunchQueueRequest {
+            ticket_id: crate::sysload::LaunchQueueRequest::next_ticket_id(prefix),
+            priority,
+            site: crate::sysload::Site::PtySpawn,
+            repo_path: repo_str,
+            label,
+            task_id: None,
+            run_id: None,
+            binding: None,
+            reason: crate::sysload::Reason::Pressure,
+            message: String::new(),
+        };
+        crate::sysload::admit_or_queue(req, crate::sysload::WaitOptions::default())
+            .map_err(|err| err.message())?;
     }
     let session_id = next_session_id();
     // The session's identity is minted here, once. Its launcher comes from the

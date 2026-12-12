@@ -1806,6 +1806,12 @@ fn in_process_governor(ask: fn(&Governor, Instant) -> bool) -> bool {
     })
 }
 
+/// Returns true when the app's in-process governor (backed by the sampler) is
+/// running in this process.
+pub(crate) fn in_process_running() -> bool {
+    APP_GOVERNOR.get().is_some()
+}
+
 /// A person's "Admit anyway": launches pass for [`OVERRIDE_WINDOW`]. Only the
 /// Tauri command behind a native confirmation calls this; there is no agent
 /// path to it.
@@ -1813,10 +1819,13 @@ pub fn grant_override() -> Result<(), String> {
     let Some(governor) = APP_GOVERNOR.get() else {
         return Err("the load governor is not running in this process".to_string());
     };
-    governor
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .grant_override(Instant::now());
+    {
+        governor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .grant_override(Instant::now());
+    }
+    super::launch_queue::on_override_granted();
     Ok(())
 }
 
@@ -1995,10 +2004,13 @@ pub fn grant_session_override() -> Result<(), String> {
     let Some(governor) = APP_GOVERNOR.get() else {
         return Err("the load governor is not running in this process".to_string());
     };
-    governor
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .grant_session_override(Instant::now());
+    {
+        governor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .grant_session_override(Instant::now());
+    }
+    super::launch_queue::on_override_granted();
     Ok(())
 }
 
