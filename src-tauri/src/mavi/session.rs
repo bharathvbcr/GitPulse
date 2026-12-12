@@ -226,6 +226,9 @@ pub(crate) struct Session {
     /// The conversation this session was started to resume, for the
     /// one-process-per-conversation check before its `init` line arrives.
     pub resumed: Option<String>,
+    /// Optional local history key (`thread_key`) for persisting bounded NDJSON
+    /// timeline entries on non-Claude backends (Codex, ACP).
+    history_key: Option<String>,
     events: Mutex<Option<mpsc::Sender<Msg>>>,
     stdin: Arc<Mutex<Option<mpsc::Sender<String>>>>,
     backend_ctrl: Mutex<Option<tokio::sync::mpsc::UnboundedSender<super::codex::BackendControl>>>,
@@ -326,6 +329,7 @@ impl Session {
             stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             exited: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             resumed,
+            history_key: None,
             events: Mutex::new(None),
             stdin: Arc::new(Mutex::new(Some(stdin_tx))),
             backend_ctrl: Mutex::new(None),
@@ -400,8 +404,10 @@ impl Session {
         model: Option<String>,
         config: crate::remote::codex_app_server::CodexLaunchConfig,
         emit: Emit,
-        resumed: Option<String>,
+        history: super::history::History,
+        thread_key: Option<String>,
     ) -> Result<Arc<Session>, String> {
+        let resumed = history.resumed.clone();
         let (ctrl_tx, ctrl_rx) =
             tokio::sync::mpsc::unbounded_channel::<super::codex::BackendControl>();
         let (session, msg_tx) = Self::new_backend_session(
@@ -411,7 +417,8 @@ impl Session {
             mode,
             model.clone(),
             emit,
-            resumed.clone(),
+            history,
+            thread_key,
             ctrl_tx,
         )?;
         super::codex::spawn_codex_driver(config, model, resumed, msg_tx, ctrl_rx)?;
@@ -419,28 +426,43 @@ impl Session {
     }
 
     /// Starts a Mavi session backed by `AcpClient` (`MaviBackend::Acp`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_acp(
         id: String,
         target: MaviTarget,
         mode: String,
+        acknowledged: bool,
         model: Option<String>,
         config: crate::acp::AcpLaunchConfig,
         cwd: String,
         emit: Emit,
+        history: super::history::History,
+        thread_key: Option<String>,
     ) -> Result<Arc<Session>, String> {
+        let resumed = history.resumed.clone();
         let (ctrl_tx, ctrl_rx) =
             tokio::sync::mpsc::unbounded_channel::<super::codex::BackendControl>();
         let (session, msg_tx) = Self::new_backend_session(
             id,
             MaviBackend::Acp,
             target,
-            mode,
+            mode.clone(),
             model.clone(),
             emit,
-            None,
+            history,
+            thread_key,
             ctrl_tx,
         )?;
-        super::codex::spawn_acp_driver(config, cwd, model, msg_tx, ctrl_rx)?;
+        super::codex::spawn_acp_driver(
+            config,
+            cwd,
+            model,
+            mode,
+            acknowledged,
+            resumed,
+            msg_tx,
+            ctrl_rx,
+        )?;
         Ok(session)
     }
 
@@ -452,10 +474,12 @@ impl Session {
         mode: String,
         model: Option<String>,
         emit: Emit,
-        resumed: Option<String>,
+        history: super::history::History,
+        thread_key: Option<String>,
         ctrl_tx: tokio::sync::mpsc::UnboundedSender<super::codex::BackendControl>,
     ) -> Result<(Arc<Session>, mpsc::Sender<Msg>), String> {
         let now = now_ms();
+        let resumed = history.resumed;
         let session = Arc::new(Session {
             id,
             backend,
@@ -467,6 +491,9 @@ impl Session {
             stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             exited: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             resumed,
+            history_key: thread_key
+                .map(|k| k.trim().to_owned())
+                .filter(|k| !k.is_empty()),
             events: Mutex::new(None),
             stdin: Arc::new(Mutex::new(None)),
             backend_ctrl: Mutex::new(Some(ctrl_tx)),
@@ -501,6 +528,13 @@ impl Session {
             alert: Mutex::new(super::alerts::Tracker::default()),
             emit,
         });
+        {
+            let mut core = session.core.lock().unwrap_or_else(|p| p.into_inner());
+            core.turns = history.turns;
+            for line in history.lines {
+                Self::push(&mut core, line, true);
+            }
+        }
         let (tx, rx) = mpsc::channel::<Msg>();
         *session.events.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx.clone());
         let processor = Arc::clone(&session);
@@ -821,7 +855,14 @@ impl Session {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
             Self::push(&mut core, line, true)
         };
+        self.persist_history_line(&entry.line);
         self.emit_entries(vec![entry]);
+    }
+
+    fn persist_history_line(&self, line: &str) {
+        if let Some(key) = self.history_key.as_deref() {
+            super::history::append_local_line(key, line);
+        }
     }
 
     fn write(&self, line: String) -> Result<(), String> {
@@ -861,20 +902,19 @@ impl Session {
         text: &str,
         attachments: &[wire::MaviAttachmentInput],
     ) -> Result<u64, String> {
-        // A Codex or ACP backend takes a turn as text only: refuse attachments
-        // rather than send the turn without them.
-        if self.has_backend_ctrl() && !attachments.is_empty() {
-            return Err(
-                "Attachments reach only Claude threads; this thread's agent cannot receive them."
-                    .into(),
-            );
-        }
         let local_root = match &self.target {
             MaviTarget::Local { root } => Some(root.as_str()),
             MaviTarget::Ssh { .. } => None,
         };
-        let (line, timeline_attachments) =
-            wire::user_message_with_attachments(text, attachments, local_root)?;
+        let (claude_line, backend_prepared, timeline_attachments) = if self.has_backend_ctrl() {
+            let prepared = wire::prepare_user_turn(text, attachments, local_root)?;
+            let timeline = prepared.timeline.clone();
+            (None, Some(prepared), timeline)
+        } else {
+            let (line, timeline) =
+                wire::user_message_with_attachments(text, attachments, local_root)?;
+            (Some(line), None, timeline)
+        };
         let started = std::time::Instant::now();
         loop {
             let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
@@ -926,12 +966,10 @@ impl Session {
             note["attachments"] = json!(timeline_attachments);
         }
         self.note("mavi_user", note);
-        let deliver = if self.has_backend_ctrl() {
-            self.send_backend(super::codex::BackendControl::SendTurn {
-                text: text.trim_end().to_owned(),
-            })
+        let deliver = if let Some(prepared) = backend_prepared {
+            self.send_backend(super::codex::BackendControl::SendTurn { prepared })
         } else {
-            self.write(line)
+            self.write(claude_line.expect("claude wire line prepared"))
         };
         if let Err(e) = deliver {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
@@ -1039,19 +1077,67 @@ impl Session {
         self.set_mode_with_timeout(mavi_mode, wire_mode, CONTROL_TIMEOUT)
     }
 
+    /// Changes a running Codex or ACP session's permission mode live.
+    pub(crate) fn set_mode_backend(
+        &self,
+        mavi_mode: String,
+        acknowledged: bool,
+    ) -> Result<MaviSummary, String> {
+        self.set_mode_backend_with_timeout(mavi_mode, acknowledged, CONTROL_TIMEOUT)
+    }
+
+    fn set_mode_backend_with_timeout(
+        &self,
+        mavi_mode: String,
+        acknowledged: bool,
+        timeout: Duration,
+    ) -> Result<MaviSummary, String> {
+        {
+            let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if core.phase == MaviPhase::Ended {
+                return Err("The agent has ended. Choose the mode and resume.".into());
+            }
+            if core.mode == mavi_mode {
+                return Ok(self.summary_of(&core));
+            }
+        }
+        let (tx, rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        self.send_backend(super::codex::BackendControl::SetMode {
+            mode: mavi_mode.clone(),
+            acknowledged,
+            reply: tx,
+        })?;
+        match rx.recv_timeout(timeout) {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => return Err(err),
+            Err(RecvTimeoutError::Timeout) => {
+                return Err("The agent did not confirm the permission mode change in time.".into());
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err("The agent ended before confirming the permission mode change.".into());
+            }
+        }
+        let (entry, summary) = {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            let entry = Self::apply_confirmed_mode(&mut core, &mavi_mode);
+            (entry, self.summary_of(&core))
+        };
+        if let Some(entry) = entry {
+            self.persist_history_line(&entry.line);
+            self.emit_entries(vec![entry]);
+            self.emit_status();
+        }
+        Ok(summary)
+    }
+
     fn set_mode_with_timeout(
         &self,
         mavi_mode: String,
         wire_mode: &'static str,
         timeout: Duration,
     ) -> Result<MaviSummary, String> {
-        // `set_permission_mode` is a Claude Code control request; a Codex or
-        // ACP backend has no live switch, so its mode is chosen at start.
         if self.has_backend_ctrl() {
-            return Err(
-                "This thread's agent cannot change mode while running. Stop it and resume in the new mode."
-                    .into(),
-            );
+            return self.set_mode_backend_with_timeout(mavi_mode, false, timeout);
         }
         let (request_id, rx) = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
@@ -1216,6 +1302,7 @@ impl Session {
                         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
                         Self::push(&mut core, line, true)
                     };
+                    self.persist_history_line(&entry.line);
                     batch.push(entry);
                     // A note answers something the person did: shown at once.
                     self.flush(&mut batch, &mut status_dirty);
@@ -1550,7 +1637,8 @@ impl Session {
         if let Some(value) = &prepared.value {
             dirty |= self.track(&mut core, value);
         }
-        let entry = Self::push(&mut core, prepared.text, prepared.keep);
+        let kept = prepared.keep;
+        let entry = Self::push(&mut core, prepared.text, kept);
         let mode_entry = confirmed_mode
             .as_deref()
             .and_then(|mode| Self::apply_confirmed_mode(&mut core, mode));
@@ -1560,6 +1648,13 @@ impl Session {
         if let Some((tx, outcome)) = pending_reply {
             let reply = outcome.map(|()| self.summary_of(&core));
             mode_reply = Some((tx, reply));
+        }
+        drop(core);
+        if kept {
+            self.persist_history_line(&entry.line);
+        }
+        if let Some(me) = &mode_entry {
+            self.persist_history_line(&me.line);
         }
         LineOutcome {
             entry,
@@ -3270,7 +3365,8 @@ done
             Some("gpt-5-codex".into()),
             cfg,
             emit,
-            None,
+            super::history::History::default(),
+            Some("thr-key-test".into()),
         )
         .unwrap();
 

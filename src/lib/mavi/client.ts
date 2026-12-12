@@ -7,6 +7,7 @@ import { invoke } from "../ipc/invoke";
 import type {
   MaviAttachmentInfo,
   MaviAttachmentInput,
+  MaviBackend,
   MaviConversationCheck,
   MaviEntry,
   MaviEventPayload,
@@ -53,6 +54,8 @@ export interface StartRequest {
   repoPath?: string;
   host?: string;
   dir?: string;
+  backend?: MaviBackend;
+  launcherId?: string;
   mode: MaviModeId;
   acknowledged?: boolean;
   model?: string;

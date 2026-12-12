@@ -575,11 +575,29 @@ fn push_file_reference(
 /// Returns the serialized `stream-json` line to write to the agent's stdin and
 /// the lightweight [`MaviAttachmentInfo`] list for the `mavi_user` timeline
 /// line (with `preview_data_url` always `None`).
-pub(crate) fn user_message_with_attachments(
+/// A validated inline image ready to be serialized for any Mavi backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PreparedImage {
+    pub media_type: String,
+    pub data_base64: String,
+    pub path: Option<String>,
+}
+
+/// A validated user turn with prompt text, inline images, and lightweight
+/// timeline attachment metadata.
+#[derive(Debug, Clone)]
+pub(crate) struct PreparedUserTurn {
+    pub prompt_text: String,
+    pub images: Vec<PreparedImage>,
+    pub timeline: Vec<MaviAttachmentInfo>,
+}
+
+/// Validates and prepares a user turn with optional attachments for any backend.
+pub(crate) fn prepare_user_turn(
     text: &str,
     attachments: &[MaviAttachmentInput],
     local_root: Option<&str>,
-) -> Result<(String, Vec<MaviAttachmentInfo>), String> {
+) -> Result<PreparedUserTurn, String> {
     let text = text.trim_end();
     if text.trim().is_empty() && attachments.is_empty() {
         return Err("Write a message first.".into());
@@ -593,7 +611,7 @@ pub(crate) fn user_message_with_attachments(
         ));
     }
 
-    let mut image_blocks: Vec<Value> = Vec::new();
+    let mut images: Vec<PreparedImage> = Vec::new();
     let mut ref_lines: Vec<String> = Vec::new();
     let mut timeline: Vec<MaviAttachmentInfo> = Vec::with_capacity(attachments.len());
     let mut total_image_bytes: usize = 0;
@@ -728,14 +746,11 @@ pub(crate) fn user_message_with_attachments(
                     }
                     total_image_bytes += bytes.len();
                     let canonical_b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                    image_blocks.push(json!({
-                        "type": "image",
-                        "source": {
-                            "type": "base64",
-                            "media_type": mime,
-                            "data": canonical_b64,
-                        }
-                    }));
+                    images.push(PreparedImage {
+                        media_type: mime.into(),
+                        data_base64: canonical_b64,
+                        path: att.path.clone(),
+                    });
                     if att.path.is_some() {
                         let shown = display_attachment_path(att, local_root);
                         ref_lines.push(format!("- {shown} (image, attached inline)"));
@@ -842,14 +857,11 @@ pub(crate) fn user_message_with_attachments(
                     }
                     total_image_bytes += buf.len();
                     let b64 = base64::engine::general_purpose::STANDARD.encode(&buf);
-                    image_blocks.push(json!({
-                        "type": "image",
-                        "source": {
-                            "type": "base64",
-                            "media_type": mime,
-                            "data": b64,
-                        }
-                    }));
+                    images.push(PreparedImage {
+                        media_type: mime.into(),
+                        data_base64: b64,
+                        path: att.path.clone(),
+                    });
                     let shown = display_attachment_path(att, local_root);
                     ref_lines.push(format!("- {shown} (image, attached inline)"));
                     timeline.push(MaviAttachmentInfo {
@@ -889,14 +901,41 @@ pub(crate) fn user_message_with_attachments(
         return Err("The message and attachment references exceed 256 KiB.".into());
     }
 
-    let wire_line = if image_blocks.is_empty() {
-        json!({"type":"user","message":{"role":"user","content":prompt_text}}).to_string()
+    Ok(PreparedUserTurn {
+        prompt_text,
+        images,
+        timeline,
+    })
+}
+
+pub(crate) fn user_message_with_attachments(
+    text: &str,
+    attachments: &[MaviAttachmentInput],
+    local_root: Option<&str>,
+) -> Result<(String, Vec<MaviAttachmentInfo>), String> {
+    let prepared = prepare_user_turn(text, attachments, local_root)?;
+    let wire_line = if prepared.images.is_empty() {
+        json!({"type":"user","message":{"role":"user","content":prepared.prompt_text}}).to_string()
     } else {
-        image_blocks.push(json!({"type":"text","text":prompt_text}));
-        json!({"type":"user","message":{"role":"user","content":image_blocks}}).to_string()
+        let mut blocks: Vec<Value> = prepared
+            .images
+            .into_iter()
+            .map(|img| {
+                json!({
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": img.media_type,
+                        "data": img.data_base64,
+                    }
+                })
+            })
+            .collect();
+        blocks.push(json!({"type":"text","text":prepared.prompt_text}));
+        json!({"type":"user","message":{"role":"user","content":blocks}}).to_string()
     };
 
-    Ok((wire_line, timeline))
+    Ok((wire_line, prepared.timeline))
 }
 
 /// A user turn.

@@ -54,6 +54,165 @@ pub fn codex_policy_for_mode(
     }
 }
 
+/// Maps a Mavi permission mode onto an optional ACP host permission callback.
+///
+/// Mirrors `codex_policy_for_mode`: `bypass` is strictly refused without
+/// `acknowledged == true`, and non-`bypass` modes reject `acknowledged == true`.
+/// - `inspect` / `plan`: allows read-only tool calls, denies mutations/execution.
+/// - `ask` / `preapproved` / `auto_review`: returns `None` so permission
+///   requests surface interactively in Mavi's UI.
+/// - `edit`: allows read/edit/file tool calls via `AllowOnce`, denies execution.
+/// - `bypass`: auto-allows via `AllowOnce` (or `AllowAlways` if offered),
+///   failing closed to `Cancel` if no allow option is presented.
+pub fn acp_permission_callback_for_mode(
+    mode: &str,
+    acknowledged: bool,
+) -> Result<Option<crate::acp::PermissionCallback>, String> {
+    if mode == "bypass" && !acknowledged {
+        return Err("Bypass mode requires explicit acknowledgement.".into());
+    }
+    if mode != "bypass" && acknowledged {
+        return Err("Only bypass mode takes an acknowledgement.".into());
+    }
+    let pick_allow = |params: &crate::acp::protocol::RequestPermissionParams| {
+        params
+            .options
+            .iter()
+            .find(|o| {
+                matches!(
+                    o.kind,
+                    crate::acp::protocol::PermissionOptionKind::AllowOnce
+                )
+            })
+            .or_else(|| {
+                params.options.iter().find(|o| {
+                    matches!(
+                        o.kind,
+                        crate::acp::protocol::PermissionOptionKind::AllowAlways
+                    )
+                })
+            })
+            .map(|o| AcpPermissionDecision::SelectOption {
+                option_id: o.option_id.clone(),
+            })
+            .unwrap_or(AcpPermissionDecision::Cancel)
+    };
+    match mode {
+        "inspect" | "plan" => {
+            let cb: crate::acp::PermissionCallback = Arc::new(
+                move |params: crate::acp::protocol::RequestPermissionParams| {
+                    let kind = params
+                        .tool_call
+                        .kind
+                        .as_deref()
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    let decision = if matches!(kind.as_str(), "read" | "search" | "fetch" | "think")
+                    {
+                        pick_allow(&params)
+                    } else {
+                        AcpPermissionDecision::Deny
+                    };
+                    Box::pin(async move { decision })
+                },
+            );
+            Ok(Some(cb))
+        }
+        "ask" | "preapproved" | "auto_review" => Ok(None),
+        "edit" => {
+            let cb: crate::acp::PermissionCallback = Arc::new(
+                move |params: crate::acp::protocol::RequestPermissionParams| {
+                    let kind = params
+                        .tool_call
+                        .kind
+                        .as_deref()
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    let decision = if matches!(
+                        kind.as_str(),
+                        "read"
+                            | "search"
+                            | "fetch"
+                            | "think"
+                            | "edit"
+                            | "write"
+                            | "delete"
+                            | "move"
+                    ) {
+                        pick_allow(&params)
+                    } else {
+                        AcpPermissionDecision::Deny
+                    };
+                    Box::pin(async move { decision })
+                },
+            );
+            Ok(Some(cb))
+        }
+        "bypass" => {
+            let cb: crate::acp::PermissionCallback = Arc::new(
+                move |params: crate::acp::protocol::RequestPermissionParams| {
+                    let decision = pick_allow(&params);
+                    Box::pin(async move { decision })
+                },
+            );
+            Ok(Some(cb))
+        }
+        other => Err(format!("Unsupported permission mode for ACP: {other}")),
+    }
+}
+
+/// Converts a validated [`super::wire::PreparedUserTurn`] into structured
+/// `codex app-server` `turn/start` `input` blocks.
+pub(crate) fn codex_turn_input(prepared: &super::wire::PreparedUserTurn) -> Vec<Value> {
+    let mut blocks = Vec::with_capacity(1 + prepared.images.len());
+    blocks.push(json!({ "type": "text", "text": prepared.prompt_text }));
+    for img in &prepared.images {
+        if let Some(path) = img.path.as_deref() {
+            blocks.push(json!({
+                "type": "localImage",
+                "path": path,
+            }));
+        } else {
+            blocks.push(json!({
+                "type": "image",
+                "url": format!("data:{};base64,{}", img.media_type, img.data_base64),
+            }));
+        }
+    }
+    blocks
+}
+
+/// Converts a validated [`super::wire::PreparedUserTurn`] into typed ACP
+/// [`ContentBlock`] entries (text, inline images, and file/directory resources).
+pub(crate) fn acp_prompt_blocks(prepared: &super::wire::PreparedUserTurn) -> Vec<ContentBlock> {
+    let mut blocks = Vec::with_capacity(1 + prepared.images.len() + prepared.timeline.len());
+    blocks.push(ContentBlock::text(prepared.prompt_text.clone()));
+    for img in &prepared.images {
+        blocks.push(ContentBlock::Image {
+            mime_type: Some(img.media_type.clone()),
+            uri: Some(format!(
+                "data:{};base64,{}",
+                img.media_type, img.data_base64
+            )),
+        });
+    }
+    for att in &prepared.timeline {
+        if matches!(att.kind.as_str(), "file" | "directory") {
+            if let Some(path) = att.path.as_deref() {
+                let mut res = json!({
+                    "uri": format!("file://{path}"),
+                    "name": att.name,
+                });
+                if let Some(mime) = att.mime_type.as_deref() {
+                    res["mimeType"] = json!(mime);
+                }
+                blocks.push(ContentBlock::Resource { resource: res });
+            }
+        }
+    }
+    blocks
+}
+
 /// Maps Mavi's `allow`/`deny` decision onto Codex's P0-4 decision surface.
 pub(crate) fn codex_decision_from_mavi(decision: super::wire::Decision) -> ApprovalDecisionKind {
     match decision {
@@ -523,10 +682,15 @@ pub fn translate_acp_event(event: &AcpEvent) -> TranslatedAcpEvent {
 }
 
 /// Control messages sent from synchronous `Session` methods (`send`, `answer`,
-/// `interrupt`, `stop`) to a Codex or ACP async driver task.
+/// `set_mode`, `interrupt`, `stop`) to a Codex or ACP async driver task.
 pub(crate) enum BackendControl {
     SendTurn {
-        text: String,
+        prepared: super::wire::PreparedUserTurn,
+    },
+    SetMode {
+        mode: String,
+        acknowledged: bool,
+        reply: std::sync::mpsc::SyncSender<Result<(), String>>,
     },
     Answer {
         request_id: String,
@@ -636,8 +800,9 @@ pub(crate) fn spawn_codex_driver(
             let mut stopped = false;
             while let Some(cmd) = ctrl_rx.recv().await {
                 match cmd {
-                    BackendControl::SendTurn { text } => {
-                        match client.turn_start(&thread_id, &text, None).await {
+                    BackendControl::SendTurn { prepared } => {
+                        let input = codex_turn_input(&prepared);
+                        match client.turn_start_with_input(&thread_id, input, None).await {
                             Ok(tid) => {
                                 *active_turn_id.lock().unwrap_or_else(|p| p.into_inner()) =
                                     Some(tid);
@@ -655,6 +820,18 @@ pub(crate) fn spawn_codex_driver(
                                 ));
                             }
                         }
+                    }
+                    BackendControl::SetMode {
+                        mode,
+                        acknowledged,
+                        reply,
+                    } => {
+                        let res = codex_policy_for_mode(&mode, acknowledged).map(
+                            |(approval_policy, sandbox_mode)| {
+                                client.set_host_policy(approval_policy, sandbox_mode);
+                            },
+                        );
+                        let _ = reply.send(res);
                     }
                     BackendControl::Answer {
                         request_id,
@@ -703,13 +880,18 @@ pub(crate) fn spawn_codex_driver(
 
 /// Spawns a background driver thread running an [`AcpClient`] session and
 /// feeding translated Mavi `Msg` events back to `Session::process`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_acp_driver(
     config: AcpLaunchConfig,
     cwd: String,
     model: Option<String>,
+    mode: String,
+    acknowledged: bool,
+    resumed: Option<String>,
     msg_tx: std::sync::mpsc::Sender<super::session::Msg>,
     mut ctrl_rx: tokio::sync::mpsc::UnboundedReceiver<BackendControl>,
 ) -> Result<(), String> {
+    let initial_callback = acp_permission_callback_for_mode(&mode, acknowledged)?;
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
     crate::supervisor::spawn_one_of_many("mavi-acp", "mavi", move || {
         let Ok(rt) = tokio::runtime::Builder::new_current_thread()
@@ -724,7 +906,7 @@ pub(crate) fn spawn_acp_driver(
             return;
         };
         rt.block_on(async move {
-            let client = match AcpClient::spawn(config, None) {
+            let client = match AcpClient::spawn(config, initial_callback) {
                 Ok(c) => {
                     let _ = ready_tx.send(Ok(()));
                     Arc::new(c)
@@ -753,16 +935,17 @@ pub(crate) fn spawn_acp_driver(
                 }
             };
             let session_id = sess.session_id;
-            let _ = msg_tx.send(super::session::Msg::Line(
-                json!({
-                    "type": "system",
-                    "subtype": "init",
-                    "session_id": session_id,
-                    "backend": "acp",
-                    "model": model,
-                })
-                .to_string(),
-            ));
+            let mut init_obj = json!({
+                "type": "system",
+                "subtype": "init",
+                "session_id": session_id,
+                "backend": "acp",
+                "model": model,
+            });
+            if let Some(prev) = resumed.as_deref() {
+                init_obj["resumed"] = json!(prev);
+            }
+            let _ = msg_tx.send(super::session::Msg::Line(init_obj.to_string()));
 
             let ev_client = Arc::clone(&client);
             let ev_tx = msg_tx.clone();
@@ -784,12 +967,13 @@ pub(crate) fn spawn_acp_driver(
             let mut stopped = false;
             while let Some(cmd) = ctrl_rx.recv().await {
                 match cmd {
-                    BackendControl::SendTurn { text } => {
+                    BackendControl::SendTurn { prepared } => {
                         let c = Arc::clone(&client);
                         let sid = session_id.clone();
                         let tx = msg_tx.clone();
+                        let blocks = acp_prompt_blocks(&prepared);
                         tokio::spawn(async move {
-                            let line = match c.prompt(sid, vec![ContentBlock::text(text)]).await {
+                            let line = match c.prompt(sid, blocks).await {
                                 Ok(res) => {
                                     let is_error = !matches!(res.stop_reason, StopReason::EndTurn);
                                     let subtype = match res.stop_reason {
@@ -821,6 +1005,16 @@ pub(crate) fn spawn_acp_driver(
                             };
                             let _ = tx.send(super::session::Msg::Line(line));
                         });
+                    }
+                    BackendControl::SetMode {
+                        mode,
+                        acknowledged,
+                        reply,
+                    } => {
+                        let res = acp_permission_callback_for_mode(&mode, acknowledged).map(|cb| {
+                            client.set_permission_callback(cb);
+                        });
+                        let _ = reply.send(res);
                     }
                     BackendControl::Answer {
                         request_id,
@@ -1100,5 +1294,75 @@ mod tests {
                 request_id: "tc-9".into()
             }
         );
+    }
+
+    #[test]
+    fn acp_permission_callback_enforces_bypass_ack_and_modes() {
+        assert!(acp_permission_callback_for_mode("bypass", false).is_err());
+        assert!(acp_permission_callback_for_mode("ask", true).is_err());
+        assert!(acp_permission_callback_for_mode("unknown", false).is_err());
+        assert!(acp_permission_callback_for_mode("ask", false)
+            .unwrap()
+            .is_none());
+        assert!(acp_permission_callback_for_mode("plan", false)
+            .unwrap()
+            .is_some());
+        assert!(acp_permission_callback_for_mode("edit", false)
+            .unwrap()
+            .is_some());
+        assert!(acp_permission_callback_for_mode("bypass", true)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn converts_prepared_turn_with_attachments_for_codex_and_acp() {
+        let prepared = wire::PreparedUserTurn {
+            prompt_text: "Check screenshot\n\nAttached files:\n- src/app.rs (file)".into(),
+            images: vec![
+                wire::PreparedImage {
+                    media_type: "image/png".into(),
+                    data_base64: "AAAA".into(),
+                    path: Some("/repo/shot.png".into()),
+                },
+                wire::PreparedImage {
+                    media_type: "image/jpeg".into(),
+                    data_base64: "BBBB".into(),
+                    path: None,
+                },
+            ],
+            timeline: vec![wire::MaviAttachmentInfo {
+                path: Some("/repo/src/app.rs".into()),
+                name: "app.rs".into(),
+                kind: "file".into(),
+                mime_type: Some("text/plain".into()),
+                size_bytes: Some(42),
+                preview_data_url: None,
+                warning: None,
+            }],
+        };
+
+        let codex_blocks = codex_turn_input(&prepared);
+        assert_eq!(codex_blocks.len(), 3);
+        assert_eq!(codex_blocks[0]["type"], "text");
+        assert_eq!(codex_blocks[1]["type"], "localImage");
+        assert_eq!(codex_blocks[1]["path"], "/repo/shot.png");
+        assert_eq!(codex_blocks[2]["type"], "image");
+        assert_eq!(codex_blocks[2]["url"], "data:image/jpeg;base64,BBBB");
+
+        let acp_blocks = acp_prompt_blocks(&prepared);
+        assert_eq!(acp_blocks.len(), 4);
+        assert!(matches!(&acp_blocks[0], ContentBlock::Text { .. }));
+        assert!(matches!(
+            &acp_blocks[1],
+            ContentBlock::Image {
+                mime_type: Some(m),
+                uri: Some(u)
+            } if m == "image/png" && u == "data:image/png;base64,AAAA"
+        ));
+        assert!(matches!(
+            &acp_blocks[3],
+            ContentBlock::Resource { resource } if resource["uri"] == "file:///repo/src/app.rs"
+        ));
     }
 }

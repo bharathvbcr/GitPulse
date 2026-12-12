@@ -12,7 +12,15 @@
   import { askConfirm } from "../../stores/modalStore";
   import { maviStore } from "../../mavi/store.svelte";
   import { stepRailThreadKey } from "../../mavi/triageJump";
-  import { STATUS_LABEL, STATUS_PRIORITY, statusTone, targetLabel, type ThreadRecord } from "../../mavi/threads";
+  import {
+    STATUS_LABEL,
+    STATUS_PRIORITY,
+    backendDisplayName,
+    statusTone,
+    targetLabel,
+    threadBackend,
+    type ThreadRecord,
+  } from "../../mavi/threads";
   import { formatAge } from "../../storage/format";
   import { createAdaptiveTimer } from "../../runtime/adaptiveTimer";
 
@@ -35,7 +43,8 @@
       const label = targetLabel(record.target);
       if (tokens.length > 0) {
         const statusText = STATUS_LABEL[maviStore.status(record)].toLowerCase();
-        const haystack = `${record.title.toLowerCase()} ${label.toLowerCase()} ${statusText}`;
+        const backendText = backendDisplayName(threadBackend(record), record.launcherId).toLowerCase();
+        const haystack = `${record.title.toLowerCase()} ${label.toLowerCase()} ${statusText} ${backendText}`;
         if (!tokens.every((token) => haystack.includes(token))) continue;
       }
       const key = `${record.target.kind}:${label}`;
@@ -116,13 +125,19 @@
   async function remove(record: ThreadRecord) {
     const summary = maviStore.summaryOf(record);
     const live = !!summary && summary.phase !== "ended";
+    const backend = threadBackend(record);
+    const backendName = backendDisplayName(backend, record.launcherId);
+    const resumeNote =
+      backend === "acp"
+        ? "."
+        : `. ${backendName} keeps the conversation's transcript` +
+          (record.conversationId ? `, so it can still be resumed in a terminal with its id ${record.conversationId}.` : ".");
     const ok = await askConfirm({
       title: "Remove this thread",
       message:
         `Removes “${record.title}” from Mavi's list` +
         (live ? " and ends its agent" : "") +
-        ". Claude Code keeps the conversation's transcript" +
-        (record.conversationId ? `, so it can still be resumed in a terminal with its id ${record.conversationId}.` : "."),
+        resumeNote,
       confirmLabel: "Remove",
     });
     if (ok) maviStore.forget(record.key);
@@ -206,6 +221,7 @@
         {#each group.records as record (record.key)}
           {@const status = maviStore.status(record)}
           {@const tone = statusTone(status)}
+          {@const backend = threadBackend(record)}
           <li
             class="mavi-thread"
             class:mavi-thread-open={maviStore.openKey === record.key}
@@ -248,7 +264,18 @@
               >
                 <span class="mavi-dot mt-1.5" class:animate-pulse={tone === "accent"} data-tone={tone} aria-hidden="true"></span>
                 <span class="min-w-0 flex-1">
-                  <span class="block truncate text-xs text-textPrimary">{record.title}</span>
+                  <span class="flex items-center gap-1.5 min-w-0">
+                    <span class="truncate text-xs text-textPrimary flex-1 min-w-0">{record.title}</span>
+                    {#if backend !== "claude"}
+                      <span
+                        class="gp-chip shrink-0"
+                        data-kind="label"
+                        data-tone={backend === "codex" ? "accent" : "neutral"}
+                      >
+                        {backend === "codex" ? "Codex" : "ACP"}
+                      </span>
+                    {/if}
+                  </span>
                   <span class="block text-micro" class:text-warn={tone === "warn"} class:text-danger={tone === "danger"} class:text-textMuted={tone !== "warn" && tone !== "danger"}>
                     {STATUS_LABEL[status]}{record.lastActivityAt ? ` · ${age(record.lastActivityAt)}` : ""}
                   </span>

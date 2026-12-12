@@ -66,6 +66,34 @@ describe("thread records in storage", () => {
     ]);
   });
 
+  it("preserves codex and acp backend metadata and non-UUID conversation ids", () => {
+    const storage = new MemoryStorage();
+    storage.setItem(
+      THREADS_STORAGE_KEY,
+      JSON.stringify([
+        {
+          key: "codex-1",
+          target: { kind: "local", root: "/code/app" },
+          backend: "codex",
+          conversationId: "thr_codex_123",
+          title: "Codex thread",
+        },
+        {
+          key: "acp-1",
+          target: { kind: "local", root: "/code/app" },
+          backend: "acp",
+          launcherId: "my-acp",
+          conversationId: "acp-sess:42",
+          title: "ACP thread",
+        },
+      ]),
+    );
+    const parsed = readThreadRecords(storage);
+    expect(parsed).toHaveLength(2);
+    expect(parsed[0]).toMatchObject({ key: "codex-1", backend: "codex", conversationId: "thr_codex_123" });
+    expect(parsed[1]).toMatchObject({ key: "acp-1", backend: "acp", launcherId: "my-acp", conversationId: "acp-sess:42" });
+  });
+
   it("reads nothing from no storage, an empty key, or text that is not a list", () => {
     const storage = new MemoryStorage();
     expect(readThreadRecords(null)).toEqual([]);

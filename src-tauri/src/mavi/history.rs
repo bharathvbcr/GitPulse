@@ -488,6 +488,182 @@ pub(crate) fn unavailable(reason: &str) -> History {
     }
 }
 
+/// Maximum on-disk bytes for a single local Codex/ACP Mavi thread history log.
+pub(crate) const LOCAL_HISTORY_MAX_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum persisted NDJSON lines for a single local Codex/ACP Mavi thread history log.
+pub(crate) const LOCAL_HISTORY_MAX_ENTRIES: usize = 600;
+
+/// Sanitizes a `thread_key` into a safe single-component filename stem.
+fn safe_thread_key(thread_key: &str) -> Option<String> {
+    let trimmed = thread_key.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return None;
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    for ch in trimmed.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() || out.chars().all(|c| c == '_') {
+        return None;
+    }
+    Some(out)
+}
+
+/// Returns the bounded local NDJSON history file path for `thread_key`.
+pub(crate) fn local_history_path(thread_key: &str) -> Option<std::path::PathBuf> {
+    let stem = safe_thread_key(thread_key)?;
+    let dir = crate::tool_config::default_config_dir()?
+        .join("mavi")
+        .join("history");
+    Some(dir.join(format!("{stem}.jsonl")))
+}
+
+/// Appends one redacted timeline line to the thread's local bounded NDJSON log.
+///
+/// Silently skips synthetic history markers (`mavi_history` / `mavi_history_end`)
+/// so repeated resumes never nest history dividers, and compacts the file when it
+/// exceeds [`LOCAL_HISTORY_MAX_BYTES`] or [`LOCAL_HISTORY_MAX_ENTRIES`].
+pub(crate) fn append_local_line(thread_key: &str, line: &str) {
+    let Some(path) = local_history_path(thread_key) else {
+        return;
+    };
+    let _ = append_local_line_at(&path, line);
+}
+
+pub(crate) fn append_local_line_at(path: &Path, line: &str) -> std::io::Result<()> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        if matches!(
+            v.get("type").and_then(Value::as_str),
+            Some("mavi_history" | "mavi_history_end")
+        ) {
+            return Ok(());
+        }
+    }
+    // Re-run through wire::prepare so persisted lines are always slimmed and redacted.
+    let prepared = wire::prepare(trimmed.to_owned());
+    let clean = prepared.text.replace(['\r', '\n'], " ");
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
+        writeln!(file, "{clean}")?;
+    }
+    compact_local_history_at(path, LOCAL_HISTORY_MAX_BYTES, LOCAL_HISTORY_MAX_ENTRIES)?;
+    Ok(())
+}
+
+fn compact_local_history_at(
+    path: &Path,
+    max_bytes: usize,
+    max_entries: usize,
+) -> std::io::Result<()> {
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(_) => return Ok(()),
+    };
+    // Fast path: only read & compact when size might exceed byte bound or
+    // line count bound (assuming >= 16 bytes/line heuristic only as optimization?
+    // No — always check line count accurately when file grows past a tiny threshold).
+    let content = std::fs::read_to_string(path)?;
+    let lines: Vec<&str> = content.lines().filter(|l| !l.trim().is_empty()).collect();
+    if (meta.len() as usize) <= max_bytes && lines.len() <= max_entries {
+        return Ok(());
+    }
+    // Keep the newest suffix that fits within both max_entries and max_bytes.
+    let mut kept: Vec<&str> = Vec::with_capacity(lines.len().min(max_entries));
+    let mut bytes = 0usize;
+    for &line in lines.iter().rev() {
+        let line_bytes = line.len() + 1;
+        if kept.len() >= max_entries || (bytes + line_bytes > max_bytes && !kept.is_empty()) {
+            break;
+        }
+        kept.push(line);
+        bytes += line_bytes;
+    }
+    kept.reverse();
+    let mut out = String::with_capacity(bytes);
+    for line in kept {
+        out.push_str(line);
+        out.push('\n');
+    }
+    std::fs::write(path, out)
+}
+
+/// Loads persisted local NDJSON history for a Codex or ACP thread keyed by `thread_key`.
+pub(crate) fn load_local(thread_key: &str, resumed: Option<String>) -> History {
+    let Some(path) = local_history_path(thread_key) else {
+        return History {
+            resumed,
+            ..History::default()
+        };
+    };
+    load_local_at(&path, resumed)
+}
+
+pub(crate) fn load_local_at(path: &Path, resumed: Option<String>) -> History {
+    let Ok((text, cut)) = read_tail(path, LOCAL_HISTORY_MAX_BYTES as u64) else {
+        return History {
+            resumed,
+            ..History::default()
+        };
+    };
+    let mut body: Vec<String> = Vec::new();
+    let mut turns: u32 = 0;
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let kind = v.get("type").and_then(Value::as_str);
+        if matches!(kind, Some("mavi_history" | "mavi_history_end")) {
+            continue;
+        }
+        if kind == Some("mavi_user") {
+            turns = turns.saturating_add(1);
+        }
+        body.push(wire::prepare(trimmed.to_owned()).text);
+    }
+    if body.is_empty() {
+        return History {
+            resumed,
+            ..History::default()
+        };
+    }
+    let truncated = cut || body.len() > LOCAL_HISTORY_MAX_ENTRIES;
+    if body.len() > LOCAL_HISTORY_MAX_ENTRIES {
+        let drop_n = body.len() - LOCAL_HISTORY_MAX_ENTRIES;
+        body.drain(..drop_n);
+    }
+    let mut lines = Vec::with_capacity(body.len() + 2);
+    lines.push(wire::synthetic(
+        "mavi_history",
+        json!({"available": true, "turns": turns, "truncated": truncated, "source": "local"}),
+    ));
+    lines.extend(body);
+    lines.push(wire::synthetic("mavi_history_end", json!({"turns": turns})));
+    History {
+        lines,
+        turns,
+        resumed,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -733,6 +909,79 @@ mod tests {
         );
         assert!(parse_remote_tail(b"", 10).is_err());
         assert!(parse_remote_tail(b"no size\nx", 10).is_err());
+    }
+
+    #[test]
+    fn local_history_round_trips_and_skips_nested_markers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thread-1.jsonl");
+        let user_line = wire::synthetic("mavi_user", json!({"text": "Fix tests", "turn": 1}));
+        let assistant_line = json!({
+            "type": "assistant",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "Done."}]}
+        })
+        .to_string();
+        let marker_line = wire::synthetic("mavi_history", json!({"available": true, "turns": 1}));
+
+        append_local_line_at(&path, &marker_line).unwrap();
+        append_local_line_at(&path, &user_line).unwrap();
+        append_local_line_at(&path, &assistant_line).unwrap();
+
+        let loaded = load_local_at(&path, Some("conv-42".into()));
+        assert_eq!(loaded.turns, 1);
+        assert_eq!(loaded.resumed.as_deref(), Some("conv-42"));
+        let kinds: Vec<String> = loaded
+            .lines
+            .iter()
+            .map(|l| {
+                serde_json::from_str::<Value>(l).unwrap()["type"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec!["mavi_history", "mavi_user", "assistant", "mavi_history_end"]
+        );
+    }
+
+    #[test]
+    fn local_history_compaction_enforces_entry_and_byte_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bounded.jsonl");
+        for i in 0..20 {
+            let line = wire::synthetic("mavi_user", json!({"text": format!("msg-{i}"), "turn": i}));
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .and_then(|mut f| {
+                    use std::io::Write;
+                    writeln!(f, "{line}")
+                })
+                .unwrap();
+        }
+        compact_local_history_at(&path, 1024 * 1024, 5).unwrap();
+        let content = std::fs::read_to_string(&path).unwrap();
+        let kept: Vec<&str> = content.lines().collect();
+        assert_eq!(kept.len(), 5);
+        assert!(kept[0].contains("msg-15"));
+        assert!(kept[4].contains("msg-19"));
+    }
+
+    #[test]
+    fn safe_thread_key_blocks_traversal_and_empty_names() {
+        assert_eq!(safe_thread_key(""), None);
+        assert_eq!(safe_thread_key("   "), None);
+        assert_eq!(
+            safe_thread_key("../../../etc/passwd"),
+            Some("_________etc_passwd".into())
+        );
+        assert_eq!(
+            safe_thread_key("thread-abc_123"),
+            Some("thread-abc_123".into())
+        );
     }
 }
 

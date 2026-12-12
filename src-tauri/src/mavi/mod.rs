@@ -559,14 +559,27 @@ fn start(
             let MaviTarget::Local { root } = &target else {
                 return Err(CommandError::plain("Codex requires a local worktree."));
             };
+            let mut history = earlier_turns(&request, &target)?;
+            history.resumed = resume_id;
             let mut cfg =
                 crate::remote::codex_app_server::CodexLaunchConfig::default_for_repo(root);
             cfg.program = PathBuf::from(program);
             cfg.approval_policy = approval_policy;
             cfg.sandbox_mode = sandbox_mode;
-            Session::spawn_codex(id.clone(), target, mode, model, cfg, emit, resume_id)?
+            Session::spawn_codex(
+                id.clone(),
+                target,
+                mode,
+                model,
+                cfg,
+                emit,
+                history,
+                request.thread_key.clone(),
+            )?
         }
         MaviBackend::Acp => {
+            // Validate mode and bypass ack before launching the ACP process.
+            let _ = codex::acp_permission_callback_for_mode(&mode, request.acknowledged)?;
             let launcher_id = request
                 .launcher_id
                 .as_deref()
@@ -586,11 +599,24 @@ fn start(
             let MaviTarget::Local { root } = &target else {
                 return Err(CommandError::plain("ACP requires a local worktree."));
             };
+            let mut history = earlier_turns(&request, &target)?;
+            history.resumed = resume_id;
             let cwd = root.clone();
             let mut cfg = crate::acp::AcpLaunchConfig::new(profile.binary, &cwd);
             cfg.args = profile.args;
             cfg.env = profile.env;
-            Session::spawn_acp(id.clone(), target, mode, model, cfg, cwd, emit)?
+            Session::spawn_acp(
+                id.clone(),
+                target,
+                mode,
+                request.acknowledged,
+                model,
+                cfg,
+                cwd,
+                emit,
+                history,
+                request.thread_key.clone(),
+            )?
         }
     };
     let summary = session.summary();
@@ -620,12 +646,36 @@ fn earlier_turns(
     request: &StartRequest,
     target: &MaviTarget,
 ) -> Result<history::History, CommandError> {
-    let Some(id) = request
+    let resume_id = request
         .resume
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
+        .filter(|s| !s.is_empty());
+
+    match request.backend {
+        MaviBackend::Codex | MaviBackend::Acp => {
+            // Replay bounded local NDJSON history keyed by thread_key when
+            // resuming a Codex or ACP thread.
+            let Some(thread_key) = request
+                .thread_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Ok(history::History::default());
+            };
+            if resume_id.is_none() {
+                return Ok(history::History::default());
+            }
+            return Ok(history::load_local(
+                thread_key,
+                resume_id.map(str::to_owned),
+            ));
+        }
+        MaviBackend::Claude => {}
+    }
+
+    let Some(id) = resume_id else {
         return Ok(history::History::default());
     };
     let id = id.to_ascii_lowercase();
@@ -770,13 +820,25 @@ pub async fn cmd_mavi_set_mode(
     let state = state.inner().clone();
     off_thread(move || {
         let trimmed = mode.trim().to_owned();
+        let ack = acknowledged.unwrap_or(false);
         let session = state.get(&id)?;
         check_mode_for(&session.target, &trimmed)?;
-        let wire_mode = crate::workbench::terminal_command::claude_control_permission_mode(
-            &trimmed,
-            acknowledged.unwrap_or(false),
-        )?;
-        Ok(session.set_mode(trimmed, wire_mode)?)
+        match session.backend {
+            MaviBackend::Claude => {
+                let wire_mode = crate::workbench::terminal_command::claude_control_permission_mode(
+                    &trimmed, ack,
+                )?;
+                Ok(session.set_mode(trimmed, wire_mode)?)
+            }
+            MaviBackend::Codex => {
+                let _ = codex::codex_policy_for_mode(&trimmed, ack)?;
+                Ok(session.set_mode_backend(trimmed, ack)?)
+            }
+            MaviBackend::Acp => {
+                let _ = codex::acp_permission_callback_for_mode(&trimmed, ack)?;
+                Ok(session.set_mode_backend(trimmed, ack)?)
+            }
+        }
     })
     .await
 }

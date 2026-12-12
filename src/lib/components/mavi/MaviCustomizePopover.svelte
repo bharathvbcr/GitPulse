@@ -65,8 +65,10 @@
   ];
 
   const DEFAULT_AGENT_OPTIONS: readonly { value: MaviDefaultAgent; label: string }[] = [
-    { value: "claude", label: "Claude Code" },
-    { value: "agy", label: "Antigravity" },
+    { value: "claude", label: "Claude" },
+    { value: "codex", label: "Codex" },
+    { value: "acp", label: "ACP" },
+    { value: "agy", label: "Agy" },
   ];
 
   let sendKeyOptions: readonly { value: MaviSendKey; label: string }[] = $derived([
@@ -198,13 +200,13 @@
         <div class="flex flex-col gap-2">
           <span class="text-meta font-medium text-textMuted">Defaults &amp; Behavior</span>
           <div class="flex flex-col gap-2.5">
-            <div class="flex items-center justify-between gap-3">
+            <div class="flex flex-col gap-1">
               <span class="gp-label">Default agent</span>
-              <div class="gp-segmented" data-size="sm" role="group" aria-label="Default agent">
+              <div class="gp-segmented w-full" data-size="sm" role="group" aria-label="Default agent">
                 {#each DEFAULT_AGENT_OPTIONS as opt (opt.value)}
                   <button
                     type="button"
-                    class="gp-seg-btn justify-center"
+                    class="gp-seg-btn flex-1 justify-center"
                     data-active={maviPrefs.defaultAgent === opt.value}
                     aria-pressed={maviPrefs.defaultAgent === opt.value}
                     onclick={() => (maviPrefs.defaultAgent = opt.value)}

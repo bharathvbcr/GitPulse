@@ -48,6 +48,11 @@ describe("terminalHolding", () => {
 describe("canContinueInTerminal", () => {
   it("offers the move only for a local thread with a saved conversation that is not already moved", () => {
     expect(canContinueInTerminal(record())).toEqual({ ok: true });
+    expect(canContinueInTerminal(record({ backend: "codex", conversationId: "thr_codex_1" }))).toEqual({ ok: true });
+    expect(canContinueInTerminal(record({ backend: "acp", launcherId: "my-acp", conversationId: "acp_1" }))).toEqual({
+      ok: false,
+      reason: "ACP custom launchers do not support terminal resume yet.",
+    });
     expect(canContinueInTerminal(record({ target: { kind: "ssh", host: "h", dir: "~" } })).ok).toBe(false);
     expect(canContinueInTerminal(record({ conversationId: null })).ok).toBe(false);
     expect(canContinueInTerminal(record({ movedToTerminalAt: 1 })).ok).toBe(false);

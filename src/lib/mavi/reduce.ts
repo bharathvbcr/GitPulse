@@ -625,12 +625,16 @@ function onMavi(state: ThreadState, line: Json): void {
       if (line.available === true) {
         const turns = num(line.turns) ?? 0;
         if (turns > 0) {
+          const isLocal = str(line.source) === "local";
+          const text = isLocal
+            ? `Earlier turns restored from history (${turns === 1 ? "1 turn" : `${turns} turns`}${line.truncated === true ? ", oldest omitted" : ""}).`
+            : `Earlier in this conversation: ${turns === 1 ? "1 turn" : `${turns} turns`} from Claude Code's transcript${line.truncated === true ? ", the oldest not shown" : ""}.`;
           push(state, {
             kind: "notice",
             id: `history:${uid(state)}`,
             turn: 0,
             tone: "info",
-            text: `Earlier in this conversation: ${turns === 1 ? "1 turn" : `${turns} turns`} from Claude Code's transcript${line.truncated === true ? ", the oldest not shown" : ""}.`,
+            text,
           });
         }
       } else {
