@@ -163,8 +163,9 @@ describe("Run setup from Settings (SO-3)", () => {
     expect(settings).not.toMatch(/onclick=\{\(\) => window\.dispatchEvent\(new CustomEvent\("gitpulse:setup-tools"\)\)\}/);
   });
 
-  it("stacks the wizard on the PROMPT layer, above the MODAL layer Settings uses", () => {
-    expect(wizard).toContain("style=\"z-index: {LAYERS.PROMPT}\"");
+  it("stacks the wizard in the native top layer above Settings", () => {
+    expect(wizard).toContain("<dialog");
+    expect(wizard).toContain("use:nativeDialog");
     expect(wizard).not.toMatch(/\bz-50\b/);
   });
 });

@@ -279,6 +279,7 @@
     aria-modal="true"
     aria-label="Keyboard shortcuts"
     tabindex="-1"
+    onkeydown={(e) => isDialogEscape(e) && close()}
     use:nativeDialog={{ onDismiss: close }}
     class="gp-dialog gp-gpu w-full max-w-2xl select-none"
   >
