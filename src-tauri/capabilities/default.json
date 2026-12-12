@@ -148,6 +148,7 @@
     "allow-cmd-diagnostic-reveal-logs",
     "allow-cmd-diff-turn-checkpoint",
     "allow-cmd-discard-changes",
+    "allow-cmd-discover-local-repos",
     "allow-cmd-docs-backlinks",
     "allow-cmd-docs-broken-links",
     "allow-cmd-docs-graph",

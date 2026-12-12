@@ -165,6 +165,8 @@
   // LazyMount keys its cache on the loader's identity.
   const loadRebaseModal = () => import("./lib/components/RebaseModal.svelte");
   const loadCloneModal = () => import("./lib/components/CloneModal.svelte");
+  const loadWorkspaceImportModal = () => import("./lib/components/settings/WorkspaceImportModal.svelte");
+  const loadWelcomeDiscoveryHub = () => import("./lib/components/WelcomeDiscoveryHub.svelte");
   const loadSettingsModal = () => import("./lib/components/SettingsModal.svelte");
   const loadShortcutsModal = () => import("./lib/components/ShortcutsModal.svelte");
   const loadCommandPalette = () => import("./lib/components/CommandPalette.svelte");
@@ -247,6 +249,8 @@
 
   let isRebaseModalOpen = $state(false);
   let isCloneModalOpen = $state(false);
+  let isWorkspaceImportOpen = $state(false);
+  let welcomeHubExpanded = $state(false);
   let isSettingsModalOpen = $state(false);
   let requestedSettingsSection = $state<SettingsSectionId | null>(null);
   let isShortcutsOpen = $state(false);
@@ -267,6 +271,7 @@
   // cheaper and better-behaved rule is mount-once.
   let rebaseMounted = $state(false);
   let cloneMounted = $state(false);
+  let workspaceImportMounted = $state(false);
   let settingsMounted = $state(false);
   let shortcutsMounted = $state(false);
   let diagnosticsMounted = $state(false);
@@ -298,6 +303,7 @@
   $effect(() => {
     if (isRebaseModalOpen) rebaseMounted = true;
     if (isCloneModalOpen) cloneMounted = true;
+    if (isWorkspaceImportOpen) workspaceImportMounted = true;
     if (isSettingsModalOpen) settingsMounted = true;
     if (isShortcutsOpen) shortcutsMounted = true;
     if (isDiagnosticsOpen) diagnosticsMounted = true;
@@ -730,6 +736,7 @@
       hasOpenModal: () =>
         isRebaseModalOpen ||
         isCloneModalOpen ||
+        isWorkspaceImportOpen ||
         isSettingsModalOpen ||
         isShortcutsOpen ||
         isDiagnosticsOpen ||
@@ -1877,14 +1884,14 @@
   <div class="flex-1 flex flex-col min-h-0" class:hidden={$interfaceStore.globalSurface !== "repository"}>
   {#if !$repoStore.currentPath}
     <!-- Welcome & Open Repository Screen -->
-    <div class="gp-welcome flex-1 flex flex-col items-center justify-center p-8 bg-background select-none relative overflow-hidden">
+    <div class="gp-welcome flex-1 flex flex-col items-center justify-center p-8 bg-background select-none relative overflow-y-auto overflow-x-hidden">
       <!-- Ambient brand glow behind the hero card. -->
       <div
         aria-hidden="true"
         class="pointer-events-none absolute -top-32 left-1/2 h-96 w-xl -translate-x-1/2 rounded-full opacity-25 blur-3xl"
         style="background: var(--brand-gradient);"
       ></div>
-      <div class="gp-welcome-card gp-glass gp-view max-w-md w-full flex flex-col items-center text-center space-y-6 relative">
+      <div class="gp-welcome-card gp-glass gp-view {welcomeHubExpanded ? 'max-w-2xl' : 'max-w-lg'} w-full flex flex-col items-center text-center space-y-5 relative my-auto">
         <Logo size={68} variant="badge" animated />
 
         <div>
@@ -1905,6 +1912,15 @@
             <span>Clone repository</span>
           </button>
         </div>
+
+        <LazyMount
+          load={loadWelcomeDiscoveryHub}
+          name="Welcome discovery hub"
+          props={{
+            onOpenImport: () => (isWorkspaceImportOpen = true),
+            onExpandedChange: (expanded: boolean) => (welcomeHubExpanded = expanded),
+          }}
+        />
 
         {#if $repoStore.recentRepos.length > 0}
           <div class="w-full text-left pt-4">
@@ -2133,6 +2149,9 @@
     {/if}
     {#if cloneMounted}
       <LazyMount load={loadCloneModal} name="The clone dialog" props={{ isOpen: isCloneModalOpen, onClose: () => (isCloneModalOpen = false) }} />
+    {/if}
+    {#if workspaceImportMounted}
+      <LazyMount load={loadWorkspaceImportModal} name="Workspace importer" props={{ isOpen: isWorkspaceImportOpen, onClose: () => (isWorkspaceImportOpen = false) }} />
     {/if}
     {#if settingsMounted}
       <LazyMount load={loadSettingsModal} name="Settings" props={{ isOpen: isSettingsModalOpen, requestedSection: requestedSettingsSection, onClose: () => { isSettingsModalOpen = false; requestedSettingsSection = null; } }} />
