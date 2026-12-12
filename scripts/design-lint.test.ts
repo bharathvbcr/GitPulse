@@ -519,6 +519,21 @@ describe("design-lint rule 20: label-in-name", () => {
     expect(rule20('<button type="button" aria-label="Previous">←</button>')).toEqual([]);
     expect(rule20('<button type="button" class="gp-icon-btn" aria-label="Match case">Aa</button>')).toEqual([]);
   });
+
+  it("detects literal labels adjacent to Svelte block delimiters while still skipping value-glued units", () => {
+    const found = rule20('<button type="button" aria-label="Delete">{#if busy}<span aria-hidden="true">…</span>{/if}Save</button>');
+    expect(found).toHaveLength(1);
+    expect(found[0].message).toContain('visible label "Save"');
+    expect(rule20('<button type="button" aria-label="Reset terminal text size">{fontSize}px</button>')).toEqual([]);
+  });
+
+  it("preserves source order and actual whitespace across inline children and text nodes", () => {
+    expect(rule20('<button type="button" aria-label="Copy prompt"><span>Copy</span> prompt</button>')).toEqual([]);
+    expect(rule20('<button type="button" aria-label="Unstage file"><span>Un</span>stage</button>')).toEqual([]);
+    const found = rule20('<button type="button" aria-label="Prompt copy"><span>Copy</span> prompt</button>');
+    expect(found).toHaveLength(1);
+    expect(found[0].message).toContain('visible label "Copy prompt"');
+  });
 });
 
 describe("design-lint rule 14: banned UI terms", () => {

@@ -264,7 +264,7 @@ export const APP_CSS = "src/app.css";
  * @typedef {{ type: "text" | "expr", start: number, end: number }} Seg
  * @typedef {{ tag: number, tagName: string, name: string, nameStart: number, segs: Seg[] }} Attr
  * @typedef {{ text: string, start: number, css: boolean }} ColorRegion
- * @typedef {{ file: string, kind: "svelte" | "ts" | "css", src: string, clean: string, classSources: ClassSource[], decls: Decl[], cssRules: CssRule[], userStrings: Lit[], copyStrings: Lit[], labels: Lit[], colorRegions: ColorRegion[], codeRegions: [number, number][], styleRanges: [number, number][], tagNames?: string[], tagParents?: number[], tagStarts?: number[], attrs?: Attr[], texts?: { start: number, end: number, parent: number }[] }} Model
+ * @typedef {{ file: string, kind: "svelte" | "ts" | "css", src: string, clean: string, classSources: ClassSource[], decls: Decl[], cssRules: CssRule[], userStrings: Lit[], copyStrings: Lit[], labels: Lit[], colorRegions: ColorRegion[], codeRegions: [number, number][], styleRanges: [number, number][], tagNames?: string[], tagParents?: number[], tagStarts?: number[], attrs?: Attr[], texts?: { start: number, end: number, parent: number }[], exprs?: { start: number, end: number, parent: number }[] }} Model
  * @typedef {{ rule: number, file: string, line: number, col: number, message: string, term?: string }} Violation
  * @typedef {(offset: number, message: string, term?: string) => void} Report
  * @typedef {(file: string, offset: number, message: string, term?: string) => void} RepoReport
@@ -824,6 +824,7 @@ export function buildModel(file, src) {
   m.tagStarts = p.tagStarts;
   m.attrs = p.attrs;
   m.texts = p.texts;
+  m.exprs = p.exprs;
   const scriptJs = newJsOut();
   /** @type {[number, number][]} */
   const comments = [...p.htmlComments, ...p.markupJs.comments];
@@ -1997,7 +1998,22 @@ export const RULES = [
       const tagStarts = m.tagStarts ?? [];
       const attrs = m.attrs ?? [];
       const texts = m.texts ?? [];
+      const exprs = m.exprs ?? [];
       if (tagNames.length === 0) return;
+
+      // Track open `{` and close `}` offsets of value/rendering mustaches so
+      // glued static fragments (e.g. `{fontSize}px`) are skipped without
+      // discarding literal labels adjacent to block delimiters like `{/if}`.
+      /** @type {Set<number>} */
+      const valueExprOpenStarts = new Set();
+      /** @type {Set<number>} */
+      const valueExprCloseEnds = new Set();
+      for (const e of exprs) {
+        const body = m.clean.slice(e.start, e.end);
+        if (/^\s*[#:/]/.test(body) || /^\s*@(?!(?:html|render)\b)/.test(body)) continue;
+        valueExprOpenStarts.add(e.start - 1);
+        valueExprCloseEnds.add(e.end);
+      }
 
       /** @type {Map<number, Attr[]>} */
       const attrsByTag = new Map();
@@ -2085,26 +2101,37 @@ export const RULES = [
           .replace(/&(?:times|larr|rarr|uarr|darr|nbsp|middot|hellip|mdash|ndash|bull);/gi, " ");
 
       /** @param {number} tag @returns {string} */
-      const visibleInnerText = (tag) => {
-        /** @type {string[]} */
-        const parts = [];
-        for (const tx of textsByTag.get(tag) ?? []) {
-          const raw = m.clean.slice(tx.start, tx.end);
-          // Skip a static fragment glued directly to a dynamic mustache (e.g. `{fontSize}px`),
-          // because the rendered label is dynamic rather than the bare unit suffix.
-          if ((tx.start > 0 && m.clean[tx.start - 1] === "}" && !/^\s/.test(raw)) || (tx.end < m.clean.length && m.clean[tx.end] === "{" && !/\s$/.test(raw))) {
-            continue;
+      const collectRawVisibleText = (tag) => {
+        /** @type {({ pos: number, kind: "text", tx: { start: number, end: number, parent: number } } | { pos: number, kind: "tag", child: number })[]} */
+        const nodes = [];
+        for (const tx of textsByTag.get(tag) ?? []) nodes.push({ pos: tx.start, kind: "text", tx });
+        for (const child of childrenByTag.get(tag) ?? []) nodes.push({ pos: tagStarts[child] ?? 0, kind: "tag", child });
+        nodes.sort((a, b) => a.pos - b.pos);
+
+        let out = "";
+        for (const node of nodes) {
+          if (node.kind === "text") {
+            const tx = node.tx;
+            const raw = m.clean.slice(tx.start, tx.end);
+            // Skip a static fragment glued directly to a dynamic value mustache (e.g. `{fontSize}px`),
+            // because the rendered label is dynamic rather than the bare unit suffix.
+            if (
+              (tx.start > 0 && valueExprCloseEnds.has(tx.start - 1) && !/^\s/.test(raw)) ||
+              (tx.end < m.clean.length && valueExprOpenStarts.has(tx.end) && !/\s$/.test(raw))
+            ) {
+              continue;
+            }
+            out += decodeEntities(raw);
+          } else {
+            if (isHiddenSubtree(node.child)) continue;
+            out += collectRawVisibleText(node.child);
           }
-          const piece = decodeEntities(raw).replace(/\s+/g, " ").trim();
-          if (piece) parts.push(piece);
         }
-        for (const child of childrenByTag.get(tag) ?? []) {
-          if (isHiddenSubtree(child)) continue;
-          const piece = visibleInnerText(child);
-          if (piece) parts.push(piece);
-        }
-        return parts.join(" ").replace(/\s+/g, " ").trim();
+        return out;
       };
+
+      /** @param {number} tag @returns {string} */
+      const visibleInnerText = (tag) => collectRawVisibleText(tag).replace(/\s+/g, " ").trim();
 
       /** @param {number} tag */
       const flagUnhiddenBadges = (tag) => {
