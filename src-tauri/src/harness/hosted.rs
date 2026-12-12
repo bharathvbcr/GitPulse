@@ -367,6 +367,8 @@ pub(crate) struct ServeStatus {
     #[serde(default)]
     pub controller: bool,
     #[serde(default)]
+    pub controller_host: Option<String>,
+    #[serde(default)]
     pub jobs: Vec<ServeJob>,
 }
 

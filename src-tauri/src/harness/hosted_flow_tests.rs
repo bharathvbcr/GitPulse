@@ -39,9 +39,12 @@ impl Shared {
         relock(&self.ops).iter().filter(|seen| *seen == op).count()
     }
 
-    fn reply(&self, op: &str) -> Result<Value, (&'static str, &'static str)> {
+    fn reply(&self, op: &str, handshaken: bool) -> Result<Value, (&'static str, &'static str)> {
+        if !handshaken && op != "hello" {
+            return Err(("E_HANDSHAKE_REQUIRED", "send hello as the first operation"));
+        }
         let controller = self.controller.load(Ordering::Acquire);
-        if !controller && op != "serve.status" && op != "serve.takeover" {
+        if !controller && op != "hello" && op != "serve.status" && op != "serve.takeover" {
             return Err(("E_CONTROLLER_BUSY", "another client controls this server"));
         }
         Ok(match op {
@@ -50,6 +53,7 @@ impl Shared {
                 "owner_id": self.owner,
                 "process_id": self.process_id,
                 "controller": controller,
+                "controller_host": if controller { "gitpulse" } else { "other-host" },
                 "jobs": relock(&self.jobs).iter().map(|(id, phase)| json!({
                     "id": id, "owner_id": self.owner, "session_id": "s", "process_id": 0,
                     "phase": phase, "activated": true
@@ -143,6 +147,7 @@ impl Drop for FakeServer {
 
 fn serve_connection(stream: std::os::unix::net::UnixStream, shared: Arc<Shared>) {
     let mut writer = stream.try_clone().unwrap();
+    let mut handshaken = false;
     for line in std::io::BufReader::new(stream)
         .lines()
         .map_while(Result::ok)
@@ -153,8 +158,13 @@ fn serve_connection(stream: std::os::unix::net::UnixStream, shared: Arc<Shared>)
             request["op"].as_str().unwrap().to_string(),
         );
         relock(&shared.ops).push(op.clone());
-        let answer = match shared.reply(&op) {
-            Ok(result) => json!({"id": id, "ok": true, "result": result}),
+        let answer = match shared.reply(&op, handshaken) {
+            Ok(result) => {
+                if op == "hello" {
+                    handshaken = true;
+                }
+                json!({"id": id, "ok": true, "result": result})
+            }
             Err((code, message)) => json!({
                 "id": id, "ok": false,
                 "error": {"code": code, "message": message, "retryable": true}
@@ -550,6 +560,7 @@ fn a_server_cannot_be_ended_when_it_holds_runs_or_is_not_the_recorded_process() 
         owner_id: format!("manvi-{pid}-1-ab"),
         process_id: pid,
         controller: true,
+        controller_host: None,
         jobs: jobs
             .iter()
             .map(|id| hosted::ServeJob {
@@ -618,6 +629,7 @@ fn a_live_process_that_is_not_the_one_recorded_is_not_signalled() {
         owner_id: record.owner_id.clone(),
         process_id: pid,
         controller: true,
+        controller_host: None,
         jobs: Vec::new(),
     };
     let error = hosted::end_idle_server(&paths, &record, &status).unwrap_err();

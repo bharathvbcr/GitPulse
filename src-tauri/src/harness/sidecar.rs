@@ -2170,19 +2170,24 @@ fn handshake_sidecar(
     // The probe in `claude_credential_for` asked the binary on disk; this asks the
     // process that actually holds the key. Returning drops `sidecar`, which
     // stops the child.
-    if holds_claude_key
-        && !withholds_claude_key(
-            hello.withholds_provider_credentials,
-            hello.withheld_provider_env.as_deref(),
-        )
-    {
+    if holds_claude_key {
+        verify_claude_key_withholding(&hello)?;
+    }
+    sidecar.hello = hello;
+    Ok(sidecar)
+}
+
+fn verify_claude_key_withholding(hello: &HelloResult) -> Result<(), HarnessError> {
+    if !withholds_claude_key(
+        hello.withholds_provider_credentials,
+        hello.withheld_provider_env.as_deref(),
+    ) {
         return Err(HarnessError::Unavailable(format!(
             "the running harness does not promise to keep {CLAUDE_KEY_ENV} from the programs \
              it starts; stopped it rather than leave your Claude API key with it"
         )));
     }
-    sidecar.hello = hello;
-    Ok(sidecar)
+    Ok(())
 }
 
 // ----- the hosted server --------------------------------------------------------
@@ -2428,8 +2433,9 @@ fn connect_as_controller(
     loop {
         let sidecar = socket_sidecar(stream, paths, binary)
             .map_err(|e| HarnessError::Unavailable(format!("could not use the socket: {e}")))?;
-        // `serve.status` is answered to a connection that does not control the
-        // server; nothing else is, hello included.
+        // Every connection must complete `hello` as its first frame before
+        // `serve.status` (or any other operation) is accepted.
+        let sidecar = handshake_sidecar(sidecar, false)?;
         let raw = sidecar.call(OP_SERVE_STATUS, None, hello_timeout())?;
         let status: hosted::ServeStatus = serde_json::from_value(raw)
             .map_err(|e| HarnessError::Protocol(format!("could not decode serve.status: {e}")))?;
@@ -2584,10 +2590,11 @@ fn attach(
     }
 
     let holds_key = started_with.starts_with("claude|");
-    let sidecar = match handshake_sidecar(sidecar, holds_key) {
-        Ok(sidecar) => sidecar,
-        Err(error) => return fail(error),
-    };
+    if holds_key {
+        if let Err(error) = verify_claude_key_withholding(&sidecar.hello) {
+            return fail(error);
+        }
+    }
     if let Some(missing) = HOSTED_OPS.iter().find(|op| !serves(&sidecar.hello, op)) {
         return fail(HarnessError::Protocol(format!(
             "the hosted Manvi does not serve {missing}"

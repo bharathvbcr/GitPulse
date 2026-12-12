@@ -15,6 +15,7 @@ fn status(owner: &str, pid: u32, protocol: i64) -> ServeStatus {
         owner_id: owner.into(),
         process_id: pid,
         controller: true,
+        controller_host: None,
         jobs: Vec::new(),
     }
 }
