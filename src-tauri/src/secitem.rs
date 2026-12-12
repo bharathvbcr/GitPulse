@@ -119,44 +119,17 @@ pub(crate) use macos::SecItems;
 #[cfg(target_os = "macos")]
 mod macos {
     use super::GenericPasswords;
-    use std::ffi::c_void;
+    use crate::macos_cf::{
+        cf_data_try, cf_dictionary_try, cf_string_try, kCFBooleanTrue, CFDataGetBytePtr,
+        CFDataGetLength, CFDataGetTypeID, CFGetTypeID, CFTypeRef, OwnedCf,
+    };
 
-    type CFTypeRef = *const c_void;
-    type CFIndex = libc::c_long;
     type OSStatus = i32;
 
-    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
     const ERR_SEC_SUCCESS: OSStatus = 0;
     const ERR_SEC_DUPLICATE_ITEM: OSStatus = -25299;
     const ERR_SEC_ITEM_NOT_FOUND: OSStatus = -25300;
-
-    #[link(name = "CoreFoundation", kind = "framework")]
-    extern "C" {
-        static kCFBooleanTrue: CFTypeRef;
-        static kCFTypeDictionaryKeyCallBacks: u8;
-        static kCFTypeDictionaryValueCallBacks: u8;
-        fn CFRelease(cf: CFTypeRef);
-        fn CFGetTypeID(cf: CFTypeRef) -> libc::c_ulong;
-        fn CFDictionaryCreate(
-            allocator: CFTypeRef,
-            keys: *const CFTypeRef,
-            values: *const CFTypeRef,
-            num_values: CFIndex,
-            key_callbacks: *const c_void,
-            value_callbacks: *const c_void,
-        ) -> CFTypeRef;
-        fn CFStringCreateWithBytes(
-            alloc: CFTypeRef,
-            bytes: *const u8,
-            num_bytes: CFIndex,
-            encoding: u32,
-            is_external_representation: u8,
-        ) -> CFTypeRef;
-        fn CFDataCreate(allocator: CFTypeRef, bytes: *const u8, length: CFIndex) -> CFTypeRef;
-        fn CFDataGetTypeID() -> libc::c_ulong;
-        fn CFDataGetLength(the_data: CFTypeRef) -> CFIndex;
-        fn CFDataGetBytePtr(the_data: CFTypeRef) -> *const u8;
-    }
+    const CF_ALLOC_ERR: &str = "CoreFoundation allocation returned null";
 
     #[link(name = "Security", kind = "framework")]
     extern "C" {
@@ -178,73 +151,26 @@ mod macos {
         fn SecItemDelete(query: CFTypeRef) -> OSStatus;
     }
 
-    struct CfOwned(CFTypeRef);
-
-    impl CfOwned {
-        fn wrap(ptr: CFTypeRef) -> Result<Self, String> {
-            if ptr.is_null() {
-                Err("CoreFoundation allocation returned null".into())
-            } else {
-                Ok(Self(ptr))
-            }
-        }
+    fn cf_str(s: &str) -> Result<OwnedCf, String> {
+        cf_string_try(s, || CF_ALLOC_ERR.to_string())
     }
 
-    impl Drop for CfOwned {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: `self.0` is an owned CF object.
-                unsafe { CFRelease(self.0) };
-            }
-        }
+    fn cf_data(bytes: &[u8]) -> Result<OwnedCf, String> {
+        cf_data_try(bytes, || CF_ALLOC_ERR.to_string())
     }
 
-    fn cf_str(s: &str) -> Result<CfOwned, String> {
-        // SAFETY: `s` is valid UTF-8.
-        let ptr = unsafe {
-            CFStringCreateWithBytes(
-                std::ptr::null(),
-                s.as_ptr(),
-                s.len() as CFIndex,
-                K_CF_STRING_ENCODING_UTF8,
-                0,
-            )
-        };
-        CfOwned::wrap(ptr)
-    }
-
-    fn cf_data(bytes: &[u8]) -> Result<CfOwned, String> {
-        // SAFETY: `bytes` is a live slice.
-        let ptr = unsafe { CFDataCreate(std::ptr::null(), bytes.as_ptr(), bytes.len() as CFIndex) };
-        CfOwned::wrap(ptr)
-    }
-
-    fn cf_dict(pairs: &[(CFTypeRef, CFTypeRef)]) -> Result<CfOwned, String> {
-        let keys: Vec<CFTypeRef> = pairs.iter().map(|(k, _)| *k).collect();
-        let vals: Vec<CFTypeRef> = pairs.iter().map(|(_, v)| *v).collect();
-        // SAFETY: `kCFTypeDictionaryKeyCallBacks` and `kCFTypeDictionaryValueCallBacks`
-        // are CoreFoundation standard callbacks and `keys`/`vals` have equal length.
-        let ptr = unsafe {
-            CFDictionaryCreate(
-                std::ptr::null(),
-                keys.as_ptr(),
-                vals.as_ptr(),
-                pairs.len() as CFIndex,
-                (&raw const kCFTypeDictionaryKeyCallBacks).cast(),
-                (&raw const kCFTypeDictionaryValueCallBacks).cast(),
-            )
-        };
-        CfOwned::wrap(ptr)
+    fn cf_dict(pairs: &[(CFTypeRef, CFTypeRef)]) -> Result<OwnedCf, String> {
+        cf_dictionary_try(pairs, || CF_ALLOC_ERR.to_string())
     }
 
     /// The query that names one item: class, service and account.
-    fn item_query(service: &CfOwned, account: &CfOwned) -> Result<CfOwned, String> {
+    fn item_query(service: &OwnedCf, account: &OwnedCf) -> Result<OwnedCf, String> {
         // SAFETY: External Security.framework constants are static CFStringRefs.
         unsafe {
             cf_dict(&[
                 (kSecClass, kSecClassGenericPassword),
-                (kSecAttrService, service.0),
-                (kSecAttrAccount, account.0),
+                (kSecAttrService, service.as_ptr()),
+                (kSecAttrAccount, account.as_ptr()),
             ])
         }
     }
@@ -272,9 +198,9 @@ mod macos {
                     let data = cf_data(secret)?;
                     let query = item_query(&service, &account)?;
                     // SAFETY: `kSecValueData` is a static CFStringRef.
-                    let update_attrs = unsafe { cf_dict(&[(kSecValueData, data.0)])? };
+                    let update_attrs = unsafe { cf_dict(&[(kSecValueData, data.as_ptr())])? };
                     // SAFETY: `query` and `update_attrs` are valid CFDictionaryRefs.
-                    let upd = unsafe { SecItemUpdate(query.0, update_attrs.0) };
+                    let upd = unsafe { SecItemUpdate(query.as_ptr(), update_attrs.as_ptr()) };
                     if upd == ERR_SEC_SUCCESS {
                         Ok(())
                     } else {
@@ -298,9 +224,9 @@ mod macos {
             let attrs = unsafe {
                 cf_dict(&[
                     (kSecClass, kSecClassGenericPassword),
-                    (kSecAttrService, service.0),
-                    (kSecAttrAccount, account.0),
-                    (kSecValueData, data.0),
+                    (kSecAttrService, service.as_ptr()),
+                    (kSecAttrAccount, account.as_ptr()),
+                    (kSecValueData, data.as_ptr()),
                     (
                         kSecAttrAccessible,
                         kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
@@ -308,7 +234,7 @@ mod macos {
                 ])?
             };
             // SAFETY: `attrs` is a valid CFDictionaryRef.
-            Ok(unsafe { SecItemAdd(attrs.0, std::ptr::null_mut()) })
+            Ok(unsafe { SecItemAdd(attrs.as_ptr(), std::ptr::null_mut()) })
         }
     }
 
@@ -320,8 +246,8 @@ mod macos {
             let query = unsafe {
                 cf_dict(&[
                     (kSecClass, kSecClassGenericPassword),
-                    (kSecAttrService, service.0),
-                    (kSecAttrAccount, account.0),
+                    (kSecAttrService, service.as_ptr()),
+                    (kSecAttrAccount, account.as_ptr()),
                     (kSecReturnData, kCFBooleanTrue),
                     (kSecMatchLimit, kSecMatchLimitOne),
                 ])?
@@ -329,22 +255,22 @@ mod macos {
 
             let mut out: CFTypeRef = std::ptr::null();
             // SAFETY: `query` is a valid CFDictionaryRef and `out` receives a retained CFDataRef.
-            let rc = unsafe { SecItemCopyMatching(query.0, &mut out) };
+            let rc = unsafe { SecItemCopyMatching(query.as_ptr(), &mut out) };
             if rc == ERR_SEC_ITEM_NOT_FOUND {
                 return Ok(None);
             }
             if rc != ERR_SEC_SUCCESS {
                 return Err(format!("SecItemCopyMatching failed with OSStatus {rc}"));
             }
-            let owned = CfOwned::wrap(out)?;
-            // SAFETY: `owned.0` is non-null CFTypeRef.
-            if unsafe { CFGetTypeID(owned.0) != CFDataGetTypeID() } {
+            let owned = OwnedCf::try_new(out, || CF_ALLOC_ERR.to_string())?;
+            // SAFETY: `owned.as_ptr()` is non-null CFTypeRef.
+            if unsafe { CFGetTypeID(owned.as_ptr()) != CFDataGetTypeID() } {
                 return Err("Keychain item did not return CFData".into());
             }
             // SAFETY: verified CFData type ID above.
-            let len = unsafe { CFDataGetLength(owned.0) }.max(0) as usize;
+            let len = unsafe { CFDataGetLength(owned.as_ptr()) }.max(0) as usize;
             // SAFETY: verified CFData type ID above.
-            let ptr = unsafe { CFDataGetBytePtr(owned.0) };
+            let ptr = unsafe { CFDataGetBytePtr(owned.as_ptr()) };
             let slice = if len == 0 || ptr.is_null() {
                 &[]
             } else {
@@ -362,18 +288,16 @@ mod macos {
             let query = unsafe {
                 cf_dict(&[
                     (kSecClass, kSecClassGenericPassword),
-                    (kSecAttrService, service.0),
-                    (kSecAttrAccount, account.0),
+                    (kSecAttrService, service.as_ptr()),
+                    (kSecAttrAccount, account.as_ptr()),
                     (kSecReturnAttributes, kCFBooleanTrue),
                     (kSecMatchLimit, kSecMatchLimitOne),
                 ])?
             };
             let mut out: CFTypeRef = std::ptr::null();
             // SAFETY: `query` is a valid CFDictionaryRef and `out` receives a retained CFDictionaryRef.
-            let rc = unsafe { SecItemCopyMatching(query.0, &mut out) };
-            if !out.is_null() {
-                drop(CfOwned(out));
-            }
+            let rc = unsafe { SecItemCopyMatching(query.as_ptr(), &mut out) };
+            let _owned = OwnedCf::new(out);
             match rc {
                 ERR_SEC_SUCCESS => Ok(true),
                 ERR_SEC_ITEM_NOT_FOUND => Ok(false),
@@ -393,7 +317,7 @@ mod macos {
             let account = cf_str(account)?;
             let query = item_query(&service, &account)?;
             // SAFETY: `query` is a valid CFDictionaryRef.
-            let rc = unsafe { SecItemDelete(query.0) };
+            let rc = unsafe { SecItemDelete(query.as_ptr()) };
             if rc == ERR_SEC_SUCCESS || rc == ERR_SEC_ITEM_NOT_FOUND {
                 Ok(())
             } else {

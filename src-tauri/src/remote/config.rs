@@ -590,10 +590,10 @@ impl KeychainProbe for PlatformKeychainProbe {
 
 #[cfg(target_os = "macos")]
 mod macos_keychain_probe {
+    use crate::macos_cf::{CFTypeRef, OwnedCf};
     use std::ffi::c_void;
 
     type SecKeychainRef = *mut c_void;
-    type CFTypeRef = *const c_void;
     type OSStatus = i32;
 
     const K_SEC_UNLOCK_STATE_STATUS: u32 = 1;
@@ -605,11 +605,6 @@ mod macos_keychain_probe {
         fn SecKeychainGetStatus(keychain: SecKeychainRef, keychain_status: *mut u32) -> OSStatus;
     }
 
-    #[link(name = "CoreFoundation", kind = "framework")]
-    extern "C" {
-        fn CFRelease(cf: CFTypeRef);
-    }
-
     pub(super) fn probe(access_group: &str) -> super::KeychainStatus {
         let mut kc: SecKeychainRef = std::ptr::null_mut();
         // SAFETY: `kc` is a valid out-pointer; retained by Security.framework on rc == 0.
@@ -619,11 +614,10 @@ mod macos_keychain_probe {
                 reason: format!("no default macOS Keychain available (OSStatus {copy_rc})"),
             };
         }
+        let _kc_guard = OwnedCf::new(kc as CFTypeRef);
         let mut status: u32 = 0;
         // SAFETY: `kc` is a valid retained SecKeychainRef and `status` is an initialized out-pointer.
         let status_rc = unsafe { SecKeychainGetStatus(kc, &mut status) };
-        // SAFETY: `kc` was retained by SecKeychainCopyDefault and is non-null.
-        unsafe { CFRelease(kc as CFTypeRef) };
 
         if status_rc != 0 {
             return super::KeychainStatus::Unavailable {

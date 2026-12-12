@@ -439,6 +439,7 @@ impl BrightnessSampler {
 #[cfg(target_os = "macos")]
 mod imp {
     use super::*;
+    use crate::macos_cf::{cf_string, kCFBooleanTrue, CFTypeRef};
     use objc2::rc::{autoreleasepool, Retained};
     use objc2::runtime::{AnyClass, AnyObject, Bool};
     use objc2::{msg_send, sel};
@@ -451,23 +452,7 @@ mod imp {
     const CORE_BRIGHTNESS_PATH: &str =
         "/System/Library/PrivateFrameworks/CoreBrightness.framework/Versions/Current/CoreBrightness";
 
-    type CFTypeRef = *const c_void;
-    type CFIndex = libc::c_long;
-    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
     const K_IOPM_USER_ACTIVE_LOCAL: u32 = 0;
-
-    #[link(name = "CoreFoundation", kind = "framework")]
-    extern "C" {
-        static kCFBooleanTrue: CFTypeRef;
-        fn CFRelease(cf: CFTypeRef);
-        fn CFStringCreateWithBytes(
-            alloc: CFTypeRef,
-            bytes: *const u8,
-            num_bytes: CFIndex,
-            encoding: u32,
-            is_external_representation: u8,
-        ) -> CFTypeRef;
-    }
 
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
@@ -499,19 +484,6 @@ mod imp {
             user_type: u32,
             assertion_id: *mut u32,
         ) -> libc::kern_return_t;
-    }
-
-    fn cf_string(s: &str) -> CFTypeRef {
-        // SAFETY: `s.as_ptr()` is valid UTF-8 for `s.len()` bytes.
-        unsafe {
-            CFStringCreateWithBytes(
-                std::ptr::null(),
-                s.as_ptr(),
-                s.len() as CFIndex,
-                K_CF_STRING_ENCODING_UTF8,
-                0,
-            )
-        }
     }
 
     fn read_macos_product_version() -> Result<String, String> {
@@ -717,10 +689,10 @@ mod imp {
                 return Err("Could not allocate CFString for IORequestIdle".into());
             }
             // SAFETY: `entry`, `key`, and `kCFBooleanTrue` are valid IOKit/CF objects.
-            let set_rc = unsafe { IORegistryEntrySetCFProperty(entry, key, kCFBooleanTrue) };
-            // SAFETY: `key` and `entry` are owned locally.
+            let set_rc =
+                unsafe { IORegistryEntrySetCFProperty(entry, key.as_ptr(), kCFBooleanTrue) };
+            // SAFETY: `entry` is owned locally; `key` is released by `OwnedCf`.
             unsafe {
-                CFRelease(key);
                 IOObjectRelease(entry);
             }
             if set_rc == 0 {
@@ -738,10 +710,12 @@ mod imp {
             let mut assertion_id: u32 = 0;
             // SAFETY: `name` is a valid CFStringRef and `assertion_id` is a valid out pointer.
             let rc = unsafe {
-                IOPMAssertionDeclareUserActivity(name, K_IOPM_USER_ACTIVE_LOCAL, &mut assertion_id)
+                IOPMAssertionDeclareUserActivity(
+                    name.as_ptr(),
+                    K_IOPM_USER_ACTIVE_LOCAL,
+                    &mut assertion_id,
+                )
             };
-            // SAFETY: `name` was created with `CFStringCreateWithBytes`.
-            unsafe { CFRelease(name) };
             if rc == 0 {
                 Ok(())
             } else {
