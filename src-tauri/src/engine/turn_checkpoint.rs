@@ -1,6 +1,6 @@
 //! Turn checkpoints: the files of a worktree as they stood at an agent turn
-//! boundary, kept as a commit under a hidden ref so they can be listed and
-//! diffed later. Capture, list and diff only: nothing here restores anything.
+//! boundary, kept as a commit under a hidden ref so they can be listed, diffed,
+//! and restored (with a pre-restore `refs/gitpulse/ops/*` undo snapshot).
 //!
 //! A checkpoint is `commit-tree` over a tree built from a private copy of the
 //! worktree's index (so Git's stat cache is reused and unchanged files are not

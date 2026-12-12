@@ -19,8 +19,10 @@
     CircleCheck,
     CircleStop,
     CircleX,
+    History,
     Info,
     LoaderCircle,
+    RotateCcw,
     TriangleAlert,
   } from "@lucide/svelte";
   import MarkdownBody from "../MarkdownBody.svelte";
@@ -50,7 +52,8 @@
     type ScrollMetrics,
   } from "../../mavi/scrollPin";
   import { LAYERS } from "../../ui/layers";
-  import type { ThreadState, ThreadWorkSummary, TurnEndItem } from "../../mavi/types";
+  import { restorableTurnCheckpoint } from "../../mavi/restore";
+  import type { NoticeItem, ThreadState, ThreadWorkSummary, TurnEndItem } from "../../mavi/types";
 
   let {
     thread,
@@ -69,6 +72,9 @@
     onShowTurn,
     onOpenFile,
     onOpenAttachment,
+    onRestoreTurn,
+    onUndoRestore,
+    restoringTurn = null,
     onRegenerateSummary,
     onDismissSummary,
   }: {
@@ -88,6 +94,9 @@
     onShowTurn: (turn: number) => void;
     onOpenFile: (path: string) => void;
     onOpenAttachment?: (relPath: string) => void;
+    onRestoreTurn?: (turn: number) => void;
+    onUndoRestore?: (notice: NoticeItem) => void;
+    restoringTurn?: number | null;
     onRegenerateSummary?: () => void;
     onDismissSummary?: () => void;
   } = $props();
@@ -414,20 +423,37 @@
             </div>
           {/if}
         {:else if row.item.kind === "notice"}
+          {@const notice = row.item}
           <div
-            class="mavi-row gp-notice whitespace-pre-wrap"
-            data-tone={row.item.tone === "error" ? "danger" : row.item.tone === "warn" ? "warn" : "info"}
-            role={row.item.tone === "error" ? "alert" : "status"}
+            class="mavi-row gp-notice whitespace-pre-wrap flex flex-wrap items-center justify-between gap-2"
+            data-tone={notice.tone === "error" ? "danger" : notice.tone === "warn" ? "warn" : "info"}
+            role={notice.tone === "error" ? "alert" : "status"}
           >
-            <span class="inline-flex items-start gap-1.5">
-              {#if row.item.tone === "info"}<Info size={12} class="mt-0.5 shrink-0" aria-hidden="true" />{:else}<TriangleAlert size={12} class="mt-0.5 shrink-0" aria-hidden="true" />{/if}
-              <span>{row.item.text}</span>
+            <span class="inline-flex items-start gap-1.5 min-w-0">
+              {#if notice.tone === "info"}<Info size={12} class="mt-0.5 shrink-0" aria-hidden="true" />{:else}<TriangleAlert size={12} class="mt-0.5 shrink-0" aria-hidden="true" />{/if}
+              <span>{notice.text}</span>
             </span>
+            {#if notice.undoRestore && !notice.undoRestore.undone && onUndoRestore}
+              <button
+                type="button"
+                class="gp-btn shrink-0"
+                data-variant="secondary"
+                data-size="sm"
+                data-testid="mavi-undo-restore-btn"
+                disabled={working || restoringTurn !== null}
+                title={working ? "Wait for the active turn or approval to finish" : `Undo restore using snapshot #${notice.undoRestore.opSnapshotSeq}`}
+                onclick={() => onUndoRestore(notice)}
+              >
+                <RotateCcw size={11} aria-hidden="true" />
+                <span>Undo restore</span>
+              </button>
+            {/if}
           </div>
         {:else if row.item.kind === "turn_end"}
           {@const end = row.item}
           {@const turnTotal = totals.get(end.turn)}
           {@const files = thread.turnFiles[end.turn]}
+          {@const checkpoint = root ? restorableTurnCheckpoint(thread, end.turn) : null}
           <div class="mavi-row mavi-turn-end flex flex-wrap items-center gap-2 text-meta text-textMuted">
             {#if end.interrupted}
               <CircleStop size={12} class="text-warn shrink-0" aria-hidden="true" />
@@ -447,6 +473,22 @@
               </button>
             {:else if files && !files.available}
               <span>· changes outside edit tools not tracked</span>
+            {/if}
+            {#if checkpoint && onRestoreTurn}
+              <button
+                type="button"
+                class="gp-btn ml-auto"
+                data-variant="ghost"
+                data-size="sm"
+                data-testid="mavi-restore-turn-btn"
+                data-turn={end.turn}
+                disabled={working || restoringTurn !== null}
+                title={working ? "Wait for the active turn or approval to finish before restoring" : `Restore worktree files to Turn ${end.turn}`}
+                onclick={() => onRestoreTurn(end.turn)}
+              >
+                <History size={12} aria-hidden="true" />
+                <span>{restoringTurn === end.turn ? "Restoring…" : "Restore turn"}</span>
+              </button>
             {/if}
             {#if end.summary?.needsAction}
               <div class="mavi-next w-full flex items-start gap-1.5 text-meta">

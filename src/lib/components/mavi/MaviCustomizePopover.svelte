@@ -19,12 +19,54 @@
     type MaviSendKey,
     type MaviTextSize,
   } from "../../mavi/prefs.svelte";
+  import {
+    getTurnCheckpointSettings,
+    saveTurnCheckpointSettings,
+  } from "../../diff/turnCheckpoints";
+  import { toastStore } from "../../stores/toastStore";
   import Toggle from "../Toggle.svelte";
 
   const uid = $props.id();
 
   let { open = $bindable(false) }: { open?: boolean } = $props();
   let triggerEl: HTMLButtonElement | undefined = $state();
+  let checkpointsEnabled = $state(false);
+  let checkpointsLoaded = $state(false);
+  let checkpointsSaving = $state(false);
+
+  $effect(() => {
+    if (!open) return;
+    let cancelled = false;
+    void getTurnCheckpointSettings()
+      .then((settings) => {
+        if (cancelled) return;
+        checkpointsEnabled = settings.enabled;
+        checkpointsLoaded = true;
+      })
+      .catch(() => {
+        if (!cancelled) checkpointsLoaded = true;
+      });
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  async function toggleTurnCheckpoints(next: boolean) {
+    if (checkpointsSaving) return;
+    const prev = checkpointsEnabled;
+    checkpointsEnabled = next;
+    checkpointsSaving = true;
+    try {
+      const saved = await saveTurnCheckpointSettings({ enabled: next });
+      checkpointsEnabled = saved.enabled;
+    } catch (err) {
+      checkpointsEnabled = prev;
+      const detail = err instanceof Error ? err.message : String(err);
+      toastStore.error(`Couldn't update turn checkpoints: ${detail}`);
+    } finally {
+      checkpointsSaving = false;
+    }
+  }
 
   const dismissal: PopoverOptions = $derived({
     anchor: { kind: "element", element: triggerEl, gap: 6, align: "end" },
@@ -263,6 +305,13 @@
               label="Summarize work on end"
               checked={maviPrefs.summarizeOnEnd}
               onchange={(next) => (maviPrefs.summarizeOnEnd = next)}
+            />
+            <Toggle
+              label="Turn checkpoints"
+              description="Capture local worktree snapshots at each turn so you can rewind."
+              checked={checkpointsEnabled}
+              disabled={!checkpointsLoaded || checkpointsSaving}
+              onchange={(next) => void toggleTurnCheckpoints(next)}
             />
           </div>
         </div>

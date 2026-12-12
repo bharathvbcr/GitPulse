@@ -16,9 +16,11 @@
    * in Mavi preferences, and from any file chip or turn footer.
    */
   import { onMount } from "svelte";
+  import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { toastStore } from "../../stores/toastStore";
   import { MAX_MAVI_PANES, maviStore } from "../../mavi/store.svelte";
   import { hasAnyChange } from "../../mavi/changes";
+  import { restoreMaviTurn } from "../../mavi/restore";
   import {
     MAVI_CHANGES_WIDTH_BOUNDS,
     MAVI_CHAT_WIDTH_CSS,
@@ -229,8 +231,11 @@
   }
 
   let record = $derived(maviStore.openKey ? maviStore.record(maviStore.openKey) : undefined);
+  let summary = $derived(record ? maviStore.summaryOf(record) : null);
   let thread = $derived(record ? maviStore.timelines[record.key] : undefined);
   let root = $derived(record?.target.kind === "local" ? record.target.root : null);
+  let working = $derived(summary?.phase === "working" || summary?.phase === "approval");
+  let restoringTurn = $state<number | null>(null);
   let hasChanges = $derived(thread ? hasAnyChange(thread) : false);
   let focusedComposing = $derived(!!composingPanes[maviStore.focusedPaneId]);
 
@@ -281,6 +286,32 @@
     focusTurn = turn;
     focusPath = null;
     changesOpen = true;
+  }
+
+  async function handleChangesRestoreTurn(turn: number) {
+    if (!thread || restoringTurn !== null) return;
+    restoringTurn = turn;
+    try {
+      await restoreMaviTurn(
+        {
+          thread,
+          root,
+          phase: summary?.phase ?? null,
+          turn,
+        },
+        {
+          refreshRepo: async (repoPath) => {
+            const normalizedRoot = repoPath.replace(/\/+$/, "");
+            const normalizedCurrent = ($currentRepoPath ?? "").replace(/\/+$/, "");
+            if (normalizedRoot && normalizedRoot === normalizedCurrent) {
+              await repoStore.refresh(repoPath);
+            }
+          },
+        },
+      );
+    } finally {
+      restoringTurn = null;
+    }
   }
 
   async function confirmEndSession(
@@ -413,9 +444,12 @@
           {thread}
           {root}
           sessionId={record.sessionId}
+          {working}
+          {restoringTurn}
           bind:focus={focusPath}
           bind:turn={focusTurn}
           onHide={hideChanges}
+          onRestoreTurn={(turn) => void handleChangesRestoreTurn(turn)}
         />
       {/key}
     </div>

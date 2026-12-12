@@ -192,6 +192,8 @@
     "allow-cmd-host-load-park",
     "allow-cmd-host-load-settings",
     "allow-cmd-host-load-settings-save",
+    "allow-cmd-turn-checkpoint-settings",
+    "allow-cmd-turn-checkpoint-settings-save",
     "allow-cmd-host-load-status",
     "allow-cmd-host-load-terminate-orphan",
     "allow-cmd-host-platform",

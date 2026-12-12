@@ -16,16 +16,22 @@
  * - Unknown line types are skipped, never an error.
  */
 import { MAVI_MODES } from "./client";
+import type { Omissions } from "../diff/turnCheckpoints";
 import type {
   AssistantItem,
   BackgroundTask,
   MaviAttachmentInfo,
   MaviAttachmentKind,
   MaviHunk,
+  NoticeItem,
+  RestoreUndoInfo,
   ThinkingItem,
   ThreadState,
   TimelineItem,
   ToolItem,
+  TurnCheckpointEventKind,
+  TurnCheckpointOutcome,
+  TurnCheckpointRecord,
   TurnEndItem,
   TurnSummary,
 } from "./types";
@@ -48,6 +54,7 @@ export function emptyThread(): ThreadState {
     backgroundTasks: [],
     lineAt: null,
     turnFiles: {},
+    turnCheckpoints: {},
     stderr: [],
     ended: null,
     lastSeq: 0,
@@ -591,6 +598,36 @@ function onMavi(state: ThreadState, line: Json): void {
         reason: str(line.reason),
       };
       break;
+    case "mavi_turn_checkpoint": {
+      const turn = num(line.turn) === null ? state.turn : num(line.turn)! + scratchOf(state).turnBase;
+      const rawEvent = str(line.event);
+      const event: TurnCheckpointEventKind | null =
+        rawEvent === "turn_start" || rawEvent === "turn_end" ? rawEvent : null;
+      if (!event) break;
+      const rawOutcome = str(line.outcome);
+      const outcome: TurnCheckpointOutcome =
+        rawOutcome === "captured" ||
+        rawOutcome === "unchanged" ||
+        rawOutcome === "coalesced" ||
+        rawOutcome === "skipped" ||
+        rawOutcome === "failed"
+          ? rawOutcome
+          : "failed";
+      const record: TurnCheckpointRecord = {
+        turn,
+        event,
+        outcome,
+        checkpointId: str(line.checkpoint_id),
+        refName: str(line.ref_name),
+        omissions: parseOmissions(line.omissions),
+        reason: str(line.reason),
+      };
+      const slot = state.turnCheckpoints[turn] ?? {};
+      if (event === "turn_start") slot.start = record;
+      else slot.end = record;
+      state.turnCheckpoints[turn] = slot;
+      break;
+    }
     case "mavi_stderr": {
       const text = str(line.text);
       if (text) {
@@ -726,4 +763,46 @@ export function applyAll(
 /** Open permission requests, oldest first. */
 export function openApprovals(state: ThreadState): ToolItem[] {
   return state.items.filter((i): i is ToolItem => i.kind === "tool" && i.approval?.state === "open");
+}
+
+/** Appends a client-side notice (e.g. after a worktree restore or undo) into the timeline. */
+export function appendTimelineNotice(
+  state: ThreadState,
+  opts: {
+    turn: number;
+    tone: NoticeItem["tone"];
+    text: string;
+    undoRestore?: RestoreUndoInfo;
+  },
+): NoticeItem {
+  const item: NoticeItem = {
+    kind: "notice",
+    id: `restore:${opts.turn}:${uid(state)}`,
+    turn: opts.turn,
+    tone: opts.tone,
+    text: opts.text,
+    ...(opts.undoRestore ? { undoRestore: opts.undoRestore } : {}),
+  };
+  push(state, item);
+  return item;
+}
+
+function parseOmissions(raw: unknown): Omissions | null {
+  const o = obj(raw);
+  if (!o) return null;
+  return {
+    untracked_found: num(o.untracked_found) ?? 0,
+    untracked_admitted: num(o.untracked_admitted) ?? 0,
+    env_files: num(o.env_files) ?? 0,
+    secret_flagged: num(o.secret_flagged) ?? 0,
+    unreadable_or_special: num(o.unreadable_or_special) ?? 0,
+    too_large: num(o.too_large) ?? 0,
+    nested_repos: num(o.nested_repos) ?? 0,
+    tool_state: num(o.tool_state) ?? 0,
+    wholesale: str(o.wholesale),
+    wholesale_detail: str(o.wholesale_detail),
+    cap_files: num(o.cap_files) ?? 0,
+    cap_bytes: num(o.cap_bytes) ?? 0,
+    found_bytes: num(o.found_bytes) ?? 0,
+  };
 }

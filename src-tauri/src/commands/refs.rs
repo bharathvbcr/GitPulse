@@ -327,6 +327,15 @@ pub async fn cmd_restore_turn_checkpoint(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(&repo_path);
+        if let Some(phase) = crate::mavi::active_turn_phase(std::path::Path::new(wt_str)) {
+            let detail = match phase {
+                crate::mavi::session::MaviPhase::Approval => "waiting for approval",
+                _ => "running a turn",
+            };
+            return Err(CommandError::plain(format!(
+                "Cannot restore a turn checkpoint while Mavi is {detail} in this worktree. Wait for the turn to finish or stop it first."
+            )));
+        }
         let argv = ["git", "read-tree", "--reset", "-u", &checkpoint_ref];
         let _ = guard(wt_str, &argv)?;
         let restored = crate::engine::turn_checkpoint::restore_turn_checkpoint(

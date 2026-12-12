@@ -12,9 +12,10 @@
    * shell or editor change was the agent's.
    */
   import { untrack } from "svelte";
-  import { FileCode2, FilePlus2, FileMinus2, ShieldQuestion, Ban, TriangleAlert, LoaderCircle, ExternalLink, GitCompareArrows, Pencil, PanelRightClose } from "@lucide/svelte";
+  import { FileCode2, FilePlus2, FileMinus2, ShieldQuestion, Ban, TriangleAlert, LoaderCircle, ExternalLink, GitCompareArrows, Pencil, PanelRightClose, History } from "@lucide/svelte";
   import { changedTurns, collectChanges, describeCode, parsePatch, type ChangeScope, type FileChange } from "../../mavi/changes";
   import { maviClient } from "../../mavi/client";
+  import { restorableTurnCheckpoint } from "../../mavi/restore";
   import type { MaviHunk, ThreadState } from "../../mavi/types";
   import MaviHunks from "./MaviHunks.svelte";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
@@ -25,18 +26,24 @@
     thread,
     root,
     sessionId,
+    working = false,
+    restoringTurn = null,
     focus = $bindable(null),
     turn = $bindable(null),
     onHide,
+    onRestoreTurn,
   }: {
     thread: ThreadState;
     root: string | null;
     sessionId: string | null;
+    working?: boolean;
+    restoringTurn?: number | null;
     /** The file expanded; set from a chip in the timeline. */
     focus?: string | null;
     /** The turn shown; null follows the newest turn that changed anything. */
     turn?: number | null;
     onHide: () => void;
+    onRestoreTurn?: (turn: number) => void;
   } = $props();
 
   let wholeThread = $state(false);
@@ -49,6 +56,9 @@
     removed: changes.reduce((n, c) => n + c.removed, 0),
   });
   let turnFiles = $derived(wholeThread ? null : thread.turnFiles[shownTurn] ?? null);
+  let shownCheckpoint = $derived(
+    !wholeThread && root ? restorableTurnCheckpoint(thread, shownTurn) : null,
+  );
   let liveTurn = $derived(!wholeThread && shownTurn === thread.turn && !thread.items.some((i) => i.kind === "turn_end" && i.turn === thread.turn));
 
   /**
@@ -178,12 +188,36 @@
     </button>
   </header>
 
-  {#if !wholeThread && turns.length > 1}
-    <div class="mavi-turns flex gap-1.5 overflow-x-auto" role="group" aria-label="Turn">
-      {#each [...turns].reverse() as t (t)}
-        <button class="gp-chip shrink-0" data-tone={t === shownTurn ? "accent" : "neutral"} onclick={() => (turn = t)}>Turn {t}</button>
-      {/each}
+  {#if !wholeThread && (turns.length > 1 || shownCheckpoint)}
+    <div class="mavi-turns flex items-center gap-1.5 overflow-x-auto" role="group" aria-label="Turn">
+      {#if turns.length > 1}
+        {#each [...turns].reverse() as t (t)}
+          <button class="gp-chip shrink-0" data-tone={t === shownTurn ? "accent" : "neutral"} onclick={() => (turn = t)}>Turn {t}</button>
+        {/each}
+      {:else if shownTurn > 0}
+        <span class="gp-chip shrink-0" data-tone="accent">Turn {shownTurn}</span>
+      {/if}
+      {#if shownCheckpoint && onRestoreTurn}
+        <button
+          type="button"
+          class="gp-btn ml-auto shrink-0"
+          data-variant="ghost"
+          data-size="sm"
+          data-testid="mavi-changes-restore-turn-btn"
+          disabled={working || restoringTurn !== null}
+          title={working ? "Wait for the active turn or approval to finish before restoring" : `Restore worktree files to Turn ${shownTurn}`}
+          onclick={() => onRestoreTurn(shownTurn)}
+        >
+          <History size={12} aria-hidden="true" />
+          <span>{restoringTurn === shownTurn ? "Restoring…" : "Restore turn"}</span>
+        </button>
+      {/if}
     </div>
+  {/if}
+  {#if !root}
+    <p class="text-micro text-textMuted px-3 pt-2" data-testid="mavi-ssh-checkpoint-note">
+      Turn checkpoints apply to local worktrees only.
+    </p>
   {/if}
 
   <div class="flex-1 min-h-0 overflow-y-auto mavi-changes-body">
