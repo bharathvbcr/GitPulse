@@ -175,6 +175,11 @@
   /** Back to the thread view: the page calls this when the rail opens a thread here. */
   export function resetView() {
     composing = false;
+    prefill = "";
+    preferWorktree = false;
+    initialAgent = undefined;
+    initialModel = undefined;
+    handoffAttachments = undefined;
     pendingHandoff = null;
     resumeAck = false;
     resumeError = null;
@@ -732,7 +737,7 @@
               dropActive={osDropActive || inAppDropActive}
               {onOpenCustomize}
               onStarted={(key) => open(key)}
-              onCancel={record ? () => (composing = false) : undefined}
+              onCancel={record ? () => resetView() : undefined}
             />
           {/key}
         </div>

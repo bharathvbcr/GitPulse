@@ -404,8 +404,74 @@ describe("maviStore", () => {
     expect(store.draftAttachments[key2]).toEqual([img]);
     expect(store.errors[key2]).toBe("Agent ended");
 
+    const key3 = await store.create({
+      target: { kind: "local", repoPath: "/repo" },
+      mode: "ask",
+      firstMessage: "Line one\nLine two\nLine three",
+      attachments: [img],
+    });
+    expect(store.drafts[key3]).toBe("Line one\nLine two\nLine three");
+    expect(store.draftAttachments[key3]).toEqual([img]);
+    expect(store.errors[key3]).toBe("Agent ended");
+    const rawUnsent = storage.getItem("gitpulse.mavi.unsent") ?? "";
+    expect(JSON.parse(rawUnsent)).toEqual({ [key3]: "Line one\nLine two\nLine three" });
+    expect(rawUnsent).not.toContain("SHOULD_BE_OMITTED");
+    expect(rawUnsent).not.toContain("data:image/png");
+
     store.setDraftAttachments(key2, []);
     expect(store.draftAttachments[key2]).toBeUndefined();
+  });
+
+  it("persists new-thread draft text across restarts, keeps attachments in memory, and removes empty entries on clear", async () => {
+    const store = await freshStore();
+    const img: MaviAttachmentDraft = {
+      id: "new-att-1",
+      path: "/repo/diagram.png",
+      relativePath: "diagram.png",
+      name: "diagram.png",
+      kind: "image",
+      mimeType: "image/png",
+      sizeBytes: 2048,
+      dataBase64: "BINARY_IMAGE_DATA",
+      previewDataUrl: "data:image/png;base64,PREVIEW",
+    };
+
+    store.setNewThreadDraft("Draft line 1\nDraft line 2");
+    store.setNewThreadDraftAttachments([img]);
+    expect(store.newThreadDraft).toBe("Draft line 1\nDraft line 2");
+    expect(store.newThreadDraftAttachments).toEqual([img]);
+
+    const raw = storage.getItem("gitpulse.mavi.unsent") ?? "";
+    expect(JSON.parse(raw)).toEqual({ __new__: "Draft line 1\nDraft line 2" });
+    expect(raw).not.toContain("BINARY_IMAGE_DATA");
+    expect(raw).not.toContain("data:image/png");
+
+    // Survives an app restart (text restored, attachments in-memory only).
+    const restarted = await freshStore();
+    expect(restarted.newThreadDraft).toBe("Draft line 1\nDraft line 2");
+    expect(restarted.newThreadDraftAttachments).toEqual([]);
+    expect(restarted.drafts.__new__).toBeUndefined();
+
+    // Coexists with per-thread drafts, and clearing removes only the new-thread entry.
+    const key = await restarted.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" });
+    restarted.setDraft(key, "thread draft");
+    expect(JSON.parse(storage.getItem("gitpulse.mavi.unsent")!)).toEqual({
+      [key]: "thread draft",
+      __new__: "Draft line 1\nDraft line 2",
+    });
+
+    restarted.clearNewThreadDraft();
+    expect(restarted.newThreadDraft).toBe("");
+    expect(restarted.newThreadDraftAttachments).toEqual([]);
+    expect(JSON.parse(storage.getItem("gitpulse.mavi.unsent")!)).toEqual({ [key]: "thread draft" });
+
+    // Clearing the last remaining draft removes the localStorage key completely.
+    restarted.setDraft(key, "");
+    expect(storage.getItem("gitpulse.mavi.unsent")).toBeNull();
+
+    // Whitespace-only new-thread draft does not write an empty entry to localStorage.
+    restarted.setNewThreadDraft("   \n  ");
+    expect(storage.getItem("gitpulse.mavi.unsent")).toBeNull();
   });
 
   it("queues attachments in lockstep with queues, flushes, restores on failure, returns on end, and cleans up on forget", async () => {

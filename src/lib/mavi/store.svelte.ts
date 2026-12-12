@@ -113,6 +113,7 @@ function storage(): Storage | null {
 }
 
 const UNSENT_KEY = "gitpulse.mavi.unsent";
+const NEW_THREAD_UNSENT_KEY = "__new__";
 
 /**
  * Unsent words per thread: the composer's draft and messages still queued.
@@ -208,6 +209,10 @@ class MaviStore {
   drafts = $state<Record<string, string>>({});
   /** Unsent composer attachments per thread. */
   draftAttachments = $state<Record<string, MaviAttachmentDraft[]>>({});
+  /** Unsent text in the new-thread form, kept across thread switches and restarts. */
+  newThreadDraft = $state("");
+  /** Unsent attachments in the new-thread form (in memory only, never persisted). */
+  newThreadDraftAttachments = $state<MaviAttachmentDraft[]>([]);
   /** Conversation columns, left to right. Never empty; a thread is shown in at most one. */
   panes = $state<MaviPane[]>([{ id: newPaneId(), key: null }]);
   /** The column the reader last worked in: the rail, the changes column and compose requests act on it. */
@@ -253,8 +258,12 @@ class MaviStore {
         this.panes = layout.keys.map((key) => ({ id: newPaneId(), key }));
         this.focusedPaneId = this.panes[layout.focused]!.id;
       }
-      for (const [key, text] of Object.entries(readUnsent(storage()))) {
-        if (known.has(key) && !this.drafts[key]) this.drafts[key] = text;
+      const unsent = readUnsent(storage());
+      if (unsent[NEW_THREAD_UNSENT_KEY] && !this.newThreadDraft) {
+        this.newThreadDraft = unsent[NEW_THREAD_UNSENT_KEY];
+      }
+      for (const [key, text] of Object.entries(unsent)) {
+        if (key !== NEW_THREAD_UNSENT_KEY && known.has(key) && !this.drafts[key]) this.drafts[key] = text;
       }
       await onMaviEvents((id, entries) => this.#onEntries(id, entries));
       await onMaviStatus((summary) => this.#onSummary(summary));
@@ -401,6 +410,8 @@ class MaviStore {
       const parts = [...queued, ...(draft ? [draft] : [])];
       if (parts.length) out[record.key] = parts.join("\n\n");
     }
+    const newDraft = this.newThreadDraft.trim();
+    if (newDraft) out[NEW_THREAD_UNSENT_KEY] = newDraft;
     try {
       const store = storage();
       if (Object.keys(out).length) store?.setItem(UNSENT_KEY, JSON.stringify(out));
@@ -421,6 +432,24 @@ class MaviStore {
   setDraftAttachments(key: string, attachments: readonly MaviAttachmentDraft[]): void {
     if (attachments.length > 0) this.draftAttachments[key] = [...attachments];
     else delete this.draftAttachments[key];
+  }
+
+  /** The new-thread form's text changed. */
+  setNewThreadDraft(text: string): void {
+    this.newThreadDraft = text;
+    this.#saveUnsent();
+  }
+
+  /** The new-thread form's attachments changed (kept in memory only). */
+  setNewThreadDraftAttachments(attachments: readonly MaviAttachmentDraft[]): void {
+    this.newThreadDraftAttachments = [...attachments];
+  }
+
+  /** Clears the stored new-thread draft text and attachments. */
+  clearNewThreadDraft(): void {
+    this.newThreadDraft = "";
+    this.newThreadDraftAttachments = [];
+    this.#saveUnsent();
   }
 
   #onSummary(summary: MaviSummary): void {

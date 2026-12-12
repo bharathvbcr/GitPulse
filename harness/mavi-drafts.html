@@ -1,0 +1,411 @@
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Mavi draft sync & persistence checks</title>
+    <style>
+      body { margin: 0; height: 100vh; background: rgb(11 14 23); }
+      #app { height: 100vh; display: flex; }
+      #result { position: fixed; bottom: 4px; right: 8px; z-index: 9999; background: #142032; color: #e6edf5; font: 11px ui-monospace, monospace; padding: 8px; max-width: 520px; max-height: 45vh; overflow: auto; white-space: pre-wrap; display: none; }
+    </style>
+  </head>
+  <body>
+    <div id="app"></div>
+    <pre id="result">Loading…</pre>
+    <script type="module">
+      import { mockIPC } from "@tauri-apps/api/mocks";
+      import { emit } from "@tauri-apps/api/event";
+      import "../src/app.css";
+      import { mount, tick } from "svelte";
+      import { createChecks } from "./checks.ts";
+      import MaviView from "../src/lib/components/mavi/MaviView.svelte";
+      import { mainLines, doneLines, summary, MAIN_SESSION, DONE_SESSION, ROOT } from "./maviFixture.ts";
+
+      const { results, check, stopped } = createChecks();
+      const errors = [];
+      addEventListener("error", (e) => errors.push(e.message));
+      addEventListener("unhandledrejection", (e) => errors.push(String(e.reason)));
+
+      const frames = (n = 2) =>
+        new Promise((resolve) => {
+          const step = (left) => (left === 0 ? resolve() : requestAnimationFrame(() => step(left - 1)));
+          step(n);
+        });
+      const settle = async () => {
+        await tick();
+        await frames(2);
+        await tick();
+      };
+
+      const params = new URLSearchParams(location.search);
+      const screenshotMode = params.get("shot") ?? "";
+
+      // Reset localStorage for deterministic checks.
+      localStorage.clear();
+      localStorage.setItem("gitpulse_theme_preference", "dark");
+      localStorage.setItem(
+        "gitpulse.mavi.threads.v1",
+        JSON.stringify([
+          {
+            key: "k-main",
+            sessionId: MAIN_SESSION,
+            title: "Back off retries when the gateway times out",
+            target: { kind: "local", root: ROOT },
+            mode: "ask",
+            model: null,
+            conversationId: null,
+            createdAt: 1,
+            lastActivityAt: Date.now() - 20_000,
+            seenAt: 0,
+            movedToTerminalAt: null,
+          },
+          {
+            key: "k-done",
+            sessionId: DONE_SESSION,
+            title: "Why is the nightly build slow?",
+            target: { kind: "local", root: ROOT },
+            mode: "inspect",
+            model: null,
+            conversationId: null,
+            createdAt: 1,
+            lastActivityAt: Date.now() - 3_500_000,
+            seenAt: 0,
+            movedToTerminalAt: null,
+          },
+        ]),
+      );
+
+      let nextSession = 10;
+      let failNextSend = false;
+      const sends = [];
+      const entries = (lines) => lines.map((line, i) => ({ seq: i + 1, line }));
+      const sessionStates = new Map([
+        [MAIN_SESSION, { phase: "idle", extra: { mode: "ask" } }],
+        [DONE_SESSION, { phase: "idle", extra: { mode: "inspect", touched: [], cost_usd: 0.08 } }],
+      ]);
+      const sessionSummary = (id) => {
+        const st = sessionStates.get(id) ?? { phase: "idle", extra: {} };
+        return summary(id, st.phase, st.extra);
+      };
+
+      mockIPC(
+        async (cmd, args) => {
+          switch (cmd) {
+            case "cmd_resolve_repo":
+              return { path: args.repoPath, name: "payments", is_bare: false, common_dir: `${args.repoPath}/.git` };
+            case "cmd_list_branches":
+              return [{ name: "main", is_current: true, is_remote: false, remote_name: null, tip_commit_id: "abc123", is_default: true, is_gone: false, last_commit_timestamp: 1700000000, last_author: "Alex", last_summary: "Work" }];
+            case "cmd_get_status":
+              return [];
+            case "cmd_list_tags":
+              return { tags: [], truncated: false };
+            case "cmd_repo_operation":
+              return null;
+            case "cmd_stash_list":
+              return { entries: [], truncated: false };
+            case "cmd_branch_stats":
+              return { updates: [], capped: false, compute_failures: 0, compared_to: "main" };
+            case "cmd_get_commit_graph":
+              return { nodes: [], edges: [], total_commits: 0, truncated: false };
+            case "cmd_workspace_sync":
+              return { repos: [] };
+            case "cmd_devcouncil_init":
+              return { repo: args.repoPath, state_dir: `${args.repoPath}/.devmap`, exclude: { status: "already_ignored", source: "harness" }, workspace_registry: null, workspace_reason: null, skipped_untrusted: [], skipped_unavailable: [], devmap_available: false };
+            case "cmd_devmap_maybe_refresh":
+              return { decision: "skip_unavailable", facts: { available: false, is_fresh: false, schema_ok: false, already_building: false }, reason: null };
+            case "cmd_agent_defaults":
+              return { defaults: { permission: {} }, modes: ["inspect", "ask", "edit", "auto_review", "preapproved", "bypass"], launchers: ["claude", "agy"], model_fields: { agy: ["model"], claude: ["model"] }, effort_levels: ["medium"], model_listing: { claude: "known", agy: "listed" } };
+            case "cmd_mavi_ssh_hosts":
+              return ["devbox"];
+            case "cmd_mavi_list":
+              return [...sessionStates.keys()].map((id) => sessionSummary(id));
+            case "cmd_mavi_start": {
+              nextSession += 1;
+              const id = `mavi-new-${nextSession}`;
+              sessionStates.set(id, { phase: "ready", extra: { mode: args?.mode ?? "ask", touched: [] } });
+              return sessionSummary(id);
+            }
+            case "cmd_mavi_events": {
+              if (args.id === MAIN_SESSION) return { entries: entries(mainLines()), next_seq: 999, summary: sessionSummary(MAIN_SESSION) };
+              if (args.id === DONE_SESSION) return { entries: entries(doneLines()), next_seq: 99, summary: sessionSummary(DONE_SESSION) };
+              return { entries: [], next_seq: 1, summary: sessionSummary(args.id) };
+            }
+            case "cmd_mavi_send": {
+              if (failNextSend) {
+                failNextSend = false;
+                throw new Error("Host disconnected before receiving first message.");
+              }
+              sends.push(args);
+              return 1;
+            }
+            case "cmd_markdown_render":
+              return { html: `<p>${String(args.text ?? "")}</p>`, headings: [], frontmatter: [], omittedBytes: 0 };
+            default:
+              return null;
+          }
+        },
+        { shouldMockEvents: true },
+      );
+
+      const { repoStore } = await import("../src/lib/stores/repoStore.ts");
+      await repoStore.openRepo(ROOT);
+      const { maviStore } = await import("../src/lib/mavi/store.svelte.ts");
+
+      const finish = () => {
+        if (errors.length) {
+          check("no uncaught page errors", () => false, () => errors.join(" | "));
+        } else {
+          check("no uncaught page errors", () => true);
+        }
+        const payload = { results, errors, diagnostics: JSON.stringify(results) };
+        document.documentElement.setAttribute("data-gp-result", encodeURIComponent(JSON.stringify(payload)));
+        const el = document.getElementById("result");
+        el.textContent = results.map((r) => `${r.pass ? "PASS" : "FAIL"} ${r.name}${r.detail ? ` — ${r.detail}` : ""}`).join("\n");
+        const reportUrl = params.get("report");
+        if (reportUrl) {
+          void fetch(reportUrl, { method: "POST", body: document.documentElement.outerHTML }).catch(() => {});
+        }
+      };
+
+      const setTextareaValue = async (el, value, selectionStart = value.length) => {
+        el.focus();
+        el.value = value;
+        el.setSelectionRange(selectionStart, selectionStart);
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+        await settle();
+      };
+
+      const findNewThreadBtn = () => document.querySelector('button[title="Start a new thread"]');
+
+      const findRailThreadBtn = (titleFragment) =>
+        [...document.querySelectorAll("aside button, nav button, .mavi-rail-col button")].find((b) =>
+          (b.textContent ?? "").includes(titleFragment),
+        );
+
+      const composerField = () => document.querySelector('textarea[aria-label="Message to the agent"]');
+      const newThreadField = () => document.querySelector('textarea[aria-label="First message"]');
+
+      (async () => {
+        try {
+          mount(MaviView, { target: document.getElementById("app") });
+          await maviStore.init();
+          await settle();
+
+          // 1. Mount sizing on MaviComposer with a multiline draft (before any input event).
+          const multiDraft = "Line 1: check retry backoff\nLine 2: inspect charge.ts\nLine 3: verify timeout predicate\nLine 4: add unit tests\nLine 5: check snapshots";
+          maviStore.setDraft("k-main", multiDraft);
+          await maviStore.open("k-main");
+          await settle();
+          const c1 = composerField();
+          const singleRowBaseline = 44;
+          const mountedHeight = c1 ? Math.round(c1.getBoundingClientRect().height) : 0;
+          check(
+            "MaviComposer expands multiline draft on mount without any input event",
+            () => Boolean(c1) && c1.value === multiDraft && mountedHeight > singleRowBaseline && mountedHeight <= 240,
+            () => `height=${mountedHeight}px valueLen=${c1?.value.length}`,
+          );
+
+          // 2. Very long multiline draft caps at 240px on mount.
+          const hugeDraft = Array.from({ length: 24 }, (_, i) => `Line ${i + 1}: detailed instruction for the agent`).join("\n");
+          maviStore.setDraft("k-done", hugeDraft);
+          await maviStore.open("k-done");
+          await settle();
+          const c2 = composerField();
+          const cappedHeight = c2 ? Math.round(c2.getBoundingClientRect().height) : 0;
+          check(
+            "MaviComposer caps multiline height at 240px on mount",
+            () => Boolean(c2) && c2.value === hugeDraft && cappedHeight === 240,
+            () => `height=${cappedHeight}px`,
+          );
+
+          // 3. Active typing preserves caret position in the middle of text.
+          await maviStore.open("k-main");
+          await settle();
+          const c3 = composerField();
+          await setTextareaValue(c3, "hello world", 5);
+          // Insert " brave" at index 5 (caret should stay at 11, not jump to end).
+          c3.value = "hello brave world";
+          c3.setSelectionRange(11, 11);
+          c3.dispatchEvent(new Event("input", { bubbles: true }));
+          await settle();
+          check(
+            "MaviComposer preserves caret position during active typing",
+            () => c3.value === "hello brave world" && c3.selectionStart === 11 && maviStore.drafts["k-main"] === "hello brave world",
+            () => `value=${JSON.stringify(c3.value)} caret=${c3.selectionStart}`,
+          );
+
+          // 4. External #returnQueue() update hydrates MaviComposer and resizes textarea.
+          maviStore.setDraft("k-main", "existing draft");
+          await settle();
+          sessionStates.set(MAIN_SESSION, { phase: "working", extra: { mode: "ask" } });
+          await emit("mavi-status", sessionSummary(MAIN_SESSION));
+          await settle();
+          await maviStore.send("k-main", "queued follow-up line 1\nqueued follow-up line 2");
+          await settle();
+          sessionStates.set(MAIN_SESSION, { phase: "ended", extra: { mode: "ask", exit_ok: true } });
+          await emit("mavi-status", sessionSummary(MAIN_SESSION));
+          await settle();
+          // Re-enable running state to inspect MaviComposer with the returned queue draft.
+          sessionStates.set(MAIN_SESSION, { phase: "idle", extra: { mode: "ask" } });
+          await emit("mavi-status", sessionSummary(MAIN_SESSION));
+          await settle();
+          const cReturn = composerField();
+          const returnHeight = cReturn ? Math.round(cReturn.getBoundingClientRect().height) : 0;
+          check(
+            "MaviComposer renders and sizes #returnQueue() merged multiline draft",
+            () =>
+              Boolean(cReturn) &&
+              cReturn.value === "queued follow-up line 1\nqueued follow-up line 2\n\nexisting draft" &&
+              returnHeight > singleRowBaseline &&
+              returnHeight <= 240,
+            () => `height=${returnHeight}px value=${JSON.stringify(cReturn?.value)}`,
+          );
+
+          // 5. New-thread draft text + attachments survive switching to a thread in MaviRail and returning.
+          const newBtn = findNewThreadBtn();
+          check("New Thread button is present in MaviRail", () => Boolean(newBtn));
+          newBtn?.click();
+          await settle();
+          const nt1 = newThreadField();
+          check("MaviNewThread mounts on New Thread click", () => Boolean(nt1));
+          const unsentNewPrompt = "Investigate flaky CI step\nCheck timeout handling\nSummarize root cause";
+          await setTextareaValue(nt1, unsentNewPrompt);
+          // Attach a browser file via the hidden file input.
+          const fileInput = document.querySelector('form[aria-label="New Mavi thread"] input[type="file"]');
+          const dt = new DataTransfer();
+          dt.items.add(new File(["console.log('hi')"], "repro.ts", { type: "text/typescript" }));
+          Object.defineProperty(fileInput, "files", { value: dt.files, configurable: true });
+          fileInput.dispatchEvent(new Event("change", { bubbles: true }));
+          await settle();
+          check(
+            "MaviNewThread syncs text and attachment to MaviStore",
+            () =>
+              maviStore.newThreadDraft === unsentNewPrompt &&
+              maviStore.newThreadDraftAttachments.length === 1 &&
+              maviStore.newThreadDraftAttachments[0].name === "repro.ts",
+            () => `draft=${JSON.stringify(maviStore.newThreadDraft)} atts=${maviStore.newThreadDraftAttachments.length}`,
+          );
+
+          // Switch to an existing thread in MaviRail (triggers resetView() and unmounts MaviNewThread).
+          const doneRailBtn = findRailThreadBtn("Why is the nightly build slow?");
+          doneRailBtn?.click();
+          await settle();
+          check("switching thread unmounts MaviNewThread while preserving MaviStore new-thread draft", () =>
+            newThreadField() === null &&
+            maviStore.newThreadDraft === unsentNewPrompt &&
+            maviStore.newThreadDraftAttachments.length === 1,
+          );
+
+          // Return to New Thread -> both text and attachment must be restored automatically.
+          findNewThreadBtn()?.click();
+          await settle();
+          const nt2 = newThreadField();
+          const attBarText = document.querySelector('form[aria-label="New Mavi thread"]')?.textContent ?? "";
+          check(
+            "returning to New Thread restores both prompt text and attachments",
+            () => Boolean(nt2) && nt2.value === unsentNewPrompt && attBarText.includes("repro.ts"),
+            () => `value=${JSON.stringify(nt2?.value)} hasAtt=${attBarText.includes("repro.ts")}`,
+          );
+          if (screenshotMode === "restored-new-thread") {
+            finish();
+            return;
+          }
+
+          // 6. Explicit composeRequest populates MaviNewThread without losing stored new-thread draft.
+          maviStore.requestCompose("Prefilled from command palette");
+          await settle();
+          const ntPrefill = newThreadField();
+          check(
+            "explicit composeRequest populates MaviNewThread without overwriting stored new-thread draft",
+            () =>
+              Boolean(ntPrefill) &&
+              ntPrefill.value === "Prefilled from command palette" &&
+              maviStore.newThreadDraft === unsentNewPrompt &&
+              maviStore.newThreadDraftAttachments.length === 1,
+            () => `field=${JSON.stringify(ntPrefill?.value)} stored=${JSON.stringify(maviStore.newThreadDraft)}`,
+          );
+
+          // Return to normal New Thread -> original unsent draft is still intact!
+          findNewThreadBtn()?.click();
+          await settle();
+          const ntRestored = newThreadField();
+          check(
+            "returning after explicit composeRequest still restores prior unsent new-thread draft",
+            () => Boolean(ntRestored) && ntRestored.value === unsentNewPrompt && maviStore.newThreadDraftAttachments.length === 1,
+            () => `field=${JSON.stringify(ntRestored?.value)}`,
+          );
+
+          // 7. Failed first-send in MaviStore.create() immediately hydrates MaviComposer with text & attachments.
+          failNextSend = true;
+          const startBtn = document.querySelector('form[aria-label="New Mavi thread"] button[type="submit"]');
+          startBtn?.click();
+          await settle();
+          await frames(4);
+          await settle();
+          const cFailed = composerField();
+          const failedHeight = cFailed ? Math.round(cFailed.getBoundingClientRect().height) : 0;
+          const paneText = document.querySelector('[data-testid="mavi-pane"]')?.textContent ?? "";
+          check(
+            "failed first-send immediately hydrates MaviComposer with multiline text, attachments, error notice, and height",
+            () =>
+              Boolean(cFailed) &&
+              cFailed.value === unsentNewPrompt &&
+              failedHeight > singleRowBaseline &&
+              failedHeight <= 240 &&
+              paneText.includes("repro.ts") &&
+              paneText.includes("Host disconnected before receiving first message."),
+            () => `height=${failedHeight}px value=${JSON.stringify(cFailed?.value)} hasAtt=${paneText.includes("repro.ts")}`,
+          );
+          check(
+            "starting the thread cleared newThreadDraft from store and localStorage",
+            () =>
+              maviStore.newThreadDraft === "" &&
+              maviStore.newThreadDraftAttachments.length === 0 &&
+              !JSON.parse(localStorage.getItem("gitpulse.mavi.unsent") ?? "{}").__new__,
+            () => `newThreadDraft=${JSON.stringify(maviStore.newThreadDraft)} raw=${localStorage.getItem("gitpulse.mavi.unsent")}`,
+          );
+
+          // Typing after failed first-send appends to recovered draft instead of erasing it.
+          const appended = `${cFailed.value}\nAdded retry detail`;
+          await setTextareaValue(cFailed, appended);
+          check(
+            "typing after failed first-send appends to recovered draft",
+            () => cFailed.value === appended && maviStore.drafts[maviStore.openKey] === appended,
+          );
+          if (screenshotMode === "failed-send-recovery") {
+            finish();
+            return;
+          }
+
+          // 8. /clear in MaviNewThread clears stored draft and removes empty entry from localStorage.
+          maviStore.setDraft("k-main", "");
+          maviStore.setDraft("k-done", "");
+          maviStore.setDraft(maviStore.openKey, "");
+          findNewThreadBtn()?.click();
+          await settle();
+          const ntClear = newThreadField();
+          await setTextareaValue(ntClear, "Temporary draft before clear");
+          check("localStorage holds __new__ before /clear", () => Boolean(JSON.parse(localStorage.getItem("gitpulse.mavi.unsent") ?? "{}").__new__));
+          await setTextareaValue(ntClear, "/clear");
+          ntClear.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+          await settle();
+          check(
+            "/clear empties MaviNewThread, clears MaviStore new-thread draft, and removes empty localStorage entry",
+            () =>
+              ntClear.value === "" &&
+              maviStore.newThreadDraft === "" &&
+              maviStore.newThreadDraftAttachments.length === 0 &&
+              localStorage.getItem("gitpulse.mavi.unsent") === null,
+            () => `field=${JSON.stringify(ntClear.value)} raw=${localStorage.getItem("gitpulse.mavi.unsent")}`,
+          );
+
+          finish();
+        } catch (err) {
+          stopped(err);
+          finish();
+        }
+      })();
+    </script>
+  </body>
+</html>

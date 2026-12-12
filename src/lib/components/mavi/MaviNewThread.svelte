@@ -154,9 +154,60 @@
     untrack(() => initialModel ?? seededModelFor(initialAgent ?? maviPrefs.defaultAgent)),
   );
   let applyAgyModelAsDefault = $state(true);
-  let message = $state(untrack(() => prefill));
-  let attachments = $state<MaviAttachmentDraft[]>(untrack(() => [...(initialAttachments ?? [])]));
-  let caret = $state(untrack(() => prefill.length));
+  const hasExternalSeed = untrack(
+    () =>
+      Boolean(prefill) ||
+      initialAgent !== undefined ||
+      initialModel !== undefined ||
+      Boolean(initialAttachments?.length),
+  );
+  let message = $state(untrack(() => (hasExternalSeed ? prefill : maviStore.newThreadDraft)));
+  let attachments = $state<MaviAttachmentDraft[]>(
+    untrack(() => (hasExternalSeed ? [...(initialAttachments ?? [])] : [...maviStore.newThreadDraftAttachments])),
+  );
+  let lastSyncedDraft = untrack(() => maviStore.newThreadDraft);
+  let lastSyncedAttachments = untrack(() => maviStore.newThreadDraftAttachments);
+  let caret = $state(untrack(() => message.length));
+
+  function persistDraft(next: string) {
+    if (hasExternalSeed) return;
+    lastSyncedDraft = next;
+    maviStore.setNewThreadDraft(next);
+  }
+
+  function persistAttachments(next: readonly MaviAttachmentDraft[]) {
+    if (hasExternalSeed) return;
+    maviStore.setNewThreadDraftAttachments(next);
+    lastSyncedAttachments = maviStore.newThreadDraftAttachments;
+  }
+
+  function clearStoredDraft() {
+    if (hasExternalSeed) return;
+    maviStore.clearNewThreadDraft();
+    lastSyncedDraft = "";
+    lastSyncedAttachments = maviStore.newThreadDraftAttachments;
+  }
+
+  // Hydrate if MaviStore finishes loading from localStorage after mount,
+  // or if another pane updates the shared new-thread draft.
+  $effect(() => {
+    if (hasExternalSeed) return;
+    const incoming = maviStore.newThreadDraft;
+    if (incoming === lastSyncedDraft) return;
+    lastSyncedDraft = incoming;
+    if (incoming === untrack(() => message)) return;
+    message = incoming;
+    caret = incoming.length;
+    void tick().then(fit);
+  });
+
+  $effect(() => {
+    if (hasExternalSeed) return;
+    const incoming = maviStore.newThreadDraftAttachments;
+    if (incoming === lastSyncedAttachments) return;
+    lastSyncedAttachments = incoming;
+    attachments = [...incoming];
+  });
   let promptEl: HTMLTextAreaElement | undefined = $state();
   let fileInputEl: HTMLInputElement | undefined = $state();
   let dragDepth = 0;
@@ -363,6 +414,7 @@
     const next = applyTriggerReplacement(message, activeTrigger, replacement);
     message = next.text;
     caret = next.caret;
+    persistDraft(message);
     triggerSuppressed = false;
     selectedIndex = 0;
     await tick();
@@ -374,7 +426,9 @@
   async function selectCommand(cmd: SlashCommandItem) {
     if (cmd.id === "clear") {
       message = "";
+      attachments = [];
       caret = 0;
+      clearStoredDraft();
       triggerSuppressed = false;
       await tick();
       fit();
@@ -431,6 +485,7 @@
     message = `${message.slice(0, pos)}${inserted}${message.slice(endPos)}`;
     const nextCaret = pos + inserted.length;
     caret = nextCaret;
+    persistDraft(message);
     triggerSuppressed = false;
     selectedIndex = 0;
     await tick();
@@ -442,6 +497,7 @@
   async function pickQuickPrompt(prompt: string) {
     message = prompt;
     caret = prompt.length;
+    persistDraft(message);
     await tick();
     fit();
     promptEl?.focus();
@@ -497,6 +553,7 @@
     }
     const { items, dropped } = mergeAttachments(attachments, incoming);
     attachments = items;
+    persistAttachments(items);
     const totalSkipped = preSkipped + dropped;
     if (totalSkipped > 0) {
       toastStore.warning(`Attached up to ${MAX_MAVI_ATTACHMENTS} files (${totalSkipped} skipped).`);
@@ -556,6 +613,7 @@
 
   function removeAttachment(id: string) {
     attachments = attachments.filter((a) => a.id !== id);
+    persistAttachments(attachments);
   }
 
   function hasAcceptedDrag(event: DragEvent): boolean {
@@ -644,6 +702,7 @@
         message = "";
         attachments = [];
         caret = 0;
+        clearStoredDraft();
         onCancel?.();
         return;
       }
@@ -664,6 +723,7 @@
         firstMessage: finalMessage,
         attachments: attachments.length > 0 ? [...attachments] : undefined,
       });
+      clearStoredDraft();
       onStarted(key);
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
@@ -818,6 +878,7 @@
       oninput={() => {
         fit();
         syncCaret();
+        persistDraft(message);
       }}
       onclick={syncCaret}
       onkeyup={syncCaret}
