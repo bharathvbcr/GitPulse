@@ -61,6 +61,16 @@ export interface CodeintelEdge {
   source_symbol: string;
   target_symbol: string;
   confidence: number;
+  access_mode?: string;
+}
+
+export interface CodeintelAccessAccounting {
+  read: number;
+  write: number;
+  read_write: number;
+  unrecorded: number;
+  filtered_out: number;
+  truncated: boolean;
 }
 
 export interface CodeintelDeadSymbol {
@@ -116,6 +126,8 @@ export interface CodeintelResponse<T> {
   overlay_note?: string;
   /** Population across the resolution ladder before any min_rung filter. Omitted when absent. */
   rungs?: CodeintelRungHistogram;
+  /** Pre-filter access-mode counts when an access_modes filter is active. Omitted when absent. */
+  access_accounting?: CodeintelAccessAccounting;
   /** The path, language and kind filters the answer was restricted to, with the scoped and whole corpus sizes. */
   scope?: ScopeReport;
 }

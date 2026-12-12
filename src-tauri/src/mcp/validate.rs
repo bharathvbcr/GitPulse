@@ -449,6 +449,12 @@ pub enum Spec {
         item_max: usize,
         unit: Unit,
     },
+    EnumArray {
+        desc: &'static str,
+        values: &'static [&'static str],
+        min_items: usize,
+        max_items: usize,
+    },
     ObjArray {
         desc: &'static str,
         min_items: usize,
@@ -514,6 +520,20 @@ impl Spec {
         Self::Enum { desc, values }
     }
 
+    pub const fn enum_array(
+        desc: &'static str,
+        values: &'static [&'static str],
+        min_items: usize,
+        max_items: usize,
+    ) -> Self {
+        Self::EnumArray {
+            desc,
+            values,
+            min_items,
+            max_items,
+        }
+    }
+
     /// The JSON Schema fragment for this argument.
     pub fn schema(&self) -> Value {
         match *self {
@@ -568,6 +588,27 @@ impl Spec {
                     "type": "array",
                     "description": format!("{desc} {}", bound_note(item_max, unit, true)),
                     "items": item,
+                    "maxItems": max_items
+                });
+                if min_items > 0 {
+                    schema["minItems"] = json!(min_items);
+                }
+                schema
+            }
+            Self::EnumArray {
+                desc,
+                values,
+                min_items,
+                max_items,
+            } => {
+                let mut schema = json!({
+                    "type": "array",
+                    "description": desc,
+                    "items": {
+                        "type": "string",
+                        "enum": values,
+                        "maxLength": ENUM_MAX_LEN
+                    },
                     "maxItems": max_items
                 });
                 if min_items > 0 {

@@ -64,6 +64,25 @@ fn min_rung_spec() -> Spec {
     path_spec("Optional minimum resolution rung")
 }
 
+fn access_modes_spec() -> Spec {
+    Spec::enum_array(
+        "Optional symbol access-mode filter (`read`, `write`, `read_write`, `unrecorded`). \
+         When set, returns matching reference edges with pre-filter `access_accounting`; \
+         `unrecorded` is kept strictly distinct from `read`.",
+        &["read", "write", "read_write", "unrecorded"],
+        1,
+        4,
+    )
+}
+
+fn fan_out_budget_spec() -> Spec {
+    Spec::int(
+        "Maximum tokens of results spent per target and per direction (callers and callees each receive up to this budget).",
+        1,
+        200_000,
+    )
+}
+
 fn targets_spec() -> Spec {
     Spec::StrArray {
         desc: "Symbols or file paths (max 16)",
@@ -86,6 +105,7 @@ tool_args! {
         budget: Option<u32> = budget_spec(),
         min_confidence: Option<f32> = confidence_spec(),
         min_rung: Option<String> = min_rung_spec(),
+        access_modes: Option<Vec<String>> = access_modes_spec(),
     }
 }
 
@@ -97,6 +117,7 @@ tool_args! {
         depth: Option<usize> = depth_spec(),
         min_confidence: Option<f32> = confidence_spec(),
         min_rung: Option<String> = min_rung_spec(),
+        access_modes: Option<Vec<String>> = access_modes_spec(),
     }
 }
 
@@ -116,9 +137,11 @@ tool_args! {
     pub(super) struct NeighborsArgs {
         repo_path: String = repo_spec(),
         targets: Vec<String> = targets_spec(),
-        budget: Option<u32> = budget_spec(),
+        budget: Option<u32> = fan_out_budget_spec(),
         depth: Option<usize> = depth_spec(),
         min_confidence: Option<f32> = confidence_spec(),
+        min_rung: Option<String> = min_rung_spec(),
+        access_modes: Option<Vec<String>> = access_modes_spec(),
     }
 }
 
@@ -249,6 +272,7 @@ fn envelope_schema(item: Value) -> Value {
             "truncated": { "type": "boolean" },
             "walk_incomplete": { "type": "string" },
             "rungs": { "type": "object" },
+            "access_accounting": { "type": "object" },
             "scope": { "type": "object" }
         },
         "required": ["source_freshness", "available", "items", "total", "shown", "truncated"]
@@ -263,7 +287,11 @@ fn edge_schema() -> Value {
             "target_file": { "type": "string" },
             "source_symbol": { "type": "string" },
             "target_symbol": { "type": "string" },
-            "confidence": { "type": "number" }
+            "confidence": { "type": "number" },
+            "access_mode": {
+                "type": "string",
+                "enum": ["read", "write", "read_write", "unrecorded"]
+            }
         },
         "required": ["source_file", "target_file", "source_symbol", "target_symbol", "confidence"]
     })
@@ -651,22 +679,24 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
         }
         "devmap_dependencies" => {
             let a: DependenciesArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::dependencies_at_rung(
+            Ok(json!(crate::codeintel::dependencies_with_access_modes(
                 &a.repo_path,
                 &a.target,
                 a.budget,
                 a.min_rung.as_deref(),
+                a.access_modes.as_deref(),
                 bounds(None, a.min_confidence),
                 None
             )))
         }
         "devmap_impact" => {
             let a: ImpactArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::impact_at_rung(
+            Ok(json!(crate::codeintel::impact_with_access_modes(
                 &a.repo_path,
                 &a.target,
                 a.budget,
                 a.min_rung.as_deref(),
+                a.access_modes.as_deref(),
                 bounds(a.depth, a.min_confidence),
                 None
             )))
@@ -686,11 +716,12 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
         "devmap_neighbors" => {
             let a: NeighborsArgs = parse(name, arguments)?;
             Ok(json!(crate::codeintel::neighbors_envelope(
-                crate::codeintel::neighbors(
+                crate::codeintel::neighbors_with_access_modes(
                     &a.repo_path,
                     &a.targets,
                     a.budget,
-                    None,
+                    a.min_rung.as_deref(),
+                    a.access_modes.as_deref(),
                     bounds(a.depth, a.min_confidence)
                 )
             )))
@@ -1647,5 +1678,69 @@ mod tests {
             "expected delta_caller.rs in ask_evidence files: {out}"
         );
         assert!(out["related_tests"]["available"].is_boolean(), "{out}");
+    }
+
+    #[test]
+    fn access_modes_schemas_and_validation_across_deps_impact_neighbors() {
+        let defs = tool_definitions();
+        for name in ["devmap_dependencies", "devmap_impact", "devmap_neighbors"] {
+            let def = defs
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap_or_else(|| panic!("missing tool {name}"));
+            let schema = &def["inputSchema"];
+            let prop = &schema["properties"]["access_modes"];
+            assert_eq!(prop["type"], "array", "{name} access_modes must be array");
+            assert_eq!(
+                prop["items"]["enum"],
+                json!(["read", "write", "read_write", "unrecorded"]),
+                "{name} access_modes enum mismatch"
+            );
+            assert!(
+                super::super::validate::unsupported_keywords(schema).is_empty(),
+                "{name} schema uses unsupported keyword"
+            );
+        }
+
+        // devmap_neighbors documents per-target per-direction budget and accepts min_rung.
+        let neighbors = defs
+            .iter()
+            .find(|t| t["name"] == "devmap_neighbors")
+            .unwrap();
+        let budget_desc = neighbors["inputSchema"]["properties"]["budget"]["description"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            budget_desc.contains("per target") && budget_desc.contains("per direction"),
+            "devmap_neighbors budget must document per-target per-direction spend: {budget_desc}"
+        );
+        assert!(
+            neighbors["inputSchema"]["properties"]["min_rung"].is_object(),
+            "devmap_neighbors must accept min_rung"
+        );
+
+        // Schema validation rejects empty arrays and unknown mode names.
+        let impact_schema = ImpactArgs::object_schema();
+        let empty_v = super::super::validate::validate(
+            &json!({ "repo_path": "/tmp/r", "target": "foo", "access_modes": [] }),
+            &impact_schema,
+        );
+        assert!(!empty_v.is_empty(), "empty access_modes must be rejected");
+        let unknown_v = super::super::validate::validate(
+            &json!({ "repo_path": "/tmp/r", "target": "foo", "access_modes": ["bogus"] }),
+            &impact_schema,
+        );
+        assert!(
+            !unknown_v.is_empty(),
+            "unknown access_modes item must be rejected"
+        );
+        let valid_v = super::super::validate::validate(
+            &json!({ "repo_path": "/tmp/r", "target": "foo", "access_modes": ["read", "write", "unrecorded"] }),
+            &impact_schema,
+        );
+        assert!(
+            valid_v.is_empty(),
+            "valid access_modes must pass: {valid_v:?}"
+        );
     }
 }

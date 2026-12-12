@@ -139,6 +139,23 @@ pub struct CodeintelEdge {
     pub source_symbol: String,
     pub target_symbol: String,
     pub confidence: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_mode: Option<String>,
+}
+
+/// Pre-filter access-mode counts attached when `access_modes` filtering is active.
+///
+/// `unrecorded` is kept strictly distinct from `read`: `EdgeKind::References`
+/// edges without recorded access metadata are counted under `unrecorded`, never
+/// under `read`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeintelAccessAccounting {
+    pub read: usize,
+    pub write: usize,
+    pub read_write: usize,
+    pub unrecorded: usize,
+    pub filtered_out: usize,
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -192,6 +209,9 @@ pub struct CodeintelResponse<T> {
     /// Population across the resolution ladder before any `min_rung` filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rungs: Option<CodeintelRungHistogram>,
+    /// Pre-filter access-mode counts when an `access_modes` filter is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_accounting: Option<CodeintelAccessAccounting>,
     /// The path, language and kind filters the answer was restricted to, with
     /// the scoped and whole corpus sizes. Absent when nothing was narrowed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -217,6 +237,7 @@ impl<T> CodeintelResponse<T> {
             walk_incomplete: None,
             overlay_note: None,
             rungs: None,
+            access_accounting: None,
             scope: None,
         }
     }
@@ -233,6 +254,7 @@ impl<T> CodeintelResponse<T> {
             walk_incomplete: None,
             overlay_note: None,
             rungs: None,
+            access_accounting: None,
             scope: None,
         }
     }
@@ -577,6 +599,36 @@ fn parse_min_rung(min_rung: Option<&str>) -> Result<Option<Rung>, String> {
     }
 }
 
+fn parse_access_modes(raw: Option<&[String]>) -> Result<Option<Vec<&'static str>>, String> {
+    let Some(values) = raw else {
+        return Ok(None);
+    };
+    if values.is_empty() {
+        return Err(
+            "access_modes must contain at least one of read, write, read_write, unrecorded"
+                .to_string(),
+        );
+    }
+    let mut parsed = Vec::with_capacity(values.len());
+    for value in values {
+        let mode = match value.trim() {
+            "read" => "read",
+            "write" => "write",
+            "read_write" => "read_write",
+            "unrecorded" => "unrecorded",
+            other => {
+                return Err(format!(
+                    "access_modes must contain only read, write, read_write, unrecorded; got {other:?}"
+                ));
+            }
+        };
+        if !parsed.contains(&mode) {
+            parsed.push(mode);
+        }
+    }
+    Ok(Some(parsed))
+}
+
 fn map_edge(edge: ResolvedEdge) -> CodeintelEdge {
     CodeintelEdge {
         source_file: edge.source_file,
@@ -584,7 +636,88 @@ fn map_edge(edge: ResolvedEdge) -> CodeintelEdge {
         source_symbol: edge.source_symbol,
         target_symbol: edge.target_symbol,
         confidence: edge.confidence.0,
+        access_mode: None,
     }
+}
+
+/// Applies optional `access_modes` filtering and pre-filter [`CodeintelAccessAccounting`]
+/// to a graph edge response.
+///
+/// When `access_modes` is `None`, returns [`from_engine`] unchanged so omitted
+/// filters stay byte-compatible. When `Some`, `EdgeKind::References` edges
+/// without recorded access metadata classify as `"unrecorded"` (never `"read"`),
+/// and any unrecorded sites propagate into `walk_incomplete`.
+fn apply_access_modes(
+    response: Response<ResolvedEdge>,
+    access_modes: Option<&[&'static str]>,
+) -> CodeintelResponse<CodeintelEdge> {
+    let Some(modes) = access_modes else {
+        return from_engine(response, map_edge);
+    };
+    if matches!(
+        response.resolution,
+        ResolutionAvailability::Unavailable { .. }
+    ) {
+        return from_engine(response, map_edge);
+    }
+
+    let Response {
+        items,
+        truncated,
+        walk_incomplete,
+        rungs,
+        source_freshness,
+        scope,
+        ..
+    } = response;
+
+    let mut accounting = CodeintelAccessAccounting {
+        truncated: truncated || walk_incomplete.is_some(),
+        ..CodeintelAccessAccounting::default()
+    };
+    let mut kept = Vec::with_capacity(items.len());
+    for edge in items {
+        let classified = if edge.edge_kind == devmap_extract::model::EdgeKind::References {
+            Some("unrecorded")
+        } else {
+            None
+        };
+        match classified {
+            Some("read") => accounting.read += 1,
+            Some("write") => accounting.write += 1,
+            Some("read_write") => accounting.read_write += 1,
+            Some("unrecorded") => accounting.unrecorded += 1,
+            _ => {}
+        }
+        if let Some(mode) = classified.filter(|m| modes.contains(m)) {
+            let mut mapped = map_edge(edge);
+            mapped.access_mode = Some(mode.to_string());
+            kept.push(mapped);
+        } else {
+            accounting.filtered_out += 1;
+        }
+    }
+
+    let shown = u32::try_from(kept.len()).unwrap_or(u32::MAX);
+    let mut reasons = Vec::new();
+    if let Some(reason) = walk_incomplete {
+        reasons.push(reason);
+    }
+    if accounting.unrecorded > 0 {
+        reasons.push(format!(
+            "{} reference site(s) have unrecorded access_mode and were not classified as reads \
+             or writes (see access_accounting.unrecorded)",
+            accounting.unrecorded
+        ));
+    }
+
+    let mut out = CodeintelResponse::ok(kept, shown, shown, truncated);
+    out.walk_incomplete = fold_qualification_reason(reasons, QUALIFICATION_MAX_CHARS);
+    out.rungs = rungs.map(CodeintelRungHistogram::from);
+    out.access_accounting = Some(accounting);
+    out.source_freshness = source_freshness;
+    out.scope = scope;
+    out
 }
 
 /// Cooperative cancel token for long walks — thin alias over the kernel's.
@@ -1879,6 +2012,27 @@ pub fn impact_at_rung(
     bounds: WalkBounds,
     cancel: Option<Cancel>,
 ) -> CodeintelResponse<CodeintelEdge> {
+    impact_with_access_modes(
+        repo_path,
+        target,
+        token_budget,
+        min_rung,
+        None,
+        bounds,
+        cancel,
+    )
+}
+
+/// Impact narrowed to an optional resolution rung and optional `access_modes` filter.
+pub fn impact_with_access_modes(
+    repo_path: &str,
+    target: &str,
+    token_budget: Option<u32>,
+    min_rung: Option<&str>,
+    access_modes: Option<&[String]>,
+    bounds: WalkBounds,
+    cancel: Option<Cancel>,
+) -> CodeintelResponse<CodeintelEdge> {
     at_rung_query(
         AtRungQuery {
             repo_path,
@@ -1886,6 +2040,7 @@ pub fn impact_at_rung(
             query: target,
             token_budget,
             min_rung,
+            access_modes,
             bounds,
             cancel,
             failure: "Impact computation failed",
@@ -1919,6 +2074,27 @@ pub fn dependencies_at_rung(
     bounds: WalkBounds,
     cancel: Option<Cancel>,
 ) -> CodeintelResponse<CodeintelEdge> {
+    dependencies_with_access_modes(
+        repo_path,
+        file_path,
+        token_budget,
+        min_rung,
+        None,
+        bounds,
+        cancel,
+    )
+}
+
+/// Dependencies narrowed to an optional resolution rung and optional `access_modes` filter.
+pub fn dependencies_with_access_modes(
+    repo_path: &str,
+    file_path: &str,
+    token_budget: Option<u32>,
+    min_rung: Option<&str>,
+    access_modes: Option<&[String]>,
+    bounds: WalkBounds,
+    cancel: Option<Cancel>,
+) -> CodeintelResponse<CodeintelEdge> {
     at_rung_query(
         AtRungQuery {
             repo_path,
@@ -1926,6 +2102,7 @@ pub fn dependencies_at_rung(
             query: file_path,
             token_budget,
             min_rung,
+            access_modes,
             bounds,
             cancel,
             failure: "Dependencies lookup failed",
@@ -1943,6 +2120,7 @@ struct AtRungQuery<'a> {
     query: &'a str,
     token_budget: Option<u32>,
     min_rung: Option<&'a str>,
+    access_modes: Option<&'a [String]>,
     bounds: WalkBounds,
     cancel: Option<Cancel>,
     failure: &'a str,
@@ -1967,6 +2145,10 @@ fn at_rung_query<E: std::fmt::Display>(
         Ok(r) => r,
         Err(e) => return CodeintelResponse::unavailable(e),
     };
+    let modes = match parse_access_modes(q.access_modes) {
+        Ok(m) => m,
+        Err(e) => return CodeintelResponse::unavailable(e),
+    };
     let (min_confidence, max_depth) = match q.bounds.resolve() {
         Ok(b) => b,
         Err(e) => return CodeintelResponse::unavailable(e),
@@ -1987,7 +2169,7 @@ fn at_rung_query<E: std::fmt::Display>(
     };
 
     match run(&engine, req, rung) {
-        Ok(res) => from_engine(res, map_edge),
+        Ok(res) => apply_access_modes(res, modes.as_deref()),
         Err(e) => CodeintelResponse::unavailable(format!("{}: {e}", q.failure)),
     }
 }
@@ -2145,11 +2327,25 @@ pub fn neighbors(
     min_rung: Option<&str>,
     bounds: WalkBounds,
 ) -> Result<Vec<CodeintelNeighbors>, CommandError> {
+    neighbors_with_access_modes(repo_path, targets, token_budget, min_rung, None, bounds)
+}
+
+/// Callers and callees for one or more targets with optional `access_modes` filtering
+/// applied symmetrically to both inbound (`callers`) and outbound (`callees`) directions.
+pub fn neighbors_with_access_modes(
+    repo_path: &str,
+    targets: &[String],
+    token_budget: Option<u32>,
+    min_rung: Option<&str>,
+    access_modes: Option<&[String]>,
+    bounds: WalkBounds,
+) -> Result<Vec<CodeintelNeighbors>, CommandError> {
     if targets.is_empty() {
         return Err("neighbors requires at least one target".into());
     }
     let (min_confidence, max_depth) = bounds.resolve()?;
     let rung = parse_min_rung(min_rung)?;
+    let modes = parse_access_modes(access_modes)?;
     let (store, stacked) = open_repo_map_with_stacked(repo_path)?;
     let engine = StoreQueryEngine::new(&store).with_stacked(stacked.as_ref());
     let budget = token_budget.unwrap_or(DEFAULT_CODEINTEL_BUDGET);
@@ -2161,8 +2357,8 @@ pub fn neighbors(
         for entry in report {
             out.push(CodeintelNeighbors {
                 target: entry.target,
-                callers: from_engine(entry.callers, map_edge),
-                callees: from_engine(entry.callees, map_edge),
+                callers: apply_access_modes(entry.callers, modes.as_deref()),
+                callees: apply_access_modes(entry.callees, modes.as_deref()),
             });
         }
     }
