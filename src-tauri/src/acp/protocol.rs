@@ -16,6 +16,9 @@ use std::collections::BTreeMap;
 /// Current ACP protocol major version spoken by Waylode.
 pub const ACP_PROTOCOL_VERSION: u32 = 1;
 
+/// Current schema version for `session/update` `usage_update` notifications.
+pub const ACP_USAGE_SCHEMA_VERSION: u32 = 1;
+
 /// Hard ceiling for one incoming NDJSON frame (4 MiB). Lines larger than this
 /// are skipped to `\n` and reported as oversized rather than buffered into OOM.
 pub const MAX_ACP_LINE_BYTES: usize = 4 * 1024 * 1024;
@@ -247,8 +250,73 @@ pub enum SessionUpdate {
         #[serde(rename = "currentModeId")]
         current_mode_id: String,
     },
+    UsageUpdate {
+        #[serde(default, rename = "schemaVersion")]
+        schema_version: u32,
+        #[serde(default)]
+        scope: String,
+        #[serde(default)]
+        provider: String,
+        #[serde(default)]
+        model: String,
+        #[serde(default, rename = "sessionId")]
+        session_id: String,
+        #[serde(default, rename = "inputTokens")]
+        input_tokens: u64,
+        #[serde(default, rename = "outputTokens")]
+        output_tokens: u64,
+        #[serde(default, rename = "reasoningTokens")]
+        reasoning_tokens: u64,
+        #[serde(default, rename = "cacheReadTokens")]
+        cache_read_tokens: u64,
+        #[serde(default, rename = "cacheWriteTokens")]
+        cache_write_tokens: u64,
+        #[serde(default, rename = "webSearchRequests")]
+        web_search_requests: u64,
+        #[serde(default, rename = "costNanoUsd")]
+        cost_nano_usd: i64,
+        #[serde(default, rename = "settledCostNanoUsd")]
+        settled_cost_nano_usd: i64,
+        #[serde(default, rename = "unpricedSteps")]
+        unpriced_steps: u64,
+        #[serde(
+            default,
+            rename = "pricingSource",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pricing_source: Option<String>,
+        #[serde(
+            default,
+            rename = "sessionBudget",
+            skip_serializing_if = "Option::is_none"
+        )]
+        session_budget: Option<SessionBudgetHeadroom>,
+    },
     #[serde(other)]
     Other,
+}
+
+/// Remaining daily and session USD budget headroom reported in ACP `usage_update`
+/// notifications and `session/prompt` result metadata.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionBudgetHeadroom {
+    #[serde(default)]
+    pub armed: bool,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub daily_spent_usd: f64,
+    #[serde(default)]
+    pub session_spent_usd: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_cap_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_remaining_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_cap_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_remaining_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -478,4 +546,80 @@ pub fn env_vars_from_map(map: &BTreeMap<String, String>) -> Vec<AcpEnvVar> {
             value: v.clone(),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deserializes_versioned_usage_update_notification() {
+        let raw = json!({
+            "sessionId": "acp-1",
+            "update": {
+                "sessionUpdate": "usage_update",
+                "schemaVersion": ACP_USAGE_SCHEMA_VERSION,
+                "scope": "step",
+                "provider": "bedrock",
+                "model": "us.anthropic.claude-3-7-sonnet-20250219-v1:0",
+                "sessionId": "waylode-mavi-1",
+                "inputTokens": 1200,
+                "outputTokens": 300,
+                "reasoningTokens": 50,
+                "cacheReadTokens": 800,
+                "cacheWriteTokens": 200,
+                "webSearchRequests": 0,
+                "costNanoUsd": 250_000_000,
+                "settledCostNanoUsd": 250_000_000,
+                "unpricedSteps": 0,
+                "pricingSource": "catalog",
+                "sessionBudget": {
+                    "armed": true,
+                    "sessionId": "waylode-mavi-1",
+                    "dailyCapUsd": 10.0,
+                    "dailySpentUsd": 0.5,
+                    "dailyRemainingUsd": 9.5,
+                    "sessionCapUsd": 2.0,
+                    "sessionSpentUsd": 0.5,
+                    "sessionRemainingUsd": 1.5
+                }
+            }
+        });
+        let parsed: SessionUpdateNotification =
+            serde_json::from_value(raw).expect("usage_update notification parses");
+        match parsed.update {
+            SessionUpdate::UsageUpdate {
+                schema_version,
+                scope,
+                provider,
+                model,
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                cost_nano_usd,
+                settled_cost_nano_usd,
+                session_budget,
+                ..
+            } => {
+                assert_eq!(schema_version, ACP_USAGE_SCHEMA_VERSION);
+                assert_eq!(scope, "step");
+                assert_eq!(provider, "bedrock");
+                assert_eq!(model, "us.anthropic.claude-3-7-sonnet-20250219-v1:0");
+                assert_eq!(input_tokens, 1200);
+                assert_eq!(output_tokens, 300);
+                assert_eq!(cache_read_tokens, 800);
+                assert_eq!(cache_write_tokens, 200);
+                assert_eq!(cost_nano_usd, 250_000_000);
+                assert_eq!(settled_cost_nano_usd, 250_000_000);
+                let budget = session_budget.expect("sessionBudget present");
+                assert!(budget.armed);
+                assert_eq!(budget.session_cap_usd, Some(2.0));
+                assert_eq!(budget.session_remaining_usd, Some(1.5));
+                assert_eq!(budget.daily_cap_usd, Some(10.0));
+                assert_eq!(budget.daily_remaining_usd, Some(9.5));
+            }
+            other => panic!("expected UsageUpdate variant, got {other:?}"),
+        }
+    }
 }

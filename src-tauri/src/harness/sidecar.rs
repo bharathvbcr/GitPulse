@@ -39,6 +39,23 @@ use super::hosted;
 use super::protocol::*;
 use super::scratch::{self, ScratchDir};
 
+/// Environment variable carrying the host-minted session envelope for the
+/// `manvi serve` sidecar child process.
+pub(crate) const MANVI_SESSION_ENV: &str = "MANVI_SESSION_ID";
+
+fn mint_sidecar_session_id() -> String {
+    let mut rand = [0u8; 8];
+    if getrandom::fill(&mut rand).is_ok() {
+        let hex: String = rand.iter().map(|b| format!("{b:02x}")).collect();
+        return format!("waylode-sidecar-{hex}");
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("waylode-sidecar-{nanos}")
+}
+
 /// How long a single request may take before the child is considered wedged.
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long `work.runs.managed.prepare` may take. It starts the provider and
@@ -1880,9 +1897,11 @@ fn sidecar_ambient_env(
             || upper.starts_with("LC_")
             || upper.starts_with("XDG_")
             || (upper.starts_with("MANVI_")
-                // Only this app names the descriptor; an inherited one would
-                // point Manvi at whatever that number happens to be here.
+                // Only this app names the descriptor and session envelope; an
+                // inherited value would leak a parent shell's descriptor or
+                // session bucket into the sidecar.
                 && upper != CREDENTIAL_FD_ENV
+                && upper != MANVI_SESSION_ENV
                 && !SECRET_SUFFIXES.iter().any(|suffix| upper.ends_with(suffix)))
     })
     .collect()
@@ -1925,6 +1944,7 @@ fn sidecar_command(
         // out of whatever directory it did start in.
         .env("MANVI_HARNESS_INIT_ENABLED", "false")
         .env("MANVI_STATE_DIR", dir.join("state"))
+        .env(MANVI_SESSION_ENV, mint_sidecar_session_id())
         .env("NO_COLOR", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -4639,6 +4659,7 @@ done
             ("ANTHROPIC_AUTH_TOKEN", "tok"),
             ("GEMINI_API_KEY", "g"),
             ("GIT_DIR", "/elsewhere"),
+            ("MANVI_SESSION_ID", "ambient-leaked-session"),
         ];
         let kept: Vec<String> = sidecar_ambient_env(
             ambient
@@ -4705,6 +4726,13 @@ done
             !envs.contains_key(std::ffi::OsStr::new(CLAUDE_KEY_ENV)),
             "a local selection must never carry the Claude key"
         );
+        let minted_session = envs
+            .get(std::ffi::OsStr::new(MANVI_SESSION_ENV))
+            .and_then(|v| v.as_ref())
+            .and_then(|v| v.to_str())
+            .expect("sidecar_command must set MANVI_SESSION_ID");
+        assert!(minted_session.starts_with("waylode-sidecar-"));
+        assert!(minted_session.len() > "waylode-sidecar-".len());
 
         let without = sidecar_command("manvi", dir.path(), None, None);
         let cleared: std::collections::HashMap<_, _> = without

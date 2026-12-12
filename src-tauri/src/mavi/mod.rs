@@ -53,6 +53,18 @@ use tauri::State;
 const MAX_LIVE: usize = 12;
 /// The most sessions (live or ended) the host remembers.
 const MAX_KEPT: usize = 48;
+/// Environment variable carrying the host-minted session envelope for Manvi
+/// child processes so solo spend breakers correlate all turns/steps.
+pub(crate) const MANVI_SESSION_ENV: &str = "MANVI_SESSION_ID";
+
+fn mint_manvi_session_id() -> String {
+    let mut rand = [0u8; 8];
+    if getrandom::fill(&mut rand).is_ok() {
+        let hex: String = rand.iter().map(|b| format!("{b:02x}")).collect();
+        return format!("waylode-mavi-{hex}");
+    }
+    format!("waylode-mavi-{}", session::now_ms())
+}
 
 /// The arguments that put Claude Code in Mavi's structured mode.
 ///
@@ -330,9 +342,13 @@ fn command_for(program: &str, path: Option<std::ffi::OsString>) -> Command {
         crate::alerts::bridge::LEGACY_SESSION_ENV,
         crate::terminal::orchestrate::ORCHESTRATE_CALLER_ENV,
         crate::terminal::orchestrate::LEGACY_ORCHESTRATE_CALLER_ENV,
+        MANVI_SESSION_ENV,
     ] {
         command.env_remove(name);
     }
+    // Always mint a fresh host-scoped session envelope for local agent
+    // subprocesses (`ssh_command` strips it via `ssh::confine_env` afterward).
+    command.env(MANVI_SESSION_ENV, mint_manvi_session_id());
     command
 }
 
@@ -513,7 +529,10 @@ fn start(
     let session = match request.backend {
         MaviBackend::Claude => {
             let args = claude_command_args.expect("claude args built");
-            let command = claude_command.expect("claude command built");
+            let mut command = claude_command.expect("claude command built");
+            if matches!(&target, MaviTarget::Local { .. }) {
+                command.env(MANVI_SESSION_ENV, &id);
+            }
             let mut history = earlier_turns(&request, &target)?;
             history.resumed = resume_id;
             let reconnect = match &target {
@@ -590,6 +609,7 @@ fn start(
             let mut cfg = crate::acp::AcpLaunchConfig::new(profile.binary, &cwd);
             cfg.args = profile.args;
             cfg.env = profile.env;
+            cfg.env.insert(MANVI_SESSION_ENV.to_owned(), id.clone());
             Session::spawn_acp(id.clone(), target, mode, model, cfg, cwd, emit)?
         }
     };
@@ -1233,5 +1253,27 @@ mod tests {
         assert_eq!(infos[0].size_bytes, Some(5));
         assert_eq!(infos[1].kind, "directory");
         assert_eq!(infos[1].name, "nested");
+    }
+
+    #[test]
+    fn local_command_mints_manvi_session_envelope_and_ssh_strips_it() {
+        let local = command_for("manvi", None);
+        let local_envs: HashMap<_, _> = local
+            .get_envs()
+            .map(|(k, v)| (k.to_owned(), v.map(|val| val.to_owned())))
+            .collect();
+        let minted = local_envs
+            .get(std::ffi::OsStr::new(MANVI_SESSION_ENV))
+            .and_then(|v| v.as_ref())
+            .and_then(|v| v.to_str())
+            .expect("local command must set MANVI_SESSION_ID");
+        assert!(minted.starts_with("waylode-mavi-"));
+        assert!(minted.len() > "waylode-mavi-".len());
+
+        let remote = ssh_command("ssh", None);
+        let remote_has_manvi_session = remote
+            .get_envs()
+            .any(|(k, v)| k == std::ffi::OsStr::new(MANVI_SESSION_ENV) && v.is_some());
+        assert!(!remote_has_manvi_session);
     }
 }
