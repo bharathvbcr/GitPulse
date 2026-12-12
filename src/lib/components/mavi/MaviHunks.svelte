@@ -79,7 +79,7 @@
         <tbody>
           <tr class="mavi-hunk-head">
             <th
-              scope="colgroup"
+              scope="rowgroup"
               colspan={numbered ? 4 : 2}
               class="px-2.5 py-1 text-micro text-textMuted font-normal text-left"
             >{block.header}</th>
