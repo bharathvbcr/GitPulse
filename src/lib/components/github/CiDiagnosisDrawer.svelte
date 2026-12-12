@@ -31,6 +31,7 @@
   import { shortHash } from "../../format";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
   import { toastStore } from "../../stores/toastStore";
+  import { LAYERS } from "../../ui/layers";
   import { sendToAgentFromPage } from "../../terminal/sendFromPage";
   import { composeMaviThread } from "../../mavi/navigate";
   import { AGENT_MESSAGE_MAX_BYTES } from "../../workbench/sendToAgent";
@@ -525,7 +526,11 @@
 <svelte:window onkeydown={onWindowKeydown} />
 
 {#if open}
-  <div class="ci-drawer-root" data-testid="ci-diagnosis-drawer">
+  <div
+    class="ci-drawer-root"
+    style="z-index: {LAYERS.MODAL};"
+    data-testid="ci-diagnosis-drawer"
+  >
     <button
       type="button"
       class="ci-drawer-scrim"
@@ -1049,7 +1054,6 @@
   .ci-drawer-root {
     position: fixed;
     inset: 0;
-    z-index: var(--gp-z-modal, 40);
     display: flex;
     justify-content: flex-end;
   }
@@ -1072,7 +1076,7 @@
     display: flex;
     flex-direction: column;
     border-left: 1px solid var(--gp-edge);
-    box-shadow: var(--gp-shadow-modal);
+    box-shadow: var(--shadow-float);
     overflow: hidden;
   }
 
