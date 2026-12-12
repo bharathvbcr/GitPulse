@@ -44,13 +44,19 @@ export const HEADLESS_ONLY = [
   "a_kickoff_on_a_host_with_no_desktop_says_no_desktop_on_host",
 ];
 
-/** Step 1: compile the four headless binaries with `--no-default-features`. */
+/**
+ * Step 1: compile the four headless binaries with `--no-default-features`.
+ * `waylode-ptyd` declares `required-features = ["ptyd"]`, so that one feature
+ * is named, as `check:headless` does; it brings in nothing of the GUI.
+ */
 export const BUILD_CARGO_ARGS = [
   "build",
   "--manifest-path",
   "src-tauri/Cargo.toml",
   "--locked",
   "--no-default-features",
+  "--features",
+  "ptyd",
   "--bin",
   "waylode-hook",
   "--bin",

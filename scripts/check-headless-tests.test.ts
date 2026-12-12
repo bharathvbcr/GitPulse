@@ -67,6 +67,9 @@ describe("check-headless-tests", () => {
     expect(BUILD_CARGO_ARGS).toContain("build");
     expect(BUILD_CARGO_ARGS).toContain("src-tauri/Cargo.toml");
     expect(BUILD_CARGO_ARGS).toContain("--no-default-features");
+    // The one feature named is the one waylode-ptyd requires; never `gui`.
+    expect(BUILD_CARGO_ARGS.join(" ")).toContain("--no-default-features --features ptyd");
+    expect(BUILD_CARGO_ARGS).not.toContain("gui");
     expect(BUILD_CARGO_ARGS).toContain("--locked");
     for (const bin of ["waylode-hook", "waylode-mcp", "wayloded", "waylode-ptyd"]) {
       expect(BUILD_CARGO_ARGS.join(" ")).toContain(`--bin ${bin}`);
