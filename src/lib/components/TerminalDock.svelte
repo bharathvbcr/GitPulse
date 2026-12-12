@@ -590,7 +590,7 @@
       <div class="dock-cooldown-list shrink-0" data-testid="terminal-cooldown-strip">
         {#each terminalCooldowns as cd (cd.id)}
           {@const remainingMs = cooldownStore.remainingMs(cd)}
-          {@const staggerSecs = Math.round(cd.stagger_offset_ms / 1000)}
+          {@const staggerSecs = cd.stagger_offset_secs}
           <div
             class="dock-cooldown-strip flex flex-wrap items-center justify-between gap-2 px-3 py-1.5"
             role="status"

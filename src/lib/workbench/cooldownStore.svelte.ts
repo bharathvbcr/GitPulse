@@ -12,7 +12,12 @@ import {
   reopenSessionLedgerOffer,
   sessionLedgerStore,
 } from "../terminal/sessionLedger";
-import type { CooldownAction, CooldownSnapshot } from "../mavi/types";
+import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
+import type {
+  CooldownAction,
+  CooldownResumeTerminalPayload,
+  CooldownSnapshot,
+} from "../mavi/types";
 
 export const COOLDOWN_UPDATED_EVENT = "cooldown-updated";
 export const COOLDOWN_RESUME_TERMINAL_EVENT = "cooldown-resume-terminal";
@@ -124,20 +129,20 @@ class CooldownStore {
   nowMs = $state(Date.now());
 
   private initialized = false;
-  private ticker: ReturnType<typeof setInterval> | null = null;
+  private stopTicker: (() => void) | null = null;
   private unlisteners: (() => void)[] = [];
 
   get terminalCooldowns(): CooldownSnapshot[] {
-    return this.entries.filter((e) => e.source === "terminal");
+    return this.entries.filter((e) => e.surface === "terminal");
   }
 
   get maviCooldowns(): CooldownSnapshot[] {
-    return this.entries.filter((e) => e.source === "mavi");
+    return this.entries.filter((e) => e.surface === "mavi");
   }
 
   forSession(id: string | null | undefined): CooldownSnapshot | null {
     if (!id) return null;
-    return this.entries.find((e) => e.id === id) ?? null;
+    return this.entries.find((e) => e.id === id || e.target_id === id) ?? null;
   }
 
   remainingMs(snapshot: CooldownSnapshot): number {
@@ -146,15 +151,15 @@ class CooldownStore {
 
   private syncTicker(): void {
     if (this.entries.length > 0) {
-      if (!this.ticker) {
+      if (!this.stopTicker) {
         this.nowMs = Date.now();
-        this.ticker = setInterval(() => {
+        this.stopTicker = createAdaptiveTimer(() => {
           this.nowMs = Date.now();
         }, 1000);
       }
-    } else if (this.ticker) {
-      clearInterval(this.ticker);
-      this.ticker = null;
+    } else if (this.stopTicker) {
+      this.stopTicker();
+      this.stopTicker = null;
     }
   }
 
@@ -184,8 +189,8 @@ class CooldownStore {
         diagnostics.warn("cooldown", `Failed to subscribe to ${COOLDOWN_UPDATED_EVENT}: ${formatError(err)}`);
       });
 
-    void listen<{ id?: string; provider?: string }>(COOLDOWN_RESUME_TERMINAL_EVENT, (event) => {
-      const terminalId = event.payload?.id;
+    void listen<CooldownResumeTerminalPayload>(COOLDOWN_RESUME_TERMINAL_EVENT, (event) => {
+      const terminalId = event.payload?.terminalId ?? event.payload?.id;
       if (!terminalId) return;
       const view = get(sessionLedgerStore);
       const offer = view.offers.find(

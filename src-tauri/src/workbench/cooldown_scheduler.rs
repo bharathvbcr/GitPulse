@@ -42,7 +42,6 @@ pub enum CooldownSurface {
 
 /// Serializable snapshot pushed to the frontend and embedded in `MaviSummary`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct CooldownSnapshot {
     /// Unique cooldown entry id (`mavi:<session_id>` or `terminal:<terminal_id>`).
     pub id: String,

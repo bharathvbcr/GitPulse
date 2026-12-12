@@ -57,21 +57,22 @@ describe("cooldownStore formatting and parsing", () => {
   it("supports pause, unpause, cancel, and resume_now in preview mode", async () => {
     const now = Date.now();
     const sample: CooldownSnapshot = {
-      id: "mavi-1",
-      source: "mavi",
+      id: "mavi:mavi-1",
+      surface: "mavi",
+      target_id: "mavi-1",
       provider: "claude",
       label: "Refactor auth middleware",
-      started_at_ms: now,
       resume_at_ms: now + 600_000,
-      resets_at_ms: now + 600_000,
+      detected_at_ms: now,
+      stagger_slot: 1,
+      stagger_total: 2,
+      stagger_offset_secs: 0,
       paused: false,
       attempt: 1,
       max_attempts: 3,
-      stagger_slot: 1,
-      stagger_total: 2,
-      stagger_offset_ms: 0,
-      detail: "Usage limit reached",
       retry_cap_reached: false,
+      has_exact_reset: true,
+      message: "Usage limit reached",
     };
 
     cooldownStore.setEntriesForPreview([sample]);
@@ -83,7 +84,7 @@ describe("cooldownStore formatting and parsing", () => {
     await cooldownStore.togglePause(cooldownStore.forSession("mavi-1")!);
     expect(cooldownStore.forSession("mavi-1")?.paused).toBe(false);
 
-    await cooldownStore.cancel("mavi-1");
+    await cooldownStore.cancel("mavi:mavi-1");
     expect(cooldownStore.forSession("mavi-1")).toBeNull();
   });
 });

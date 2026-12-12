@@ -14,29 +14,37 @@ export type MaviBackend = "claude" | "codex" | "acp";
 /** The host's phase for a thread (`Phase` in session.rs). */
 export type MaviPhase = "ready" | "idle" | "working" | "approval" | "rate_limited" | "ended";
 
-/** Where a scheduled provider cooldown originated. */
-export type CooldownSource = "mavi" | "terminal";
+/** Where a scheduled provider cooldown originated (`CooldownSurface` in cooldown_scheduler.rs). */
+export type CooldownSurface = "mavi" | "terminal";
 
 /** Actions accepted by `cmd_cooldown_action`. */
 export type CooldownAction = "resume_now" | "pause" | "unpause" | "cancel";
 
+/** Payload of the `cooldown-resume-terminal` event emitted by `cooldown_scheduler.rs`. */
+export interface CooldownResumeTerminalPayload {
+  readonly id?: string;
+  readonly terminalId?: string;
+  readonly provider?: string;
+}
+
 /** Active provider cooldown snapshot (`CooldownSnapshot` in cooldown_scheduler.rs). */
 export interface CooldownSnapshot {
   readonly id: string;
-  readonly source: CooldownSource;
+  readonly surface: CooldownSurface;
+  readonly target_id: string;
   readonly provider: string;
-  readonly label: string | null;
-  readonly started_at_ms: number;
+  readonly label?: string;
   readonly resume_at_ms: number;
-  readonly resets_at_ms: number | null;
+  readonly detected_at_ms: number;
+  readonly stagger_slot: number;
+  readonly stagger_total: number;
+  readonly stagger_offset_secs: number;
   readonly paused: boolean;
   readonly attempt: number;
   readonly max_attempts: number;
-  readonly stagger_slot: number;
-  readonly stagger_total: number;
-  readonly stagger_offset_ms: number;
-  readonly detail: string | null;
   readonly retry_cap_reached: boolean;
+  readonly has_exact_reset: boolean;
+  readonly message?: string;
 }
 
 /** `Summary` in session.rs: what the host keeps without a replay. */
