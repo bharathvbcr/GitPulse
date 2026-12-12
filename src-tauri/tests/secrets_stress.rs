@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use waylode_lib::engine::git_cli::validate_repo;
 use waylode_lib::secrets::{
-    scan_with_binary, ScanCompleteness, ScanTicket, SecretLocation, SecretsReport, MAX_FINDINGS,
+    scan_with_binary, GitHistoryMode, ScanCompleteness, ScanTicket, SecretLocation, SecretsReport,
+    MAX_FINDINGS,
 };
 
 const PLANTED: &str = "ghp_StressPlantedTokenNeverSurvives00";
@@ -52,7 +53,13 @@ fn stub(dir: &Path, body: &str) -> PathBuf {
 }
 
 fn scan(repo: &Path, binary: &Path) -> SecretsReport {
-    scan_with_binary(repo, binary, ScanTicket::claim(), Duration::from_secs(60))
+    scan_with_binary(
+        repo,
+        binary,
+        ScanTicket::claim(),
+        Duration::from_secs(60),
+        GitHistoryMode::None,
+    )
 }
 
 const COMPLETE_AUDIT: &str = r#""audit":{"summary":{"scan_partial":0,"scan_failed":0,"pending":0},"repositories":[{"scan":{"status":"completed"}}]}"#;
@@ -448,6 +455,7 @@ fn a_hung_scanner_is_killed_at_the_deadline() {
         ),
         ScanTicket::claim(),
         Duration::from_secs(1),
+        GitHistoryMode::None,
     );
     assert!(!report.ok);
     assert_eq!(
@@ -497,6 +505,7 @@ fn a_noisy_timeout_keeps_counts_and_drops_both_streams() {
         ),
         ScanTicket::claim(),
         Duration::from_secs(1),
+        GitHistoryMode::None,
     );
     assert!(!report.ok, "{:?}", report.error);
     assert_failure_diagnostic(&report);
@@ -580,6 +589,7 @@ fn live_kingfisher_report_holds_end_to_end() {
         &binary,
         ScanTicket::claim(),
         Duration::from_secs(120),
+        GitHistoryMode::None,
     );
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o644)).unwrap();
 
@@ -634,14 +644,26 @@ fn a_superseded_scan_stuck_in_its_version_probe_does_not_delay_the_next() {
         let ticket = ScanTicket::claim();
         let (root, binary) = (root.clone(), binary.clone());
         std::thread::spawn(move || {
-            scan_with_binary(&root, &binary, ticket, Duration::from_secs(60))
+            scan_with_binary(
+                &root,
+                &binary,
+                ticket,
+                Duration::from_secs(60),
+                GitHistoryMode::None,
+            )
         })
     };
     while !marker.exists() {
         std::thread::sleep(Duration::from_millis(10));
     }
     let started = Instant::now();
-    let second = scan_with_binary(&root, &binary, ScanTicket::claim(), Duration::from_secs(60));
+    let second = scan_with_binary(
+        &root,
+        &binary,
+        ScanTicket::claim(),
+        Duration::from_secs(60),
+        GitHistoryMode::None,
+    );
     let waited = started.elapsed();
     let first = first.join().unwrap();
 
@@ -682,7 +704,13 @@ fn superseded_scans_stop_and_never_overlap() {
         let ticket = ScanTicket::claim();
         let (root, binary) = (root.clone(), binary.clone());
         handles.push(std::thread::spawn(move || {
-            scan_with_binary(&root, &binary, ticket, Duration::from_secs(60))
+            scan_with_binary(
+                &root,
+                &binary,
+                ticket,
+                Duration::from_secs(60),
+                GitHistoryMode::None,
+            )
         }));
         std::thread::sleep(Duration::from_millis(400));
     }
