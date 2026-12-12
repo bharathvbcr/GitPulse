@@ -181,7 +181,7 @@
   const nonStandardSummaryText = $derived.by(() => {
     const inv = scanResult?.non_standard_refs;
     if (!inv || inv.namespaces.length === 0) return "";
-    return inv.namespaces.map((ns) => `${ns.namespace}/* (${ns.count})`).join(", ");
+    return inv.namespaces.map((ns) => `${ns.namespace}/${"*"} (${ns.count})`).join(", ");
   });
 
   async function loadPage(nextOffset: number, searchQuery: string = query) {
@@ -716,7 +716,7 @@
                       {#each inv.namespaces as ns (ns.namespace)}
                         <div class="flex flex-col gap-1">
                           <div class="flex items-center justify-between text-xs">
-                            <span class="font-mono font-medium text-textPrimary">{ns.namespace}/*</span>
+                            <span class="font-mono font-medium text-textPrimary">{ns.namespace}/{"*"}</span>
                             <span class="text-textMuted tabular-nums">{ns.count} ref{ns.count === 1 ? "" : "s"}</span>
                           </div>
                           {#if ns.samples.length > 0}
