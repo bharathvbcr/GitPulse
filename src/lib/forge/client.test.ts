@@ -13,6 +13,9 @@ import {
   importJiraIssues,
   importLinearIssues,
   importTasksToWorkbench,
+  listForgeIssues,
+  listForgePipelines,
+  listForgePullRequests,
   loadForgeContext,
   postForgeNote,
   type ForgeRepoRef,
@@ -48,6 +51,45 @@ describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
     invokeMock.mockResolvedValueOnce({ pull_requests: [] });
     await loadForgeContext(repo);
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_load_context", { repo });
+
+    invokeMock.mockResolvedValueOnce({
+      items: [],
+      total_count: 142,
+      has_more: true,
+      next_cursor: "2",
+      truncated: true,
+    });
+    await listForgePullRequests(repo, { cursor: "2", per_page: 30 });
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_list_pull_requests", {
+      repo,
+      query: { cursor: "2", per_page: 30 },
+    });
+
+    invokeMock.mockResolvedValueOnce({
+      items: [],
+      total_count: 64,
+      has_more: false,
+      next_cursor: null,
+      truncated: false,
+    });
+    await listForgeIssues(repo);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_list_issues", {
+      repo,
+      query: null,
+    });
+
+    invokeMock.mockResolvedValueOnce({
+      items: [],
+      total_count: 210,
+      has_more: true,
+      next_cursor: "3",
+      truncated: true,
+    });
+    await listForgePipelines(repo, { per_page: 20 });
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_list_pipelines", {
+      repo,
+      query: { per_page: 20 },
+    });
 
     invokeMock.mockResolvedValueOnce({ id: "note-1", url: null, body: "LGTM" });
     await postForgeNote(repo, 42, "LGTM");

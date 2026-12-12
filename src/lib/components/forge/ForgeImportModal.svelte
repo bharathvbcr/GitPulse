@@ -1,6 +1,16 @@
 <script lang="ts">
   import { fade, scale } from "svelte/transition";
-  import { Check, ExternalLink, GitPullRequest, Import, LoaderCircle, MessageSquarePlus, RefreshCw, X } from "@lucide/svelte";
+  import {
+    Check,
+    ExternalLink,
+    GitPullRequest,
+    Import,
+    LoaderCircle,
+    MessageSquarePlus,
+    RefreshCw,
+    RotateCw,
+    X,
+  } from "@lucide/svelte";
   import {
     discoverForgeRemote,
     forgeKindLabel,
@@ -8,36 +18,50 @@
     importJiraIssues,
     importLinearIssues,
     importTasksToWorkbench,
-    loadForgeContext,
     postForgeNote,
     type ForgeKind,
     type ForgeNoteReceipt,
     type ForgeRepoRef,
     type WorkbenchImportedTask,
   } from "../../forge/client";
-  import type { GitHubContext } from "../../github/types";
+  import {
+    createForgeRemoteListStore,
+    DEFAULT_PAGE_SIZES,
+    formatLoadMoreLabel,
+    formatRemoteSectionStatus,
+    formatRemoteTabCount,
+    type ForgeRemoteListStore,
+    type ForgeResourceKind,
+  } from "../../forge/remoteListStore.svelte";
   import { newID, putTask, type Task } from "../../workbench/client";
   import { currentRepoPath } from "../../stores/repoStore";
   import { LAYERS } from "../../ui/layers";
   import { trapFocus } from "../../ui/focusTrap";
   import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../../ui/transitions";
   import { formatError } from "../../ui/formatError";
+  import { LIST_PREVIEW_ROWS, overflowsPreview } from "../../ui/previewList";
   import { openExternal } from "../../desktop/openExternal";
   import Checkbox from "../Checkbox.svelte";
+  import ListPreviewToggle from "../ListPreviewToggle.svelte";
 
   let {
     isOpen = false,
     initialTab = "forge",
     repositoryId = null,
+    remoteListStore,
     onClose,
     onImported,
   }: {
     isOpen?: boolean;
     initialTab?: "forge" | "trackers";
     repositoryId?: string | null;
+    remoteListStore?: ForgeRemoteListStore;
     onClose?: () => void;
     onImported?: (tasks: Task[]) => void;
   } = $props();
+
+  const ownedStore = createForgeRemoteListStore();
+  const forgeStore = $derived(remoteListStore ?? ownedStore);
 
   let tabOverride = $state<"forge" | "trackers" | null>(null);
   const activeTab = $derived(tabOverride ?? initialTab);
@@ -50,7 +74,6 @@
   let manualKind = $state<ForgeKind>("git_lab");
   let manualHost = $state("gitlab.com");
   let manualFullPath = $state("");
-  let forgeContext = $state<GitHubContext | null>(null);
   let selectedPrNumber = $state<number | null>(null);
   let noteBody = $state("");
   let lastReceipt = $state<ForgeNoteReceipt | null>(null);
@@ -65,13 +88,47 @@
   let fetchedTasks = $state<WorkbenchImportedTask[]>([]);
   let selectedIds = $state<Set<string>>(new Set());
 
+  const activeForgeRepo = $derived(forgeStore.repo);
+  const activeResourceTab = $derived(forgeStore.activeTab);
+  const activeSection = $derived(forgeStore.getSection(activeResourceTab));
+  const visiblePullRequests = $derived(forgeStore.visibleItems("pull_requests", LIST_PREVIEW_ROWS));
+  const visibleIssues = $derived(forgeStore.visibleItems("issues", LIST_PREVIEW_ROWS));
+  const visiblePipelines = $derived(forgeStore.visibleItems("pipelines", LIST_PREVIEW_ROWS));
+  const prPrefix = $derived((activeForgeRepo?.kind ?? manualKind) === "git_lab" ? "!" : "#");
+  const prTabTitle = $derived(
+    (activeForgeRepo?.kind ?? manualKind) === "git_lab" ? "Merge Requests" : "Pull Requests",
+  );
+  const showPaginationFooter = $derived(
+    overflowsPreview(activeSection.items.length, LIST_PREVIEW_ROWS) ||
+      (activeSection.hasMore && activeSection.nextCursor !== null),
+  );
+
+  $effect(() => {
+    const prs = forgeStore.pullRequests.items;
+    if (prs.length === 0) {
+      selectedPrNumber = null;
+      return;
+    }
+    if (selectedPrNumber === null || !prs.some((pr) => pr.number === selectedPrNumber)) {
+      selectedPrNumber = prs[0]?.number ?? null;
+    }
+  });
+
   $effect(() => {
     if (isOpen) {
       tabOverride = null;
-      if ($currentRepoPath && !discovered) {
+      if ($currentRepoPath && !discovered && !forgeStore.repo) {
         void handleDiscover();
       }
     }
+  });
+
+  $effect(() => {
+    return () => {
+      if (!remoteListStore) {
+        ownedStore.dispose();
+      }
+    };
   });
 
   function currentForgeRef(): ForgeRepoRef | null {
@@ -87,7 +144,21 @@
         full_path: manualFullPath.trim(),
       };
     }
-    return discovered;
+    return discovered ?? forgeStore.repo;
+  }
+
+  function tabLabel(kind: ForgeResourceKind): string {
+    const base =
+      kind === "pull_requests" ? prTabTitle : kind === "issues" ? "Issues" : "Pipelines";
+    const count = formatRemoteTabCount(forgeStore.getSection(kind));
+    return count !== null ? `${base} (${count})` : base;
+  }
+
+  function pipelineTone(status: string, conclusion: string): "ok" | "danger" | "warn" | "neutral" {
+    if (conclusion === "success") return "ok";
+    if (conclusion === "failure") return "danger";
+    if (status === "in_progress" || status === "queued") return "warn";
+    return "neutral";
   }
 
   async function handleDiscover() {
@@ -103,8 +174,7 @@
         manualHost = found.host;
         manualFullPath = found.full_path;
         if (found.kind !== "git_hub") {
-          forgeContext = await loadForgeContext(found);
-          selectedPrNumber = forgeContext.pull_requests[0]?.number ?? null;
+          await forgeStore.selectRepo(found, "pull_requests");
         }
       }
     } catch (err) {
@@ -120,23 +190,33 @@
       error = "Enter a GitLab or Bitbucket repository path (e.g. group/repo).";
       return;
     }
-    busy = true;
     error = null;
     notice = null;
-    try {
-      forgeContext = await loadForgeContext(ref);
-      selectedPrNumber = forgeContext.pull_requests[0]?.number ?? null;
-      notice = `Loaded ${forgeContext.pull_requests.length} ${forgePrNoun(ref.kind)}(s) and ${forgeContext.workflow_runs.length} pipeline(s) from ${forgeKindLabel(ref.kind)}.`;
-    } catch (err) {
-      error = formatError(err);
-    } finally {
-      busy = false;
+    lastReceipt = null;
+    await forgeStore.selectRepo(ref, activeResourceTab);
+    const section = forgeStore.getSection(activeResourceTab);
+    if (!section.error) {
+      const totalSuffix =
+        section.totalCount !== null ? ` (${section.totalCount.toLocaleString()} total)` : "";
+      notice = `Loaded ${section.items.length} ${activeResourceTab === "pull_requests" ? `${forgePrNoun(ref.kind)}(s)` : activeResourceTab} from ${forgeKindLabel(ref.kind)}${totalSuffix}.`;
     }
+  }
+
+  async function handleSelectResourceTab(kind: ForgeResourceKind) {
+    await forgeStore.setActiveTab(kind);
+  }
+
+  async function handleLoadMore() {
+    await forgeStore.loadMore(activeResourceTab);
+  }
+
+  async function handleRetrySection() {
+    await forgeStore.retry(activeResourceTab);
   }
 
   async function handlePostNote(event: SubmitEvent) {
     event.preventDefault();
-    const ref = currentForgeRef();
+    const ref = activeForgeRepo ?? currentForgeRef();
     if (!ref || selectedPrNumber === null || !noteBody.trim()) return;
     busy = true;
     error = null;
@@ -145,7 +225,7 @@
       const receipt = await postForgeNote(ref, selectedPrNumber, noteBody.trim());
       lastReceipt = receipt;
       noteBody = "";
-      notice = `Posted note #${receipt.id} on ${forgePrNoun(ref.kind)} !${selectedPrNumber}.`;
+      notice = `Posted note #${receipt.id} on ${forgePrNoun(ref.kind)} ${prPrefix}${selectedPrNumber}.`;
     } catch (err) {
       error = formatError(err);
     } finally {
@@ -279,7 +359,7 @@
                 type="button"
                 class="gp-btn"
                 data-size="sm"
-                disabled={!$currentRepoPath || busy}
+                disabled={!$currentRepoPath || busy || forgeStore.isBusy}
                 onclick={() => void handleDiscover()}
                 data-testid="forge-discover-btn"
               >
@@ -287,89 +367,304 @@
                 <span>Detect from repository</span>
               </button>
             </div>
-            <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            <div class="grid grid-cols-1 sm:grid-cols-[9rem_11rem_1fr_auto] gap-2 items-center">
               <select class="gp-select" bind:value={manualKind} aria-label="Forge kind">
                 <option value="git_lab">GitLab</option>
                 <option value="bitbucket">Bitbucket</option>
                 <option value="git_hub">GitHub</option>
               </select>
-              <input type="text" class="gp-field" placeholder="Host (gitlab.com)" bind:value={manualHost} aria-label="Forge host" />
-              <input type="text" class="gp-field" placeholder="owner/repo" bind:value={manualFullPath} aria-label="Forge repository path" />
-            </div>
-            <div class="flex justify-end">
+              <input
+                type="text"
+                class="gp-field font-mono"
+                placeholder="Host (gitlab.com)"
+                bind:value={manualHost}
+                aria-label="Forge host"
+              />
+              <input
+                type="text"
+                class="gp-field font-mono"
+                placeholder="owner/repo"
+                bind:value={manualFullPath}
+                aria-label="Forge repository path"
+              />
               <button
                 type="button"
                 class="gp-btn"
                 data-variant="primary"
                 data-size="sm"
-                disabled={busy}
+                disabled={busy || forgeStore.isBusy}
                 onclick={() => void handleLoadForge()}
                 data-testid="forge-load-btn"
               >
-                Load MRs &amp; Pipelines
+                {#if forgeStore.isBusy}
+                  <LoaderCircle size={11} class="animate-spin" />
+                {/if}
+                <span>Load repository</span>
               </button>
             </div>
           </div>
 
-          {#if forgeContext}
+          {#if activeForgeRepo}
             <div class="flex flex-col gap-3" data-testid="forge-context-view">
-              <div class="text-meta text-textMuted">
-                {forgeContext.owner}/{forgeContext.repo} · {forgeContext.pull_requests.length} open · {forgeContext.issues.length} issue(s) · {forgeContext.workflow_runs.length} pipeline(s)
-              </div>
+              <div class="gp-card bg-background/60 overflow-hidden flex flex-col gap-2 p-3">
+                <div class="flex items-center justify-between gap-2 flex-wrap">
+                  <div class="gp-segmented" role="tablist" aria-label="Forge resources">
+                    <button
+                      type="button"
+                      role="tab"
+                      class="gp-seg-btn"
+                      aria-selected={activeResourceTab === "pull_requests"}
+                      data-active={activeResourceTab === "pull_requests"}
+                      onclick={() => void handleSelectResourceTab("pull_requests")}
+                      data-testid="forge-tab-pull-requests"
+                    >
+                      {tabLabel("pull_requests")}
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      class="gp-seg-btn"
+                      aria-selected={activeResourceTab === "issues"}
+                      data-active={activeResourceTab === "issues"}
+                      onclick={() => void handleSelectResourceTab("issues")}
+                      data-testid="forge-tab-issues"
+                    >
+                      {tabLabel("issues")}
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      class="gp-seg-btn"
+                      aria-selected={activeResourceTab === "pipelines"}
+                      data-active={activeResourceTab === "pipelines"}
+                      onclick={() => void handleSelectResourceTab("pipelines")}
+                      data-testid="forge-tab-pipelines"
+                    >
+                      {tabLabel("pipelines")}
+                    </button>
+                  </div>
+                  <span class="text-micro font-mono text-textMuted truncate">{activeForgeRepo.full_path}</span>
+                </div>
 
-              {#if forgeContext.pull_requests.length > 0}
-                <ul class="flex flex-col gap-1.5">
-                  {#each forgeContext.pull_requests as pr (pr.number)}
-                    <li class="gp-card p-2.5 flex items-center justify-between gap-2 bg-background/40">
+                <div
+                  class="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded bg-background/40 text-meta text-textMuted"
+                  data-testid="forge-section-status"
+                >
+                  <span>{formatRemoteSectionStatus(activeSection, LIST_PREVIEW_ROWS)}</span>
+                  {#if activeSection.pagesLoaded > 0}
+                    <span class="gp-chip" data-tone="neutral" data-testid="forge-page-badge">
+                      Page {activeSection.pagesLoaded} loaded
+                    </span>
+                  {/if}
+                </div>
+
+                {#if activeSection.error}
+                  <div data-testid="forge-section-error">
+                    <div class="gp-notice text-meta flex items-center justify-between gap-2" data-tone="danger" role="alert">
+                      <span class="min-w-0 flex-1">{activeSection.error}</span>
                       <button
                         type="button"
-                        class="text-left min-w-0 flex-1"
-                        onclick={() => (selectedPrNumber = pr.number)}
+                        class="gp-btn shrink-0"
+                        data-size="sm"
+                        disabled={activeSection.loading || activeSection.loadingMore}
+                        onclick={() => void handleRetrySection()}
+                        data-testid="forge-section-retry-btn"
                       >
-                        <div class="text-xs font-medium text-textPrimary truncate">
-                          !{pr.number} {pr.title}
-                        </div>
-                        <div class="text-micro text-textMuted font-mono truncate">
-                          {pr.head_ref} → {pr.base_ref} · {pr.state} · CI: {pr.ci_status || "unknown"}
-                        </div>
+                        <RotateCw size={11} />
+                        <span>Retry</span>
                       </button>
-                      {#if pr.url}
-                        <button type="button" class="gp-icon-btn" data-size="sm" aria-label="Open MR in browser" onclick={() => void openExternal(pr.url)}>
-                          <ExternalLink size={12} />
-                        </button>
-                      {/if}
-                    </li>
-                  {/each}
-                </ul>
-              {/if}
+                    </div>
+                  </div>
+                {/if}
 
-              <form class="gp-card p-3 bg-background/60 flex flex-col gap-2" onsubmit={handlePostNote}>
-                <div class="gp-label">Post review note on {forgePrNoun(manualKind)} {selectedPrNumber !== null ? `!${selectedPrNumber}` : "(select one above)"}</div>
-                <textarea
-                  class="gp-field-multi min-h-20"
-                  placeholder="Write a review note…"
-                  bind:value={noteBody}
-                  aria-label="Review note body"
-                ></textarea>
-                <div class="flex items-center justify-between gap-2">
-                  {#if lastReceipt}
-                    <span class="text-micro text-textMuted">Last note #{lastReceipt.id} posted.</span>
-                  {:else}
-                    <span></span>
+                {#if activeSection.loading && activeSection.items.length === 0}
+                  <div class="px-3 py-6 flex items-center justify-center gap-2 text-meta text-textMuted">
+                    <LoaderCircle size={13} class="animate-spin" />
+                    <span>Loading {activeResourceTab === "pull_requests" ? prTabTitle.toLowerCase() : activeResourceTab}…</span>
+                  </div>
+                {:else if activeResourceTab === "pull_requests"}
+                  {#if visiblePullRequests.length > 0}
+                    <ul class="flex flex-col gap-1.5" data-testid="forge-pr-list">
+                      {#each visiblePullRequests as pr (pr.number)}
+                        <li
+                          class="gp-card px-3 py-2 flex items-center justify-between gap-2 hover:bg-surface/60 transition-colors {selectedPrNumber === pr.number ? 'bg-surface/80' : 'bg-background/40'}"
+                        >
+                          <button
+                            type="button"
+                            class="text-left min-w-0 flex-1"
+                            aria-pressed={selectedPrNumber === pr.number}
+                            onclick={() => (selectedPrNumber = pr.number)}
+                          >
+                            <div class="text-xs font-medium text-textPrimary truncate">
+                              {prPrefix}{pr.number} {pr.title}
+                            </div>
+                            <div class="text-micro text-textMuted font-mono truncate">
+                              {pr.head_ref} → {pr.base_ref} · {pr.state} · CI: {pr.ci_status || "unknown"}
+                            </div>
+                          </button>
+                          {#if pr.url}
+                            <button
+                              type="button"
+                              class="gp-icon-btn shrink-0"
+                              data-size="sm"
+                              aria-label={`Open ${prPrefix}${pr.number} in browser`}
+                              onclick={() => void openExternal(pr.url)}
+                            >
+                              <ExternalLink size={12} />
+                            </button>
+                          {/if}
+                        </li>
+                      {/each}
+                    </ul>
+                  {:else if activeSection.loaded && !activeSection.error}
+                    <div class="px-3 py-6 text-center text-meta text-textMuted">
+                      No open {prTabTitle.toLowerCase()} found.
+                    </div>
                   {/if}
-                  <button
-                    type="submit"
-                    class="gp-btn"
-                    data-variant="primary"
-                    data-size="sm"
-                    disabled={busy || selectedPrNumber === null || !noteBody.trim()}
-                    data-testid="forge-post-note-btn"
+                {:else if activeResourceTab === "issues"}
+                  {#if visibleIssues.length > 0}
+                    <ul class="flex flex-col gap-1.5" data-testid="forge-issue-list">
+                      {#each visibleIssues as issue (issue.number)}
+                        <li class="gp-card px-3 py-2 flex items-center justify-between gap-2 bg-background/40 hover:bg-surface/60 transition-colors">
+                          <div class="min-w-0 flex-1">
+                            <div class="text-xs font-medium text-textPrimary truncate">
+                              #{issue.number} {issue.title}
+                            </div>
+                            <div class="text-micro text-textMuted flex flex-wrap items-center gap-1.5 mt-0.5">
+                              <span class="font-mono">{issue.state}</span>
+                              {#if issue.author}
+                                <span>· {issue.author}</span>
+                              {/if}
+                              {#each issue.labels as label (label)}
+                                <span class="gp-chip" data-tone="neutral">{label}</span>
+                              {/each}
+                            </div>
+                          </div>
+                          {#if issue.url}
+                            <button
+                              type="button"
+                              class="gp-icon-btn shrink-0"
+                              data-size="sm"
+                              aria-label={`Open issue #${issue.number} in browser`}
+                              onclick={() => void openExternal(issue.url)}
+                            >
+                              <ExternalLink size={12} />
+                            </button>
+                          {/if}
+                        </li>
+                      {/each}
+                    </ul>
+                  {:else if activeSection.loaded && !activeSection.error}
+                    <div class="px-3 py-6 text-center text-meta text-textMuted">
+                      No open issues found.
+                    </div>
+                  {/if}
+                {:else if activeResourceTab === "pipelines"}
+                  {#if visiblePipelines.length > 0}
+                    <ul class="flex flex-col gap-1.5" data-testid="forge-pipeline-list">
+                      {#each visiblePipelines as run (run.id)}
+                        <li class="gp-card px-3 py-2 flex items-center justify-between gap-2 bg-background/40 hover:bg-surface/60 transition-colors">
+                          <div class="min-w-0 flex-1">
+                            <div class="text-xs font-medium text-textPrimary truncate">{run.name}</div>
+                            <div class="text-micro text-textMuted font-mono flex flex-wrap items-center gap-1.5 mt-0.5">
+                              <span>{run.branch || "default"}</span>
+                              {#if run.sha}
+                                <span>· {run.sha.slice(0, 7)}</span>
+                              {/if}
+                              <span class="gp-chip" data-tone={pipelineTone(run.status, run.conclusion)}>
+                                {run.conclusion || run.status}
+                              </span>
+                            </div>
+                          </div>
+                          {#if run.url}
+                            <button
+                              type="button"
+                              class="gp-icon-btn shrink-0"
+                              data-size="sm"
+                              aria-label={`Open ${run.name} in browser`}
+                              onclick={() => void openExternal(run.url)}
+                            >
+                              <ExternalLink size={12} />
+                            </button>
+                          {/if}
+                        </li>
+                      {/each}
+                    </ul>
+                  {:else if activeSection.loaded && !activeSection.error}
+                    <div class="px-3 py-6 text-center text-meta text-textMuted">
+                      No pipeline runs found.
+                    </div>
+                  {/if}
+                {/if}
+
+                {#if showPaginationFooter}
+                  <div
+                    class="flex items-center justify-between gap-2 pt-1 flex-wrap"
+                    data-testid="forge-pagination-footer"
                   >
-                    <MessageSquarePlus size={11} />
-                    <span>Post note</span>
-                  </button>
-                </div>
-              </form>
+                    <div class="flex items-center">
+                      <ListPreviewToggle
+                        total={activeSection.items.length}
+                        noun="loaded"
+                        previewRows={LIST_PREVIEW_ROWS}
+                        class="!w-auto"
+                        bind:expanded={
+                          () => activeSection.expanded,
+                          (value) => forgeStore.setExpanded(activeResourceTab, value)
+                        }
+                      />
+                    </div>
+                    {#if activeSection.hasMore && activeSection.nextCursor}
+                      <button
+                        type="button"
+                        class="gp-btn"
+                        data-variant="primary"
+                        data-size="sm"
+                        disabled={activeSection.loadingMore || activeSection.loading}
+                        onclick={() => void handleLoadMore()}
+                        data-testid="forge-load-more-btn"
+                      >
+                        {#if activeSection.loadingMore}
+                          <LoaderCircle size={11} class="animate-spin" />
+                        {/if}
+                        <span>{formatLoadMoreLabel(activeSection, DEFAULT_PAGE_SIZES[activeResourceTab])}</span>
+                      </button>
+                    {/if}
+                  </div>
+                {/if}
+              </div>
+
+              {#if activeResourceTab === "pull_requests"}
+                <form class="gp-card p-3 bg-background/60 flex flex-col gap-2" onsubmit={handlePostNote}>
+                  <div class="gp-label">
+                    Post review note on {forgePrNoun(activeForgeRepo.kind)} {selectedPrNumber !== null ? `${prPrefix}${selectedPrNumber}` : "(select one above)"}
+                  </div>
+                  <textarea
+                    class="gp-field-multi min-h-20"
+                    placeholder="Write a review comment or approval note…"
+                    bind:value={noteBody}
+                    aria-label="Review note body"
+                  ></textarea>
+                  <div class="flex items-center justify-between gap-2">
+                    {#if lastReceipt}
+                      <span class="text-micro text-textMuted">Last note #{lastReceipt.id} posted.</span>
+                    {:else}
+                      <span></span>
+                    {/if}
+                    <button
+                      type="submit"
+                      class="gp-btn"
+                      data-variant="primary"
+                      data-size="sm"
+                      disabled={busy || selectedPrNumber === null || !noteBody.trim()}
+                      data-testid="forge-post-note-btn"
+                    >
+                      <MessageSquarePlus size={11} />
+                      <span>Post note</span>
+                    </button>
+                  </div>
+                </form>
+              {/if}
             </div>
           {/if}
         {:else}

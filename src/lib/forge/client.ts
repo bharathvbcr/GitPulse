@@ -19,6 +19,55 @@ export interface ForgeNoteReceipt {
   body: string;
 }
 
+export interface ForgePullRequest {
+  number: number;
+  title: string;
+  state: string;
+  head_ref: string;
+  base_ref: string;
+  url: string;
+  is_draft: boolean;
+  ci_status: string;
+  created_at: string;
+  updated_at: string;
+  author: string;
+}
+
+export interface ForgeIssue {
+  number: number;
+  title: string;
+  state: string;
+  url: string;
+  labels: string[];
+  updated_at: string;
+  author: string;
+}
+
+export interface ForgePipelineRun {
+  id: number;
+  name: string;
+  status: string;
+  conclusion: string;
+  branch: string;
+  sha: string;
+  url: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ForgePageQuery {
+  cursor?: string;
+  per_page?: number;
+}
+
+export interface ForgeListPage<T> {
+  items: T[];
+  total_count: number | null;
+  has_more: boolean;
+  next_cursor: string | null;
+  truncated: boolean;
+}
+
 export type TrackerKind = "linear" | "jira";
 
 export interface WorkbenchOutboxSeed {
@@ -67,6 +116,36 @@ export function discoverForgeRemote(repoPath: string): Promise<ForgeRepoRef | nu
 
 export function loadForgeContext(repo: ForgeRepoRef): Promise<GitHubContext> {
   return invoke<GitHubContext>("cmd_forge_load_context", { repo });
+}
+
+export function listForgePullRequests(
+  repo: ForgeRepoRef,
+  query?: ForgePageQuery,
+): Promise<ForgeListPage<ForgePullRequest>> {
+  return invoke<ForgeListPage<ForgePullRequest>>("cmd_forge_list_pull_requests", {
+    repo,
+    query: query ?? null,
+  });
+}
+
+export function listForgeIssues(
+  repo: ForgeRepoRef,
+  query?: ForgePageQuery,
+): Promise<ForgeListPage<ForgeIssue>> {
+  return invoke<ForgeListPage<ForgeIssue>>("cmd_forge_list_issues", {
+    repo,
+    query: query ?? null,
+  });
+}
+
+export function listForgePipelines(
+  repo: ForgeRepoRef,
+  query?: ForgePageQuery,
+): Promise<ForgeListPage<ForgePipelineRun>> {
+  return invoke<ForgeListPage<ForgePipelineRun>>("cmd_forge_list_pipelines", {
+    repo,
+    query: query ?? null,
+  });
 }
 
 export function postForgeNote(

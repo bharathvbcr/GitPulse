@@ -563,12 +563,39 @@ pub async fn cmd_forge_discover(
     off_thread(move || crate::github::forge::discover_forge_remote(&repo_path)).await
 }
 
-/// Load pull/merge requests, issues, and CI pipelines from GitLab or Bitbucket.
+/// Load pull/merge requests, issues, and CI pipelines from GitLab or Bitbucket (page-1 compatibility wrapper).
 #[tauri::command(async)]
 pub async fn cmd_forge_load_context(
     repo: crate::github::forge::ForgeRepoRef,
 ) -> Result<crate::github::GitHubContext, IpcError> {
     off_thread(move || Ok(crate::github::forge::load_non_github_forge_context(&repo))).await
+}
+
+/// List one page of pull/merge requests from GitLab or Bitbucket.
+#[tauri::command(async)]
+pub async fn cmd_forge_list_pull_requests(
+    repo: crate::github::forge::ForgeRepoRef,
+    query: Option<crate::github::forge::ForgePageQuery>,
+) -> Result<crate::github::forge::ForgeListPage<crate::github::forge::ForgePullRequest>, IpcError> {
+    off_thread(move || crate::github::forge::list_forge_pull_requests(&repo, query)).await
+}
+
+/// List one page of issues from GitLab or Bitbucket.
+#[tauri::command(async)]
+pub async fn cmd_forge_list_issues(
+    repo: crate::github::forge::ForgeRepoRef,
+    query: Option<crate::github::forge::ForgePageQuery>,
+) -> Result<crate::github::forge::ForgeListPage<crate::github::forge::ForgeIssue>, IpcError> {
+    off_thread(move || crate::github::forge::list_forge_issues(&repo, query)).await
+}
+
+/// List one page of CI pipeline runs from GitLab or Bitbucket.
+#[tauri::command(async)]
+pub async fn cmd_forge_list_pipelines(
+    repo: crate::github::forge::ForgeRepoRef,
+    query: Option<crate::github::forge::ForgePageQuery>,
+) -> Result<crate::github::forge::ForgeListPage<crate::github::forge::ForgePipelineRun>, IpcError> {
+    off_thread(move || crate::github::forge::list_forge_pipelines(&repo, query)).await
 }
 
 /// Post a note/comment on a GitLab MR or Bitbucket PR.
