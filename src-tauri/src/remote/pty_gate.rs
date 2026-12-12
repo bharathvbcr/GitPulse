@@ -325,6 +325,50 @@ impl PtyInputGate {
         self.pty_input_entitled && self.enterprise_policy != RemoteApprovalPolicy::Deny
     }
 
+    /// Returns the number of currently active (non-expired) in-memory PTY consent tokens.
+    pub fn active_consent_count(&self, now_secs: i64) -> usize {
+        let mut consents = self
+            .consents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        consents.retain(|_, existing| now_secs < existing.expires_at);
+        consents.len()
+    }
+
+    /// Immediately revokes all in-memory PTY consent tokens held by `mobile_device_id`.
+    pub fn revoke_device(&self, mobile_device_id: &str) -> usize {
+        let mut consents = self
+            .consents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = consents.len();
+        consents.retain(|_, token| token.mobile_device_id != mobile_device_id);
+        before.saturating_sub(consents.len())
+    }
+
+    /// Checks whether `(session_id, mobile_device_id, consent_token_id)` currently
+    /// holds a valid, non-expired in-memory consent lease.
+    pub fn has_active_consent(
+        &self,
+        session_id: &str,
+        mobile_device_id: &str,
+        consent_token_id: &str,
+        now_secs: i64,
+    ) -> bool {
+        if !self.is_entitled() {
+            return false;
+        }
+        let consents = self
+            .consents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        consents.get(consent_token_id).is_some_and(|t| {
+            t.session_id == session_id
+                && t.mobile_device_id == mobile_device_id
+                && now_secs < t.expires_at
+        })
+    }
+
     /// Grants an in-memory, time-boxed Desktop consent token for one session and
     /// one mobile device. Refuses if `pty_input` entitlement is off.
     pub fn grant_desktop_consent(

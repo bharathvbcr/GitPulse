@@ -337,6 +337,8 @@
     "allow-cmd-restack",
     "allow-cmd-restore-turn-checkpoint",
     "allow-cmd-reveal-repository",
+    "allow-cmd-remote-status",
+    "allow-cmd-remote-toggle-daemon",
     "allow-cmd-reveal-worktree-path",
     "allow-cmd-revert",
     "allow-cmd-review-gate-save",

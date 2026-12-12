@@ -704,6 +704,12 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     keywords: "devmap manvi install update cargo go checks harness code map cli binary toolchain",
   },
   {
+    id: "remote-control",
+    section: "agents",
+    label: "Remote control relay",
+    keywords: "remote control relay wayloded mobile pairing qr revoke pty consent keychain daemon tunnel",
+  },
+  {
     id: "permissions-environment",
     section: "permissions",
     label: "App install & signing identity",

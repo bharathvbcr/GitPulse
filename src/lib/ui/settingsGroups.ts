@@ -128,6 +128,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   },
   { section: "agents", label: "Trust and plugins", settings: ["trusted-folders", "mcp-plugin"] },
   { section: "agents", label: "DevMap and Manvi", settings: ["external-tools"] },
+  { section: "agents", label: "Remote control", settings: ["remote-control"] },
 
   { section: "permissions", label: "Install & signing", settings: ["permissions-environment"] },
   { section: "permissions", label: "System permissions", settings: ["permissions-macos"] },

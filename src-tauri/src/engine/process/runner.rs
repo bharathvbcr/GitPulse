@@ -152,6 +152,35 @@ pub fn capture_command(
     )
 }
 
+/// Like [`capture_command`], but pipes `stdin_bytes` to the child's standard input.
+pub fn capture_command_with_stdin(
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    timeout: Duration,
+    extra_env: &[(&str, &str)],
+    stdin_bytes: &[u8],
+) -> Result<CapturedOutput, CommandError> {
+    let path_var = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let cmd = build_capture_command_in(
+        program,
+        args,
+        cwd,
+        extra_env,
+        path_var.as_deref(),
+        home.as_deref(),
+        PathSource::Inherited,
+    );
+    let out = run_bounded(cmd, program, timeout, Some(stdin_bytes))?.require_complete(program)?;
+    Ok(CapturedOutput {
+        stdout: out.stdout,
+        stderr: out.stderr,
+        success: out.success,
+        status_code: out.status_code,
+    })
+}
+
 /// [`capture_command_with_env`] for a tool that reads repository-controlled
 /// config (npm, bun): the child gets an allowlisted environment instead of the
 /// process's, so `NPM_TOKEN`, `GITHUB_TOKEN`, `AWS_*` and the like cannot be
