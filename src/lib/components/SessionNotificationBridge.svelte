@@ -19,6 +19,7 @@
   import { createListenerTracker } from "../dom/listenerTracker";
   import { sessionByNativeId, terminalSessions } from "../terminal/sessionRegistry";
   import { adoptDetachedSessions } from "../terminal/detachedSessions";
+  import { DETACHED_SESSIONS_CHANGED_EVENT } from "../windowing/popoutClose";
   import { retryListing } from "../terminal/retryListing";
   import { repoStore } from "../stores/repoStore";
   import { focusTerminalSession } from "../terminal/sessionFocus";
@@ -99,6 +100,13 @@
       .catch(() => {
         missed = "Session notification clicks cannot be delivered. Open the terminal directly.";
       });
+    // When a detached popout window closes and leaves sessions running (or is
+    // force-destroyed), refresh the main window's adopted detached sessions.
+    void listen<void>(DETACHED_SESSIONS_CHANGED_EVENT, () => {
+      void adoptDetachedSessions({ familyOf: (path) => repoStore.familyOf(path) }).catch(() => {});
+    })
+      .then((unlisten) => listeners.track(unlisten))
+      .catch(() => {});
     // What each agent last asked for, for a task's Agents pane — and, once
     // listening, what stood while this page was not (start-up, a reload).
     void bindAttention(listen, sessionActivity, standingAttention, (error: unknown) =>

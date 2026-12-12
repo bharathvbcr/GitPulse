@@ -391,6 +391,8 @@
     "allow-cmd-peer-inbox-pending",
     "allow-cmd-peer-set-auto-wake",
     "allow-cmd-terminal-detach",
+    "allow-cmd-terminal-detach-window",
+    "allow-cmd-terminal-close-window-sessions",
     "allow-cmd-terminal-grant-to-parent",
     "allow-cmd-terminal-save-clipboard-image",
     "allow-cmd-terminal-incidents",

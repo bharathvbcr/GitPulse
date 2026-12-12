@@ -2,8 +2,14 @@
   import { onMount } from "svelte";
   import Logo from "./Logo.svelte";
   import LazyView, { type ViewLoader } from "./LazyView.svelte";
+  import PromptModal from "./PromptModal.svelte";
   import { repoStore } from "../stores/repoStore";
   import { parsePopoutQuery } from "../windowing/popout";
+  import {
+    handlePopoutCloseRequest,
+    POPOUT_CLOSE_REQUESTED_EVENT,
+  } from "../windowing/popoutClose";
+  import { isTauri } from "../platform";
 
   const loadDiffViewer: ViewLoader = () => import("./DiffViewer.svelte");
   const loadTerminalPanel: ViewLoader = () => import("./TerminalPanel.svelte");
@@ -17,6 +23,41 @@
     if (repoPath && $repoStore.currentPath !== repoPath) {
       void repoStore.openRepo(repoPath);
     }
+
+    if (target?.kind !== "terminal" || !isTauri()) {
+      return;
+    }
+
+    let disposed = false;
+    let promptInFlight = false;
+    let unlisten: (() => void) | null = null;
+
+    void import("@tauri-apps/api/window")
+      .then(({ getCurrentWindow }) =>
+        getCurrentWindow().listen<unknown>(POPOUT_CLOSE_REQUESTED_EVENT, (event) => {
+          if (disposed || promptInFlight) return;
+          promptInFlight = true;
+          void handlePopoutCloseRequest(event.payload)
+            .catch(() => {})
+            .finally(() => {
+              promptInFlight = false;
+            });
+        }),
+      )
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      disposed = true;
+      unlisten?.();
+      unlisten = null;
+    };
   });
 </script>
 
@@ -54,4 +95,7 @@
       />
     {/if}
   </main>
+  <div data-waylode-protected="true" class="contents">
+    <PromptModal />
+  </div>
 {/if}

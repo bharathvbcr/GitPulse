@@ -359,6 +359,9 @@ struct Proxy {
     run_id: Option<String>,
     /// A view in this app shows it.
     viewed: bool,
+    /// The Tauri window label currently showing this session (`"main"`,
+    /// `"waylode-popout-terminal-1"`, etc.), or `None` when detached/unscoped.
+    window_label: Option<String>,
     /// Its start has not been recorded yet; an exit that arrives first waits.
     starting: bool,
     deferred_exit: Option<WireEnded>,
@@ -381,12 +384,24 @@ impl Proxy {
         viewed: bool,
         starting: bool,
     ) -> Self {
+        Self::new_for_window(output, observer, run_id, viewed, starting, None)
+    }
+
+    fn new_for_window(
+        output: OutputSink,
+        observer: Option<Arc<dyn SessionObserver>>,
+        run_id: Option<String>,
+        viewed: bool,
+        starting: bool,
+        window_label: Option<String>,
+    ) -> Self {
         let (input, geometry) = crate::terminal::session_lanes();
         Self {
             output: Arc::new(OutputSlot::new(output)),
             observer,
             run_id,
             viewed,
+            window_label,
             starting,
             deferred_exit: None,
             failing: Arc::default(),
@@ -847,12 +862,24 @@ impl HostClient {
             .map_err(|e| format!("The terminal host answered in a form this app cannot read: {e}"))
     }
 
+    #[allow(dead_code)]
     pub(crate) fn spawn(
         &self,
         events: Arc<dyn SessionEvents>,
         request: SpawnRequest,
         output: OutputSink,
         observer: Option<Arc<dyn SessionObserver>>,
+    ) -> Result<super::super::Started, String> {
+        self.spawn_for_window(events, request, output, observer, None)
+    }
+
+    pub(crate) fn spawn_for_window(
+        &self,
+        events: Arc<dyn SessionEvents>,
+        request: SpawnRequest,
+        output: OutputSink,
+        observer: Option<Arc<dyn SessionObserver>>,
+        window_label: Option<String>,
     ) -> Result<super::super::Started, String> {
         self.set_events(events);
         let conn = self.conn()?;
@@ -866,7 +893,14 @@ impl HostClient {
         // ends at once, can arrive before the reply.
         lock(&self.inner.proxies).insert(
             session.clone(),
-            Proxy::new(output, observer.clone(), request.run_id.clone(), true, true),
+            Proxy::new_for_window(
+                output,
+                observer.clone(),
+                request.run_id.clone(),
+                true,
+                true,
+                window_label,
+            ),
         );
         lock(&self.inner.vouched)
             .starting
@@ -1166,6 +1200,7 @@ impl HostClient {
     pub fn detach(&self, session: &str) -> Result<bool, String> {
         if let Some(proxy) = lock(&self.inner.proxies).get_mut(session) {
             proxy.viewed = false;
+            proxy.window_label = None;
         }
         self.call(
             Request::Detach {
@@ -1178,6 +1213,7 @@ impl HostClient {
     pub fn detach_all(&self) -> Result<usize, String> {
         for proxy in lock(&self.inner.proxies).values_mut() {
             proxy.viewed = false;
+            proxy.window_label = None;
         }
         if !self.inner.is_live_or_socket_present() {
             return Ok(0);
@@ -1185,14 +1221,98 @@ impl HostClient {
         self.call(Request::DetachAll, CALL_DEADLINE)
     }
 
+    /// Returns the IDs of all live viewed sessions currently owned by `window_label`.
+    pub fn sessions_for_window(&self, window_label: &str) -> Vec<String> {
+        let mut ids: Vec<String> = lock(&self.inner.proxies)
+            .iter()
+            .filter(|(_, proxy)| {
+                proxy.viewed && proxy.window_label.as_deref() == Some(window_label)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// Detaches every session owned by `window_label`, clearing `proxy.viewed`
+    /// and `proxy.window_label` before notifying the host so no session stays
+    /// locked to a destroyed window even if the host connection is lost.
+    pub fn detach_window(&self, window_label: &str) -> Result<Vec<String>, String> {
+        let ids = {
+            let mut proxies = lock(&self.inner.proxies);
+            let mut ids: Vec<String> = proxies
+                .iter_mut()
+                .filter_map(|(id, proxy)| {
+                    if proxy.viewed && proxy.window_label.as_deref() == Some(window_label) {
+                        proxy.viewed = false;
+                        proxy.window_label = None;
+                        Some(id.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            ids.sort();
+            ids
+        };
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !self.inner.is_live_or_socket_present() {
+            return Ok(ids);
+        }
+        let mut detached = Vec::with_capacity(ids.len());
+        let mut first_error = None;
+        for id in ids {
+            match self.call::<bool>(
+                Request::Detach {
+                    session: id.clone(),
+                },
+                CALL_DEADLINE,
+            ) {
+                Ok(true) => detached.push(id),
+                Ok(false) => {}
+                Err(err) => {
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_error {
+            if detached.is_empty() {
+                return Err(err);
+            }
+            log::warn!(
+                target: "terminal",
+                "some sessions for window {window_label} could not be detached on the host: {err}"
+            );
+        }
+        Ok(detached)
+    }
+
     /// Hands a detached session to `output`. The ring's replay is the first
     /// thing the host sends it, so the slot is switched before the request.
+    #[allow(dead_code)]
     pub fn attach(
         &self,
         session: &str,
         rows: u16,
         cols: u16,
         output: OutputSink,
+    ) -> Result<TerminalSpawned, String> {
+        self.attach_for_window(session, rows, cols, output, None)
+    }
+
+    /// Hands a detached session to `output` and records `window_label` as the
+    /// owning Tauri window while the session is viewed.
+    pub fn attach_for_window(
+        &self,
+        session: &str,
+        rows: u16,
+        cols: u16,
+        output: OutputSink,
+        window_label: Option<String>,
     ) -> Result<TerminalSpawned, String> {
         let conn = self.conn()?;
         let slot = {
@@ -1204,6 +1324,7 @@ impl HostClient {
                 return Err("This terminal is already shown in a tab.".into());
             }
             proxy.viewed = true;
+            proxy.window_label = window_label;
             proxy.output.clone()
         };
         let previous = slot.current();
@@ -1226,6 +1347,7 @@ impl HostClient {
             slot.replace(previous);
             if let Some(proxy) = lock(&self.inner.proxies).get_mut(session) {
                 proxy.viewed = false;
+                proxy.window_label = None;
             }
             self.inner
                 .orchestration

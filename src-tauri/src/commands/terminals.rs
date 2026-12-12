@@ -20,6 +20,7 @@ use crate::ipc_error::CommandError;
 #[allow(clippy::too_many_arguments)]
 pub async fn cmd_terminal_spawn(
     app: AppHandle,
+    window: tauri::Window,
     state: State<'_, crate::terminal::TerminalSessions>,
     repo_path: String,
     rows: u16,
@@ -37,6 +38,7 @@ pub async fn cmd_terminal_spawn(
     on_output: crate::terminal::OutputChannel,
 ) -> Result<crate::terminal::TerminalSpawned, IpcError> {
     let state = state.inner().clone();
+    let window_label = window.label().to_owned();
     off_thread(move || {
         // Judged first, before anything reads settings or spawns: a purpose
         // this build does not know is refused, never ignored. It selects the
@@ -118,7 +120,7 @@ pub async fn cmd_terminal_spawn(
         };
         // The spawn owner records the session in the ledger; these are the
         // facts only this command knows.
-        let spawned = match crate::terminal::spawn_session_recorded_isolated(
+        let spawned = match crate::terminal::spawn_session_recorded_isolated_for_window(
             &app,
             &state,
             &repo_path,
@@ -142,6 +144,7 @@ pub async fn cmd_terminal_spawn(
                 placement: None,
             },
             isolation,
+            Some(window_label),
         ) {
             Ok(spawned) => spawned,
             Err(error) => {
@@ -242,19 +245,22 @@ pub async fn cmd_terminal_sessions(
 /// `on_output`. Refused for a session a tab still holds.
 #[tauri::command(async)]
 pub async fn cmd_terminal_attach(
+    window: tauri::Window,
     state: State<'_, crate::terminal::TerminalSessions>,
     session_id: String,
     rows: u16,
     cols: u16,
     on_output: crate::terminal::OutputChannel,
 ) -> Result<crate::terminal::TerminalSpawned, String> {
+    let window_label = window.label().to_owned();
     crate::terminal::control_async(&state, "terminal_attach", move |state| {
-        crate::terminal::attach_session(
+        crate::terminal::attach_session_for_window(
             state,
             &session_id,
             rows,
             cols,
             crate::terminal::OutputSink::channel(on_output),
+            Some(window_label),
         )
     })
     .await
@@ -439,6 +445,83 @@ pub async fn cmd_terminal_detach(
         crate::terminal::detach_session(state, &session_id)
     })
     .await
+}
+
+/// Summary returned by [`cmd_terminal_close_window_sessions`].
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowCloseSessionsResult {
+    /// Unprotected sessions owned by the window that were terminated.
+    pub stopped: usize,
+    /// Protected sessions owned by the window that were detached instead of killed.
+    pub detached_protected: usize,
+}
+
+/// Detaches every live terminal session owned by the calling window, notifies
+/// `"main"` to refresh its detached-session list, marks the window's close as
+/// confirmed, and closes the window.
+#[tauri::command(async)]
+pub async fn cmd_terminal_detach_window(
+    app: AppHandle,
+    window: tauri::Window,
+    state: State<'_, crate::terminal::TerminalSessions>,
+    desktop: State<'_, crate::desktop::DesktopState>,
+) -> Result<usize, String> {
+    let label = window.label().to_owned();
+    let detach_label = label.clone();
+    let detached = crate::terminal::control_async(&state, "terminal_detach_window", move |state| {
+        crate::terminal::detach_window_sessions(state, &detach_label)
+    })
+    .await?;
+    if detached > 0 {
+        crate::desktop::notify_detached_sessions_changed(&app);
+    }
+    desktop.popout_close.mark_confirmed(&label);
+    if let Err(error) = window.close() {
+        log::warn!(target: "desktop", "Could not close popout window {label} after detaching: {error}");
+    }
+    Ok(detached)
+}
+
+/// Stops all unprotected live terminal sessions owned by the calling window
+/// (respecting session protection flags via `KillOrigin::BatchClose`), detaches
+/// protected sessions so they remain reattachable in `"main"`, marks the
+/// window's close as confirmed, and closes the window.
+#[tauri::command(async)]
+pub async fn cmd_terminal_close_window_sessions(
+    app: AppHandle,
+    window: tauri::Window,
+    state: State<'_, crate::terminal::TerminalSessions>,
+    desktop: State<'_, crate::desktop::DesktopState>,
+) -> Result<WindowCloseSessionsResult, String> {
+    let label = window.label().to_owned();
+    let close_label = label.clone();
+    let ledger = state.session_ledger().clone();
+    let outcome =
+        crate::terminal::control_async(&state, "terminal_close_window_sessions", move |state| {
+            crate::terminal::close_window_sessions(state, &close_label)
+        })
+        .await?;
+    let mut ledger_changed = false;
+    for id in &outcome.killed_ids {
+        if ledger.mark_user_closed(id) {
+            ledger_changed = true;
+        }
+    }
+    if ledger_changed {
+        ledger.emit_view(&app);
+    }
+    if outcome.detached_protected > 0 || outcome.stopped > 0 {
+        crate::desktop::notify_detached_sessions_changed(&app);
+    }
+    desktop.popout_close.mark_confirmed(&label);
+    if let Err(error) = window.close() {
+        log::warn!(target: "desktop", "Could not close popout window {label} after stopping sessions: {error}");
+    }
+    Ok(WindowCloseSessionsResult {
+        stopped: outcome.stopped,
+        detached_protected: outcome.detached_protected,
+    })
 }
 
 /// Kills a session's shell and frees its slot.

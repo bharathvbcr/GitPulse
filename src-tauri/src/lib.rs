@@ -936,6 +936,8 @@ pub fn run() {
             cmd_terminal_transcript,
             cmd_terminal_attach,
             cmd_terminal_detach,
+            cmd_terminal_detach_window,
+            cmd_terminal_close_window_sessions,
             cmd_terminal_run,
             cmd_terminal_console_context,
             cmd_terminal_policy_preview,

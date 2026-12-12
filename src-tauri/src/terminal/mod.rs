@@ -669,6 +669,10 @@ struct SessionEntry {
     /// [`clock_ms`] when the reader last got output from the child: the
     /// session's own clock for "this terminal has been quiet for".
     last_output_ms: Arc<AtomicU64>,
+    /// The Tauri window label currently showing this session on non-Unix
+    /// in-process builds, or `None` when detached/unscoped.
+    #[cfg_attr(unix, allow(dead_code))]
+    window_label: Option<String>,
 }
 
 struct ProxyThreadGuard(Mutex<Option<std::sync::mpsc::Sender<()>>>);
@@ -3460,9 +3464,47 @@ pub fn spawn_session_recorded_isolated<R: tauri::Runtime>(
     hints: session_ledger::SpawnHints,
     isolation: Option<crate::isolation::policy::IsolationSpawnSpec>,
 ) -> Result<TerminalSpawned, CommandError> {
-    spawn_session_with_isolation(
-        app, state, repo_path, start_dir, rows, cols, program, args, env, output, None, hints,
+    spawn_session_recorded_isolated_for_window(
+        app, state, repo_path, start_dir, rows, cols, program, args, env, output, hints, isolation,
+        None,
+    )
+}
+
+/// [`spawn_session_recorded_isolated`] recording `window_label` as the owning
+/// Tauri window so popout window close interception and `Destroyed` fallback
+/// can detach or stop only the sessions belonging to that window.
+#[allow(clippy::too_many_arguments)]
+#[cfg(feature = "gui")]
+pub fn spawn_session_recorded_isolated_for_window<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &TerminalSessions,
+    repo_path: &str,
+    start_dir: Option<&str>,
+    rows: u16,
+    cols: u16,
+    program: Option<String>,
+    args: Option<Vec<String>>,
+    env: Option<HashMap<String, String>>,
+    output: OutputSink,
+    hints: session_ledger::SpawnHints,
+    isolation: Option<crate::isolation::policy::IsolationSpawnSpec>,
+    window_label: Option<String>,
+) -> Result<TerminalSpawned, CommandError> {
+    spawn_session_with_isolation_for_window(
+        app,
+        state,
+        repo_path,
+        start_dir,
+        rows,
+        cols,
+        program,
+        args,
+        env,
+        output,
+        None,
+        hints,
         isolation,
+        window_label,
     )
 }
 
@@ -4109,16 +4151,215 @@ pub fn detach_all(state: &TerminalSessions) -> usize {
 }
 
 pub(in crate::terminal) fn engine_detach_all(engine: &Engine) -> usize {
-    let live: Vec<(Arc<OutputFlow>, Arc<Mutex<ring::Ring>>)> = engine
-        .lock_sessions()
-        .values()
-        .filter(|session| !session.dead.load(Ordering::Acquire))
-        .map(|session| (session.flow.clone(), session.ring.clone()))
-        .collect();
+    let live: Vec<(Arc<OutputFlow>, Arc<Mutex<ring::Ring>>)> = {
+        let mut guard = engine.lock_sessions();
+        guard
+            .values_mut()
+            .filter(|session| !session.dead.load(Ordering::Acquire))
+            .map(|session| {
+                session.window_label = None;
+                (session.flow.clone(), session.ring.clone())
+            })
+            .collect()
+    };
     for (flow, ring) in &live {
         let_go(flow, ring);
     }
     live.len()
+}
+
+/// Summary of live viewed PTY sessions currently owned by a specific Tauri window.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WindowSessionSummary {
+    /// Total live sessions owned by the window.
+    pub total: usize,
+    /// Owned live sessions marked protected in the session ledger.
+    pub protected: usize,
+    /// Owned live sessions that are not protected and may be stopped on close.
+    pub unprotected: usize,
+    /// Session IDs owned by the window, sorted deterministically.
+    pub session_ids: Vec<String>,
+}
+
+/// Outcome of stopping unprotected sessions and detaching protected sessions
+/// owned by a closing window.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WindowCloseSessionsOutcome {
+    /// Unprotected sessions that were terminated.
+    pub stopped: usize,
+    /// Protected (or unkillable fallback) sessions left running and detached.
+    pub detached_protected: usize,
+    /// Session IDs that were terminated, so the caller can mark them user-closed.
+    pub killed_ids: Vec<String>,
+}
+
+/// Returns the IDs of all live viewed sessions owned by `window_label`.
+pub fn sessions_for_window(state: &TerminalSessions, window_label: &str) -> Vec<String> {
+    #[cfg(unix)]
+    {
+        state.host.sessions_for_window(window_label)
+    }
+    #[cfg(not(unix))]
+    {
+        engine_sessions_for_window(&state.engine, window_label)
+    }
+}
+
+/// Counts live, protected, and unprotected sessions owned by `window_label`.
+pub fn window_session_summary(
+    state: &TerminalSessions,
+    window_label: &str,
+) -> WindowSessionSummary {
+    let session_ids = sessions_for_window(state, window_label);
+    let ledger = state.session_ledger();
+    let protected = session_ids
+        .iter()
+        .filter(|id| ledger.is_protected(id))
+        .count();
+    let total = session_ids.len();
+    WindowSessionSummary {
+        total,
+        protected,
+        unprotected: total.saturating_sub(protected),
+        session_ids,
+    }
+}
+
+/// Detaches every live session owned by `window_label`, leaving the underlying
+/// PTYs running in the background and reattachable from `"main"`.
+pub fn detach_window_sessions(
+    state: &TerminalSessions,
+    window_label: &str,
+) -> Result<usize, String> {
+    #[cfg(unix)]
+    {
+        let detached = state.host.detach_window(window_label)?;
+        let count = detached.len();
+        if count > 0 {
+            state.session_ledger().record_lifecycle(
+                "window_detach",
+                serde_json::json!({
+                    "window_label": window_label,
+                    "detached": count,
+                    "session_ids": detached,
+                }),
+            );
+        }
+        Ok(count)
+    }
+    #[cfg(not(unix))]
+    {
+        let detached = engine_detach_window(&state.engine, window_label);
+        let count = detached.len();
+        if count > 0 {
+            state.session_ledger().record_lifecycle(
+                "window_detach",
+                serde_json::json!({
+                    "window_label": window_label,
+                    "detached": count,
+                    "session_ids": detached,
+                }),
+            );
+        }
+        Ok(count)
+    }
+}
+
+/// Terminates all unprotected live sessions owned by `window_label` using
+/// `KillOrigin::BatchClose`, and detaches any protected sessions so they remain
+/// running and reattachable in `"main"`.
+pub fn close_window_sessions(
+    state: &TerminalSessions,
+    window_label: &str,
+) -> Result<WindowCloseSessionsOutcome, String> {
+    let session_ids = sessions_for_window(state, window_label);
+    let mut outcome = WindowCloseSessionsOutcome::default();
+    for id in session_ids {
+        match kill_session(state, &id, KillOrigin::BatchClose) {
+            Ok(KillOutcome::Killed) => {
+                outcome.stopped += 1;
+                outcome.killed_ids.push(id);
+            }
+            Ok(KillOutcome::SkippedProtected) => {
+                if let Err(err) = detach_session(state, &id) {
+                    log::warn!(
+                        target: "terminal",
+                        "could not detach protected session {id} while closing window {window_label}: {err}"
+                    );
+                }
+                outcome.detached_protected += 1;
+            }
+            Err(err) => {
+                log::warn!(
+                    target: "terminal",
+                    "could not stop session {id} while closing window {window_label}; detaching instead: {err}"
+                );
+                let _ = detach_session(state, &id);
+                outcome.detached_protected += 1;
+            }
+        }
+    }
+    Ok(outcome)
+}
+
+#[cfg_attr(unix, allow(dead_code))]
+pub(in crate::terminal) fn engine_set_window_label(
+    engine: &Engine,
+    session_id: &str,
+    window_label: Option<String>,
+) {
+    if let Some(entry) = engine.lock_sessions().get_mut(session_id) {
+        entry.window_label = window_label;
+    }
+}
+
+#[cfg_attr(unix, allow(dead_code))]
+pub(in crate::terminal) fn engine_sessions_for_window(
+    engine: &Engine,
+    window_label: &str,
+) -> Vec<String> {
+    let mut ids: Vec<String> = engine
+        .lock_sessions()
+        .iter()
+        .filter(|(_, session)| {
+            !session.dead.load(Ordering::Acquire)
+                && !session.flow.is_detached()
+                && session.window_label.as_deref() == Some(window_label)
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    ids.sort();
+    ids
+}
+
+#[cfg_attr(unix, allow(dead_code))]
+pub(in crate::terminal) fn engine_detach_window(
+    engine: &Engine,
+    window_label: &str,
+) -> Vec<String> {
+    let live: Vec<(String, Arc<OutputFlow>, Arc<Mutex<ring::Ring>>)> = {
+        let mut guard = engine.lock_sessions();
+        let mut items: Vec<_> = guard
+            .iter_mut()
+            .filter(|(_, session)| {
+                !session.dead.load(Ordering::Acquire)
+                    && !session.flow.is_detached()
+                    && session.window_label.as_deref() == Some(window_label)
+            })
+            .map(|(id, session)| {
+                session.window_label = None;
+                (id.clone(), session.flow.clone(), session.ring.clone())
+            })
+            .collect();
+        items.sort_by(|a, b| a.0.cmp(&b.0));
+        items
+    };
+    let mut ids = Vec::with_capacity(live.len());
+    for (id, flow, ring) in live {
+        let_go(&flow, &ring);
+        ids.push(id);
+    }
+    ids
 }
 
 /// The view holding a session is gone: its reader stops waiting on that view's
@@ -4278,12 +4519,16 @@ pub(in crate::terminal) fn engine_detach_session(
     engine: &Engine,
     session_id: &str,
 ) -> Result<bool, String> {
-    let Some((flow, ring)) = engine
-        .lock_sessions()
-        .get(session_id)
-        .filter(|s| !s.dead.load(Ordering::Acquire))
-        .map(|s| (s.flow.clone(), s.ring.clone()))
-    else {
+    let Some((flow, ring)) = ({
+        let mut guard = engine.lock_sessions();
+        guard
+            .get_mut(session_id)
+            .filter(|s| !s.dead.load(Ordering::Acquire))
+            .map(|s| {
+                s.window_label = None;
+                (s.flow.clone(), s.ring.clone())
+            })
+    }) else {
         return Ok(false);
     };
     let_go(&flow, &ring);
@@ -4308,9 +4553,24 @@ pub fn attach_session(
     cols: u16,
     output: OutputSink,
 ) -> Result<TerminalSpawned, String> {
+    attach_session_for_window(state, session_id, rows, cols, output, None)
+}
+
+/// [`attach_session`] recording `window_label` as the owning Tauri window while
+/// the session is viewed.
+pub fn attach_session_for_window(
+    state: &TerminalSessions,
+    session_id: &str,
+    rows: u16,
+    cols: u16,
+    output: OutputSink,
+    window_label: Option<String>,
+) -> Result<TerminalSpawned, String> {
     #[cfg(unix)]
     {
-        let out = state.host.attach(session_id, rows, cols, output);
+        let out = state
+            .host
+            .attach_for_window(session_id, rows, cols, output, window_label);
         if out.is_ok() {
             state.orchestration.resize(session_id, rows, cols);
         }
@@ -4326,7 +4586,11 @@ pub fn attach_session(
     }
     #[cfg(not(unix))]
     {
-        engine_attach_session(&state.engine, session_id, rows, cols, output)
+        let out = engine_attach_session(&state.engine, session_id, rows, cols, output);
+        if out.is_ok() {
+            engine_set_window_label(&state.engine, session_id, window_label);
+        }
+        out
     }
 }
 
@@ -4810,12 +5074,36 @@ fn spawn_session_with_isolation<R: tauri::Runtime>(
     hints: session_ledger::SpawnHints,
     isolation: Option<crate::isolation::policy::IsolationSpawnSpec>,
 ) -> Result<TerminalSpawned, CommandError> {
+    spawn_session_with_isolation_for_window(
+        app, state, repo_path, start_dir, rows, cols, program, args, env, output, observer, hints,
+        isolation, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg(feature = "gui")]
+fn spawn_session_with_isolation_for_window<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &TerminalSessions,
+    repo_path: &str,
+    start_dir: Option<&str>,
+    rows: u16,
+    cols: u16,
+    program: Option<String>,
+    args: Option<Vec<String>>,
+    env: Option<HashMap<String, String>>,
+    output: OutputSink,
+    observer: Option<Arc<dyn SessionObserver>>,
+    hints: session_ledger::SpawnHints,
+    isolation: Option<crate::isolation::policy::IsolationSpawnSpec>,
+    window_label: Option<String>,
+) -> Result<TerminalSpawned, CommandError> {
     let events: Arc<dyn SessionEvents> = Arc::new(AppEvents::new(
         app,
         state.incidents.clone(),
         state.session_ledger.clone(),
     ));
-    spawn_at_with_isolation(
+    spawn_at_with_isolation_for_window(
         state,
         Place::Repo {
             repo_path: repo_path.to_owned(),
@@ -4832,6 +5120,7 @@ fn spawn_session_with_isolation<R: tauri::Runtime>(
         None,
         hints,
         isolation,
+        window_label,
     )
 }
 
@@ -4856,6 +5145,41 @@ pub(crate) fn spawn_at_with_isolation(
     orchestrated: Option<orchestrate::ChildSpawnMeta>,
     hints: session_ledger::SpawnHints,
     isolation: Option<crate::isolation::policy::IsolationSpawnSpec>,
+) -> Result<TerminalSpawned, CommandError> {
+    spawn_at_with_isolation_for_window(
+        state,
+        place,
+        rows,
+        cols,
+        program,
+        args,
+        env,
+        output,
+        events,
+        observer,
+        orchestrated,
+        hints,
+        isolation,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_at_with_isolation_for_window(
+    state: &TerminalSessions,
+    place: Place,
+    rows: u16,
+    cols: u16,
+    program: Option<String>,
+    args: Option<Vec<String>>,
+    env: Option<HashMap<String, String>>,
+    output: OutputSink,
+    events: Arc<dyn SessionEvents>,
+    observer: Option<Arc<dyn SessionObserver>>,
+    orchestrated: Option<orchestrate::ChildSpawnMeta>,
+    hints: session_ledger::SpawnHints,
+    isolation: Option<crate::isolation::policy::IsolationSpawnSpec>,
+    window_label: Option<String>,
 ) -> Result<TerminalSpawned, CommandError> {
     let token = orchestrate::mint_session_token()?;
     let token_hash_hex = orchestrate::token_hash_hex(&token)?;
@@ -4966,10 +5290,16 @@ pub(crate) fn spawn_at_with_isolation(
     #[cfg(unix)]
     let started_res = state
         .host
-        .spawn(events, request, output, observer)
+        .spawn_for_window(events, request, output, observer, window_label)
         .map_err(CommandError::from);
     #[cfg(not(unix))]
-    let started_res = engine_start_session(&state.engine, request, output, events, observer);
+    let started_res = {
+        let res = engine_start_session(&state.engine, request, output, events, observer);
+        if let Ok(ref started) = res {
+            engine_set_window_label(&state.engine, &started.spawned.id, window_label);
+        }
+        res
+    };
 
     let started = match started_res {
         Ok(started) => started,
@@ -5618,6 +5948,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         container_lane: container_lane.clone(),
         os_sandbox_proxy: os_sandbox_proxy.clone(),
         last_output_ms: last_output_ms.clone(),
+        window_label: None,
     };
 
     {
@@ -9011,6 +9342,124 @@ mod tests {
         kill_session(&state, &spawned.id, KillOrigin::Unspecified).unwrap();
         assert!(list_sessions(&state).unwrap().is_empty());
         assert_eq!(detach_all(&state), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn popout_window_ownership_detach_and_stop_respects_protection() {
+        let dir = tempfile::tempdir().unwrap();
+        init_test_repo(dir.path());
+        let app = tauri::test::mock_builder().build(crate::context()).unwrap();
+        let state = TerminalSessions::default();
+        let repo = dir.path().to_str().unwrap();
+
+        let spawn_for = |label: &str| {
+            spawn_session_recorded_isolated_for_window(
+                app.handle(),
+                &state,
+                repo,
+                None,
+                24,
+                80,
+                Some("/bin/sh".into()),
+                Some(vec!["-c".into(), "sleep 30".into()]),
+                None,
+                discard(),
+                session_ledger::SpawnHints::default(),
+                None,
+                Some(label.to_owned()),
+            )
+            .unwrap()
+        };
+
+        let main_session = spawn_for("main");
+        let popout_unprotected = spawn_for("waylode-popout-terminal-1");
+        let popout_protected = spawn_for("waylode-popout-terminal-1");
+        assert!(state
+            .session_ledger()
+            .set_protected(&popout_protected.id, true));
+
+        let popout_summary = window_session_summary(&state, "waylode-popout-terminal-1");
+        assert_eq!(popout_summary.total, 2);
+        assert_eq!(popout_summary.protected, 1);
+        assert_eq!(popout_summary.unprotected, 1);
+        assert_eq!(window_session_summary(&state, "main").total, 1);
+
+        // "Keep running": detaches only popout sessions, leaving "main" untouched
+        // and making popout sessions reattachable.
+        assert_eq!(
+            detach_window_sessions(&state, "waylode-popout-terminal-1").unwrap(),
+            2
+        );
+        assert_eq!(
+            window_session_summary(&state, "waylode-popout-terminal-1").total,
+            0
+        );
+        assert_eq!(window_session_summary(&state, "main").total, 1);
+
+        // Re-attach both popout sessions back into the popout window (proves proxy.viewed was cleared).
+        attach_session_for_window(
+            &state,
+            &popout_unprotected.id,
+            24,
+            80,
+            discard(),
+            Some("waylode-popout-terminal-1".into()),
+        )
+        .unwrap();
+        attach_session_for_window(
+            &state,
+            &popout_protected.id,
+            24,
+            80,
+            discard(),
+            Some("waylode-popout-terminal-1".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            window_session_summary(&state, "waylode-popout-terminal-1").total,
+            2
+        );
+
+        // "Stop and close": kills unprotected session (freeing its slot) and detaches protected session.
+        let closed = close_window_sessions(&state, "waylode-popout-terminal-1").unwrap();
+        assert_eq!(closed.stopped, 1);
+        assert_eq!(closed.detached_protected, 1);
+        assert_eq!(closed.killed_ids, vec![popout_unprotected.id.clone()]);
+        assert_eq!(
+            window_session_summary(&state, "waylode-popout-terminal-1").total,
+            0
+        );
+
+        let listed = list_sessions(&state).unwrap();
+        assert!(
+            !listed.iter().any(|s| s.id == popout_unprotected.id),
+            "unprotected session must be terminated and its PTY slot freed"
+        );
+        let protected_listing = listed
+            .iter()
+            .find(|s| s.id == popout_protected.id)
+            .expect("protected session must remain alive");
+        assert!(
+            protected_listing.detached,
+            "protected session must be detached"
+        );
+
+        // Protected session can now be reattached in "main".
+        attach_session_for_window(
+            &state,
+            &popout_protected.id,
+            24,
+            80,
+            discard(),
+            Some("main".into()),
+        )
+        .unwrap();
+        assert_eq!(window_session_summary(&state, "main").total, 2);
+
+        kill_session(&state, &main_session.id, KillOrigin::Unspecified).unwrap();
+        kill_session(&state, &popout_protected.id, KillOrigin::Unspecified).unwrap();
+        assert!(list_sessions(&state).unwrap().is_empty());
     }
 
     #[cfg(unix)]

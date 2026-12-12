@@ -330,6 +330,8 @@
     "allow-cmd-terminal-conversations",
     "allow-cmd-terminal-deliver-peer",
     "allow-cmd-terminal-detach",
+    "allow-cmd-terminal-detach-window",
+    "allow-cmd-terminal-close-window-sessions",
     "allow-cmd-terminal-save-clipboard-image",
     "allow-cmd-terminal-incidents",
     "allow-cmd-terminal-kill",

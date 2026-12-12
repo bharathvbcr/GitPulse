@@ -15,6 +15,7 @@ pub mod launch_agent;
 mod menu;
 pub mod peer_wake;
 pub mod permissions;
+pub mod popout_close;
 pub mod popover;
 pub mod pressure;
 pub mod shell;
@@ -59,8 +60,21 @@ pub struct DesktopState {
     exit: exit::ExitGate,
     tray_glyph: Mutex<Option<GlyphVariant>>,
     popover: popover::Presence,
+    pub popout_close: popout_close::PopoutCloseGate,
     pub hibernation: hibernate::HibernationState,
     pub peer_wakes: peer_wake::PeerWakeQueue,
+}
+
+/// Notifies the `"main"` window that detached terminal sessions changed (for
+/// example, after a popout window detached or stopped sessions) so `"main"`
+/// refreshes its adopted detached-session list.
+pub fn notify_detached_sessions_changed<R: Runtime>(app: &AppHandle<R>) {
+    if let Err(error) = app.emit_to("main", popout_close::DETACHED_SESSIONS_CHANGED_EVENT, ()) {
+        log::warn!(
+            target: "desktop",
+            "Could not notify main window to refresh detached sessions: {error}"
+        );
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -165,6 +179,31 @@ pub fn handle_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) 
             }
         }
     }
+    if matches!(event, WindowEvent::Destroyed) && window.label() != "main" {
+        let app = window.app_handle();
+        let label = window.label();
+        if let Some(desktop) = app.try_state::<DesktopState>() {
+            desktop.popout_close.clear(label);
+        }
+        if let Some(sessions) = app.try_state::<crate::terminal::TerminalSessions>() {
+            match crate::terminal::detach_window_sessions(&sessions, label) {
+                Ok(detached) if detached > 0 => {
+                    log::info!(
+                        target: "terminal",
+                        "window {label} destroyed; {detached} terminal session(s) detached and left running"
+                    );
+                    notify_detached_sessions_changed(app);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    log::warn!(
+                        target: "terminal",
+                        "could not detach terminal sessions for destroyed window {label}: {error}"
+                    );
+                }
+            }
+        }
+    }
     if matches!(event, WindowEvent::Destroyed) && window.label() == "main" {
         let app = window.app_handle();
         if let Some(desktop) = app.try_state::<DesktopState>() {
@@ -206,6 +245,44 @@ fn request_window_close<R: Runtime>(window: &Window<R>) -> bool {
         // follow a close the way they follow every other dismissal.
         if let Err(error) = popover::hide(window.app_handle()) {
             log::warn!(target: "desktop", "Could not dismiss status popover: {error}");
+        }
+        return true;
+    }
+    if popout_close::is_terminal_popout_label(window.label()) {
+        let app = window.app_handle();
+        let label = window.label();
+        if let Some(desktop) = app.try_state::<DesktopState>() {
+            if desktop.popout_close.take_confirmed(label) {
+                return false;
+            }
+        }
+        let Some(sessions) = app.try_state::<crate::terminal::TerminalSessions>() else {
+            return false;
+        };
+        let summary = crate::terminal::window_session_summary(&sessions, label);
+        if summary.total == 0 {
+            return false;
+        }
+        if let Some(desktop) = app.try_state::<DesktopState>() {
+            if desktop.popout_close.begin_close(label) == popout_close::CloseDecision::AllowClose {
+                return false;
+            }
+        }
+        let payload = popout_close::PopoutClosePayload {
+            live_count: summary.total,
+            protected_count: summary.protected,
+            unprotected_count: summary.unprotected,
+        };
+        if let Err(error) = app.emit_to(label, popout_close::POPOUT_CLOSE_REQUESTED_EVENT, payload)
+        {
+            log::warn!(
+                target: "desktop",
+                "Could not emit popout close confirmation to {label}: {error}"
+            );
+            if let Some(desktop) = app.try_state::<DesktopState>() {
+                desktop.popout_close.clear(label);
+            }
+            return false;
         }
         return true;
     }
@@ -2034,6 +2111,121 @@ mod tests {
         );
         // Settled before its deadline: the mock runtime cannot exit.
         exit::answer(app.handle(), exit::ExitAnswer::Cancel);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn popout_terminal_close_empty_vs_live_and_destroyed_fallback() {
+        use std::sync::{Arc, Mutex};
+        use tauri::{Listener, WebviewUrl, WebviewWindowBuilder};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap();
+        let canonical = dir.path().canonicalize().unwrap();
+        crate::test_support::trust_repo(&canonical);
+
+        let sessions = crate::terminal::TerminalSessions::default();
+        let app = tauri::test::mock_builder()
+            .manage(DesktopState::default())
+            .manage(sessions.clone())
+            .build(crate::context())
+            .unwrap();
+        let main = WebviewWindowBuilder::new(&app, "main", WebviewUrl::App("index.html".into()))
+            .build()
+            .unwrap();
+        let popout = WebviewWindowBuilder::new(
+            &app,
+            "waylode-popout-terminal-1",
+            WebviewUrl::App("index.html?popout=terminal".into()),
+        )
+        .build()
+        .unwrap();
+
+        let prompts: Arc<Mutex<Vec<serde_json::Value>>> = Arc::default();
+        let prompts_clone = Arc::clone(&prompts);
+        popout.listen(popout_close::POPOUT_CLOSE_REQUESTED_EVENT, move |event| {
+            prompts_clone
+                .lock()
+                .unwrap()
+                .push(serde_json::from_str(event.payload()).unwrap());
+        });
+
+        let main_refreshes = Arc::new(Mutex::new(0usize));
+        let refreshes_clone = Arc::clone(&main_refreshes);
+        main.listen(popout_close::DETACHED_SESSIONS_CHANGED_EVENT, move |_| {
+            *refreshes_clone.lock().unwrap() += 1;
+        });
+
+        // 1. Empty popout closes immediately with no prompt.
+        assert!(
+            !request_window_close(&popout.as_ref().window()),
+            "empty popout terminal window must close immediately"
+        );
+        assert!(prompts.lock().unwrap().is_empty());
+
+        // 2. Popout with live session intercepts close once and emits counts.
+        let spawned = crate::terminal::spawn_session_recorded_isolated_for_window(
+            app.handle(),
+            &sessions,
+            canonical.to_str().unwrap(),
+            None,
+            24,
+            80,
+            Some("/bin/sh".into()),
+            Some(vec!["-c".into(), "sleep 30".into()]),
+            None,
+            crate::terminal::OutputSink::from_fn(|_, _| Ok(())),
+            crate::terminal::session_ledger::SpawnHints::default(),
+            None,
+            Some("waylode-popout-terminal-1".into()),
+        )
+        .unwrap();
+
+        assert!(
+            request_window_close(&popout.as_ref().window()),
+            "popout with live sessions must prevent close to prompt user"
+        );
+        {
+            let seen = prompts.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0]["liveCount"], 1);
+            assert_eq!(seen[0]["protectedCount"], 0);
+            assert_eq!(seen[0]["unprotectedCount"], 1);
+        }
+
+        // 3. Force-destroying the popout without answering detaches all owned sessions
+        //    and notifies "main" to refresh detachedSessions.
+        handle_window_event(&popout.as_ref().window(), &WindowEvent::Destroyed);
+        assert_eq!(
+            crate::terminal::window_session_summary(&sessions, "waylode-popout-terminal-1").total,
+            0
+        );
+        assert_eq!(*main_refreshes.lock().unwrap(), 1);
+        let listed = crate::terminal::list_sessions(&sessions).unwrap();
+        let entry = listed.iter().find(|s| s.id == spawned.id).unwrap();
+        assert!(entry.detached, "destroyed fallback must detach the session");
+
+        // Reattaching in "main" succeeds (proxy.viewed was cleared).
+        crate::terminal::attach_session_for_window(
+            &sessions,
+            &spawned.id,
+            24,
+            80,
+            crate::terminal::OutputSink::from_fn(|_, _| Ok(())),
+            Some("main".into()),
+        )
+        .unwrap();
+
+        crate::terminal::kill_session(
+            &sessions,
+            &spawned.id,
+            crate::terminal::KillOrigin::Unspecified,
+        )
+        .unwrap();
     }
 
     #[test]
