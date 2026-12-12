@@ -4815,7 +4815,10 @@ if (params.has("check")) {
             const btns = manviButtons();
             return btns.length >= 5 && btns.every(btn => {
               const r = btn.getBoundingClientRect();
-              return r.width > 0 && r.left >= mainRect.left - 1 && r.right <= mainRect.right + 1;
+              return r.width > 0
+                && r.left >= mainRect.left - 1
+                && r.right <= mainRect.right + 1
+                && btn.scrollWidth <= btn.clientWidth + 1;
             });
           };
           appBox.style.width = "1280px";
@@ -4834,8 +4837,10 @@ if (params.has("check")) {
 
           toggle().click();
           await wait(() => scopesNav()?.classList.contains("is-overlay"));
+          const overlayTop = scopesNav().getBoundingClientRect().top;
+          const headerBottom = root.querySelector(".board-main header").getBoundingClientRect().bottom;
           check("clicking task-nav-toggle while TaskEditor is open shows the overlay directly below PageHeader",
-            scopesNav().getBoundingClientRect().top >= root.querySelector(".board-main header").getBoundingClientRect().bottom - 1
+            overlayTop >= headerBottom - 1 && overlayTop <= headerBottom + 4
             && !button("Dock the task scopes beside the board", scopesNav()));
           button("All", scopesNav()).click();
           await wait(() => !scopesNav());
@@ -4844,9 +4849,11 @@ if (params.has("check")) {
 
           appBox.style.width = "900px";
           await settle(150);
-          check("at 900px with TaskEditor open all Manvi toolbar buttons wrap inside board-main without clipping", allWithinBoardMain());
+          const wrappedRows900 = new Set(manviButtons().map(btn => Math.round(btn.getBoundingClientRect().top))).size;
+          check(`at 900px with TaskEditor open all Manvi toolbar buttons wrap inside board-main without clipping (rows: ${wrappedRows900})`,
+            allWithinBoardMain() && wrappedRows900 >= 2);
 
-          // Sweep across 1450px..1550px with TaskEditor open and verify zero oscillation.
+          // Sweep across 1450px..1550px with TaskEditor open and verify zero oscillation and redocking above 860px available width.
           let transitions = 0;
           let prevDocked = Boolean(scopesNav() && !scopesNav().classList.contains("is-overlay"));
           for (const width of [1450, 1470, 1490, 1510, 1530, 1550]) {
@@ -4858,8 +4865,8 @@ if (params.has("check")) {
             if (sample1 !== sample2) transitions += 10;
             if (sample1 !== prevDocked) { transitions += 1; prevDocked = sample1; }
           }
-          check(`resizing across 1450px to 1550px with TaskEditor open is stable with zero oscillation (transitions: ${transitions})`,
-            transitions <= 1);
+          check(`resizing across 1450px to 1550px with TaskEditor open redocks cleanly with zero oscillation (transitions: ${transitions}, dockedAt1550: ${prevDocked})`,
+            transitions === 1 && prevDocked);
 
           // Close editor at 1280px: rail restores automatically unless manually pinned away.
           appBox.style.width = "1280px";
