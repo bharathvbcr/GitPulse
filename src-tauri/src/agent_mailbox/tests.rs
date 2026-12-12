@@ -2409,7 +2409,7 @@ fn wait_in_pool_filtered_skips_extra_locks_and_reads_on_idle_and_static_refused_
     let mailbox = Mailbox::with_verifier(dir.path().join("agent-mailbox"), verifier);
     let now = SystemTime::now();
 
-    // 1. Empty mailbox over multiple POLL ticks: zero session locks and zero reads.
+    // 1. Empty mailbox over multiple POLL ticks: skips intermediate locks/reads, runs one final deadline check.
     test_counters::reset();
     verify_calls.store(0, Ordering::SeqCst);
     let idle = mailbox
@@ -2423,16 +2423,16 @@ fn wait_in_pool_filtered_skips_extra_locks_and_reads_on_idle_and_static_refused_
     let idle_counts = test_counters::snapshot();
     assert_eq!(idle, EnvelopeWait::TimedOut);
     assert_eq!(
-        idle_counts.lock_session, 0,
-        "idle wait should not lock session"
+        idle_counts.lock_session, 1,
+        "idle wait should only lock once at the final deadline check"
     );
     assert_eq!(
         idle_counts.read_message, 0,
         "idle wait should not read messages"
     );
     assert_eq!(
-        idle_counts.regular_files, 0,
-        "idle wait uses targeted waiter poll"
+        idle_counts.regular_files, 1,
+        "idle wait uses targeted waiter poll on intermediate ticks and scans once at deadline"
     );
 
     // 2. 100 c-* files + 1 refused p-* file over a 1.5s wait (6+ POLL ticks).
@@ -2469,23 +2469,28 @@ fn wait_in_pool_filtered_skips_extra_locks_and_reads_on_idle_and_static_refused_
         wait_counts.regular_files, wait_counts.read_message, wait_counts.lock_session, wait_verify
     );
     assert_eq!(
-        wait_counts.lock_session, 1,
-        "static refused wait should lock session once"
+        wait_counts.lock_session, 2,
+        "static refused wait should lock once initially and once at the final deadline check"
     );
     assert_eq!(
-        wait_counts.read_message, 1,
-        "static refused wait should read refused envelope once"
+        wait_counts.read_message, 2,
+        "static refused wait should read refused envelope only on initial and final deadline checks"
     );
     assert_eq!(
-        wait_counts.regular_files, 1,
-        "static refused wait should run full regular_files once"
+        wait_counts.regular_files, 2,
+        "static refused wait should run full regular_files only on initial and final deadline checks"
     );
     assert_eq!(wait_verify, 0);
 
     // 3. Wakes immediately when a new acceptable message arrives beside the refused one.
+    // Synchronize sender with the initial refusal pass so the ordering is deterministic.
+    let (seen_refusal_tx, seen_refusal_rx) = std::sync::mpsc::channel();
+    let signalled = std::sync::atomic::AtomicBool::new(false);
     let mailbox_for_sender = mailbox.clone();
     let sender = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(400));
+        seen_refusal_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("waiter should complete initial refusal scan");
         mailbox_for_sender
             .deposit_with_provenance(
                 SESSION,
@@ -2500,12 +2505,13 @@ fn wait_in_pool_filtered_skips_extra_locks_and_reads_on_idle_and_static_refused_
     test_counters::reset();
     verify_calls.store(0, Ordering::SeqCst);
     let woke = mailbox
-        .wait_in_pool_filtered(
-            SESSION,
-            Duration::from_secs(3),
-            WaitPool::Hosted,
-            EnvelopeProvenance::can_wake,
-        )
+        .wait_in_pool_filtered(SESSION, Duration::from_secs(3), WaitPool::Hosted, |prov| {
+            let allowed = EnvelopeProvenance::can_wake(prov);
+            if !allowed && !signalled.swap(true, Ordering::SeqCst) {
+                let _ = seen_refusal_tx.send(());
+            }
+            allowed
+        })
         .unwrap();
     sender.join().unwrap();
     let wake_counts = test_counters::snapshot();
@@ -2568,5 +2574,176 @@ fn wait_in_pool_filtered_skips_extra_locks_and_reads_on_idle_and_static_refused_
     assert!(
         !exp_path.exists(),
         "expired refused envelope should be removed from disk"
+    );
+}
+
+#[test]
+fn saturated_expiry_scan_rescan_preserves_dedup_and_waiter_claims() {
+    let (_dir, mailbox) = mailbox();
+    let now = SystemTime::now();
+    let session = session_n(101);
+    mailbox
+        .deposit_with_provenance(
+            &session,
+            "live-pending",
+            "do not duplicate",
+            EnvelopeProvenance::HumanConfirmed,
+            now,
+        )
+        .unwrap();
+
+    let session_dir = mailbox.root.join(&session);
+    let expired_claimed_mtime = now - CLAIMED_TTL - Duration::from_secs(60);
+    for i in 0..(SCAN_LIMIT + 32) {
+        let path = session_dir.join(format!("c-{:013}-stale-{i:04}.msg", millis(now) - 10));
+        write_private(&path, b"stale claimed").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(expired_claimed_mtime)
+            .unwrap();
+    }
+
+    // Retry of the same request_id must still see the live pending file after expiry clears stale c-* files.
+    let retry = mailbox
+        .deposit_with_provenance(
+            &session,
+            "live-pending",
+            "do not duplicate",
+            EnvelopeProvenance::HumanConfirmed,
+            now + Duration::from_secs(1),
+        )
+        .unwrap();
+    assert!(
+        retry.duplicate,
+        "duplicate detection must survive a saturated expiry scan"
+    );
+
+    // Re-saturate with expired c-* files and ensure a waiter does not skip claiming due to a truncated poll.
+    for i in 0..(SCAN_LIMIT + 32) {
+        let path = session_dir.join(format!("c-{:013}-stale2-{i:04}.msg", millis(now) - 5));
+        write_private(&path, b"stale claimed").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(expired_claimed_mtime)
+            .unwrap();
+    }
+
+    let waited = mailbox
+        .wait_in_pool_filtered(
+            &session,
+            Duration::from_secs(1),
+            WaitPool::Hosted,
+            EnvelopeProvenance::can_wake,
+        )
+        .unwrap();
+    match waited {
+        EnvelopeWait::Message(env) => assert_eq!(env.claim.request_id, "live-pending"),
+        other => panic!(
+            "expected waiter to claim live-pending past saturated stale files, got {other:?}"
+        ),
+    }
+}
+
+#[test]
+fn idle_wait_cleans_up_expired_non_pending_files() {
+    let (_dir, mailbox) = mailbox();
+    let now = SystemTime::now();
+    let session = session_n(102);
+    mailbox
+        .deposit_with_provenance(
+            &session,
+            "seed",
+            "seed",
+            EnvelopeProvenance::HumanConfirmed,
+            now,
+        )
+        .unwrap();
+    let claimed = mailbox.try_claim_batch(&session, 1, now).unwrap();
+    assert_eq!(claimed.len(), 1);
+
+    let session_dir = mailbox.root.join(&session);
+    let stale_claimed = names(&mailbox, &session)
+        .into_iter()
+        .find(|n| n.starts_with("c-"))
+        .unwrap();
+    let stale_path = session_dir.join(&stale_claimed);
+    let expired_mtime = SystemTime::now() - CLAIMED_TTL - Duration::from_secs(60);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&stale_path)
+        .unwrap()
+        .set_modified(expired_mtime)
+        .unwrap();
+
+    let idle = mailbox
+        .wait_in_pool_filtered(
+            &session,
+            Duration::from_millis(300),
+            WaitPool::Hosted,
+            EnvelopeProvenance::can_wake,
+        )
+        .unwrap();
+    assert_eq!(idle, EnvelopeWait::TimedOut);
+    assert!(
+        !stale_path.exists(),
+        "expired c-* file should be cleaned up during an idle wait"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn idle_wait_errors_when_session_dir_becomes_insecure() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_dir, mailbox) = mailbox();
+    let now = SystemTime::now();
+    let session = session_n(103);
+    mailbox
+        .deposit_with_provenance(
+            &session,
+            "seed",
+            "seed",
+            EnvelopeProvenance::HumanConfirmed,
+            now,
+        )
+        .unwrap();
+    let _ = mailbox.try_claim_batch(&session, 1, now).unwrap();
+    let session_dir = mailbox.root.join(&session);
+
+    let dir_for_chmod = session_dir.clone();
+    let tamper = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let has_waiter = std::fs::read_dir(&dir_for_chmod)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|e| e.file_name().to_str().is_some_and(is_waiter_name));
+            if has_waiter {
+                std::fs::set_permissions(&dir_for_chmod, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("waiter never registered before tamper deadline");
+    });
+
+    let result = mailbox.wait_in_pool_filtered(
+        &session,
+        Duration::from_secs(2),
+        WaitPool::Hosted,
+        EnvelopeProvenance::can_wake,
+    );
+    tamper.join().unwrap();
+    let _ = std::fs::set_permissions(&session_dir, std::fs::Permissions::from_mode(0o700));
+    assert!(
+        matches!(result, Err(MailboxError::Insecure(_))),
+        "expected MailboxError::Insecure when session dir becomes group/world readable, got {result:?}"
     );
 }

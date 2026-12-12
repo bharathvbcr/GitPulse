@@ -1184,14 +1184,19 @@ impl Mailbox {
     }
 
     /// Removes what has outlived its time and returns every entry that survived.
+    /// When the scan hit [`SCAN_LIMIT`] and expiry removed at least one entry,
+    /// re-reads the directory once so callers still see live entries that were
+    /// previously hidden beyond the scan cap.
     fn expire_session(
         &self,
         session_uuid: &str,
         dir: &Path,
         now: SystemTime,
     ) -> Vec<(String, SystemTime)> {
+        let (entries, truncated) = regular_files_bounded(dir);
         let mut surviving = Vec::new();
-        for (name, modified) in regular_files(dir) {
+        let mut removed = false;
+        for (name, modified) in entries {
             let ttl = if name.starts_with("p-") {
                 PENDING_TTL
             } else if name.starts_with("c-") {
@@ -1205,6 +1210,7 @@ impl Mailbox {
                 continue;
             };
             if age(now, modified) > ttl && std::fs::remove_file(dir.join(&name)).is_ok() {
+                removed = true;
                 if let Some((kind, _, id)) = parse_message_name(&name) {
                     if kind == 'p' {
                         self.record_expired_peer(session_uuid, id, now);
@@ -1215,7 +1221,11 @@ impl Mailbox {
                 surviving.push((name, modified));
             }
         }
-        surviving
+        if truncated && removed {
+            regular_files(dir)
+        } else {
+            surviving
+        }
     }
 
     /// Directory of the expired-delivery records, beside the session directories (it is not a
@@ -2281,37 +2291,49 @@ impl Mailbox {
             Err(other) => return Err(other),
         };
         let mut last_beat = Instant::now();
+        let mut last_expire = Instant::now();
         let mut last_refused_pending: Option<PendingSnapshot> = None;
         loop {
             let now = SystemTime::now();
-            let pending_snapshot = match waiter.poll_state(now)? {
+            let (pending_snapshot, truncated) = match waiter.poll_state(now)? {
                 WaiterPoll::Displaced(reason) => return Ok(EnvelopeWait::Declined(reason)),
-                WaiterPoll::Active { pending } => pending,
+                WaiterPoll::Active { pending, truncated } => (pending, truncated),
             };
-            let refused = if pending_snapshot.is_empty() {
-                last_refused_pending = None;
-                false
-            } else if last_refused_pending.as_ref() == Some(&pending_snapshot)
+            let dir_exists = check_existing_private_dir(&dir)?;
+            let spent = started.elapsed();
+            let at_deadline = spent >= limit;
+            let unchanged_refused = !pending_snapshot.is_empty()
+                && last_refused_pending.as_ref() == Some(&pending_snapshot)
                 && pending_snapshot
                     .iter()
-                    .all(|(_, modified)| age(now, *modified) <= PENDING_TTL)
-            {
-                true
-            } else {
-                // One lock acquisition both claims the first acceptable envelope (skipping any
-                // `accept` refuses, such as a peer message at its hop limit) and records the
-                // refused ones still pending, so the two cannot disagree.
-                let (mut claimed, refused_pending) =
-                    self.claim_batch_reporting_refused_snapshot(&key, 1, now, &accept)?;
-                if let Some(envelope) = claimed.pop() {
-                    return Ok(EnvelopeWait::Message(envelope));
-                }
-                let has_refused = !refused_pending.is_empty();
-                last_refused_pending = has_refused.then_some(refused_pending);
-                has_refused
-            };
-            let spent = started.elapsed();
-            if spent >= limit {
+                    .all(|(_, modified)| age(now, *modified) <= PENDING_TTL);
+            let refused =
+                if !truncated && !at_deadline && (pending_snapshot.is_empty() || unchanged_refused)
+                {
+                    if pending_snapshot.is_empty() {
+                        last_refused_pending = None;
+                    }
+                    if dir_exists && last_expire.elapsed() >= WAITER_STALE {
+                        let _session_lock = self.lock_session(&key)?;
+                        let _ = self.expire_session(&key, &dir, now);
+                        last_expire = Instant::now();
+                    }
+                    unchanged_refused
+                } else {
+                    // One lock acquisition both claims the first acceptable envelope (skipping any
+                    // `accept` refuses, such as a peer message at its hop limit) and records the
+                    // refused ones still pending, so the two cannot disagree.
+                    let (mut claimed, refused_pending) =
+                        self.claim_batch_reporting_refused_snapshot(&key, 1, now, &accept)?;
+                    last_expire = Instant::now();
+                    if let Some(envelope) = claimed.pop() {
+                        return Ok(EnvelopeWait::Message(envelope));
+                    }
+                    let has_refused = !refused_pending.is_empty();
+                    last_refused_pending = has_refused.then_some(refused_pending);
+                    has_refused
+                };
+            if at_deadline {
                 // Refused envelopes do not end the wait early (an acceptable one may still
                 // arrive), but one still pending at the limit is reported as paused.
                 return Ok(if refused {
@@ -2628,9 +2650,10 @@ impl Waiter {
         }
         let (mut newer, mut present) = (0, false);
         let mut pending = Vec::new();
-        for (name, modified) in regular_files_matching(&self.dir, |name| {
+        let (entries, truncated) = regular_files_matching_bounded(&self.dir, |name| {
             is_waiter_name(name) || (name.starts_with("p-") && parse_message_name(name).is_some())
-        }) {
+        });
+        for (name, modified) in entries {
             if is_waiter_name(&name) {
                 if age(now, modified) > WAITER_STALE {
                     continue;
@@ -2661,7 +2684,7 @@ impl Waiter {
             )))
         } else {
             pending.sort_by(|a, b| a.0.cmp(&b.0));
-            Ok(WaiterPoll::Active { pending })
+            Ok(WaiterPoll::Active { pending, truncated })
         }
     }
 
@@ -2680,29 +2703,68 @@ type PendingSnapshot = Vec<(String, SystemTime)>;
 
 enum WaiterPoll {
     Displaced(String),
-    Active { pending: PendingSnapshot },
+    Active {
+        pending: PendingSnapshot,
+        truncated: bool,
+    },
+}
+
+/// Validates an existing session directory's privacy without creating it if missing.
+fn check_existing_private_dir(dir: &Path) -> Result<bool, MailboxError> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(_) => {
+            private_dir(dir)?;
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(io("could not look at the session's mailbox", &e)),
+    }
 }
 
 /// Regular files directly in `dir` with their modification times, at most
 /// [`SCAN_LIMIT`] entries looked at.
 fn regular_files(dir: &Path) -> Vec<(String, SystemTime)> {
+    regular_files_bounded(dir).0
+}
+
+/// Regular files directly in `dir` with their modification times, at most
+/// [`SCAN_LIMIT`] entries looked at, plus whether additional directory entries
+/// existed beyond the cap.
+fn regular_files_bounded(dir: &Path) -> (Vec<(String, SystemTime)>, bool) {
     #[cfg(test)]
     test_counters::record_regular_files();
-    regular_files_matching(dir, |_| true)
+    regular_files_matching_bounded(dir, |_| true)
 }
 
 /// Regular files directly in `dir` whose names satisfy `keep`, with their
 /// modification times, at most [`SCAN_LIMIT`] directory entries looked at.
 /// Entries rejected by `keep` skip `symlink_metadata` and privacy checks.
-fn regular_files_matching(
+fn regular_files_matching(dir: &Path, keep: impl FnMut(&str) -> bool) -> Vec<(String, SystemTime)> {
+    regular_files_matching_bounded(dir, keep).0
+}
+
+/// Regular files directly in `dir` whose names satisfy `keep`, with their
+/// modification times, at most [`SCAN_LIMIT`] directory entries looked at,
+/// plus whether additional directory entries existed beyond the cap.
+fn regular_files_matching_bounded(
     dir: &Path,
     mut keep: impl FnMut(&str) -> bool,
-) -> Vec<(String, SystemTime)> {
+) -> (Vec<(String, SystemTime)>, bool) {
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let mut out = Vec::new();
-    for entry in entries.take(SCAN_LIMIT).flatten() {
+    let mut seen = 0usize;
+    let mut truncated = false;
+    for entry in entries {
+        if seen >= SCAN_LIMIT {
+            truncated = true;
+            break;
+        }
+        seen += 1;
+        let Ok(entry) = entry else {
+            continue;
+        };
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
@@ -2718,7 +2780,7 @@ fn regular_files_matching(
         }
         out.push((name, meta.modified().unwrap_or(SystemTime::UNIX_EPOCH)));
     }
-    out
+    (out, truncated)
 }
 
 /// What a privacy check reads where ownership is not in the metadata
