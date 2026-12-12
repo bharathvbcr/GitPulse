@@ -21,6 +21,7 @@ import {
   type SharedContextKind,
 } from "./sharedContext";
 import { childTabs, closeThreadChildren } from "./childTabs.svelte";
+import { registerMaviStore } from "./shellBridge.svelte";
 import { maviClient, onMaviEvents, onMaviStatus, type MaviModeId, type StartRequest } from "./client";
 import {
   readThreadRecords,
@@ -1095,3 +1096,4 @@ class MaviStore {
 }
 
 export const maviStore = new MaviStore();
+registerMaviStore(maviStore);

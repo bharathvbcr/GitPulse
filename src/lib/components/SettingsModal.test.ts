@@ -4,7 +4,18 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import SettingsModal from "./SettingsModal.svelte";
-import { SETTINGS_SECTIONS } from "../ui/settingsSections";
+import { preloadMountForTests } from "./LazyMount.svelte";
+import {
+  loadAgentModelSettings,
+  loadAppearanceSettings,
+  loadAwakeSettings,
+  loadIsolationSettingsSection,
+  loadKeybindingsSettings,
+  loadManviStewardSettings,
+  loadPermissionsSettings,
+  loadSessionAlertSettings,
+} from "./lazyLoaders";
+import { SETTINGS_SECTIONS, type SettingsSectionId } from "../ui/settingsSections";
 import { SETTINGS_CATALOG, matchSettings } from "../ui/settingsCatalog";
 import { SETTINGS_GROUPS } from "../ui/settingsGroups";
 import { ACCENTS } from "../ui/accents";
@@ -40,7 +51,19 @@ const appCss = readFileSync(
   "utf8",
 );
 
-const open = () => render(SettingsModal, { props: { isOpen: true } }).body;
+await Promise.all([
+  preloadMountForTests(loadAppearanceSettings),
+  preloadMountForTests(loadAwakeSettings),
+  preloadMountForTests(loadManviStewardSettings),
+  preloadMountForTests(loadPermissionsSettings),
+  preloadMountForTests(loadAgentModelSettings),
+  preloadMountForTests(loadSessionAlertSettings),
+  preloadMountForTests(loadIsolationSettingsSection),
+  preloadMountForTests(loadKeybindingsSettings),
+]);
+
+const open = (requestedSection?: SettingsSectionId) =>
+  render(SettingsModal, { props: { isOpen: true, requestedSection } }).body;
 
 /**
  * Markup comments removed, repeated until nothing changes: one pass over
@@ -412,10 +435,18 @@ describe("SettingsModal is wired to the search catalog", () => {
   });
 
   it("puts each control in the panel its catalog entry names", () => {
-    const body = open();
+    const renderedBySection = new Map<SettingsSectionId, string>();
+    const bodyFor = (section: SettingsSectionId) => {
+      let body = renderedBySection.get(section);
+      if (!body) {
+        body = open(section);
+        renderedBySection.set(section, body);
+      }
+      return body;
+    };
     for (const entry of SETTINGS_CATALOG) {
       expect(
-        panel(body, entry.section),
+        panel(bodyFor(entry.section), entry.section),
         `${entry.id} is not inside the ${entry.section} panel`,
       ).toContain(`data-setting="${entry.id}"`);
     }
@@ -597,7 +628,7 @@ describe("SettingsModal diff and code panel", () => {
 
 describe("SettingsModal Manvi cards in Agents", () => {
   it("renders the Manvi cards under their catalog headings inside the agents panel", () => {
-    const agents = panel(open(), "agents");
+    const agents = panel(open("agents"), "agents");
     for (const heading of [
       "Manvi policy",
       "Capability boundary",
@@ -766,7 +797,7 @@ describe("SettingsModal native rendering switches", () => {
 });
 
 describe("SettingsModal Privacy & Permissions panel", () => {
-  const body = open();
+  const body = open("permissions");
   const permissions = panel(body, "permissions");
 
   it("renders all four privacy and permissions catalog sections inside the permissions panel", () => {
@@ -828,7 +859,7 @@ describe("SettingsModal Updates panel", () => {
 describe("SettingsModal Keep Awake panel", () => {
   it("mounts AwakeSettings under the awake section and gates all entries on macos", () => {
     expect(source).toContain('entry.id === "awake"');
-    expect(source).toContain("<AwakeSettings");
+    expect(source).toContain("load={loadAwakeSettings}");
     const awakeEntries = SETTINGS_CATALOG.filter((entry) => entry.section === "awake");
     expect(awakeEntries.length).toBeGreaterThanOrEqual(10);
     for (const entry of awakeEntries) {
@@ -843,7 +874,7 @@ describe("SettingsModal Keep Awake panel", () => {
       liquid_glass: false,
       high_refresh: false,
     });
-    const awakePanel = panel(open(), "awake");
+    const awakePanel = panel(open("awake"), "awake");
     expect(awakePanel).toContain("Use on a stable, well-ventilated surface");
     for (const entry of awakeEntries) {
       expect(awakePanel).toContain(`data-setting="${entry.id}"`);

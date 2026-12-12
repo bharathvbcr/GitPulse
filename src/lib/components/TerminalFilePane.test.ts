@@ -142,7 +142,7 @@ describe("TerminalFilePane contracts", () => {
     expect(source.slice(source.lastIndexOf("{#if onOpenExplorerPage}", button), button)).not.toContain("{/if}");
     expect(source.slice(button, source.indexOf("</button>", button))).toContain("onclick={onOpenExplorerPage}");
     // The terminal hands its host's page owner straight through.
-    expect(panelSource).toContain("onOpenExplorerPage={onOpenExplorerPage}");
+    expect(panelSource).toMatch(/load=\{loadTerminalFilePane\}[\s\S]*?onOpenExplorerPage[,\s]/);
   });
 
   it("exits diff mode once per HTML preview or split open request nonce without locking Diff out", () => {

@@ -97,12 +97,19 @@
   import { openPopoutWindow } from "../windowing/popout";
   import { describeError } from "../ui/copy/describeFailure";
   import TerminalSession from "./TerminalSession.svelte";
-  import BrowserSession from "./BrowserSession.svelte";
-  import TerminalFilePane from "./TerminalFilePane.svelte";
+  import type BrowserSession from "./BrowserSession.svelte";
+  import type TerminalFilePane from "./TerminalFilePane.svelte";
   import ExplorerRail from "./files/ExplorerRail.svelte";
   import DockHeader from "./DockHeader.svelte";
-  import DockAgentsSection, { type DockAgentRow } from "./DockAgentsSection.svelte";
-  import DockConsoleSection, { type ConsoleExecutionEntry } from "./DockConsoleSection.svelte";
+  import type { DockAgentRow } from "./DockAgentsSection.svelte";
+  import type { ConsoleExecutionEntry } from "./DockConsoleSection.svelte";
+  import LazyMount from "./LazyMount.svelte";
+  import {
+    loadBrowserSession,
+    loadDockAgentsSection,
+    loadDockConsoleSection,
+    loadTerminalFilePane,
+  } from "./lazyLoaders";
   import {
     clampExplorerSidebarWidth,
     TERMINAL_EXPLORER_WIDTH_DEFAULT,
@@ -8179,48 +8186,55 @@
             {/if}
             <div class="relative flex-1 min-h-0 min-w-0">
             {#if tab.launcher === "browser"}
-            <BrowserSession
-              bind:this={browsers[tab.id]}
-              tabId={tab.id}
-              onscreen={paneOnScreen({ visible, mode, splitIds, activeId: tabState.activeId, tabId: tab.id })}
-              onTitle={(title) => (tabState = setTabTitle(tabState, tab.id, title))}
-              initialUrl={tab.url}
-              onUrl={(url) => (tabState = setTabUrl(tabState, tab.id, url))}
-              onPageState={(pageState) => {
-                const prev = tabBrowserStates[tab.id];
-                if (prev?.loading === pageState.loading && prev?.error === pageState.error) return;
-                tabBrowserStates = { ...tabBrowserStates, [tab.id]: pageState };
+            <LazyMount
+              load={loadBrowserSession}
+              name="Browser pane"
+              onInstance={(instance) => { browsers[tab.id] = instance; }}
+              props={{
+                tabId: tab.id,
+                onscreen: paneOnScreen({ visible, mode, splitIds, activeId: tabState.activeId, tabId: tab.id }),
+                onTitle: (title: string) => (tabState = setTabTitle(tabState, tab.id, title)),
+                initialUrl: tab.url,
+                onUrl: (url: string) => (tabState = setTabUrl(tabState, tab.id, url)),
+                onPageState: (pageState: { loading: boolean; error: string | null }) => {
+                  const prev = tabBrowserStates[tab.id];
+                  if (prev?.loading === pageState.loading && prev?.error === pageState.error) return;
+                  tabBrowserStates = { ...tabBrowserStates, [tab.id]: pageState };
+                },
+                onSendToAgent: sendReferenceToAgent,
               }}
-              onSendToAgent={sendReferenceToAgent}
             />
             {:else if tab.launcher === "file"}
-            <TerminalFilePane
-              bind:this={filePanes[tab.id]}
-              repoPath={tab.checkout ?? repoPath}
-              tabId={tab.id}
-              filePath={tab.filePath}
-              fallbackPath={tab.fallbackPath}
-              snippet={tab.snippet ?? null}
-              revealLine={tab.revealLine ?? null}
-              revealColumn={tab.revealColumn ?? null}
-              revealSeq={tab.revealSeq ?? 0}
-              folderMode={Boolean(tab.folderMode)}
-              defaultExplorerOpen={outerTreeShows(tab.checkout) ? false : undefined}
-              onscreen={paneOnScreen({ visible, mode, splitIds, activeId: tabState.activeId, tabId: tab.id })}
-              onSelectFile={(fp, line, col) => selectInFilePane(tab, fp, line ?? null, col ?? null)}
-              onKeepFile={(fp) => keepFileShown(fp, tab.checkout, tab.id)}
-              onResolvedPath={(fp) => (tabState = setTabFile(tabState, tab.id, fp, null, null, { preserveReveal: true, folderMode: tab.folderMode }))}
-              onOpenInCodeView={
-                tab.folderMode || (tab.checkout && repoPath && !sameRepo(tab.checkout, repoPath, pathOpts))
-                  ? (onOpenExternalInCodeView
-                      ? (fp, line) => void onOpenExternalInCodeView(tab.checkout ?? repoPath ?? "", fp, line, Boolean(tab.folderMode))
-                      : undefined)
-                  : onOpenInCodeView
-              }
-              onOpenExplorerPage={onOpenExplorerPage}
-              onDockToSidebar={outerTreeShows(tab.checkout) ? undefined : () => dockFileTabToSidebar(tab.id)}
-              onSendToAgent={sendReferenceToAgent}
-              agentRepoPath={repoPath}
+            <LazyMount
+              load={loadTerminalFilePane}
+              name="File pane"
+              onInstance={(instance) => { filePanes[tab.id] = instance; }}
+              props={{
+                repoPath: tab.checkout ?? repoPath,
+                tabId: tab.id,
+                filePath: tab.filePath,
+                fallbackPath: tab.fallbackPath,
+                snippet: tab.snippet ?? null,
+                revealLine: tab.revealLine ?? null,
+                revealColumn: tab.revealColumn ?? null,
+                revealSeq: tab.revealSeq ?? 0,
+                folderMode: Boolean(tab.folderMode),
+                defaultExplorerOpen: outerTreeShows(tab.checkout) ? false : undefined,
+                onscreen: paneOnScreen({ visible, mode, splitIds, activeId: tabState.activeId, tabId: tab.id }),
+                onSelectFile: (fp: string, line?: number | null, col?: number | null) => selectInFilePane(tab, fp, line ?? null, col ?? null),
+                onKeepFile: (fp: string) => keepFileShown(fp, tab.checkout, tab.id),
+                onResolvedPath: (fp: string) => (tabState = setTabFile(tabState, tab.id, fp, null, null, { preserveReveal: true, folderMode: tab.folderMode })),
+                onOpenInCodeView:
+                  tab.folderMode || (tab.checkout && repoPath && !sameRepo(tab.checkout, repoPath, pathOpts))
+                    ? (onOpenExternalInCodeView
+                        ? (fp: string, line: number | null) => void onOpenExternalInCodeView(tab.checkout ?? repoPath ?? "", fp, line, Boolean(tab.folderMode))
+                        : undefined)
+                    : onOpenInCodeView,
+                onOpenExplorerPage,
+                onDockToSidebar: outerTreeShows(tab.checkout) ? undefined : () => dockFileTabToSidebar(tab.id),
+                onSendToAgent: sendReferenceToAgent,
+                agentRepoPath: repoPath,
+              }}
             />
             {:else if !deferredTabs.has(tab.id)}
             <TerminalSession
@@ -8443,19 +8457,23 @@
 
   {#if section === "agents"}
     <div class="flex-1 min-h-0 min-w-0 overflow-hidden" data-testid="dock-agents-lens">
-      <DockAgentsSection
-        here={agentRowsHere}
-        elsewhere={agentRowsElsewhere}
-        launchers={agentLaunchers}
-        {followAgent}
-        canFollow={Boolean(repoPath)}
-        currentRepoPath={repoPath || null}
-        currentRepoName={checkoutInfo?.label.repository ?? (repoPath ? displayName(repoPath) : null)}
-        onOpenGlobalAgents={() => interfaceStore.setGlobalSurface("agents")}
-        onSelect={selectAgentRow}
-        onGoTo={goToAgentSession}
-        onLaunch={launchAgent}
-        onToggleFollow={() => { if (followAgent) stopFollowing(); else startFollowing(); }}
+      <LazyMount
+        load={loadDockAgentsSection}
+        name="Dock agents"
+        props={{
+          here: agentRowsHere,
+          elsewhere: agentRowsElsewhere,
+          launchers: agentLaunchers,
+          followAgent,
+          canFollow: Boolean(repoPath),
+          currentRepoPath: repoPath || null,
+          currentRepoName: checkoutInfo?.label.repository ?? (repoPath ? displayName(repoPath) : null),
+          onOpenGlobalAgents: () => interfaceStore.setGlobalSurface("agents"),
+          onSelect: selectAgentRow,
+          onGoTo: goToAgentSession,
+          onLaunch: launchAgent,
+          onToggleFollow: () => { if (followAgent) stopFollowing(); else startFollowing(); },
+        }}
       />
     </div>
   {/if}
@@ -8472,25 +8490,31 @@
       which runs outside the gate.
     </p>
   {/if}
-    <DockConsoleSection
-      {repoPath}
-      visible={visible && section === "console"}
-      {executions}
-      {history}
-      {running}
-      {discardedExecutions}
-      {copiedId}
-      bind:commandInput
-      bind:validationError
-      bind:inputEl
-      collision={collisionSummary}
-      conflictedCount={checkoutInfo?.conflictedCount ?? 0}
-      onExecute={execute}
-      onCopyOutput={copyOutput}
-      onOpenInShell={openCommandInShell}
-      onOpenSnippetSplit={openConsoleSnippetSplit}
-      {onOpenInCodeView}
-      onAskMavi={(prompt) => composeMaviThread(prompt)}
+    <LazyMount
+      load={loadDockConsoleSection}
+      name="Dock console"
+      props={{
+        repoPath,
+        visible: visible && section === "console",
+        executions,
+        history,
+        running,
+        discardedExecutions,
+        copiedId,
+        commandInput,
+        validationError,
+        onCommandInputChange: (value: string) => { commandInput = value; },
+        onValidationErrorChange: (value: string | null) => { validationError = value; },
+        onInputEl: (el: HTMLInputElement | null) => { inputEl = el; },
+        collision: collisionSummary,
+        conflictedCount: checkoutInfo?.conflictedCount ?? 0,
+        onExecute: execute,
+        onCopyOutput: copyOutput,
+        onOpenInShell: openCommandInShell,
+        onOpenSnippetSplit: openConsoleSnippetSplit,
+        onOpenInCodeView,
+        onAskMavi: (prompt: string) => composeMaviThread(prompt),
+      }}
     />
   {/if}
 </div>

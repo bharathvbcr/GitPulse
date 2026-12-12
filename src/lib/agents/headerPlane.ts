@@ -15,7 +15,7 @@ import { sessionActivity, type SessionActivity } from "../terminal/sessionActivi
 import { terminalSessions } from "../terminal/sessionRegistry";
 import { agentDirectories } from "./cwd";
 import { planeTerminals } from "./repoAttention";
-import { projectAgentPlane, type AgentPlane, type PlaneProbe } from "./plane";
+import type { AgentPlane, PlaneProbe } from "./plane";
 import { agentPlaneStore } from "./store";
 
 export interface HeaderPlane {
@@ -26,10 +26,48 @@ export interface HeaderPlane {
 
 const paths = () => ({ caseInsensitive: isCaseInsensitiveFs() });
 
+const EMPTY_PLANE: AgentPlane = {
+  rows: [],
+  roots: [],
+  childSessions: 0,
+  unplacedSessions: 0,
+  shown: 0,
+  total: 0,
+  truncated: false,
+  gaps: [],
+  sessionsAreFloor: false,
+  checkouts: 0,
+  checkoutsFloor: false,
+  live: 0,
+  taskAttempts: null,
+  tasksWatched: false,
+  tasksFloor: false,
+  attention: { needing: 0, unread: 0 },
+  notifications: 0,
+  requested: 0,
+  read: 0,
+  failed: 0,
+  skipped: 0,
+};
+
 const EMPTY: HeaderPlane = {
-  plane: projectAgentPlane({ probes: [], terminals: [], tasks: null, paths: { caseInsensitive: false } }),
+  plane: EMPTY_PLANE,
   probes: [],
 };
+
+let projectPlaneFn: typeof import("./plane").projectAgentPlane | null = null;
+let planePromise: Promise<typeof import("./plane").projectAgentPlane> | null = null;
+
+function loadProjectAgentPlane(): Promise<typeof import("./plane").projectAgentPlane> {
+  if (projectPlaneFn) return Promise.resolve(projectPlaneFn);
+  if (!planePromise) {
+    planePromise = import("./plane").then((mod) => {
+      projectPlaneFn = mod.projectAgentPlane;
+      return mod.projectAgentPlane;
+    });
+  }
+  return planePromise;
+}
 
 export const headerAgentPlane: Readable<HeaderPlane> = readable(EMPTY, (set) => {
   let sessions: Parameters<typeof planeTerminals>[0] = [];
@@ -39,9 +77,10 @@ export const headerAgentPlane: Readable<HeaderPlane> = readable(EMPTY, (set) => 
   let signature = "";
   let probesSeen: readonly PlaneProbe[] | null = null;
   let started = false;
+  let disposed = false;
 
   const refresh = () => {
-    if (!started) return;
+    if (!started || disposed) return;
     // Header pills (`repoAgentPill` in RepoTabBar and ViewBar) read presence
     // and attention reasons only — never `PlaneTerminal.title`. Normalizing
     // `title` here prevents 8–12 Hz OSC title updates from invalidating the
@@ -55,7 +94,22 @@ export const headerAgentPlane: Readable<HeaderPlane> = readable(EMPTY, (set) => 
     if (next === signature && probesSeen === probes) return;
     signature = next;
     probesSeen = probes;
-    set({ plane: projectAgentPlane({ probes, terminals, tasks: null, paths: paths() }), probes });
+    if (terminals.length === 0 && probes.length === 0) {
+      set(EMPTY);
+      return;
+    }
+    if (projectPlaneFn) {
+      set({ plane: projectPlaneFn({ probes, terminals, tasks: null, paths: paths() }), probes });
+      return;
+    }
+    set({ plane: EMPTY_PLANE, probes });
+    void loadProjectAgentPlane().then((project) => {
+      if (disposed) return;
+      const latestTerminals = planeTerminals(sessions, activity, directories).map((t) =>
+        t.title === t.label ? t : { ...t, title: t.label },
+      );
+      set({ plane: project({ probes, terminals: latestTerminals, tasks: null, paths: paths() }), probes });
+    });
   };
 
   const stops = [
@@ -67,6 +121,7 @@ export const headerAgentPlane: Readable<HeaderPlane> = readable(EMPTY, (set) => 
   started = true;
   refresh();
   return () => {
+    disposed = true;
     for (const stop of stops) stop();
   };
 });

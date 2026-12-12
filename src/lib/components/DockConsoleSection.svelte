@@ -83,6 +83,9 @@
     onOpenSnippetSplit?: (title: string, content: string) => boolean | void;
     onOpenInCodeView?: (path: string, line: number | null) => void;
     onAskMavi?: (prompt: string) => void;
+    onCommandInputChange?: (value: string) => void;
+    onValidationErrorChange?: (value: string | null) => void;
+    onInputEl?: (el: HTMLInputElement | null) => void;
   }
 
   let {
@@ -104,7 +107,28 @@
     onOpenSnippetSplit,
     onOpenInCodeView,
     onAskMavi,
+    onCommandInputChange,
+    onValidationErrorChange,
+    onInputEl,
   }: Props = $props();
+
+  $effect(() => {
+    const value = commandInput;
+    untrack(() => onCommandInputChange?.(value));
+  });
+
+  $effect(() => {
+    const value = validationError;
+    untrack(() => onValidationErrorChange?.(value));
+  });
+
+  $effect(() => {
+    const el = inputEl;
+    untrack(() => onInputEl?.(el));
+    return () => {
+      untrack(() => onInputEl?.(null));
+    };
+  });
 
   const CATEGORY_OPTIONS: readonly { id: ConsoleSuggestionCategory; label: string }[] = [
     { id: "recommended", label: "Recommended" },

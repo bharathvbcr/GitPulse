@@ -11,7 +11,7 @@
  *    out from under the pointer that just checked it.
  */
 
-import { tabMatchesRegistered, type OpenTabRef } from "./openMembership";
+import { tabMatchesRegistered, type OpenTabRef } from "./repoMatch";
 import type { PathIdentityOptions } from "../repos/paths";
 
 export interface PickerRepository {

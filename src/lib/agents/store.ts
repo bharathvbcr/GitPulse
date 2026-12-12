@@ -19,7 +19,8 @@ import { getInsightsSnapshot } from "../insights/client";
 import type { InsightsSnapshot } from "../insights/types";
 import { identityKey, isCaseInsensitiveFs, type PathIdentityOptions } from "../repos/paths";
 import { formatError } from "../ui/formatError";
-import { MAX_AGENT_REPOS, type PlaneProbe } from "./plane";
+import { MAX_AGENT_REPOS } from "./primitives";
+import type { PlaneProbe } from "./plane";
 
 /** How long a sweep may keep starting snapshots. */
 export const AGENT_SWEEP_DEADLINE_MS = 10_000;

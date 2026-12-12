@@ -49,7 +49,6 @@ import {
 } from "../async/deferral";
 import type { BackgroundScope } from "../async/pacedQueue";
 import { diagnostics } from "../diagnostics/diagnostics";
-import { initializeDevcouncil } from "./client";
 import type { InitReport } from "./types";
 import { describeError } from "../ui/copy/describeFailure";
 
@@ -122,7 +121,10 @@ export function createAutoInit(opts?: {
 }): AutoInitController {
   const debounceMs = opts?.debounceMs ?? AUTO_INIT_DEBOUNCE_MS;
   const random = opts?.random ?? Math.random;
-  const initialize = opts?.initialize ?? initializeDevcouncil;
+  const initialize =
+    opts?.initialize ??
+    (async (...args: Parameters<typeof import("./client").initializeDevcouncil>) =>
+      (await import("./client")).initializeDevcouncil(...args));
   const warn = opts?.warn ?? ((scope: string, message: string) => diagnostics.warn(scope, message));
   const snapshots = writable<Record<string, AutoInitSnapshot>>({});
   /**

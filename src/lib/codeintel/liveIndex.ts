@@ -28,7 +28,6 @@ import { get, writable } from "svelte/store";
 import { jitteredDelayMs, jitteredRetryDelayMs, MAX_DEFERRED_RETRIES } from "../async/deferral";
 import { createPacedQueue, type BackgroundScope } from "../async/pacedQueue";
 import { diagnostics } from "../diagnostics/diagnostics";
-import { maybeRefreshDevmap } from "./client";
 import type { DevmapBuildOutcome, LiveRefreshDecision, LiveRefreshOutcome } from "./types";
 import { describeError } from "../ui/copy/describeFailure";
 
@@ -172,7 +171,10 @@ export function createLiveIndex(opts?: {
   random?: () => number;
 }): LiveIndexController {
   const debounceMs = opts?.debounceMs ?? LIVE_INDEX_DEBOUNCE_MS;
-  const maybeRefresh = opts?.maybeRefresh ?? maybeRefreshDevmap;
+  const maybeRefresh =
+    opts?.maybeRefresh ??
+    (async (...args: Parameters<typeof import("./client").maybeRefreshDevmap>) =>
+      (await import("./client")).maybeRefreshDevmap(...args));
   const random = opts?.random ?? Math.random;
   const snapshots = writable<Record<string, LiveIndexSnapshot>>({});
   const retained = new Set<string>();

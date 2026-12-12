@@ -16,7 +16,7 @@
 
 import { get, writable } from "svelte/store";
 import { interfaceStore } from "../stores/interfaceStore";
-import { getTaskRun, type TaskRun } from "./client";
+import type { TaskRun } from "./client";
 
 const pending = writable<string | null>(null);
 export const taskOpenRequest = { subscribe: pending.subscribe };
@@ -47,7 +47,8 @@ export function consumeTaskOpen(taskId: string): boolean {
  */
 export async function openTaskForRun(
   runId: string,
-  read: (id: string) => Promise<Pick<TaskRun, "id" | "task_id">> = getTaskRun,
+  read: (id: string) => Promise<Pick<TaskRun, "id" | "task_id">> = async (id) =>
+    (await import("./client")).getTaskRun(id),
 ): Promise<void> {
   const run = await read(runId);
   if (run.id !== runId) throw new Error("That run's record couldn't be read.");

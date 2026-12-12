@@ -37,7 +37,47 @@ import { gitpulseIgnoreNestedWorktrees } from "./scripts/vite-watch.mjs";
  * Code and History then went lazy too, taking `main` to 564 KB, and the
  * ceiling came down to 640 KB so a tens-of-KB leak still trips it.
  */
-const MAX_PRODUCTION_CHUNK_BYTES = 640_000;
+export const MAX_PRODUCTION_CHUNK_BYTES = 640_000;
+
+/**
+ * Total JS bytes preloaded by emitted `index.html` (entry `<script src>` plus
+ * `<link rel="modulepreload"|"preload" href>` JS chunks). Measured at 1,533 KB
+ * across 79 JS files before removing startup module leaks and decoupling
+ * `MaviBridge` / `maviStore` / `workbench/client`; 1,239 KB across 43 JS files
+ * afterwards. Bounded at 1,300 KB so a leaked graph or store trips the build
+ * even if Rollup places it in a shared chunk outside `main-*.js`.
+ */
+export const MAX_STARTUP_PRELOAD_JS_BYTES = 1_300_000;
+
+/**
+ * Parse emitted `index.html` and return unique bundle-relative JS asset paths
+ * referenced by `<script src>` or `<link rel="modulepreload"|"preload" href>`.
+ */
+export function startupPreloadJsPaths(html: string): string[] {
+  const paths = new Set<string>();
+  const tagRe = /<(script|link)\b([^>]*)>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = tagRe.exec(html)) !== null) {
+    const tag = match[1].toLowerCase();
+    const attrs = match[2];
+    let rawUrl: string | null = null;
+    if (tag === "script") {
+      rawUrl = attrs.match(/\bsrc\s*=\s*["']([^"']+)["']/i)?.[1] ?? null;
+    } else {
+      const rel = attrs.match(/\brel\s*=\s*["']([^"']+)["']/i)?.[1]?.toLowerCase() ?? "";
+      const relTokens = rel.split(/\s+/);
+      if (relTokens.includes("modulepreload") || relTokens.includes("preload")) {
+        rawUrl = attrs.match(/\bhref\s*=\s*["']([^"']+)["']/i)?.[1] ?? null;
+      }
+    }
+    if (!rawUrl || /^[a-z][a-z0-9+.-]*:/i.test(rawUrl)) continue;
+    const normalized = rawUrl.split(/[?#]/, 1)[0].replace(/^\.\//, "").replace(/^\/+/, "");
+    if (/\.(?:m?js)$/.test(normalized)) {
+      paths.add(normalized);
+    }
+  }
+  return [...paths];
+}
 
 /**
  * Keep independently cacheable runtimes out of the application entry chunk.
@@ -68,22 +108,54 @@ export function gitpulseManualChunk(id: string): string | undefined {
   return "vendor";
 }
 
-/** Fail the build if later imports silently recreate the monolithic bundle. */
-function gitpulseBundleBudget(): Plugin {
+/** Fail the build if later imports silently recreate the monolithic bundle or bloat startup preloads. */
+export function gitpulseBundleBudget(limits?: {
+  maxChunkBytes?: number;
+  maxStartupPreloadJsBytes?: number;
+}): Plugin {
+  const maxChunkBytes = limits?.maxChunkBytes ?? MAX_PRODUCTION_CHUNK_BYTES;
+  const maxStartupPreloadJsBytes =
+    limits?.maxStartupPreloadJsBytes ?? MAX_STARTUP_PRELOAD_JS_BYTES;
   return {
     name: "gitpulse-bundle-budget",
     apply: "build",
-    generateBundle(_options, bundle) {
-      for (const output of Object.values(bundle)) {
-        if (output.type !== "chunk") continue;
-        const bytes = Buffer.byteLength(output.code, "utf8");
-        if (bytes > MAX_PRODUCTION_CHUNK_BYTES) {
-          this.error(
-            `production chunk ${output.fileName} is ${bytes} bytes; ` +
-              `the GitPulse limit is ${MAX_PRODUCTION_CHUNK_BYTES} bytes`,
-          );
+    enforce: "post",
+    generateBundle: {
+      order: "post",
+      handler(_options, bundle) {
+        for (const output of Object.values(bundle)) {
+          if (output.type !== "chunk") continue;
+          const bytes = Buffer.byteLength(output.code, "utf8");
+          if (bytes > maxChunkBytes) {
+            this.error(
+              `production chunk ${output.fileName} is ${bytes} bytes; ` +
+                `the GitPulse limit is ${maxChunkBytes} bytes`,
+            );
+          }
         }
-      }
+
+        const indexHtml = bundle["index.html"];
+        if (indexHtml && indexHtml.type === "asset") {
+          const html =
+            typeof indexHtml.source === "string"
+              ? indexHtml.source
+              : Buffer.from(indexHtml.source).toString("utf8");
+          const jsPaths = startupPreloadJsPaths(html);
+          let startupBytes = 0;
+          for (const path of jsPaths) {
+            const output = bundle[path];
+            if (output?.type === "chunk") {
+              startupBytes += Buffer.byteLength(output.code, "utf8");
+            }
+          }
+          if (startupBytes > maxStartupPreloadJsBytes) {
+            this.error(
+              `startup-preloaded JS in index.html is ${startupBytes} bytes across ` +
+                `${jsPaths.length} files; the GitPulse limit is ${maxStartupPreloadJsBytes} bytes`,
+            );
+          }
+        }
+      },
     },
   };
 }

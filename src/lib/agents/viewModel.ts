@@ -6,12 +6,9 @@ import { countAgentRows, applyAgentTree, type AgentFilter, type AgentRow, type A
 import { displayName, identityKey, type PathIdentityOptions } from "../repos/paths";
 import { agentKindLabel } from "../work/agentWorktree";
 import type { MaviAgentRow } from "../mavi/agentsRows";
+import { isAgentGroupMode, type AgentGroupMode } from "./primitives";
 
-export type AgentGroupMode = "auto" | "repo" | "flat";
-
-export function isAgentGroupMode(value: unknown): value is AgentGroupMode {
-  return value === "auto" || value === "repo" || value === "flat";
-}
+export { isAgentGroupMode, type AgentGroupMode };
 
 export interface AgentRepoGroup {
   readonly key: string;

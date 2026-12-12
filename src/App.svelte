@@ -70,9 +70,7 @@
   import ToastContainer from "./lib/components/ToastContainer.svelte";
   import NativeNotificationBridge from "./lib/components/NativeNotificationBridge.svelte";
   import SessionNotificationBridge from "./lib/components/SessionNotificationBridge.svelte";
-  import MaviBridge from "./lib/components/mavi/MaviBridge.svelte";
   import StatusBar from "./lib/components/StatusBar.svelte";
-  import CoachMark from "./lib/components/CoachMark.svelte";
   // The gate loads the tour's component only while the tour is open.
   import ProductTour from "./lib/components/onboarding/ProductTourGate.svelte";
   // The mods store (and the palette-action table it brings) is not needed for
@@ -93,7 +91,6 @@
   }
   import { modsFailureMessage } from "./lib/mods/failure";
   const reportMods = (message: string) => toastStore.error(message);
-  import DropOverlay from "./lib/components/DropOverlay.svelte";
   import {
     dismissFirstRun,
     onboardingStore,
@@ -110,7 +107,7 @@
   // The first-run walkthrough is mounted at startup (it decides for itself whether
   // to open) but its code is its own chunk; see lazyLoaders.ts for why the loader
   // lives there.
-  import { loadCrashReportDialog, loadInterruptedAgentsNotice, loadSlotHost, loadWorkspacePresetPicker, warmLazyChunks } from "./lib/components/lazyLoaders";
+  import { loadCoachMark, loadCrashReportDialog, loadDropOverlay, loadInterruptedAgentsNotice, loadMaviBridge, loadSlotHost, loadWorkspacePresetPicker, warmLazyChunks } from "./lib/components/lazyLoaders";
   import { crashDeps } from "./lib/diagnostics/crashIpc";
   import TerminalDock from "./lib/components/TerminalDock.svelte";
   import Splash from "./lib/components/Splash.svelte";
@@ -216,7 +213,7 @@
   import { terminalDockExpanded } from "./lib/terminal/dockExpansion";
   import { showMaviSession } from "./lib/mavi/navigate";
   import { openTaskForRun } from "./lib/workbench/taskOpen";
-  import { maviStore } from "./lib/mavi/store.svelte";
+  import { getLoadedMaviStore } from "./lib/mavi/shellBridge.svelte";
   import { nextNeedsYouThread } from "./lib/mavi/triageJump";
   import { showMaviThread } from "./lib/mavi/navigate";
   import { dirtyReviewQueue, stepReviewQueue } from "./lib/worktrees/reviewQueue";
@@ -230,7 +227,6 @@
   import type { RegisteredActionId } from "./lib/palette/actionRegistry";
   import LeaderHud from "./lib/components/LeaderHud.svelte";
   import type { QuitTerminals } from "./lib/terminal/quitChoice";
-  import { listAllLiveRuns } from "./lib/workbench/client";
   import {
     hasUnsavedEditorDrafts,
     unsavedEditorDrafts,
@@ -272,6 +268,7 @@
   let diagnosticsMounted = $state(false);
   let branchCleanupMounted = $state(false);
   let setupWizardMounted = $state(false);
+  let maviBridgeMounted = $state(false);
   // The palette owns ⌘K itself, so App has to arm it before the first press
   // can reach it; see the global keydown handler.
   let paletteMounted = $state(false);
@@ -295,6 +292,7 @@
     await tick();
     window.dispatchEvent(new CustomEvent("waylode:open-settings", { detail: { section } }));
   }
+  let activeViewTab = $derived($repoStore.activeTab);
   $effect(() => {
     if (isRebaseModalOpen) rebaseMounted = true;
     if (isCloneModalOpen) cloneMounted = true;
@@ -303,6 +301,7 @@
     if (isDiagnosticsOpen) diagnosticsMounted = true;
     if (isBranchCleanupOpen) branchCleanupMounted = true;
     if ($setupWizard.open) setupWizardMounted = true;
+    if (activeViewTab === "mavi" || getLoadedMaviStore() !== null) maviBridgeMounted = true;
   });
   let dropActive = $state(false);
   const macos = isMacOS();
@@ -529,15 +528,19 @@
   }
 
   const loadQuitCode = () =>
-    Promise.all([import("./lib/terminal/quitChoice"), import("./lib/terminal/quitGuard"), import("./lib/mavi/quit")]).then(
-      ([choice, guard, mavi]) => ({
-        decideQuitManagedRuns: choice.decideQuitManagedRuns,
-        decideQuitTerminals: choice.decideQuitTerminals,
-        readTerminalBackend: choice.readTerminalBackend,
-        quitRisks: guard.quitRisks,
-        maviQuitRisks: mavi.maviQuitRisks,
-      }),
-    );
+    Promise.all([
+      import("./lib/terminal/quitChoice"),
+      import("./lib/terminal/quitGuard"),
+      import("./lib/mavi/quit"),
+      import("./lib/workbench/client"),
+    ]).then(([choice, guard, mavi, workbench]) => ({
+      decideQuitManagedRuns: choice.decideQuitManagedRuns,
+      decideQuitTerminals: choice.decideQuitTerminals,
+      readTerminalBackend: choice.readTerminalBackend,
+      quitRisks: guard.quitRisks,
+      maviQuitRisks: mavi.maviQuitRisks,
+      listAllLiveRuns: workbench.listAllLiveRuns,
+    }));
   let exitRequestPending = false;
   let exitApproved = false;
 
@@ -579,7 +582,7 @@
       ask: askConfirm,
       askHosted: askChoice,
       hosted: async () => (await quitCode.readTerminalBackend()).managed?.hosted === true,
-      listRuns: listAllLiveRuns,
+      listRuns: quitCode.listAllLiveRuns,
       displayName,
       onError: (what, error) => diagnostics.warn("desktop:quit-guard", `Couldn't check ${what}. ${formatErrorRaw(error)}`),
     });
@@ -599,11 +602,14 @@
       onError: (what, error) => diagnostics.warn("desktop:quit-guard", `Couldn't check ${what}. ${formatErrorRaw(error)}`),
     });
     // Mavi agents end with the app whatever the terminal backend keeps.
-    const maviAgents = quitCode.maviQuitRisks(
-      maviStore.records,
-      (record) => maviStore.summaryOf(record),
-      (record) => maviStore.queues[record.key]?.length ?? 0,
-    );
+    const loadedMavi = getLoadedMaviStore();
+    const maviAgents = loadedMavi
+      ? quitCode.maviQuitRisks(
+          loadedMavi.records,
+          (record) => loadedMavi.summaryOf(record),
+          (record) => loadedMavi.queues[record.key]?.length ?? 0,
+        )
+      : [];
     const agents = [...terminalAgents, ...maviAgents];
     if (agents.length > 0) {
       const listed = agents.slice(0, 5).map((record) => `• ${record.label} — ${displayName(record.repoPath)}`).join("\n");
@@ -876,10 +882,15 @@
     track(() => window.removeEventListener("gitpulse:escape-browser", escapeBrowserFocus));
 
     const jumpMaviWaiting = (delta: 1 | -1) => {
+      const loadedMavi = getLoadedMaviStore();
+      if (!loadedMavi) {
+        toastStore.info("No Mavi approvals or questions waiting.");
+        return;
+      }
       const target = nextNeedsYouThread(
-        maviStore.records,
-        (record) => maviStore.status(record),
-        maviStore.openKey,
+        loadedMavi.records,
+        (record) => loadedMavi.status(record),
+        loadedMavi.openKey,
         delta,
       );
       if (target) void showMaviThread(target.key);
@@ -912,11 +923,14 @@
           return true;
         case "agent.next":
         case "agent.prev": {
-          const nextKey = stepMaviThreadKey(
-            maviStore.records,
-            maviStore.openKey,
-            action === "agent.next" ? 1 : -1,
-          );
+          const loadedMavi = getLoadedMaviStore();
+          const nextKey = loadedMavi
+            ? stepMaviThreadKey(
+                loadedMavi.records,
+                loadedMavi.openKey,
+                action === "agent.next" ? 1 : -1,
+              )
+            : null;
           if (nextKey) void showMaviThread(nextKey);
           else toastStore.info("No agent threads open yet.");
           return true;
@@ -1871,7 +1885,9 @@
   {/if}
   <NativeNotificationBridge />
   <SessionNotificationBridge />
-  <MaviBridge />
+  {#if maviBridgeMounted}
+    <LazyMount load={loadMaviBridge} name="Manvi bridge" />
+  {/if}
 
   <!-- The repository surface. Hidden, not unmounted, while Fleet is open. -->
   <div class="flex-1 flex flex-col min-h-0" class:hidden={$interfaceStore.globalSurface !== "repository"}>
@@ -2013,12 +2029,16 @@
       {/if}
 
     <!-- First-run coach mark onboarding tip -->
-    <CoachMark
-      id="coach-palette"
-      title="Command palette"
-      description="Press ⌘K anytime to search files, switch branches, run git commands, or jump to commits."
-      shortcut="⌘K"
-      class="bottom-10 right-6"
+    <LazyMount
+      load={loadCoachMark}
+      name="Coach mark"
+      props={{
+        id: "coach-palette",
+        title: "Command palette",
+        description: "Press ⌘K anytime to search files, switch branches, run git commands, or jump to commits.",
+        shortcut: "⌘K",
+        class: "bottom-10 right-6",
+      }}
     />
 
     {#if $showFirstRunCard}
@@ -2121,7 +2141,7 @@
   {/if}
 
   {#if dropActive}
-    <DropOverlay />
+    <LazyMount load={loadDropOverlay} name="Drop overlay" />
   {/if}
 
   <!-- Overlay widgets: repo views stay in the pane boundaries above. Prompt

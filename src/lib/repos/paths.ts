@@ -1,4 +1,4 @@
-import { disambiguateSuffixes } from "../codeintel/codeMap";
+import { disambiguateSuffixes } from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/labelDisambiguation";
 
 export interface PathIdentityOptions {
   caseInsensitive: boolean;
