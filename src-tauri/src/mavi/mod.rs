@@ -28,6 +28,7 @@
 pub(crate) mod alerts;
 pub mod codex;
 pub mod history;
+pub(crate) mod manvi;
 pub mod session;
 pub mod ssh;
 pub mod summary;
@@ -39,7 +40,7 @@ pub use wire::{MaviAttachmentInfo, MaviAttachmentInput};
 use crate::commands::off_thread;
 use crate::ipc_error::{CommandError, IpcError};
 use serde::{Deserialize, Serialize};
-pub use session::MaviBackend;
+pub use session::{MaviBackend, MaviTurnVerification};
 use session::{MaviSummary, MaviTarget, Session};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -164,12 +165,15 @@ pub struct StartRequest {
     /// it becomes the agent's orchestrate owner key.
     #[serde(default)]
     thread_key: Option<String>,
-    /// Backend runtime (`claude` default, `codex`, or `acp`).
+    /// Backend runtime (`claude` default, `codex`, `acp`, or `manvi`).
     #[serde(default)]
     backend: MaviBackend,
     /// Custom BYO ACP launcher profile id in `tools.json` when `backend == Acp`.
     #[serde(default)]
     launcher_id: Option<String>,
+    /// Optional loopback base URL (e.g. `http://127.0.0.1:11434`) when `backend == Manvi`.
+    #[serde(default)]
+    base_url: Option<String>,
 }
 
 /// The owner key a local agent orchestrates as, from the page's thread key:
@@ -366,7 +370,7 @@ fn start(
 ) -> Result<MaviSummary, CommandError> {
     if request.backend != MaviBackend::Claude && request.host.is_some() {
         return Err(CommandError::plain(
-            "Codex and ACP Mavi threads currently run only in a local worktree.",
+            "Codex, ACP, and Manvi Mavi threads currently run only in a local worktree.",
         ));
     }
     if request.host.is_some() {
@@ -591,6 +595,23 @@ fn start(
             cfg.args = profile.args;
             cfg.env = profile.env;
             Session::spawn_acp(id.clone(), target, mode, model, cfg, cwd, emit)?
+        }
+        MaviBackend::Manvi => {
+            let MaviTarget::Local { .. } = &target else {
+                return Err(CommandError::plain(
+                    "Manvi local-LLM threads require a local worktree.",
+                ));
+            };
+            let base_url = request
+                .base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if let Some(url) = base_url.as_deref() {
+                crate::ai::http::parse_base_url(url).map_err(CommandError::plain)?;
+            }
+            Session::spawn_manvi(id.clone(), target, mode, model, base_url, emit)?
         }
     };
     let summary = session.summary();
@@ -936,6 +957,17 @@ pub async fn cmd_mavi_summarize(
     off_thread(move || summary::summarize(&state, &workbench, request)).await
 }
 
+/// Triggers or re-runs Manvi end-of-turn verification for a local Mavi thread.
+#[tauri::command(async)]
+pub async fn cmd_mavi_verify_turn(
+    state: State<'_, MaviState>,
+    id: String,
+    turn: Option<u32>,
+) -> Result<MaviTurnVerification, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || Ok(state.get(&id)?.verify_turn(turn)?)).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -952,6 +984,7 @@ mod tests {
             thread_key: None,
             backend: MaviBackend::Claude,
             launcher_id: None,
+            base_url: None,
         }
     }
 
@@ -1233,5 +1266,44 @@ mod tests {
         assert_eq!(infos[0].size_bytes, Some(5));
         assert_eq!(infos[1].kind, "directory");
         assert_eq!(infos[1].name, "nested");
+    }
+
+    #[test]
+    fn manvi_backend_is_refused_over_ssh_and_validates_loopback_base_url() {
+        let emit: session::Emit = Arc::new(|_, _| {});
+        let state = MaviState::default();
+        let mut req = request("ask", false);
+        req.backend = MaviBackend::Manvi;
+        req.host = Some("devbox".into());
+        req.dir = Some("~/repo".into());
+        let err = start(&state, req, emit.clone()).expect_err("manvi over ssh must fail");
+        assert!(
+            err.message().contains("local worktree"),
+            "unexpected error: {}",
+            err.message()
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let mut git = std::process::Command::new("git");
+        assert!(crate::test_support::pin_git(&mut git)
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status()
+            .unwrap()
+            .success());
+        crate::test_support::trust_repo(&root);
+
+        let mut bad_url = request("ask", false);
+        bad_url.backend = MaviBackend::Manvi;
+        bad_url.repo_path = Some(root.to_string_lossy().into_owned());
+        bad_url.base_url = Some("https://example.com/v1".into());
+        let url_err = start(&state, bad_url, emit).expect_err("non-loopback baseUrl must fail");
+        assert!(
+            url_err.message().to_ascii_lowercase().contains("loopback")
+                || url_err.message().to_ascii_lowercase().contains("http"),
+            "unexpected error: {}",
+            url_err.message()
+        );
     }
 }

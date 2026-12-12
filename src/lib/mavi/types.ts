@@ -2,6 +2,7 @@
  * Mavi's typed model. Components read these shapes only; the agent's wire
  * format (Claude Code stream-json) stays inside `reduce.ts`.
  */
+import type { PolicyVerdict } from "../stores/harnessStore";
 
 /** Where a thread's agent runs (`Target` in src-tauri/src/mavi/session.rs). */
 export type MaviTarget =
@@ -9,7 +10,7 @@ export type MaviTarget =
   | { readonly kind: "ssh"; readonly host: string; readonly dir: string };
 
 /** Backend agent runtime powering a Mavi thread (`MaviBackend` in session.rs). */
-export type MaviBackend = "claude" | "codex" | "acp";
+export type MaviBackend = "claude" | "codex" | "acp" | "manvi";
 
 /** The host's phase for a thread (`Phase` in session.rs). */
 export type MaviPhase = "ready" | "idle" | "working" | "approval" | "ended";
@@ -196,6 +197,12 @@ export interface ToolItem {
     reason: string | null;
     /** Set when the host withheld the request's input (its size in bytes). */
     hiddenBytes?: number;
+    /** Manvi policy verdict evaluated for this tool call, when available. */
+    policyVerdict?: PolicyVerdict | null;
+    /** True when Manvi failed closed (sidecar unavailable/timed out while installed). */
+    gateFailed?: boolean;
+    /** True when Mavi auto-denied the request because policy blocked or gate failed. */
+    autoDenied?: boolean;
   } | null;
   /** Running in the background after its call returned. */
   background: boolean;
@@ -259,6 +266,31 @@ export interface TurnFiles {
   readonly reason: string | null;
 }
 
+export type TurnVerificationStatus = "running" | "passed" | "failed" | "degraded";
+
+export interface TurnVerification {
+  readonly turn: number;
+  readonly status: TurnVerificationStatus;
+  readonly taskId: string | null;
+  readonly requestId: string | null;
+  readonly summary: string;
+  readonly details: string | null;
+  readonly filesChecked: number;
+  readonly reason: string | null;
+}
+
+/** `MaviTurnVerification` in `src-tauri/src/mavi/session.rs` (`cmd_mavi_verify_turn`). */
+export interface MaviTurnVerification {
+  readonly turn: number;
+  readonly status: TurnVerificationStatus;
+  readonly task_id: string | null;
+  readonly request_id: string | null;
+  readonly summary: string;
+  readonly details: string | null;
+  readonly files_checked: number;
+  readonly reason: string | null;
+}
+
 export interface ThreadState {
   items: TimelineItem[];
   /** The newest turn number seen. */
@@ -277,6 +309,7 @@ export interface ThreadState {
   /** The host's receive time of the line being applied; null when unknown. Read while applying only. */
   lineAt: number | null;
   turnFiles: Record<number, TurnFiles>;
+  turnVerifications: Record<number, TurnVerification>;
   stderr: string[];
   ended: string | null;
   lastSeq: number;

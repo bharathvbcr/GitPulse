@@ -193,8 +193,9 @@ export function toRows(items: readonly TimelineItem[], root: string | null): Row
   for (const item of items) {
     if (item.kind === "tool") {
       // An open request is always shown, a subagent's too: hiding it would
-      // leave the agent waiting on an answer nobody can give.
-      if (item.approval?.state === "open") {
+      // leave the agent waiting on an answer nobody can give. Policy-blocked
+      // auto-denied requests also stay visible so the rule verdict is clear.
+      if (item.approval?.state === "open" || item.approval?.autoDenied === true) {
         close();
         rows.push({ kind: "approval", key: `a:${item.id}`, tool: item });
         continue;

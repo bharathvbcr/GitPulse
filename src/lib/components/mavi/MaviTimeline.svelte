@@ -21,6 +21,8 @@
     CircleX,
     Info,
     LoaderCircle,
+    ShieldAlert,
+    ShieldCheck,
     TriangleAlert,
   } from "@lucide/svelte";
   import MarkdownBody from "../MarkdownBody.svelte";
@@ -71,6 +73,7 @@
     onOpenAttachment,
     onRegenerateSummary,
     onDismissSummary,
+    onVerifyTurn,
   }: {
     thread: ThreadState;
     root: string | null;
@@ -90,12 +93,14 @@
     onOpenAttachment?: (relPath: string) => void;
     onRegenerateSummary?: () => void;
     onDismissSummary?: () => void;
+    onVerifyTurn?: (turn: number) => void;
   } = $props();
 
   let scroller: HTMLDivElement | undefined = $state();
   let lane: HTMLDivElement | undefined = $state();
   let pin = $state(createScrollPinState({ autoScroll: untrack(() => autoScroll) }));
   let openThinking = $state<Record<string, boolean>>({});
+  let openVerification = $state<Record<number, boolean>>({});
 
   let rows = $derived(toRows(thread.items, root));
   /** Every turn's footer totals, in one pass. */
@@ -428,6 +433,7 @@
           {@const end = row.item}
           {@const turnTotal = totals.get(end.turn)}
           {@const files = thread.turnFiles[end.turn]}
+          {@const verification = thread.turnVerifications[end.turn]}
           <div class="mavi-row mavi-turn-end flex flex-wrap items-center gap-2 text-meta text-textMuted">
             {#if end.interrupted}
               <CircleStop size={12} class="text-warn shrink-0" aria-hidden="true" />
@@ -447,6 +453,73 @@
               </button>
             {:else if files && !files.available}
               <span>· changes outside edit tools not tracked</span>
+            {/if}
+            {#if !verification && !end.history && root && onVerifyTurn}
+              <button
+                type="button"
+                class="gp-btn ml-auto"
+                data-variant="ghost"
+                data-size="sm"
+                data-testid="mavi-verify-turn-btn"
+                onclick={() => onVerifyTurn(end.turn)}
+                title="Run Manvi verification for this turn"
+              >
+                <ShieldCheck size={11} aria-hidden="true" />
+                Verify
+              </button>
+            {/if}
+            {#if verification}
+              <div
+                class="mavi-verify-row w-full flex flex-wrap items-center gap-2 text-meta"
+                data-status={verification.status}
+                data-testid="mavi-turn-verification"
+              >
+                {#if verification.status === "running"}
+                  <LoaderCircle size={12} class="text-accent shrink-0 animate-spin" aria-hidden="true" />
+                  <span class="font-medium text-textPrimary">Verifying…</span>
+                {:else if verification.status === "passed"}
+                  <ShieldCheck size={12} class="text-ok shrink-0" aria-hidden="true" />
+                  <span class="font-medium text-ok">Verification: Passed</span>
+                {:else if verification.status === "failed"}
+                  <ShieldAlert size={12} class="text-danger shrink-0" aria-hidden="true" />
+                  <span class="font-medium text-danger">Verification: Failed</span>
+                {:else}
+                  <ShieldAlert size={12} class="text-warn shrink-0" aria-hidden="true" />
+                  <span class="font-medium text-warn">Verification: Degraded</span>
+                {/if}
+                {#if verification.summary}
+                  <span class="text-textMuted truncate">{verification.summary}</span>
+                {/if}
+                <div class="flex items-center gap-1.5 ml-auto">
+                  {#if verification.details}
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-variant="ghost"
+                      data-size="sm"
+                      aria-expanded={!!openVerification[end.turn]}
+                      onclick={() => (openVerification[end.turn] = !openVerification[end.turn])}
+                    >
+                      {openVerification[end.turn] ? "Hide details" : "Details"}
+                    </button>
+                  {/if}
+                  {#if onVerifyTurn && verification.status !== "running"}
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-variant="ghost"
+                      data-size="sm"
+                      data-testid="mavi-verify-rerun-btn"
+                      onclick={() => onVerifyTurn(end.turn)}
+                    >
+                      Run again
+                    </button>
+                  {/if}
+                </div>
+                {#if verification.details && openVerification[end.turn]}
+                  <pre class="mavi-verify-details w-full font-mono text-micro text-textMuted whitespace-pre-wrap select-text">{verification.details}</pre>
+                {/if}
+              </div>
             {/if}
             {#if end.summary?.needsAction}
               <div class="mavi-next w-full flex items-start gap-1.5 text-meta">
@@ -550,6 +623,33 @@
   .mavi-turn-end {
     padding-bottom: 8px;
     border-bottom: 1px dashed var(--gp-edge-soft);
+  }
+  .mavi-verify-row {
+    padding: 6px 10px;
+    border-radius: var(--gp-r-md);
+    background: rgb(var(--c-surface) / 0.65);
+    border: 1px solid var(--gp-edge-soft);
+  }
+  .mavi-verify-row[data-status="passed"] {
+    background: rgb(var(--c-ok) / 0.08);
+    border-color: rgb(var(--c-ok) / 0.35);
+  }
+  .mavi-verify-row[data-status="failed"] {
+    background: rgb(var(--c-danger) / 0.08);
+    border-color: rgb(var(--c-danger) / 0.35);
+  }
+  .mavi-verify-row[data-status="degraded"] {
+    background: rgb(var(--c-warn) / 0.08);
+    border-color: rgb(var(--c-warn) / 0.35);
+  }
+  .mavi-verify-details {
+    margin: 4px 0 0;
+    padding: 6px 8px;
+    border-radius: var(--gp-r-sm);
+    background: rgb(var(--c-bg) / 0.6);
+    border: 1px solid var(--gp-edge-soft);
+    max-height: 12rem;
+    overflow: auto;
   }
   .mavi-next {
     padding: 6px 10px;

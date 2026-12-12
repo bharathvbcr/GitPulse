@@ -7,6 +7,7 @@ import { invoke } from "../ipc/invoke";
 import type {
   MaviAttachmentInfo,
   MaviAttachmentInput,
+  MaviBackend,
   MaviConversationCheck,
   MaviEntry,
   MaviEventPayload,
@@ -14,6 +15,7 @@ import type {
   MaviProbe,
   MaviReplay,
   MaviSummary,
+  MaviTurnVerification,
   MaviWorkSummary,
   SummarizeRequest,
 } from "./types";
@@ -59,6 +61,12 @@ export interface StartRequest {
   resume?: string;
   /** The page's `ThreadRecord.key`: names the thread that owns terminal tabs its agent starts. */
   threadKey?: string;
+  /** Backend runtime (`claude` default, `codex`, `acp`, or `manvi`). */
+  backend?: MaviBackend;
+  /** Custom BYO ACP launcher profile id when `backend === "acp"`. */
+  launcherId?: string;
+  /** Optional loopback base URL (e.g. `http://127.0.0.1:11434`) when `backend === "manvi"`. */
+  baseUrl?: string;
 }
 
 export type Probe = MaviProbe;
@@ -85,6 +93,8 @@ export const maviClient = {
   conversationCheck: (repoPath: string, conversationId: string) =>
     invoke<MaviConversationCheck>("cmd_mavi_conversation_check", { repoPath, conversationId }),
   summarize: (request: SummarizeRequest) => invoke<MaviWorkSummary>("cmd_mavi_summarize", { request }),
+  verifyTurn: (id: string, turn?: number) =>
+    invoke<MaviTurnVerification>("cmd_mavi_verify_turn", { id, turn: turn ?? null }),
 };
 
 export function onMaviEvents(handler: (id: string, entries: MaviEntry[]) => void): Promise<UnlistenFn> {

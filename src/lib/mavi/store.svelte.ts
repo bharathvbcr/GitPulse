@@ -32,10 +32,12 @@ import {
 } from "./threads";
 import type {
   MaviAttachmentDraft,
+  MaviBackend,
   MaviEntry,
   MaviSummary,
   MaviSummaryEngine,
   MaviTarget,
+  MaviTurnVerification,
   SummarizeRequest,
   ThreadState,
   ThreadWorkSummary,
@@ -190,6 +192,8 @@ export interface NewThreadOptions {
   mode: MaviModeId;
   acknowledged?: boolean;
   model?: string;
+  backend?: MaviBackend;
+  baseUrl?: string;
   firstMessage: string;
   attachments?: readonly MaviAttachmentDraft[];
   /** The pane the thread opens in; the focused one when absent. */
@@ -580,6 +584,8 @@ class MaviStore {
         : { host: options.target.host, dir: options.target.dir, mode: options.mode };
     if (options.acknowledged) request.acknowledged = true;
     if (options.model) request.model = options.model;
+    if (options.backend) request.backend = options.backend;
+    if (options.baseUrl) request.baseUrl = options.baseUrl;
     // The key exists before the agent does: the host names the agent's tabs by it.
     const threadKey = newKey();
     request.threadKey = threadKey;
@@ -593,6 +599,8 @@ class MaviStore {
       target,
       mode: options.mode,
       model: options.model ?? null,
+      backend: options.backend ?? summary.backend,
+      ...(options.baseUrl ? { baseUrl: options.baseUrl } : {}),
       conversationId: null,
       createdAt: now,
       lastActivityAt: now,
@@ -630,6 +638,8 @@ class MaviStore {
         : { host: record.target.host, dir: record.target.dir, mode: record.mode as MaviModeId };
     if (record.conversationId) base.resume = record.conversationId;
     if (record.model) base.model = record.model;
+    if (record.backend) base.backend = record.backend;
+    if (record.baseUrl) base.baseUrl = record.baseUrl;
     if (acknowledged) base.acknowledged = true;
     base.threadKey = key;
     delete this.errors[key];
@@ -905,6 +915,17 @@ class MaviStore {
   async stop(key: string): Promise<void> {
     const record = this.record(key);
     if (record?.sessionId) await maviClient.stop(record.sessionId);
+  }
+
+  async verifyTurn(key: string, turn?: number): Promise<MaviTurnVerification | null> {
+    const record = this.record(key);
+    if (!record?.sessionId) return null;
+    try {
+      return await maviClient.verifyTurn(record.sessionId, turn);
+    } catch (error) {
+      this.errors[key] = error instanceof Error ? error.message : String(error);
+      return null;
+    }
   }
 
   async summarize(

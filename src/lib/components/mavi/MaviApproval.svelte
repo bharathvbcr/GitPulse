@@ -11,8 +11,9 @@
    * screen reader starts at the request, but focus alone answers nothing.
    */
   import { onDestroy, tick } from "svelte";
-  import { ShieldQuestion, Check, X, Copy, LoaderCircle } from "@lucide/svelte";
+  import { ShieldQuestion, ShieldAlert, ShieldCheck, ShieldOff, Check, X, Copy, LoaderCircle } from "@lucide/svelte";
   import type { ToolItem } from "../../mavi/types";
+  import type { PolicyStatus } from "../../stores/harnessStore";
   import { hunksFromInput } from "../../mavi/changes";
   import { describeTool, isEditTool } from "../../mavi/rows";
   import { createCopyFlash } from "../../desktop/clipboard";
@@ -54,8 +55,63 @@
     tool.name === "Bash" && typeof tool.input.description === "string" ? tool.input.description : null,
   );
 
+  const VERDICT_META: Record<
+    PolicyStatus,
+    { label: string; tone: "ok" | "warn" | "danger" | "accent" | "neutral" }
+  > = {
+    allowed: { label: "Allowed", tone: "ok" },
+    demoted: { label: "Demoted", tone: "warn" },
+    granted: { label: "Granted", tone: "accent" },
+    widened: { label: "Widened", tone: "warn" },
+    degraded: { label: "Degraded", tone: "warn" },
+    warned: { label: "Warned", tone: "warn" },
+    blocked: { label: "Blocked", tone: "danger" },
+    unchecked: { label: "Unchecked", tone: "neutral" },
+  };
+
+  let verdict = $derived(tool.approval?.policyVerdict ?? null);
+  let verdictMeta = $derived(verdict ? VERDICT_META[verdict.status] : null);
+  let gateFailed = $derived(tool.approval?.gateFailed === true);
+  let autoDenied = $derived(tool.approval?.autoDenied === true);
+  let isBlocked = $derived(verdict?.status === "blocked" || gateFailed);
+  let allowForbidden = $derived(isBlocked || autoDenied);
+  let verdictSummary = $derived.by(() => {
+    if (!verdict) return null;
+    if (verdict.status === "blocked") {
+      return verdict.reason || verdict.detail || "Blocked by Manvi policy.";
+    }
+    if (gateFailed) {
+      return verdict.detail || "Manvi policy check did not complete; execution is blocked.";
+    }
+    if (verdict.status === "unchecked") {
+      return verdict.detail || "Manvi is not installed; review manually before allowing.";
+    }
+    if (verdict.status === "demoted") {
+      return verdict.demoted || verdict.reason || "Demoted to manual review.";
+    }
+    if (verdict.status === "granted") {
+      return verdict.grant_id
+        ? `Cleared by grant ${verdict.grant_id}${verdict.granted_by ? ` (${verdict.granted_by})` : ""}.`
+        : verdict.reason || "Cleared by capability grant.";
+    }
+    if (verdict.status === "widened") {
+      return verdict.widened || verdict.reason || "Authorized by widened task scope.";
+    }
+    if (verdict.status === "degraded") {
+      return verdict.degraded.length > 0
+        ? `Some checks did not run: ${verdict.degraded.join(", ")}.`
+        : verdict.detail || "Policy check ran in degraded mode.";
+    }
+    if (verdict.status === "warned") {
+      return verdict.reason || verdict.detail || "Policy warning raised.";
+    }
+    return verdict.reason || null;
+  });
+
   async function answer(decision: "allow" | "deny") {
     if (busy) return;
+    if (decision === "allow" && allowForbidden) return;
+    if (autoDenied) return;
     busy = true;
     pendingDecision = decision;
     error = null;
@@ -75,7 +131,7 @@
   }
 
   function handleKeydown(event: KeyboardEvent) {
-    if (event.defaultPrevented || event.isComposing || busy) return;
+    if (event.defaultPrevented || event.isComposing || busy || autoDenied) return;
     if (event.key === "Escape" && denying) {
       event.preventDefault();
       event.stopPropagation();
@@ -87,6 +143,7 @@
     if (event.key === "Enter") {
       event.preventDefault();
       event.stopPropagation();
+      if (!denying && allowForbidden) return;
       void answer(denying ? "deny" : "allow");
       return;
     }
@@ -104,9 +161,10 @@
 
   /** The keymap's `mavi.approve` / `mavi.deny` actions, answered as the buttons would. */
   function onKeymapAction(rawEvent: Event) {
-    if (busy || rawEvent.defaultPrevented) return;
+    if (busy || autoDenied || rawEvent.defaultPrevented) return;
     const action = (rawEvent as CustomEvent<{ action?: string }>).detail?.action;
     if (action === "mavi.approve") {
+      if (!denying && allowForbidden) return;
       rawEvent.preventDefault();
       void answer(denying ? "deny" : "allow");
     } else if (action === "mavi.deny") {
@@ -135,16 +193,40 @@
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <section
   class="mavi-approval gp-card overflow-hidden"
+  class:mavi-approval-blocked={isBlocked}
   aria-label="Permission request: {tool.name}"
   data-request={tool.approval?.requestId}
+  data-policy-status={verdict?.status ?? ""}
   tabindex="-1"
   onkeydown={handleKeydown}
 >
-  <header class="mavi-approval-head flex items-center gap-2 bg-warn/10 text-xs">
-    <ShieldQuestion size={14} class="text-warn shrink-0" aria-hidden="true" />
+  <header
+    class="mavi-approval-head flex items-center gap-2 text-xs"
+    class:bg-danger-tint={isBlocked}
+    class:bg-warn-tint={!isBlocked}
+  >
+    {#if isBlocked}
+      <ShieldOff size={14} class="text-danger shrink-0" aria-hidden="true" />
+    {:else if verdict?.status === "allowed" || verdict?.status === "granted"}
+      <ShieldCheck size={14} class="text-ok shrink-0" aria-hidden="true" />
+    {:else if verdict}
+      <ShieldAlert size={14} class="text-warn shrink-0" aria-hidden="true" />
+    {:else}
+      <ShieldQuestion size={14} class="text-warn shrink-0" aria-hidden="true" />
+    {/if}
     <span class="font-medium text-textPrimary truncate">
       {tool.name === "Bash" ? "Run a command?" : isEditTool(tool.name) ? `${tool.name === "Write" ? "Write" : "Edit"} ${subject}?` : `Use ${tool.name}?`}
     </span>
+    {#if verdictMeta}
+      <span
+        class="gp-chip shrink-0"
+        data-tone={verdictMeta.tone}
+        data-testid="mavi-policy-badge"
+        title={verdict?.rule ? `Manvi rule: ${verdict.rule}` : `Manvi policy: ${verdictMeta.label}`}
+      >
+        {verdictMeta.label}
+      </span>
+    {/if}
     {#if tool.parentId}
       <span class="gp-chip shrink-0" data-tone="warn" title="Asked by a subagent the agent started">Subagent</span>
     {/if}
@@ -154,6 +236,28 @@
   </header>
 
   <div class="mavi-approval-body">
+    {#if verdict && (verdict.rule || verdictSummary)}
+      <div
+        class="mavi-policy-banner flex flex-col gap-1 mb-2.5 text-meta"
+        class:mavi-policy-banner-danger={isBlocked}
+        data-testid="mavi-policy-detail"
+      >
+        <div class="flex flex-wrap items-center gap-1.5">
+          {#if verdict.rule}
+            <span class="font-mono text-micro font-medium text-textPrimary">{verdict.rule}</span>
+          {/if}
+          {#if verdict.severity}
+            <span class="text-micro text-textMuted">· {verdict.severity}</span>
+          {/if}
+          {#if verdict.task_id}
+            <span class="text-micro font-mono text-textMuted">· {verdict.task_id}</span>
+          {/if}
+        </div>
+        {#if verdictSummary}
+          <p class={isBlocked ? "text-danger" : "text-textMuted"}>{verdictSummary}</p>
+        {/if}
+      </div>
+    {/if}
     {#if bypass && tool.name !== "AskUserQuestion"}
       <p class="text-meta text-textMuted mb-2" data-bypass-note>
         This thread is in Bypass, and Claude Code still asked: some of its own safety checks stay on in Bypass. Read it before you allow it.
@@ -206,7 +310,20 @@
     {/if}
 
     <footer class="flex items-center gap-2 mt-3.5">
-      {#if denying}
+      {#if autoDenied}
+        <button
+          type="button"
+          class="gp-btn"
+          data-variant="primary"
+          disabled
+          data-testid="mavi-allow-btn"
+          title="Blocked by Manvi policy"
+        >
+          <Check size={12} aria-hidden="true" />
+          Allow
+        </button>
+        <span class="gp-chip" data-tone="danger">Auto-denied by Manvi policy</span>
+      {:else if denying}
         <button class="gp-btn" data-variant="danger" disabled={busy} onclick={() => answer("deny")} title="Confirm deny ({shortcutTextLabel('⌘⌫', $hostPlatform.os)})">
           {#if busy && pendingDecision === "deny"}
             <LoaderCircle size={12} class="animate-spin" aria-hidden="true" />
@@ -218,7 +335,14 @@
         </button>
         <button class="gp-btn" data-variant="ghost" disabled={busy} onclick={() => (denying = false)}>Back</button>
       {:else}
-        <button class="gp-btn" data-variant="primary" disabled={busy} onclick={() => answer("allow")} title="Allow ({shortcutTextLabel('⌘↵', $hostPlatform.os)})">
+        <button
+          class="gp-btn"
+          data-variant="primary"
+          disabled={busy || allowForbidden}
+          data-testid="mavi-allow-btn"
+          onclick={() => answer("allow")}
+          title={allowForbidden ? "Blocked by Manvi policy" : `Allow (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`}
+        >
           {#if busy && pendingDecision === "allow"}
             <LoaderCircle size={12} class="animate-spin" aria-hidden="true" />
           {:else}
@@ -241,6 +365,9 @@
   .mavi-approval {
     border-color: rgb(var(--c-warn) / 0.65);
   }
+  .mavi-approval-blocked {
+    border-color: rgb(var(--c-danger) / 0.65);
+  }
   .mavi-approval:focus {
     outline: 2px solid rgb(var(--c-accent));
     outline-offset: 2px;
@@ -248,6 +375,23 @@
   .mavi-approval-head {
     padding: 10px 16px;
     border-bottom: 1px solid rgb(var(--c-warn) / 0.35);
+  }
+  .bg-warn-tint {
+    background: rgb(var(--c-warn) / 0.1);
+  }
+  .bg-danger-tint {
+    background: rgb(var(--c-danger) / 0.12);
+    border-bottom-color: rgb(var(--c-danger) / 0.35);
+  }
+  .mavi-policy-banner {
+    padding: 8px 10px;
+    border-radius: var(--gp-r-sm);
+    background: rgb(var(--c-surface) / 0.6);
+    border: 1px solid var(--gp-edge-soft);
+  }
+  .mavi-policy-banner-danger {
+    background: rgb(var(--c-danger) / 0.08);
+    border-color: rgb(var(--c-danger) / 0.35);
   }
   .mavi-approval-body {
     padding: 14px 16px;
