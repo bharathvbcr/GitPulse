@@ -182,7 +182,7 @@ pub fn sh_quote_recorded(text: &str) -> Result<String, RunnerRefusal> {
 /// A remote directory as one shell word: [`sh_quote_recorded`], except that a
 /// leading `~/` stays outside the quotes so the remote shell expands it (and a
 /// bare `~` is left alone). The same rule as Mavi's `quoted_dir`.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub fn quote_remote_dir(dir: &str) -> Result<String, RunnerRefusal> {
     if !is_remote_text(dir) {
         return Err(refuse_remote_text(dir));
