@@ -45,3 +45,29 @@ describe("RebaseModal scroll edge", () => {
     expect(source).toMatch(/overflow-y-auto scroll-py-8" data-dialog-body use:scrollEdgeFade>\s*\{#each items as commit\}/);
   });
 });
+
+describe("RebaseModal full onto..HEAD range loading", () => {
+  it("queries repoStore.rebaseRange instead of slicing $graphStore.commits", () => {
+    expect(source).toContain("repoStore.rebaseRange(");
+    expect(source).not.toContain("$graphStore.commits");
+    expect(source).not.toContain(".slice(0, 12)");
+  });
+
+  it("guards against stale async responses and preserves dirty plans", () => {
+    expect(source).toContain("seq !== requestSeq");
+    expect(source).toContain("$repoStore.generation !== expectedGeneration");
+    expect(source).toContain("if (force || !planDirty)");
+  });
+
+  it("shows exact commit count, 25-row preview toggle, and range notices", () => {
+    expect(source).toContain("const PREVIEW_LIMIT = 25;");
+    expect(source).toContain('data-testid="rebase-commit-count"');
+    expect(source).toContain('data-testid="rebase-show-all-toggle"');
+    expect(source).toContain("Show all ${items.length} commits");
+    expect(source).toContain("rangeExceedsLimit");
+    expect(source).toContain("mergeCommitOid");
+    expect(source).toContain("rangeEmpty");
+    expect(source).toContain("rangeError");
+    expect(source).toMatch(/disabled=\{[^}]*rangeBlocked[^}]*\}/);
+  });
+});

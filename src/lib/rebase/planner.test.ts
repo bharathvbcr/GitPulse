@@ -50,21 +50,23 @@ describe("rebasePlanProblem", () => {
 });
 
 describe("seedRebasePlan", () => {
-  it("orders oldest-first and caps the window", () => {
-    // Store history is newest-first; the plan must run oldest-first.
-    const commits = ["c3", "c2", "c1"].map(row);
+  it("preserves oldest-first order from the backend range and defaults to Pick", () => {
+    const commits = ["c1", "c2", "c3"].map(row);
     const plan = seedRebasePlan(commits);
     expect(plan.map((p) => p.id)).toEqual(["c1", "c2", "c3"]);
     expect(plan.every((p) => p.action === "Pick")).toBe(true);
   });
 
-  it("caps at the window size keeping the newest commits", () => {
-    // c0 is newest … c19 is oldest.
-    const commits = Array.from({ length: 20 }, (_, i) => row(`c${i}`));
-    const plan = seedRebasePlan(commits, 12);
-    expect(plan).toHaveLength(12);
-    expect(plan[0]?.id).toBe("c11");
-    expect(plan[11]?.id).toBe("c0");
+  it("keeps the full range beyond 12 commits without slicing", () => {
+    const commits = Array.from({ length: 42 }, (_, i) => ({
+      id: `c${i}`,
+      summary: `summary c${i}`,
+    }));
+    const plan = seedRebasePlan(commits);
+    expect(plan).toHaveLength(42);
+    expect(plan[0]?.id).toBe("c0");
+    expect(plan[41]?.id).toBe("c41");
+    expect(plan.every((p) => p.action === "Pick")).toBe(true);
   });
 
   it("empty history seeds an empty plan", () => {

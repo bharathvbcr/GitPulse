@@ -2767,6 +2767,33 @@ describe("repoStore diff selection", () => {
     expect(get(store.mutationActivity)).toEqual({});
   });
 
+  it("rebaseRange queries cmd_rebase_range for the active repo without mutating", async () => {
+    const expected = {
+      commits: [
+        { id: "a".repeat(40), summary: "first" },
+        { id: "b".repeat(40), summary: "second" },
+      ],
+      total_count: 2,
+      max_replay_commits: 200,
+      exceeds_limit: false,
+      merge_commit_oid: null,
+    };
+    const calls: Array<{ cmd: string; args: Record<string, unknown> | undefined }> = [];
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_rebase_range: async (cmd, args) => {
+          calls.push({ cmd, args });
+          return expected as never;
+        },
+      }),
+    );
+    expect(await store.rebaseRange("main")).toBeNull();
+    await store.openRepo("/r/rebase");
+    expect(await store.rebaseRange("main")).toEqual(expected);
+    expect(calls).toEqual([{ cmd: "cmd_rebase_range", args: { repoPath: "/r/rebase", ontoCommit: "main" } }]);
+    expect(get(store.mutationActivity)).toEqual({});
+  });
+
   it("interactive rebase uses the same policy outcome and activity owner", async () => {
     const result = deferred<unknown>();
     const { store } = makeStore(makeInvoke({ cmd_rebase_interactive: async () => { await result.promise; throw new Error("Rebase blocked"); } }));

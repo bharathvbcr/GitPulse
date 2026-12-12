@@ -1,10 +1,21 @@
-import type { VisualCommitRow } from "../canvas/GraphRenderer";
-
 export type PlannerAction = "Pick" | "Squash" | "Fixup" | "Drop" | "Reword";
 
 export interface RebaseStep {
   commit_id: string;
   action: "Pick" | "Squash" | "Fixup" | "Drop" | { Reword: string };
+}
+
+export interface RebaseRangeCommit {
+  id: string;
+  summary: string;
+}
+
+export interface RebaseRange {
+  commits: RebaseRangeCommit[];
+  total_count: number;
+  max_replay_commits: number;
+  exceeds_limit: boolean;
+  merge_commit_oid: string | null;
 }
 
 export interface PlannerItem {
@@ -14,13 +25,12 @@ export interface PlannerItem {
 }
 
 /**
- * Seeds the interactive rebase plan from the loaded history: newest first in
- * the graph, oldest first in the plan, capped at the modal's window.
+ * Seeds the interactive rebase plan from the backend `onto..HEAD` range.
+ * Preserves the full oldest-first execution order without slicing, so the
+ * submitted plan covers the exact range `require_plan_covers_range` expects.
  */
-export function seedRebasePlan(commits: VisualCommitRow[], window = 12): PlannerItem[] {
-  const newestFirst = commits.slice(0, window);
-  const oldestFirst = [...newestFirst].reverse();
-  return oldestFirst.map((c) => ({ id: c.id, action: "Pick", summary: c.summary }));
+export function seedRebasePlan(commits: ReadonlyArray<RebaseRangeCommit>): PlannerItem[] {
+  return commits.map((c) => ({ id: c.id, action: "Pick", summary: c.summary }));
 }
 
 /**

@@ -980,6 +980,25 @@ pub struct RebaseStep {
     pub action: RebaseActionKind,
 }
 
+/// One commit in the `onto..HEAD` range returned for planning an interactive rebase.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RebaseRangeCommit {
+    pub id: String,
+    pub summary: String,
+}
+
+/// Read-only inspection of the `onto..HEAD` range used to seed the interactive
+/// rebase modal before any repository mutation runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RebaseRange {
+    /// Commits in oldest-first (execution) order, capped at `max_replay_commits`.
+    pub commits: Vec<RebaseRangeCommit>,
+    pub total_count: usize,
+    pub max_replay_commits: usize,
+    pub exceeds_limit: bool,
+    pub merge_commit_oid: Option<String>,
+}
+
 pub struct GitWriter;
 
 impl GitWriter {
@@ -2707,6 +2726,84 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let argv = Self::apply_patch_to_index_argv();
         git_with_stdin(&repo, &argv[1..], patch_content.as_bytes())?;
         Ok(())
+    }
+
+    /// Reads the `onto_commit..HEAD` range using the same rev-list rules and
+    /// [`MAX_REPLAY_COMMITS`] ceiling as [`require_plan_covers_range`], returning
+    /// commits in oldest-first (execution) order so the interactive rebase modal
+    /// seeds the exact range the writer will validate.
+    pub fn list_rebase_range(
+        repo_path: &str,
+        onto_commit: &str,
+    ) -> Result<RebaseRange, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        validate_oid_or_revision(onto_commit)?;
+        git_text(
+            &repo,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{onto_commit}^{{commit}}"),
+            ],
+        )
+        .map_err(|_| {
+            CommandError::from(format!(
+                "Cannot resolve '{onto_commit}' to a commit in this repository"
+            ))
+        })?;
+
+        let range_spec = format!("{onto_commit}..HEAD");
+        let listing = git_text(
+            &repo,
+            &[
+                "log",
+                "--format=%H%x1f%P%x1f%s",
+                &format!("--max-count={}", MAX_REPLAY_COMMITS + 1),
+                &range_spec,
+                "--",
+            ],
+        )?;
+
+        let mut commits = Vec::new();
+        let mut merge_commit_oid: Option<String> = None;
+        for line in listing.lines() {
+            if line.is_empty() {
+                continue;
+            }
+            let mut parts = line.splitn(3, '\x1f');
+            let Some(oid) = parts.next() else { continue };
+            let parents = parts.next().unwrap_or("");
+            let summary = parts.next().unwrap_or("");
+            if merge_commit_oid.is_none() && parents.split_whitespace().nth(1).is_some() {
+                merge_commit_oid = Some(oid.to_string());
+            }
+            commits.push(RebaseRangeCommit {
+                id: oid.to_string(),
+                summary: summary.to_string(),
+            });
+        }
+
+        let exceeds_limit = commits.len() > MAX_REPLAY_COMMITS;
+        let total_count = if exceeds_limit {
+            commits.truncate(MAX_REPLAY_COMMITS);
+            git_text(&repo, &["rev-list", "--count", &range_spec])
+                .ok()
+                .and_then(|out| out.trim().parse::<usize>().ok())
+                .unwrap_or(MAX_REPLAY_COMMITS + 1)
+        } else {
+            commits.len()
+        };
+
+        commits.reverse();
+
+        Ok(RebaseRange {
+            commits,
+            total_count,
+            max_replay_commits: MAX_REPLAY_COMMITS,
+            exceeds_limit,
+            merge_commit_oid,
+        })
     }
 
     pub fn execute_rebase_sequence(
@@ -9195,6 +9292,100 @@ mod tests {
         assert_eq!(head_oid(&dir), tip, "HEAD must not move");
         let branch = git_text(dir.path(), &["symbolic-ref", "--short", "HEAD"]).unwrap();
         assert_eq!(branch.trim(), "feature");
+    }
+
+    #[test]
+    fn list_rebase_range_returns_full_onto_to_head_oldest_first_beyond_12_commits() {
+        let (dir, _base, commits) = feature_ahead_of_main(20);
+        let range = GitWriter::list_rebase_range(dir.path().to_str().unwrap(), "main")
+            .expect("list_rebase_range should succeed on a 20-commit branch");
+
+        assert_eq!(range.total_count, 20);
+        assert_eq!(range.max_replay_commits, MAX_REPLAY_COMMITS);
+        assert!(!range.exceeds_limit);
+        assert_eq!(range.merge_commit_oid, None);
+        assert_eq!(
+            range
+                .commits
+                .iter()
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>(),
+            commits.iter().map(String::as_str).collect::<Vec<_>>(),
+            "commits must be oldest-first and cover all 20 commits in main..HEAD"
+        );
+        assert_eq!(range.commits[0].summary, "commit 0");
+        assert_eq!(range.commits[19].summary, "commit 19");
+    }
+
+    #[test]
+    fn list_rebase_range_filters_to_onto_to_head_only() {
+        let (dir, base, commits) = feature_ahead_of_main(6);
+        // Add a commit on main that is not an ancestor of feature, and verify
+        // querying from the 3rd feature commit returns only the 3 newest commits.
+        let range = GitWriter::list_rebase_range(dir.path().to_str().unwrap(), &commits[2])
+            .expect("list_rebase_range from a mid-branch commit should succeed");
+
+        assert_eq!(range.total_count, 3);
+        assert_eq!(
+            range
+                .commits
+                .iter()
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>(),
+            commits[3..].iter().map(String::as_str).collect::<Vec<_>>()
+        );
+
+        let empty = GitWriter::list_rebase_range(dir.path().to_str().unwrap(), "HEAD")
+            .expect("empty HEAD..HEAD range should succeed");
+        assert_eq!(empty.total_count, 0);
+        assert!(empty.commits.is_empty());
+        assert!(!empty.exceeds_limit);
+        assert_eq!(empty.merge_commit_oid, None);
+
+        let invalid = GitWriter::list_rebase_range(dir.path().to_str().unwrap(), "no-such-ref");
+        assert!(invalid.is_err(), "unknown onto ref must return an error");
+        let _ = base;
+    }
+
+    #[test]
+    fn list_rebase_range_reports_merge_commit_oid() {
+        let (dir, base, _commits) = feature_ahead_of_main(2);
+        crate::test_support::git_in(dir.path(), &["checkout", "-q", "-b", "side", &base]);
+        write_commit(&dir, "side.txt", "s\n", "side work");
+        crate::test_support::git_in(dir.path(), &["checkout", "-q", "feature"]);
+        crate::test_support::git_in(
+            dir.path(),
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "merge",
+                "-q",
+                "--no-ff",
+                "-m",
+                "merge side",
+                "side",
+            ],
+        );
+        let merge_oid = head_oid(&dir);
+
+        let range = GitWriter::list_rebase_range(dir.path().to_str().unwrap(), &base)
+            .expect("list_rebase_range should inspect ranges with merges");
+        assert_eq!(range.merge_commit_oid.as_deref(), Some(merge_oid.as_str()));
+        assert!(!range.exceeds_limit);
+    }
+
+    #[test]
+    fn list_rebase_range_reports_exceeds_limit_past_max_replay_commits() {
+        let (dir, _base, _commits) = feature_ahead_of_main(MAX_REPLAY_COMMITS + 2);
+
+        let range = GitWriter::list_rebase_range(dir.path().to_str().unwrap(), "main")
+            .expect("list_rebase_range should report oversized ranges cleanly");
+        assert!(range.exceeds_limit);
+        assert_eq!(range.total_count, MAX_REPLAY_COMMITS + 2);
+        assert_eq!(range.max_replay_commits, MAX_REPLAY_COMMITS);
+        assert_eq!(range.commits.len(), MAX_REPLAY_COMMITS);
     }
 
     #[test]

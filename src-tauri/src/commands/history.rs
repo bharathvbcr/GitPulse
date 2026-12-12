@@ -3,6 +3,16 @@
 use super::*;
 use crate::ipc_error::CommandError;
 
+/// Inspects the `onto_commit..HEAD` range for the interactive rebase modal.
+/// Read-only and ungated.
+#[tauri::command(async)]
+pub async fn cmd_rebase_range(
+    repo_path: String,
+    onto_commit: String,
+) -> Result<RebaseRange, IpcError> {
+    off_thread(move || GitWriter::list_rebase_range(&repo_path, &onto_commit)).await
+}
+
 #[tauri::command(async)]
 pub async fn cmd_rebase_interactive(
     repo_path: String,
