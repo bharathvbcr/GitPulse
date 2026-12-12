@@ -17,6 +17,8 @@
  * the user cannot reach — the classic failure of naive window-state restore.
  */
 
+import { parsePopoutQuery } from "../windowing/popout";
+
 const STORAGE_KEY = "gitpulse_window_state";
 
 /** Physical pixels, as Tauri reports and accepts them. */
@@ -216,10 +218,18 @@ export async function installWindowStatePersistence(
   debounceMs = 400,
 ): Promise<() => void> {
   if (!isTauriHost || !storage) return () => {};
+  // Detached popout windows have their geometry managed natively by Rust's
+  // window_layout store and must never read or overwrite the main window's rect.
+  if (typeof window !== "undefined" && parsePopoutQuery(window.location?.search ?? "") !== null) {
+    return () => {};
+  }
 
   try {
     const { getCurrentWindow, availableMonitors } = await import("@tauri-apps/api/window");
     const win = getCurrentWindow();
+    if (typeof win.label === "string" && win.label !== "main") {
+      return () => {};
+    }
 
     const monitors = (await availableMonitors()).map((monitor) => ({
       x: monitor.position.x,

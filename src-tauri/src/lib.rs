@@ -125,7 +125,8 @@ use desktop::shell::{cmd_open_worktree_path, cmd_reveal_worktree_path};
 use desktop::{
     cmd_exit_app, cmd_exit_request_answer, cmd_idle_memory_status, cmd_main_hibernate,
     cmd_main_ready, cmd_resolve_git_root, cmd_set_exit_guard_ready, cmd_set_recent_menu,
-    cmd_take_pending_open, cmd_webview_idle_hint,
+    cmd_take_pending_open, cmd_webview_idle_hint, cmd_window_layout_clear,
+    cmd_window_layout_list, cmd_window_layout_open,
 };
 #[cfg(feature = "gui")]
 use logging::crash::{
@@ -642,6 +643,9 @@ pub fn run() {
                             .set_activation_policy(tauri::ActivationPolicy::Accessory);
                     }
                 }
+                if !is_background {
+                    desktop::window_layout::restore_persisted_windows(app.handle());
+                }
             }
             // The cold-start half of the same request the single-instance hook
             // answers for a warm one. macOS delivers it as `RunEvent::Opened`
@@ -960,6 +964,9 @@ pub fn run() {
             cmd_webview_idle_hint,
             cmd_main_hibernate,
             cmd_main_ready,
+            cmd_window_layout_open,
+            cmd_window_layout_list,
+            cmd_window_layout_clear,
             cmd_idle_memory_status,
             cmd_idle_memory_settings,
             cmd_idle_memory_settings_save,

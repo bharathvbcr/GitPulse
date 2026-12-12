@@ -171,4 +171,22 @@ describe("installWindowStatePersistence", () => {
     expect(() => dispose()).not.toThrow();
     expect(win.setSize).not.toHaveBeenCalled();
   });
+
+  it("does not read or write gitpulse_window_state for detached popout windows", async () => {
+    const storage = memoryStorage({ [KEY]: SAVED });
+    (win as Record<string, unknown>).label = "waylode-popout-diff-1";
+    try {
+      const dispose = await installWindowStatePersistence(true, storage, 10);
+      expect(availableMonitors).not.toHaveBeenCalled();
+      expect(win.setSize).not.toHaveBeenCalled();
+      expect(win.setPosition).not.toHaveBeenCalled();
+      expect(win.onResized).not.toHaveBeenCalled();
+      expect(win.onMoved).not.toHaveBeenCalled();
+      dispose();
+      await vi.advanceTimersByTimeAsync(20);
+      expect(storage.data.get(KEY)).toBe(SAVED);
+    } finally {
+      delete (win as Record<string, unknown>).label;
+    }
+  });
 });

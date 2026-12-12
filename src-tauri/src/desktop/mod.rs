@@ -25,12 +25,16 @@ mod tray;
 #[cfg(target_os = "macos")]
 pub mod webcrash;
 pub mod webview_perf;
+pub mod window_layout;
 
 pub use hibernate::{
     cmd_idle_memory_status, cmd_main_hibernate, cmd_main_ready, cmd_webview_idle_hint,
 };
 pub use state::MenuState;
 pub use tray::build_tray_menu;
+pub use window_layout::{
+    cmd_window_layout_clear, cmd_window_layout_list, cmd_window_layout_open,
+};
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -61,6 +65,7 @@ pub struct DesktopState {
     popover: popover::Presence,
     pub hibernation: hibernate::HibernationState,
     pub peer_wakes: peer_wake::PeerWakeQueue,
+    pub window_layout: window_layout::WindowLayoutState,
 }
 
 #[derive(Clone, Serialize)]
@@ -192,6 +197,7 @@ pub fn handle_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) 
             }
         }
     }
+    window_layout::handle_window_event(window, event);
     if let WindowEvent::CloseRequested { api, .. } = event {
         if request_window_close(window) {
             api.prevent_close();
@@ -425,6 +431,9 @@ pub fn handle_run_event<R: Runtime>(app: &AppHandle<R>, event: &RunEvent) {
             if route_exit_requested(app, *code) != exit::Begin::Proceed {
                 api.prevent_exit();
             } else {
+                if let Some(desktop) = app.try_state::<DesktopState>() {
+                    desktop.window_layout.begin_app_shutdown(app);
+                }
                 if let Some(workbench) = app.try_state::<crate::workbench::WorkbenchState>() {
                     workbench.shutdown();
                 }
@@ -432,6 +441,9 @@ pub fn handle_run_event<R: Runtime>(app: &AppHandle<R>, event: &RunEvent) {
             }
         }
         RunEvent::Exit => {
+            if let Some(desktop) = app.try_state::<DesktopState>() {
+                desktop.window_layout.begin_app_shutdown(app);
+            }
             // First: a launch from here on must wait for this process to be
             // gone and take over, not hand its request to one that is leaving.
             #[cfg(target_os = "macos")]
@@ -1443,6 +1455,7 @@ pub(crate) fn kept_off_screen() -> bool {
 pub fn reveal_main<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     if let Some(desktop) = app.try_state::<DesktopState>() {
         desktop.hibernation.cancel_hibernating();
+        desktop.window_layout.clear_hibernating_teardown();
         if desktop.hibernation.lifecycle() == hibernate::MainWindowLifecycle::Hibernated
             && app.get_webview_window("main").is_some()
         {
@@ -1468,6 +1481,9 @@ pub fn reveal_main<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
         }
     }
     crate::sysload::sampler::set_app_hibernated(false);
+    if built_from_absent {
+        window_layout::restore_persisted_windows(app);
+    }
     if kept_off_screen() {
         crate::workbench::external_changes::note_main_window_on_screen(true);
         return Ok(());

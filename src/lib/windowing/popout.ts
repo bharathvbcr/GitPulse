@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 import { isTauri } from "../platform";
 
 export type PopoutKind = "diff" | "terminal";
@@ -5,6 +6,21 @@ export type PopoutKind = "diff" | "terminal";
 export interface PopoutTarget {
   kind: PopoutKind;
   repoPath: string | null;
+}
+
+export interface DetachedWindowGeometry {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  maximized: boolean;
+}
+
+export interface DetachedWindowEntry {
+  id: string;
+  kind: PopoutKind;
+  repoPath?: string | null;
+  geometry?: DetachedWindowGeometry | null;
 }
 
 export interface PopoutOpenResult {
@@ -60,13 +76,23 @@ export interface PopoutWindowDeps {
   baseHref?: string;
 }
 
+export async function listDetachedWindows(tauriHost = isTauri()): Promise<DetachedWindowEntry[]> {
+  if (!tauriHost) return [];
+  return invoke<DetachedWindowEntry[]>("cmd_window_layout_list");
+}
+
+export async function clearDetachedWindows(tauriHost = isTauri()): Promise<void> {
+  if (!tauriHost) return;
+  await invoke<void>("cmd_window_layout_clear");
+}
+
 export async function openPopoutWindow(
   kind: PopoutKind,
   repoPath: string | null,
   deps: PopoutWindowDeps = {},
 ): Promise<PopoutOpenResult> {
   popoutCounter += 1;
-  const label = `waylode-popout-${kind}-${popoutCounter}`;
+  const fallbackLabel = `waylode-popout-${kind}-${popoutCounter}`;
   const url = buildPopoutUrl(kind, repoPath, deps.baseHref);
   const title = popoutWindowTitle(kind, repoPath);
   const inTauri = deps.tauri ?? isTauri();
@@ -74,31 +100,24 @@ export async function openPopoutWindow(
   if (inTauri) {
     try {
       if (deps.createWebviewWindow) {
-        await deps.createWebviewWindow(label, {
+        await deps.createWebviewWindow(fallbackLabel, {
           url,
           title,
           width: kind === "diff" ? 1180 : 960,
           height: kind === "diff" ? 820 : 620,
         });
-      } else {
-        const { WebviewWindow } = await import("@tauri-apps/api/webviewWindow");
-        const win = new WebviewWindow(label, {
-          url,
-          title,
-          width: kind === "diff" ? 1180 : 960,
-          height: kind === "diff" ? 820 : 620,
-        });
-        await new Promise<void>((resolve, reject) => {
-          void win.once("tauri://created", () => resolve());
-          void win.once("tauri://error", (err) => reject(err));
-        });
+        return { opened: true, mode: "tauri", label: fallbackLabel, url };
       }
-      return { opened: true, mode: "tauri", label, url };
+      const entry = await invoke<DetachedWindowEntry>("cmd_window_layout_open", {
+        kind,
+        repoPath: repoPath && repoPath.trim() ? repoPath.trim() : null,
+      });
+      return { opened: true, mode: "tauri", label: entry.id, url };
     } catch (err) {
       return {
         opened: false,
         mode: "tauri",
-        label,
+        label: fallbackLabel,
         url,
         reason: err instanceof Error ? err.message : String(err),
       };
@@ -113,14 +132,14 @@ export async function openPopoutWindow(
 
   if (openBrowser) {
     try {
-      const opened = openBrowser(url, label);
+      const opened = openBrowser(url, fallbackLabel);
       if (opened !== null) {
-        return { opened: true, mode: "browser", label, url };
+        return { opened: true, mode: "browser", label: fallbackLabel, url };
       }
       return {
         opened: false,
         mode: "browser",
-        label,
+        label: fallbackLabel,
         url,
         reason: "Browser blocked the popout window.",
       };
@@ -128,7 +147,7 @@ export async function openPopoutWindow(
       return {
         opened: false,
         mode: "browser",
-        label,
+        label: fallbackLabel,
         url,
         reason: err instanceof Error ? err.message : String(err),
       };
@@ -138,7 +157,7 @@ export async function openPopoutWindow(
   return {
     opened: false,
     mode: "unavailable",
-    label,
+    label: fallbackLabel,
     url,
     reason: "Windowing is unavailable in this environment.",
   };

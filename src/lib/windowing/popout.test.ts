@@ -1,71 +1,115 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const tauriWindow = vi.hoisted(() => ({
-  created: [] as Array<{ label: string; options: Record<string, unknown> }>,
-  outcome: { kind: "created" } as { kind: "created" } | { kind: "error"; error: unknown },
+const ipcMock = vi.hoisted(() => ({
+  invoke: vi.fn(),
 }));
 
-vi.mock("@tauri-apps/api/webviewWindow", () => ({
-  WebviewWindow: class {
-    private readonly handlers = new Map<string, (payload?: unknown) => void>();
-    constructor(label: string, options: Record<string, unknown>) {
-      tauriWindow.created.push({ label, options });
-      // The real window reports its outcome after the listeners are attached.
-      queueMicrotask(() => {
-        const outcome = tauriWindow.outcome;
-        if (outcome.kind === "created") this.handlers.get("tauri://created")?.();
-        else this.handlers.get("tauri://error")?.(outcome.error);
-      });
-    }
-    once(event: string, handler: (payload?: unknown) => void): Promise<() => void> {
-      this.handlers.set(event, handler);
-      return Promise.resolve(() => {});
-    }
-  },
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: (...args: unknown[]) => ipcMock.invoke(...args),
 }));
 
-import { buildPopoutUrl, openPopoutWindow, parsePopoutQuery, popoutWindowTitle } from "./popout";
+import {
+  buildPopoutUrl,
+  clearDetachedWindows,
+  listDetachedWindows,
+  openPopoutWindow,
+  parsePopoutQuery,
+  popoutWindowTitle,
+} from "./popout";
 
-describe("popout window through Tauri's own WebviewWindow", () => {
+describe("popout windows through Rust window_layout commands", () => {
   beforeEach(() => {
-    tauriWindow.created.length = 0;
-    tauriWindow.outcome = { kind: "created" };
+    ipcMock.invoke.mockReset();
   });
 
-  it("opens a sized, titled window at the popout URL once Tauri reports it created", async () => {
-    const result = await openPopoutWindow("diff", "/work/app", { tauri: true, baseHref: "http://localhost:1420/" });
+  it("opens detached diff and terminal windows via cmd_window_layout_open and returns the Rust-assigned label", async () => {
+    ipcMock.invoke
+      .mockResolvedValueOnce({
+        id: "waylode-popout-diff-1",
+        kind: "diff",
+        repoPath: "/work/app",
+      })
+      .mockResolvedValueOnce({
+        id: "waylode-popout-terminal-2",
+        kind: "terminal",
+        repoPath: null,
+      });
+
+    const result = await openPopoutWindow("diff", "/work/app", {
+      tauri: true,
+      baseHref: "http://localhost:1420/",
+    });
     expect(result.opened).toBe(true);
     expect(result.mode).toBe("tauri");
+    expect(result.label).toBe("waylode-popout-diff-1");
     expect(result.url).toBe("http://localhost:1420/?popout=diff&repo=%2Fwork%2Fapp");
-    expect(tauriWindow.created).toEqual([
-      {
-        label: result.label,
-        options: { url: result.url, title: "Waylode Diff — app", width: 1180, height: 820 },
-      },
-    ]);
-    expect(parsePopoutQuery(new URL(result.url).search)).toEqual({ kind: "diff", repoPath: "/work/app" });
+    expect(ipcMock.invoke).toHaveBeenNthCalledWith(1, "cmd_window_layout_open", {
+      kind: "diff",
+      repoPath: "/work/app",
+    });
+    expect(parsePopoutQuery(new URL(result.url).search)).toEqual({
+      kind: "diff",
+      repoPath: "/work/app",
+    });
 
-    const terminal = await openPopoutWindow("terminal", null, { tauri: true, baseHref: "http://localhost:1420/" });
+    const terminal = await openPopoutWindow("terminal", null, {
+      tauri: true,
+      baseHref: "http://localhost:1420/",
+    });
     expect(terminal.opened).toBe(true);
+    expect(terminal.label).toBe("waylode-popout-terminal-2");
     expect(terminal.label).not.toBe(result.label);
-    expect(tauriWindow.created[1].options).toMatchObject({ title: "Waylode Terminal", width: 960, height: 620 });
+    expect(ipcMock.invoke).toHaveBeenNthCalledWith(2, "cmd_window_layout_open", {
+      kind: "terminal",
+      repoPath: null,
+    });
   });
 
-  it("reports the window as not opened, with Tauri's reason, when creation fails", async () => {
-    tauriWindow.outcome = { kind: "error", error: new Error("a window with that label already exists") };
-    const failed = await openPopoutWindow("terminal", "/work/app", { tauri: true, baseHref: "http://localhost/" });
+  it("reports the window as not opened, with Rust's reason, when creation fails", async () => {
+    ipcMock.invoke.mockRejectedValueOnce(new Error("Maximum number of detached windows (12) reached"));
+    const failed = await openPopoutWindow("terminal", "/work/app", {
+      tauri: true,
+      baseHref: "http://localhost/",
+    });
     expect(failed).toMatchObject({
       opened: false,
       mode: "tauri",
-      reason: "a window with that label already exists",
+      reason: "Maximum number of detached windows (12) reached",
     });
-    tauriWindow.outcome = { kind: "error", error: "denied by capability" };
-    const refused = await openPopoutWindow("diff", null, { tauri: true, baseHref: "http://localhost/" });
-    expect(refused).toMatchObject({ opened: false, mode: "tauri", reason: "denied by capability" });
+
+    ipcMock.invoke.mockRejectedValueOnce("denied by capability");
+    const refused = await openPopoutWindow("diff", null, {
+      tauri: true,
+      baseHref: "http://localhost/",
+    });
+    expect(refused).toMatchObject({
+      opened: false,
+      mode: "tauri",
+      reason: "denied by capability",
+    });
+  });
+
+  it("lists and clears detached windows through Rust commands", async () => {
+    const entries = [
+      { id: "waylode-popout-diff-1", kind: "diff", repoPath: "/work/app" },
+    ];
+    ipcMock.invoke.mockResolvedValueOnce(entries).mockResolvedValueOnce(undefined);
+
+    expect(await listDetachedWindows(true)).toEqual(entries);
+    expect(ipcMock.invoke).toHaveBeenNthCalledWith(1, "cmd_window_layout_list");
+
+    await clearDetachedWindows(true);
+    expect(ipcMock.invoke).toHaveBeenNthCalledWith(2, "cmd_window_layout_clear");
+
+    expect(await listDetachedWindows(false)).toEqual([]);
+    await clearDetachedWindows(false);
+    expect(ipcMock.invoke).toHaveBeenCalledTimes(2);
   });
 
   it("names and addresses popouts consistently", () => {
     expect(popoutWindowTitle("diff", "C:\\work\\app\\")).toBe("Waylode Diff — app");
-    expect(buildPopoutUrl("terminal", "  ", "http://localhost/?repo=old")).toBe("http://localhost/?popout=terminal");
+    expect(buildPopoutUrl("terminal", "  ", "http://localhost/?repo=old")).toBe(
+      "http://localhost/?popout=terminal",
+    );
   });
 });

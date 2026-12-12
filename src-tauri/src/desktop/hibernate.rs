@@ -150,10 +150,16 @@ pub struct WindowGeometry {
 
 impl WindowGeometry {
     /// Returns true if the geometry represents a non-degenerate window size and
-    /// plausible desktop coordinates.
+    /// plausible desktop coordinates for the main window.
     pub const fn is_valid(self) -> bool {
-        self.width >= MIN_WINDOW_WIDTH
-            && self.height >= MIN_WINDOW_HEIGHT
+        self.is_valid_for_min(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
+    }
+
+    /// Returns true if the geometry represents a non-degenerate window size
+    /// meeting at least `min_width x min_height` and plausible coordinates.
+    pub const fn is_valid_for_min(self, min_width: u32, min_height: u32) -> bool {
+        self.width >= min_width
+            && self.height >= min_height
             && self.width <= 16_384
             && self.height <= 16_384
             && self.x.abs() <= 32_768
@@ -771,6 +777,88 @@ pub fn build_main_window<R: Runtime>(
     build_main_window_with_visibility(app, wake_from_hibernation, true)
 }
 
+/// Clamps a saved physical `WindowGeometry` against live monitors, enforcing
+/// minimum bounds and centering onto the first available monitor when the saved
+/// monitor is no longer connected.
+pub(crate) fn clamp_geometry_to_monitors(
+    geom: WindowGeometry,
+    min_width: u32,
+    min_height: u32,
+    monitors: &[(i32, i32, u32, u32)],
+) -> Option<WindowGeometry> {
+    if monitors.is_empty()
+        || geom.width == 0
+        || geom.height == 0
+        || geom.width > 16_384
+        || geom.height > 16_384
+        || geom.x.abs() > 32_768
+        || geom.y.abs() > 32_768
+    {
+        return None;
+    }
+
+    let sized = WindowGeometry {
+        width: geom.width.max(min_width),
+        height: geom.height.max(min_height),
+        ..geom
+    };
+
+    if monitors
+        .iter()
+        .any(|&(mx, my, mw, mh)| sized.overlaps_monitor(mx, my, mw, mh))
+    {
+        return Some(sized);
+    }
+
+    let (home_x, home_y, home_w, home_h) = monitors[0];
+    let fit_w = sized.width.min(home_w).max(1);
+    let fit_h = sized.height.min(home_h).max(1);
+    let offset_x = i32::try_from(home_w.saturating_sub(fit_w) / 2).unwrap_or(0);
+    let offset_y = i32::try_from(home_h.saturating_sub(fit_h) / 2).unwrap_or(0);
+    Some(WindowGeometry {
+        x: home_x.saturating_add(offset_x),
+        y: home_y.saturating_add(offset_y),
+        width: fit_w,
+        height: fit_h,
+        maximized: geom.maximized,
+    })
+}
+
+pub(crate) fn apply_clamped_geometry<R: Runtime>(
+    app: &AppHandle<R>,
+    window: &WebviewWindow<R>,
+    geom: WindowGeometry,
+    min_width: u32,
+    min_height: u32,
+) {
+    let Ok(monitors) = app.available_monitors() else {
+        return;
+    };
+    let monitor_rects: Vec<(i32, i32, u32, u32)> = monitors
+        .iter()
+        .map(|monitor| {
+            let pos = monitor.position();
+            let size = monitor.size();
+            (pos.x, pos.y, size.width, size.height)
+        })
+        .collect();
+    let Some(clamped) = clamp_geometry_to_monitors(geom, min_width, min_height, &monitor_rects)
+    else {
+        return;
+    };
+    if let Err(err) = window.set_size(tauri::PhysicalSize::new(clamped.width, clamped.height)) {
+        log::debug!(target: "desktop", "Could not restore window size: {err}");
+    }
+    if let Err(err) = window.set_position(tauri::PhysicalPosition::new(clamped.x, clamped.y)) {
+        log::debug!(target: "desktop", "Could not restore window position: {err}");
+    }
+    if clamped.maximized {
+        if let Err(err) = window.maximize() {
+            log::debug!(target: "desktop", "Could not restore maximized state: {err}");
+        }
+    }
+}
+
 fn apply_saved_geometry<R: Runtime>(
     app: &AppHandle<R>,
     window: &WebviewWindow<R>,
@@ -779,28 +867,7 @@ fn apply_saved_geometry<R: Runtime>(
     if !geom.is_valid() {
         return;
     }
-    let Ok(monitors) = app.available_monitors() else {
-        return;
-    };
-    let visible_on_monitor = monitors.iter().any(|monitor| {
-        let pos = monitor.position();
-        let size = monitor.size();
-        geom.overlaps_monitor(pos.x, pos.y, size.width, size.height)
-    });
-    if !visible_on_monitor {
-        return;
-    }
-    if let Err(err) = window.set_size(tauri::PhysicalSize::new(geom.width, geom.height)) {
-        log::debug!(target: "desktop", "Could not restore hibernated window size: {err}");
-    }
-    if let Err(err) = window.set_position(tauri::PhysicalPosition::new(geom.x, geom.y)) {
-        log::debug!(target: "desktop", "Could not restore hibernated window position: {err}");
-    }
-    if geom.maximized {
-        if let Err(err) = window.maximize() {
-            log::debug!(target: "desktop", "Could not restore hibernated maximized state: {err}");
-        }
-    }
+    apply_clamped_geometry(app, window, geom, MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT);
 }
 
 fn capture_geometry<R: Runtime>(window: &WebviewWindow<R>) -> Option<WindowGeometry> {
@@ -847,6 +914,7 @@ pub fn prepare_hibernate_main<R: Runtime>(
     if let Some(geom) = capture_geometry(&main) {
         desktop.hibernation.set_geometry(geom);
     }
+    desktop.window_layout.capture_open_windows(app);
     desktop.hibernation.set_snapshot(snapshot);
     let episode = desktop.hibernation.begin_hibernating();
     Ok(Some(episode))
@@ -903,7 +971,16 @@ pub fn finalize_hibernate_destroy<R: Runtime>(
     desktop.hibernation.set_main_ready(false);
     super::exit::disarm(app, "the main window is hibernating");
 
+    let closed_detached = desktop.window_layout.teardown_for_hibernation(app);
+    if closed_detached > 0 {
+        log::info!(
+            target: "desktop",
+            "main window hibernating; {closed_detached} detached window(s) parked for wake restore"
+        );
+    }
+
     if let Err(err) = main.destroy() {
+        desktop.window_layout.clear_hibernating_teardown();
         desktop
             .hibernation
             .set_lifecycle(MainWindowLifecycle::Hidden);
