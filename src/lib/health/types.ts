@@ -164,6 +164,9 @@ export interface DependabotReport {
   slug: string;
   alerts: DependabotAlertInfo[];
   truncated: boolean;
+  total_count?: number | null;
+  has_more?: boolean;
+  next_cursor?: string | null;
   /**
    * Severity tiers whose alerts are missing because that tier's request failed
    * or the fetch deadline cut it off. Non-empty means `alerts` is a lower
@@ -174,6 +177,15 @@ export interface DependabotReport {
   error?: string | null;
   /** Present only when `available` is false; omitted on success (serde skip). */
   unavailable_reason?: GithubUnavailableReason;
+}
+
+/** One cursor-paginated page of Dependabot alerts (`cmd_github_dependabot_alerts_page`). */
+export interface DependabotAlertsPage {
+  items: DependabotAlertInfo[];
+  total_count?: number | null;
+  has_more: boolean;
+  next_cursor?: string | null;
+  warning?: string | null;
 }
 
 /** One open GitHub code scanning alert. Mirrors `CodeScanningAlertInfo`. */
@@ -208,11 +220,23 @@ export interface CodeScanningReport {
   slug: string;
   alerts: CodeScanningAlertInfo[];
   truncated: boolean;
+  total_count?: number | null;
+  has_more?: boolean;
+  next_cursor?: string | null;
   /** Same contract as {@link DependabotReport.partial_tiers}. */
   partial_tiers?: string[];
   error?: string | null;
   /** Present only when `available` is false; omitted on success (serde skip). */
   unavailable_reason?: GithubUnavailableReason;
+}
+
+/** One cursor-paginated page of code scanning alerts (`cmd_github_code_scanning_alerts_page`). */
+export interface CodeScanningAlertsPage {
+  items: CodeScanningAlertInfo[];
+  total_count?: number | null;
+  has_more: boolean;
+  next_cursor?: string | null;
+  warning?: string | null;
 }
 
 function stringArray(value: unknown, label: string): string[] {
@@ -251,6 +275,9 @@ function parseGithubSecurityEnvelope<TAlert>(
   slug: string;
   alerts: TAlert[];
   truncated: boolean;
+  total_count?: number | null;
+  has_more?: boolean;
+  next_cursor?: string | null;
   partial_tiers: string[];
   error?: string | null;
   unavailable_reason?: GithubUnavailableReason;
@@ -275,6 +302,19 @@ function parseGithubSecurityEnvelope<TAlert>(
   if (error !== undefined && error !== null && typeof error !== "string") {
     throw new Error(`${kind} returned a corrupt error`);
   }
+  const totalCount =
+    typeof value.total_count === "number" && Number.isFinite(value.total_count)
+      ? value.total_count
+      : value.total_count === null
+        ? null
+        : undefined;
+  const hasMore = typeof value.has_more === "boolean" ? value.has_more : undefined;
+  const nextCursor =
+    typeof value.next_cursor === "string"
+      ? value.next_cursor
+      : value.next_cursor === null
+        ? null
+        : undefined;
   return {
     available: value.available,
     cli_present: value.cli_present === true,
@@ -282,6 +322,9 @@ function parseGithubSecurityEnvelope<TAlert>(
     slug: typeof value.slug === "string" ? value.slug : "",
     alerts: Array.isArray(value.alerts) ? (value.alerts as TAlert[]) : [],
     truncated: value.truncated === true,
+    total_count: totalCount,
+    has_more: hasMore,
+    next_cursor: nextCursor,
     partial_tiers: stringArray(value.partial_tiers, `${kind} partial_tiers`),
     error: typeof error === "string" ? error : error === null ? null : undefined,
     unavailable_reason: parseUnavailableReason(value.unavailable_reason),

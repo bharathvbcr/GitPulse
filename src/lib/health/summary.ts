@@ -252,17 +252,24 @@ function githubFacet(
     return { id, label, value: "0 open", tone: "clear" };
   }
   const tone = worstTone(report.alerts.map((alert) => severityTone(alert.severity)));
+  const exactTotal = typeof report.total_count === "number" ? report.total_count : null;
+  const value =
+    exactTotal !== null
+      ? `${exactTotal} open`
+      : `${report.alerts.length}${report.truncated ? "+" : ""} open`;
   return {
     id,
     label,
-    value: `${report.alerts.length}${report.truncated ? "+" : ""} open`,
+    value,
     tone,
     caveat:
       missing.length > 0
         ? `The ${missing.join(", ")} severity of ${label.toLowerCase()} alerts couldn't be read; ${report.alerts.length} are shown and more may be open.`
-        : report.truncated
-          ? `Only the first ${report.alerts.length} ${label.toLowerCase()} alerts were returned; more remain.`
-          : `${report.alerts.length} open ${label.toLowerCase()} alerts.`,
+        : report.truncated && exactTotal !== null
+          ? `Showing ${report.alerts.length} of ${exactTotal} open ${label.toLowerCase()} alerts.`
+          : report.truncated
+            ? `Only the first ${report.alerts.length} ${label.toLowerCase()} alerts were returned; more remain.`
+            : `${exactTotal ?? report.alerts.length} open ${label.toLowerCase()} alerts.`,
   };
 }
 

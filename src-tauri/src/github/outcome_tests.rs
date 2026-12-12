@@ -347,6 +347,9 @@ fn went_red_reports_only_failures_and_nothing_for_an_unchecked_report() {
         repo: "went-red-fixture".into(),
         runs,
         truncated: false,
+        total_count: None,
+        has_more: false,
+        next_cursor: None,
         error: None,
         went_red: Vec::new(),
     };
@@ -379,6 +382,9 @@ fn repo_report(repo: &str, runs: Vec<WorkflowRunInfo>) -> GitHubRunsReport {
         repo: repo.into(),
         runs,
         truncated: false,
+        total_count: None,
+        has_more: false,
+        next_cursor: None,
         error: None,
         went_red: Vec::new(),
     }
