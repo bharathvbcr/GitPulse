@@ -108,3 +108,42 @@ describe("a watch refused for want of trust", () => {
     expect(state.reason).not.toBe(WATCH_NOT_TRUSTED);
   });
 });
+
+describe("in-flight watch deduplication", () => {
+  it("shares an in-flight background watch when foreground activation targets the same tab", async () => {
+    let releaseWatch!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseWatch = resolve;
+    });
+    const watchCalls: Record<string, unknown>[] = [];
+    const sessions: Record<string, RepoSession> = {
+      a: { id: "a", path: "/r/a", generation: 1 } as RepoSession,
+    };
+    const coordinator = createWatchCoordinator({
+      invoke: vi.fn(async (command: string, args?: Record<string, unknown>) => {
+        if (command === "cmd_watch_repo") {
+          watchCalls.push(args ?? {});
+          await gate;
+        }
+        return undefined;
+      }),
+      options: { caseInsensitive: false },
+      sessionBook: createSessionBook((a, b) => a === b),
+      sessionById: (id: string) => sessions[id],
+      activeSession: () => sessions.a,
+      findSessionByPath: () => sessions.a,
+      applyToSession: () => true,
+      refresh: async () => {},
+      holdsPath: () => false,
+      isHidden: () => false,
+    } as unknown as WatchCoordinatorDeps);
+
+    const bgWatch = coordinator.acquireWatch("a", "/r/a", false);
+    const fgWatch = coordinator.acquireWatch("a", "/r/a", true);
+    releaseWatch();
+    await Promise.all([bgWatch, fgWatch]);
+
+    expect(watchCalls).toHaveLength(1);
+    expect(coordinator.hasWatch("a")).toBe(true);
+  });
+});

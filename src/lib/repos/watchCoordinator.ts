@@ -51,6 +51,10 @@ export function createWatchCoordinator(deps: WatchCoordinatorDeps) {
 
   const watchPool = createWatchPool();
   const watchOps = new Map<string, Promise<void>>();
+  const inflightWatch = new Map<
+    string,
+    { path: string; scope: "narrow" | "whole"; promise: Promise<void> }
+  >();
   const watcherRefreshTimers = new Map<string, Debounced<[]>>();
   const pendingFacets = new Map<string, HydrationFacet>();
   const droppedWhileHeld = new Set<string>();
@@ -77,15 +81,16 @@ export function createWatchCoordinator(deps: WatchCoordinatorDeps) {
    */
   async function reassertWatches(): Promise<void> {
     await Promise.all(
-      watchPool.keys().map((id) =>
-        serialWatch(id, async () => {
+      watchPool.keys().map((id) => {
+        inflightWatch.delete(id);
+        return serialWatch(id, async () => {
           if (!watchPool.has(id)) return;
           const path = deps.sessionById(id)?.path;
           if (!path) return;
           const state = await watch(path);
           if (watchPool.has(id)) setWatch(id, state);
-        }),
-      ),
+        });
+      }),
     );
   }
 
@@ -146,6 +151,7 @@ export function createWatchCoordinator(deps: WatchCoordinatorDeps) {
   async function parkWatch(id: string): Promise<void> {
     const path = deps.sessionById(id)?.path;
     if (!path || watchPool.has(id)) return;
+    inflightWatch.delete(id);
     setWatch(id, WATCH_PARKED);
     watcherRefreshPolicy.forget(path);
     await serialWatch(id, async () => {
@@ -159,13 +165,26 @@ export function createWatchCoordinator(deps: WatchCoordinatorDeps) {
       setWatch(id, WATCH_PARKED);
       return;
     }
+    const scope: "narrow" | "whole" = deps.watchScope?.() === "whole" ? "whole" : "narrow";
+    const existing = inflightWatch.get(id);
+    if (existing && existing.scope === scope && sameRepo(existing.path, path, options)) {
+      if (evicted) void parkWatch(evicted);
+      await existing.promise;
+      return;
+    }
     const admission = serialWatch(id, async () => {
       if (!watchPool.has(id)) return;
       const state = await watch(path);
       if (watchPool.has(id)) setWatch(id, state);
     });
+    const entry = { path, scope, promise: admission };
+    inflightWatch.set(id, entry);
     if (evicted) void parkWatch(evicted);
-    await admission;
+    try {
+      await admission;
+    } finally {
+      if (inflightWatch.get(id) === entry) inflightWatch.delete(id);
+    }
   }
 
   async function unwatchNative(path: string): Promise<void> {
@@ -179,6 +198,7 @@ export function createWatchCoordinator(deps: WatchCoordinatorDeps) {
   async function unwatch(path: string): Promise<void> {
     watcherRefreshPolicy.forget(path);
     const id = identityKey(path, options);
+    inflightWatch.delete(id);
     watchPool.release(id);
     await serialWatch(id, () => unwatchNative(path));
   }

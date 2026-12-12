@@ -18,6 +18,7 @@
  */
 
 import { get, type Readable } from "svelte/store";
+import { scheduleWhenIdle } from "../async/idle";
 import { hostPressure, type PressureInput } from "../stores/hostLoadStore";
 import { identityKey, type PathIdentityOptions } from "./paths";
 import type { RepoSession } from "./storeTypes";
@@ -47,6 +48,8 @@ export interface WarmStepGuard {
   isCancelled(): boolean;
   /** True when host pressure is currently `"warn"` or `"critical"`. */
   isPausedByPressure(): boolean;
+  /** True while an interactive `activateTab` call is in progress on any tab. */
+  isPreempted(): boolean;
 }
 
 export type IdleScheduler = (run: () => void, delayMs: number) => () => void;
@@ -57,29 +60,7 @@ export function isPressurePaused(pressure: PressureInput): boolean {
 
 /** Runs `run` after `delayMs` and an idle callback (when available); returns a cancel fn. */
 export function defaultScheduleIdle(run: () => void, delayMs: number): () => void {
-  let idleHandle: number | null = null;
-  let cancelled = false;
-  const timer = setTimeout(() => {
-    if (cancelled) return;
-    if (typeof requestIdleCallback === "function") {
-      idleHandle = requestIdleCallback(
-        () => {
-          idleHandle = null;
-          if (!cancelled) run();
-        },
-        { timeout: WARM_IDLE_TIMEOUT_MS },
-      );
-    } else {
-      run();
-    }
-  }, delayMs);
-  return () => {
-    cancelled = true;
-    clearTimeout(timer);
-    if (idleHandle !== null && typeof cancelIdleCallback === "function") {
-      cancelIdleCallback(idleHandle);
-    }
-  };
+  return scheduleWhenIdle(run, delayMs, WARM_IDLE_TIMEOUT_MS);
 }
 
 export interface SelectWarmingQueueInput {
@@ -166,6 +147,8 @@ export interface BackgroundWarmingController {
   preempt(tabId: string): () => void;
   /** Removes a closed or already-opened tab from the queue and cancels it if in flight. */
   remove(tabId: string): void;
+  /** Updates a queued or in-flight tab id when a restored alias resolves to a canonical id. */
+  rekey(oldId: string, newId: string): void;
   /** Cancels all pending and in-flight warming work and unsubscribes from host pressure. */
   cancel(): void;
   /** Remaining queued tab ids (for tests and diagnostics). */
@@ -240,6 +223,7 @@ export function createBackgroundWarmingController(
     const guard: WarmStepGuard = {
       isCancelled: () => epoch !== runEpoch || inFlightCancelled,
       isPausedByPressure: () => isPressurePaused(currentPressure),
+      isPreempted: () => activatingCount > 0,
     };
     let result: WarmStepResult = "done";
     try {
@@ -247,12 +231,13 @@ export function createBackgroundWarmingController(
     } catch {
       result = "done";
     } finally {
-      if (epoch === runEpoch && inFlightId === nextId) {
+      if (epoch === runEpoch && inFlightId !== null) {
+        const settledId = inFlightId;
         const wasCancelled = inFlightCancelled;
         inFlightId = null;
         inFlightCancelled = false;
-        if (result === "paused" && !wasCancelled) {
-          queue.unshift(nextId);
+        if (result === "paused" && !wasCancelled && !queue.includes(settledId)) {
+          queue.unshift(settledId);
         }
         if (queue.length > 0) {
           armNext(stepGapMs);
@@ -309,6 +294,27 @@ export function createBackgroundWarmingController(
     maybeCleanup();
   }
 
+  function rekey(oldId: string, newId: string): void {
+    if (oldId === newId) return;
+    if (queue.length > 0) {
+      const seen = new Set<string>();
+      const nextQueue: string[] = [];
+      for (const item of queue) {
+        const mapped = item === oldId ? newId : item;
+        if (seen.has(mapped)) continue;
+        seen.add(mapped);
+        nextQueue.push(mapped);
+      }
+      queue = nextQueue;
+    }
+    if (inFlightId === oldId) {
+      inFlightId = newId;
+      if (queue.length > 0) {
+        queue = queue.filter((id) => id !== newId);
+      }
+    }
+  }
+
   function preempt(tabId: string): () => void {
     remove(tabId);
     clearTimer();
@@ -328,6 +334,7 @@ export function createBackgroundWarmingController(
     schedule,
     preempt,
     remove,
+    rekey,
     cancel,
     pending: () => [...queue],
     isPaused: () => isPressurePaused(currentPressure),

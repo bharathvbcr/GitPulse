@@ -13,6 +13,7 @@
  * Everything here is a decision; the caller owns the timers and the takeover.
  */
 
+import { scheduleWhenIdle } from "../async/idle";
 import { PREWARM_TABS } from "../resourceBudgets";
 
 /**
@@ -66,21 +67,7 @@ export function nextPrewarm(input: PrewarmInput): string | null {
 
 /** Runs `run` once the page is idle, after at least `delayMs`; returns the cancel. */
 export function whenIdle(run: () => void, delayMs: number): () => void {
-  let idleHandle: number | null = null;
-  let cancelled = false;
-  const timer = setTimeout(() => {
-    if (cancelled) return;
-    if (typeof requestIdleCallback === "function") {
-      idleHandle = requestIdleCallback(() => { idleHandle = null; if (!cancelled) run(); }, { timeout: PREWARM_IDLE_TIMEOUT_MS });
-    } else {
-      run();
-    }
-  }, delayMs);
-  return () => {
-    cancelled = true;
-    clearTimeout(timer);
-    if (idleHandle !== null && typeof cancelIdleCallback === "function") cancelIdleCallback(idleHandle);
-  };
+  return scheduleWhenIdle(run, delayMs, PREWARM_IDLE_TIMEOUT_MS);
 }
 
 /** A warmed tab that has not settled by now stops counting as busy (a tab parked on a prompt never starts). */

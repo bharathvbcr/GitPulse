@@ -299,4 +299,75 @@ describe("createBackgroundWarmingController", () => {
     await Promise.resolve();
     expect(idle.activeCount()).toBe(0);
   });
+
+  it("signals isPreempted for a different in-flight tab and re-queues it until activation finishes", async () => {
+    const pressure = writable<PressureInput>("normal");
+    const idle = manualIdle();
+    let releaseA: (() => void) | null = null;
+    const attempts: string[] = [];
+    const controller = createBackgroundWarmingController({
+      pressure,
+      scheduleIdle: idle.scheduleIdle,
+      warmTab: async (id, guard) => {
+        attempts.push(id);
+        if (id === "a" && attempts.length === 1) {
+          await new Promise<void>((resolve) => {
+            releaseA = resolve;
+          });
+          if (guard.isPreempted()) return "paused";
+        }
+        return "done";
+      },
+    });
+
+    controller.schedule(["a", "b", "c"]);
+    idle.flushNext();
+    expect(attempts).toEqual(["a"]);
+
+    // Activating tab "b" while "a" is in flight preempts "a" so it yields.
+    const releasePreempt = controller.preempt("b");
+    expect(controller.pending()).toEqual(["c"]);
+    releaseA!();
+    await vi.waitFor(() => expect(controller.pending()).toEqual(["a", "c"]));
+    expect(idle.activeCount()).toBe(0);
+
+    // Once activation of "b" finishes, "a" resumes first.
+    releasePreempt();
+    expect(idle.activeCount()).toBe(1);
+    idle.flushNext();
+    await Promise.resolve();
+    expect(attempts).toEqual(["a", "a"]);
+    expect(controller.pending()).toEqual(["c"]);
+  });
+
+  it("rekeys queued and in-flight tab ids without cancelling or duplicating", async () => {
+    const pressure = writable<PressureInput>("normal");
+    const idle = manualIdle();
+    let releaseFirst: (() => void) | null = null;
+    let firstGuard: WarmStepGuard | null = null;
+    const controller = createBackgroundWarmingController({
+      pressure,
+      scheduleIdle: idle.scheduleIdle,
+      warmTab: async (id, guard) => {
+        if (id === "alias-1") {
+          firstGuard = guard;
+          await new Promise<void>((resolve) => {
+            releaseFirst = resolve;
+          });
+          return "paused";
+        }
+        return "done";
+      },
+    });
+
+    controller.schedule(["alias-1", "canon-1", "alias-2"]);
+    idle.flushNext();
+    controller.rekey("alias-1", "canon-1");
+    controller.rekey("alias-2", "canon-2");
+    expect(firstGuard!.isCancelled()).toBe(false);
+    expect(controller.pending()).toEqual(["canon-2"]);
+
+    releaseFirst!();
+    await vi.waitFor(() => expect(controller.pending()).toEqual(["canon-1", "canon-2"]));
+  });
 });
