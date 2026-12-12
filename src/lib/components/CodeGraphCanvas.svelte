@@ -45,6 +45,7 @@
   import { observeResize } from "../dom/observeResize";
   import { watchDevicePixelRatio } from "../dom/devicePixelRatio";
   import { themeStore } from "../stores/themeStore";
+  import { appearanceRevision } from "../ui/appearance/apply";
   import { Filter, Info, Minus, Network, Plus } from "@lucide/svelte";
   import Checkbox from "./Checkbox.svelte";
   import EmptyState from "./EmptyState.svelte";
@@ -125,7 +126,7 @@
   let pointerStart = { x: 0, y: 0 };
   let lastPointer = { x: 0, y: 0 };
   let tweenFrame = 0;
-  let themeFor: boolean | null = null;
+  let themeFor: string | null = null;
   let theme: CodeGraphTheme = DEFAULT_CODE_GRAPH_THEME;
   const projectionScratch: ProjectedPoint[] = [];
 
@@ -185,6 +186,7 @@
   const connectionPages = $derived(Math.max(1, Math.ceil(visibleConnections.length / 20)));
   const currentConnectionPage = $derived(Math.min(connectionPage, connectionPages - 1));
   const light = $derived($themeStore === "light");
+  const themeCacheKey = $derived(`${light ? "light" : "dark"}:${$appearanceRevision}`);
   const languages = $derived(graphLanguageLegend(model.nodes));
   const zoomValue = $derived(globeActive ? globeZoom : scale);
   const zoomMin = $derived(globeActive ? GLOBE_ZOOM_MIN : 0.000001);
@@ -219,11 +221,11 @@
     return { projection: projectOrthographic(unitPoints, view, projectionScratch), cx: view.cx, cy: view.cy, radius: view.radius * view.zoom };
   }
 
-  /** Token colours are read where the DOM is, once per theme flip. */
+  /** Token colours are read where the DOM is, once per theme or appearance revision. */
   function currentTheme(): CodeGraphTheme {
-    if (hostEl && themeFor !== light) {
+    if (hostEl && themeFor !== themeCacheKey) {
       theme = codeGraphThemeFromElement(hostEl);
-      themeFor = light;
+      themeFor = themeCacheKey;
     }
     return theme;
   }
@@ -592,6 +594,7 @@
     void hoveredId;
     void showLabels;
     void light;
+    void themeCacheKey;
     void globeActive;
     void yaw;
     void pitch;

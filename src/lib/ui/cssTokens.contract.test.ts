@@ -80,13 +80,13 @@ const defined = new Set([
   ...collect(/setProperty\(\s*["'`](--[A-Za-z0-9_-]+)/g, files).keys(),
 ]);
 
+const SCRIPT_REFERENCE =
+  /(?:(?:\bv|\bread|getPropertyValue)\(|(?:\btone|readToken|cssVar)\(\s*(?:[^,)]+,\s*)?)\s*["'`](--[A-Za-z0-9_-]+)/g;
+
 /** Read by CSS, and by the helpers that pull a token through getComputedStyle. */
 const production = files.filter((file) => !file.isTest);
 const cssReferences = collect(/var\(\s*(--[A-Za-z0-9_-]+)/g, production);
-const scriptReferences = collect(
-  /(?:\bv|\bread|getPropertyValue)\(\s*["'`](--[A-Za-z0-9_-]+)/g,
-  production,
-);
+const scriptReferences = collect(SCRIPT_REFERENCE, production);
 
 describe("custom properties resolve to something that defines them", () => {
   it("sweeps a realistic surface, so a broken pattern cannot pass vacuously", () => {
@@ -123,6 +123,21 @@ describe("custom properties resolve to something that defines them", () => {
     // the rule that reads it is shared, so no stylesheet ever declares it.
     const markup = '<div class="peek" style:--probe-depth={depth}></div>\n<!-- style:--probe-named -->\n';
     expect([...markup.matchAll(STYLE_DIRECTIVE)].map((match) => match[1])).toEqual(["--probe-depth"]);
+  });
+
+  it("captures CSS custom properties passed through tone() and similar helper calls", () => {
+    const snippet = [
+      'tone(read, "--probe-dead", 1, d.dead)',
+      'readToken(style, "--probe-warn")',
+      'cssVar("--probe-ok")',
+      'v("--probe-accent")',
+    ].join("\n");
+    expect([...snippet.matchAll(SCRIPT_REFERENCE)].map((match) => match[1])).toEqual([
+      "--probe-dead",
+      "--probe-warn",
+      "--probe-ok",
+      "--probe-accent",
+    ]);
   });
 
   it("defines every token reached through var()", () => {

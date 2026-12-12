@@ -712,6 +712,31 @@ const floorStore = writable<number>(0);
 /** The material floor the last plan measured, for the intensity slider's minimum. */
 export const appearanceMaterialFloor: Readable<number> = { subscribe: floorStore.subscribe };
 
+const revisionStore = writable<number>(0);
+/**
+ * Monotonic revision counter bumped after `installAppearance` applies a
+ * visible change to managed CSS variables, attributes, or `--c-accent`.
+ * Canvas views subscribe to this so custom themes and accents invalidate
+ * cached palettes without dropping strips on unrelated preference writes.
+ */
+export const appearanceRevision: Readable<number> = { subscribe: revisionStore.subscribe };
+
+function resolvedAccentOutput(plan: AppearancePlan, accent: AccentId, theme: Appearance): string | null {
+  if (plan.accentOverride !== null) return plan.accentOverride;
+  if (!isAccentId(accent) || accent === DEFAULT_ACCENT) return null;
+  return accentFor(accent).rgb[theme].join(" ");
+}
+
+function appearanceOutputSignature(plan: AppearancePlan, accent: AccentId, theme: Appearance): string {
+  const vars = MANAGED_VARS.map((name) => [name, plan.vars[name] ?? null]);
+  const attributes = MANAGED_ATTRIBUTES.map((name) => [name, plan.attributes[name] ?? null]);
+  return JSON.stringify({
+    vars,
+    attributes,
+    accent: resolvedAccentOutput(plan, accent, theme),
+  });
+}
+
 const NO_CUSTOM_BACKDROP: Readable<CustomBackdrop> = { subscribe: (run) => (run({ status: "none" }), () => {}) };
 
 export interface AppearanceSources {
@@ -740,6 +765,7 @@ export function installAppearance(sources: AppearanceSources): () => void {
       customBackdrop,
     }),
   );
+  let previousSignature: string | null = null;
   return combined.subscribe(({ prefs, theme, nativeMaterial, customBackdrop }) => {
     const plan = planAppearance(prefs, { theme, nativeMaterial, customBackdrop });
     floorStore.set(plan.materialFloor);
@@ -750,6 +776,12 @@ export function installAppearance(sources: AppearanceSources): () => void {
     applyAccent(prefs.accent, theme, target);
     setUserTransparencyReduced(plan.transparencyReduced);
     noteStore.set(plan.notes);
+
+    const signature = appearanceOutputSignature(plan, prefs.accent, theme);
+    if (previousSignature !== null && signature !== previousSignature) {
+      revisionStore.update((n) => n + 1);
+    }
+    previousSignature = signature;
   });
 }
 

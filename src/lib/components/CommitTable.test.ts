@@ -139,16 +139,17 @@ describe("tag standing on graph chips", () => {
 });
 
 describe("CommitTable palette invalidation", () => {
-  it("drops cached graph tiles only when the theme or accent changes", () => {
+  it("drops cached graph tiles only when the theme or appearance revision changes", () => {
     // interfaceStore publishes a fresh object per preference write, so
-    // `$interfaceStore.accent` inside the effect invalidated every tile on
-    // unrelated emissions. The accent is read through a strictly-equal derived.
-    expect(source).toContain("const graphAccent = $derived($interfaceStore.accent);");
-    const marker = source.indexOf("    graphAccent;\n");
+    // reading `$interfaceStore` inside the effect would invalidate every tile on
+    // unrelated emissions. Instead, `appearanceRevision` bumps only after
+    // `installAppearance` applies a visible token/attribute/accent change.
+    const marker = source.indexOf("    $appearanceRevision;\n");
     expect(marker).toBeGreaterThan(-1);
     const start = source.lastIndexOf("$effect(() => {", marker);
     const effect = source.slice(start, source.indexOf("\n  });\n", marker));
     expect(effect).toContain("$themeStore;");
+    expect(effect).toContain("$appearanceRevision;");
     expect(effect).toContain("graphCache.invalidate();");
     expect(effect).not.toContain("$interfaceStore");
   });

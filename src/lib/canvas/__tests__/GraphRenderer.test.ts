@@ -3,11 +3,12 @@ import {
   DENSITY_CONFIGS,
   GraphRenderer,
   DEFAULT_CONFIG,
+  DEFAULT_THEME,
   emphasisRingRadius,
   type LaneConnection,
   type VisualCommitRow,
 } from "../GraphRenderer";
-import { getBranchColor, BRANCH_PALETTE } from "../Palette";
+import { getBranchColor, BRANCH_PALETTE, BRANCH_PALETTE_LIGHT } from "../Palette";
 import { canvasPointFromClient } from "../graphInteraction";
 
 function createMockContext(): CanvasRenderingContext2D {
@@ -776,6 +777,15 @@ describe("drawDanglingStubs overlay API", () => {
     const renderer = new GraphRenderer();
     const { ctx } = stubContext();
     expect(() => renderer.drawDanglingStubs(ctx, [], 0, 0, 0)).not.toThrow();
+  });
+
+  it("strokes dangling stubs with BRANCH_PALETTE_LIGHT when given a light theme", () => {
+    const renderer = new GraphRenderer();
+    const { ctx, raw } = stubContext();
+    renderer.drawDanglingStubs(ctx, [danglingRow("tip")], 0, 1, 0, undefined, {
+      theme: { ...DEFAULT_THEME, appearance: "light" },
+    });
+    expect(raw.strokeStyle).toBe(BRANCH_PALETTE_LIGHT[DANGLING.color_index % BRANCH_PALETTE_LIGHT.length]);
   });
 });
 

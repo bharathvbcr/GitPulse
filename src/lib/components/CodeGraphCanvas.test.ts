@@ -272,3 +272,13 @@ describe("CodeGraphCanvas About hint", () => {
     expect(render(CodeGraphCanvas, { props: { load: null } }).body).not.toContain("code-graph-about");
   });
 });
+
+describe("CodeGraphCanvas theme cache invalidation", () => {
+  it("keys cached tokens on both light mode and $appearanceRevision and repaints when either changes", () => {
+    expect(source).toContain("appearanceRevision");
+    expect(source).toContain("const themeCacheKey = $derived(`${light ? \"light\" : \"dark\"}:${$appearanceRevision}`);");
+    expect(functionBody("currentTheme")).toContain("themeFor !== themeCacheKey");
+    expect(functionBody("currentTheme")).toContain("themeFor = themeCacheKey;");
+    expect(source).toContain("void themeCacheKey;");
+  });
+});

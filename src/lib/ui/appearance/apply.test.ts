@@ -11,6 +11,7 @@ import {
   WALLPAPER_INTENSITY_RANGE,
   backdropDim,
   appearanceNotes,
+  appearanceRevision,
   installAppearance,
   nearestPreset,
   planAppearance,
@@ -424,6 +425,48 @@ describe("installAppearance", () => {
     stop();
     store.set(prefs({ density: "compact" }));
     expect(root.attributes.get("data-density")).toBe("comfortable");
+  });
+
+  it("increments appearanceRevision when accent, customAccent, customTheme, or customThemeByAppearance change, and ignores unrelated updates", () => {
+    const root = new FakeRoot();
+    type PrefsWithExtra = AppearancePrefs & { showGithubAvatars?: boolean };
+    const store = writable<PrefsWithExtra>(prefs());
+    const theme = writable<"dark" | "light">("dark");
+    const platform = writable({ native_material: false });
+    const stop = installAppearance({ prefs: store, theme, platform, target: root });
+    try {
+      const startRev = get(appearanceRevision);
+
+      // Unrelated interface preference update produces identical CSS output.
+      store.set({ ...prefs(), showGithubAvatars: true });
+      expect(get(appearanceRevision)).toBe(startRev);
+
+      // Preset accent change updates --c-accent.
+      store.set(prefs({ accent: "violet" }));
+      expect(get(appearanceRevision)).toBe(startRev + 1);
+
+      // Unrelated update again does not bump revision.
+      store.set({ ...prefs({ accent: "violet" }), showGithubAvatars: false });
+      expect(get(appearanceRevision)).toBe(startRev + 1);
+
+      // Custom accent change updates --c-accent override.
+      store.set(prefs({ accent: "violet", customAccent: "#e11d48" }));
+      expect(get(appearanceRevision)).toBe(startRev + 2);
+
+      // Custom theme change writes derived --c-* variables.
+      const darkTheme = exportTheme({ name: "Slate", appearance: "dark", colors: { base: "#10141f", accent: "#38bdf8" } });
+      if (!darkTheme.ok) throw new Error("fixture invalid");
+      store.set(prefs({ customTheme: darkTheme.theme }));
+      expect(get(appearanceRevision)).toBe(startRev + 3);
+
+      // Per-appearance custom theme change for the active mode bumps revision.
+      const altDarkTheme = exportTheme({ name: "Obsidian", appearance: "dark", colors: { base: "#090b10", accent: "#a855f7" } });
+      if (!altDarkTheme.ok) throw new Error("fixture invalid");
+      store.set(prefs({ customThemeByAppearance: { dark: altDarkTheme.theme, light: null } }));
+      expect(get(appearanceRevision)).toBe(startRev + 4);
+    } finally {
+      stop();
+    }
   });
 });
 

@@ -152,7 +152,10 @@ export function themeFromCss(element?: Element | null): GraphTheme {
     const value = styles.getPropertyValue(name).trim();
     return value.length > 0 ? value : fallback;
   };
-  const appearance: Appearance = root.classList?.contains("light") ? "light" : "dark";
+  const docRoot =
+    root.ownerDocument?.documentElement ??
+    (typeof document !== "undefined" ? document.documentElement : null);
+  const appearance: Appearance = docRoot?.classList?.contains("light") ? "light" : "dark";
   const fontFamily = read("--gp-font-ui", read("--font-sans", "ui-sans-serif, system-ui, -apple-system, sans-serif"));
   return {
     // `transparent` is how the stylesheet says "the page shows through here",
@@ -945,9 +948,11 @@ export class GraphRenderer {
     endIndex: number,
     scrollOffset: number = 0,
     viewportHeight?: number,
+    options?: RenderOptions,
   ): void {
     if (!rows || rows.length === 0) return;
     const { rowHeight } = this.config;
+    const appearance: Appearance = options?.theme?.appearance ?? "dark";
     const viewHeight = viewportHeight ?? this.canvasHeight(ctx);
     const calcY = this.yForRow(scrollOffset);
 
@@ -983,6 +988,7 @@ export class GraphRenderer {
             yFrom,
             rowHeight,
             conn.color_index,
+            appearance,
           );
         }
       }
@@ -1002,9 +1008,10 @@ export class GraphRenderer {
     yFrom: number,
     rowHeight: number,
     colorIndex: number,
+    appearance: Appearance = "dark",
   ): void {
     const previousAlpha = ctx.globalAlpha ?? 1;
-    ctx.strokeStyle = getBranchColor(colorIndex);
+    ctx.strokeStyle = getBranchColor(colorIndex, appearance);
     ctx.globalAlpha = previousAlpha * 0.55;
     ctx.beginPath();
     ctx.moveTo(xFrom, yFrom);

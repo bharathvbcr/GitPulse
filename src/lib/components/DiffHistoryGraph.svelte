@@ -40,7 +40,7 @@
   import { shortHash } from "../format";
   import { timestampFormat } from "../ui/timestampFormat";
   import { themeStore } from "../stores/themeStore";
-  import { interfaceStore } from "../stores/interfaceStore";
+  import { appearanceRevision } from "../ui/appearance/apply";
   import { authorCountFor, type RefItem } from "../graph/graphDecorations";
   import type { CommitHoverInfo } from "../diff/commitHover";
   import { freshnessBadge } from "../provenance/badge";
@@ -419,10 +419,9 @@
     schedulePaint();
   });
 
-  const accent = $derived($interfaceStore.accent);
   $effect(() => {
     $themeStore;
-    accent;
+    $appearanceRevision;
     cachedTheme = null;
     graphCache.invalidate();
     schedulePaint();

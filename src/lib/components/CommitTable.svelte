@@ -8,6 +8,7 @@
   import { themeStore } from "../stores/themeStore";
   import { densityStore } from "../stores/densityStore";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { appearanceRevision } from "../ui/appearance/apply";
   import { avatarUrlFor, githubAvatarsVersion, requestAuthorAvatars } from "../authors/githubAvatars";
   import { avatarImage, onAvatarImagesLoaded } from "../authors/avatarImages";
   import {
@@ -833,13 +834,12 @@
   // `--c-accent` without touching the theme class. Listed here so picking a
   // new accent repaints the graph instead of leaving one blue ring behind.
   //
-  // Read through a strictly-equal derived: interfaceStore publishes a fresh
-  // object for every preference write, and `$interfaceStore.accent` here would
-  // throw away every cached graph tile on a dock resize or a surface switch.
-  const graphAccent = $derived($interfaceStore.accent);
+  // `appearanceRevision` bumps only after `installAppearance` writes a changed
+  // CSS variable, attribute, or accent, so custom themes and accents repaint
+  // immediately without dropping cached strips on unrelated preference writes.
   $effect(() => {
     $themeStore;
-    graphAccent;
+    $appearanceRevision;
     cachedTheme = null;
     gutterRect = null;
     rootRect = null;

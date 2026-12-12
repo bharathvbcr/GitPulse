@@ -364,6 +364,22 @@ describe("graph smoothing", () => {
     }
   });
 
+  it("resolves light appearance from documentElement even when the passed canvas element has no classes", () => {
+    const styles = { getPropertyValue: () => "#ffffff" };
+    const docEl = { classList: { contains: (cls: string) => cls === "light" } };
+    const canvasEl = {
+      classList: { contains: () => false },
+      ownerDocument: { documentElement: docEl },
+    } as unknown as Element;
+    vi.stubGlobal("window", {});
+    vi.stubGlobal("getComputedStyle", () => styles);
+    try {
+      expect(themeFromCss(canvasEl).appearance).toBe("light");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("erases the node cutout instead of painting it when there is no background", () => {
     // A colour-matched disc is a hole only on an opaque surface. Over glass
     // the same disc is a dark blob, so the cutout has to erase.
