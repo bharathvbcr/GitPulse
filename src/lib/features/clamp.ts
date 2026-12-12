@@ -5,8 +5,8 @@ import {
   sectionFeatureId,
   surfaceFeatureId,
   viewFeatureId,
-  type GlobalSurfaceName,
   type HideName,
+  type SurfaceName,
 } from "./catalog";
 import type { ViewTab } from "../repos/persist";
 import {
@@ -21,11 +21,12 @@ export const DISABLED_REASON = "Turned off in Settings → Features";
 /** The reason a door gives for an element hidden by a `hide:*` feature. */
 export const HIDDEN_REASON = "Hidden in Settings → Features";
 
-/** Palette items that open a global surface, by the surface they open. */
-const SURFACE_ITEMS: Readonly<Record<string, GlobalSurfaceName>> = {
+/** Palette items that open a surface, by the surface they open. */
+const SURFACE_ITEMS: Readonly<Record<string, SurfaceName>> = {
   fleet: "fleet",
   tasks: "tasks",
   agents: "agents",
+  "terminal-new-browser": "browser",
 };
 
 /**
@@ -42,8 +43,8 @@ export function isFeatureDisabled(id: string, disabled: readonly string[]): bool
   return !isPinned(id) && disabled.includes(id);
 }
 
-/** True when a global surface (Fleet, Tasks, Agents) is turned off. */
-export function surfaceDisabled(name: GlobalSurfaceName, disabled: readonly string[]): boolean {
+/** True when a surface (Fleet, Tasks, Agents, Embedded browser) is turned off. */
+export function surfaceDisabled(name: SurfaceName, disabled: readonly string[]): boolean {
   return isFeatureDisabled(surfaceFeatureId(name), disabled);
 }
 

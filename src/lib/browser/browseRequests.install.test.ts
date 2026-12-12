@@ -13,6 +13,12 @@ const h = vi.hoisted(() => ({
   calls: [] as string[],
   errors: [] as string[],
   busy: false,
+  disabled: [] as string[],
+}));
+
+vi.mock("../features/featureStore", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../features/featureStore")>()),
+  disabledFeatures: () => h.disabled,
 }));
 
 vi.mock("@tauri-apps/api/event", () => ({
@@ -58,6 +64,7 @@ beforeEach(() => {
   h.calls.length = 0;
   h.errors.length = 0;
   h.busy = false;
+  h.disabled = [];
   h.openRepo = async () => true;
 });
 
@@ -117,5 +124,14 @@ describe("installing agents' browser requests at boot", () => {
     expect(h.calls.some((call) => call.startsWith("browser"))).toBe(false);
     h.busy = false;
     await vi.waitFor(() => expect(h.calls.at(-1)).toBe("browser /r http://localhost:2/"));
+  });
+
+  it("ignores gitpulse-browse events when surface:browser is disabled", async () => {
+    h.disabled = ["surface:browser"];
+    await installBrowseRequests();
+    emit({ repo: "/r", url: "http://localhost:5173/" });
+    await new Promise((done) => setTimeout(done, 30));
+    expect(h.calls).toEqual([]);
+    expect(h.errors).toEqual([]);
   });
 });

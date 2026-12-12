@@ -6,10 +6,21 @@
 
 use super::{
     policy, sanitize_inspect_option, validate_id, validate_inspect_point, Bounds,
-    BrowserElementPick, BrowserSnapshotPreview, InspectPointOptions, MAX_URL_CHARS,
+    BrowserElementPick, BrowserSnapshotPreview, InspectPointOptions, DISABLED, MAX_URL_CHARS,
 };
 use serde::Deserialize;
 use tauri::AppHandle;
+
+/// Refuses browser IPC commands while `surface:browser` is turned off in
+/// Settings → Features. `cmd_browser_close` stays callable so open tabs tear
+/// down cleanly.
+fn ensure_enabled() -> Result<(), String> {
+    if crate::tool_config::feature_enabled(crate::tool_config::SURFACE_BROWSER_FEATURE) {
+        Ok(())
+    } else {
+        Err(DISABLED.to_owned())
+    }
+}
 
 /// A history step for [`cmd_browser_go`].
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
@@ -35,6 +46,7 @@ pub async fn cmd_browser_open(
     url: String,
     bounds: Bounds,
 ) -> Result<(), String> {
+    ensure_enabled()?;
     validate_id(&id)?;
     bounds.validate()?;
     let url = loadable(&url)?;
@@ -60,6 +72,7 @@ pub async fn cmd_browser_set_bounds(
     id: String,
     bounds: Bounds,
 ) -> Result<(), String> {
+    ensure_enabled()?;
     validate_id(&id)?;
     bounds.validate()?;
     imp::set_bounds(app, id, bounds).await
@@ -72,6 +85,7 @@ pub async fn cmd_browser_set_visible(
     id: String,
     visible: bool,
 ) -> Result<(), String> {
+    ensure_enabled()?;
     validate_id(&id)?;
     imp::set_visible(app, id, visible).await
 }
@@ -80,6 +94,7 @@ pub async fn cmd_browser_set_visible(
 /// since the pane's own navigation handler cancels without a word.
 #[tauri::command]
 pub async fn cmd_browser_navigate(app: AppHandle, id: String, url: String) -> Result<(), String> {
+    ensure_enabled()?;
     validate_id(&id)?;
     let url = loadable(&url)?;
     // wry reports no failed navigation, so whether anything answers there is
@@ -100,12 +115,14 @@ pub async fn cmd_browser_navigate(app: AppHandle, id: String, url: String) -> Re
 /// Back, forward or reload in session `id`.
 #[tauri::command]
 pub async fn cmd_browser_go(app: AppHandle, id: String, to: BrowserGo) -> Result<(), String> {
+    ensure_enabled()?;
     validate_id(&id)?;
     imp::go(app, id, to).await
 }
 
 /// Closes session `id`'s pane. Closing one that is not open is not an error:
-/// the tab that owned it is going either way.
+/// the tab that owned it is going either way. Intentionally stays idempotent
+/// when `surface:browser` is off so open tabs tear down cleanly.
 #[tauri::command]
 pub async fn cmd_browser_close(app: AppHandle, id: String) -> Result<(), String> {
     validate_id(&id)?;
@@ -116,6 +133,7 @@ pub async fn cmd_browser_close(app: AppHandle, id: String) -> Result<(), String>
 /// an owner-only `0600` scratch file so local coding agents can inspect `@path`.
 #[tauri::command]
 pub async fn cmd_browser_snapshot(app: AppHandle, id: String) -> Result<String, String> {
+    ensure_enabled()?;
     validate_id(&id)?;
     imp::snapshot(app, id).await
 }
@@ -128,6 +146,7 @@ pub async fn cmd_browser_snapshot_preview(
     app: AppHandle,
     id: String,
 ) -> Result<BrowserSnapshotPreview, String> {
+    ensure_enabled()?;
     validate_id(&id)?;
     imp::snapshot_preview(app, id).await
 }
@@ -151,6 +170,7 @@ pub async fn cmd_browser_inspect_point(
     frame_url: Option<String>,
     shadow_host: Option<String>,
 ) -> Result<BrowserElementPick, String> {
+    ensure_enabled()?;
     validate_id(&id)?;
     let (norm_x, norm_y) = validate_inspect_point(x, y, viewport_width, viewport_height)?;
     let options = InspectPointOptions {
@@ -170,6 +190,7 @@ pub async fn cmd_browser_inspect_point(
 pub async fn cmd_browser_discover_local_servers(
     repo_path: Option<String>,
 ) -> Result<super::local_servers::LocalServerDiscovery, String> {
+    ensure_enabled()?;
     crate::commands::off_thread(move || {
         let repo_dir = match repo_path
             .as_deref()
@@ -495,5 +516,50 @@ mod tests {
         assert_eq!(go, BrowserGo::Back);
         assert!(serde_json::from_str::<BrowserGo>("\"Back\"").is_err());
         assert!(serde_json::from_str::<BrowserGo>("\"home\"").is_err());
+    }
+
+    #[test]
+    fn all_non_close_browser_commands_gate_on_surface_browser_and_close_stays_idempotent() {
+        for command in [
+            "cmd_browser_open",
+            "cmd_browser_set_bounds",
+            "cmd_browser_set_visible",
+            "cmd_browser_navigate",
+            "cmd_browser_go",
+            "cmd_browser_snapshot",
+            "cmd_browser_snapshot_preview",
+            "cmd_browser_inspect_point",
+            "cmd_browser_discover_local_servers",
+        ] {
+            let body = body_of("", &format!("pub async fn {command}("), "");
+            assert!(
+                body.contains("ensure_enabled()?;"),
+                "{command} does not check ensure_enabled()?"
+            );
+        }
+        let close_body = body_of("", "pub async fn cmd_browser_close(", "");
+        assert!(
+            !close_body.contains("ensure_enabled"),
+            "cmd_browser_close must stay idempotent when surface:browser is off"
+        );
+    }
+
+    #[test]
+    fn ensure_enabled_and_discover_local_servers_respect_surface_browser() {
+        crate::tool_config::with_temp_config(|_| {
+            assert!(ensure_enabled().is_ok());
+
+            crate::tool_config::set_features(vec![
+                crate::tool_config::SURFACE_BROWSER_FEATURE.into()
+            ])
+            .unwrap();
+            assert_eq!(ensure_enabled().unwrap_err(), DISABLED);
+
+            let discover = tauri::async_runtime::block_on(cmd_browser_discover_local_servers(None));
+            assert_eq!(discover.unwrap_err(), DISABLED);
+
+            crate::tool_config::set_features(Vec::new()).unwrap();
+            assert!(ensure_enabled().is_ok());
+        });
     }
 }

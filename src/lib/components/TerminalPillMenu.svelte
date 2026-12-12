@@ -4,6 +4,8 @@
   import { STATUS_LABEL, STATUS_PRIORITY } from "../mavi/threads";
   import { repoStore } from "../stores/repoStore";
   import { hostPlatform } from "../stores/platformStore";
+  import { featureStore } from "../features/featureStore";
+  import { surfaceDisabled } from "../features/clamp";
   import { describeError } from "../ui/copy/describeFailure";
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { LAYERS } from "../ui/layers";
@@ -90,9 +92,12 @@
     if (sessionFilter === "current" && filterCounts.current === 0) return "all";
     return sessionFilter;
   });
-  let quickLaunchers = $derived(sessionTypesFor($hostPlatform.browser_sessions));
+  let browserSurfaceEnabled = $derived(
+    $hostPlatform.browser_sessions && !surfaceDisabled("browser", $featureStore.disabled),
+  );
+  let quickLaunchers = $derived(sessionTypesFor(browserSurfaceEnabled));
   let defaultLauncherKind = $derived(
-    offeredSessionKind($interfaceStore.terminalLauncher, $hostPlatform.browser_sessions),
+    offeredSessionKind($interfaceStore.terminalLauncher, browserSurfaceEnabled),
   );
   let searchResults = $derived(
     searchTerminalPill({
@@ -103,7 +108,7 @@
       recentRepos: $repoStore.recentRepos ?? [],
       currentRepoPath: $repoStore.currentPath,
       defaultLauncher: $interfaceStore.terminalLauncher,
-      browserSessions: $hostPlatform.browser_sessions,
+      browserSessions: browserSurfaceEnabled,
       identity: pathOpts,
     }),
   );

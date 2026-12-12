@@ -28,6 +28,7 @@ export interface NamedFeature {
 export type BackgroundFeature = NamedFeature;
 
 export type GlobalSurfaceName = "fleet" | "tasks" | "agents";
+export type SurfaceName = GlobalSurfaceName | "browser";
 export type HideName = "terminal" | "manvi" | "host-load";
 
 export const BACKGROUND_FEATURES: readonly BackgroundFeature[] = [
@@ -64,6 +65,12 @@ export const SURFACE_FEATURES: readonly NamedFeature[] = [
     label: "Agents",
     summary: "The plane of live agent sessions, their worktrees and what needs you.",
   },
+  {
+    id: "surface:browser",
+    label: "Embedded browser",
+    summary:
+      "Local dev server preview tabs in the terminal dock. Off closes open panes and stops local server discovery.",
+  },
 ];
 
 /**
@@ -92,7 +99,7 @@ export const HIDE_FEATURES: readonly NamedFeature[] = [
   },
 ];
 
-export function surfaceFeatureId(name: GlobalSurfaceName): string {
+export function surfaceFeatureId(name: SurfaceName): string {
   return `surface:${name}`;
 }
 

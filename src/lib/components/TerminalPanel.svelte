@@ -4,6 +4,8 @@
   import { MAVI_MODES } from "../mavi/client";
   import { onDestroy, onMount, tick, untrack } from "svelte";
   import { hostPlatform } from "../stores/platformStore";
+  import { featureStore } from "../features/featureStore";
+  import { DISABLED_REASON, surfaceDisabled } from "../features/clamp";
   import { platformChord, shortcutTextLabel } from "../ui/platformCopy";
   import { get } from "svelte/store";
   import { interfaceStore } from "../stores/interfaceStore";
@@ -618,14 +620,18 @@
   let browsers = $state<Record<string, BrowserSession | undefined>>({});
   let filePanes = $state<Record<string, TerminalFilePane | undefined>>({});
   let panesContainerEl = $state<HTMLDivElement | null>(null);
+  /** Whether embedded browser sessions are supported on this host and enabled in Settings -> Features. */
+  const browserSurfaceEnabled = $derived(
+    $hostPlatform.browser_sessions && !surfaceDisabled("browser", $featureStore.disabled),
+  );
   /** The session types this host can open; browser sessions are macOS-only. */
-  const sessionTypes = $derived(sessionTypesFor($hostPlatform.browser_sessions));
+  const sessionTypes = $derived(sessionTypesFor(browserSurfaceEnabled));
   const codeViewClick = $derived(platformChord("⌘/Ctrl+Click", "Ctrl+Click", $hostPlatform.os));
   /** All dock tab kinds selectable in Session Typer, including File Explorer. */
-  const dockTabTypes = $derived(dockTabTypesFor($hostPlatform.browser_sessions));
+  const dockTabTypes = $derived(dockTabTypesFor(browserSurfaceEnabled));
   /** What the reader chose last; shown as `nextLauncher` once this host is known to offer it. */
   let chosenLauncher = $state<TabKind>(get(interfaceStore).terminalLauncher);
-  const nextLauncher = $derived(offeredDockTabKind(chosenLauncher, $hostPlatform.browser_sessions));
+  const nextLauncher = $derived(offeredDockTabKind(chosenLauncher, browserSurfaceEnabled));
   const activeLauncher = $derived(tabState.tabs.find((tab) => tab.id === activeId)?.launcher ?? null);
   const activeIsNonTerminal = $derived(activeLauncher === "browser" || activeLauncher === "file");
   let splitGroups = $state<SplitGroup[]>([]);
@@ -1403,7 +1409,7 @@
             continue;
           }
           if (meta.launcher === "browser") {
-            if ($hostPlatform.browser_sessions) {
+            if (browserSurfaceEnabled) {
               const opened = openBrowserTab(nextState, meta.url);
               if (opened.id) {
                 nextState = applyPersistedLeafMeta(
@@ -2005,7 +2011,7 @@
   function canCreateKind(kind: TabKind): boolean {
     if (kind === "file") return !stripFull;
     if (kind !== "browser") return canCreate;
-    return !stripFull && $hostPlatform.browser_sessions;
+    return !stripFull && browserSurfaceEnabled;
   }
   function capacityTitleFor(kind: TabKind): string {
     if (kind === "file") {
@@ -2015,6 +2021,7 @@
     }
     if (kind !== "browser") return capacityTitle;
     if (!$hostPlatform.browser_sessions) return "Browser sessions are not available on this computer yet";
+    if (surfaceDisabled("browser", $featureStore.disabled)) return DISABLED_REASON;
     return stripFull
       ? `This repository's terminal holds ${MAX_STRIP_TABS} tabs, the most it can — close ended ones to open another`
       : "New browser session — a local dev server's page";
@@ -2445,7 +2452,7 @@
     launcherMenuOpen = false;
     if (!repoPath) return;
     const agentKind = preferredPresetAgent();
-    const withBrowser = $hostPlatform.browser_sessions;
+    const withBrowser = browserSurfaceEnabled;
     const neededTabs = withBrowser ? 3 : 2;
     if (
       tabState.tabs.length + neededTabs > MAX_STRIP_TABS ||
@@ -3262,6 +3269,7 @@
    */
   function openBrowserFor(url: string | undefined): string | undefined {
     if (!repoPath) return "Open a repository first";
+    if (!browserSurfaceEnabled) return capacityTitleFor("browser");
     const existing = url ? browserTabFor(tabState, url) : undefined;
     if (existing) {
       selectTab(existing.id);
@@ -3301,6 +3309,19 @@
     }
     return undefined;
   }
+
+  /** When `surface:browser` is turned off, close open browser tabs without touching terminal tabs. */
+  $effect(() => {
+    if (browserSurfaceEnabled) return;
+    untrack(() => {
+      const browserTabIds = tabState.tabs
+        .filter((tab) => tab.launcher === "browser")
+        .map((tab) => tab.id);
+      for (const id of browserTabIds) {
+        dropTab(id);
+      }
+    });
+  });
 
   /**
    * Opens or reuses a split `TerminalFilePane` beside the current terminal.
@@ -6440,7 +6461,7 @@
             type="button"
             class="gp-menu-item text-textMuted"
             data-testid="terminal-preset-fullstack"
-            disabled={!repoPath || tabState.tabs.length + ($hostPlatform.browser_sessions ? 3 : 2) > MAX_STRIP_TABS || $terminalSessions.length + 2 > $terminalSessionLimit}
+            disabled={!repoPath || tabState.tabs.length + (browserSurfaceEnabled ? 3 : 2) > MAX_STRIP_TABS || $terminalSessions.length + 2 > $terminalSessionLimit}
             title="Open coding agent left with Shell + Browser stacked on the right"
             onclick={openFullStackPreset}
           >
@@ -8179,6 +8200,7 @@
             {/if}
             <div class="relative flex-1 min-h-0 min-w-0">
             {#if tab.launcher === "browser"}
+            {#if browserSurfaceEnabled}
             <BrowserSession
               bind:this={browsers[tab.id]}
               tabId={tab.id}
@@ -8193,6 +8215,7 @@
               }}
               onSendToAgent={sendReferenceToAgent}
             />
+            {/if}
             {:else if tab.launcher === "file"}
             <TerminalFilePane
               bind:this={filePanes[tab.id]}

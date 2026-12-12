@@ -1481,10 +1481,18 @@ where
 /// Mirrored by the frontend's background catalog (a parity test pins both).
 pub const KNOWN_BACKGROUND_FEATURES: &[&str] = &["bg:ci-watch", "bg:devmap-live-refresh"];
 
+/// Feature id for the embedded browser surface in Settings → Features.
+pub const SURFACE_BROWSER_FEATURE: &str = "surface:browser";
+
 /// Whole surfaces the person can turn off (`surface:<name>`): the planes
 /// beside the repository views. Mirrored by the frontend's catalog (a parity
 /// test pins both).
-pub const KNOWN_SURFACE_FEATURES: &[&str] = &["surface:fleet", "surface:tasks", "surface:agents"];
+pub const KNOWN_SURFACE_FEATURES: &[&str] = &[
+    "surface:fleet",
+    "surface:tasks",
+    "surface:agents",
+    "surface:browser",
+];
 
 /// Interface elements the person can hide (`hide:<name>`). These only change
 /// what is drawn: no protection, policy or background work is switched off by
@@ -4744,21 +4752,22 @@ pub async fn cmd_custom_launchers_save(
 }
 
 #[cfg(test)]
+pub(crate) fn with_temp_config(f: impl FnOnce(&Path)) {
+    let serial = crate::test_support::env::env_serial();
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("tools.json");
+    // Dropped before `dir`, so the variable stops naming the temporary
+    // directory before the directory goes away — and before `serial`, so
+    // the restore is still serialized.
+    let _env = crate::test_support::env::bind_env(&serial)
+        .set(TOOL_CONFIG_ENV, &path)
+        .invalidating(invalidate_cache);
+    f(&path);
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    fn with_temp_config(f: impl FnOnce(&Path)) {
-        let serial = crate::test_support::env::env_serial();
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join("tools.json");
-        // Dropped before `dir`, so the variable stops naming the temporary
-        // directory before the directory goes away — and before `serial`, so
-        // the restore is still serialized.
-        let _env = crate::test_support::env::bind_env(&serial)
-            .set(TOOL_CONFIG_ENV, &path)
-            .invalidating(invalidate_cache);
-        f(&path);
-    }
 
     /// Writes a `tools.json` by hand, the way a user or an older build could.
     fn write_raw(path: &Path, json: &str) {
@@ -5043,6 +5052,34 @@ mod tests {
             ] {
                 assert!(set_features(vec![bad.to_string()]).is_err(), "{bad}");
             }
+        });
+    }
+
+    #[test]
+    fn surface_browser_toggles_independently_of_mcp_browser_and_fails_open() {
+        with_temp_config(|path| {
+            assert!(KNOWN_SURFACE_FEATURES.contains(&SURFACE_BROWSER_FEATURE));
+            assert!(feature_enabled(SURFACE_BROWSER_FEATURE));
+            assert!(load().unwrap().mcp.browser);
+
+            set_features(vec![SURFACE_BROWSER_FEATURE.into()]).unwrap();
+            assert!(!feature_enabled(SURFACE_BROWSER_FEATURE));
+            assert_eq!(features_view().disabled, [SURFACE_BROWSER_FEATURE]);
+            assert!(
+                load().unwrap().mcp.browser,
+                "disabling surface:browser must not mutate mcp.browser"
+            );
+
+            // Re-enabling clears it cleanly.
+            set_features(Vec::new()).unwrap();
+            assert!(feature_enabled(SURFACE_BROWSER_FEATURE));
+
+            // Malformed features block fails open for surface:browser.
+            write_raw(
+                path,
+                r#"{"version":1,"features":{"disabled":"surface:browser"}}"#,
+            );
+            assert!(feature_enabled(SURFACE_BROWSER_FEATURE));
         });
     }
 

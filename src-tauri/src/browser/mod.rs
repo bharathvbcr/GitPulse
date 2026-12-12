@@ -118,6 +118,9 @@ const BROWSE_HELLO: std::time::Duration = std::time::Duration::from_secs(2);
 /// checked here and again by the app.
 pub fn ask_app_to_browse(dir: &std::path::Path, repo: &str, url: &str) -> Result<(), String> {
     policy::check_loopback(url)?;
+    if !crate::tool_config::feature_enabled(crate::tool_config::SURFACE_BROWSER_FEATURE) {
+        return Err(DISABLED.to_owned());
+    }
     #[cfg(target_os = "macos")]
     {
         use crate::desktop::instance::{reach_owner, Request};
@@ -144,6 +147,9 @@ pub fn ask_app_to_browse(dir: &std::path::Path, repo: &str, url: &str) -> Result
 
 /// What the commands answer where browser sessions are not built.
 pub const UNSUPPORTED: &str = "Browser sessions are available on macOS only for now";
+
+/// What the commands and browse requests answer while `surface:browser` is turned off.
+pub const DISABLED: &str = "Embedded browser is turned off in Settings -> Features";
 
 /// The longest URL and title passed on from a page, in characters.
 pub const MAX_URL_CHARS: usize = 2048;

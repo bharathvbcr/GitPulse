@@ -240,6 +240,21 @@ describe("surface ids close the door to their plane", () => {
     // the action registry (palette mods, slot buttons, keymap) refuses it
     expect(runRegisteredAction(`surface.${name}`, [id])).toBe(false);
   });
+
+  it("surface:browser disables terminal-new-browser with DISABLED_REASON", () => {
+    const id = "surface:browser";
+    expect(surfaceDisabled("browser", [id])).toBe(true);
+    expect(surfaceDisabled("browser", [])).toBe(false);
+    expect(featureReasonForItem("terminal-new-browser", [id])).toBe(DISABLED_REASON);
+    expect(featureReasonForItem("terminal-new-browser", [])).toBeUndefined();
+
+    live.disabled = [id];
+    const item = buildCommands(repoState("work"), () => {}).find(
+      (entry) => entry.id === "terminal-new-browser",
+    );
+    live.disabled = [];
+    expect(item?.disabledReason).toBe(DISABLED_REASON);
+  });
 });
 
 describe("hide ids only hide, and say so", () => {

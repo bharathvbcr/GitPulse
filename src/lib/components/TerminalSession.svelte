@@ -408,6 +408,8 @@
   import { createRevealPin } from "../terminal/revealPin";
   import { openExternal } from "../desktop/openExternal";
   import { isLoopbackUrl } from "../browser/browserSession";
+  import { featureStore } from "../features/featureStore";
+  import { surfaceDisabled } from "../features/clamp";
   import { terminalLaunchRequests } from "../terminal/launchRequests";
   import { requestRepositoryTrust } from "../repos/repositoryTrust";
   import { repoStore } from "../stores/repoStore";
@@ -1328,7 +1330,11 @@
 
   /** Whether a clicked link goes to a browser session rather than the system browser. */
   function opensInBrowserSession(url: string): boolean {
-    return get(hostPlatform).browser_sessions && isLoopbackUrl(url);
+    return (
+      get(hostPlatform).browser_sessions &&
+      !surfaceDisabled("browser", get(featureStore).disabled) &&
+      isLoopbackUrl(url)
+    );
   }
 
   /** Hover text for a link, so the target is readable before it is clicked. */
@@ -2240,8 +2246,10 @@
             lifecycle?.fail(decision.failure, true);
           }
           if (!disposed) {
+            const browserEnabled =
+              $hostPlatform.browser_sessions && !surfaceDisabled("browser", $featureStore.disabled);
             if (
-              onscreen && !devServerUrl && $hostPlatform.browser_sessions &&
+              onscreen && !devServerUrl && browserEnabled &&
               bytes.length > 0 && bytes.length <= SERVER_URL_SCAN_MAX_BYTES && chunkMayHoldUrlScheme(bytes)
             ) portGate.hint(Date.now());
             // What a taken-over session printed before this view arrived is history,
@@ -2250,7 +2258,7 @@
               ? null
               : scanChunkForServerUrl(
                   bytes,
-                  { browserSessions: $hostPlatform.browser_sessions, onscreen, devServerUrl },
+                  { browserSessions: browserEnabled, onscreen, devServerUrl },
                   outputTextDecoder,
                 );
             // Only a hint: the chip waits for the radar to find the port listening,
@@ -3485,7 +3493,8 @@
       !devServerUrl &&
       Boolean(startedIn) &&
       Boolean(nativeSessionId) &&
-      $hostPlatform.browser_sessions;
+      $hostPlatform.browser_sessions &&
+      !surfaceDisabled("browser", $featureStore.disabled);
     if (!canProbe) return;
     const sessionId = nativeSessionId;
     return untrack(() => {
@@ -3523,7 +3532,14 @@
    */
   function askDevServerRadar(options: { commandEnded?: boolean } = {}) {
     const sessionId = nativeSessionId;
-    if (!sessionId || devServerAskInFlight || disposed || exited || !$hostPlatform.browser_sessions) return;
+    if (
+      !sessionId ||
+      devServerAskInFlight ||
+      disposed ||
+      exited ||
+      !$hostPlatform.browser_sessions ||
+      surfaceDisabled("browser", $featureStore.disabled)
+    ) return;
     devServerAskInFlight = true;
     void invoke<number[]>("cmd_terminal_listening_ports", { sessionId })
       .then((ports) => {
@@ -3538,7 +3554,14 @@
 
   /** While the chip is up, undismissed and on screen, its server is checked on a slow cadence of its own. */
   $effect(() => {
-    if (!devServerUrl || devServerUrl === dismissedDevServerUrl || !onscreen || !nativeSessionId || !$hostPlatform.browser_sessions) return;
+    if (
+      !devServerUrl ||
+      devServerUrl === dismissedDevServerUrl ||
+      !onscreen ||
+      !nativeSessionId ||
+      !$hostPlatform.browser_sessions ||
+      surfaceDisabled("browser", $featureStore.disabled)
+    ) return;
     return untrack(() => createAdaptiveTimer(() => askDevServerRadar(), DEV_SERVER_RECHECK_MS));
   });
 
@@ -4121,7 +4144,7 @@
         {#if lastExitCode !== null && lastExitCode !== 0}
           <span class="text-micro font-mono text-danger shrink-0" title="Last command exit status">exit {lastExitCode}</span>
         {/if}
-        {#if devServerUrl && devServerUrl !== dismissedDevServerUrl && $hostPlatform.browser_sessions}
+        {#if devServerUrl && devServerUrl !== dismissedDevServerUrl && $hostPlatform.browser_sessions && !surfaceDisabled("browser", $featureStore.disabled)}
           {@const previewPort = (() => { try { return new URL(devServerUrl).port; } catch { return ""; } })()}
           <span class="inline-flex items-center gap-0.5 shrink-0">
             <button

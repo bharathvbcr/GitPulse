@@ -48,7 +48,8 @@
       "enum": [
         "surface:fleet",
         "surface:tasks",
-        "surface:agents"
+        "surface:agents",
+        "surface:browser"
       ]
     },
     "hide": {

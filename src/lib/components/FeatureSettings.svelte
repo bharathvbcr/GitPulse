@@ -1,6 +1,7 @@
 <script lang="ts">
   import Checkbox from "./Checkbox.svelte";
   import { featureStore } from "../features/featureStore";
+  import { hostPlatform } from "../stores/platformStore";
   import {
     FEATURE_CATALOG,
     PINNED_FEATURES,
@@ -52,7 +53,13 @@
     },
   };
 
-  const entries = $derived(FEATURE_CATALOG.filter((entry) => entry.kind === KIND[group]));
+  const entries = $derived(
+    FEATURE_CATALOG.filter(
+      (entry) =>
+        entry.kind === KIND[group] &&
+        (entry.id !== "surface:browser" || $hostPlatform.browser_sessions),
+    ),
+  );
   const pinned = $derived(
     PINNED_FEATURES.filter((entry) =>
       group === "views" ? entry.id.startsWith("view:") : group === "sections" ? entry.id.startsWith("section:") : false,

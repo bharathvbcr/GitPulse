@@ -1064,6 +1064,16 @@ fn replay_pending_events<R: Runtime>(app: &AppHandle<R>, events: Vec<PendingMain
             }
             return;
         }
+        if matches!(event, PendingMainEvent::Browse { .. })
+            && !crate::tool_config::feature_enabled(crate::tool_config::SURFACE_BROWSER_FEATURE)
+        {
+            log::info!(
+                target: "browser",
+                "dropping queued browser request while {} is turned off in Settings -> Features",
+                crate::tool_config::SURFACE_BROWSER_FEATURE
+            );
+            continue;
+        }
         let (event_name, body) = event.into_emit_parts();
         if let Err(error) = app.emit_to("main", &event_name, body) {
             log::warn!(target: "desktop", "could not replay queued {event_name} to main: {error}");
