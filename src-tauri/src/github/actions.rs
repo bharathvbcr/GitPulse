@@ -25,6 +25,20 @@ const GH_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// is reported instead of silently looking complete.
 pub const WORKFLOW_DISPLAY_LIMIT: usize = 50;
 
+/// Cap on inline failed workflow-run log payloads returned to the WebView.
+/// Mirrors `MAX_PR_DIFF_BYTES` in `github/mod.rs`, keeping the failure tail on
+/// a UTF-8 line boundary so large CI logs cannot stall the WebView.
+pub const MAX_RUN_LOG_BYTES: usize = 128 * 1024;
+
+/// Sanitized, bounded failed job log output from `gh run view <run_id> --log-failed`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkflowRunFailedLog {
+    pub run_id: u64,
+    pub log: String,
+    pub truncated: bool,
+    pub total_bytes: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowInfo {
     pub id: u64,
@@ -242,6 +256,145 @@ pub fn cancel_workflow_run(
     run_gh_in(repo_path, &args)
 }
 
+/// The exact argv [`fetch_run_failed_logs`] runs (`gh run view <id> --log-failed`).
+/// Read-only; invoked strictly on user click from the PR Checks tab.
+pub fn run_failed_logs_argv(remote: &GitHubRepoRef, run_id: u64) -> Result<Vec<String>, String> {
+    validate_run_id(run_id)?;
+    let mut args = vec![
+        "gh".to_string(),
+        "run".to_string(),
+        "view".to_string(),
+        run_id.to_string(),
+        "--log-failed".to_string(),
+    ];
+    args.extend(super::gh_repo_flags(remote));
+    Ok(args)
+}
+
+/// Strips ANSI escape sequences (CSI, OSC, DCS/PM/APC/SOS, 2-byte escapes, lone ESC)
+/// without swallowing trailing text.
+fn strip_ansi_sequences(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            None => {}
+            Some('[') => {
+                for next in chars.by_ref() {
+                    if ('\u{40}'..='\u{7e}').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            Some(']' | 'P' | 'X' | '^' | '_') => {
+                while let Some(next) = chars.next() {
+                    if next == '\u{7}' {
+                        break;
+                    }
+                    if next == '\u{1b}' {
+                        if chars.peek() == Some(&'\\') {
+                            chars.next();
+                        }
+                        break;
+                    }
+                }
+            }
+            Some(c) if ('\u{20}'..='\u{2f}').contains(&c) => {
+                while chars
+                    .next_if(|n| ('\u{20}'..='\u{2f}').contains(n))
+                    .is_some()
+                {}
+                chars.next();
+            }
+            Some(_) => {}
+        }
+    }
+    out
+}
+
+/// Strips ANSI escape sequences, Unicode bidirectional overrides, and unsafe
+/// control characters from workflow log text while preserving newlines and tabs.
+pub fn sanitize_run_log(raw: &str) -> String {
+    let stripped = strip_ansi_sequences(raw);
+    let mut out = String::with_capacity(stripped.len());
+    let mut chars = stripped.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\r' {
+            if chars.peek() == Some(&'\n') {
+                continue;
+            }
+            out.push('\n');
+            continue;
+        }
+        if super::is_unsafe_gh_control_or_bidi(c, true) {
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Sanitizes and bounds `gh run view --log-failed` output to [`MAX_RUN_LOG_BYTES`]
+/// on a UTF-8 line boundary, keeping the failure tail when truncation occurs.
+pub fn parse_run_failed_logs(run_id: u64, raw: &str) -> WorkflowRunFailedLog {
+    let sanitized = sanitize_run_log(raw);
+    let total_bytes = sanitized.len();
+    if total_bytes <= MAX_RUN_LOG_BYTES {
+        return WorkflowRunFailedLog {
+            run_id,
+            log: sanitized,
+            truncated: false,
+            total_bytes,
+        };
+    }
+    let mut start = total_bytes - MAX_RUN_LOG_BYTES;
+    while start < total_bytes && !sanitized.is_char_boundary(start) {
+        start += 1;
+    }
+    let line_start = sanitized[start..]
+        .find('\n')
+        .map(|offset| start + offset + 1)
+        .filter(|pos| *pos < total_bytes)
+        .unwrap_or(start);
+    WorkflowRunFailedLog {
+        run_id,
+        log: sanitized[line_start..].to_string(),
+        truncated: true,
+        total_bytes,
+    }
+}
+
+/// Fetches failed job logs for one GitHub Actions workflow run via
+/// `gh run view <run_id> --log-failed`. Read-only.
+pub fn fetch_run_failed_logs(
+    repo_path: &str,
+    run_id: u64,
+) -> Result<WorkflowRunFailedLog, CommandError> {
+    validate_run_id(run_id)?;
+    let repo = validate_repo(repo_path)?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let args = run_failed_logs_argv(&remote, run_id)?;
+    let refs: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
+    let output = capture_command("gh", &refs, Some(&repo), GH_CALL_TIMEOUT, &[])?;
+    if !output.success {
+        let err = crate::engine::process::byte_tail(&output.stderr, MAX_GH_ERROR_BYTES);
+        return Err(if err.is_empty() {
+            format!("gh exited {}", output.status_code).into()
+        } else {
+            err.trim().to_string().into()
+        });
+    }
+    Ok(parse_run_failed_logs(run_id, &output.stdout_text()))
+}
+
 /// Run ids are positive database ids; zero would be a fabricated target.
 fn validate_run_id(run_id: u64) -> Result<(), String> {
     if run_id == 0 {
@@ -440,8 +593,58 @@ mod tests {
             trigger_workflow_argv(&r, "ci.yml", "main").unwrap(),
             rerun_run_argv(&r, 1).unwrap(),
             cancel_run_argv(&r, 1).unwrap(),
+            run_failed_logs_argv(&r, 1).unwrap(),
         ] {
             assert_eq!(argv.first().map(String::as_str), Some("gh"));
         }
+    }
+
+    #[test]
+    fn run_failed_logs_argv_pins_repo_and_rejects_zero() {
+        let ghes = remote("acme.ghe.com");
+        assert_eq!(
+            run_failed_logs_argv(&ghes, 99).unwrap(),
+            vec![
+                "gh",
+                "run",
+                "view",
+                "99",
+                "--log-failed",
+                "--repo",
+                "acme.ghe.com/acme/gitpulse",
+            ]
+        );
+        assert_eq!(
+            run_failed_logs_argv(&remote("github.com"), 0).unwrap_err(),
+            "Invalid workflow run id"
+        );
+    }
+
+    #[test]
+    fn parse_run_failed_logs_strips_ansi_and_control_characters() {
+        let raw = "\u{1b}[31mERROR\u{1b}[0m:\tbad\u{7}\u{202e}token\r\nnext line\u{1b}]8;;https://example.test\u{7}link\u{1b}]8;;\u{7}\n";
+        let parsed = parse_run_failed_logs(42, raw);
+        assert_eq!(parsed.run_id, 42);
+        assert!(!parsed.truncated);
+        assert_eq!(parsed.log, "ERROR:\tbadtoken\nnext linelink\n");
+        assert_eq!(parsed.total_bytes, parsed.log.len());
+    }
+
+    #[test]
+    fn parse_run_failed_logs_bounds_tail_on_utf8_line_boundary() {
+        let line = "job\tstep\t2026-01-01T00:00:00Z ❌ failure payload — café\n";
+        let repeats = (MAX_RUN_LOG_BYTES / line.len()) + 50;
+        let mut raw = String::with_capacity(line.len() * repeats + 32);
+        for i in 0..repeats {
+            raw.push_str(&format!("{i:05} {line}"));
+        }
+        let parsed = parse_run_failed_logs(77, &raw);
+        assert!(parsed.truncated);
+        assert_eq!(parsed.total_bytes, raw.len());
+        assert!(parsed.log.len() <= MAX_RUN_LOG_BYTES);
+        // Must start on a clean line boundary and keep the very last failure line.
+        let last_prefix = format!("{:05} ", repeats - 1);
+        assert!(parsed.log.contains(&last_prefix));
+        assert!(!parsed.log.starts_with("job\tstep"));
     }
 }

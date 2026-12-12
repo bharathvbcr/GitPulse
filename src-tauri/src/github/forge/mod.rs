@@ -112,6 +112,7 @@ impl From<ForgePullRequest> for PullRequestInfo {
             url: pr.url,
             is_draft: pr.is_draft,
             ci_status: pr.ci_status,
+            check_counts: crate::github::PrCheckCounts::default(),
             created_at: pr.created_at,
             updated_at: pr.updated_at,
             review_decision: String::new(),

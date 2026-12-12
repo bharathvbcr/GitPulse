@@ -22,7 +22,24 @@
     openPullRequestWorktree,
     withVerdict,
   } from "../../github/prActions";
-  import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
+  import type {
+    PrCheckItem,
+    PrMergeMethod,
+    PrReviewVerdict,
+    PullRequestDetail,
+    PullRequestDiff,
+    WorkflowRunFailedLog,
+  } from "../../github/types";
+  import {
+    checkBucketLabel,
+    checkBucketTone,
+    formatByteSize,
+    formatCheckCountsLabel,
+    formatCheckCountsTooltip,
+    sortPrChecks,
+  } from "../../github/prChecks";
+  import { openExternal } from "../../desktop/openExternal";
+  import { copyText } from "../../desktop/clipboard";
   import { shortHash } from "../../format";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
   import {
@@ -171,13 +188,99 @@
       `Merged #${number}.`,
     );
   }
-  let activeTab = $state<"overview" | "files">("overview");
+  let activeTab = $state<"overview" | "files" | "checks">("overview");
   let diff = $state<PullRequestDiff | null>(null);
   let diffLoading = $state(false);
   let diffError = $state<string | null>(null);
   let diffGuard: AsyncGuard | null = null;
   let loadedDiffKey = "";
   let sendingComments = $state(false);
+
+  // On-demand failed workflow run logs: fetched strictly on user click,
+  // cached per `${repoPath}:${runId}` while this PR card stays open, and
+  // cancelled via `logGuard` on PR switch or card collapse.
+  let expandedCheckKey = $state<string | null>(null);
+  let loadingLogKey = $state<string | null>(null);
+  let logCache = $state<Record<string, WorkflowRunFailedLog>>({});
+  let logErrors = $state<Record<string, string>>({});
+  let logGuard: AsyncGuard | null = null;
+
+  const sortedChecks = $derived(sortPrChecks(detail?.checks ?? []));
+  const failedCheckCount = $derived(
+    detail?.check_counts?.failed ?? sortedChecks.filter((c) => c.bucket === "failure").length,
+  );
+  const totalCheckCount = $derived(detail?.check_counts?.total ?? sortedChecks.length);
+
+  function checkRowKey(check: PrCheckItem, index: number): string {
+    return `${check.run_id ?? "ext"}:${check.name}:${check.details_url}:${index}`;
+  }
+
+  function runLogCacheKey(runId: number): string {
+    return `${repoPath}:${runId}`;
+  }
+
+  async function loadFailedLogs(runId: number, force = false) {
+    const cacheKey = runLogCacheKey(runId);
+    if (!force && logCache[cacheKey]) return;
+    logGuard?.cancel();
+    const guard = createAsyncGuard();
+    logGuard = guard;
+    loadingLogKey = cacheKey;
+    if (logErrors[cacheKey]) {
+      const nextErrors = { ...logErrors };
+      delete nextErrors[cacheKey];
+      logErrors = nextErrors;
+    }
+    try {
+      const payload = await invoke<WorkflowRunFailedLog>("cmd_github_run_failed_logs", {
+        repoPath,
+        runId,
+      });
+      if (guard.isLive()) {
+        logCache = { ...logCache, [cacheKey]: payload };
+      }
+    } catch (error) {
+      if (guard.isLive()) {
+        logErrors = {
+          ...logErrors,
+          [cacheKey]: failure("load", `failed logs for run #${runId}`, error),
+        };
+      }
+    } finally {
+      if (guard.isLive() && loadingLogKey === cacheKey) {
+        loadingLogKey = null;
+      }
+    }
+  }
+
+  function toggleFailedLogs(check: PrCheckItem, index: number) {
+    if (check.run_id === null) return;
+    const rowKey = checkRowKey(check, index);
+    if (expandedCheckKey === rowKey) {
+      expandedCheckKey = null;
+      return;
+    }
+    expandedCheckKey = rowKey;
+    void loadFailedLogs(check.run_id);
+  }
+
+  async function copyFailedLog(logText: string) {
+    const copied = await copyText(logText);
+    if (copied) {
+      toastStore.success("Copied failed job logs to clipboard.");
+    } else {
+      toastStore.error("Couldn't copy failed job logs to clipboard.");
+    }
+  }
+
+  async function openCheckExternal(url: string) {
+    if (!url) return;
+    try {
+      await openExternal(url);
+    } catch (error) {
+      actionError = failure("open", "the check on GitHub", error);
+    }
+  }
 
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
@@ -235,7 +338,7 @@
     }
   }
 
-  function selectTab(tab: "overview" | "files") {
+  function selectTab(tab: "overview" | "files" | "checks") {
     activeTab = tab;
     if (tab === "files") void loadDiff();
   }
@@ -243,13 +346,19 @@
   $effect(() => {
     void `${repoPath}:${number}`;
     diffGuard?.cancel();
+    logGuard?.cancel();
     activeTab = "overview";
     diff = null;
     diffLoading = false;
     diffError = null;
     loadedDiffKey = "";
+    expandedCheckKey = null;
+    loadingLogKey = null;
+    logCache = {};
+    logErrors = {};
     return () => {
       diffGuard?.cancel();
+      logGuard?.cancel();
     };
   });
 
@@ -274,7 +383,9 @@
       <span>by {detail.author || "unknown"}</span>
       <span>{detail.head_ref} → {detail.base_ref} @ {shortHash(detail.head_oid)}</span>
       <span><span class="text-ok">+{detail.additions}</span> <span class="text-danger">−{detail.deletions}</span> in {detail.changed_files} files</span>
-      <span>CI {detail.ci_status}</span>
+      <span title={formatCheckCountsTooltip(detail.check_counts) || `CI ${detail.ci_status}`}>
+        {formatCheckCountsLabel(detail.ci_status, detail.check_counts)}
+      </span>
       <span>{detail.mergeable.toLowerCase()} · {detail.merge_state.toLowerCase()}</span>
       {#if detail.review_decision}<span>{detail.review_decision.toLowerCase().replace("_", " ")}</span>{/if}
       {#if !open}<span class="gp-chip" data-tone="neutral">{detail.state.toLowerCase()}</span>{/if}
@@ -316,8 +427,150 @@
         {/if}
         <span>Files ({detail.changed_files})</span>
       </button>
+      <button
+        type="button"
+        role="tab"
+        class="gp-seg-btn px-2! text-micro"
+        aria-selected={activeTab === "checks"}
+        data-active={activeTab === "checks" ? "true" : "false"}
+        data-testid="pr-tab-checks"
+        onclick={() => selectTab("checks")}
+      >
+        {#if macos && activeTab === "checks"}
+          <span
+            class="gp-liquid-selection gp-gpu"
+            aria-hidden="true"
+            in:receiveSelection={{ key: "pr-detail-view" }}
+            out:sendSelection={{ key: "pr-detail-view" }}
+          ></span>
+        {/if}
+        <span class="inline-flex items-center gap-1">
+          <span>Checks{#if totalCheckCount > 0}&nbsp;({totalCheckCount}){/if}</span>
+          {#if failedCheckCount > 0}
+            <span class="gp-chip" data-tone="danger" data-testid="pr-checks-fail-badge">{failedCheckCount}</span>
+          {/if}
+        </span>
+      </button>
     </div>
-    {#if activeTab === "files"}
+    {#if activeTab === "checks"}
+      <div class="space-y-2" data-testid="pr-checks-panel">
+        {#if detail.check_counts && detail.check_counts.total > 0}
+          <div class="flex flex-wrap items-center gap-2 text-meta text-textMuted font-mono" data-testid="pr-checks-summary">
+            <span>{detail.check_counts.total} total</span>
+            {#if detail.check_counts.failed > 0}
+              <span class="text-danger">{detail.check_counts.failed} failed</span>
+            {/if}
+            {#if detail.check_counts.pending > 0}
+              <span class="text-warn">{detail.check_counts.pending} pending</span>
+            {/if}
+            {#if detail.check_counts.passed > 0}
+              <span class="text-ok">{detail.check_counts.passed} passed</span>
+            {/if}
+            {#if detail.check_counts.neutral > 0}
+              <span>{detail.check_counts.neutral} skipped</span>
+            {/if}
+          </div>
+        {/if}
+        {#if sortedChecks.length === 0}
+          <div class="text-textMuted italic" data-testid="pr-checks-empty">No checks reported for this pull request.</div>
+        {:else}
+          <div class="space-y-1.5">
+            {#each sortedChecks as check, idx (checkRowKey(check, idx))}
+              {@const rowKey = checkRowKey(check, idx)}
+              {@const isExpanded = expandedCheckKey === rowKey}
+              {@const cacheKey = check.run_id !== null ? runLogCacheKey(check.run_id) : null}
+              {@const logPayload = cacheKey ? logCache[cacheKey] : undefined}
+              {@const logErr = cacheKey ? logErrors[cacheKey] : undefined}
+              {@const logLoading = cacheKey !== null && loadingLogKey === cacheKey}
+              <div class="rounded-lg border border-edge bg-surface/60 p-2 space-y-2" data-testid="pr-check-row" data-bucket={check.bucket}>
+                <div class="flex items-center justify-between gap-2 flex-wrap">
+                  <div class="min-w-0 flex items-center gap-2 flex-wrap">
+                    <span class="gp-chip shrink-0" data-tone={checkBucketTone(check.bucket)}>
+                      {checkBucketLabel(check)}
+                    </span>
+                    <span class="font-medium text-textPrimary truncate">{check.name}</span>
+                    {#if check.workflow_name}
+                      <span class="text-meta text-textMuted font-mono truncate">{check.workflow_name}</span>
+                    {/if}
+                  </div>
+                  <div class="flex items-center gap-1.5 shrink-0">
+                    {#if check.bucket === "failure" && check.run_id !== null}
+                      <button
+                        type="button"
+                        class="gp-btn"
+                        data-size="sm"
+                        data-testid="pr-check-view-logs"
+                        aria-expanded={isExpanded}
+                        onclick={() => toggleFailedLogs(check, idx)}
+                      >
+                        {isExpanded ? "Hide failed logs" : "View failed logs"}
+                      </button>
+                    {/if}
+                    {#if check.details_url}
+                      <button
+                        type="button"
+                        class="gp-btn"
+                        data-variant="ghost"
+                        data-size="sm"
+                        data-testid="pr-check-open-github"
+                        onclick={() => void openCheckExternal(check.details_url)}
+                      >
+                        Open on GitHub
+                      </button>
+                    {/if}
+                  </div>
+                </div>
+                {#if isExpanded && check.run_id !== null}
+                  <div class="rounded-lg border border-edge bg-background/80 p-2 space-y-2" data-testid="pr-check-log-panel">
+                    {#if logLoading && !logPayload}
+                      <Skeleton variant="text" count={3} />
+                    {:else if logErr}
+                      <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert">
+                        <span class="min-w-0 flex-1">{logErr}</span>
+                        <button
+                          type="button"
+                          class="gp-btn shrink-0"
+                          data-size="sm"
+                          onclick={() => void loadFailedLogs(check.run_id!, true)}
+                        >
+                          Try again
+                        </button>
+                      </div>
+                    {:else if logPayload}
+                      <div class="flex items-center justify-between gap-2 flex-wrap text-meta text-textMuted font-mono">
+                        <span>
+                          Run #{logPayload.run_id}
+                          {#if logPayload.truncated}
+                            <span class="ml-2 text-warn" data-testid="pr-check-log-truncated">
+                              Truncated: showing tail of {formatByteSize(logPayload.total_bytes)}
+                            </span>
+                          {/if}
+                        </span>
+                        <button
+                          type="button"
+                          class="gp-btn"
+                          data-size="sm"
+                          data-testid="pr-check-copy-logs"
+                          disabled={!logPayload.log}
+                          onclick={() => void copyFailedLog(logPayload.log)}
+                        >
+                          Copy logs
+                        </button>
+                      </div>
+                      {#if logPayload.log.trim()}
+                        <pre class="max-h-72 overflow-auto rounded border border-edge bg-background p-2 font-mono text-micro text-textPrimary whitespace-pre-wrap break-all" data-testid="pr-check-log-output">{logPayload.log}</pre>
+                      {:else}
+                        <div class="text-textMuted italic">No failed log output returned for this workflow run.</div>
+                      {/if}
+                    {/if}
+                  </div>
+                {/if}
+              </div>
+            {/each}
+          </div>
+        {/if}
+      </div>
+    {:else if activeTab === "files"}
       {#if diffLoading && !diff}
         <Skeleton variant="text" count={4} />
       {:else if diffError}

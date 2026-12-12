@@ -30,9 +30,59 @@
         head_ref: "feat/search", base_ref: "main", head_oid: HEAD,
         body: number === 8 ? LONG_BODY : number === 9 ? "" : "Adds repository search.", body_truncated: number === 8,
         additions: 12, deletions: 3, changed_files: 2, mergeable: "MERGEABLE", merge_state: "CLEAN",
-        review_decision: number === 7 ? "" : "APPROVED", ci_status: "success",
+        review_decision: number === 7 ? "" : "APPROVED",
+        ci_status: number === 7 ? "failure" : "success",
+        check_counts: number === 7
+          ? { total: 4, passed: 1, failed: 2, pending: 1, neutral: 0 }
+          : { total: 1, passed: 1, failed: 0, pending: 0, neutral: 0 },
+        checks: number === 7
+          ? [
+              {
+                name: "unit-tests (ubuntu-latest)",
+                workflow_name: "CI",
+                bucket: "failure",
+                state: "FAILURE",
+                details_url: "https://github.com/acme/gitpulse/actions/runs/98765/job/111",
+                run_id: 98765,
+              },
+              {
+                name: "codecov/patch",
+                workflow_name: "",
+                bucket: "failure",
+                state: "FAILURE",
+                details_url: "https://codecov.io/gh/acme/gitpulse/pull/7",
+                run_id: null,
+              },
+              {
+                name: "build-macos",
+                workflow_name: "CI",
+                bucket: "pending",
+                state: "IN_PROGRESS",
+                details_url: "https://github.com/acme/gitpulse/actions/runs/98766/job/222",
+                run_id: 98766,
+              },
+              {
+                name: "lint",
+                workflow_name: "CI",
+                bucket: "success",
+                state: "SUCCESS",
+                details_url: "https://github.com/acme/gitpulse/actions/runs/98765/job/333",
+                run_id: 98765,
+              },
+            ]
+          : [
+              {
+                name: "lint",
+                workflow_name: "CI",
+                bucket: "success",
+                state: "SUCCESS",
+                details_url: "https://github.com/acme/gitpulse/actions/runs/55555/job/1",
+                run_id: 55555,
+              },
+            ],
       });
       const sent = [];
+      const failedLogCalls = [];
       let views = 0;
       /** The next action gh refuses, with gh's own words. */
       let refuseNext = null;
@@ -67,6 +117,14 @@
           case "cmd_github_checkout_pr":
             sent.push({ kind: "checkout", number: args.number });
             return { policy: null, output: `Switched to pr/${args.number}` };
+          case "cmd_github_run_failed_logs":
+            failedLogCalls.push({ repoPath: args.repoPath, runId: args.runId });
+            return {
+              run_id: args.runId,
+              log: "unit-tests\tRun vitest\tFAIL src/lib/github/prChecks.test.ts\nAssertionError: expected 2 to equal 1\n",
+              truncated: true,
+              total_bytes: 262144,
+            };
           default: throw new Error(`Unimplemented fixture: ${cmd}`);
         }
       }, { shouldMockEvents: true });
@@ -220,6 +278,38 @@
             sent.at(-1).kind === "worktree" && sent.at(-1).number === 9 &&
             sent.at(-1).cowCaches === true && sent.at(-1).runHooks === false &&
             sent.filter(action => action.kind === "checkout").length === 1);
+
+          // --- PR Checks tab & on-demand failed logs -------------------------
+          check("expanding PR details never pre-fetches failed job logs", () => failedLogCalls.length === 0);
+          check("Checks tab displays a failure count badge", () =>
+            open.querySelector('[data-testid="pr-checks-fail-badge"]')?.textContent.trim() === "2");
+          open.querySelector('[data-testid="pr-tab-checks"]').click();
+          await until(() => !!open.querySelector('[data-testid="pr-checks-panel"]'));
+          check("switching to Checks tab still fetches zero failed logs automatically", () => failedLogCalls.length === 0);
+          const checkRows = [...open.querySelectorAll('[data-testid="pr-check-row"]')];
+          check("Checks tab lists all checks failure-first", () =>
+            checkRows.length === 4 &&
+            checkRows[0].dataset.bucket === "failure" &&
+            checkRows[1].dataset.bucket === "failure" &&
+            checkRows[2].dataset.bucket === "pending" &&
+            checkRows[3].dataset.bucket === "success");
+          check("third-party failed check hides Actions log button and offers Open on GitHub", () =>
+            !checkRows[1].querySelector('[data-testid="pr-check-view-logs"]') &&
+            !!checkRows[1].querySelector('[data-testid="pr-check-open-github"]'));
+          checkRows[0].querySelector('[data-testid="pr-check-view-logs"]').click();
+          await until(() => !!open.querySelector('[data-testid="pr-check-log-output"]'));
+          check("clicking View failed logs fetches bounded logs and shows truncation notice and copy button", () =>
+            failedLogCalls.length === 1 &&
+            failedLogCalls[0].runId === 98765 &&
+            open.querySelector('[data-testid="pr-check-log-output"]').textContent.includes("AssertionError") &&
+            !!open.querySelector('[data-testid="pr-check-log-truncated"]') &&
+            !!open.querySelector('[data-testid="pr-check-copy-logs"]'));
+          // Hide and re-open uses the in-card cache without a second IPC call.
+          checkRows[0].querySelector('[data-testid="pr-check-view-logs"]').click();
+          await tick();
+          checkRows[0].querySelector('[data-testid="pr-check-view-logs"]').click();
+          await until(() => !!open.querySelector('[data-testid="pr-check-log-output"]'));
+          check("re-opening failed logs for the same run reuses the cache", () => failedLogCalls.length === 1);
 
           check("no unhandled runtime errors", () => errors.length === 0);
           report();

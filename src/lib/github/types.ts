@@ -99,6 +99,17 @@ export interface WorkflowsReport {
   error: string | null;
 }
 
+/**
+ * Mirrors `WorkflowRunFailedLog` in src-tauri/src/github/actions.rs
+ * (`gh run view <run_id> --log-failed`, sanitized and tail-bounded).
+ */
+export interface WorkflowRunFailedLog {
+  run_id: number;
+  log: string;
+  truncated: boolean;
+  total_bytes: number;
+}
+
 /** One executed (or skipped) step of a local CI run. */
 export interface CiStepResult {
   name: string;
@@ -182,6 +193,27 @@ export interface GitHubContextBase {
   warnings?: string[];
 }
 
+/** Mirrors `PrCheckCounts` in src-tauri/src/github/mod.rs. */
+export interface PrCheckCounts {
+  total: number;
+  passed: number;
+  failed: number;
+  pending: number;
+  neutral: number;
+}
+
+/** Mirrors `PrCheckItem` in src-tauri/src/github/mod.rs. */
+export interface PrCheckItem {
+  name: string;
+  workflow_name: string;
+  /** `failure` | `pending` | `success` | `neutral` | `unknown`. */
+  bucket: string;
+  state: string;
+  details_url: string;
+  /** GitHub Actions workflow run ID extracted from `details_url`, or null for external checks. */
+  run_id: number | null;
+}
+
 /** Mirrors `PullRequestInfo` in src-tauri/src/github/mod.rs field for field. */
 export interface PullRequestInfo {
   number: number;
@@ -192,6 +224,8 @@ export interface PullRequestInfo {
   url: string;
   is_draft: boolean;
   ci_status: string;
+  /** Structured counts from `statusCheckRollup` with zero extra `gh` calls. */
+  check_counts?: PrCheckCounts;
   created_at: string;
   updated_at: string;
   review_decision: string;
@@ -225,6 +259,8 @@ export interface PullRequestDetail {
   merge_state: string;
   review_decision: string;
   ci_status: string;
+  check_counts?: PrCheckCounts;
+  checks?: PrCheckItem[];
 }
 
 /** Mirrors `PullRequestDiff` in src-tauri/src/github/mod.rs (`gh pr diff`). */

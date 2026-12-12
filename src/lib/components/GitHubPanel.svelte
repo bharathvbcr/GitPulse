@@ -7,6 +7,7 @@
     summarizeVelocity,
   } from "../github/prVelocity";
   import type { WorkflowsReport, GitHubContext } from "../github/types";
+  import { formatCheckCountsLabel, formatCheckCountsTooltip } from "../github/prChecks";
   import { notePullRequests } from "../github/pullRequestReads";
 
 
@@ -1290,7 +1291,13 @@
                       </div>
                       <div class="mt-1 text-meta text-textMuted font-mono">
                         {pr.head_ref} → {pr.base_ref}
-                        <span class="{ciClass(pr.ci_status)} ml-2">CI {pr.ci_status}</span>
+                        <span
+                          class="{ciClass(pr.ci_status)} ml-2"
+                          title={formatCheckCountsTooltip(pr.check_counts) || `CI ${pr.ci_status}`}
+                          data-testid="pr-row-checks"
+                        >
+                          {formatCheckCountsLabel(pr.ci_status, pr.check_counts)}
+                        </span>
                         <span class="ml-2" title="Open for {formatAge(openHours(pr, velocityNow))}">
                           open {formatAge(openHours(pr, velocityNow))}
                         </span>

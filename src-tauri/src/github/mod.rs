@@ -36,6 +36,30 @@ impl GitHubRepoRef {
     }
 }
 
+/// Aggregated status counts parsed from a pull request's `statusCheckRollup`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrCheckCounts {
+    pub total: u32,
+    pub passed: u32,
+    pub failed: u32,
+    pub pending: u32,
+    pub neutral: u32,
+}
+
+/// One status check or CheckRun entry parsed from a pull request's `statusCheckRollup`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrCheckItem {
+    pub name: String,
+    pub workflow_name: String,
+    /// Normalized bucket: `failure` | `pending` | `success` | `neutral` | `unknown`.
+    pub bucket: String,
+    /// Uppercased raw state/conclusion/status from GitHub (empty when unreported).
+    pub state: String,
+    pub details_url: String,
+    /// GitHub Actions workflow run ID extracted from `details_url` when available.
+    pub run_id: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PullRequestInfo {
     pub number: u64,
@@ -46,6 +70,9 @@ pub struct PullRequestInfo {
     pub url: String,
     pub is_draft: bool,
     pub ci_status: String,
+    /// Structured counts from `statusCheckRollup`, derived on list load with zero extra `gh` calls.
+    #[serde(default)]
+    pub check_counts: PrCheckCounts,
     /// RFC 3339, as gh emits it. Empty when gh did not supply it.
     pub created_at: String,
     pub updated_at: String,
@@ -811,49 +838,140 @@ fn check_state_is_pending(state: &str) -> bool {
     )
 }
 
-fn summarize_checks(value: &Option<serde_json::Value>) -> String {
+/// Extracts a positive GitHub Actions workflow run ID from a check's `detailsUrl`,
+/// e.g. `https://github.com/owner/repo/actions/runs/123456/job/789`.
+/// Returns `None` for third-party external CI URLs or malformed paths.
+pub fn extract_actions_run_id(url: &str) -> Option<u64> {
+    let without_fragment = url.split('#').next().unwrap_or(url);
+    let path = without_fragment
+        .split('?')
+        .next()
+        .unwrap_or(without_fragment);
+    let marker = "/actions/runs/";
+    let idx = path.find(marker)?;
+    let rest = &path[idx + marker.len()..];
+    let segment = rest.split('/').next()?;
+    if segment.is_empty() || !segment.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let id = segment.parse::<u64>().ok()?;
+    (id > 0).then_some(id)
+}
+
+fn extract_check_state(check: &serde_json::Value) -> String {
+    for key in ["state", "conclusion", "status"] {
+        if let Some(s) = check.get(key).and_then(|v| v.as_str()) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_ascii_uppercase();
+            }
+        }
+    }
+    String::new()
+}
+
+fn check_bucket_rank(bucket: &str) -> u8 {
+    match bucket {
+        "failure" => 0,
+        "pending" => 1,
+        "unknown" => 2,
+        "success" => 3,
+        "neutral" => 4,
+        _ => 5,
+    }
+}
+
+/// Parses `statusCheckRollup` into the legacy rollup `ci_status` word, structured
+/// [`PrCheckCounts`], and failure-first sorted [`PrCheckItem`] entries.
+pub fn parse_status_checks(
+    value: &Option<serde_json::Value>,
+) -> (String, PrCheckCounts, Vec<PrCheckItem>) {
     let Some(v) = value else {
-        return "unknown".into();
+        return ("unknown".into(), PrCheckCounts::default(), Vec::new());
     };
     let checks = match v {
-        serde_json::Value::Array(items) => items.clone(),
-        other => vec![other.clone()],
+        serde_json::Value::Array(items) => items.as_slice(),
+        other => std::slice::from_ref(other),
     };
     if checks.is_empty() {
-        return "none".into();
+        return ("none".into(), PrCheckCounts::default(), Vec::new());
     }
-    let mut pending = false;
-    let mut failed = false;
-    let mut unknown = false;
-    for check in &checks {
-        let state = check
-            .get("state")
-            .or_else(|| check.get("conclusion"))
-            .or_else(|| check.get("status"))
-            .and_then(|s| s.as_str())
-            .unwrap_or("")
-            .to_ascii_uppercase();
-        if state.is_empty() {
+    let mut counts = PrCheckCounts::default();
+    let mut has_unknown = false;
+    let mut items = Vec::with_capacity(checks.len());
+
+    for check in checks {
+        let state = extract_check_state(check);
+        let bucket = if state.is_empty() {
             // An entry with no readable state is a check we could not run
             // our logic on — it must never count as a pass.
-            unknown = true;
+            has_unknown = true;
+            "unknown"
         } else if check_state_is_failure(&state) {
-            failed = true;
+            counts.failed += 1;
+            "failure"
         } else if check_state_is_pending(&state) {
-            pending = true;
-        }
-        // SUCCESS / NEUTRAL / SKIPPED / COMPLETED fall through as passing:
-        // a rollup of only those genuinely has nothing red or in flight.
+            counts.pending += 1;
+            "pending"
+        } else if matches!(state.as_str(), "NEUTRAL" | "SKIPPED") {
+            counts.neutral += 1;
+            "neutral"
+        } else {
+            // SUCCESS / COMPLETED fall through as passing.
+            counts.passed += 1;
+            "success"
+        };
+        counts.total += 1;
+
+        let raw_name = check
+            .get("name")
+            .or_else(|| check.get("context"))
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Unnamed check");
+        let raw_workflow = check
+            .get("workflowName")
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        let raw_url = check
+            .get("detailsUrl")
+            .or_else(|| check.get("targetUrl"))
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+
+        let details_url = sanitize_gh_title(raw_url);
+        let run_id = extract_actions_run_id(&details_url);
+        items.push(PrCheckItem {
+            name: sanitize_gh_title(raw_name),
+            workflow_name: sanitize_gh_title(raw_workflow),
+            bucket: bucket.to_string(),
+            state,
+            details_url,
+            run_id,
+        });
     }
-    if failed {
+
+    // Sort failures to the top while preserving original order within each bucket.
+    items.sort_by_key(|item| check_bucket_rank(&item.bucket));
+
+    let ci_status = if counts.failed > 0 {
         "failure".into()
-    } else if pending {
+    } else if counts.pending > 0 {
         "pending".into()
-    } else if unknown {
+    } else if has_unknown {
         "unknown".into()
     } else {
         "success".into()
-    }
+    };
+
+    (ci_status, counts, items)
+}
+
+fn summarize_checks(value: &Option<serde_json::Value>) -> String {
+    parse_status_checks(value).0
 }
 
 fn gh_argv(remote: &GitHubRepoRef, leading: &[&str]) -> Vec<String> {
@@ -1215,24 +1333,28 @@ fn parse_pr_list(
     prs.truncate(display_limit);
     let prs = prs
         .into_iter()
-        .map(|pr| PullRequestInfo {
-            number: pr.number,
-            title: sanitize_gh_title(&pr.title),
-            state: pr.state,
-            head_ref: pr.head_ref_name,
-            base_ref: pr.base_ref_name,
-            url: pr.url,
-            is_draft: pr.is_draft,
-            ci_status: summarize_checks(&pr.status_check_rollup),
-            first_review_at: earliest_review(&pr.reviews),
-            created_at: pr.created_at.unwrap_or_default(),
-            updated_at: pr.updated_at.unwrap_or_default(),
-            review_decision: pr.review_decision.unwrap_or_default(),
-            is_cross_repository: pr.is_cross_repository,
-            head_owner: pr
-                .head_repository_owner
-                .map(|o| o.login)
-                .unwrap_or_default(),
+        .map(|pr| {
+            let (ci_status, check_counts, _) = parse_status_checks(&pr.status_check_rollup);
+            PullRequestInfo {
+                number: pr.number,
+                title: sanitize_gh_title(&pr.title),
+                state: pr.state,
+                head_ref: pr.head_ref_name,
+                base_ref: pr.base_ref_name,
+                url: pr.url,
+                is_draft: pr.is_draft,
+                ci_status,
+                check_counts,
+                first_review_at: earliest_review(&pr.reviews),
+                created_at: pr.created_at.unwrap_or_default(),
+                updated_at: pr.updated_at.unwrap_or_default(),
+                review_decision: pr.review_decision.unwrap_or_default(),
+                is_cross_repository: pr.is_cross_repository,
+                head_owner: pr
+                    .head_repository_owner
+                    .map(|o| o.login)
+                    .unwrap_or_default(),
+            }
         })
         .collect();
     Ok((prs, truncated))
@@ -2204,7 +2326,7 @@ const BIDI_OVERRIDE_CHARS: &[char] = &[
     '\u{2069}',
 ];
 
-fn is_unsafe_gh_control_or_bidi(c: char, preserve_body_whitespace: bool) -> bool {
+pub(crate) fn is_unsafe_gh_control_or_bidi(c: char, preserve_body_whitespace: bool) -> bool {
     if BIDI_OVERRIDE_CHARS.contains(&c) || crate::alerts::text::is_hidden(c) {
         return true;
     }
@@ -2823,6 +2945,10 @@ pub struct PullRequestDetail {
     pub merge_state: String,
     pub review_decision: String,
     pub ci_status: String,
+    #[serde(default)]
+    pub check_counts: PrCheckCounts,
+    #[serde(default)]
+    pub checks: Vec<PrCheckItem>,
 }
 
 /// How much of a pull request's description the detail view carries.
@@ -2888,6 +3014,7 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
     } else {
         clean_body
     };
+    let (ci_status, check_counts, checks) = parse_status_checks(&pr.status_check_rollup);
     Ok(PullRequestDetail {
         number: pr.number,
         title: sanitize_gh_title(&pr.title),
@@ -2906,7 +3033,9 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
         mergeable: pr.mergeable,
         merge_state: pr.merge_state_status,
         review_decision: pr.review_decision.unwrap_or_default(),
-        ci_status: summarize_checks(&pr.status_check_rollup),
+        ci_status,
+        check_counts,
+        checks,
     })
 }
 
@@ -4061,6 +4190,96 @@ mod tests {
             {"conclusion": "SUCCESS"}, {"weird": 1}
         ]));
         assert_eq!(summarize_checks(&mixed), "unknown");
+    }
+
+    #[test]
+    fn extract_actions_run_id_handles_actions_and_external_urls() {
+        assert_eq!(
+            extract_actions_run_id(
+                "https://github.com/acme/gitpulse/actions/runs/987654321/job/112233"
+            ),
+            Some(987654321)
+        );
+        assert_eq!(
+            extract_actions_run_id(
+                "https://acme.ghe.com/acme/gitpulse/actions/runs/42?pr=7#step:1"
+            ),
+            Some(42)
+        );
+        assert_eq!(
+            extract_actions_run_id("https://github.com/acme/gitpulse/actions/runs/0/job/1"),
+            None
+        );
+        assert_eq!(
+            extract_actions_run_id("https://app.circleci.com/pipelines/github/acme/repo/123"),
+            None
+        );
+        assert_eq!(extract_actions_run_id(""), None);
+    }
+
+    #[test]
+    fn parse_status_checks_counts_sorts_failure_first_and_extracts_run_ids() {
+        let rollup = Some(serde_json::json!([
+            {
+                "name": "lint",
+                "workflowName": "CI",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+                "detailsUrl": "https://github.com/acme/repo/actions/runs/100/job/1"
+            },
+            {
+                "name": "build",
+                "workflowName": "CI",
+                "status": "IN_PROGRESS",
+                "conclusion": null,
+                "detailsUrl": "https://github.com/acme/repo/actions/runs/101/job/2"
+            },
+            {
+                "context": "codecov/patch",
+                "state": "FAILURE",
+                "targetUrl": "https://codecov.io/gh/acme/repo/pull/7"
+            },
+            {
+                "name": "unit-tests",
+                "workflowName": "CI",
+                "status": "COMPLETED",
+                "conclusion": "FAILURE",
+                "detailsUrl": "https://github.com/acme/repo/actions/runs/102/job/3"
+            },
+            {
+                "name": "optional-job",
+                "workflowName": "CI",
+                "status": "COMPLETED",
+                "conclusion": "SKIPPED",
+                "detailsUrl": "https://github.com/acme/repo/actions/runs/103/job/4"
+            }
+        ]));
+        let (ci_status, counts, items) = parse_status_checks(&rollup);
+        assert_eq!(ci_status, "failure");
+        assert_eq!(
+            counts,
+            PrCheckCounts {
+                total: 5,
+                passed: 1,
+                failed: 2,
+                pending: 1,
+                neutral: 1,
+            }
+        );
+        // Failure-first ordering: the two failures come first, then pending, then success, then neutral.
+        assert_eq!(items[0].name, "codecov/patch");
+        assert_eq!(items[0].bucket, "failure");
+        assert_eq!(items[0].run_id, None);
+        assert_eq!(items[1].name, "unit-tests");
+        assert_eq!(items[1].bucket, "failure");
+        assert_eq!(items[1].run_id, Some(102));
+        assert_eq!(items[1].workflow_name, "CI");
+        assert_eq!(items[2].name, "build");
+        assert_eq!(items[2].bucket, "pending");
+        assert_eq!(items[3].name, "lint");
+        assert_eq!(items[3].bucket, "success");
+        assert_eq!(items[4].name, "optional-job");
+        assert_eq!(items[4].bucket, "neutral");
     }
 
     #[test]
