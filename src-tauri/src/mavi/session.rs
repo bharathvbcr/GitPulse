@@ -15,9 +15,10 @@
 
 use super::wire::{self, Signal};
 use super::worktree::{self, Fingerprint};
+use crate::harness::{self, Lane, PolicyVerdict};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -70,6 +71,21 @@ pub enum MaviBackend {
     Claude,
     Codex,
     Acp,
+    Manvi,
+}
+
+/// Outcome of verifying a local Mavi turn with Manvi's `work.verify.task`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MaviTurnVerification {
+    pub turn: u32,
+    pub status: String,
+    pub task_id: Option<String>,
+    pub request_id: Option<String>,
+    pub summary: String,
+    pub details: Option<String>,
+    pub files_checked: usize,
+    pub reason: Option<String>,
 }
 
 /// Where the agent runs.
@@ -143,12 +159,20 @@ struct PendingModeSwitch {
     tx: SummaryReply,
 }
 
+struct PendingPolicyCheck {
+    request_id: String,
+    tool_use_id: Option<String>,
+    tool: String,
+    input: Value,
+}
+
 struct LineOutcome {
     entry: MaviEntry,
     mode_entry: Option<MaviEntry>,
     dirty: bool,
     turn_ended: Option<(Option<Fingerprint>, u32)>,
     mode_reply: Option<(SummaryReply, Result<MaviSummary, String>)>,
+    permission_check: Option<PendingPolicyCheck>,
 }
 
 struct Core {
@@ -157,6 +181,7 @@ struct Core {
     ring_bytes: usize,
     next_seq: u64,
     pending: wire::Pending,
+    policy_verdicts: HashMap<String, PolicyVerdict>,
     phase: MaviPhase,
     conversation_id: Option<String>,
     turns: u32,
@@ -206,6 +231,11 @@ pub(crate) struct ReconnectPolicy {
     pub factory: ReconnectFactory,
 }
 
+/// Evaluates a local Mavi tool call against Manvi policy, injectable in tests.
+#[cfg(test)]
+pub(crate) type PolicyEvaluator =
+    Arc<dyn Fn(&str, &str, &Value) -> Option<PolicyVerdict> + Send + Sync>;
+
 pub(crate) struct Session {
     pub id: String,
     pub backend: MaviBackend,
@@ -230,6 +260,8 @@ pub(crate) struct Session {
     stdin: Arc<Mutex<Option<mpsc::Sender<String>>>>,
     backend_ctrl: Mutex<Option<tokio::sync::mpsc::UnboundedSender<super::codex::BackendControl>>>,
     core: Mutex<Core>,
+    #[cfg(test)]
+    policy_evaluator: Mutex<Option<PolicyEvaluator>>,
     /// What this thread last told the notification hub it stands asking for
     /// (`super::alerts`). Its own lock, taken before `core` and held while
     /// offering, so the hub hears status changes in the order they happened.
@@ -335,6 +367,7 @@ impl Session {
                 ring_bytes: 0,
                 next_seq: 1,
                 pending: wire::Pending::default(),
+                policy_verdicts: HashMap::new(),
                 phase: MaviPhase::Ready,
                 conversation_id: None,
                 turns: 0,
@@ -357,6 +390,8 @@ impl Session {
                 last_turn: None,
                 turn_ends: 0,
             }),
+            #[cfg(test)]
+            policy_evaluator: Mutex::new(None),
             alert: Mutex::new(super::alerts::Tracker::default()),
             emit,
         });
@@ -444,6 +479,40 @@ impl Session {
         Ok(session)
     }
 
+    /// Starts a Mavi session backed by Manvi's local-LLM driver (`MaviBackend::Manvi`).
+    pub(crate) fn spawn_manvi(
+        id: String,
+        target: MaviTarget,
+        mode: String,
+        model: Option<String>,
+        base_url: Option<String>,
+        emit: Emit,
+    ) -> Result<Arc<Session>, String> {
+        let MaviTarget::Local { root } = &target else {
+            return Err("Manvi Local LLM requires a local worktree.".into());
+        };
+        let config = super::manvi::ManviLaunchConfig {
+            root: root.clone(),
+            mode: mode.clone(),
+            model: model.clone(),
+            base_url,
+        };
+        let (ctrl_tx, ctrl_rx) =
+            tokio::sync::mpsc::unbounded_channel::<super::codex::BackendControl>();
+        let (session, msg_tx) = Self::new_backend_session(
+            id.clone(),
+            MaviBackend::Manvi,
+            target,
+            mode,
+            model,
+            emit,
+            None,
+            ctrl_tx,
+        )?;
+        super::manvi::spawn_manvi_driver(id, config, msg_tx, ctrl_rx)?;
+        Ok(session)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn new_backend_session(
         id: String,
@@ -476,6 +545,7 @@ impl Session {
                 ring_bytes: 0,
                 next_seq: 1,
                 pending: wire::Pending::default(),
+                policy_verdicts: HashMap::new(),
                 phase: MaviPhase::Ready,
                 conversation_id: None,
                 turns: 0,
@@ -498,6 +568,8 @@ impl Session {
                 last_turn: None,
                 turn_ends: 0,
             }),
+            #[cfg(test)]
+            policy_evaluator: Mutex::new(None),
             alert: Mutex::new(super::alerts::Tracker::default()),
             emit,
         });
@@ -949,12 +1021,73 @@ impl Session {
     }
 
     /// Answers one open permission request.
+    ///
+    /// For local sessions, every `Decision::Allow` passes through Manvi policy
+    /// middleware before `wire::Pending::respond`: hard policy blocks and
+    /// sidecar gate failures (`PolicyVerdict::gate_failed()`) are refused and
+    /// never forwarded as `Allow`.
     pub(crate) fn answer(
         &self,
         request_id: &str,
         decision: wire::Decision,
         message: Option<&str>,
     ) -> Result<(), String> {
+        // Policy enforcement before answering Allow on any local backend.
+        if decision == wire::Decision::Allow {
+            if let MaviTarget::Local { root } = &self.target {
+                let (cached, pending_pair) = {
+                    let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+                    let cached = core.policy_verdicts.get(request_id).cloned();
+                    let pending_pair = if cached.is_none() {
+                        Some(
+                            core.pending
+                                .peek(request_id)
+                                .ok_or("That request is no longer waiting for an answer.")?,
+                        )
+                    } else {
+                        None
+                    };
+                    (cached, pending_pair)
+                };
+                let verdict = match cached {
+                    Some(v) => Some(v),
+                    None => {
+                        let (tool, input) = pending_pair.expect("checked above");
+                        let evaluated = self.evaluate_tool_policy(root, &tool, &input);
+                        if let Some(ref v) = evaluated {
+                            self.core
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .policy_verdicts
+                                .insert(request_id.to_owned(), v.clone());
+                            self.emit_policy_verdict(request_id, None, v, false);
+                        }
+                        evaluated
+                    }
+                };
+                if let Some(verdict) = verdict {
+                    if verdict.blocks() {
+                        let rule = if verdict.rule.is_empty() {
+                            "policy"
+                        } else {
+                            &verdict.rule
+                        };
+                        let detail = if verdict.reason.is_empty() {
+                            "blocked by Manvi policy"
+                        } else {
+                            &verdict.reason
+                        };
+                        return Err(format!(
+                            "Manvi policy blocked this tool call ({rule}): {detail}"
+                        ));
+                    }
+                    if verdict.gate_failed() {
+                        return Err(verdict.gate_failure());
+                    }
+                }
+            }
+        }
+
         let (line, tool, input) = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
             let (tool, input) = core
@@ -965,6 +1098,7 @@ impl Session {
             // question allowed without answers) leaves it open and answerable.
             let line = wire::Pending::respond(request_id, &tool, &input, decision, message)?;
             core.pending.take(request_id);
+            core.policy_verdicts.remove(request_id);
             if core.pending.len() == 0 && core.phase == MaviPhase::Approval {
                 core.phase = MaviPhase::Working;
             }
@@ -1195,7 +1329,9 @@ impl Session {
                 Some(Msg::Line(line)) => {
                     let outcome = self.take_line(line);
                     batch.push(outcome.entry);
-                    let flush_now = outcome.mode_entry.is_some() || outcome.mode_reply.is_some();
+                    let flush_now = outcome.mode_entry.is_some()
+                        || outcome.mode_reply.is_some()
+                        || outcome.permission_check.is_some();
                     if let Some(mode_entry) = outcome.mode_entry {
                         batch.push(mode_entry);
                     }
@@ -1206,6 +1342,9 @@ impl Session {
                     } else if flush_now {
                         self.flush(&mut batch, &mut status_dirty);
                         window_opened = None;
+                    }
+                    if let Some(check) = outcome.permission_check {
+                        self.spawn_policy_check(check);
                     }
                     if let Some((tx, reply)) = outcome.mode_reply {
                         let _ = tx.send(reply);
@@ -1419,13 +1558,29 @@ impl Session {
         let mut confirmed_mode: Option<String> = None;
         let mut pending_reply: Option<(SummaryReply, Result<(), String>)> = None;
         let mut mode_reply = None;
+        let mut permission_check = None;
         match &prepared.signal {
             Signal::PermissionRequest { request_id } => {
                 // The input is recorded as the agent sent it, before the page
                 // copy was slimmed or redacted: Allow echoes what the agent
                 // asked to run, never a copy with `[REDACTED]` in it.
                 if let Some(value) = prepared.raw.as_ref().or(prepared.value.as_ref()) {
-                    core.pending.record(request_id, value);
+                    if core.pending.record(request_id, value) {
+                        if let MaviTarget::Local { .. } = &self.target {
+                            if let Some((tool, input)) = core.pending.peek(request_id) {
+                                let tool_use_id = value
+                                    .pointer("/request/tool_use_id")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned);
+                                permission_check = Some(PendingPolicyCheck {
+                                    request_id: request_id.clone(),
+                                    tool_use_id,
+                                    tool,
+                                    input,
+                                });
+                            }
+                        }
+                    }
                 }
                 if core.phase != MaviPhase::Ended {
                     core.phase = MaviPhase::Approval;
@@ -1438,6 +1593,7 @@ impl Session {
                     core.phase = MaviPhase::Idle;
                 }
                 core.pending.clear();
+                core.policy_verdicts.clear();
                 let value = prepared.value.as_ref();
                 let succeeded = value.and_then(|v| v.get("subtype")).and_then(Value::as_str)
                     == Some("success")
@@ -1567,6 +1723,7 @@ impl Session {
             dirty,
             turn_ended,
             mode_reply,
+            permission_check,
         }
     }
 
@@ -1656,6 +1813,93 @@ impl Session {
         }
     }
 
+    /// Evaluates one local tool request on `Lane::Hook` via Manvi policy gates.
+    fn evaluate_tool_policy(&self, root: &str, tool: &str, input: &Value) -> Option<PolicyVerdict> {
+        #[cfg(test)]
+        if let Some(eval) = self
+            .policy_evaluator
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        {
+            return eval(root, tool, input);
+        }
+        evaluate_local_tool_policy(root, tool, input)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_policy_evaluator(&self, evaluator: PolicyEvaluator) {
+        *self
+            .policy_evaluator
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(evaluator);
+    }
+
+    fn emit_policy_verdict(
+        &self,
+        request_id: &str,
+        tool_use_id: Option<&str>,
+        verdict: &PolicyVerdict,
+        auto_denied: bool,
+    ) {
+        let mut payload = serde_json::to_value(verdict).unwrap_or_else(|_| json!({}));
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("request_id".into(), json!(request_id));
+            if let Some(tid) = tool_use_id {
+                obj.insert("tool_use_id".into(), json!(tid));
+            }
+            obj.insert("gate_failed".into(), json!(verdict.gate_failed()));
+            obj.insert("auto_denied".into(), json!(auto_denied));
+        }
+        self.note("mavi_policy_verdict", payload);
+    }
+
+    /// Evaluates a local permission request off the processor thread, emits a
+    /// `mavi_policy_verdict` line, and auto-denies blocked or gate-failed calls.
+    fn spawn_policy_check(self: &Arc<Self>, check: PendingPolicyCheck) {
+        let MaviTarget::Local { root } = self.target.clone() else {
+            return;
+        };
+        let me = Arc::clone(self);
+        let _ = crate::supervisor::spawn_one_of_many("mavi-policy", SUBSYSTEM, move || {
+            let Some(verdict) = me.evaluate_tool_policy(&root, &check.tool, &check.input) else {
+                return;
+            };
+            let must_deny = verdict.blocks() || verdict.gate_failed();
+            {
+                let mut core = me.core.lock().unwrap_or_else(|p| p.into_inner());
+                if core.pending.peek(&check.request_id).is_none() {
+                    return;
+                }
+                core.policy_verdicts
+                    .insert(check.request_id.clone(), verdict.clone());
+            }
+            me.emit_policy_verdict(
+                &check.request_id,
+                check.tool_use_id.as_deref(),
+                &verdict,
+                must_deny,
+            );
+            if must_deny {
+                let reason = if verdict.blocks() {
+                    let rule = if verdict.rule.is_empty() {
+                        "policy"
+                    } else {
+                        &verdict.rule
+                    };
+                    if verdict.reason.is_empty() {
+                        format!("Blocked by Manvi rule {rule}.")
+                    } else {
+                        format!("Blocked by Manvi rule {rule}: {}", verdict.reason)
+                    }
+                } else {
+                    verdict.gate_failure()
+                };
+                let _ = me.answer(&check.request_id, wire::Decision::Deny, Some(&reason));
+            }
+        });
+    }
+
     /// Fingerprints the worktree again and records what moved during the turn,
     /// off the processor thread (git status can take seconds).
     fn finish_turn(self: &Arc<Self>, baseline: Option<Fingerprint>, turn: u32) {
@@ -1669,25 +1913,318 @@ impl Session {
         let target = self.target.clone();
         let me = Arc::clone(self);
         let _ = crate::supervisor::spawn_one_of_many("mavi-turn", SUBSYSTEM, move || {
-            match take_fingerprint(&target).and_then(|print| {
+            let moved_count = match take_fingerprint(&target).and_then(|print| {
                 print.ok_or_else(|| "The directory is no longer in a Git repository.".to_string())
             }) {
                 Ok(after) => {
                     let moved = worktree::moved(&baseline, &after);
+                    let count = moved.len();
                     me.note(
                         "mavi_turn_files",
                         json!({"turn": turn, "available": true, "partial": baseline.partial || after.partial, "moved": moved}),
                     );
+                    count
                 }
                 Err(reason) => {
                     me.note(
                         "mavi_turn_files",
                         json!({"turn": turn, "available": false, "reason": reason}),
                     );
+                    0
+                }
+            };
+            // Release `finishing` immediately after fingerprinting: never block
+            // worktree fingerprinting or the next turn on `work.verify.task`.
+            me.core.lock().unwrap_or_else(|p| p.into_inner()).finishing = false;
+
+            if moved_count > 0 {
+                if let MaviTarget::Local { root } = target {
+                    let verify_me = Arc::clone(&me);
+                    let _ =
+                        crate::supervisor::spawn_one_of_many("mavi-verify", SUBSYSTEM, move || {
+                            if let Ok(Some(binding)) =
+                                crate::ledger::bindings::resolve_binding_readonly(&root, &root)
+                            {
+                                let _ = verify_me.run_turn_verification(
+                                    turn,
+                                    &root,
+                                    &binding.task_id,
+                                    moved_count,
+                                );
+                            }
+                        });
                 }
             }
-            me.core.lock().unwrap_or_else(|p| p.into_inner()).finishing = false;
         });
+    }
+
+    /// Manually triggers (or re-runs) `work.verify.task` verification for a local
+    /// Mavi turn, emitting `mavi_turn_verification` timeline events.
+    pub(crate) fn verify_turn(&self, turn: Option<u32>) -> Result<MaviTurnVerification, String> {
+        let MaviTarget::Local { root } = &self.target else {
+            return Err("Turn verification runs only on local worktree threads.".into());
+        };
+        let resolved_turn = turn.unwrap_or_else(|| {
+            self.core
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .turns
+                .max(1)
+        });
+        let files_checked = self
+            .core
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .touched
+            .len();
+        let binding = crate::ledger::bindings::resolve_binding_readonly(root, root)
+            .map_err(|e| format!("Could not resolve task binding for this worktree: {e}"))?;
+        let Some(binding) = binding else {
+            let degraded = MaviTurnVerification {
+                turn: resolved_turn,
+                status: "degraded".into(),
+                task_id: None,
+                request_id: None,
+                summary: "Worktree is not bound to a workbench task.".into(),
+                details: None,
+                files_checked,
+                reason: Some("unbound_worktree".into()),
+            };
+            self.emit_turn_verification(&degraded);
+            return Ok(degraded);
+        };
+        self.run_turn_verification(resolved_turn, root, &binding.task_id, files_checked)
+    }
+
+    fn emit_turn_verification(&self, verification: &MaviTurnVerification) {
+        self.note(
+            "mavi_turn_verification",
+            serde_json::to_value(verification).unwrap_or_else(|_| json!({})),
+        );
+    }
+
+    fn run_turn_verification(
+        &self,
+        turn: u32,
+        root: &str,
+        task_id: &str,
+        files_checked: usize,
+    ) -> Result<MaviTurnVerification, String> {
+        let request_id = format!("mavi-verify-{}-{turn}-{}", self.id, now_ms());
+        let running = MaviTurnVerification {
+            turn,
+            status: "running".into(),
+            task_id: Some(task_id.to_owned()),
+            request_id: Some(request_id.clone()),
+            summary: format!("Verifying task {task_id}…"),
+            details: None,
+            files_checked,
+            reason: None,
+        };
+        self.emit_turn_verification(&running);
+
+        let head =
+            crate::engine::git_cli::git_text(std::path::Path::new(root), &["rev-parse", "HEAD"])
+                .map(|s| s.trim().to_owned())
+                .unwrap_or_else(|_| "HEAD".to_owned());
+        let base =
+            crate::engine::git_cli::git_text(std::path::Path::new(root), &["rev-parse", "HEAD~1"])
+                .map(|s| s.trim().to_owned())
+                .unwrap_or_else(|_| head.clone());
+
+        let start_params = json!({
+            "item_id": task_id,
+            "request_id": request_id,
+            "worktree": root,
+            "base": base,
+            "head": head,
+        });
+        let started = match harness::sidecar::call_typed::<Value>(
+            "work.verify.task",
+            start_params,
+            harness::DEFAULT_CALL_TIMEOUT,
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                let degraded = MaviTurnVerification {
+                    turn,
+                    status: "degraded".into(),
+                    task_id: Some(task_id.to_owned()),
+                    request_id: Some(request_id),
+                    summary: "Manvi verification could not start.".into(),
+                    details: Some(err.message()),
+                    files_checked,
+                    reason: Some(err.code().to_owned()),
+                };
+                self.emit_turn_verification(&degraded);
+                return Ok(degraded);
+            }
+        };
+
+        let mut latest = started;
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        while !is_verify_settled(&latest)
+            && std::time::Instant::now() < deadline
+            && !self.stopped.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            std::thread::sleep(Duration::from_millis(500));
+            match harness::sidecar::call_typed::<Value>(
+                "work.verify.get",
+                json!({ "item_id": task_id, "request_id": request_id }),
+                harness::DEFAULT_CALL_TIMEOUT,
+            ) {
+                Ok(v) => latest = v,
+                Err(err) => {
+                    let degraded = MaviTurnVerification {
+                        turn,
+                        status: "degraded".into(),
+                        task_id: Some(task_id.to_owned()),
+                        request_id: Some(request_id),
+                        summary: "Lost connection while polling verification.".into(),
+                        details: Some(err.message()),
+                        files_checked,
+                        reason: Some(err.code().to_owned()),
+                    };
+                    self.emit_turn_verification(&degraded);
+                    return Ok(degraded);
+                }
+            }
+        }
+
+        let settled = parse_verify_record(turn, task_id, &request_id, files_checked, &latest);
+        self.emit_turn_verification(&settled);
+        Ok(settled)
+    }
+}
+
+/// Evaluates a local Mavi tool call on `Lane::Hook`, reusing the same
+/// `harness::check_command_in_scope` and `harness::check_file_in_scope_on`
+/// rules as Claude Code hooks.
+pub(crate) fn evaluate_local_tool_policy(
+    root: &str,
+    tool: &str,
+    input: &Value,
+) -> Option<PolicyVerdict> {
+    match tool {
+        "Bash" => {
+            let cmd = input
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if cmd.trim().is_empty() {
+                return None;
+            }
+            Some(harness::check_command_in_scope(Lane::Hook, root, cmd).verdict)
+        }
+        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => {
+            let path = input
+                .get("file_path")
+                .or_else(|| input.get("notebook_path"))
+                .or_else(|| input.get("path"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if path.trim().is_empty() {
+                return None;
+            }
+            let rel = worktree::relative_text(root, path).unwrap_or_else(|| path.to_owned());
+            let op = if tool == "Write" {
+                let candidate = std::path::Path::new(root).join(&rel);
+                if candidate.exists() {
+                    "write"
+                } else {
+                    "create"
+                }
+            } else {
+                "modify"
+            };
+            match harness::check_file_in_scope_on(Lane::Hook, root, &rel, op) {
+                harness::FileScopeCheck::Judged(judged) => Some(judged.verdict),
+                harness::FileScopeCheck::Unbound { .. } => Some(harness::policy::check_file_on(
+                    Lane::Hook,
+                    root,
+                    &rel,
+                    op,
+                    None,
+                )),
+            }
+        }
+        _ => None,
+    }
+}
+
+fn is_verify_settled(record: &Value) -> bool {
+    let state = record
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if state.eq_ignore_ascii_case("settled")
+        || state.eq_ignore_ascii_case("completed")
+        || state.eq_ignore_ascii_case("done")
+    {
+        return true;
+    }
+    let outcome = record
+        .get("outcome")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    matches!(
+        outcome.to_ascii_lowercase().as_str(),
+        "passed" | "failed" | "degraded"
+    )
+}
+
+fn parse_verify_record(
+    turn: u32,
+    task_id: &str,
+    request_id: &str,
+    files_checked: usize,
+    record: &Value,
+) -> MaviTurnVerification {
+    let outcome = record
+        .get("outcome")
+        .and_then(Value::as_str)
+        .unwrap_or("degraded")
+        .to_ascii_lowercase();
+    let status = match outcome.as_str() {
+        "passed" | "pass" | "ok" => "passed",
+        "failed" | "fail" => "failed",
+        _ => "degraded",
+    };
+    let summary = record
+        .get("summary")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| match status {
+            "passed" => format!(
+                "{files_checked} {} checked · rigor gates passed",
+                if files_checked == 1 { "file" } else { "files" }
+            ),
+            "failed" => "Verification gates failed.".into(),
+            _ => "Verification completed with degraded checks.".into(),
+        });
+    let details = record
+        .get("details")
+        .or_else(|| record.get("detail"))
+        .or_else(|| record.get("reason"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
+    let reason = record
+        .get("reason")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
+
+    MaviTurnVerification {
+        turn,
+        status: status.into(),
+        task_id: Some(task_id.to_owned()),
+        request_id: Some(request_id.to_owned()),
+        summary,
+        details,
+        files_checked,
+        reason,
     }
 }
 
@@ -3326,5 +3863,303 @@ done
             Duration::from_secs(5),
             || { session.summary().phase == MaviPhase::Ended }
         ));
+    }
+
+    #[cfg(unix)]
+    fn test_verdict(
+        status: crate::harness::policy::PolicyStatus,
+        target: &str,
+        rule: &str,
+        reason: &str,
+        detail: &str,
+        detail_code: &str,
+    ) -> PolicyVerdict {
+        PolicyVerdict {
+            status,
+            checked: status != crate::harness::policy::PolicyStatus::Unchecked,
+            target: target.into(),
+            rule: rule.into(),
+            severity: if status == crate::harness::policy::PolicyStatus::Blocked {
+                "critical".into()
+            } else {
+                String::new()
+            },
+            reason: reason.into(),
+            demoted: String::new(),
+            grant_id: String::new(),
+            granted_by: String::new(),
+            widened: String::new(),
+            degraded: Vec::new(),
+            task_id: String::new(),
+            detail: detail.into(),
+            detail_code: detail_code.into(),
+        }
+    }
+
+    #[test]
+    fn blocked_policy_verdict_auto_denies_and_refuses_manual_allow() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let script = root.join("mock-claude-block.sh");
+        let answer_file = root.join("claude-answer.json");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+printf '{{"type":"system","subtype":"init","session_id":"conv-block-1","model":"claude-sonnet-4-6"}}\n'
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"user"'*)
+      printf '{{"type":"control_request","request_id":"req-block-1","request":{{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"tu-block-1","input":{{"command":"git push --force"}}}}}}\n'
+      IFS= read -r resp
+      printf '%s\n' "$resp" > "{}"
+      printf '{{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.0}}\n'
+      ;;
+  esac
+done
+"#,
+                answer_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cmd = Command::new("sh");
+        cmd.arg(&script).current_dir(&root);
+        let (emit, seen) = collector();
+        let session = Session::spawn(
+            "mavi-policy-block".into(),
+            MaviTarget::Local {
+                root: root.to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            None,
+            cmd,
+            emit,
+            crate::mavi::history::History::default(),
+        )
+        .unwrap();
+
+        session.set_policy_evaluator(Arc::new(|_root, tool, input| {
+            assert_eq!(tool, "Bash");
+            let cmd = input["command"].as_str().unwrap_or_default();
+            Some(test_verdict(
+                crate::harness::policy::PolicyStatus::Blocked,
+                cmd,
+                "command.force_push",
+                "Force push is disallowed on protected branches.",
+                "",
+                "",
+            ))
+        }));
+
+        session.send("Push changes").unwrap();
+
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || answer_file.exists()
+        ));
+
+        let recorded: Value =
+            serde_json::from_str(&std::fs::read_to_string(&answer_file).unwrap()).unwrap();
+        assert_eq!(recorded["response"]["response"]["behavior"], "deny");
+
+        let verdict_emitted = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(n, _)| *n == EVENT)
+            .flat_map(|(_, v)| v["entries"].as_array().cloned().unwrap_or_default())
+            .any(|e| {
+                e["line"].as_str().is_some_and(|l| {
+                    l.contains("mavi_policy_verdict")
+                        && l.contains("command.force_push")
+                        && l.contains("\"auto_denied\":true")
+                })
+            });
+        assert!(
+            verdict_emitted,
+            "expected mavi_policy_verdict with auto_denied:true"
+        );
+
+        // Even if the client attempts to answer Allow for a blocked request, Session::answer refuses it.
+        {
+            let mut core = session.core.lock().unwrap();
+            core.policy_verdicts.insert(
+                "req-block-manual".into(),
+                test_verdict(
+                    crate::harness::policy::PolicyStatus::Blocked,
+                    "git push --force",
+                    "command.force_push",
+                    "Force push is disallowed.",
+                    "",
+                    "",
+                ),
+            );
+        }
+        let err = session
+            .answer("req-block-manual", wire::Decision::Allow, None)
+            .expect_err("Allow must be refused when policy verdict blocks");
+        assert!(err.contains("command.force_push"), "unexpected err: {err}");
+
+        session.stop();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || session.summary().phase == MaviPhase::Ended
+        ));
+    }
+
+    #[test]
+    fn gate_failed_refuses_allow_while_not_installed_allows_manual_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let script = root.join("mock-claude-unchecked.sh");
+        let answer_file = root.join("claude-unchecked-answer.json");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+printf '{{"type":"system","subtype":"init","session_id":"conv-unchecked-1","model":"claude-sonnet-4-6"}}\n'
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"user"'*)
+      printf '{{"type":"control_request","request_id":"req-uninstalled-1","request":{{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"tu-uninstalled-1","input":{{"command":"cargo test"}}}}}}\n'
+      IFS= read -r resp
+      printf '%s\n' "$resp" > "{}"
+      printf '{{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.0}}\n'
+      ;;
+  esac
+done
+"#,
+                answer_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cmd = Command::new("sh");
+        cmd.arg(&script).current_dir(&root);
+        let (emit, seen) = collector();
+        let session = Session::spawn(
+            "mavi-policy-unchecked".into(),
+            MaviTarget::Local {
+                root: root.to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            None,
+            cmd,
+            emit,
+            crate::mavi::history::History::default(),
+        )
+        .unwrap();
+
+        // Simulate manvi not installed: Unchecked + detail_code="not_installed" -> gate_failed() is false.
+        session.set_policy_evaluator(Arc::new(|_root, _tool, _input| {
+            Some(test_verdict(
+                crate::harness::policy::PolicyStatus::Unchecked,
+                "cargo test",
+                "",
+                "",
+                "manvi is not installed.",
+                "not_installed",
+            ))
+        }));
+
+        session.send("Run tests").unwrap();
+
+        // Wait for mavi_policy_verdict with auto_denied:false and phase == Approval.
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                session.summary().phase == MaviPhase::Approval
+                    && seen
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|(n, _)| *n == EVENT)
+                        .flat_map(|(_, v)| v["entries"].as_array().cloned().unwrap_or_default())
+                        .any(|e| {
+                            e["line"].as_str().is_some_and(|l| {
+                                l.contains("mavi_policy_verdict")
+                                    && l.contains("\"detail_code\":\"not_installed\"")
+                                    && l.contains("\"auto_denied\":false")
+                            })
+                        })
+            }
+        ));
+
+        // Manual Allow succeeds when manvi is not installed.
+        session
+            .answer("req-uninstalled-1", wire::Decision::Allow, None)
+            .expect("manual Allow should succeed when manvi is not installed");
+
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || answer_file.exists()
+        ));
+        let recorded: Value =
+            serde_json::from_str(&std::fs::read_to_string(&answer_file).unwrap()).unwrap();
+        assert_eq!(recorded["response"]["response"]["behavior"], "allow");
+
+        // Now verify gate_failed() (e.g. sidecar timeout) refuses Allow.
+        {
+            let mut core = session.core.lock().unwrap();
+            core.policy_verdicts.insert(
+                "req-timeout-1".into(),
+                test_verdict(
+                    crate::harness::policy::PolicyStatus::Unchecked,
+                    "cargo test",
+                    "",
+                    "",
+                    "Manvi timed out after 5s.",
+                    "timed_out",
+                ),
+            );
+        }
+        let err = session
+            .answer("req-timeout-1", wire::Decision::Allow, None)
+            .expect_err("gate_failed() must refuse Allow");
+        assert!(
+            err.contains("Manvi") || err.contains("timed out") || err.contains("check"),
+            "unexpected gate_failed error: {err}"
+        );
+
+        session.stop();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || session.summary().phase == MaviPhase::Ended
+        ));
+    }
+
+    #[test]
+    fn parse_verify_record_maps_outcomes_and_settled_states() {
+        let running = json!({ "state": "running" });
+        assert!(!is_verify_settled(&running));
+
+        let passed = json!({
+            "state": "settled",
+            "outcome": "passed",
+            "summary": "2 files checked · rigor gates passed"
+        });
+        assert!(is_verify_settled(&passed));
+        let parsed = parse_verify_record(1, "task-42", "req-1", 2, &passed);
+        assert_eq!(parsed.status, "passed");
+        assert_eq!(parsed.task_id.as_deref(), Some("task-42"));
+        assert_eq!(parsed.files_checked, 2);
+
+        let failed = json!({
+            "state": "settled",
+            "outcome": "failed",
+            "reason": "clippy_failed",
+            "details": "unused variable in src/main.rs"
+        });
+        let parsed_fail = parse_verify_record(2, "task-42", "req-2", 1, &failed);
+        assert_eq!(parsed_fail.status, "failed");
+        assert_eq!(parsed_fail.reason.as_deref(), Some("clippy_failed"));
+        assert!(parsed_fail
+            .details
+            .as_deref()
+            .unwrap()
+            .contains("unused variable"));
     }
 }

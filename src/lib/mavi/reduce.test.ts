@@ -463,3 +463,105 @@ describe("mavi_mode", () => {
     expect(state.items).toHaveLength(countBefore);
   });
 });
+
+describe("mavi_policy_verdict and mavi_turn_verification", () => {
+  it("attaches all 8 PolicyStatus variants without collapsing them and keeps auto-denied rows visible", () => {
+    const statuses = ["allowed", "demoted", "granted", "widened", "degraded", "warned", "blocked", "unchecked"] as const;
+    for (const status of statuses) {
+      const state = emptyThread();
+      applyLine(state, JSON.stringify({ type: "mavi_user", text: "go", turn: 1 }));
+      applyLine(
+        state,
+        JSON.stringify({
+          type: "control_request",
+          request_id: `req-${status}`,
+          request: {
+            subtype: "can_use_tool",
+            tool_name: "Bash",
+            tool_use_id: `tu-${status}`,
+            input: { command: "git status" },
+          },
+        }),
+      );
+      applyLine(
+        state,
+        JSON.stringify({
+          type: "mavi_policy_verdict",
+          request_id: `req-${status}`,
+          tool_use_id: `tu-${status}`,
+          status,
+          checked: status !== "unchecked",
+          target: "git status",
+          rule: status === "blocked" ? "command.force_push" : `rule.${status}`,
+          severity: status === "blocked" ? "critical" : "low",
+          reason: `Reason for ${status}`,
+          demoted: status === "demoted" ? "Demoted by hook" : "",
+          grant_id: status === "granted" ? "grant-9" : "",
+          granted_by: status === "granted" ? "owner" : "",
+          widened: status === "widened" ? "scope+1" : "",
+          degraded: status === "degraded" ? ["lint"] : [],
+          task_id: "task-7",
+          detail: "",
+          detail_code: status === "unchecked" ? "not_installed" : "",
+          gate_failed: false,
+          auto_denied: status === "blocked",
+        }),
+      );
+
+      const tool = state.items.find((i) => i.kind === "tool");
+      expect(tool && tool.kind === "tool").toBe(true);
+      if (tool && tool.kind === "tool") {
+        expect(tool.approval?.policyVerdict?.status).toBe(status);
+        expect(tool.approval?.autoDenied).toBe(status === "blocked");
+        expect(tool.approval?.state).toBe(status === "blocked" ? "denied" : "open");
+      }
+
+      // Even when auto-denied, the blocked approval card remains a visible approval row.
+      const rows = toRows(state.items, "/repo");
+      expect(rows.some((r) => r.kind === "approval")).toBe(true);
+    }
+  });
+
+  it("reduces mavi_turn_verification onto ThreadState.turnVerifications", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "fix", turn: 1 }));
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "mavi_turn_verification",
+        turn: 1,
+        status: "running",
+        task_id: "task-12",
+        request_id: "req-v1",
+        summary: "Verifying task task-12…",
+        files_checked: 2,
+      }),
+    );
+    expect(state.turnVerifications[1]).toMatchObject({
+      turn: 1,
+      status: "running",
+      taskId: "task-12",
+      filesChecked: 2,
+    });
+
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "mavi_turn_verification",
+        turn: 1,
+        status: "passed",
+        task_id: "task-12",
+        request_id: "req-v1",
+        summary: "2 files checked · rigor gates passed",
+        details: "All checks green",
+        files_checked: 2,
+      }),
+    );
+    expect(state.turnVerifications[1]).toMatchObject({
+      turn: 1,
+      status: "passed",
+      summary: "2 files checked · rigor gates passed",
+      details: "All checks green",
+    });
+  });
+});

@@ -11,6 +11,7 @@
     Check,
     ChevronDown,
     CircleCheck,
+    Cpu,
     Laptop,
     LoaderCircle,
     Paperclip,
@@ -20,6 +21,7 @@
     Slash,
     TriangleAlert,
   } from "@lucide/svelte";
+  import { invoke } from "../../ipc/invoke";
   import { MAVI_SSH_MODES, maviClient, type MaviModeId, type Probe } from "../../mavi/client";
   import { maviStore } from "../../mavi/store.svelte";
   import { maviPrefs } from "../../mavi/prefs.svelte";
@@ -88,7 +90,7 @@
     /** The start of the first message, from a request elsewhere in the app. */
     prefill?: string;
     preferWorktree?: boolean;
-    initialAgent?: "claude" | "agy";
+    initialAgent?: "claude" | "agy" | "manvi";
     initialModel?: string;
     initialAttachments?: readonly MaviAttachmentDraft[];
     dropActive?: boolean;
@@ -109,7 +111,8 @@
       return "ask";
     }
   }
-  function seededModelFor(kind: "claude" | "agy"): string {
+  function seededModelFor(kind: "claude" | "agy" | "manvi"): string {
+    if (kind === "manvi") return "";
     try {
       return modelChoiceOf(agentDefaults().defaults, kind).model ?? "";
     } catch {
@@ -120,8 +123,40 @@
   let defaultClaudeModel = $derived(modelChoiceOf($agentDefaultsStore.defaults, "claude").model ?? "");
   let defaultAgyModel = $derived(modelChoiceOf($agentDefaultsStore.defaults, "agy").model ?? "");
 
+  interface LocalScanEndpoint {
+    base_url: string;
+    models: string[];
+    reachable: boolean;
+    detail?: string;
+  }
+  interface LocalScanResult {
+    endpoints: LocalScanEndpoint[];
+  }
+  let localEndpoints = $state<LocalScanEndpoint[]>([]);
+  let localScanLoading = $state(false);
+  let localScanError = $state<string | null>(null);
+  let localBaseUrl = $state("");
+
+  async function scanLocalModels() {
+    localScanLoading = true;
+    localScanError = null;
+    try {
+      const res = await invoke<LocalScanResult>("cmd_local_scan");
+      localEndpoints = (res?.endpoints ?? []).filter((ep) => ep.reachable && ep.models.length > 0);
+      if (!model.trim() && localEndpoints.length > 0) {
+        localBaseUrl = localEndpoints[0]!.base_url;
+        model = localEndpoints[0]!.models[0] ?? "";
+      }
+    } catch (e) {
+      localScanError = e instanceof Error ? e.message : String(e);
+      localEndpoints = [];
+    } finally {
+      localScanLoading = false;
+    }
+  }
+
   let agentChosen = false;
-  let agent = $state<"claude" | "agy">(untrack(() => initialAgent ?? maviPrefs.defaultAgent));
+  let agent = $state<"claude" | "agy" | "manvi">(untrack(() => initialAgent ?? maviPrefs.defaultAgent));
   $effect(() => {
     const pref = maviPrefs.defaultAgent;
     if (!initialAgent && !agentChosen) {
@@ -186,7 +221,12 @@
 
   function togglePopover(kind: Exclude<ToolbarPopover, null>) {
     openPopover = openPopover === kind ? null : kind;
-    if (openPopover === "agent") ensureAgentCatalogs();
+    if (openPopover === "agent") {
+      ensureAgentCatalogs();
+      if (agent === "manvi" && localEndpoints.length === 0 && !localScanLoading) {
+        void scanLocalModels();
+      }
+    }
   }
 
   // Trigger menu state (`/`, `@`, `&`)
@@ -239,10 +279,14 @@
   let modelsLoading = $derived(
     claudeCatalogState?.status === "loading" || agyCatalogState?.status === "loading",
   );
-  let activeCatalogState = $derived(agent === "claude" ? claudeCatalogState : agyCatalogState);
-  let activeCatalogLoading = $derived(activeCatalogState?.status === "loading");
+  let activeCatalogState = $derived(agent === "claude" ? claudeCatalogState : agent === "agy" ? agyCatalogState : undefined);
+  let activeCatalogLoading = $derived(agent === "manvi" ? localScanLoading : activeCatalogState?.status === "loading");
   let activeCatalogError = $derived(
-    activeCatalogState?.status === "failed" ? activeCatalogState.message : null,
+    agent === "manvi"
+      ? localScanError
+      : activeCatalogState?.status === "failed"
+        ? activeCatalogState.message
+        : null,
   );
 
   let rawTrigger = $derived(detectTrigger(message, caret));
@@ -333,7 +377,7 @@
     }
   });
 
-  let defaultForAgent = $derived(agent === "claude" ? defaultClaudeModel : defaultAgyModel);
+  let defaultForAgent = $derived(agent === "claude" ? defaultClaudeModel : agent === "agy" ? defaultAgyModel : "");
   let modelOverridden = $derived(model.trim() !== defaultForAgent);
   let agyModelDiffersFromDefault = $derived(agent === "agy" && model.trim() !== defaultAgyModel);
   let agyHasInMemoryImage = $derived(
@@ -347,8 +391,10 @@
     (message.trim().length > 0 || attachments.length > 0) &&
       (agent === "agy"
         ? !!$currentRepoPath
-        : (mode !== "bypass" || acknowledged) &&
-          (where === "local" ? !!$currentRepoPath : host.trim().length > 0 && dir.trim().length > 0 && probeOk)),
+        : agent === "manvi"
+          ? !!$currentRepoPath && (mode !== "bypass" || acknowledged)
+          : (mode !== "bypass" || acknowledged) &&
+            (where === "local" ? !!$currentRepoPath : host.trim().length > 0 && dir.trim().length > 0 && probeOk)),
   );
 
   $effect(() => {
@@ -447,14 +493,17 @@
     promptEl?.focus();
   }
 
-  function switchAgent(nextAgent: "claude" | "agy") {
+  function switchAgent(nextAgent: "claude" | "agy" | "manvi") {
     if (agent === nextAgent) return;
     agentChosen = true;
     agent = nextAgent;
-    model = nextAgent === "claude" ? defaultClaudeModel : defaultAgyModel;
-    if (nextAgent === "agy") {
+    model = nextAgent === "claude" ? defaultClaudeModel : nextAgent === "agy" ? defaultAgyModel : "";
+    if (nextAgent === "agy" || nextAgent === "manvi") {
       where = "local";
       acknowledged = false;
+    }
+    if (nextAgent === "manvi") {
+      void scanLocalModels();
     }
   }
 
@@ -655,12 +704,14 @@
       }
       const key = await maviStore.create({
         target:
-          where === "local"
+          where === "local" || agent === "manvi"
             ? { kind: "local", repoPath: repoPath! }
             : { kind: "ssh", host: host.trim(), dir: dir.trim() },
         mode,
         acknowledged: mode === "bypass" ? acknowledged : false,
         model: model.trim() || undefined,
+        backend: agent === "manvi" ? "manvi" : undefined,
+        baseUrl: agent === "manvi" && localBaseUrl.trim() ? localBaseUrl.trim() : undefined,
         firstMessage: finalMessage,
         attachments: attachments.length > 0 ? [...attachments] : undefined,
       });
@@ -841,8 +892,13 @@
             data-testid="mavi-start-agent-pill"
             onclick={() => togglePopover("agent")}
           >
-            <LauncherIcon kind={agent} size={13} />
-            <span class="font-medium text-textPrimary">{agent === "agy" ? "Antigravity" : "Claude Code"}</span>
+            {#if agent === "manvi"}
+              <Cpu size={13} class="text-accent shrink-0" aria-hidden="true" />
+              <span class="font-medium text-textPrimary">Manvi (Local LLM)</span>
+            {:else}
+              <LauncherIcon kind={agent} size={13} />
+              <span class="font-medium text-textPrimary">{agent === "agy" ? "Antigravity" : "Claude Code"}</span>
+            {/if}
             <span class="text-textMuted font-mono truncate">{model.trim() || "Default"}</span>
             <ChevronDown size={11} class="text-textMuted" aria-hidden="true" />
           </button>
@@ -881,10 +937,21 @@
                     <LauncherIcon kind="agy" size={12} />
                     <span>Antigravity</span>
                   </button>
+                  <button
+                    type="button"
+                    class="gp-seg-btn flex-1 inline-flex items-center justify-center gap-1.5"
+                    data-active={agent === "manvi"}
+                    aria-pressed={agent === "manvi"}
+                    data-testid="mavi-agent-manvi-btn"
+                    onclick={() => switchAgent("manvi")}
+                  >
+                    <Cpu size={12} aria-hidden="true" />
+                    <span>Manvi</span>
+                  </button>
                 </div>
 
                 <div class="flex items-center justify-between gap-2 px-1">
-                  <span class="gp-label">Models</span>
+                  <span class="gp-label">{agent === "manvi" ? "Local models" : "Models"}</span>
                   <button
                     type="button"
                     class="gp-btn"
@@ -893,7 +960,7 @@
                     disabled={activeCatalogLoading}
                     aria-label="Refresh models"
                     title="Refresh model list"
-                    onclick={() => void loadAgentModels(agent, true)}
+                    onclick={() => (agent === "manvi" ? void scanLocalModels() : void loadAgentModels(agent, true))}
                   >
                     <RefreshCw size={11} class={activeCatalogLoading ? "animate-spin" : ""} aria-hidden="true" />
                     <span>Refresh</span>
@@ -901,46 +968,83 @@
                 </div>
 
                 <div class="flex flex-col gap-0.5 max-h-48 overflow-y-auto">
-                  <button
-                    type="button"
-                    class="gp-menu-item justify-between"
-                    class:bg-surfaceHover={!model.trim()}
-                    onclick={() => {
-                      agentChosen = true;
-                      model = "";
-                      openPopover = null;
-                    }}
-                  >
-                    <span class="text-xs text-textPrimary">Default</span>
-                    {#if !model.trim()}<Check size={12} class="text-accent shrink-0" aria-hidden="true" />{/if}
-                  </button>
-
-                  {#if activeCatalogLoading && pickerModelsForActiveAgent.length === 0}
-                    <div class="flex items-center gap-1.5 px-2.5 py-1.5 text-micro text-textMuted">
-                      <LoaderCircle size={11} class="animate-spin shrink-0" aria-hidden="true" />
-                      <span>Loading models…</span>
-                    </div>
-                  {:else if activeCatalogError && pickerModelsForActiveAgent.length === 0}
-                    <p class="px-2.5 py-1.5 text-micro text-warn leading-snug">{activeCatalogError}</p>
-                  {:else if pickerModelsForActiveAgent.length === 0}
-                    <p class="px-2.5 py-1.5 text-micro text-textMuted">No models listed.</p>
-                  {/if}
-
-                  {#each pickerModelsForActiveAgent as opt (opt.id)}
+                  {#if agent === "manvi"}
+                    {#if localScanLoading && localEndpoints.length === 0}
+                      <div class="flex items-center gap-1.5 px-2.5 py-1.5 text-micro text-textMuted">
+                        <LoaderCircle size={11} class="animate-spin shrink-0" aria-hidden="true" />
+                        <span>Scanning local servers…</span>
+                      </div>
+                    {:else if localScanError}
+                      <p class="px-2.5 py-1.5 text-micro text-warn leading-snug">{localScanError}</p>
+                    {:else if localEndpoints.length === 0}
+                      <p class="px-2.5 py-1.5 text-micro text-textMuted leading-snug">
+                        No local loopback server detected (Ollama, LM Studio, vLLM, or llama.cpp). Start one on localhost or enter a model id below.
+                      </p>
+                    {:else}
+                      {#each localEndpoints as ep (ep.base_url)}
+                        {#each ep.models as localModel (`${ep.base_url}:${localModel}`)}
+                          <button
+                            type="button"
+                            class="gp-menu-item justify-between"
+                            class:bg-surfaceHover={model.trim() === localModel && localBaseUrl === ep.base_url}
+                            onclick={() => {
+                              agentChosen = true;
+                              model = localModel;
+                              localBaseUrl = ep.base_url;
+                              openPopover = null;
+                            }}
+                          >
+                            <span class="min-w-0 flex-1 truncate text-xs font-mono text-textPrimary">{localModel}</span>
+                            <span class="text-micro text-textMuted truncate max-w-24">{ep.base_url.replace(/^http:\/\//, "")}</span>
+                            {#if model.trim() === localModel && localBaseUrl === ep.base_url}
+                              <Check size={12} class="text-accent shrink-0" aria-hidden="true" />
+                            {/if}
+                          </button>
+                        {/each}
+                      {/each}
+                    {/if}
+                  {:else}
                     <button
                       type="button"
                       class="gp-menu-item justify-between"
-                      class:bg-surfaceHover={model.trim() === opt.model}
+                      class:bg-surfaceHover={!model.trim()}
                       onclick={() => {
                         agentChosen = true;
-                        model = opt.model ?? "";
+                        model = "";
                         openPopover = null;
                       }}
                     >
-                      <span class="min-w-0 flex-1 truncate text-xs font-mono text-textPrimary">{opt.label}</span>
-                      {#if model.trim() === opt.model}<Check size={12} class="text-accent shrink-0" aria-hidden="true" />{/if}
+                      <span class="text-xs text-textPrimary">Default</span>
+                      {#if !model.trim()}<Check size={12} class="text-accent shrink-0" aria-hidden="true" />{/if}
                     </button>
-                  {/each}
+
+                    {#if activeCatalogLoading && pickerModelsForActiveAgent.length === 0}
+                      <div class="flex items-center gap-1.5 px-2.5 py-1.5 text-micro text-textMuted">
+                        <LoaderCircle size={11} class="animate-spin shrink-0" aria-hidden="true" />
+                        <span>Loading models…</span>
+                      </div>
+                    {:else if activeCatalogError && pickerModelsForActiveAgent.length === 0}
+                      <p class="px-2.5 py-1.5 text-micro text-warn leading-snug">{activeCatalogError}</p>
+                    {:else if pickerModelsForActiveAgent.length === 0}
+                      <p class="px-2.5 py-1.5 text-micro text-textMuted">No models listed.</p>
+                    {/if}
+
+                    {#each pickerModelsForActiveAgent as opt (opt.id)}
+                      <button
+                        type="button"
+                        class="gp-menu-item justify-between"
+                        class:bg-surfaceHover={model.trim() === opt.model}
+                        onclick={() => {
+                          agentChosen = true;
+                          model = opt.model ?? "";
+                          openPopover = null;
+                        }}
+                      >
+                        <span class="min-w-0 flex-1 truncate text-xs font-mono text-textPrimary">{opt.label}</span>
+                        {#if model.trim() === opt.model}<Check size={12} class="text-accent shrink-0" aria-hidden="true" />{/if}
+                      </button>
+                    {/each}
+                  {/if}
                 </div>
 
                 <div class="flex items-center gap-1.5">
@@ -1026,8 +1130,12 @@
                     class="gp-seg-btn flex-1 inline-flex items-center justify-center gap-1.5"
                     data-active={where === "ssh"}
                     aria-pressed={where === "ssh"}
-                    disabled={agent === "agy"}
-                    title={agent === "agy" ? "Antigravity sessions run locally in the terminal dock" : "Run on an SSH host"}
+                    disabled={agent === "agy" || agent === "manvi"}
+                    title={agent === "agy"
+                      ? "Antigravity sessions run locally in the terminal dock"
+                      : agent === "manvi"
+                        ? "Manvi local models run on loopback in a local worktree"
+                        : "Run on an SSH host"}
                     onclick={chooseSsh}
                   >
                     <Server size={12} aria-hidden="true" />

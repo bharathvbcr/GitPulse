@@ -607,6 +607,11 @@
         <div class="min-w-0 flex-1">
           <div class="flex items-center gap-2 min-w-0">
             <span class="text-xs font-medium text-textPrimary truncate">{record.title}</span>
+            {#if (summary?.backend ?? record.backend) === "manvi"}
+              <span class="gp-chip shrink-0" data-tone="accent" data-testid="mavi-backend-badge">
+                Manvi (Local LLM)
+              </span>
+            {/if}
             {#if status}
               {@const tone = statusTone(status)}
               <span class="gp-chip shrink-0" data-tone={tone === "muted" ? "neutral" : tone}>
@@ -764,6 +769,9 @@
           onShowTurn={showTurn}
           onOpenFile={showFile}
           onOpenAttachment={openAttachmentFile}
+          onVerifyTurn={record.target.kind === "local" && running
+            ? (turn) => void maviStore.verifyTurn(record.key, turn)
+            : undefined}
         />
       {/key}
       {#if maviStore.errors[record.key]}

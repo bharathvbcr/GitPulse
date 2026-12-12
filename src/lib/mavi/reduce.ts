@@ -16,6 +16,7 @@
  * - Unknown line types are skipped, never an error.
  */
 import { MAVI_MODES } from "./client";
+import type { PolicyStatus, PolicyVerdict } from "../stores/harnessStore";
 import type {
   AssistantItem,
   BackgroundTask,
@@ -28,6 +29,7 @@ import type {
   ToolItem,
   TurnEndItem,
   TurnSummary,
+  TurnVerificationStatus,
 } from "./types";
 
 export const MAX_ITEMS = 4000;
@@ -48,6 +50,7 @@ export function emptyThread(): ThreadState {
     backgroundTasks: [],
     lineAt: null,
     turnFiles: {},
+    turnVerifications: {},
     stderr: [],
     ended: null,
     lastSeq: 0,
@@ -526,6 +529,54 @@ function parseUserAttachments(raw: unknown): MaviAttachmentInfo[] {
   return out;
 }
 
+const POLICY_STATUSES: ReadonlySet<PolicyStatus> = new Set([
+  "allowed",
+  "demoted",
+  "granted",
+  "widened",
+  "degraded",
+  "warned",
+  "blocked",
+  "unchecked",
+]);
+
+function parsePolicyStatus(raw: unknown): PolicyStatus {
+  const s = typeof raw === "string" ? raw.toLowerCase() : "";
+  return POLICY_STATUSES.has(s as PolicyStatus) ? (s as PolicyStatus) : "unchecked";
+}
+
+function parsePolicyVerdict(line: Json): PolicyVerdict {
+  return {
+    status: parsePolicyStatus(line.status),
+    checked: line.checked === true,
+    target: str(line.target) ?? "",
+    rule: str(line.rule) ?? "",
+    severity: str(line.severity) ?? "",
+    reason: str(line.reason) ?? "",
+    demoted: str(line.demoted) ?? "",
+    grant_id: str(line.grant_id) ?? "",
+    granted_by: str(line.granted_by) ?? "",
+    widened: str(line.widened) ?? "",
+    degraded: arr(line.degraded).filter((v): v is string => typeof v === "string"),
+    task_id: str(line.task_id) ?? "",
+    detail: str(line.detail) ?? "",
+    detail_code: str(line.detail_code) ?? "",
+  };
+}
+
+function parseTurnVerificationStatus(raw: unknown): TurnVerificationStatus {
+  switch (str(raw)?.toLowerCase()) {
+    case "running":
+      return "running";
+    case "passed":
+      return "passed";
+    case "failed":
+      return "failed";
+    default:
+      return "degraded";
+  }
+}
+
 function onMavi(state: ThreadState, line: Json): void {
   switch (line.type) {
     case "mavi_user": {
@@ -559,6 +610,55 @@ function onMavi(state: ThreadState, line: Json): void {
           item.approval.state = line.decision === "allow" ? "allowed" : "denied";
         }
       }
+      break;
+    }
+    case "mavi_policy_verdict": {
+      const requestId = str(line.request_id);
+      const toolUseId = str(line.tool_use_id);
+      const verdict = parsePolicyVerdict(line);
+      const gateFailed = line.gate_failed === true;
+      const autoDenied = line.auto_denied === true;
+      let target: ToolItem | undefined;
+      if (requestId) {
+        for (let i = state.items.length - 1; i >= 0; i--) {
+          const item = state.items[i]!;
+          if (item.kind === "tool" && item.approval?.requestId === requestId) {
+            target = item;
+            break;
+          }
+        }
+      }
+      if (!target && toolUseId) {
+        target = toolById(state, toolUseId);
+      }
+      if (target) {
+        if (!target.approval && requestId) {
+          target.approval = { requestId, state: autoDenied ? "denied" : "open", reason: null };
+        }
+        if (target.approval) {
+          target.approval.policyVerdict = verdict;
+          target.approval.gateFailed = gateFailed;
+          target.approval.autoDenied = autoDenied;
+          if (autoDenied && target.approval.state === "open") {
+            target.approval.state = "denied";
+          }
+        }
+      }
+      break;
+    }
+    case "mavi_turn_verification": {
+      const turn = num(line.turn) === null ? state.turn : num(line.turn)! + scratchOf(state).turnBase;
+      const filesChecked = num(line.files_checked) ?? 0;
+      state.turnVerifications[turn] = {
+        turn,
+        status: parseTurnVerificationStatus(line.status),
+        taskId: str(line.task_id),
+        requestId: str(line.request_id),
+        summary: str(line.summary) ?? "",
+        details: str(line.details),
+        filesChecked: Math.max(0, Math.trunc(filesChecked)),
+        reason: str(line.reason),
+      };
       break;
     }
     case "mavi_mode": {

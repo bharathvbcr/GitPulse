@@ -1634,6 +1634,17 @@ fn command_protected_write_target(repo_path: &str, command: &str) -> Option<Stri
 }
 
 pub(crate) fn check_file_in_scope(repo_path: &str, file_path: &str, op: &str) -> FileScopeCheck {
+    check_file_in_scope_on(Lane::Shared, repo_path, file_path, op)
+}
+
+/// [`check_file_in_scope`] evaluated on `lane` so Mavi and Claude Code hooks
+/// share scope resolution on `Lane::Hook`.
+pub(crate) fn check_file_in_scope_on(
+    lane: Lane,
+    repo_path: &str,
+    file_path: &str,
+    op: &str,
+) -> FileScopeCheck {
     if op != "read" {
         if let Some(kind) = is_protected_agent_write_path(repo_path, file_path) {
             return FileScopeCheck::Judged(Box::new(ScopedVerdict {
@@ -1647,7 +1658,7 @@ pub(crate) fn check_file_in_scope(repo_path: &str, file_path: &str, op: &str) ->
         HookScope::Declared(scope) => FileScopeCheck::Judged(Box::new(ScopedVerdict {
             bound: true,
             unscoped: None,
-            verdict: check_file(repo_path, file_path, op, Some(&scope)),
+            verdict: policy::check_file_on(lane, repo_path, file_path, op, Some(&scope)),
         })),
         HookScope::Unbound => FileScopeCheck::Unbound { unscoped: None },
         HookScope::Untrusted => FileScopeCheck::Unbound {

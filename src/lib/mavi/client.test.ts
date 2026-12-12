@@ -45,6 +45,8 @@ describe("maviClient", () => {
     await maviClient.sshHosts();
     await maviClient.sshProbe("gpu", "~/x");
     await maviClient.conversationCheck("/r", "c");
+    await maviClient.verifyTurn("s");
+    await maviClient.verifyTurn("s", 2);
     expect(calls.invoke).toEqual([
       ["cmd_mavi_start", { request }],
       ["cmd_mavi_send", { id: "s", text: "hi" }],
@@ -65,6 +67,8 @@ describe("maviClient", () => {
       ["cmd_mavi_ssh_hosts", undefined],
       ["cmd_mavi_ssh_probe", { host: "gpu", dir: "~/x" }],
       ["cmd_mavi_conversation_check", { repoPath: "/r", conversationId: "c" }],
+      ["cmd_mavi_verify_turn", { id: "s", turn: null }],
+      ["cmd_mavi_verify_turn", { id: "s", turn: 2 }],
     ]);
   });
 
