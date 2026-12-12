@@ -746,7 +746,7 @@ fn control_write_stays_low_latency_during_sustained_output_flood() {
         worst_write = worst_write.max(start.elapsed());
     }
     assert!(
-        worst_write < Duration::from_millis(500),
+        worst_write < common::env::coverage_relaxed(Duration::from_millis(500)),
         "control socket write stalled for {worst_write:?} during output flood"
     );
     assert!(
@@ -803,9 +803,10 @@ fn blocked_sink_in_one_session_does_not_stall_output_in_another() {
     // while session A's sink is still blocked.
     let fast = app.shell(repo.path(), "printf 'FAST_B_OK\\n'; read x");
     let start = Instant::now();
-    let arrived = wait_for(Duration::from_secs(5), || {
-        app.text(&fast).contains("FAST_B_OK")
-    });
+    let arrived = wait_for(
+        common::env::coverage_relaxed(Duration::from_secs(5)),
+        || app.text(&fast).contains("FAST_B_OK"),
+    );
     let elapsed = start.elapsed();
 
     // Unblock session A before asserting so teardown is always clean.
@@ -820,7 +821,7 @@ fn blocked_sink_in_one_session_does_not_stall_output_in_another() {
         "session B output stalled while session A's sink was blocked"
     );
     assert!(
-        elapsed < Duration::from_secs(3),
+        elapsed < common::env::coverage_relaxed(Duration::from_secs(3)),
         "session B output took too long ({elapsed:?}) while session A was blocked"
     );
 }
