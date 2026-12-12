@@ -97,7 +97,6 @@ export const SCHEMAS = Object.freeze({
     constant: "SCHEMA_VERSION",
     file: "dc-store/src/lib.rs",
     manifestPath: Object.freeze(["dc_store", "schema_version"]),
-    probe: Object.freeze({ binary: "dcstore", kind: "json_version", field: "schema_version" }),
   }),
   workbench: Object.freeze({
     label: "workbench",
@@ -136,13 +135,22 @@ const SERVER_KEYS = /** @type {SchemaKey[]} */ (["store", "dcStore", "workbench"
  */
 export function parseSchemaManifest(doc) {
   const components = doc?.components;
-  if (!components || typeof components !== "object" || Array.isArray(components)) {
+  if (components === undefined) {
     return SCHEMAS;
+  }
+  if (!components || typeof components !== "object" || Array.isArray(components)) {
+    throw new Error("invalid schema manifest: 'components' must be a non-empty object");
+  }
+  const entries = Object.entries(components);
+  if (entries.length === 0) {
+    throw new Error("invalid schema manifest: 'components' must be a non-empty object");
   }
   /** @type {SchemaRegistry} */
   const registry = {};
-  for (const [key, raw] of Object.entries(components)) {
-    if (!raw || typeof raw !== "object") continue;
+  for (const [key, raw] of entries) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new Error(`invalid schema manifest component "${key}": expected an object`);
+    }
     const { label, constant, file, manifest_path: manifestPath, probe } = /** @type {any} */ (raw);
     if (
       typeof label !== "string" || label.length === 0
@@ -151,26 +159,34 @@ export function parseSchemaManifest(doc) {
       || !Array.isArray(manifestPath) || manifestPath.length === 0
       || !manifestPath.every((s) => typeof s === "string" && s.length > 0)
     ) {
-      continue;
+      throw new Error(
+        `invalid schema manifest component "${key}": requires non-empty label, constant, file, and manifest_path`,
+      );
     }
     /** @type {SchemaSpec} */
     const spec = { label, constant, file, manifestPath: Object.freeze([...manifestPath]) };
-    if (
-      probe && typeof probe === "object"
-      && typeof probe.binary === "string" && probe.binary.length > 0
-      && typeof probe.kind === "string" && probe.kind.length > 0
-      && typeof probe.field === "string" && probe.field.length > 0
-    ) {
+    if (probe !== undefined) {
+      if (
+        !probe || typeof probe !== "object" || Array.isArray(probe)
+        || typeof probe.binary !== "string" || probe.binary.length === 0
+        || typeof probe.kind !== "string" || probe.kind.length === 0
+        || typeof probe.field !== "string" || probe.field.length === 0
+      ) {
+        throw new Error(
+          `invalid schema manifest component "${key}": probe requires non-empty binary, kind, and field`,
+        );
+      }
       spec.probe = Object.freeze({ binary: probe.binary, kind: probe.kind, field: probe.field });
     }
     registry[key] = Object.freeze(spec);
   }
-  return Object.keys(registry).length > 0 ? Object.freeze(registry) : SCHEMAS;
+  return Object.freeze(registry);
 }
 
 /**
  * Loads the schema registry from `<devcouncil>/protocols/schema-versions/v1.json`,
- * falling back to `SCHEMAS` for older checkouts without `components`.
+ * falling back to `SCHEMAS` for older checkouts without `v1.json` or `components`.
+ * Throws when `v1.json` is present but invalid or contains malformed components.
  *
  * @param {string} devcouncil
  * @returns {SchemaRegistry}
@@ -178,11 +194,30 @@ export function parseSchemaManifest(doc) {
 export function loadSchemaRegistry(devcouncil) {
   const file = path.join(devcouncil, "protocols", "schema-versions", "v1.json");
   if (!existsSync(file)) return SCHEMAS;
-  try {
-    return parseSchemaManifest(JSON.parse(readFileSync(file, "utf8")));
-  } catch {
-    return SCHEMAS;
+  return parseSchemaManifest(JSON.parse(readFileSync(file, "utf8")));
+}
+
+/**
+ * Reads the recorded set of vendored crate directory names from
+ * `<repoRoot>/src-tauri/vendored/VENDOR.json`.
+ *
+ * @param {string} [repoRoot]
+ * @returns {Set<string>}
+ */
+export function loadVendoredCrates(repoRoot = REPO_ROOT) {
+  const vendorManifest = path.join(repoRoot, VENDORED_PREFIX, "VENDOR.json");
+  const doc = JSON.parse(readFileSync(vendorManifest, "utf8"));
+  if (!Array.isArray(doc?.crates)) {
+    throw new Error(`${vendorManifest} is missing a 'crates' array`);
   }
+  /** @type {Set<string>} */
+  const crates = new Set();
+  for (const entry of doc.crates) {
+    if (typeof entry?.name === "string" && entry.name.length > 0) {
+      crates.add(entry.name);
+    }
+  }
+  return crates;
 }
 
 /**
@@ -621,7 +656,13 @@ export function protocolManifestReading(devcouncil, registry) {
   } catch (err) {
     return { reader, keys: fallbackKeys, error: `${file} is unreadable: ${err instanceof Error ? err.message : String(err)}` };
   }
-  const effective = registry ?? parseSchemaManifest(doc);
+  /** @type {SchemaRegistry} */
+  let effective;
+  try {
+    effective = registry ?? parseSchemaManifest(doc);
+  } catch (err) {
+    return { reader, keys: fallbackKeys, error: `${file} has an invalid registry: ${err instanceof Error ? err.message : String(err)}` };
+  }
   const keys = Object.keys(effective);
   /** @type {Schemas} */
   const schemas = {};
@@ -797,7 +838,13 @@ export async function collect({ app, timeoutMs, env = process.env }) {
   if (devcouncil === null) {
     return { owner: null, ownerError: "no DevCouncil checkout (set WAYLODE_DEVCOUNCIL_ROOT or GITPULSE_DEVCOUNCIL_ROOT)", devcouncil, registry: SCHEMAS, rows: [] };
   }
-  const registry = loadSchemaRegistry(devcouncil);
+  /** @type {SchemaRegistry} */
+  let registry;
+  try {
+    registry = loadSchemaRegistry(devcouncil);
+  } catch (err) {
+    return { owner: null, ownerError: `DevCouncil's schema manifest is invalid: ${err instanceof Error ? err.message : String(err)}`, devcouncil, registry: SCHEMAS, rows: [] };
+  }
   /** @type {Record<string, number>} */
   let owner;
   try {
@@ -807,22 +854,38 @@ export async function collect({ app, timeoutMs, env = process.env }) {
   }
   const head = headOf(devcouncil);
 
-  /** @type {SchemaRegistry} */
-  const vendoredRegistry = {};
-  for (const [key, spec] of Object.entries(registry)) {
-    const crateDir = spec.file.split("/")[0];
-    if (crateDir && existsSync(path.join(REPO_ROOT, VENDORED_PREFIX, crateDir))) {
-      vendoredRegistry[key] = spec;
-    }
-  }
-  const vendoredKeys = Object.keys(vendoredRegistry);
-
   /** @type {Reading[]} */
   const readings = [];
   try {
-    readings.push({ reader: "Waylode vendored crates", keys: vendoredKeys, schemas: schemasInTree(REPO_ROOT, VENDORED_PREFIX, vendoredRegistry) });
+    const vendoredCrates = loadVendoredCrates(REPO_ROOT);
+    /** @type {SchemaRegistry} */
+    const vendoredRegistry = {};
+    for (const [key, spec] of Object.entries(registry)) {
+      const crateDir = spec.file.split("/")[0];
+      if (crateDir && vendoredCrates.has(crateDir)) {
+        vendoredRegistry[key] = spec;
+      }
+    }
+    const vendoredKeys = Object.keys(vendoredRegistry);
+    if (vendoredKeys.length === 0) {
+      readings.push({
+        reader: "Waylode vendored crates",
+        keys: Object.keys(registry),
+        error: "no registry entries matched crates recorded in src-tauri/vendored/VENDOR.json",
+      });
+    } else {
+      readings.push({
+        reader: "Waylode vendored crates",
+        keys: vendoredKeys,
+        schemas: schemasInTree(REPO_ROOT, VENDORED_PREFIX, vendoredRegistry),
+      });
+    }
   } catch (err) {
-    readings.push({ reader: "Waylode vendored crates", keys: vendoredKeys, error: err instanceof Error ? err.message : String(err) });
+    readings.push({
+      reader: "Waylode vendored crates",
+      keys: Object.keys(registry),
+      error: err instanceof Error ? err.message : String(err),
+    });
   }
   readings.push(protocolManifestReading(devcouncil, registry));
   readings.push(devmapReading());

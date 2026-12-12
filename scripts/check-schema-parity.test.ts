@@ -17,6 +17,7 @@ import {
   jsonBinaryReadings,
   judge,
   loadSchemaRegistry,
+  loadVendoredCrates,
   manviPin,
   parseArgs,
   parseSchemaManifest,
@@ -671,6 +672,84 @@ describe("manifest-driven schema registry and generic JSON binary probing", () =
       dc_store: { schema_version: 11, workbench_schema: 17 },
     });
     expect(legacy).toBe(SCHEMAS);
+    // Historical dcstore --version reports only workbench_schema; fallback must not require schema_version.
+    const readings = jsonBinaryReadings(
+      legacy,
+      () => "/bin/dcstore",
+      (() => ({ status: 0, stdout: `${JSON.stringify({ ok: true, workbench_schema: 17 })}\n`, stderr: "" }) as never) as never,
+    );
+    expect(readings).toHaveLength(1);
+    expect(readings[0].keys).toEqual(["workbench"]);
+    expect(judge({ store: 30, dcStore: 11, workbench: 17, extract: 94, lease: 2 }, readings[0], legacy).verdict).toBe("match");
+  });
+
+  it("rejects malformed components instead of silently dropping checks", () => {
+    expect(() => parseSchemaManifest({ components: {} })).toThrow(/invalid schema manifest/i);
+    expect(() => parseSchemaManifest({ components: [] })).toThrow(/invalid schema manifest/i);
+    expect(() =>
+      parseSchemaManifest({
+        components: {
+          extract: {
+            label: "devmap-extract",
+            file: "devmap-extract/src/cache.rs",
+            constant: "EXTRACTION_SCHEMA_VERSION",
+            // manifest_path omitted
+          },
+        },
+      }),
+    ).toThrow(/extract/);
+    expect(() =>
+      parseSchemaManifest({
+        components: {
+          dcVerify: {
+            label: "dc-verify",
+            manifest_path: ["dc_verify", "schema_version"],
+            file: "dc-verify/src/lib.rs",
+            constant: "SCHEMA_VERSION",
+            probe: { binary: "dcverify", kind: "json_version" }, // field omitted
+          },
+        },
+      }),
+    ).toThrow(/probe/);
+
+    const root = mkdtempSync(path.join(tmpdir(), "waylode-bad-manifest-"));
+    tempDirs.push(root);
+    const v1 = path.join(root, "protocols", "schema-versions", "v1.json");
+    mkdirSync(path.dirname(v1), { recursive: true });
+    writeFileSync(
+      v1,
+      JSON.stringify({
+        devmap_formats: { extraction_schema_version: 91 },
+        components: {
+          extract: {
+            label: "devmap-extract",
+            file: "devmap-extract/src/cache.rs",
+            constant: "EXTRACTION_SCHEMA_VERSION",
+          },
+        },
+      }),
+    );
+    expect(() => loadSchemaRegistry(root)).toThrow(/extract/);
+    const reading = protocolManifestReading(root);
+    expect(reading.error).toMatch(/invalid registry/i);
+    expect(judge(owner, reading).verdict).toBe("unverifiable");
+  });
+
+  it("reads vendored crate membership from VENDOR.json so missing required crates are not skipped", () => {
+    const crates = loadVendoredCrates();
+    expect(crates.has("dc-store")).toBe(true);
+    expect(crates.has("devmap-store")).toBe(true);
+    expect(crates.has("dc-verify")).toBe(false);
+    expect(crates.has("dc-grep")).toBe(false);
+
+    const fakeRepo = mkdtempSync(path.join(tmpdir(), "waylode-vendor-inv-"));
+    tempDirs.push(fakeRepo);
+    const vendorManifest = path.join(fakeRepo, "src-tauri", "vendored", "VENDOR.json");
+    mkdirSync(path.dirname(vendorManifest), { recursive: true });
+    writeFileSync(vendorManifest, JSON.stringify({ crates: [{ name: "dc-store" }] }));
+    // Even though src-tauri/vendored/dc-store directory does not exist on disk,
+    // VENDOR.json still classifies dc-store as vendored.
+    expect(loadVendoredCrates(fakeRepo).has("dc-store")).toBe(true);
   });
 
   it("probes dcstore, dcverify, and dcgrep generically from manifest probe definitions", () => {
