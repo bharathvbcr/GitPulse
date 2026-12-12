@@ -420,10 +420,11 @@ export function runReleaseStage(options, run = runCommand) {
     });
   }
   const base = `repos/${repo}`;
-  /** @param {string} endpoint @param {string} [method] @param {Record<string, unknown>} [body] @param {boolean} [allowMissing] */
-  function api(endpoint, method = "GET", body, allowMissing = false) {
-    const result = run("gh", ["api", "--include", "--method", method, `${base}/${endpoint}`,
-      ...(body ? ["--input", "-"] : [])], body ? JSON.stringify(body) : undefined);
+  /** @param {string} endpoint @param {string} [method] @param {Record<string, unknown>} [body] @param {boolean} [allowMissing] @param {number} [timeoutMs] */
+  function api(endpoint, method = "GET", body, allowMissing = false, timeoutMs) {
+    const args = ["api", "--include", "--method", method, `${base}/${endpoint}`, ...(body ? ["--input", "-"] : [])];
+    const input = body ? JSON.stringify(body) : undefined;
+    const result = timeoutMs === undefined ? run("gh", args, input) : run("gh", args, input, timeoutMs);
     return response(result, method, endpoint, allowMissing);
   }
   /**
@@ -453,13 +454,13 @@ export function runReleaseStage(options, run = runCommand) {
    * 47635513607: every supplement, on every attempt). api.github.com accepts a
    * piped body, which is why `api` above still pipes its JSON.
    *
-   * @param {Record<string, unknown>} release @param {string} name @param {string} filePath @param {string} contentType @param {() => number} [getTimeoutMs]
+   * @param {Record<string, unknown>} release @param {string} name @param {string} filePath @param {string} contentType @param {(cap?: number) => number} [getTimeoutMs]
    */
   function uploadFile(release, name, filePath, contentType, getTimeoutMs = () => COMMAND_TIMEOUT_MS) {
     let current = release;
     for (let attempt = 1; attempt <= MAX_UPLOAD_ATTEMPTS; attempt += 1) {
       const prefix = assertUploadUrl(current);
-      const timeoutMs = getTimeoutMs();
+      const timeoutMs = getTimeoutMs(UPLOAD_TIMEOUT_MS);
       try {
         const result = run("gh", ["api", "--include", "--method", "POST", `${prefix}?name=${encodeURIComponent(name)}`,
           "-H", `Content-Type: ${contentType}`, "--input", filePath], undefined, timeoutMs);
@@ -467,7 +468,7 @@ export function runReleaseStage(options, run = runCommand) {
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         if (attempt >= MAX_UPLOAD_ATTEMPTS || !isTransientUploadError(message)) throw error;
-        current = checkDraft(record(api(`releases/${releaseId}`)));
+        current = checkDraft(record(api(`releases/${releaseId}`, "GET", undefined, false, getTimeoutMs(COMMAND_TIMEOUT_MS))));
         const rawAssets = Array.isArray(current.assets) ? current.assets : [];
         let deleted = false;
         for (const raw of rawAssets) {
@@ -476,10 +477,10 @@ export function runReleaseStage(options, run = runCommand) {
           if (typeof metadata.id !== "number" || !Number.isSafeInteger(metadata.id) || metadata.id <= 0) {
             throw new Error("Release asset ID is missing or invalid");
           }
-          api(`releases/assets/${metadata.id}`, "DELETE", undefined, true);
+          api(`releases/assets/${metadata.id}`, "DELETE", undefined, true, getTimeoutMs(COMMAND_TIMEOUT_MS));
           deleted = true;
         }
-        if (deleted) current = checkDraft(record(api(`releases/${releaseId}`)));
+        if (deleted) current = checkDraft(record(api(`releases/${releaseId}`, "GET", undefined, false, getTimeoutMs(COMMAND_TIMEOUT_MS))));
       }
     }
     throw new Error(`GitHub POST upload ${name}: exceeded retry attempts`);
@@ -530,7 +531,8 @@ export function runReleaseStage(options, run = runCommand) {
     const match = /^HTTP\/[\d.]+ (\d{3})[^\n]*\r?\n[\s\S]*?\r?\n\r?\n([\s\S]*)$/.exec(result.stdout ?? "");
     if (!match) throw new Error(`GitHub ${method} ${endpoint}: incomplete response${suffix}`);
     if (status === 404 && allowMissing) return null;
-    if (result.status !== 0 || status < 200 || status >= 300) throw new Error(`GitHub ${method} ${endpoint}: HTTP ${status}${suffix}`);
+    if (status < 200 || status >= 300) throw new Error(`GitHub ${method} ${endpoint}: HTTP ${status}${suffix}`);
+    if (result.status !== 0) throw new Error(`GitHub ${method} ${endpoint}: incomplete response${suffix}`);
     try {
       return JSON.parse(match[2]);
     } catch {
@@ -965,9 +967,9 @@ export function runReleaseStage(options, run = runCommand) {
     release = wipeDraftAssets(release, checkDraft);
     const budget = createBudget({ totalMs: publishBudgetMs, now });
     for (const [done, { name, filePath }] of localInstallers.entries()) {
-      const getTimeoutMs = () => {
+      const getTimeoutMs = (cap = UPLOAD_TIMEOUT_MS) => {
         try {
-          return budget.callTimeout(UPLOAD_TIMEOUT_MS);
+          return budget.callTimeout(cap);
         } catch (error) {
           if (error instanceof BudgetExhausted) {
             throw new Error(`publish upload budget exhausted after ${done} of ${localInstallers.length} installers`);

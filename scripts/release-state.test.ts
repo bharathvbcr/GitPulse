@@ -1342,8 +1342,63 @@ describe("publish stage", () => {
       return {status: 1, failed: false, stdout: 'HTTP/2.0 201 Created\r\nContent-Type: application/json\r\n\r\n{"id":1}'};
     };
     expect(() => runReleaseStage({stage: "publish", repo: "owner/repo", tag, commit, releaseId: "42", assetsDir}, badExit))
-      .toThrow(/HTTP 201 \(exit 1\)/);
-    expect(uploads(badExitCalls)).toHaveLength(1);
+      .toThrow(/incomplete response \(exit 1\)/);
+    expect(uploads(badExitCalls)).toHaveLength(MAX_UPLOAD_ATTEMPTS);
+  });
+
+  it("stops retry cleanup when the publish budget is exhausted and bounds cleanup timeouts to remaining budget", () => {
+    const assetsDir = stageInstallers("1.2.3");
+
+    // Exhausted budget after a timed-out upload must not issue any cleanup GET/DELETE calls.
+    const exhaustedFixture = fixture({release: {...draft(), assets: []}});
+    let exhaustedClock = 0;
+    const postUploadCalls: string[][] = [];
+    let sawUpload = false;
+    const exhaustedRunner: Runner = (program, args, input, timeoutMs) => {
+      if (String(args[4] ?? "").startsWith("https://uploads.github.com/")) {
+        sawUpload = true;
+        exhaustedClock += 50_000;
+        return {status: null, failed: true, stdout: "", signal: "SIGTERM", error: "spawnSync gh ETIMEDOUT"};
+      }
+      if (sawUpload) postUploadCalls.push([program, ...args]);
+      return exhaustedFixture.run(program, args, input, timeoutMs);
+    };
+    expect(() => runReleaseStage({
+      stage: "publish", repo: "owner/repo", tag, commit, releaseId: "42", assetsDir,
+      now: () => exhaustedClock, publishBudgetMs: 50_000,
+    }, exhaustedRunner)).toThrow(/publish upload budget exhausted after 0 of 12 installers/);
+    expect(postUploadCalls).toHaveLength(0);
+
+    // Partial remaining budget must be passed to cleanup GET/DELETE/GET calls instead of separate 60s caps.
+    const boundedFixture = fixture({release: {...draft(), assets: []}, flakyUploads: 1, flakyStatus: 502});
+    let boundedClock = 0;
+    const cleanupTimeouts: Array<{method: string; timeoutMs: number | undefined}> = [];
+    let inCleanup = false;
+    const boundedRunner: Runner = (program, args, input, timeoutMs) => {
+      if (String(args[4] ?? "").startsWith("https://uploads.github.com/")) {
+        if (!inCleanup) {
+          boundedClock += 35_000; // 15_000 ms remaining out of 50_000 ms
+          inCleanup = true;
+        }
+        return boundedFixture.run(program, args, input, timeoutMs);
+      }
+      if (inCleanup && program === "gh") {
+        const method = args[3];
+        cleanupTimeouts.push({method, timeoutMs});
+        boundedClock += 2_000;
+      }
+      return boundedFixture.run(program, args, input, timeoutMs);
+    };
+    // Budget has 15s left after first transient failure; cleanup uses 15s, 13s, 11s before next attempt runs.
+    runReleaseStage({
+      stage: "publish", repo: "owner/repo", tag, commit, releaseId: "42", assetsDir,
+      now: () => boundedClock, publishBudgetMs: 50_000,
+    }, boundedRunner);
+    expect(cleanupTimeouts.slice(0, 3)).toEqual([
+      {method: "GET", timeoutMs: 15_000},
+      {method: "DELETE", timeoutMs: 13_000},
+      {method: "GET", timeoutMs: 11_000},
+    ]);
   });
 
   it.each([400, 403, 422])("fails fast on permanent HTTP %s upload error on attempt 1 without retrying", status => {
