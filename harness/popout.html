@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Waylode Popout Shell Verification</title>
+  <style>
+    html, body { margin: 0; height: 100%; overflow: hidden; }
+    #app { height: 100%; display: flex; flex-direction: column; }
+    #result {
+      position: fixed;
+      bottom: 8px;
+      right: 8px;
+      max-height: 28vh;
+      overflow: auto;
+      font: 11px monospace;
+      background: #141a29;
+      color: #e9edf8;
+      margin: 0;
+      padding: 4px 6px;
+      z-index: 100;
+      white-space: pre;
+      pointer-events: none;
+    }
+    #result:empty { display: none; }
+  </style>
+</head>
+<body>
+  <div id="app"></div>
+  <pre id="result"></pre>
+  <script src="./hostOverrides.js"></script>
+  <script type="module" src="/harness/popout.ts"></script>
+</body>
+</html>

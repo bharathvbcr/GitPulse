@@ -71,6 +71,7 @@ const ALLOWED_HARNESS_PATHS: &[&str] = &[
     "/harness/appearance.html",
     "/harness/hidden-pane.html",
     "/harness/overview.html",
+    "/harness/popout.html",
 ];
 
 fn validate_harness_url(raw: &str) -> Result<(), String> {

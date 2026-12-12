@@ -49,15 +49,25 @@ export const DEFAULT_LIB_RS = path.join(REPO_ROOT, "src-tauri", "src", "lib.rs")
 export const DEFAULT_SRC_DIR = path.join(REPO_ROOT, "src");
 
 /**
- * The main window's capability file, beside `src/` in the crate. build.rs puts
+ * A window's capability file, beside `src/` in the crate. build.rs puts
  * every `generate_handler!` command into the ACL, so a command the frontend
- * invokes is refused at runtime unless this file grants `allow-<command>`.
+ * invokes is refused at runtime unless the window's capability file grants
+ * `allow-<command>`.
  *
  * @param {string} libPath
+ * @param {string} [filename]
  */
-export function capabilitiesPathFor(libPath) {
-  return path.resolve(path.dirname(libPath), "..", "capabilities", "default.json");
+export function capabilitiesPathFor(libPath, filename = "default.json") {
+  return path.resolve(path.dirname(libPath), "..", "capabilities", filename);
 }
+
+/**
+ * Invoked, registered commands intentionally withheld from detached popout
+ * windows (`src-tauri/capabilities/popout.json`). Every entry needs a
+ * justification; any NEW omission still fails the check, and stale entries
+ * (commands no longer registered or invoked) fail too.
+ */
+export const POPOUT_COMMAND_EXCLUSIONS = Object.freeze(/** @type {Record<string, string>} */ ({}));
 
 /**
  * Tauri's generated permission for a command: `cmd_foo_bar` -> `allow-cmd-foo-bar`.
@@ -76,9 +86,10 @@ export function allowPermissionFor(command) {
  * @param {string} capabilitiesPath
  * @param {Map<string, unknown>} registered
  * @param {Map<string, unknown>} invoked
+ * @param {Record<string, string>} [exclusions]
  * @returns {string[] | null}
  */
-export function ungrantedCommands(capabilitiesPath, registered, invoked) {
+export function ungrantedCommands(capabilitiesPath, registered, invoked, exclusions = {}) {
   if (!existsSync(capabilitiesPath)) return null;
   const capability = JSON.parse(readFileSync(capabilitiesPath, "utf8"));
   const permissions = Array.isArray(capability?.permissions) ? capability.permissions : [];
@@ -89,7 +100,12 @@ export function ungrantedCommands(capabilitiesPath, registered, invoked) {
     else if (entry && typeof entry.identifier === "string") granted.add(entry.identifier);
   }
   return [...invoked.keys()]
-    .filter((name) => registered.has(name) && !granted.has(allowPermissionFor(name)))
+    .filter(
+      (name) =>
+        registered.has(name) &&
+        !Object.hasOwn(exclusions, name) &&
+        !granted.has(allowPermissionFor(name)),
+    )
     .sort();
 }
 
@@ -684,9 +700,17 @@ export function compareContract(registered, invoked) {
  *   libPath: string,
  *   srcDirs: string[],
  *   capabilitiesPath?: string,
+ *   popoutCapabilitiesPath?: string,
+ *   popoutExclusions?: Record<string, string>,
  * }} input
  */
-export function runContractCheck({ libPath, srcDirs, capabilitiesPath = capabilitiesPathFor(libPath) }) {
+export function runContractCheck({
+  libPath,
+  srcDirs,
+  capabilitiesPath = capabilitiesPathFor(libPath),
+  popoutCapabilitiesPath = capabilitiesPathFor(libPath, "popout.json"),
+  popoutExclusions = POPOUT_COMMAND_EXCLUSIONS,
+}) {
   const libSource = readFileSync(libPath, "utf8");
   const { handlers: registered, errors } = parseRegisteredHandlers(libSource);
   // The Rust crate root is lib.rs's directory: scan it for annotated commands
@@ -735,6 +759,24 @@ export function runContractCheck({ libPath, srcDirs, capabilitiesPath = capabili
   // check that could not run, not one that passed.
   if (ungranted === null && path.resolve(libPath) === DEFAULT_LIB_RS) {
     violations.push(`capabilities: ${repoRelative(capabilitiesPath)} is missing, so command grants could not be checked`);
+  }
+  const popoutUngranted = ungrantedCommands(popoutCapabilitiesPath, registered, invoked, popoutExclusions);
+  for (const name of popoutUngranted ?? []) {
+    const sites = invoked.get(name) ?? [];
+    violations.push(
+      `popout-ungranted: "${name}" is invoked at ${sites.map((s) => `${s.file}:${s.line}`).join(", ")} but ${repoRelative(popoutCapabilitiesPath)} has no "${allowPermissionFor(name)}", so Tauri refuses it in popout windows`,
+    );
+  }
+  if (popoutUngranted === null && path.resolve(libPath) === DEFAULT_LIB_RS) {
+    violations.push(`capabilities: ${repoRelative(popoutCapabilitiesPath)} is missing, so popout command grants could not be checked`);
+  }
+  const stalePopoutExclusions = Object.keys(popoutExclusions)
+    .filter((name) => !registered.has(name) || !invoked.has(name))
+    .sort();
+  for (const name of stalePopoutExclusions) {
+    violations.push(
+      `popout-allowlist: "${name}" is listed in POPOUT_COMMAND_EXCLUSIONS but is not an invoked registered command`,
+    );
   }
   for (const review of manualReviews) {
     violations.push(`manual-review needed: ${review.file}:${review.line} ${review.detail}`);
@@ -822,6 +864,8 @@ export function runContractCheck({ libPath, srcDirs, capabilitiesPath = capabili
     allowedOrphans,
     staleAllowlist,
     ungranted,
+    popoutUngranted,
+    stalePopoutExclusions,
     manualReviews,
     hostWorkbench,
     violations,
@@ -861,6 +905,11 @@ export function formatReport(result, libLabel) {
       label: "ungranted commands",
       value: result.ungranted === null || result.ungranted === undefined ? "not checked" : String(result.ungranted.length),
       note: result.ungranted === null || result.ungranted === undefined ? "no capability file to read" : "invoked, but no allow-* in capabilities/default.json",
+    },
+    {
+      label: "popout ungranted",
+      value: result.popoutUngranted === null || result.popoutUngranted === undefined ? "not checked" : String(result.popoutUngranted.length),
+      note: result.popoutUngranted === null || result.popoutUngranted === undefined ? "no popout capability file to read" : "invoked, but no allow-* in capabilities/popout.json",
     },
     {
       label: "manual-review sites",
@@ -905,6 +954,7 @@ export function formatReport(result, libLabel) {
   detail("missing commands", result.missing);
   detail("orphaned handlers", result.orphans);
   detail("ungranted commands", result.ungranted ?? []);
+  detail("popout ungranted commands (popout.json)", result.popoutUngranted ?? []);
   detail("manual-review sites", result.manualReviews.map((r) => `${r.file}:${r.line} ${r.detail}`));
   detail("annotated but never registered", result.unregistered ?? []);
   if (hw) {
@@ -920,7 +970,7 @@ export function formatReport(result, libLabel) {
     "other violations",
     (result.violations ?? []).filter(
       (v) =>
-        !/^(missing|orphan|unregistered|ungranted|workbench-missing|workbench-orphan|workbench-unimplemented|workbench-manual-review):/.test(
+        !/^(missing|orphan|unregistered|ungranted|popout-ungranted|workbench-missing|workbench-orphan|workbench-unimplemented|workbench-manual-review):/.test(
           v,
         ),
     ),

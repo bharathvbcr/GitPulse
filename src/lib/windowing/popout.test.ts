@@ -68,4 +68,59 @@ describe("popout window through Tauri's own WebviewWindow", () => {
     expect(popoutWindowTitle("diff", "C:\\work\\app\\")).toBe("Waylode Diff — app");
     expect(buildPopoutUrl("terminal", "  ", "http://localhost/?repo=old")).toBe("http://localhost/?popout=terminal");
   });
+
+  it("parses valid, trimmed, bare, and invalid popout queries deterministically", () => {
+    expect(parsePopoutQuery("")).toBeNull();
+    expect(parsePopoutQuery("?foo=bar")).toBeNull();
+    expect(parsePopoutQuery("?popout=unknown&repo=/work/app")).toBeNull();
+    expect(parsePopoutQuery("popout=diff&repo=%20%2Fwork%2Fapp%20")).toEqual({
+      kind: "diff",
+      repoPath: "/work/app",
+    });
+    expect(parsePopoutQuery("?popout=terminal&repo=   ")).toEqual({
+      kind: "terminal",
+      repoPath: null,
+    });
+    expect(parsePopoutQuery("?popout=terminal")).toEqual({
+      kind: "terminal",
+      repoPath: null,
+    });
+  });
+
+  it("handles non-Tauri opener injection and unavailable environments", async () => {
+    const openedCalls: Array<{ url: string; label: string }> = [];
+    const ok = await openPopoutWindow("diff", "/work/app", {
+      tauri: false,
+      baseHref: "http://localhost:1420/",
+      openBrowserWindow: (url, label) => {
+        openedCalls.push({ url, label });
+        return {};
+      },
+    });
+    expect(ok.opened).toBe(true);
+    expect(ok.mode).toBe("browser");
+    expect(ok.label).toMatch(/^waylode-popout-diff-\d+$/);
+    expect(openedCalls).toEqual([{ url: ok.url, label: ok.label }]);
+
+    const blocked = await openPopoutWindow("terminal", null, {
+      tauri: false,
+      baseHref: "http://localhost:1420/",
+      openBrowserWindow: () => null,
+    });
+    expect(blocked).toMatchObject({
+      opened: false,
+      mode: "browser",
+      reason: "Browser blocked the popout window.",
+    });
+
+    const unavailable = await openPopoutWindow("diff", null, {
+      tauri: false,
+      baseHref: "http://localhost:1420/",
+    });
+    expect(unavailable).toMatchObject({
+      opened: false,
+      mode: "unavailable",
+      reason: "Windowing is unavailable in this environment.",
+    });
+  });
 });

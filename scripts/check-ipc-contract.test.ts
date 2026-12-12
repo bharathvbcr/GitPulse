@@ -280,6 +280,8 @@ describe("report alignment (A3)", () => {
       unregistered: [] as string[],
       annotatedCount: 95,
       ungranted: [] as string[] | null,
+      popoutUngranted: [] as string[] | null,
+      stalePopoutExclusions: [] as string[],
       hostWorkbench: null,
       ok: true,
     };
@@ -568,6 +570,88 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     const granted = runContractCheck({ libPath, srcDirs: [frontend] });
     expect(granted.ungranted).toEqual([]);
     expect(granted.violations.filter((v) => v.startsWith("ungranted:"))).toEqual([]);
+  });
+
+  it("fails with exit code 1 and names popout.json when a required allow-cmd-* entry is removed from popout.json", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "gp-popout-ungranted-"));
+    tempDirs.push(dir);
+    const srcDir = path.join(dir, "src-tauri", "src");
+    const capabilities = path.join(dir, "src-tauri", "capabilities");
+    const frontend = path.join(dir, "src");
+    await mkdir(srcDir, { recursive: true });
+    await mkdir(capabilities, { recursive: true });
+    await mkdir(frontend, { recursive: true });
+
+    await writeFile(
+      path.join(srcDir, "lib.rs"),
+      "fn main() {\n  tauri::generate_handler![commands::cmd_granted, commands::cmd_terminal_local_hostnames];\n}\n",
+    );
+    await writeFile(
+      path.join(srcDir, "commands.rs"),
+      "#[tauri::command]\npub fn cmd_granted() {}\n#[tauri::command]\npub fn cmd_terminal_local_hostnames() {}\n",
+    );
+    await writeFile(
+      path.join(frontend, "app.ts"),
+      'invoke("cmd_granted");\ninvoke("cmd_terminal_local_hostnames");\n',
+    );
+    const libPath = path.join(srcDir, "lib.rs");
+
+    await writeFile(
+      path.join(capabilities, "default.json"),
+      JSON.stringify({
+        identifier: "default",
+        windows: ["main"],
+        permissions: [
+          "core:default",
+          allowPermissionFor("cmd_granted"),
+          allowPermissionFor("cmd_terminal_local_hostnames"),
+        ],
+      }),
+    );
+    const writePopout = (permissions: unknown[]) =>
+      writeFile(
+        path.join(capabilities, "popout.json"),
+        JSON.stringify({ identifier: "popout", windows: ["waylode-popout-*"], permissions }),
+      );
+
+    // Simulate removing allow-cmd-terminal-local-hostnames from popout.json while default.json keeps it.
+    await writePopout(["core:default", allowPermissionFor("cmd_granted")]);
+
+    const drifted = runContractCheck({ libPath, srcDirs: [frontend] });
+    expect(drifted.ok).toBe(false);
+    expect(drifted.ungranted).toEqual([]);
+    expect(drifted.popoutUngranted).toEqual(["cmd_terminal_local_hostnames"]);
+    expect(drifted.violations.join(" ")).toContain("popout.json");
+    expect(drifted.violations.join(" ")).toContain('"allow-cmd-terminal-local-hostnames"');
+    expect(formatReport(drifted, "lib.rs")).toContain("popout.json");
+
+    // CLI invocation must exit with code 1 and name popout.json in stdout.
+    const cli = await runScript(["--lib", libPath, "--src", frontend]);
+    expect(cli.code).toBe(1);
+    expect(cli.stdout).toContain("popout.json");
+    expect(cli.stdout).toContain("cmd_terminal_local_hostnames");
+
+    // Stale exclusion entry fails loudly even if popout.json has every grant.
+    await writePopout([
+      "core:default",
+      allowPermissionFor("cmd_granted"),
+      allowPermissionFor("cmd_terminal_local_hostnames"),
+    ]);
+    const stale = runContractCheck({
+      libPath,
+      srcDirs: [frontend],
+      popoutExclusions: { cmd_does_not_exist: "stale test entry" },
+    });
+    expect(stale.ok).toBe(false);
+    expect(stale.stalePopoutExclusions).toEqual(["cmd_does_not_exist"]);
+    expect(stale.violations.join(" ")).toContain("POPOUT_COMMAND_EXCLUSIONS");
+
+    // Restoring the missing allow-cmd-* grant makes both runContractCheck and CLI pass.
+    const restored = runContractCheck({ libPath, srcDirs: [frontend] });
+    expect(restored.ok).toBe(true);
+    expect(restored.popoutUngranted).toEqual([]);
+    const cliOk = await runScript(["--lib", libPath, "--src", frontend]);
+    expect(cliOk.code).toBe(0);
   });
 
   it("reports multiplexed HostWorkbenchMethod sub-commands over cmd_workbench_request and fails on drift", async () => {

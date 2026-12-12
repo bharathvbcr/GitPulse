@@ -68,10 +68,9 @@ fn read_json(path: &Path) -> serde_json::Value {
         .unwrap_or_else(|e| panic!("{} must be valid JSON: {e}", path.display()))
 }
 
-/// Permission identifiers granted by the app's capability files.
-fn granted_permissions() -> Vec<String> {
+/// Every capability JSON file in `src-tauri/capabilities/`, sorted by path.
+fn capability_files() -> Vec<PathBuf> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("capabilities");
-    let mut out = Vec::new();
     let mut files: Vec<PathBuf> = fs::read_dir(&dir)
         .expect("capabilities dir")
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -83,21 +82,28 @@ fn granted_permissions() -> Vec<String> {
         "no capability files found in {} — this gate would pass vacuously",
         dir.display()
     );
-    for file in files {
-        let json = read_json(&file);
-        let perms = json["permissions"]
-            .as_array()
-            .unwrap_or_else(|| panic!("{} needs a permissions array", file.display()));
-        for perm in perms {
-            // Object-form entries (`{"identifier": ..., "allow": [...]}`) carry
-            // their id in a field; string entries are the id.
-            let id = perm
-                .as_str()
-                .map(str::to_string)
-                .or_else(|| perm["identifier"].as_str().map(str::to_string))
-                .unwrap_or_else(|| panic!("{} has an unreadable permission entry", file.display()));
-            out.push(id);
-        }
+    files
+}
+
+/// Permission identifiers granted by one capability file.
+fn granted_permissions_for(file: &str) -> Vec<String> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("capabilities")
+        .join(file);
+    let json = read_json(&path);
+    let perms = json["permissions"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{} needs a permissions array", path.display()));
+    let mut out = Vec::with_capacity(perms.len());
+    for perm in perms {
+        // Object-form entries (`{"identifier": ..., "allow": [...]}`) carry
+        // their id in a field; string entries are the id.
+        let id = perm
+            .as_str()
+            .map(str::to_string)
+            .or_else(|| perm["identifier"].as_str().map(str::to_string))
+            .unwrap_or_else(|| panic!("{} has an unreadable permission entry", path.display()));
+        out.push(id);
     }
     out
 }
@@ -118,17 +124,26 @@ fn split_identifier(id: &str) -> (String, String) {
     }
 }
 
-/// Every command each granted permission actually allows, grouped by namespace.
+/// Every command each granted permission in a single capability file actually
+/// allows, grouped by namespace.
+///
+/// Resolving per file prevents one capability file (e.g. `default.json`) from
+/// masking a missing plugin grant in another (e.g. `popout.json`).
 ///
 /// Permission *sets* expand to their members; this is what makes
 /// `opener:default` and the three individual grants equivalent, and what makes
 /// a scope-only permission contribute nothing.
-fn granted_commands(manifest: &serde_json::Value) -> BTreeMap<String, BTreeSet<String>> {
+fn granted_commands_for(
+    manifest: &serde_json::Value,
+    file: &str,
+) -> BTreeMap<String, BTreeSet<String>> {
     let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for id in granted_permissions() {
+    for id in granted_permissions_for(file) {
         let (ns, perm) = split_identifier(&id);
         let namespace = manifest.get(&ns).unwrap_or_else(|| {
-            panic!("granted permission {id:?} names namespace {ns:?}, which no compiled plugin provides")
+            panic!(
+                "{file}: granted permission {id:?} names namespace {ns:?}, which no compiled plugin provides"
+            )
         });
         let entry = out.entry(ns.clone()).or_default();
         collect_commands(namespace, &perm, &id, entry, 0);
@@ -327,7 +342,7 @@ fn parse_plugin_imports(source: &str) -> Vec<(Vec<String>, String)> {
 #[test]
 fn every_plugin_command_the_frontend_calls_is_granted_and_nothing_more() {
     let manifest = read_json(&manifest_path());
-    let granted = granted_commands(&manifest);
+    let granted = granted_commands_for(&manifest, "default.json");
     let used = used_plugin_commands();
 
     assert!(
@@ -399,35 +414,44 @@ fn every_plugin_command_the_frontend_calls_is_granted_and_nothing_more() {
 #[test]
 fn permission_resolution_produces_real_command_sets_rather_than_empty_ones() {
     let manifest = read_json(&manifest_path());
-    let granted = granted_permissions();
-    assert!(
-        !granted.is_empty(),
-        "no granted permissions parsed — the gate would pass vacuously"
-    );
-    let resolved = granted_commands(&manifest);
-    assert!(
-        !resolved.is_empty(),
-        "no namespace resolved from {granted:?}"
-    );
-    // Every namespace the capability grants must yield at least one command,
-    // or the grant is inert and the comparison above is meaningless for it.
-    // `opener` is the case that matters: it resolves to exactly open_url, and
-    // would have resolved to {} before the fix.
-    for (namespace, commands) in &resolved {
+    for path in capability_files() {
+        let file = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("capability file name");
+        let granted = granted_permissions_for(file);
         assert!(
-            !commands.is_empty(),
-            "{namespace} resolved to no commands at all — the capability grants only scope-only \
-             permissions there, which is what made every opener call fail at runtime"
+            !granted.is_empty(),
+            "{file}: no granted permissions parsed — the gate would pass vacuously"
         );
+        let resolved = granted_commands_for(&manifest, file);
+        assert!(
+            !resolved.is_empty(),
+            "{file}: no namespace resolved from {granted:?}"
+        );
+        // Every namespace the capability grants must yield at least one command,
+        // or the grant is inert and the comparison above is meaningless for it.
+        // `opener` is the case that matters: it resolves to exactly open_url, and
+        // would have resolved to {} before the fix.
+        for (namespace, commands) in &resolved {
+            assert!(
+                !commands.is_empty(),
+                "{file}: {namespace} resolved to no commands at all — the capability grants only \
+                 scope-only permissions there, which is what made every opener call fail at runtime"
+            );
+        }
+        if matches!(file, "default.json" | "popout.json") {
+            assert_eq!(
+                resolved
+                    .get("opener")
+                    .map(|c| c.iter().cloned().collect::<Vec<_>>()),
+                Some(vec!["open_url".to_string()]),
+                "{file}: the opener grant must be exactly open_url: open_path and \
+                 reveal_item_in_dir belong to desktop::shell, which proves containment in Rust \
+                 instead of trusting the webview's path"
+            );
+        }
     }
-    assert_eq!(
-        resolved
-            .get("opener")
-            .map(|c| c.iter().cloned().collect::<Vec<_>>()),
-        Some(vec!["open_url".to_string()]),
-        "the opener grant must be exactly open_url: open_path and reveal_item_in_dir belong to \
-         desktop::shell, which proves containment in Rust instead of trusting the webview's path"
-    );
 }
 
 /// The specific trap, pinned so it cannot silently return: a permission whose
@@ -656,19 +680,199 @@ fn the_status_popover_is_granted_only_the_commands_it_calls() {
     );
 }
 
-/// Neither window is granted a command the other window's job needs, and no
-/// command is reachable from a window with no capability at all.
+/// App commands intentionally withheld from `capabilities/popout.json`.
+/// Any entry here must exist in the frontend-called registered set so stale
+/// exclusions fail loudly.
+const POPOUT_APP_COMMAND_EXCLUSIONS: &[(&str, &str)] = &[];
+
+/// Plugins intentionally withheld from `capabilities/popout.json`.
+/// Any entry here must be statically imported by the frontend so stale
+/// exclusions fail loudly. (`autostart:default` is tracked below in
+/// `POPOUT_EXCLUDED_PERMISSIONS` because the frontend loads it dynamically.)
+const POPOUT_EXCLUDED_PLUGINS: &[(&str, &str)] = &[];
+
+/// Non-app (`core:*` / plugin) permissions intentionally present in
+/// `default.json` but excluded from `popout.json`. Every entry must exist in
+/// `default.json` so stale entries fail loudly.
+const POPOUT_EXCLUDED_PERMISSIONS: &[(&str, &str)] = &[
+    (
+        "autostart:default",
+        "detached popout windows do not manage OS launch-at-login settings",
+    ),
+    (
+        "core:window:allow-create",
+        "detached popout windows do not spawn nested windows",
+    ),
+    (
+        "core:webview:allow-create-webview-window",
+        "detached popout windows do not spawn nested webview windows",
+    ),
+];
+
+/// Detached popout windows share the frontend's stores, DiffViewer, and
+/// TerminalPanel, so `capabilities/popout.json` must stay in parity with
+/// `default.json` for app commands and plugins except for the explicit,
+/// stale-checked exclusions above.
 #[test]
-fn no_capability_grants_a_command_that_is_not_registered_twice_or_unscoped() {
-    for file in ["default.json", "status-popover.json"] {
-        let json = read_json(
-            &Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("capabilities")
-                .join(file),
+fn the_popout_window_is_granted_the_expected_app_and_plugin_commands() {
+    let manifest = read_json(&manifest_path());
+    let registered: BTreeSet<String> = registered_commands().into_iter().collect();
+    let called: BTreeSet<String> = command_literals(&frontend_sources())
+        .intersection(&registered)
+        .cloned()
+        .collect();
+
+    // 1. App command parity for popout.json.
+    let excluded_cmds: BTreeSet<String> = POPOUT_APP_COMMAND_EXCLUSIONS
+        .iter()
+        .map(|(cmd, _)| (*cmd).to_string())
+        .collect();
+    for cmd in &excluded_cmds {
+        assert!(
+            called.contains(cmd),
+            "popout.json exclusion {cmd:?} in POPOUT_APP_COMMAND_EXCLUSIONS is stale (not a \
+             frontend-called registered command)"
+        );
+    }
+    let expected_cmds: BTreeSet<String> = called.difference(&excluded_cmds).cloned().collect();
+    let granted_cmds = app_commands_granted_by("popout.json");
+    let missing_cmds: Vec<_> = expected_cmds.difference(&granted_cmds).collect();
+    assert!(
+        missing_cmds.is_empty(),
+        "popout.json is missing app command grants required by detached windows, so they fail at \
+         runtime with \"not allowed by ACL\": {missing_cmds:?}"
+    );
+    let surplus_cmds: Vec<_> = granted_cmds.difference(&expected_cmds).collect();
+    assert!(
+        surplus_cmds.is_empty(),
+        "popout.json grants app commands outside the expected popout command policy: {surplus_cmds:?}"
+    );
+
+    // 2. Per-file plugin grant parity for popout.json (cannot be masked by default.json).
+    let popout_resolved = granted_commands_for(&manifest, "popout.json");
+    let used_plugins = used_plugin_commands();
+    let excluded_plugins: BTreeSet<String> = POPOUT_EXCLUDED_PLUGINS
+        .iter()
+        .map(|(plugin, _)| (*plugin).to_string())
+        .collect();
+    for plugin in &excluded_plugins {
+        assert!(
+            used_plugins.contains_key(plugin),
+            "popout.json exclusion {plugin:?} in POPOUT_EXCLUDED_PLUGINS is stale (frontend no \
+             longer imports @tauri-apps/plugin-{plugin})"
         );
         assert!(
-            json["windows"].as_array().is_some_and(|w| w.len() == 1),
-            "{file} must name exactly one window, never a wildcard"
+            !popout_resolved.contains_key(plugin),
+            "popout.json grants excluded plugin {plugin:?}, which violates POPOUT_EXCLUDED_PLUGINS"
         );
+    }
+    for (plugin, commands) in &used_plugins {
+        if excluded_plugins.contains(plugin) {
+            continue;
+        }
+        let granted_here = popout_resolved.get(plugin).cloned().unwrap_or_default();
+        for (command, file) in commands {
+            let where_ = file.trim_prefix(repo_root()).display();
+            assert!(
+                granted_here.contains(command),
+                "popout.json does not grant {plugin}'s {command:?} (imported by {where_}), so \
+                 detached windows fail at runtime with \"Command plugin:{plugin}|{command} not \
+                 allowed by ACL\". Granted in popout.json for {plugin}: {granted_here:?}"
+            );
+        }
+        let used_here: BTreeSet<String> = commands.iter().map(|(c, _)| c.clone()).collect();
+        let surplus: Vec<&String> = granted_here.difference(&used_here).collect();
+        assert!(
+            surplus.is_empty(),
+            "popout.json grants {plugin} commands nothing in the frontend invokes: {surplus:?}"
+        );
+    }
+
+    // 3. Non-app (`core:*` / plugin) permission parity against default.json.
+    let default_non_app: BTreeSet<String> = granted_permissions_for("default.json")
+        .into_iter()
+        .filter(|id| id.contains(':'))
+        .collect();
+    let popout_non_app: BTreeSet<String> = granted_permissions_for("popout.json")
+        .into_iter()
+        .filter(|id| id.contains(':'))
+        .collect();
+    let excluded_non_app: BTreeSet<String> = POPOUT_EXCLUDED_PERMISSIONS
+        .iter()
+        .map(|(id, _)| (*id).to_string())
+        .collect();
+    for id in &excluded_non_app {
+        assert!(
+            default_non_app.contains(id),
+            "popout.json exclusion {id:?} in POPOUT_EXCLUDED_PERMISSIONS is stale (absent from \
+             default.json)"
+        );
+    }
+    let expected_non_app: BTreeSet<String> = default_non_app
+        .difference(&excluded_non_app)
+        .cloned()
+        .collect();
+    let missing_non_app: Vec<_> = expected_non_app.difference(&popout_non_app).collect();
+    assert!(
+        missing_non_app.is_empty(),
+        "popout.json is missing non-app permissions present in default.json (and not listed in \
+         POPOUT_EXCLUDED_PERMISSIONS): {missing_non_app:?}"
+    );
+    let surplus_non_app: Vec<_> = popout_non_app.difference(&expected_non_app).collect();
+    assert!(
+        surplus_non_app.is_empty(),
+        "popout.json grants unexpected non-app permissions: {surplus_non_app:?}"
+    );
+}
+
+/// Neither window is granted a command the other window's job needs, and no
+/// command is reachable from a window with no capability at all. Every
+/// capability file in `src-tauri/capabilities/` is checked for window scoping
+/// and duplicate/unregistered app command grants.
+#[test]
+fn no_capability_grants_a_command_that_is_not_registered_twice_or_unscoped() {
+    let popout_ts = fs::read_to_string(repo_root().join("src/lib/windowing/popout.ts"))
+        .expect("src/lib/windowing/popout.ts must be readable");
+    assert!(
+        popout_ts.contains("`waylode-popout-"),
+        "src/lib/windowing/popout.ts label prefix changed — update popout.json window scope \
+         and this assertion together"
+    );
+
+    for path in capability_files() {
+        let file = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("capability file name");
+        let json = read_json(&path);
+        let windows = json["windows"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{file} must declare a windows array"));
+        assert_eq!(
+            windows.len(),
+            1,
+            "{file} must name exactly one window target, never multiple or empty"
+        );
+        let target = windows[0]
+            .as_str()
+            .unwrap_or_else(|| panic!("{file} window target must be a string"));
+        assert_ne!(
+            target, "*",
+            "{file} must never use an unscoped window wildcard \"*\""
+        );
+        if file == "popout.json" {
+            assert_eq!(
+                target, "waylode-popout-*",
+                "popout.json must scope only to \"waylode-popout-*\", matching \
+                 src/lib/windowing/popout.ts"
+            );
+        } else {
+            assert!(
+                !target.contains('*'),
+                "{file} must name an exact window label without wildcards (got {target:?})"
+            );
+        }
+        // Ensures no capability file grants an unregistered command or grants one twice.
+        let _ = app_commands_granted_by(file);
     }
 }
