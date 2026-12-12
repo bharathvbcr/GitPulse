@@ -214,6 +214,13 @@ pub struct Runner {
     pub ssh: SshRef,
     /// `user@host:port` as `ssh -G` resolved it when the runner was added.
     pub target: String,
+    /// Canonical `SHA256:<unpadded-b64>` host-key fingerprint for machine-identity deduplication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_key_fingerprint: Option<String>,
+    /// Secondary SSH host aliases (e.g. Tailscale MagicDNS alongside LAN) merged
+    /// onto this runner after verifying the same host-key fingerprint.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
     #[serde(default)]
     pub provisioner: Option<ProvisionerRecord>,
     #[serde(default)]
@@ -377,6 +384,7 @@ fn validate(file: &RunnersFile) -> Result<(), Unusable> {
     }
     let mut ids = std::collections::BTreeSet::new();
     let mut aliases = std::collections::BTreeSet::new();
+    let mut fingerprints = std::collections::BTreeSet::new();
     for runner in &file.runners {
         let id_ok = runner
             .id
@@ -389,6 +397,23 @@ fn validate(file: &RunnersFile) -> Result<(), Unusable> {
             || !aliases.insert(runner.alias.as_str())
         {
             return Err(unusable("a runner has a bad or repeated host alias"));
+        }
+        if runner.aliases.len() > 32 {
+            return Err(unusable("a runner lists too many merged aliases"));
+        }
+        for secondary in &runner.aliases {
+            if super::ssh::validate_alias(secondary).is_err() || !aliases.insert(secondary.as_str())
+            {
+                return Err(unusable("a runner has a bad or repeated merged alias"));
+            }
+        }
+        if let Some(fp) = &runner.host_key_fingerprint {
+            let Ok(canonical) = super::transport::validate_host_key_fingerprint(fp) else {
+                return Err(unusable("a runner has a bad host key fingerprint"));
+            };
+            if !fingerprints.insert(canonical) {
+                return Err(unusable("two runners share the same host key fingerprint"));
+            }
         }
         if runner.label.len() > 80 || runner.label.chars().any(char::is_control) {
             return Err(unusable("a runner has a bad label"));
@@ -593,6 +618,8 @@ mod tests {
                 origin: Origin::User,
                 ssh: SshRef::user(),
                 target: "me@192.168.1.5:22".into(),
+                host_key_fingerprint: None,
+                aliases: Vec::new(),
                 provisioner: Some(ProvisionerRecord {
                     kind: "hetzner".into(),
                     resource_id: "42".into(),
@@ -870,6 +897,8 @@ mod tests {
             "active_since",
             "missed",
             "last_missed_at",
+            "host_key_fingerprint",
+            "aliases",
         ]
         .into_iter()
         .map(String::from)
@@ -892,5 +921,59 @@ mod tests {
                 assert!(!key.contains(forbidden), "{key}");
             }
         }
+    }
+
+    #[test]
+    fn loads_legacy_runners_json_without_fingerprint_or_aliases() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let legacy = r#"{
+            "version": 1,
+            "runners": [
+                {
+                    "id": "r-0123456789ab",
+                    "alias": "mini",
+                    "label": "Mac mini",
+                    "added_at": 1800000000000,
+                    "origin": "user",
+                    "ssh": { "config": "user" },
+                    "target": "me@192.168.1.5:22"
+                }
+            ]
+        }"#;
+        std::fs::write(&path, legacy).unwrap();
+        let loaded = load(Some(&path)).expect("legacy runners.json should load cleanly");
+        assert_eq!(loaded.runners.len(), 1);
+        assert_eq!(loaded.runners[0].host_key_fingerprint, None);
+        assert!(loaded.runners[0].aliases.is_empty());
+    }
+
+    #[test]
+    fn rejects_invalid_or_duplicate_fingerprints_and_merged_aliases() {
+        let fp = "SHA256:1du51XbS2iM93jG0GybHe/gSsXwq0auILyUfZ0dzeSg";
+        let mut valid = sample();
+        valid.runners[0].host_key_fingerprint = Some(fp.into());
+        valid.runners[0].aliases = vec!["mini.ts.net".into()];
+        assert!(validate(&valid).is_ok());
+
+        let mut bad_fp = valid.clone();
+        bad_fp.runners[0].host_key_fingerprint = Some("MD5:deadbeef".into());
+        assert!(validate(&bad_fp).is_err());
+
+        let mut dup_alias = valid.clone();
+        dup_alias.runners[0].aliases.push("mini".into());
+        assert!(validate(&dup_alias).is_err());
+
+        let mut bad_alias = valid.clone();
+        bad_alias.runners[0].aliases = vec!["-oProxyCommand=evil".into()];
+        assert!(validate(&bad_alias).is_err());
+
+        let mut dup_fp = valid.clone();
+        let mut second = valid.runners[0].clone();
+        second.id = "r-abcdef012345".into();
+        second.alias = "other".into();
+        second.aliases = Vec::new();
+        dup_fp.runners.push(second);
+        assert!(validate(&dup_fp).is_err());
     }
 }

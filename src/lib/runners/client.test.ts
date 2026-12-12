@@ -10,6 +10,7 @@ import {
   bringBackRunnerSession,
   cleanupRunnerSession,
   createProvisionedVm,
+  discoverRunnerHosts,
   formatCentsUsd,
   formatRunnerBytes,
   getCloudVmsConfig,
@@ -71,6 +72,9 @@ describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
 
     await listRunners();
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_list");
+
+    await discoverRunnerHosts();
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_discover_hosts");
 
     await addRunner(" devbox ", " Dev Box ", " ssh-ed25519 AAAAC3Nza ");
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_add", {

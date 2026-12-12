@@ -91,10 +91,69 @@ pub struct RunnerView {
     /// RFC 3339.
     pub added_at: String,
     pub target: String,
+    /// Canonical `SHA256:<unpadded-b64>` host-key fingerprint, when recorded.
+    pub host_key_fingerprint: Option<String>,
+    /// Additional SSH aliases merged onto this runner via matching host-key fingerprint.
+    pub aliases: Vec<String>,
     pub last_probe: Option<RunnerProbe>,
     /// RFC 3339.
     pub last_used_at: Option<String>,
     pub sessions: usize,
+}
+
+/// Where a discovered SSH host candidate originated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostSource {
+    SshConfig,
+    Tailscale,
+    Registered,
+}
+
+/// One candidate host returned by `cmd_runner_discover_hosts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredHost {
+    /// Validated SSH destination / alias.
+    pub host: String,
+    /// Suggested display label (e.g. Tailscale short hostname, runner label, or alias).
+    pub label: String,
+    /// Discovery source (`ssh_config`, `tailscale`, or `registered`).
+    pub source: HostSource,
+    /// Optional resolved hostname (`HostName` from SSH config or Tailscale MagicDNS/IP).
+    pub hostname: Option<String>,
+    /// Optional SSH user from SSH config.
+    pub user: Option<String>,
+    /// Optional SSH port from SSH config.
+    pub port: Option<u16>,
+    /// Optional SSH config file path where the host was defined.
+    pub source_file: Option<String>,
+    /// Tailscale online state (`None` for non-Tailscale entries).
+    pub online: Option<bool>,
+    /// Whether Tailscale SSH capability is advertised (`None` for non-Tailscale entries).
+    pub ssh_capable: Option<bool>,
+    /// Tailscale IP addresses (empty for non-Tailscale entries).
+    pub tailscale_ips: Vec<String>,
+    /// Registered runner ID if this alias is already registered (primary or merged).
+    pub registered_runner_id: Option<String>,
+    /// Registered runner label if this alias is already registered.
+    pub registered_runner_label: Option<String>,
+}
+
+/// Unified host discovery payload for `cmd_runner_discover_hosts`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredHosts {
+    /// Concrete hosts from `~/.ssh/config` and its `Include` tree.
+    pub ssh_config: Vec<DiscoveredHost>,
+    /// Peers discovered via read-only `tailscale status --json`.
+    pub tailscale: Vec<DiscoveredHost>,
+    /// Registered runners (primary and merged aliases) for unified host pickers.
+    pub registered: Vec<DiscoveredHost>,
+    /// Whether the local `tailscale` CLI was available and running.
+    pub tailscale_available: bool,
+    /// Non-blocking status note when Tailscale is missing, stopped, or timed out.
+    pub tailscale_note: Option<String>,
+    /// True if SSH config traversal hit a cycle/depth/size/count safety cap.
+    pub ssh_config_truncated: bool,
 }
 
 /// One tracked session on a runner.
