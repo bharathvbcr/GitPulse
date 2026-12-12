@@ -7,6 +7,10 @@ vi.mock("@shopify/flash-list", () => ({
   FlashList: () => null,
 }));
 
+vi.mock("react-native-safe-area-context", () => ({
+  useSafeAreaInsets: () => ({ top: 0, right: 0, bottom: 0, left: 0 }),
+}));
+
 vi.mock("react-native", () => ({
   Platform: {
     OS: "ios",
@@ -171,5 +175,62 @@ describe("Responsive mobile layout, safe areas, keyboard config, and accessibili
     });
     expect(rows.slice(1).every((r) => r.kind === "line")).toBe(true);
     expect(rows.length).toBe(6);
+  });
+
+  it("preserves caller shorthand padding in ScreenContainer when safe-area insets are zero or non-zero", async () => {
+    const { computeOuterInsetStyle } = await import("../src/components/ScreenContainer");
+
+    // Zero insets must not emit explicit 0 edge paddings that override shorthand `padding: 24`.
+    expect(
+      computeOuterInsetStyle(
+        { padding: 24 },
+        { top: 0, right: 0, bottom: 0, left: 0 },
+        ["left", "right", "bottom"],
+        false,
+      ),
+    ).toEqual({});
+
+    // Non-zero insets add onto caller-provided padding on selected edges only.
+    expect(
+      computeOuterInsetStyle(
+        { padding: 24 },
+        { top: 47, right: 44, bottom: 34, left: 44 },
+        ["left", "right", "bottom"],
+        false,
+      ),
+    ).toEqual({
+      paddingLeft: 68,
+      paddingRight: 68,
+      paddingBottom: 58,
+    });
+
+    // When `scroll` is true, bottom inset stays on the ScrollView contentContainerStyle path.
+    expect(
+      computeOuterInsetStyle(
+        { paddingHorizontal: 16 },
+        { top: 0, right: 10, bottom: 34, left: 10 },
+        ["left", "right", "bottom"],
+        true,
+      ),
+    ).toEqual({
+      paddingLeft: 26,
+      paddingRight: 26,
+    });
+  });
+
+  it("bounds docked SteeringBar height with internal scrolling and keeps a minimum list height", () => {
+    const steeringSrc = fs.readFileSync(
+      path.join(MOBILE_ROOT, "src/components/SteeringBar.tsx"),
+      "utf8",
+    );
+    expect(steeringSrc).toContain("maxHeight:");
+    expect(steeringSrc).toContain("<ScrollView");
+    expect(steeringSrc).toContain('keyboardShouldPersistTaps="handled"');
+
+    const sessionSrc = fs.readFileSync(
+      path.join(MOBILE_ROOT, "app/sessions/[key].tsx"),
+      "utf8",
+    );
+    expect(sessionSrc).toMatch(/listWrap:\s*\{[^}]*minHeight:/);
   });
 });

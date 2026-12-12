@@ -32,6 +32,70 @@ export interface ScreenContainerProps {
 const DEFAULT_EDGES: ReadonlyArray<SafeAreaEdge> = ["left", "right", "bottom"];
 
 /**
+ * Resolves a numeric edge padding from a flattened `ViewStyle`, respecting
+ * React Native precedence (`padding<Edge>` > `paddingVertical`/`paddingHorizontal` > `padding` > 0).
+ */
+export function resolveEdgePadding(
+  flat: ViewStyle | undefined,
+  edge: SafeAreaEdge,
+): number {
+  if (!flat) return 0;
+  const edgeVal =
+    edge === "top"
+      ? flat.paddingTop
+      : edge === "bottom"
+        ? flat.paddingBottom
+        : edge === "left"
+          ? flat.paddingLeft
+          : flat.paddingRight;
+  if (typeof edgeVal === "number") return edgeVal;
+
+  const axisVal =
+    edge === "top" || edge === "bottom"
+      ? flat.paddingVertical
+      : flat.paddingHorizontal;
+  if (typeof axisVal === "number") return axisVal;
+
+  return typeof flat.padding === "number" ? flat.padding : 0;
+}
+
+/**
+ * Computes outer container edge padding by adding selected safe-area insets
+ * onto any caller-provided padding so shorthand `padding` is preserved even
+ * when an inset is 0.
+ */
+export function computeOuterInsetStyle(
+  callerStyle: ViewStyle | undefined,
+  insets: { top: number; right: number; bottom: number; left: number },
+  edges: ReadonlyArray<SafeAreaEdge>,
+  scroll: boolean,
+): ViewStyle {
+  const paddingTop =
+    edges.includes("top") && insets.top > 0
+      ? resolveEdgePadding(callerStyle, "top") + insets.top
+      : undefined;
+  const paddingLeft =
+    edges.includes("left") && insets.left > 0
+      ? resolveEdgePadding(callerStyle, "left") + insets.left
+      : undefined;
+  const paddingRight =
+    edges.includes("right") && insets.right > 0
+      ? resolveEdgePadding(callerStyle, "right") + insets.right
+      : undefined;
+  const paddingBottom =
+    !scroll && edges.includes("bottom") && insets.bottom > 0
+      ? resolveEdgePadding(callerStyle, "bottom") + insets.bottom
+      : undefined;
+
+  return {
+    ...(paddingTop !== undefined ? { paddingTop } : {}),
+    ...(paddingLeft !== undefined ? { paddingLeft } : {}),
+    ...(paddingRight !== undefined ? { paddingRight } : {}),
+    ...(paddingBottom !== undefined ? { paddingBottom } : {}),
+  };
+}
+
+/**
  * Shared responsive screen wrapper that applies safe-area insets from
  * `SafeAreaProvider` and optional platform-aware `KeyboardAvoidingView`
  * without adding third-party layout dependencies.
@@ -47,27 +111,13 @@ export function ScreenContainer({
   contentContainerStyle,
 }: ScreenContainerProps) {
   const insets = useSafeAreaInsets();
-  const hasTop = edges.includes("top");
   const hasBottom = edges.includes("bottom");
-  const hasLeft = edges.includes("left");
-  const hasRight = edges.includes("right");
 
-  const outerInsetStyle: ViewStyle = {
-    paddingTop: hasTop ? insets.top : 0,
-    paddingLeft: hasLeft ? insets.left : 0,
-    paddingRight: hasRight ? insets.right : 0,
-    paddingBottom: !scroll && hasBottom ? insets.bottom : 0,
-  };
+  const flattenedOuter = StyleSheet.flatten(style) as ViewStyle | undefined;
+  const outerInsetStyle = computeOuterInsetStyle(flattenedOuter, insets, edges, scroll);
 
   const flattenedContent = StyleSheet.flatten(contentContainerStyle) as ViewStyle | undefined;
-  const basePaddingBottom =
-    typeof flattenedContent?.paddingBottom === "number"
-      ? flattenedContent.paddingBottom
-      : typeof flattenedContent?.paddingVertical === "number"
-        ? flattenedContent.paddingVertical
-        : typeof flattenedContent?.padding === "number"
-          ? flattenedContent.padding
-          : 0;
+  const basePaddingBottom = resolveEdgePadding(flattenedContent, "bottom");
 
   const scrollBottomStyle: ViewStyle | undefined =
     scroll && hasBottom && insets.bottom > 0
@@ -93,7 +143,7 @@ export function ScreenContainer({
 
     return (
       <KeyboardAvoidingView
-        style={[styles.screen, outerInsetStyle, style]}
+        style={[styles.screen, style, outerInsetStyle]}
         behavior={Platform.OS === "ios" ? "padding" : "height"}
         keyboardVerticalOffset={resolvedOffset}
       >
@@ -102,7 +152,7 @@ export function ScreenContainer({
     );
   }
 
-  return <View style={[styles.screen, outerInsetStyle, style]}>{content}</View>;
+  return <View style={[styles.screen, style, outerInsetStyle]}>{content}</View>;
 }
 
 const styles = StyleSheet.create({

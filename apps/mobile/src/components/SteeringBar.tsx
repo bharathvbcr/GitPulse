@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Pressable, StyleSheet, Text, TextInput, View } from "react-native";
+import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import type {
   SessionSnapshot,
@@ -83,13 +83,8 @@ export function SteeringBar({
     }
   };
 
-  return (
-    <View
-      style={[
-        docked ? styles.dockedContainer : styles.container,
-        docked && { paddingBottom: spacing.md + insets.bottom },
-      ]}
-    >
+  const body = (
+    <>
       <Text style={styles.label}>2-Step Confirmed Steering</Text>
       <TextInput
         style={[styles.input, docked && styles.dockedInput]}
@@ -149,8 +144,27 @@ export function SteeringBar({
         </View>
       )}
       {error && <Text style={styles.error}>{error}</Text>}
-    </View>
+    </>
   );
+
+  if (docked) {
+    return (
+      <View style={styles.dockedContainer}>
+        <ScrollView
+          bounces={false}
+          keyboardShouldPersistTaps="handled"
+          contentContainerStyle={[
+            styles.dockedContent,
+            { paddingBottom: spacing.md + insets.bottom },
+          ]}
+        >
+          {body}
+        </ScrollView>
+      </View>
+    );
+  }
+
+  return <View style={styles.container}>{body}</View>;
 }
 
 const styles = StyleSheet.create({
@@ -166,6 +180,9 @@ const styles = StyleSheet.create({
     backgroundColor: colors.surface,
     borderTopWidth: 1,
     borderTopColor: colors.border,
+    maxHeight: "65%",
+  },
+  dockedContent: {
     paddingHorizontal: spacing.lg,
     paddingTop: spacing.md,
   },

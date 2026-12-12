@@ -132,7 +132,7 @@ export default function SessionDetailScreen() {
 }
 
 const styles = StyleSheet.create({
-  listWrap: { flex: 1 },
+  listWrap: { flex: 1, minHeight: 80 },
   listContent: {
     paddingHorizontal: spacing.lg,
     paddingTop: spacing.lg,
