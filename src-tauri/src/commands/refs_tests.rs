@@ -126,7 +126,8 @@ fn restore_turn_checkpoint_and_non_standard_ref_inventory_commands_work() {
 fn turn_checkpoint_settings_commands_default_off_and_persist() {
     let dir = tempfile::tempdir().expect("tempdir");
     let tools_json = dir.path().join("tools.json");
-    let _env = crate::test_support::env::bind_env()
+    let serial = crate::test_support::env::env_serial();
+    let _env = crate::test_support::env::bind_env(&serial)
         .set(crate::tool_config::TOOL_CONFIG_ENV, &tools_json)
         .remove(crate::tool_config::LEGACY_TOOL_CONFIG_ENV)
         .invalidating(crate::tool_config::invalidate_cache);

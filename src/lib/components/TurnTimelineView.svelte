@@ -205,7 +205,6 @@
   function resetActionBars() {
     rewindOpen = false;
     rewindForce = false;
-    rewindNeedsForce = false;
     rewindError = null;
     forkOpen = false;
     forkError = null;
