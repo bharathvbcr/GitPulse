@@ -300,6 +300,7 @@ impl HibernationState {
 
     pub fn set_lifecycle(&self, next: MainWindowLifecycle) {
         self.lifecycle.store(next.to_u8(), Ordering::Release);
+        crate::sysload::sampler::set_window_visible(next == MainWindowLifecycle::Visible);
     }
 
     pub fn is_main_ready(&self) -> bool {

@@ -1187,6 +1187,9 @@ pub struct ScanContext {
     pub home: Option<PathBuf>,
     /// Whether this platform is governed (memguard warnings apply).
     pub governed: bool,
+    /// Whether this scan should also populate `webcontent::Ring` from the same
+    /// process-table pass (macOS app coordinator only).
+    pub record_webcontent: bool,
 }
 
 impl ScanContext {
@@ -1197,6 +1200,7 @@ impl ScanContext {
             now_us: now_us(),
             home: std::env::var_os("HOME").map(PathBuf::from),
             governed: super::Platform::current() == super::Platform::Governed,
+            record_webcontent: false,
         }
     }
 }
@@ -1229,6 +1233,29 @@ pub struct Scanner {
 
 const UNSEEN: Option<u32> = None;
 
+/// Extracts WebKit WebContent process footprints from the facts collected in
+/// one `Scanner::scan` pass, avoiding a second `all_pids()` sweep.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn collect_webcontent_from_facts(
+    facts: &[ProcFacts],
+) -> Vec<super::webcontent::ProcSample> {
+    facts
+        .iter()
+        .filter(|f| f.pid > 0)
+        .filter(|f| {
+            f.ident
+                .exec
+                .as_deref()
+                .is_some_and(|path| path.contains(super::webcontent::MARKER))
+        })
+        .map(|f| super::webcontent::ProcSample {
+            pid: f.pid,
+            footprint: f.footprint.value(),
+            cpu_ns: f.cpu_ns.value(),
+        })
+        .collect()
+}
+
 impl Scanner {
     pub(crate) fn new(source: Box<dyn ProcSource>) -> Self {
         Self {
@@ -1252,11 +1279,23 @@ impl Scanner {
         Self::new(Box::new(os::OsSource::new()))
     }
 
-    /// Reads the whole table once and attributes it.
+    /// Reads the whole table once and attributes it. When
+    /// `ctx.record_webcontent` is set, also populates `webcontent::Ring` from
+    /// the same pass without a second `all_pids()` sweep.
     pub fn scan(&mut self, ctx: &ScanContext) -> ProcView {
         if let Err(error) = self.source.read(&mut self.facts) {
             self.previous_us = None;
+            if ctx.record_webcontent {
+                super::webcontent::record_failure(error.clone());
+            }
             return ProcView::failed(error, ctx.governed);
+        }
+        if ctx.record_webcontent {
+            #[cfg(any(target_os = "macos", test))]
+            {
+                let samples = collect_webcontent_from_facts(&self.facts);
+                super::webcontent::record_samples(std::time::Instant::now(), samples);
+            }
         }
         let me_uid = self.source.me_uid();
         self.index.clear();
@@ -4324,7 +4363,7 @@ mod os {
             Some((exec, argv, launch)) => {
                 Identity::new(basic.name.clone(), Some(exec), argv, launch)
             }
-            None => Identity::new(basic.name.clone(), None, Vec::new(), None),
+            None => Identity::new(basic.name.clone(), pidpath(pid), Vec::new(), None),
         }
     }
 
@@ -7228,6 +7267,7 @@ pub(crate) mod tests {
             now_us,
             home: Some(PathBuf::from("/Users/me")),
             governed: true,
+            record_webcontent: false,
         }
     }
 
@@ -10418,5 +10458,49 @@ pub(crate) mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn collect_webcontent_from_facts_extracts_webcontent_in_single_pass() {
+        let web_ident = Arc::new(Identity::new(
+            "com.apple.WebKit.WebContent".into(),
+            Some("/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.WebContent.xpc/Contents/MacOS/com.apple.WebKit.WebContent".into()),
+            Vec::new(),
+            None,
+        ));
+        let other_ident = Arc::new(Identity::new(
+            "claude".into(),
+            Some("/usr/local/bin/claude".into()),
+            Vec::new(),
+            None,
+        ));
+        let facts = vec![
+            ProcFacts {
+                pid: 42,
+                ppid: 1,
+                uid: 501,
+                start_us: 100,
+                ident: web_ident,
+                footprint: Reading::Value(512 * 1024 * 1024),
+                written: Reading::Value(0),
+                cpu_ns: Reading::Value(12_345_678),
+            },
+            ProcFacts {
+                pid: 99,
+                ppid: 1,
+                uid: 501,
+                start_us: 200,
+                ident: other_ident,
+                footprint: Reading::Value(128 * 1024 * 1024),
+                written: Reading::Value(0),
+                cpu_ns: Reading::Value(999),
+            },
+        ];
+
+        let samples = collect_webcontent_from_facts(&facts);
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].pid, 42);
+        assert_eq!(samples[0].footprint, Some(512 * 1024 * 1024));
+        assert_eq!(samples[0].cpu_ns, Some(12_345_678));
     }
 }

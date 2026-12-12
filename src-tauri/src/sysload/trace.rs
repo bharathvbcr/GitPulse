@@ -586,6 +586,13 @@ pub struct TraceWriter {
     path: PathBuf,
     capacity: u32,
     next_seq: u64,
+    /// Whether records have been written since the last `sync_all()`.
+    dirty: bool,
+    /// The tier of the previous appended record, to detect tier transitions.
+    last_tier: Option<Option<Tier>>,
+    /// Number of `sync_all()` calls performed during appends/flushes (for tests).
+    #[cfg(test)]
+    sync_count: u64,
 }
 
 impl TraceWriter {
@@ -618,6 +625,10 @@ impl TraceWriter {
                         path,
                         capacity,
                         next_seq,
+                        dirty: false,
+                        last_tier: None,
+                        #[cfg(test)]
+                        sync_count: 0,
                     });
                 }
                 Ok((header, _)) if header.boot_id != boot_id => {
@@ -649,6 +660,10 @@ impl TraceWriter {
             path,
             capacity,
             next_seq: 1,
+            dirty: false,
+            last_tier: None,
+            #[cfg(test)]
+            sync_count: 0,
         })
     }
 
@@ -684,19 +699,55 @@ impl TraceWriter {
         self.next_seq
     }
 
-    /// Writes `record` into its slot and `fsync`s. The record is whole or its
-    /// checksum fails; there is no second write to keep in step with it.
+    /// Number of `sync_all()` calls performed by `append` / `flush`.
+    #[cfg(test)]
+    pub(super) fn sync_count(&self) -> u64 {
+        self.sync_count
+    }
+
+    /// Flushes any buffered writes to disk if dirty.
+    pub fn flush(&mut self) -> Result<(), String> {
+        if !self.dirty {
+            return Ok(());
+        }
+        self.file
+            .sync_all()
+            .map_err(|e| format!("could not sync {}: {e}", self.path.display()))?;
+        self.dirty = false;
+        #[cfg(test)]
+        {
+            self.sync_count += 1;
+        }
+        Ok(())
+    }
+
+    /// Writes `record` into its slot using a write-behind flush policy:
+    /// syncs on elevated/severe tiers, tier changes, and ring rotation
+    /// (wrap-around), deferring idle `Clear` syncs until shutdown or the next
+    /// sync-worthy event. The record is whole or its checksum fails; there is
+    /// no second write to keep in step with it.
     pub fn append(&mut self, record: &TraceRecord) -> Result<(), String> {
         let seq = self.next_seq;
         let slot = (seq - 1) % u64::from(self.capacity);
         let at = HEADER_LEN as u64 + slot * RECORD_LEN as u64;
         write_at(&self.file, &encode_record(seq, record), at)
             .map_err(|e| format!("could not write {}: {e}", self.path.display()))?;
-        self.file
-            .sync_all()
-            .map_err(|e| format!("could not sync {}: {e}", self.path.display()))?;
+        self.dirty = true;
+        let elevated = record.tier.is_some_and(|t| t != Tier::Clear);
+        let tier_changed = self.last_tier.is_some_and(|prev| prev != record.tier);
+        let ring_rotated = slot == 0 && seq > 1;
+        self.last_tier = Some(record.tier);
         self.next_seq = seq + 1;
+        if elevated || tier_changed || ring_rotated {
+            self.flush()?;
+        }
         Ok(())
+    }
+}
+
+impl Drop for TraceWriter {
+    fn drop(&mut self) {
+        let _ = self.flush();
     }
 }
 
@@ -704,11 +755,18 @@ impl TraceWriter {
 /// test something that blocks.
 pub trait TraceSink: Send {
     fn append(&mut self, record: &TraceRecord) -> Result<(), String>;
+    fn flush(&mut self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 impl TraceSink for TraceWriter {
     fn append(&mut self, record: &TraceRecord) -> Result<(), String> {
         TraceWriter::append(self, record)
+    }
+
+    fn flush(&mut self) -> Result<(), String> {
+        TraceWriter::flush(self)
     }
 }
 
@@ -929,6 +987,8 @@ fn feed_loop(shared: &Arc<FeedShared>, opener: &TraceOpener, dir: &Path, boot_id
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         let Some(mut record) = state.slot.take() else {
+            drop(state);
+            let _ = sink.flush();
             return;
         };
         let carried = std::mem::take(&mut state.dropped_unwritten);

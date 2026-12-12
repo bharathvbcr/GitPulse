@@ -25,6 +25,7 @@
     admitAnyway,
     hostLoadStatus,
     refreshHostLoad,
+    subscribeHostLoadPulses,
     terminateOrphan,
     type Orphan,
   } from "../../stores/hostLoadStore";
@@ -192,13 +193,18 @@
     }
   }
 
+  let stopPulseSubscription: (() => void) | null = null;
+
   onMount(() => {
+    stopPulseSubscription = subscribeHostLoadPulses();
     void refresh();
     void refreshSteward();
     // Stops while the window is hidden and refreshes once when it returns.
     stopRefresh = createAdaptiveTimer(() => void refresh(), REFRESH_MS);
   });
   onDestroy(() => {
+    stopPulseSubscription?.();
+    stopPulseSubscription = null;
     stopRefresh?.();
   });
 

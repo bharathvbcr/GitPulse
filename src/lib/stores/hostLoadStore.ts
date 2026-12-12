@@ -861,6 +861,61 @@ function appendHistory(rawPulse: HostLoadPulse, seedOnly = false): void {
 let listening: Promise<UnlistenFn | null> | null = null;
 let noticeShown = false;
 
+let activePulseSubscribers = 0;
+let lastPulseSubscribed = false;
+let visibilityListenerAttached = false;
+
+function isDocumentVisible(): boolean {
+  return typeof document === "undefined" || document.visibilityState !== "hidden";
+}
+
+function syncPulseSubscription(): void {
+  const next = activePulseSubscribers > 0 && isDocumentVisible();
+  if (next === lastPulseSubscribed) return;
+  lastPulseSubscribed = next;
+  if (!isTauri()) return;
+  void invoke("cmd_host_load_pulse_subscribe", { active: next }).catch(() => undefined);
+}
+
+function onDocumentVisibilityChange(): void {
+  syncPulseSubscription();
+}
+
+/**
+ * Registers a visible UI subscriber (`HostLoadSegment` or Health view) so the
+ * backend emits `host-load-pulse` IPC events while at least one subscriber is
+ * mounted and the document is visible. Returns an unsubscribe cleanup function.
+ */
+export function subscribeHostLoadPulses(): () => void {
+  activePulseSubscribers += 1;
+  if (
+    activePulseSubscribers === 1 &&
+    !visibilityListenerAttached &&
+    typeof document !== "undefined" &&
+    typeof document.addEventListener === "function"
+  ) {
+    document.addEventListener("visibilitychange", onDocumentVisibilityChange);
+    visibilityListenerAttached = true;
+  }
+  syncPulseSubscription();
+  let disposed = false;
+  return () => {
+    if (disposed) return;
+    disposed = true;
+    activePulseSubscribers = Math.max(0, activePulseSubscribers - 1);
+    if (
+      activePulseSubscribers === 0 &&
+      visibilityListenerAttached &&
+      typeof document !== "undefined" &&
+      typeof document.removeEventListener === "function"
+    ) {
+      document.removeEventListener("visibilitychange", onDocumentVisibilityChange);
+      visibilityListenerAttached = false;
+    }
+    syncPulseSubscription();
+  };
+}
+
 /**
  * Tells the person, once per run, that launches have been refused for 30
  * minutes, with the one click that stops it. The refusal itself never lifts
@@ -1232,6 +1287,16 @@ export function resetHostLoadForTests(): void {
   lastReaderSeq = null;
   profileRetries = 0;
   profileRetryNotBefore = 0;
+  activePulseSubscribers = 0;
+  lastPulseSubscribed = false;
+  if (
+    visibilityListenerAttached &&
+    typeof document !== "undefined" &&
+    typeof document.removeEventListener === "function"
+  ) {
+    document.removeEventListener("visibilitychange", onDocumentVisibilityChange);
+    visibilityListenerAttached = false;
+  }
   pulseStore.set(null);
   statusStore.set(null);
   historyStore.set([]);

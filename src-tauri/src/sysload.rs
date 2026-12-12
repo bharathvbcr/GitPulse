@@ -94,8 +94,10 @@ pub use profile::{
     ResourceBudgets, ResourceProfile, COMPACT_MAX_BYTES, STANDARD_MAX_BYTES,
 };
 pub use sampler::{
-    profile, pulse_of, set_app_hibernated, start, start_app, status, HostLoadPulse, HostLoadStatus,
-    PressureInput, Role, SamplerOptions, StopHandle,
+    is_pulse_subscribed, notify_settings_changed, profile, pulse_of, set_app_hibernated,
+    set_pulse_subscribed, set_window_visible, start, start_app, status, HostLoadPulse,
+    HostLoadStatus, LifecycleState, PressureInput, Role, SamplerOptions, StopHandle,
+    HIBERNATED_CADENCE_MS, HIDDEN_IDLE_CADENCE_MS,
 };
 pub use sensor::{
     Compressor, CompressorDelta, CompressorSegments, CompressorTrend, Cores, CpuUsage, GpuSample,

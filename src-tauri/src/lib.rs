@@ -151,11 +151,15 @@ pub fn context<R: tauri::Runtime>() -> tauri::Context<R> {
     tauri::generate_context!()
 }
 
-/// Starts the app's host-load sampler, emitting each tick's pulse as
-/// `host-load-pulse`. A platform with no sensor, or no config directory,
-/// logs why and runs without one; Health then reports the sensor dead.
+/// Starts the app's host-load coordinator, emitting `host-load-pulse` only
+/// when a visible frontend subscriber is registered or a governor refusal
+/// notice is active, and driving native pressure surfaces directly in memory.
+/// A platform with no sensor, or no config directory, logs why and runs
+/// without one; Health then reports the sensor dead.
 #[cfg(feature = "gui")]
-fn start_host_load_sampler<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+fn start_host_load_sampler(app: &tauri::AppHandle) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
     use tauri::Emitter as _;
     let Some(dir) = tool_config::default_config_dir() else {
         log::warn!(target: "host_load", "no per-user config directory; the host-load sampler is not running");
@@ -167,11 +171,28 @@ fn start_host_load_sampler<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     options.profile_choice = Box::new(|| tool_config::host_load_settings().profile);
     options.thresholds = Box::new(|| tool_config::host_load_settings().thresholds);
     let emitter = app.clone();
+    let last_refusal_active = AtomicBool::new(false);
     options.on_tick = Some(Box::new(move |pulse| {
         harness::steward::notify_pulse(&pulse);
-        if let Err(error) = emitter.emit("host-load-pulse", pulse) {
-            log::debug!(target: "host_load", "pulse not delivered: {error}");
+        let refusal_active = pulse.governor.notice
+            || (pulse.enabled
+                && pulse.state.governs()
+                && !pulse.governor.admit
+                && !pulse.governor.overridden);
+        let refusal_changed =
+            refusal_active != last_refusal_active.swap(refusal_active, Ordering::AcqRel);
+        if sysload::is_pulse_subscribed() || refusal_active || refusal_changed {
+            if let Err(error) = emitter.emit("host-load-pulse", pulse) {
+                log::debug!(target: "host_load", "pulse not delivered: {error}");
+            }
         }
+    }));
+    let pressure = Mutex::new(desktop::pressure::PressureCoordinator::new(app.clone()));
+    options.on_pressure = Some(Box::new(move |outcome, severity| {
+        let mut guard = pressure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.observe(outcome, severity, sysload::relief_status::now_ms());
     }));
     match sysload::start_app(options) {
         // Runs for the life of the process; the handle is not needed to stop
@@ -531,18 +552,11 @@ pub fn run() {
             // centre that failed to install is a fault the status readout has
             // to be able to report rather than a reason to have no worker.
             alerts::start(workbench::notifications::session_host(app.handle()));
-            // The host-load sampler: here and nowhere else, so only the app
+            // The host-load coordinator: here and nowhere else, so only the app
             // process ever samples (`tests/host_load_sampler_scope.rs` pins
-            // that). A second GitPulse beside this one loses the snapshot's
-            // writer election and reads instead.
+            // that). It also drives native pressure status-item updates and
+            // relief banners directly in memory (including while hibernated).
             start_host_load_sampler(app.handle());
-            // The status item and the banner for a build the relief
-            // supervisor paused. Native and read-only: it works when the web
-            // view is gone, and the supervisor itself is not started here.
-            if let Some(pressure) = desktop::pressure::start(app.handle()) {
-                use tauri::Manager as _;
-                app.manage(pressure);
-            }
             {
                 use tauri::Manager as _;
                 let awake = desktop::awake::init_and_start(app.handle());
@@ -1061,6 +1075,7 @@ pub fn run() {
             cmd_host_load_admit_anyway,
             cmd_host_load_settings,
             cmd_host_load_settings_save,
+            cmd_host_load_pulse_subscribe,
             cmd_attempt_review,
             cmd_attempt_review_record,
             cmd_review_gate_save,

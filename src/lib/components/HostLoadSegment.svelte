@@ -26,6 +26,7 @@
     hostLoadHistory,
     hostLoadPulse,
     hostLoadStatus,
+    subscribeHostLoadPulses,
   } from "../stores/hostLoadStore";
   import { hostPlatform } from "../stores/platformStore";
   import { repoStore } from "../stores/repoStore";
@@ -72,6 +73,8 @@
     repoStore.setActiveTab("insights", "health");
     closePanel(false);
   }
+
+  $effect(() => subscribeHostLoadPulses());
 
   $effect(() => {
     if (!bar.visible) open = false;

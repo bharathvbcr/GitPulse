@@ -713,3 +713,55 @@ fn an_older_build_still_validates_and_places_a_disk_filling_record() {
         Some(Binding::LowDisk)
     );
 }
+
+#[test]
+fn write_behind_sync_skips_idle_clear_and_syncs_on_elevated_change_rotation_and_shutdown() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut writer = TraceWriter::open_with_capacity(dir.path(), 7, 4).unwrap();
+    let clear = |n| TraceRecord {
+        tier: Some(Tier::Clear),
+        ..rec(n)
+    };
+    let elevated = |n| TraceRecord {
+        tier: Some(Tier::Elevated),
+        ..rec(n)
+    };
+
+    // Idle Clear records do not trigger sync_all().
+    writer.append(&clear(1)).unwrap();
+    writer.append(&clear(2)).unwrap();
+    assert_eq!(
+        writer.sync_count(),
+        0,
+        "idle Clear records must skip sync_all"
+    );
+
+    // Elevated tier triggers sync_all().
+    writer.append(&elevated(3)).unwrap();
+    assert_eq!(writer.sync_count(), 1, "Elevated tier must sync");
+
+    // Transition back to Clear triggers sync_all() (tier change).
+    writer.append(&clear(4)).unwrap();
+    assert_eq!(
+        writer.sync_count(),
+        2,
+        "tier change back to Clear must sync"
+    );
+
+    // Wrapping around the ring (seq=5 -> slot=0) triggers sync_all() (ring rotation).
+    writer.append(&clear(5)).unwrap();
+    assert_eq!(writer.sync_count(), 3, "ring rotation must sync");
+
+    // Another idle Clear record stays buffered until explicit flush (shutdown).
+    writer.append(&clear(6)).unwrap();
+    assert_eq!(writer.sync_count(), 3);
+    writer.flush().unwrap();
+    assert_eq!(
+        writer.sync_count(),
+        4,
+        "shutdown flush must sync dirty writes"
+    );
+    // Flushing again when clean is a no-op.
+    writer.flush().unwrap();
+    assert_eq!(writer.sync_count(), 4);
+}

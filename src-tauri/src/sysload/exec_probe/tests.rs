@@ -214,3 +214,36 @@ fn the_latency_serializes_with_its_median_count_and_flag() {
         serde_json::json!({ "median_ms": 1360, "n": 12, "slow": true })
     );
 }
+
+#[test]
+fn adaptive_probe_spawns_zero_when_idle_and_probes_when_active() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let runs = Arc::new(AtomicUsize::new(0));
+    let counted = runs.clone();
+    let mut probe = AdaptiveExecProbe::with_runner(Some(Arc::new(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+        ms(15)
+    })));
+
+    let t0 = Instant::now();
+    // Idle / hidden / hibernated / disabled: zero probes spawned, reading is NotYet.
+    assert!(!probe.maybe_schedule(false, t0));
+    assert!(!probe.maybe_schedule(false, t0 + CADENCE));
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+    assert_eq!(probe.reading(), Reading::Unavailable(Why::NotYet));
+
+    // Active foreground: launches one probe, throttles within CADENCE, then launches next.
+    assert!(probe.maybe_schedule(true, t0 + CADENCE));
+    assert!(crate::test_support::wait_until(
+        Duration::from_secs(5),
+        || runs.load(Ordering::SeqCst) == 1
+    ));
+    // Within CADENCE: does not spawn again.
+    assert!(!probe.maybe_schedule(true, t0 + CADENCE + Duration::from_secs(1)));
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+    // Pause again: zero spawns and reading returns NotYet.
+    assert!(!probe.maybe_schedule(false, t0 + CADENCE * 2));
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    assert_eq!(probe.reading(), Reading::Unavailable(Why::NotYet));
+}

@@ -207,12 +207,14 @@ pub(super) fn probe_once(
 }
 
 /// The running probe: its window, and the thread that feeds it.
+#[allow(dead_code)]
 pub struct ExecProbe {
     window: Arc<Mutex<Window>>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+#[allow(dead_code)]
 impl ExecProbe {
     /// A handle that reads the window without owning the thread.
     pub fn reader(&self) -> impl Fn() -> Reading<ExecLatency> + Send + 'static {
@@ -251,8 +253,128 @@ fn probe_program() -> Option<std::path::PathBuf> {
         .find(|path| path.is_file())
 }
 
+/// Adaptive exec-latency probe driven by the host-load coordinator.
+///
+/// Unlike [`start`], this holds no persistent background thread when idle:
+/// [`maybe_schedule`](Self::maybe_schedule) spawns a one-shot probe thread
+/// only when `should_probe` is true (active foreground, active work, or
+/// approaching pressure) and at most once per [`CADENCE`], with at most one
+/// probe in flight. While paused (`should_probe == false`), zero child
+/// processes are spawned and [`reading`](Self::reading) reports `Why::NotYet`.
+pub struct AdaptiveExecProbe {
+    runner: Option<Arc<dyn Fn() -> Outcome + Send + Sync>>,
+    window: Arc<Mutex<Window>>,
+    in_flight: Arc<AtomicBool>,
+    last_started: Option<Instant>,
+    paused: Arc<AtomicBool>,
+}
+
+impl AdaptiveExecProbe {
+    /// Creates an adaptive probe backed by the OS `true` binary (or a no-op
+    /// probe if this platform has none).
+    pub fn os() -> Self {
+        let runner = probe_program().map(|program| {
+            Arc::new(move || {
+                use crate::engine::process::ExecProbeRun;
+                match crate::engine::process::time_exec_probe(&program, DEADLINE) {
+                    ExecProbeRun::Ran(took) => Outcome::Sample(took),
+                    ExecProbeRun::DeadlineHit => Outcome::Sample(DEADLINE),
+                    ExecProbeRun::Failed => Outcome::Failed,
+                }
+            }) as Arc<dyn Fn() -> Outcome + Send + Sync>
+        });
+        Self::with_runner(runner)
+    }
+
+    /// Test seam: creates an adaptive probe with an injected probe runner.
+    pub(crate) fn with_runner(runner: Option<Arc<dyn Fn() -> Outcome + Send + Sync>>) -> Self {
+        Self {
+            runner,
+            window: Arc::new(Mutex::new(Window::default())),
+            in_flight: Arc::new(AtomicBool::new(false)),
+            last_started: None,
+            paused: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    /// Reads the current exec-latency window. Returns `Why::NotYet` while
+    /// intentionally paused (idle/hibernated/disabled), or `Why::Unsupported`
+    /// when no probe binary exists on this platform.
+    pub fn reading(&self) -> Reading<ExecLatency> {
+        if self.runner.is_none() {
+            return Reading::Unavailable(Why::Unsupported);
+        }
+        if self.paused.load(Ordering::Acquire) {
+            return Reading::Unavailable(Why::NotYet);
+        }
+        reading_of(&self.window)
+    }
+
+    /// Advances the adaptive schedule on a coordinator tick. Returns `true` if
+    /// a one-shot probe was launched on this call.
+    pub fn maybe_schedule(&mut self, should_probe: bool, now: Instant) -> bool {
+        let Some(runner) = self.runner.as_ref() else {
+            return false;
+        };
+        if !should_probe {
+            self.paused.store(true, Ordering::Release);
+            return false;
+        }
+        let was_paused = self.paused.swap(false, Ordering::AcqRel);
+        if was_paused {
+            // Drop stale outcomes from before an idle/hibernated pause so the
+            // governor sees `NotYet` while warming up rather than `Failed`.
+            let mut w = self
+                .window
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if matches!(w.reading(now), Reading::Unavailable(Why::Failed)) {
+                *w = Window::default();
+            }
+        }
+        if self.in_flight.load(Ordering::Acquire) {
+            return false;
+        }
+        if self
+            .last_started
+            .is_some_and(|at| now.saturating_duration_since(at) < CADENCE)
+        {
+            return false;
+        }
+        if self
+            .in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        self.last_started = Some(now);
+        let window = self.window.clone();
+        let in_flight = self.in_flight.clone();
+        let runner = runner.clone();
+        let spawn = std::thread::Builder::new()
+            .name(SUBSYSTEM.to_string())
+            .spawn(move || {
+                struct ClearOnDrop(Arc<AtomicBool>);
+                impl Drop for ClearOnDrop {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _guard = ClearOnDrop(in_flight);
+                probe_once(&window, &Instant::now, &mut || runner());
+            });
+        if spawn.is_err() {
+            self.in_flight.store(false, Ordering::Release);
+            return false;
+        }
+        true
+    }
+}
+
 /// Starts the probe on its own supervised thread, or `None` when this
 /// platform has no program to start. The first probe runs at once.
+#[allow(dead_code)]
 pub fn start() -> Option<ExecProbe> {
     let program = probe_program()?;
     let window = Arc::new(Mutex::new(Window::default()));
