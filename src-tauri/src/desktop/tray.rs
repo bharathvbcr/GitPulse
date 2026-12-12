@@ -13,13 +13,11 @@ pub const TRAY_ID: &str = "gitpulse-status";
 /// Vendored Tauri uses `libappindicator` on Linux, where `show_menu_on_left_click`,
 /// `show_menu()`, and `rect()` are unsupported; keeping the menu attached ensures
 /// Linux users can always reopen, configure, or quit Waylode from the status icon.
-#[cfg(any(test, debug_assertions))]
 const fn persistent_tray_menu_for_os(target_os: &str) -> bool {
     matches!(target_os.as_bytes(), b"linux")
 }
 
 /// Whether the current build target keeps the native tray menu attached at rest.
-#[cfg(any(test, debug_assertions))]
 const fn persistent_tray_menu() -> bool {
     persistent_tray_menu_for_os(std::env::consts::OS)
 }
@@ -672,10 +670,6 @@ pub fn apply<R: Runtime>(app: &AppHandle<R>, state: &MenuState) -> Result<(), St
             tray.set_menu(None::<Menu<R>>)
                 .map_err(|error| error.to_string())?;
         }
-        #[cfg(target_os = "linux")]
-        {
-            sync_linux_tray_menu(app, &tray, state)?;
-        }
         tray.set_tooltip(Some(tooltip))
             .map_err(|error| error.to_string())?;
         let desktop = app.state::<super::DesktopState>();
@@ -691,6 +685,10 @@ pub fn apply<R: Runtime>(app: &AppHandle<R>, state: &MenuState) -> Result<(), St
         drop(glyph);
         tray.set_title(Some(title))
             .map_err(|error| error.to_string())?;
+        #[cfg(target_os = "linux")]
+        {
+            sync_linux_tray_menu(app, &tray, state)?;
+        }
     } else {
         let builder = tauri::tray::TrayIconBuilder::with_id(TRAY_ID)
             .icon_templated(pulse_icon(variant))
