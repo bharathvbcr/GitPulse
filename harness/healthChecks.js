@@ -24,12 +24,13 @@ import { hostLoadStatusFixture, idleReportFixture, leaseStatusFixture, previousB
 import { refreshHostLoad } from "../src/lib/stores/hostLoadStore";
 import { DEFAULT_MANVI_STEWARD_SETTINGS, refreshManviSteward, resolveEffectiveStewardPolicy } from "../src/lib/stores/stewardStore";
 import { manviFocusRequest, takeManviFocus } from "../src/lib/ui/manviFocus";
+import { clearHealthFocus, healthFocusRequest, requestHealthFocus } from "../src/lib/health/healthFocus";
 import { formatAuditCoverage, dependabotBadgeClass } from "../src/lib/health/format";
 
 const REPO = "/fixture/GitPulse";
 
 export async function runHealthChecks(ctx) {
-  const { check, root, section, has, flat, wait, until, button, header, agentBar, rescan, ipcLog, aiCalls, runs, knobs, tick, healthReport, secretsReport, remount, detach, attach, setAutoScanSettleMsForTest, AUTO_SCAN_SETTLE_MS, setMode, setGithub } = ctx;
+  const { check, root, section, has, flat, wait, until, button, scroller, header, agentBar, rescan, ipcLog, aiCalls, runs, knobs, tick, healthReport, secretsReport, remount, detach, attach, setAutoScanSettleMsForTest, AUTO_SCAN_SETTLE_MS, setMode, setGithub } = ctx;
 
   const copied = [];
   const setClipboard = writeText => window.__gpStubs.set("clipboard", { writeText });
@@ -548,6 +549,96 @@ export async function runHealthChecks(ctx) {
       knobs.scanDelay = 0;
       knobs.secrets = null;
       setMode("findings");
+    }
+
+    // ---- Deep-link focus requests (healthFocus) -----------------------------
+    try {
+      clearHealthFocus();
+      await switchTo(REPO);
+      setMode("findings");
+      setGithub("alerts");
+      await rescan("findings");
+      await settle();
+
+      const inScrollerView = el => {
+        if (!el) return false;
+        const view = scroller().getBoundingClientRect();
+        const box = el.getBoundingClientRect();
+        return box.top < view.bottom && box.bottom > view.top;
+      };
+
+      // Normal mount with no pending request stays at the top of the page.
+      await remount();
+      await until(() => !!section("summary"));
+      await wait(120);
+      check("opening Health normally triggers no automatic scroll jump", () =>
+        scroller().scrollTop === 0 && get(healthFocusRequest) === null);
+
+      // Already-mounted Health reacts immediately to host-load, dependabot, and code-scanning.
+      requestHealthFocus("host-load");
+      await until(() => get(healthFocusRequest) === null);
+      await wait(60);
+      check("requestHealthFocus('host-load') scrolls, focuses, flashes, and consumes the request", () =>
+        document.activeElement === section("host-load")
+          && inScrollerView(section("host-load"))
+          && section("host-load").classList.contains("gp-focus-flash")
+          && get(healthFocusRequest) === null);
+
+      requestHealthFocus("dependabot");
+      await until(() => get(healthFocusRequest) === null && document.activeElement === section("dependabot"));
+      await wait(60);
+      check("requestHealthFocus('dependabot') targets the Dependabot section", () =>
+        document.activeElement === section("dependabot") && inScrollerView(section("dependabot")));
+
+      requestHealthFocus("code-scanning");
+      await until(() => get(healthFocusRequest) === null && document.activeElement === section("code-scanning"));
+      await wait(60);
+      check("requestHealthFocus('code-scanning') targets the Code scanning section", () =>
+        document.activeElement === section("code-scanning") && inScrollerView(section("code-scanning")));
+
+      // Lazy mount while dependency scan is pending: terminal-incidents resolves immediately.
+      knobs.scanDelay = 900;
+      requestHealthFocus("terminal-incidents");
+      await switchTo("/fixture/FocusPending");
+      await until(() => get(healthFocusRequest) === null && document.activeElement === section("terminal-incidents"));
+      check("terminal-incidents deep link resolves immediately while the dependency scan is still pending", () =>
+        !section("summary")
+          && document.activeElement === section("terminal-incidents")
+          && inScrollerView(section("terminal-incidents")));
+      await until(() => !!section("summary"));
+      await settle();
+
+      // Lazy mount while dependency scan is pending: dependabot waits for shownReport then resolves.
+      requestHealthFocus("dependabot");
+      await switchTo("/fixture/FocusPendingGithub");
+      check("dependabot deep link waits while the dependency scan is pending", () =>
+        !section("dependabot") && get(healthFocusRequest) === "dependabot");
+      await until(() => !!section("dependabot") && get(healthFocusRequest) === null);
+      await wait(60);
+      check("dependabot deep link resolves once the scan finishes", () =>
+        document.activeElement === section("dependabot") && inScrollerView(section("dependabot")));
+      knobs.scanDelay = 0;
+
+      // Scan-error state: host-load still renders and resolves immediately.
+      setMode("failed");
+      requestHealthFocus("host-load");
+      await switchTo("/fixture/FocusError");
+      await until(() =>
+        has(root, "Fixture health scan failed")
+          && !!section("host-load")
+          && get(healthFocusRequest) === null
+          && document.activeElement === section("host-load")
+          && inScrollerView(section("host-load")));
+      check("host-load deep link resolves in the scan-error state", () =>
+        !section("summary")
+          && document.activeElement === section("host-load")
+          && inScrollerView(section("host-load")));
+    } finally {
+      clearHealthFocus();
+      knobs.scanDelay = 0;
+      setMode("findings");
+      await switchTo(REPO);
+      await settle();
     }
   } finally {
     window.__gpStubs.clear("clipboard");

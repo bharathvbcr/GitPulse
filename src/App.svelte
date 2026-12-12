@@ -201,7 +201,9 @@
   import {
     loadGithubAlerts,
     maybeNotifyGithubAlerts,
+    seriousGithubAlerts,
   } from "./lib/health/githubAlerts";
+  import { openHealthFocus } from "./lib/ui/openHealthFocus";
   import { openExternal } from "./lib/desktop/openExternal";
   import { shouldSkipWebviewShortcut } from "./lib/ui/webviewShortcuts";
   import { applyUiScale, nativeZoomSetter } from "./lib/ui/uiScale";
@@ -1514,12 +1516,14 @@
         enabled: githubScanWanted(),
         load: loadGithubAlerts,
         notified: notifiedGithub,
-        notify: (_snapshot, message) => {
+        notify: (snapshot, message) => {
+          const serious = seriousGithubAlerts(snapshot);
+          const target = serious.dependabot.length > 0 ? "dependabot" : "code-scanning";
           toastStore.warning(
             message,
             {
               label: "Open Health",
-              onClick: () => repoStore.setActiveTab("insights", "health"),
+              onClick: () => openHealthFocus(target),
             },
             12_000,
           );

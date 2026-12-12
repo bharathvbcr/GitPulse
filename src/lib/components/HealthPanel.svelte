@@ -86,6 +86,12 @@
     githubAlertsCache,
     loadGithubAlerts,
   } from "../health/githubAlerts";
+  import {
+    healthFocusRequest,
+    takeHealthFocus,
+    type HealthFocusTarget,
+  } from "../health/healthFocus";
+  import { healthSectionDomId } from "../health/sections";
   import { buildRunnablePlanSteps, type RunnablePlanStep } from "../terminal/tokenize";
   import { PROMPT_LAUNCHERS, terminalLaunchRequests, type PromptLauncher } from "../terminal/launchRequests";
   import { PROVIDER_LABELS } from "../workbench/taskHandoff";
@@ -995,6 +1001,78 @@
   let aiReady = $derived($aiReadiness.ready);
   let aiTarget = $derived(describeAiTarget($aiReadiness));
 
+  let focusFlashTimer: number | null = null;
+  let focusFlashed: HTMLElement | null = null;
+  let focusRealignTimers: number[] = [];
+
+  /**
+   * Sections above the target can shift height as scans and tables settle. Two
+   * bounded re-alignments keep the requested section pinned at the top; any
+   * user scroll or key gesture cancels them immediately.
+   */
+  const FOCUS_REALIGN_DELAYS_MS = [0, 250];
+  const FOCUS_CANCEL_EVENTS = ["wheel", "touchstart", "keydown"] as const;
+
+  function clearFocusFlash() {
+    if (focusFlashTimer !== null) {
+      window.clearTimeout(focusFlashTimer);
+      focusFlashTimer = null;
+    }
+    focusFlashed?.classList.remove("gp-focus-flash");
+    focusFlashed = null;
+  }
+
+  function clearFocusRealign() {
+    for (const timer of focusRealignTimers) window.clearTimeout(timer);
+    focusRealignTimers = [];
+    for (const event of FOCUS_CANCEL_EVENTS) {
+      window.removeEventListener(event, clearFocusRealign);
+    }
+  }
+
+  function keepFocusAligned(target: HealthFocusTarget) {
+    clearFocusRealign();
+    for (const delay of FOCUS_REALIGN_DELAYS_MS) {
+      focusRealignTimers.push(
+        window.setTimeout(() => {
+          document.getElementById(healthSectionDomId(target))?.scrollIntoView({ block: "start" });
+        }, delay),
+      );
+    }
+    for (const event of FOCUS_CANCEL_EVENTS) {
+      window.addEventListener(event, clearFocusRealign, { once: true, passive: true });
+    }
+  }
+
+  function revealHealthSection(target: HealthFocusTarget, section: HTMLElement) {
+    section.scrollIntoView({ block: "start" });
+    keepFocusAligned(target);
+    section.focus({ preventScroll: true });
+    clearFocusFlash();
+    section.classList.add("gp-focus-flash");
+    focusFlashed = section;
+    focusFlashTimer = window.setTimeout(() => clearFocusFlash(), 1600);
+  }
+
+  // Runs on mount (after lazy view load) and whenever a focus request arrives
+  // while Health is already open or a target section mounts after a scan settles.
+  $effect(() => {
+    const requested = $healthFocusRequest;
+    void shownReport;
+    void errorMsg;
+    void loading;
+    void pending;
+    void plan;
+    void fixing;
+    void summary;
+    if (!requested) return;
+    const section = document.getElementById(healthSectionDomId(requested));
+    if (!section) return;
+    const consumed = takeHealthFocus();
+    if (!consumed) return;
+    revealHealthSection(consumed, section);
+  });
+
   $effect(() => {
     return () => {
       inflight?.cancel();
@@ -1005,6 +1083,8 @@
       copyFlash.dispose();
       planCopyFlash.dispose();
       agentCopyFlash.dispose();
+      clearFocusFlash();
+      clearFocusRealign();
     };
   });
 
@@ -2036,7 +2116,10 @@
           </div>
         {/if}
       </HealthSection>
-
+    {:else}
+      <EmptyState icon={FolderOpen} title="Open a repository to scan dependency health" />
+    {/if}
+    {#if loading || pending || errorMsg || shownReport}
       <TerminalIncidentsSection />
 
       <!-- Machine-wide, not this repository's: the same readings under every
@@ -2046,8 +2129,6 @@
         <HostLoadSection />
         <HostReliefSection />
       </HealthSection>
-    {:else}
-      <EmptyState icon={FolderOpen} title="Open a repository to scan dependency health" />
     {/if}
   </PageBody>
 </div>

@@ -104,8 +104,19 @@ describe("HealthPanel source contracts", () => {
     const required = [
       "inflight?.cancel();", "dependabotInflight?.cancel();", "fixInflight?.cancel();", "stepsInflight?.cancel();",
       "copyFlash.dispose();", "planCopyFlash.dispose();", "agentCopyFlash.dispose();",
+      "clearFocusFlash();", "clearFocusRealign();",
     ];
     expect(required.filter((line) => !teardown.includes(line))).toEqual([]);
+  });
+
+  it("consumes pending Health focus requests, transfers focus, and renders machine-wide sections during pending/error states", () => {
+    expect(source).toContain("const requested = $healthFocusRequest;");
+    expect(source).toContain("document.getElementById(healthSectionDomId(requested))");
+    expect(source).toContain("takeHealthFocus()");
+    expect(source).toContain('section.scrollIntoView({ block: "start" })');
+    expect(source).toContain("section.focus({ preventScroll: true })");
+    expect(source).toContain('section.classList.add("gp-focus-flash")');
+    expect(source).toContain("{#if loading || pending || errorMsg || shownReport}");
   });
 });
 

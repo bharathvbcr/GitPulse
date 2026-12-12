@@ -344,7 +344,9 @@ describe("App overlay wiring", () => {
     expect(script).toContain("maybeNotifyGithubAlerts");
     expect(script).toContain("loadGithubAlerts");
     expect(script).toContain("autoScanGithubAlerts");
-    expect(script).toContain('setActiveTab("insights", "health")');
+    expect(script).toContain("seriousGithubAlerts(snapshot)");
+    expect(script).toContain('serious.dependabot.length > 0 ? "dependabot" : "code-scanning"');
+    expect(script).toContain("openHealthFocus(target)");
     expect(script).toContain('diagnostics.warn("github-alerts:check"');
     expect(script).toContain("scanGithubAlerts(path)");
     expect(script).toContain("interfaceStore.subscribe");

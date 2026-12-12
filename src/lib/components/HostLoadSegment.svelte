@@ -28,7 +28,7 @@
     hostLoadStatus,
   } from "../stores/hostLoadStore";
   import { hostPlatform } from "../stores/platformStore";
-  import { repoStore } from "../stores/repoStore";
+  import { openHealthFocus } from "../ui/openHealthFocus";
   import { LAYERS } from "../ui/layers";
   import { fileManagerName } from "../ui/platformCopy";
   import { popover, popoverExit, restoreFocusTo } from "../ui/popover";
@@ -69,7 +69,7 @@
   }
 
   function openHealthView(): void {
-    repoStore.setActiveTab("insights", "health");
+    openHealthFocus("host-load");
     closePanel(false);
   }
 

@@ -23,6 +23,7 @@
     summarizeInterrupted,
   } from "../terminal/sessionLedger";
   import { formatError } from "../ui/formatError";
+  import { openHealthFocus } from "../ui/openHealthFocus";
   import {
     interruptedManagedStore,
     interruptedManagedText,
@@ -92,7 +93,7 @@
         const first = summary.agents.find((offer) => offer.repo_path);
         if (first) await repoStoreFocus.openRepo(first.repo_path);
       }
-      repoStore.setActiveTab("insights", "health");
+      openHealthFocus("terminal-incidents");
     } catch (error) {
       toastStore.error(`Couldn't open Health. ${formatError(error)}`);
     }
