@@ -524,12 +524,18 @@
   async function openAgentChat() {
     const targetPath = activeRepoPath;
     if (!targetPath) return;
-    if ($repoStore.currentPath !== targetPath) {
-      const opened = await repoStore.openRepo(targetPath, { activate: true });
-      if (!opened) return;
+    if ($repoStore.currentPath === targetPath) {
+      repoStore.setActiveTab("mavi");
+      interfaceStore.setGlobalSurface("repository");
+      return;
     }
-    repoStore.setActiveTab("mavi");
-    interfaceStore.setGlobalSurface("repository");
+    await repoStore.openRepo(targetPath, {
+      activate: true,
+      onReady: () => {
+        repoStore.setActiveTab("mavi");
+        interfaceStore.setGlobalSurface("repository");
+      },
+    });
   }
 
   /** The row whose start is in flight; one at a time, as the launch channel holds one request. */

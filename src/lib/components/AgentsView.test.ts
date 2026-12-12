@@ -602,8 +602,11 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
     const html = render(AgentsView).body;
     expect(html).toContain('data-testid="agents-open-agent-chat"');
     expect(html).toContain("Open Agent Chat");
-    expect(source).toContain('repoStore.setActiveTab("mavi")');
-    expect(source).toContain('interfaceStore.setGlobalSurface("repository")');
+    const openChat = source.slice(source.indexOf("async function openAgentChat"), source.indexOf("let starting"));
+    expect(openChat).toContain('if ($repoStore.currentPath === targetPath)');
+    expect(openChat).toContain("onReady:");
+    expect(openChat).toContain('repoStore.setActiveTab("mavi")');
+    expect(openChat).toContain('interfaceStore.setGlobalSurface("repository")');
   });
 });
 
