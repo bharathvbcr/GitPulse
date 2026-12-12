@@ -107,6 +107,7 @@
   import EmptyState from "./EmptyState.svelte";
   import PageHeader from "./PageHeader.svelte";
   import { summarizeHealth, type HealthSummary, type HealthTone } from "../health/summary";
+  import { healthSectionDomId } from "../health/sections";
   import PageBody from "./PageBody.svelte";
   import { LIST_PREVIEW_ROWS, previewSlice } from "../ui/previewList";
   import type { SecretsReport } from "../secrets/types";
@@ -995,6 +996,51 @@
   let aiReady = $derived($aiReadiness.ready);
   let aiTarget = $derived(describeAiTarget($aiReadiness));
 
+  let focusFlashTimer: number | null = null;
+  let flashedSection: HTMLElement | null = null;
+  let focusRealignTimers: number[] = [];
+  const FOCUS_REALIGN_DELAYS_MS = [0, 250];
+  const FOCUS_REALIGN_EVENTS = ["wheel", "touchstart", "keydown"] as const;
+
+  function clearFocusFlash() {
+    if (focusFlashTimer !== null) {
+      window.clearTimeout(focusFlashTimer);
+      focusFlashTimer = null;
+    }
+    flashedSection?.classList.remove("gp-focus-flash");
+    flashedSection = null;
+  }
+
+  function clearFocusRealign() {
+    for (const timer of focusRealignTimers) window.clearTimeout(timer);
+    focusRealignTimers = [];
+    for (const event of FOCUS_REALIGN_EVENTS) {
+      window.removeEventListener(event, clearFocusRealign);
+    }
+  }
+
+  function keepFocusAligned(section: HTMLElement) {
+    clearFocusRealign();
+    for (const delay of FOCUS_REALIGN_DELAYS_MS) {
+      focusRealignTimers.push(
+        window.setTimeout(() => section.scrollIntoView({ block: "start" }), delay),
+      );
+    }
+    for (const event of FOCUS_REALIGN_EVENTS) {
+      window.addEventListener(event, clearFocusRealign, { once: true, passive: true });
+    }
+  }
+
+  function revealHealthSection(section: HTMLElement) {
+    section.scrollIntoView({ block: "start" });
+    keepFocusAligned(section);
+    section.focus({ preventScroll: true });
+    clearFocusFlash();
+    section.classList.add("gp-focus-flash");
+    flashedSection = section;
+    focusFlashTimer = window.setTimeout(clearFocusFlash, 1600);
+  }
+
   $effect(() => {
     return () => {
       inflight?.cancel();
@@ -1005,6 +1051,43 @@
       copyFlash.dispose();
       planCopyFlash.dispose();
       agentCopyFlash.dispose();
+      clearFocusFlash();
+      clearFocusRealign();
+    };
+  });
+
+  const viewFocusTarget = $derived($repoStore.viewFocusTarget);
+
+  // Consumes a pending sub-section focus target attached by `repoStore.setActiveTab`
+  // once its target DOM region exists (immediately for machine-wide sections, or as
+  // soon as the scan settles for report/GitHub sections).
+  $effect(() => {
+    const focusTarget = viewFocusTarget;
+    if (
+      !focusTarget ||
+      focusTarget.tab !== "insights" ||
+      focusTarget.section !== "health"
+    ) {
+      return;
+    }
+    void shownReport;
+    void loading;
+    void pending;
+    void errorMsg;
+    void dependabot;
+    void codeScanning;
+    const target = focusTarget.target;
+    let cancelled = false;
+    void tick().then(() => {
+      if (cancelled) return;
+      const section = document.getElementById(healthSectionDomId(target));
+      if (!section) return;
+      const consumed = repoStore.consumeViewFocus("insights", "health");
+      if (consumed !== target) return;
+      revealHealthSection(section);
+    });
+    return () => {
+      cancelled = true;
     };
   });
 
@@ -1517,10 +1600,12 @@
         </div>
       </div>
       {@render secretsSection()}
+      {@render machineHealthSections()}
     {:else if errorMsg && !shownReport}
       {@render scanFailureBanner()}
       {@render githubSections()}
       {@render secretsSection()}
+      {@render machineHealthSections()}
     {:else if shownReport}
       {#if errorMsg}
         {@render scanFailureBanner()}
@@ -2037,17 +2122,21 @@
         {/if}
       </HealthSection>
 
-      <TerminalIncidentsSection />
-
-      <!-- Machine-wide, not this repository's: the same readings under every
-           repository's Health. Last, because it is context for the findings
-           above rather than one of them. -->
-      <HealthSection id="host-load">
-        <HostLoadSection />
-        <HostReliefSection />
-      </HealthSection>
+      {@render machineHealthSections()}
     {:else}
       <EmptyState icon={FolderOpen} title="Open a repository to scan dependency health" />
     {/if}
   </PageBody>
+
+  {#snippet machineHealthSections()}
+    <TerminalIncidentsSection />
+
+    <!-- Machine-wide, not this repository's: the same readings under every
+         repository's Health. Last, because it is context for the findings
+         above rather than one of them. -->
+    <HealthSection id="host-load">
+      <HostLoadSection />
+      <HostReliefSection />
+    </HealthSection>
+  {/snippet}
 </div>

@@ -140,6 +140,7 @@ import type {
   DiffPayload,
   RepoSession,
   RepoState,
+  ViewFocusTarget,
   InternalState,
   RepoStoreDeps,
 } from "../repos/storeTypes";
@@ -158,6 +159,7 @@ export type {
   DiffPayload,
   RepoSession,
   RepoState,
+  ViewFocusTarget,
   RepoStoreDeps,
 };
 export type { BranchInfo, TagInfo, ViewTab };

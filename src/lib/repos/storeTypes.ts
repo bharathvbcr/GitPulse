@@ -62,6 +62,17 @@ export interface CheckoutOutcome {
 export type ResetMode = "soft" | "mixed" | "keep" | "hard";
 export type IndexAction = "stage" | "unstage";
 
+/**
+ * Transient sub-section focus request attached to a repository session by
+ * `setActiveTab(tab, section, { focus })`. Consumed once by the target view
+ * panel after it mounts and renders the section; never persisted.
+ */
+export interface ViewFocusTarget {
+  tab: ViewTab;
+  section: string;
+  target: string;
+}
+
 /** How the current selection was created; decides what a preference flip may refetch. */
 export type SelectionKind = "file" | "commit" | "range" | "compare";
 
@@ -271,6 +282,12 @@ export interface RepoSession {
    */
   viewSections: Record<string, string>;
   /**
+   * Transient sub-section focus request for a view panel (e.g. a Health
+   * section id from a global alert). Scoped to this repository session so
+   * switching tabs cannot cross-deliver it, and never persisted.
+   */
+  viewFocusTarget: ViewFocusTarget | null;
+  /**
    * Which list History › Graph draws: the commit graph, or HEAD's moves (the
    * reflog). Per tab and persisted, like the section it replaced: leaving
    * Graph on the reflog and coming back finds the reflog.
@@ -418,6 +435,8 @@ export interface RepoState {
   activeTab: ViewTab;
   /** Section last open in each sectioned view; see the session field. */
   viewSections: Record<string, string>;
+  /** Transient sub-section focus request on the ACTIVE tab; see the session field. */
+  viewFocusTarget: ViewFocusTarget | null;
   /** Which list History › Graph draws on the ACTIVE tab; see the session field. */
   historyList: HistoryList;
   /** Whether the ACTIVE tab is showing the terminal dock; see the session field. */

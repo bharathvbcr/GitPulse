@@ -5735,3 +5735,66 @@ describe("a push the secret scan refused", () => {
     expect(offer).toContain('{ label: "Push anyway", onClick: async () => (await again()).ok }');
   });
 });
+
+describe("sub-section viewFocusTarget", () => {
+  it("scopes viewFocusTarget per repository session, consumes atomically, and omits it from persistence", async () => {
+    const storage = memoryStorage();
+    const store = createRepoStore({
+      invoke: makeInvoke(),
+      storage,
+      caseInsensitive: true,
+      graph: makeGraph().api,
+      filter: makeFilter(),
+    });
+    await store.openRepo("/r/a");
+    await store.openRepo("/r/b");
+
+    // Switch back to repo A and request a Health sub-section focus target.
+    await store.activateTab(get(store).openTabs[0].id);
+    store.setActiveTab("insights", "health", { focus: "dependabot" });
+    expect(get(store).activeTab).toBe("insights");
+    expect(get(store).viewSections.insights).toBe("health");
+    expect(get(store).viewFocusTarget).toEqual({
+      tab: "insights",
+      section: "health",
+      target: "dependabot",
+    });
+
+    // Persisting the workspace never writes viewFocusTarget.
+    store.flushPersistedWorkspace();
+    const saved = storage.getItem("gitpulse_workspace_v1") ?? "";
+    expect(saved).not.toContain("viewFocusTarget");
+    expect(saved).not.toContain("dependabot");
+
+    // Switching to repo B before Health mounts does not leak repo A's target.
+    await store.activateTab(get(store).openTabs[1].id);
+    expect(get(store).viewFocusTarget).toBeNull();
+    expect(store.consumeViewFocus("insights", "health")).toBeNull();
+
+    // Returning to repo A still holds its pending target until consumed.
+    await store.activateTab(get(store).openTabs[0].id);
+    expect(get(store).viewFocusTarget).toEqual({
+      tab: "insights",
+      section: "health",
+      target: "dependabot",
+    });
+    expect(store.consumeViewFocus("insights", "health")).toBe("dependabot");
+    expect(get(store).viewFocusTarget).toBeNull();
+  });
+
+  it("clears an unconsumed viewFocusTarget on standard setActiveTab and setViewSection calls", async () => {
+    const { store } = makeStore(makeInvoke());
+    await store.openRepo("/r/a");
+    store.setActiveTab("insights", "health", { focus: "host-load" });
+    expect(get(store).viewFocusTarget?.target).toBe("host-load");
+
+    store.setActiveTab("work");
+    expect(get(store).viewFocusTarget).toBeNull();
+
+    store.setActiveTab("insights", "health", { focus: "terminal-incidents" });
+    expect(get(store).viewFocusTarget?.target).toBe("terminal-incidents");
+
+    store.setViewSection("insights", "pulse");
+    expect(get(store).viewFocusTarget).toBeNull();
+  });
+});

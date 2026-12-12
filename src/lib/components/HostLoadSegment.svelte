@@ -69,7 +69,7 @@
   }
 
   function openHealthView(): void {
-    repoStore.setActiveTab("insights", "health");
+    repoStore.setActiveTab("insights", "health", { focus: "host-load" });
     closePanel(false);
   }
 

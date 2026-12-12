@@ -109,3 +109,100 @@ describe("view navigation refuses closed doors", () => {
     expect(applied).toHaveLength(1);
   });
 });
+
+function setupStateful(disabled: string[] = []) {
+  let session = {
+    id: "s1",
+    generation: 1,
+    path: "/tmp/r",
+    viewSections: {} as Record<string, string>,
+    viewFocusTarget: null as RepoSession["viewFocusTarget"],
+    activeTab: "work",
+  } as unknown as RepoSession;
+  const refuse = vi.fn();
+  const flush = vi.fn();
+  const nav = createViewNavigation({
+    invoke: vi.fn() as never,
+    options: { caseInsensitive: false },
+    activeSession: () => session,
+    applyToSession: (_id, _gen, patch) => {
+      const next = typeof patch === "function" ? patch(session) : patch;
+      session = { ...session, ...next };
+      return true;
+    },
+    getOpenEpoch: () => 0,
+    bumpOpenEpoch: () => 1,
+    openRepo: vi.fn() as never,
+    flushPersist: flush,
+    disabledFeatures: () => disabled,
+    refuseDoor: refuse,
+  } satisfies ViewNavigationDeps);
+  return { nav, getSession: () => session, refuse, flush };
+}
+
+describe("viewNavigation sub-section focus target", () => {
+  it("stores viewFocusTarget when setActiveTab is called with opts.focus", () => {
+    const { nav, getSession } = setupStateful();
+    nav.setActiveTab("insights", "health", { focus: "host-load" });
+    expect(getSession().activeTab).toBe("insights");
+    expect(getSession().viewSections.insights).toBe("health");
+    expect(getSession().viewFocusTarget).toEqual({
+      tab: "insights",
+      section: "health",
+      target: "host-load",
+    });
+  });
+
+  it("atomically reads and clears viewFocusTarget via consumeViewFocus", () => {
+    const { nav, getSession, flush } = setupStateful();
+    nav.setActiveTab("insights", "health", { focus: "terminal-incidents" });
+    flush.mockClear();
+
+    // Non-matching tab or section leaves the pending target untouched.
+    expect(nav.consumeViewFocus("insights", "pulse")).toBeNull();
+    expect(nav.consumeViewFocus("work", "health")).toBeNull();
+    expect(getSession().viewFocusTarget).toEqual({
+      tab: "insights",
+      section: "health",
+      target: "terminal-incidents",
+    });
+
+    // Matching tab and section atomically consumes and clears without persisting.
+    expect(nav.consumeViewFocus("insights", "health")).toBe("terminal-incidents");
+    expect(getSession().viewFocusTarget).toBeNull();
+    expect(flush).not.toHaveBeenCalled();
+
+    // Subsequent consume returns null.
+    expect(nav.consumeViewFocus("insights", "health")).toBeNull();
+  });
+
+  it("clears any unconsumed viewFocusTarget on setActiveTab or setViewSection without focus", () => {
+    const { nav, getSession } = setupStateful();
+    nav.setActiveTab("insights", "health", { focus: "dependabot" });
+    expect(getSession().viewFocusTarget?.target).toBe("dependabot");
+
+    nav.setActiveTab("work");
+    expect(getSession().viewFocusTarget).toBeNull();
+
+    nav.setActiveTab("insights", "health", { focus: "code-scanning" });
+    expect(getSession().viewFocusTarget?.target).toBe("code-scanning");
+
+    // Even switching to the same section clears a pending focus target.
+    nav.setViewSection("insights", "health");
+    expect(getSession().viewFocusTarget).toBeNull();
+
+    nav.setActiveTab("insights", "health", { focus: "host-load" });
+    nav.setViewSection("insights", "pulse");
+    expect(getSession().viewSections.insights).toBe("pulse");
+    expect(getSession().viewFocusTarget).toBeNull();
+  });
+
+  it("leaves viewFocusTarget untouched when doorClosed blocks the transition", () => {
+    const { nav, getSession, refuse, flush } = setupStateful(["section:insights:health"]);
+    nav.setActiveTab("insights", "health", { focus: "host-load" });
+    expect(refuse).toHaveBeenCalledWith("Insights → Health");
+    expect(flush).not.toHaveBeenCalled();
+    expect(getSession().activeTab).toBe("work");
+    expect(getSession().viewFocusTarget).toBeNull();
+  });
+});

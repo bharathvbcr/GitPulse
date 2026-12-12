@@ -138,3 +138,41 @@ describe("HealthPanel missing-code-map notice", () => {
     expect(source).toContain("onBuilt={() => void scan()}");
   });
 });
+
+describe("HealthPanel sub-section focus targeting", () => {
+  it("watches repoStore.viewFocusTarget, consumes it once mounted, and scrolls, focuses, realigns, and flashes", () => {
+    expect(source).toContain("const viewFocusTarget = $derived($repoStore.viewFocusTarget);");
+    expect(source).toContain("const focusTarget = viewFocusTarget;");
+    expect(source).toContain('focusTarget.tab !== "insights"');
+    expect(source).toContain('focusTarget.section !== "health"');
+    expect(source).toContain("document.getElementById(healthSectionDomId(target))");
+    expect(source).toContain('repoStore.consumeViewFocus("insights", "health")');
+    expect(source).toContain('section.scrollIntoView({ block: "start" })');
+    expect(source).toContain("section.focus({ preventScroll: true })");
+    expect(source).toContain("keepFocusAligned(section)");
+    expect(source).toContain('section.classList.add("gp-focus-flash")');
+    expect(source).toContain("clearFocusFlash();");
+    expect(source).toContain("clearFocusRealign();");
+  });
+
+  it("renders machine-wide TerminalIncidentsSection and host-load in pending, error, and report branches", () => {
+    const pendingBranch = source.slice(
+      source.indexOf("{#if (loading || pending) && !shownReport}"),
+      source.indexOf("{:else if errorMsg && !shownReport}"),
+    );
+    const errorBranch = source.slice(
+      source.indexOf("{:else if errorMsg && !shownReport}"),
+      source.indexOf("{:else if shownReport}"),
+    );
+    const reportBranch = source.slice(
+      source.indexOf("{:else if shownReport}"),
+      source.indexOf("{:else}\n      <EmptyState"),
+    );
+    expect(pendingBranch).toContain("{@render machineHealthSections()}");
+    expect(errorBranch).toContain("{@render machineHealthSections()}");
+    expect(reportBranch).toContain("{@render machineHealthSections()}");
+    const snippet = source.slice(source.indexOf("{#snippet machineHealthSections()}"));
+    expect(snippet).toContain("<TerminalIncidentsSection />");
+    expect(snippet).toContain('<HealthSection id="host-load">');
+  });
+});

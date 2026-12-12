@@ -282,12 +282,15 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
       selectComparison(base, target, null),
     selectCompareFileDiff: (base: string, target: string, filePath: string) =>
       selectComparison(base, target, filePath),
-    setActiveTab: (tab: ViewTab, section?: string) => {
+    setActiveTab: (tab: ViewTab, section?: string, opts?: { focus?: string }) => {
       if (doorClosed(tab, section)) return;
       deps.bumpOpenEpoch();
       const session = deps.activeSession();
       if (!session) return;
       const resolved = section ? resolveSection(tab, section) : null;
+      const focus = opts?.focus?.trim() || null;
+      const focusSection =
+        resolved ?? resolveSection(tab, session.viewSections[tab]) ?? "";
       deps.applyToSession(session.id, session.generation, {
         activeTab: tab,
         ...(resolved
@@ -296,8 +299,18 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
         ...(tab === "history" && resolved === "graph"
           ? { historyList: "commits" as const }
           : {}),
+        viewFocusTarget: focus ? { tab, section: focusSection, target: focus } : null,
       });
       deps.flushPersist();
+    },
+    consumeViewFocus: (tab: ViewTab, section: string): string | null => {
+      const session = deps.activeSession();
+      const pending = session?.viewFocusTarget;
+      if (!session || !pending) return null;
+      const resolved = resolveSection(tab, section) ?? section;
+      if (pending.tab !== tab || pending.section !== resolved) return null;
+      deps.applyToSession(session.id, session.generation, { viewFocusTarget: null });
+      return pending.target;
     },
     setHistoryList: (list: HistoryList) => {
       const session = deps.activeSession();
@@ -313,9 +326,11 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
       const session = deps.activeSession();
       if (!session) return;
       const resolved = resolveSection(tab, section);
-      if (!resolved || session.viewSections[tab] === resolved) return;
+      if (!resolved) return;
+      if (session.viewSections[tab] === resolved && !session.viewFocusTarget) return;
       deps.applyToSession(session.id, session.generation, {
         viewSections: { ...session.viewSections, [tab]: resolved },
+        viewFocusTarget: null,
       });
       deps.flushPersist();
     },
