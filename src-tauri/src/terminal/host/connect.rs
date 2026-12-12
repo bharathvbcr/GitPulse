@@ -99,7 +99,7 @@ pub enum DetectedFirstFrame {
     },
     /// Stream locked to NDJSON; carries the first parsed envelope + payload.
     Ndjson {
-        envelope: Envelope,
+        envelope: Box<Envelope>,
         payload: Vec<u8>,
         motd_lines_skipped: usize,
     },
@@ -241,7 +241,7 @@ pub fn skip_motd_and_read_first(
                 if trimmed.starts_with('{') {
                     if let Ok((envelope, payload)) = parse_ndjson_request_line(trimmed) {
                         return Ok(DetectedFirstFrame::Ndjson {
-                            envelope,
+                            envelope: Box::new(envelope),
                             payload,
                             motd_lines_skipped: skipped_lines,
                         });
@@ -300,7 +300,7 @@ fn read_bounded_line(
 #[derive(Debug, PartialEq, Eq)]
 pub enum ConfinementDecision {
     /// Forward the (possibly role-confined) envelope to the local `waylode-ptyd` daemon.
-    Forward(Envelope),
+    Forward(Box<Envelope>),
     /// Reject locally and reply directly to the stdio peer with an error frame.
     RejectLocally { id: u64, error: String },
 }
@@ -318,28 +318,28 @@ pub enum ConfinementDecision {
 ///     pass through verbatim.
 pub fn confine_request(bridge_role: ClientRole, envelope: Envelope) -> ConfinementDecision {
     if bridge_role == ClientRole::Controller {
-        return ConfinementDecision::Forward(envelope);
+        return ConfinementDecision::Forward(Box::new(envelope));
     }
     let id = envelope.id;
     match envelope.request {
-        Request::Hello { protocol, build } => ConfinementDecision::Forward(Envelope {
+        Request::Hello { protocol, build } => ConfinementDecision::Forward(Box::new(Envelope {
             id,
             request: Request::HelloPeer {
                 protocol,
                 build,
                 role: ClientRole::Observer,
             },
-        }),
+        })),
         Request::HelloPeer {
             protocol, build, ..
-        } => ConfinementDecision::Forward(Envelope {
+        } => ConfinementDecision::Forward(Box::new(Envelope {
             id,
             request: Request::HelloPeer {
                 protocol,
                 build,
                 role: ClientRole::Observer,
             },
-        }),
+        })),
         Request::SetRole {
             role: ClientRole::Controller,
         } => ConfinementDecision::RejectLocally {
@@ -354,7 +354,7 @@ pub fn confine_request(bridge_role: ClientRole, envelope: Envelope) -> Confineme
             id,
             error: "observer bridge is read-only and may not write to a PTY".into(),
         },
-        other => ConfinementDecision::Forward(Envelope { id, request: other }),
+        other => ConfinementDecision::Forward(Box::new(Envelope { id, request: other })),
     }
 }
 
@@ -439,7 +439,7 @@ where
         }
         DetectedFirstFrame::Ndjson {
             envelope, payload, ..
-        } => (WireFormat::Ndjson, envelope, payload),
+        } => (WireFormat::Ndjson, *envelope, payload),
     };
 
     let mut sock_writer = socket.try_clone()?;
@@ -510,7 +510,7 @@ where
             // Handle the first already-decoded frame.
             match confine_request(bridge_role, first_envelope) {
                 ConfinementDecision::Forward(env) => {
-                    proto::write_frame(&mut sock_writer, &env, &first_payload)?;
+                    proto::write_frame(&mut sock_writer, env.as_ref(), &first_payload)?;
                 }
                 ConfinementDecision::RejectLocally { id, error } => {
                     send_local_error(&out_lock, id, error)?;
@@ -525,7 +525,11 @@ where
                                 let env = proto::decode::<Envelope>(&header)?;
                                 match confine_request(bridge_role, env) {
                                     ConfinementDecision::Forward(confined) => {
-                                        proto::write_frame(&mut sock_writer, &confined, &payload)?;
+                                        proto::write_frame(
+                                            &mut sock_writer,
+                                            confined.as_ref(),
+                                            &payload,
+                                        )?;
                                     }
                                     ConfinementDecision::RejectLocally { id, error } => {
                                         send_local_error(&out_lock, id, error)?;
@@ -551,7 +555,7 @@ where
                         let (env, payload) = parse_ndjson_request_line(trimmed)?;
                         match confine_request(bridge_role, env) {
                             ConfinementDecision::Forward(confined) => {
-                                proto::write_frame(&mut sock_writer, &confined, &payload)?;
+                                proto::write_frame(&mut sock_writer, confined.as_ref(), &payload)?;
                             }
                             ConfinementDecision::RejectLocally { id, error } => {
                                 send_local_error(&out_lock, id, error)?;
@@ -597,14 +601,14 @@ mod tests {
         assert_eq!(
             detected,
             DetectedFirstFrame::Ndjson {
-                envelope: Envelope {
+                envelope: Box::new(Envelope {
                     id: 1,
                     request: Request::HelloPeer {
                         protocol: 4,
                         build: "0.2.0".into(),
                         role: ClientRole::Observer,
                     },
-                },
+                }),
                 payload: Vec::new(),
                 motd_lines_skipped: 3,
             }
@@ -660,14 +664,14 @@ mod tests {
         };
         assert_eq!(
             confine_request(ClientRole::Observer, hello),
-            ConfinementDecision::Forward(Envelope {
+            ConfinementDecision::Forward(Box::new(Envelope {
                 id: 1,
                 request: Request::HelloPeer {
                     protocol: PROTOCOL,
                     build: "1.0.0".into(),
                     role: ClientRole::Observer,
                 },
-            })
+            }))
         );
 
         let escalate = Envelope {
@@ -709,7 +713,7 @@ mod tests {
         // Controller role preserves AUTOMATIC_INPUT verbatim.
         assert_eq!(
             confine_request(ClientRole::Controller, write_req.clone()),
-            ConfinementDecision::Forward(write_req)
+            ConfinementDecision::Forward(Box::new(write_req))
         );
     }
 
