@@ -700,12 +700,31 @@ fn redact_serialized_cli_values_at_depth(value: &str, depth: usize) -> String {
     redact_parsed_json(value, parsed, depth)
 }
 
+#[cfg(test)]
 fn json_array_end(value: &str, start: usize) -> Option<usize> {
+    let mut budget = usize::MAX;
+    json_array_end_bounded(value, start, &mut budget).ok()
+}
+
+/// Finds the end of a balanced `[...]` JSON array starting at `start`, tracking
+/// JSON string quotes and escapes. Returns `Ok(end)` if balanced, or
+/// `Err(last_unmatched_open)` if no closing `]` balances `start` before EOF or
+/// `budget` is exhausted. Because every unpopped `[` in `open` was seen outside
+/// a string, starting a fresh scan at any of them would encounter the exact
+/// same suffix and also fail to close, so callers can jump past
+/// `last_unmatched_open` in O(1) while preserving exact equivalence with
+/// byte-by-byte rescanning.
+fn json_array_end_bounded(value: &str, start: usize, budget: &mut usize) -> Result<usize, usize> {
     let bytes = value.as_bytes();
-    let mut depth = 0usize;
+    let mut open: Vec<usize> = Vec::new();
+    let mut first_quote_or_close: Option<usize> = None;
     let mut in_string = false;
     let mut escaped = false;
     for (offset, byte) in bytes[start..].iter().copied().enumerate() {
+        if *budget == 0 {
+            return Err(bytes.len().saturating_sub(1));
+        }
+        *budget -= 1;
         if in_string {
             if escaped {
                 escaped = false;
@@ -717,42 +736,70 @@ fn json_array_end(value: &str, start: usize) -> Option<usize> {
             continue;
         }
         match byte {
-            b'"' => in_string = true,
-            b'[' => depth += 1,
+            b'"' => {
+                if first_quote_or_close.is_none() {
+                    first_quote_or_close = Some(start + offset);
+                }
+                in_string = true;
+            }
+            b'[' => open.push(start + offset),
             b']' => {
-                depth = depth.checked_sub(1)?;
-                if depth == 0 {
-                    return Some(start + offset + 1);
+                if first_quote_or_close.is_none() {
+                    first_quote_or_close = Some(start + offset);
+                }
+                if open.pop().is_none() {
+                    return Err(start);
+                }
+                if open.is_empty() {
+                    return Ok(start + offset + 1);
                 }
             }
             _ => {}
         }
     }
-    None
+    let limit = first_quote_or_close.unwrap_or(usize::MAX);
+    let skip_through = open
+        .iter()
+        .copied()
+        .take_while(|&p| p < limit)
+        .last()
+        .unwrap_or(start);
+    Err(skip_through)
 }
 
 fn redact_embedded_cli_arrays_at_depth(value: &str, depth: usize) -> Cow<'_, str> {
-    // No bracket, no array: the scan below would copy the value unchanged.
-    if !value.contains('[') {
+    // No bracket pair, no array: the scan below would copy the value unchanged.
+    if !value.contains('[') || !value.contains(']') {
         return Cow::Borrowed(value);
     }
     let mut out = String::with_capacity(value.len());
     let mut cursor = 0usize;
+    let mut budget = value.len().saturating_mul(8).max(65_536);
     while let Some(relative_start) = value[cursor..].find('[') {
         let start = cursor + relative_start;
-        let Some(end) = json_array_end(value, start) else {
-            // A malformed earlier bracket must not blind the scanner to a
-            // later complete argv. Copy it and resume at the next byte.
-            out.push_str(&value[cursor..=start]);
-            cursor = start + 1;
-            continue;
-        };
-        out.push_str(&value[cursor..start]);
-        out.push_str(&redact_serialized_cli_values_at_depth(
-            &value[start..end],
-            depth,
-        ));
-        cursor = end;
+        match json_array_end_bounded(value, start, &mut budget) {
+            Ok(end) => {
+                out.push_str(&value[cursor..start]);
+                out.push_str(&redact_serialized_cli_values_at_depth(
+                    &value[start..end],
+                    depth,
+                ));
+                cursor = end;
+            }
+            Err(skip_through) => {
+                // Every unclosed `[` up to `skip_through` is guaranteed not to
+                // close either; copy through it and resume after it.
+                let next = (skip_through + 1).min(value.len());
+                out.push_str(&value[cursor..next]);
+                cursor = next;
+                if budget == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    if cursor == 0 {
+        return Cow::Borrowed(value);
     }
     out.push_str(&value[cursor..]);
     if out == value {
@@ -2873,5 +2920,24 @@ mod deferred_gate_tests {
         assert!(!scrubbed.contains("secret42"), "{scrubbed}");
         assert!(scrubbed.contains("Host: example.com\r\n"), "{scrubbed:?}");
         assert!(scrubbed.contains("gpst_short"), "{scrubbed}");
+    }
+
+    #[test]
+    fn embedded_cli_array_scan_handles_256k_unmatched_brackets_linearly() {
+        let brackets = "[".repeat(256 * 1024);
+        assert_eq!(super::scrub_text(&brackets), brackets);
+
+        let flag = "--token";
+        let secret = "linearsecret99";
+        let mixed = format!(
+            "{}[\"curl\", \"{flag}\", \"{secret}\"]",
+            "[".repeat(64 * 1024)
+        );
+        let scrubbed = super::scrub_text(&mixed);
+        assert!(
+            !scrubbed.contains(secret),
+            "secret leaked after unmatched brackets"
+        );
+        assert!(scrubbed.contains("<redacted>"));
     }
 }

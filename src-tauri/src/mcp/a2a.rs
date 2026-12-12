@@ -3013,7 +3013,7 @@ pub(crate) fn handle_agent_status(a: super::AgentStatusArgs) -> Result<Value, St
     for m in &rows {
         let id = m.msg_id.clone().unwrap_or_else(|| format!("msg-{}", m.seq));
         let notice_id = expiry_notice_msg_id(&id);
-        let notice = notices_in_page
+        let mut notice = notices_in_page
             .iter()
             .find(|n| n.msg_id.as_deref() == Some(notice_id.as_str()))
             .cloned()
@@ -3022,6 +3022,9 @@ pub(crate) fn handle_agent_status(a: super::AgentStatusArgs) -> Result<Value, St
                     .ok()
                     .flatten()
             });
+        if let Some(ref mut n) = notice {
+            n.body = crate::ledger::redact::scrub_text(&n.body);
+        }
         // A broadcast row names no recipient; the receipts name the peers it was delivered to.
         let broadcast_targets: Vec<String> = if m.to_agent.is_none() {
             receipts
@@ -3313,8 +3316,11 @@ fn wait_response(
     timed_out: bool,
     waited_ms: u64,
     effective_timeout_ms: u64,
-    res: DedupedInboxResult,
+    mut res: DedupedInboxResult,
 ) -> Value {
+    for msg in &mut res.messages {
+        msg.body = crate::ledger::redact::scrub_text(&msg.body);
+    }
     json!({
         "ok": true,
         "repo_path": a.repo_path,

@@ -87,8 +87,6 @@ const WRITE_REDACT_PENDING_MAX: usize = 16 * 1024;
 /// Tail bytes kept un-emitted when an overlong line without newlines forces an
 /// incremental flush, so tokens spanning the flush cut remain intact.
 const WRITE_REDACT_OVERLAP: usize = 512;
-/// Safety bound on bytes suppressed inside an unclosed PEM private-key block.
-const WRITE_REDACT_PEM_SUPPRESS_MAX: usize = 256 * 1024;
 /// What a gap marker's text ends with; the count of these in a tail is
 /// [`TranscriptTail::gap_markers`].
 const GAP_TAIL: &[u8] = b" bytes of output were not recorded]";
@@ -148,7 +146,7 @@ enum Op {
     Close(String),
     /// The session never started.
     Discard(String),
-    /// Flush buffered non-PEM tails to disk before a live read or test settle.
+    /// Explicit coalesced flush of buffered non-PEM tails (never queued by live reads).
     Flush,
 }
 
@@ -180,6 +178,7 @@ impl<'a> Batch<'a> {
     fn take(inner: &'a Inner, queue: &mut Queue) -> Self {
         let ops: VecDeque<Op> = std::mem::take(&mut queue.ops);
         queue.cost = 0;
+        queue.flush_pending = false;
         Self {
             inner,
             total: ops.len() as u64,
@@ -246,6 +245,8 @@ struct Queue {
     /// Operations ever queued, and ever finished by the writer.
     queued: u64,
     done: u64,
+    /// Coalesces explicit `Op::Flush` requests so at most one is ever queued.
+    flush_pending: bool,
     shutdown: bool,
 }
 
@@ -269,7 +270,7 @@ struct StreamRedactor {
     utf8_tail: Vec<u8>,
     pending: String,
     in_private_key: bool,
-    pem_suppressed: usize,
+    in_url_password: bool,
 }
 
 impl StreamRedactor {
@@ -283,28 +284,71 @@ impl StreamRedactor {
             self.process_segment(&complete, &mut out);
         }
         if self.pending.len() > WRITE_REDACT_PENDING_MAX {
-            if self.in_private_key {
-                let keep_from = floor_char_boundary(
-                    &self.pending,
-                    self.pending.len().saturating_sub(WRITE_REDACT_OVERLAP),
-                );
-                self.pem_suppressed = self.pem_suppressed.saturating_add(keep_from);
-                self.pending.drain(..keep_from);
-                if self.pem_suppressed >= WRITE_REDACT_PEM_SUPPRESS_MAX {
-                    self.in_private_key = false;
-                    self.pem_suppressed = 0;
-                }
-            } else {
-                let target = self.pending.len().saturating_sub(WRITE_REDACT_OVERLAP);
-                let split = safe_split_point(&self.pending, target);
-                if split > 0 {
-                    let head = self.pending[..split].to_owned();
-                    self.pending.drain(..split);
-                    self.process_segment(&head, &mut out);
-                }
-            }
+            self.drain_overflow(&mut out);
         }
         out
+    }
+
+    fn drain_overflow(&mut self, out: &mut String) {
+        if self.in_private_key {
+            // Keep suppressing until a matching `-----END ... PRIVATE KEY-----`
+            // marker (or final close) while keeping `pending` bounded in O(1)
+            // memory so an unclosed PEM block can never leak private-key bytes.
+            let keep_from = floor_char_boundary(
+                &self.pending,
+                self.pending.len().saturating_sub(WRITE_REDACT_OVERLAP),
+            );
+            self.pending.drain(..keep_from);
+            return;
+        }
+        if self.in_url_password {
+            if let Some(end) = self.pending.find(['@', ' ', '\t', '\r', '\n']) {
+                self.in_url_password = false;
+                self.pending.drain(..end);
+                if self.pending.len() <= WRITE_REDACT_PENDING_MAX {
+                    return;
+                }
+            } else {
+                self.pending.clear();
+                return;
+            }
+        }
+        // If a PEM begin header is already present on this long line, enter
+        // private-key suppression immediately rather than splitting past it.
+        if self.pending.contains("-----") {
+            let lower = self.pending.to_ascii_lowercase();
+            if key_marker(&lower, "-----begin").is_some() {
+                let whole = std::mem::take(&mut self.pending);
+                self.process_segment(&whole, out);
+                return;
+            }
+        }
+        // Scrub the entire pending buffer BEFORE splitting so any complete
+        // credential (e.g. `gpst_`, API key, Bearer token) crossing the split
+        // boundary is already masked before either half is emitted.
+        let scrubbed = crate::ledger::redact::scrub_text(&self.pending);
+        if let Some((url_start, after_colon)) = find_unresolved_url_password(&scrubbed) {
+            if scrubbed.len().saturating_sub(url_start) > WRITE_REDACT_PENDING_MAX / 2 {
+                out.push_str(&scrubbed[..after_colon]);
+                out.push_str("<redacted>");
+                self.in_url_password = true;
+                self.pending.clear();
+                return;
+            }
+            if url_start > 0 {
+                out.push_str(&scrubbed[..url_start]);
+                self.pending = scrubbed[url_start..].to_owned();
+                return;
+            }
+        }
+        let target = scrubbed.len().saturating_sub(WRITE_REDACT_OVERLAP);
+        let split = safe_split_point(&scrubbed, target);
+        if split > 0 {
+            out.push_str(&scrubbed[..split]);
+            self.pending = scrubbed[split..].to_owned();
+        } else {
+            self.pending = scrubbed;
+        }
     }
 
     fn flush(&mut self, final_close: bool) -> String {
@@ -320,9 +364,26 @@ impl StreamRedactor {
         }
         if final_close {
             self.in_private_key = false;
-            self.pem_suppressed = 0;
+            self.in_url_password = false;
         }
         out
+    }
+
+    /// Non-mutating redacted snapshot of buffered incomplete-line bytes for
+    /// live transcript reads. Never flushes or clears `self.pending`, so a
+    /// credential split across a live read boundary retains full context when
+    /// subsequent PTY chunks arrive.
+    fn peek_pending(&self) -> String {
+        if self.pending.is_empty() || self.in_private_key {
+            return String::new();
+        }
+        let mut preview = StreamRedactor {
+            utf8_tail: Vec::new(),
+            pending: self.pending.clone(),
+            in_private_key: self.in_private_key,
+            in_url_password: self.in_url_password,
+        };
+        preview.flush(false)
     }
 
     fn decode_utf8(&mut self, bytes: &[u8]) {
@@ -368,24 +429,26 @@ impl StreamRedactor {
     }
 
     fn process_segment(&mut self, input: &str, out: &mut String) {
-        if !self.in_private_key && !input.contains("-----") {
-            out.push_str(&crate::ledger::redact::scrub_text(input));
+        let mut rest = input;
+        if self.in_url_password {
+            if let Some(end) = rest.find(['@', ' ', '\t', '\r', '\n']) {
+                self.in_url_password = false;
+                rest = &rest[end..];
+            } else {
+                return;
+            }
+        }
+        if !self.in_private_key && !rest.contains("-----") {
+            out.push_str(&crate::ledger::redact::scrub_text(rest));
             return;
         }
-        let mut rest = input;
         while !rest.is_empty() {
             if self.in_private_key {
                 let lower = rest.to_ascii_lowercase();
                 if let Some((_, end_to)) = key_marker(&lower, "-----end") {
                     self.in_private_key = false;
-                    self.pem_suppressed = 0;
                     rest = &rest[end_to..];
                     continue;
-                }
-                self.pem_suppressed = self.pem_suppressed.saturating_add(rest.len());
-                if self.pem_suppressed >= WRITE_REDACT_PEM_SUPPRESS_MAX {
-                    self.in_private_key = false;
-                    self.pem_suppressed = 0;
                 }
                 break;
             }
@@ -396,7 +459,6 @@ impl StreamRedactor {
                 }
                 out.push_str("<private key redacted>");
                 self.in_private_key = true;
-                self.pem_suppressed = 0;
                 rest = &rest[begin_to..];
                 continue;
             }
@@ -404,6 +466,30 @@ impl StreamRedactor {
             break;
         }
     }
+}
+
+/// If the trailing whitespace-delimited token of `s` looks like an incomplete
+/// URL userinfo (`scheme://user:pass...` without a closing `@` or `/`), returns
+/// `(url_start, after_colon)` so the caller never splits inside the password.
+fn find_unresolved_url_password(s: &str) -> Option<(usize, usize)> {
+    let token_start = s.rfind([' ', '\t', '\r', '\n']).map_or(0, |ws| ws + 1);
+    let token = &s[token_start..];
+    let scheme_rel = token.rfind("://")?;
+    let after_scheme = &token[scheme_rel + 3..];
+    if after_scheme.contains('@') || after_scheme.contains('/') {
+        return None;
+    }
+    let colon_rel = after_scheme.find(':')?;
+    if colon_rel == 0 {
+        return None;
+    }
+    let url_start = token_start + scheme_rel.saturating_sub(16);
+    let url_start = s[..token_start + scheme_rel]
+        .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '+' && c != '-' && c != '.')
+        .map_or(0, |i| i + 1)
+        .max(url_start.min(token_start));
+    let after_colon = token_start + scheme_rel + 3 + colon_rel + 1;
+    Some((url_start, after_colon))
 }
 
 fn floor_char_boundary(s: &str, mut index: usize) -> usize {
@@ -558,7 +644,7 @@ impl Transcripts {
 
     /// Waits until everything queued so far is on disk, or `within` passes.
     pub(super) fn flush(&self, within: Duration) -> bool {
-        self.inner.settle(within)
+        self.inner.flush_and_settle(within)
     }
 
     /// The newest `max_bytes` of `session`'s output. With `run_id`, only that
@@ -711,13 +797,32 @@ impl Inner {
         self.work.notify_one();
     }
 
+    fn flush_and_settle(&self, within: Duration) -> bool {
+        let deadline = std::time::Instant::now() + within;
+        let mut queue = lock(&self.queue);
+        if !queue.shutdown && !queue.flush_pending {
+            queue.flush_pending = true;
+            queue.push(Op::Flush, OP_COST);
+            self.work.notify_one();
+        }
+        let target = queue.queued;
+        while queue.done < target {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            queue = self
+                .settled
+                .wait_timeout(queue, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        true
+    }
+
     fn settle(&self, within: Duration) -> bool {
         let deadline = std::time::Instant::now() + within;
         let mut queue = lock(&self.queue);
-        if !queue.shutdown {
-            queue.push(Op::Flush, 0);
-            self.work.notify_one();
-        }
         let target = queue.queued;
         while queue.done < target {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
@@ -1557,7 +1662,7 @@ impl Inner {
         } else {
             max
         };
-        let raw = match self.read_tail(session, want) {
+        let mut raw = match self.read_tail(session, want) {
             Ok(Some(raw)) => raw,
             Ok(None) => {
                 return match failure {
@@ -1569,6 +1674,27 @@ impl Inner {
             }
             Err(reason) => return TranscriptRead::Unreadable { reason },
         };
+        if live {
+            let pending_bytes = self
+                .files
+                .try_lock()
+                .ok()
+                .and_then(|files| {
+                    files
+                        .get(session)
+                        .map(|log| log.redactor.peek_pending().into_bytes())
+                })
+                .unwrap_or_default();
+            if !pending_bytes.is_empty() {
+                raw.bytes.extend_from_slice(&pending_bytes);
+                raw.retained = raw.retained.saturating_add(pending_bytes.len() as u64);
+                if raw.bytes.len() > want {
+                    let drop_len = raw.bytes.len() - want;
+                    raw.bytes.drain(..drop_len);
+                    raw.clipped = true;
+                }
+            }
+        }
         // A new session under the id may have taken it between the check above
         // and the read: the bytes are the run's only if the record still says so.
         if let Some(want) = expected.map(clip_run_id) {

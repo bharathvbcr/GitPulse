@@ -1404,6 +1404,7 @@ impl Mailbox {
         let normalized = normalize_crlf(text);
         validate_message(&normalized)?;
         let redacted = crate::ledger::redact::scrub_text(&normalized);
+        validate_message(&redacted)?;
         if !valid_request_id(request_id) {
             return Err(MailboxError::Invalid(
                 "A request id is 1 to 64 letters, digits, - or _.".into(),
@@ -1429,8 +1430,10 @@ impl Mailbox {
                         self.remove_provenance(&key, id);
                         continue;
                     }
-                    let same_text =
-                        read_message(&dir.join(name)).is_ok_and(|held| held == redacted.as_str());
+                    let same_text = read_message(&dir.join(name)).is_ok_and(|held| {
+                        held == redacted.as_str()
+                            || crate::ledger::redact::scrub_text(&held) == redacted.as_str()
+                    });
                     let same_prov = self
                         .read_provenance(&key, request_id)
                         .is_ok_and(|held| held == provenance);

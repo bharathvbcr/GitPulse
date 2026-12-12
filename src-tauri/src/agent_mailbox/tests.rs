@@ -2253,3 +2253,57 @@ fn deposit_with_provenance_persists_only_redacted_text_and_keeps_idempotency() {
     );
     assert!(persisted.contains("deploy with"), "{persisted}");
 }
+
+#[test]
+fn deposit_rejects_when_redaction_expands_past_max_message_bytes() {
+    let (_dir, mailbox) = mailbox();
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let flag = "--token";
+    let body = format!("{}ok", format!("{flag} x\n").repeat(819));
+    assert_eq!(body.len(), MAX_MESSAGE_BYTES);
+    let err = mailbox
+        .deposit_with_provenance(
+            SESSION,
+            "req-expand-1",
+            &body,
+            EnvelopeProvenance::HumanConfirmed,
+            now,
+        )
+        .expect_err("redacted expansion past MAX_MESSAGE_BYTES must be rejected");
+    assert!(matches!(err, MailboxError::Invalid(_)), "{err:?}");
+}
+
+#[test]
+fn deposit_retry_matches_legacy_unredacted_message() {
+    let (_dir, mailbox) = mailbox();
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let raw = "Authorization: Bearer legacyretry99";
+    // Seed a legacy unredacted pending file as an older version would have written.
+    let first = mailbox
+        .deposit_with_provenance(
+            SESSION,
+            "req-legacy-1",
+            "placeholder",
+            EnvelopeProvenance::HumanConfirmed,
+            now,
+        )
+        .unwrap();
+    let session_dir = mailbox.root.join(SESSION);
+    let pending_name = names(&mailbox, SESSION)
+        .into_iter()
+        .find(|n| n.starts_with("p-") && n.ends_with("-req-legacy-1.msg"))
+        .unwrap();
+    std::fs::write(session_dir.join(pending_name), raw).unwrap();
+
+    let retry = mailbox
+        .deposit_with_provenance(
+            SESSION,
+            "req-legacy-1",
+            raw,
+            EnvelopeProvenance::HumanConfirmed,
+            now,
+        )
+        .unwrap();
+    assert!(retry.duplicate);
+    assert_eq!(retry.created_at_ms, first.created_at_ms);
+}

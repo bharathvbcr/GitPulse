@@ -1356,6 +1356,8 @@ mod tests {
         )
         .unwrap();
 
+        let cli_flag = "--token";
+        let cli_secret = "cmdsecret55";
         let legacy_handoffs = json!({
             "version": 1,
             "handoffs": [{
@@ -1368,7 +1370,7 @@ mod tests {
                 "files": [],
                 "symbols": [],
                 "acceptance": ["Authorization: Bearer ressecret55"],
-                "verification_commands": ["cargo test --token cmdsecret55"],
+                "verification_commands": [format!("cargo test {cli_flag} {cli_secret}")],
                 "steps": ["https://u:pass55@example.com/repo"],
                 "notes": format!("notes {pat}"),
                 "result_summary": format!("result {gpst}"),
@@ -1384,13 +1386,13 @@ mod tests {
         )
         .unwrap();
 
-        let threads_uri = format!("waylode://threads{repo}");
+        let threads_uri = uri::repo_uri("threads", &repo);
         let threads_out = read(&threads_uri).unwrap();
         let threads_text = serde_json::to_string(&threads_out).unwrap();
         assert!(!threads_text.contains(&pat), "{threads_text}");
         assert!(!threads_text.contains(&gpst), "{threads_text}");
 
-        let handoffs_uri = format!("waylode://handoffs{repo}");
+        let handoffs_uri = uri::repo_uri("handoffs", &repo);
         let handoffs_out = read(&handoffs_uri).unwrap();
         let handoffs_text = serde_json::to_string(&handoffs_out).unwrap();
         for leaked in [

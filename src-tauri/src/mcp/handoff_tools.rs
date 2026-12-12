@@ -346,8 +346,11 @@ fn list_handoffs(a: &AgentHandoffArgs) -> Result<Value, String> {
         .map(HandoffStatus::parse)
         .transpose()
         .map_err(CommandError::into_message)?;
-    let handoffs = agent_bus::list_work_handoffs(&a.repo_path, a.peer.as_deref(), status)
+    let mut handoffs = agent_bus::list_work_handoffs(&a.repo_path, a.peer.as_deref(), status)
         .map_err(CommandError::into_message)?;
+    for h in &mut handoffs {
+        agent_bus::redact_work_handoff(h);
+    }
     Ok(json!({
         "ok": true,
         "repo_path": a.repo_path,
@@ -379,7 +382,7 @@ fn move_handoff(a: &AgentHandoffArgs, action: &str) -> Result<Value, String> {
         "decline" => HandoffStatus::Declined,
         _ => HandoffStatus::InProgress,
     };
-    let (record, message) = agent_bus::transition_work_handoff(
+    let (mut record, mut message) = agent_bus::transition_work_handoff(
         &a.repo_path,
         MessageOrigin::Agent,
         &actor,
@@ -389,6 +392,8 @@ fn move_handoff(a: &AgentHandoffArgs, action: &str) -> Result<Value, String> {
         a.head_commit.as_deref(),
     )
     .map_err(CommandError::into_message)?;
+    agent_bus::redact_work_handoff(&mut record);
+    message.body = crate::ledger::redact::scrub_text(&message.body);
     a2a::deliver_bus_message_to_peer_if_live(&a.repo_path, &message);
     let claim_transfer = if next == HandoffStatus::Accepted
         && (!record.files.is_empty() || !record.symbols.is_empty())
@@ -508,14 +513,18 @@ pub(crate) fn report_result(p: ResultParams) -> Result<Value, String> {
     a2a::require_caller_is(&p.repo_path, &p.from_peer)?;
     handoff::validate_handoff_id(&p.handoff_id)?;
     let status = p.status;
-    let envelope = ResultEnvelope {
+    let mut envelope = ResultEnvelope {
         v: handoff::ENVELOPE_VERSION,
         handoff_id: p.handoff_id.clone(),
         status,
         head_oid: p.head_oid.clone(),
         branch: p.branch.clone(),
-        summary: p.summary.clone(),
-        evidence: p.evidence.clone(),
+        summary: crate::ledger::redact::scrub_text(&p.summary),
+        evidence: p
+            .evidence
+            .iter()
+            .map(|e| crate::ledger::redact::scrub_text(e))
+            .collect(),
     };
     envelope.to_body()?;
 
@@ -616,7 +625,8 @@ pub(crate) fn report_result(p: ResultParams) -> Result<Value, String> {
     out["verified"] = json!(verified);
     out["reasons"] = json!(reasons);
     match recorded {
-        Ok(Some(done)) => {
+        Ok(Some(mut done)) => {
+            agent_bus::redact_work_handoff(&mut done.handoff);
             out["handoff"] = serde_json::to_value(&done.handoff).map_err(|e| e.to_string())?;
             out["record_note"] = json!(done.note);
         }
@@ -632,6 +642,7 @@ pub(crate) fn report_result(p: ResultParams) -> Result<Value, String> {
             ));
         }
     }
+    envelope.summary = crate::ledger::redact::scrub_text(&envelope.summary);
     out["envelope"] = serde_json::to_value(&envelope).map_err(|e| e.to_string())?;
     Ok(out)
 }

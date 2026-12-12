@@ -6889,6 +6889,9 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     t.messages.clear();
                 }
             }
+            for t in &mut threads {
+                crate::engine::agent_bus::redact_inbox_thread(t);
+            }
             Ok(json!({
                 "ok": true,
                 "repo_path": a.repo_path,
@@ -8285,11 +8288,23 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
                                 entry["omitted_reason"] = json!("env_file");
                             } else {
                                 const BLOB_PREVIEW_CAP: usize = 32 * 1024;
-                                let truncated = f.bytes.len() > BLOB_PREVIEW_CAP;
-                                let slice = &f.bytes[..f.bytes.len().min(BLOB_PREVIEW_CAP)];
-                                let preview = String::from_utf8_lossy(slice);
-                                entry["content"] =
-                                    json!(crate::ledger::redact::scrub_text(&preview));
+                                // Scrub the complete blob before capping so a credential
+                                // straddling `BLOB_PREVIEW_CAP` (such as a URL password
+                                // before `@host`) retains full matcher context.
+                                let full_text = String::from_utf8_lossy(&f.bytes);
+                                let scrubbed = crate::ledger::redact::scrub_text(&full_text);
+                                let truncated = f.bytes.len() > BLOB_PREVIEW_CAP
+                                    || scrubbed.len() > BLOB_PREVIEW_CAP;
+                                let preview = if scrubbed.len() > BLOB_PREVIEW_CAP {
+                                    let mut cap = BLOB_PREVIEW_CAP;
+                                    while cap > 0 && !scrubbed.is_char_boundary(cap) {
+                                        cap -= 1;
+                                    }
+                                    &scrubbed[..cap]
+                                } else {
+                                    scrubbed.as_str()
+                                };
+                                entry["content"] = json!(preview);
                                 entry["truncated"] = json!(truncated);
                             }
                         }
@@ -18424,6 +18439,9 @@ mod deferral_retry_tests {
     fn land_proposals_read_with_include_blobs_omits_env_and_redacts_secrets() {
         let dir = crate::test_support::git_repo();
         let repo_path = dir.path().to_string_lossy().into_owned();
+        std::fs::write(dir.path().join("README.md"), "init\n").unwrap();
+        crate::engine::git_cli::git_text(dir.path(), &["add", "README.md"]).unwrap();
+        crate::engine::git_cli::git_text(dir.path(), &["commit", "-m", "init"]).unwrap();
 
         let head = crate::engine::git_cli::git_text(dir.path(), &["rev-parse", "HEAD"])
             .unwrap()
@@ -18431,6 +18449,11 @@ mod deferral_retry_tests {
             .to_string();
         let pat = format!("ghp_{}", "0123456789abcdefghijklmnopqrstuvwxyz");
         let gpst = format!("gpst_{}", "0123456789abcdef0123456789abcdef");
+        let boundary_secret = "boundarypass8899";
+        let boundary_blob = format!(
+            "{}postgres://user:{boundary_secret}@localhost/db\n",
+            "\n".repeat(32_746)
+        );
 
         let summary = crate::engine::land_proposals::create_proposal(
             dir.path(),
@@ -18459,6 +18482,11 @@ mod deferral_retry_tests {
                         )
                         .into_bytes(),
                     },
+                    crate::engine::land_proposals::ProposedFileInput {
+                        path: "src/boundary.txt".into(),
+                        mode: "100644".into(),
+                        bytes: boundary_blob.into_bytes(),
+                    },
                 ],
                 expected_old_oid: None,
             },
@@ -18477,7 +18505,7 @@ mod deferral_retry_tests {
         .expect("read proposal");
 
         let files = read["proposal"]["files"].as_array().unwrap();
-        assert_eq!(files.len(), 3);
+        assert_eq!(files.len(), 4);
         let by_path = |p: &str| {
             files
                 .iter()
@@ -18501,6 +18529,14 @@ mod deferral_retry_tests {
         assert!(!content.contains(&gpst), "{content}");
         assert!(!content.contains("propsecret77"), "{content}");
         assert!(content.contains("const AUTH"), "{content}");
+
+        let boundary = by_path("src/boundary.txt");
+        let boundary_content = boundary["content"].as_str().unwrap();
+        assert!(
+            !boundary_content.contains(boundary_secret),
+            "URL password straddling 32 KiB preview cap leaked"
+        );
+        assert_eq!(boundary["truncated"], true, "{boundary}");
     }
 }
 

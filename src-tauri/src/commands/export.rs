@@ -150,11 +150,13 @@ pub(crate) fn write_export(path: &Path, data: &[u8]) -> Result<(), String> {
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
-            .truncate(true)
+            .truncate(false)
             .mode(0o600)
             .open(path)
             .map_err(|error| write_failure(path, &error))?;
         file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|error| write_failure(path, &error))?;
+        file.set_len(0)
             .map_err(|error| write_failure(path, &error))?;
         file.write_all(data)
             .map_err(|error| write_failure(path, &error))

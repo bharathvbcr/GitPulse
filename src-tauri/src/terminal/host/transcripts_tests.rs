@@ -1280,3 +1280,76 @@ fn a_run_id_too_long_to_keep_is_clipped_the_same_way_everywhere() {
     let (_, tail) = tail(store.read("term-1-1", 100, false, Some(&long)));
     assert_eq!(tail.run_id.as_deref(), Some(clip_run_id(&long)));
 }
+
+#[test]
+fn live_read_does_not_leak_split_credential_across_chunks() {
+    let dir = private_tempdir();
+    let store = store(&dir, Limits::default());
+    let tap = store.arm("term-split-live", None).unwrap();
+    tap.chunk(b"Authorization: Bearer sec");
+    // A live read mid-credential must not flush/break pending context on disk.
+    let _ = store.read("term-split-live", 4096, true, None);
+    tap.chunk(b"ret999999\r\n");
+    drop(tap);
+    assert!(store.flush(Duration::from_secs(5)));
+    let _ = store.read("term-split-live", 4096, true, None);
+    let on_disk = std::fs::read_to_string(files(&dir).join("term-split-live.log")).unwrap();
+    assert!(
+        !on_disk.contains("secret999999"),
+        "split credential leaked to disk across live read: {on_disk:?}"
+    );
+    assert!(on_disk.contains("<redacted>"), "{on_disk:?}");
+}
+
+#[test]
+fn unclosed_pem_private_key_stays_suppressed_past_256k() {
+    let mut redactor = StreamRedactor::default();
+    let mut out = String::new();
+    let begin = format!("-----{} PRIVATE KEY-----\n", "BEGIN");
+    out.push_str(&redactor.push(begin.as_bytes()));
+    let chunk = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC\n".repeat(64);
+    for _ in 0..100 {
+        out.push_str(&redactor.push(chunk.as_bytes()));
+    }
+    let trailing = "SUPERSECRET_TRAILING_PEM_LINE_987654321\n";
+    out.push_str(&redactor.push(trailing.as_bytes()));
+    out.push_str(&redactor.flush(true));
+    assert!(out.contains("<private key redacted>"), "{out:?}");
+    assert!(
+        !out.contains("SUPERSECRET_TRAILING_PEM_LINE_987654321"),
+        "unclosed PEM body leaked past 256 KiB cap"
+    );
+}
+
+#[test]
+fn overlong_no_whitespace_line_redacts_crossing_gpst_and_url_password() {
+    let mut redactor = StreamRedactor::default();
+    let gpst = format!(
+        "gpst_{}",
+        "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+    );
+    let line = format!("{}{}{}\n", "x".repeat(15_880), gpst, "y".repeat(460));
+    let mut out = redactor.push(line.as_bytes());
+    out.push_str(&redactor.flush(true));
+    assert!(
+        !out.contains(&gpst),
+        "gpst_ token leaked across overflow split"
+    );
+    assert!(
+        !out.contains("a1b2c3d4e5f60718"),
+        "gpst_ hex suffix leaked across overflow split"
+    );
+
+    let mut url_redactor = StreamRedactor::default();
+    let long_pass = "P".repeat(20_000);
+    let url_chunk1 = format!("https://alice:{long_pass}");
+    let mut url_out = url_redactor.push(url_chunk1.as_bytes());
+    url_out.push_str(&url_redactor.push(b"@example.com/repo\n"));
+    url_out.push_str(&url_redactor.flush(true));
+    assert!(
+        !url_out.contains("PPPPPPPP"),
+        "long URL password leaked across overflow split: len={}",
+        url_out.len()
+    );
+    assert!(url_out.contains("https://alice:<redacted>@example.com/repo"));
+}

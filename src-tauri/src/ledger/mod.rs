@@ -806,10 +806,10 @@ fn redact_detail(
         )
     });
     if splices.is_empty() && !names_a_key {
-        return detail.map(redact::text);
+        return detail.map(redact::scrub_text);
     }
     if !splices.is_empty() && splices.iter().all(Splice::is_well_formed) && !names_a_key {
-        let redacted = detail.map_or_else(|| "{}".to_string(), redact::text);
+        let redacted = detail.map_or_else(|| "{}".to_string(), redact::scrub_text);
         let trimmed = redacted.trim();
         if let Some(body) = trimmed
             .strip_prefix('{')
@@ -850,7 +850,7 @@ fn redact_detail(
                 let original = other.unwrap_or_else(|_| serde_json::Value::String(text.into()));
                 serde_json::Map::from_iter([("detail".to_string(), original)])
             }
-            _ => return detail.map(redact::text),
+            _ => return detail.map(redact::scrub_text),
         },
     };
     // The marker key is the server's: a spelling of it by the caller is
@@ -859,7 +859,9 @@ fn redact_detail(
     for splice in &splices {
         splice.insert_into(&mut map);
     }
-    Some(redact::text(&serde_json::Value::Object(map).to_string()))
+    Some(redact::scrub_text(
+        &serde_json::Value::Object(map).to_string(),
+    ))
 }
 
 /// How a reserved key appears as the start of a JSON key in text, quote first.
@@ -2237,9 +2239,9 @@ fn prepare(draft: &Draft) -> Result<Prepared, LedgerError> {
         task_id: draft.task_id.as_deref().map(redact::text),
         action: redact::text(&draft.action),
         object,
-        argv: draft.argv_json.as_deref().map(redact::text),
+        argv: draft.argv_json.as_deref().map(redact::scrub_text),
         outcome: outcome.as_str(),
-        verdict: draft.verdict_json.as_deref().map(redact::text),
+        verdict: draft.verdict_json.as_deref().map(redact::scrub_text),
         before_ref: draft.before_ref.as_deref().map(redact::text),
         after_ref: draft.after_ref.as_deref().map(redact::text),
         duration_ms: draft.duration_ms,
@@ -2267,7 +2269,7 @@ fn store_object_and_detail(
     detail: Option<&str>,
     stamp: Option<&EventStamp>,
 ) -> (Option<String>, Option<String>) {
-    let (object, cap) = match object.map(redact::text) {
+    let (object, cap) = match object.map(redact::scrub_text) {
         Some(redacted) => {
             let (object, cap) = cap_object(redacted);
             (Some(object), cap)

@@ -3038,6 +3038,7 @@ fn append_bus_message_in_lock(
 ) -> Result<AgentBusMessage, CommandError> {
     let messages_path = lanes_dir.join(MESSAGES_FILE);
     let mut state = load_messages_for_write(lanes_dir, &messages_path)?;
+    let scrubbed_body = crate::ledger::redact::scrub_text(&prepared.trimmed_body);
 
     if let Some(ref want_id) = prepared.caller_msg_id {
         if let Some(existing) = state
@@ -3049,7 +3050,9 @@ fn append_bus_message_in_lock(
             // matches. A reused id aimed at another recipient, kind or thread would otherwise
             // be reported as the first message while the caller believes it went elsewhere.
             let mut differs: Vec<&str> = Vec::new();
-            if existing.body != prepared.trimmed_body {
+            if existing.body != scrubbed_body
+                && crate::ledger::redact::scrub_text(&existing.body) != scrubbed_body
+            {
                 differs.push("body");
             }
             if existing.from_agent != prepared.from {
@@ -3065,7 +3068,9 @@ fn append_bus_message_in_lock(
                 differs.push("thread_key");
             }
             if differs.is_empty() {
-                return Ok(existing.clone());
+                let mut matched = existing.clone();
+                matched.body = crate::ledger::redact::scrub_text(&matched.body);
+                return Ok(matched);
             }
             return Err(CommandError::from(format!(
                 "msg_id '{want_id}' already exists with a different payload (mismatched: {})",
@@ -3158,7 +3163,7 @@ fn append_bus_message_in_lock(
         from_agent: prepared.from,
         to_agent: prepared.to,
         kind: prepared.msg_kind,
-        body: crate::ledger::redact::scrub_text(&prepared.trimmed_body),
+        body: scrubbed_body,
         branch: prepared.msg_branch,
         created_at_ms,
         thread_key: prepared.t_key,
@@ -3167,6 +3172,9 @@ fn append_bus_message_in_lock(
         hop: Some(stored_hop),
         max_hops: Some(ceiling),
     };
+    for existing in &mut state.messages {
+        existing.body = crate::ledger::redact::scrub_text(&existing.body);
+    }
     state.messages.push(msg.clone());
     let bytes = compact_messages_for_write(&mut state, &messages_path, Some(seq))?;
     write_durable_atomic_0600(&messages_path, &bytes).map_err(|e| {
@@ -3872,6 +3880,9 @@ pub fn ack_messages(
             return Ok(0);
         }
         let rows_before = state.messages.len();
+        for existing in &mut state.messages {
+            existing.body = crate::ledger::redact::scrub_text(&existing.body);
+        }
         let bytes = compact_messages_for_write(&mut state, &messages_path, None)?;
         // A file over the byte cap is unreadable even when it re-serializes under it (padding,
         // fields serde drops), so it is rewritten whatever else changed.
@@ -6287,6 +6298,9 @@ pub fn create_work_handoff(
         )?;
         let msg = append_bus_message_in_lock(&lanes_dir, prepared)?;
         handoff.seq = msg.seq;
+        for existing in &mut state.handoffs {
+            redact_work_handoff(existing);
+        }
         state.handoffs.push(handoff.clone());
         let bytes = serde_json::to_vec_pretty(&state)
             .map_err(|e| CommandError::from(format!("cannot serialize handoffs: {e}")))?;
@@ -6437,7 +6451,11 @@ pub fn transition_work_handoff(
         )?;
         let msg = append_bus_message_in_lock(&lanes_dir, prepared)?;
         updated.seq = msg.seq;
+        redact_work_handoff(&mut updated);
         state.handoffs[idx] = updated.clone();
+        for existing in &mut state.handoffs {
+            redact_work_handoff(existing);
+        }
 
         let bytes = serde_json::to_vec_pretty(&state)
             .map_err(|e| CommandError::from(format!("cannot serialize handoffs: {e}")))?;
@@ -6555,7 +6573,8 @@ pub fn record_handoff_result(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| sanitize_token("result_summary", s, 4096))
-        .transpose()?;
+        .transpose()?
+        .map(|s| crate::ledger::redact::scrub_text(&s));
     let clean_head = head_commit
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -6596,12 +6615,18 @@ pub fn record_handoff_result(
         }
         if updated != state.handoffs[idx] {
             updated.updated_at_ms = now;
+            redact_work_handoff(&mut updated);
             state.handoffs[idx] = updated.clone();
+            for existing in &mut state.handoffs {
+                redact_work_handoff(existing);
+            }
             let bytes = serde_json::to_vec_pretty(&state)
                 .map_err(|e| CommandError::from(format!("cannot serialize handoffs: {e}")))?;
             write_durable_atomic_0600(&handoffs_path, &bytes).map_err(|e| {
                 CommandError::from(format!("cannot write {}: {e}", handoffs_path.display()))
             })?;
+        } else {
+            redact_work_handoff(&mut updated);
         }
         Ok(Some(RecordedResult {
             handoff: updated,
@@ -12621,7 +12646,10 @@ mod tests {
                 files: vec!["src/auth.rs".into()],
                 symbols: vec![],
                 acceptance: vec![format!("Verify Authorization: Bearer accsecret77")],
-                verification_commands: vec!["cargo test --token supersecretflag".into()],
+                verification_commands: vec![format!(
+                    "cargo test {} {}",
+                    "--token", "supersecretflag"
+                )],
                 steps: vec!["Use https://user:urlpass99@example.com/repo".into()],
                 notes: Some(format!("note with {pat}")),
                 base_oid: None,
@@ -12651,5 +12679,61 @@ mod tests {
                 "{leaked} leaked into handoffs.json: {handoffs_disk}"
             );
         }
+
+        // Retrying a message with the same explicit msg_id and secret-bearing body succeeds idempotently.
+        let retry_body = format!("Authorization: Bearer retrysecret99 {pat}");
+        let first_send = post_peer_message(
+            repo,
+            MessageOrigin::Person,
+            "claude:lead",
+            Some("agy:worker"),
+            Some("thr-retry"),
+            "note",
+            &retry_body,
+            None,
+            Some("retry-id-1"),
+            0,
+            DEFAULT_MAX_HOPS,
+        )
+        .unwrap();
+        let second_send = post_peer_message(
+            repo,
+            MessageOrigin::Person,
+            "claude:lead",
+            Some("agy:worker"),
+            Some("thr-retry"),
+            "note",
+            &retry_body,
+            None,
+            Some("retry-id-1"),
+            0,
+            DEFAULT_MAX_HOPS,
+        )
+        .unwrap();
+        assert_eq!(first_send.seq, second_send.seq);
+        assert!(!second_send.body.contains("retrysecret99"));
+
+        // record_handoff_result scrubs result_summary on disk and in the returned record.
+        let recorded = record_handoff_result(
+            repo,
+            "ho-redact-1",
+            HandoffStatus::Completed,
+            Some("Done with Authorization: Bearer resultsecret88"),
+            None,
+            ResultCheck {
+                verified: true,
+                commits_ahead: Some(1),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!recorded
+            .handoff
+            .result_summary
+            .as_deref()
+            .unwrap_or("")
+            .contains("resultsecret88"));
+        let handoffs_after = std::fs::read_to_string(lanes_dir.join(HANDOFFS_FILE)).unwrap();
+        assert!(!handoffs_after.contains("resultsecret88"));
     }
 }
