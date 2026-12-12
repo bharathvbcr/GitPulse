@@ -1414,6 +1414,10 @@
     });
   });
 
+  let pendingLocatedIdx: number | null = null;
+  let pendingLocatedRowHeight: number | null = null;
+  let lastLocatedScrollTop: number | null = null;
+
   $effect(() => {
     const target = locatePath;
     if (!target) return;
@@ -1421,11 +1425,52 @@
     untrack(() => {
       if (idx < 0) {
         locatePath = null;
+        pendingLocatedIdx = null;
+        pendingLocatedRowHeight = null;
+        lastLocatedScrollTop = null;
         return;
       }
       locatePath = null;
       selectedIndex = idx;
       ensureVisible(idx);
+      pendingLocatedIdx = idx;
+      pendingLocatedRowHeight = ROW_HEIGHT;
+      lastLocatedScrollTop = scrollTop;
+    });
+  });
+
+  $effect(() => {
+    const currentScroll = scrollTop;
+    if (lastLocatedScrollTop !== null && Math.abs(currentScroll - lastLocatedScrollTop) > 1) {
+      pendingLocatedIdx = null;
+      pendingLocatedRowHeight = null;
+      lastLocatedScrollTop = null;
+    }
+  });
+
+  $effect(() => {
+    const currentRowHeight = ROW_HEIGHT;
+    if (
+      pendingLocatedIdx === null ||
+      pendingLocatedRowHeight === null ||
+      currentRowHeight === pendingLocatedRowHeight
+    ) {
+      return;
+    }
+    const idx = pendingLocatedIdx;
+    untrack(() => {
+      pendingLocatedIdx = null;
+      pendingLocatedRowHeight = null;
+      if (lastLocatedScrollTop !== null && Math.abs(scrollTop - lastLocatedScrollTop) > 1) {
+        lastLocatedScrollTop = null;
+        return;
+      }
+      if (idx >= 0 && idx < rows.length) {
+        ensureVisible(idx);
+        lastLocatedScrollTop = scrollTop;
+      } else {
+        lastLocatedScrollTop = null;
+      }
     });
   });
 

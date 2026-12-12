@@ -4,7 +4,7 @@
   import { shortcutTextLabel } from "../../ui/platformCopy";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { CODE_ZOOM_MAX, CODE_ZOOM_MIN, scaledRowHeight } from "../../ui/density";
-  import { ROW_HEIGHT_TOKENS } from "../../dom/tokenHeight";
+  import { observeTokenHeight, ROW_HEIGHT_TOKENS } from "../../dom/tokenHeight";
   import { invoke } from "../../ipc/invoke";
   import {
     detectLanguageFromPath,
@@ -148,6 +148,30 @@
   let selectedLineEnd = $state<number | null>(null);
   let selectedColumn = $state<number>(1);
   let codeViewerRoot: HTMLDivElement | undefined = $state();
+
+  // In edit mode VirtualList is unmounted, so keep rowPx tracking
+  // `--gp-row-h-code-effective` (and zoomPercent) independently for editor
+  // navigation geometry in `focusEditorAt`.
+  $effect(() => {
+    if (!isEditing) return;
+    const target = codeViewerRoot;
+    const fallback = fallbackRowPx;
+    void clampedZoomFactor;
+    if (!target) {
+      rowPx = fallback;
+      return;
+    }
+    const handle = observeTokenHeight(
+      "--gp-row-h-code-effective",
+      fallback,
+      ROW_HEIGHT_TOKENS.code.bounds,
+      (px) => {
+        rowPx = px;
+      },
+      { target },
+    );
+    return () => handle.disconnect();
+  });
 
   // DevMap inline intelligence: symbol outline rail, caller/callee counts, and Go-to-Definition.
   let outlineOpen = $state(false);
@@ -881,6 +905,26 @@
    * collection — which is what keeps this effect from re-firing every time the
    * draft changes a keystroke at a time.
    */
+  let pendingRevealLineIdx: number | null = null;
+  let pendingRevealPath: string | null = null;
+  let pendingRevealRowPx: number | null = null;
+  let lastRevealScrollTop: number | null = null;
+
+  function clearPendingReveal() {
+    pendingRevealLineIdx = null;
+    pendingRevealPath = null;
+    pendingRevealRowPx = null;
+    lastRevealScrollTop = null;
+  }
+
+  function revealLineWithFallbackTracking(lineIdx: number, path: string) {
+    scrollToLine(lineIdx);
+    pendingRevealLineIdx = lineIdx;
+    pendingRevealPath = path;
+    pendingRevealRowPx = rowPx;
+    lastRevealScrollTop = scrollTop;
+  }
+
   $effect(() => {
     const path = filePath;
     const lineCount = rawLines.length;
@@ -900,9 +944,10 @@
       selectedLineEnd = null;
       selectedColumn = col;
       if (isEditing && editorTextareaEl) {
+        clearPendingReveal();
         focusEditorAt(line, col, 0, false);
       } else {
-        scrollToLine(line - 1);
+        revealLineWithFallbackTracking(line - 1, path);
       }
     });
   });
@@ -910,6 +955,7 @@
   let appliedRevealSeq = 0;
   $effect(() => {
     const target = revealTarget;
+    const path = filePath;
     const lineCount = rawLines.length;
     if (!target || lineCount === 0 || target.seq === appliedRevealSeq) return;
     appliedRevealSeq = target.seq;
@@ -921,9 +967,45 @@
       selectedLineEnd = null;
       selectedColumn = col;
       if (isEditing && editorTextareaEl) {
+        clearPendingReveal();
         focusEditorAt(line, col, 0, false);
       } else {
-        scrollToLine(line - 1);
+        revealLineWithFallbackTracking(line - 1, path);
+      }
+    });
+  });
+
+  $effect(() => {
+    const currentScroll = scrollTop;
+    if (lastRevealScrollTop !== null && Math.abs(currentScroll - lastRevealScrollTop) > 1) {
+      clearPendingReveal();
+    }
+  });
+
+  $effect(() => {
+    const currentRowPx = rowPx;
+    const currentPath = filePath;
+    if (pendingRevealPath !== null && pendingRevealPath !== currentPath) {
+      clearPendingReveal();
+      return;
+    }
+    if (
+      pendingRevealLineIdx === null ||
+      pendingRevealRowPx === null ||
+      currentRowPx === pendingRevealRowPx ||
+      isEditing
+    ) {
+      return;
+    }
+    const lineIdx = pendingRevealLineIdx;
+    untrack(() => {
+      if (lastRevealScrollTop !== null && Math.abs(scrollTop - lastRevealScrollTop) > 1) {
+        clearPendingReveal();
+        return;
+      }
+      clearPendingReveal();
+      if (lineIdx >= 0 && lineIdx < rawLines.length) {
+        scrollToLine(lineIdx);
       }
     });
   });

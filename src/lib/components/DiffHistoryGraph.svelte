@@ -246,21 +246,44 @@
   // The selection moved without the rail (the file stepper, another pane):
   // follow it once, never the reader's own scrolling.
   let lastFollowed: string | null = null;
+  let followedRowHeight: number | null = null;
+  let userScrolledSinceFollow = false;
+  let expectedRevealScrollTop: number | null = null;
   $effect(() => {
     const id = selectedCommitId;
     const index = selectedIndex;
-    if (!id || index < 0 || id === lastFollowed) return;
-    lastFollowed = id;
-    cursor = index;
-    revealRow(index);
+    const rowHeight = ROW;
+    if (!id || index < 0) return;
+    if (id !== lastFollowed) {
+      lastFollowed = id;
+      followedRowHeight = rowHeight;
+      userScrolledSinceFollow = false;
+      cursor = index;
+      revealRow(index);
+      return;
+    }
+    // If the measured token height arrives after the initial reveal and the
+    // reader has not scrolled away, re-apply reveal now that the DOM spacer
+    // reflects the measured row height.
+    if (followedRowHeight !== rowHeight) {
+      followedRowHeight = rowHeight;
+      if (!userScrolledSinceFollow) {
+        revealRow(index);
+      }
+    }
   });
 
   function revealRow(index: number): void {
     if (!scroller || index < 0) return;
     const top = index * ROW;
     const height = scroller.clientHeight;
-    if (top < scroller.scrollTop) scroller.scrollTop = top;
-    else if (top + ROW > scroller.scrollTop + height) scroller.scrollTop = top + ROW - height;
+    let nextScrollTop = scroller.scrollTop;
+    if (top < scroller.scrollTop) nextScrollTop = top;
+    else if (top + ROW > scroller.scrollTop + height) nextScrollTop = top + ROW - height;
+    if (nextScrollTop !== scroller.scrollTop) {
+      expectedRevealScrollTop = nextScrollTop;
+      scroller.scrollTop = nextScrollTop;
+    }
   }
 
   function activate(index: number, compareGesture: boolean): void {
@@ -344,7 +367,17 @@
 
   function onScroll(): void {
     if (!scroller) return;
-    scrollTop = scroller.scrollTop;
+    const nextScrollTop = scroller.scrollTop;
+    if (
+      expectedRevealScrollTop !== null &&
+      Math.abs(nextScrollTop - expectedRevealScrollTop) <= 1
+    ) {
+      expectedRevealScrollTop = null;
+    } else {
+      expectedRevealScrollTop = null;
+      userScrolledSinceFollow = true;
+    }
+    scrollTop = nextScrollTop;
     // The card stays with its row, or goes when the row scrolls away.
     if (cardIndex !== null) {
       const anchor = anchorForRow(cardIndex);

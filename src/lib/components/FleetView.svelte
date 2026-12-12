@@ -1084,13 +1084,15 @@
             >
           </tr>
         </thead>
-        {#snippet repoRow(row: FleetRow, index: number)}
+        {#snippet repoRow(row: FleetRow, index: number, virtualized = false)}
             <tr
               class="hover:bg-surfaceHover/60 focus-within:bg-surfaceHover/60 {row.presence ===
               'recent'
                 ? 'opacity-60'
                 : ''}"
-              style:height="var(--gp-row-h-fleet-effective, {fleetRowHeight}px)"
+              style:height={virtualized
+                ? `${fleetRowHeight}px`
+                : `var(--gp-row-h-fleet-effective, ${fleetRowHeight}px)`}
               data-testid="fleet-row"
               data-presence={row.presence}
               data-severity={row.severity}
@@ -1458,7 +1460,7 @@
                     {#if row}
                       <table class="w-full text-meta border-collapse table-fixed">
                         <tbody>
-                          {@render repoRow(row, index)}
+                          {@render repoRow(row, index, true)}
                         </tbody>
                       </table>
                     {/if}
