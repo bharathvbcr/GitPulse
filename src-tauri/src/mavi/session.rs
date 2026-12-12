@@ -70,6 +70,7 @@ pub enum MaviBackend {
     Claude,
     Codex,
     Acp,
+    Manvi,
 }
 
 /// Where the agent runs.
@@ -121,6 +122,15 @@ pub struct MaviSummary {
     /// How the last turn ended: `ok`, `failed`, or `interrupted` (by the
     /// person). Lets the rail say "Failed" for a thread no page has replayed.
     pub last_turn: Option<String>,
+    /// True when this thread is delegated to a Manvi managed run over `manvi serve`.
+    #[serde(default)]
+    pub managed: bool,
+    /// Backing Manvi managed run ID when `managed == true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_run_id: Option<String>,
+    /// Checkout lease status reported by Manvi (`active`, `released`, `held`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout_lease: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -189,6 +199,9 @@ struct Core {
     /// started itself (a background task reporting back), which never pass
     /// through `Working`. The notifier counts them (`super::alerts::step`).
     turn_ends: u64,
+    managed: bool,
+    managed_run_id: Option<String>,
+    checkout_lease: Option<String>,
 }
 
 /// Builds a fresh `Command` to re-establish a dropped SSH session, passing the
@@ -356,6 +369,9 @@ impl Session {
                 reconnecting: false,
                 last_turn: None,
                 turn_ends: 0,
+                managed: false,
+                managed_run_id: None,
+                checkout_lease: None,
             }),
             alert: Mutex::new(super::alerts::Tracker::default()),
             emit,
@@ -444,6 +460,69 @@ impl Session {
         Ok(session)
     }
 
+    /// Starts a Mavi session delegated to a Manvi managed run over `manvi serve`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_managed(
+        id: String,
+        backend: MaviBackend,
+        target: MaviTarget,
+        mode: String,
+        model: Option<String>,
+        cwd: String,
+        workbench: crate::workbench::WorkbenchState,
+        emit: Emit,
+        resumed: Option<String>,
+    ) -> Result<Arc<Session>, String> {
+        let (ctrl_tx, ctrl_rx) =
+            tokio::sync::mpsc::unbounded_channel::<super::codex::BackendControl>();
+        let (session, msg_tx) = Self::new_backend_session(
+            id,
+            backend,
+            target,
+            mode.clone(),
+            model.clone(),
+            emit,
+            resumed.clone(),
+            ctrl_tx,
+        )?;
+        session.set_managed_meta(true, None, Some("active".to_owned()));
+        let session_ref = Arc::clone(&session);
+        super::managed::spawn_managed_driver(
+            super::managed::ManagedDriverConfig {
+                backend,
+                cwd,
+                mode,
+                model,
+                resumed,
+                workbench,
+                session: session_ref,
+            },
+            msg_tx,
+            ctrl_rx,
+        )?;
+        Ok(session)
+    }
+
+    pub(crate) fn set_managed_meta(
+        &self,
+        managed: bool,
+        run_id: Option<String>,
+        checkout_lease: Option<String>,
+    ) {
+        let summary = {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            core.managed = managed;
+            if run_id.is_some() {
+                core.managed_run_id = run_id;
+            }
+            if checkout_lease.is_some() {
+                core.checkout_lease = checkout_lease;
+            }
+            self.summary_of(&core)
+        };
+        (self.emit)(STATUS_EVENT, json!(summary));
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn new_backend_session(
         id: String,
@@ -497,6 +576,9 @@ impl Session {
                 reconnecting: false,
                 last_turn: None,
                 turn_ends: 0,
+                managed: false,
+                managed_run_id: None,
+                checkout_lease: None,
             }),
             alert: Mutex::new(super::alerts::Tracker::default()),
             emit,
@@ -729,6 +811,9 @@ impl Session {
             exit: core.exit.clone(),
             exit_ok: core.exit_ok,
             last_turn: core.last_turn.clone(),
+            managed: core.managed,
+            managed_run_id: core.managed_run_id.clone(),
+            checkout_lease: core.checkout_lease.clone(),
         }
     }
 

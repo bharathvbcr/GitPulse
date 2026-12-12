@@ -75,6 +75,7 @@ pub(crate) fn op_deadline(op: &str) -> Duration {
         "work.runs.managed.prepare" => MANAGED_PREPARE_TIMEOUT,
         "work.runs.managed.stop" => MANAGED_STOP_TIMEOUT,
         "work.runs.managed.continue" => MANAGED_CONTINUE_TIMEOUT,
+        "work.runs.managed.follow" => MANAGED_CONTINUE_TIMEOUT,
         "work.enhancements.refine" => REFINE_TIMEOUT,
         "work.assist.complete" => ASSIST_TIMEOUT,
         "work.scan.gaps" => SCAN_START_TIMEOUT,
@@ -3345,6 +3346,9 @@ impl ProfileConnection {
                 | "work.runs.managed.activate"
                 | "work.runs.managed.stop"
                 | "work.runs.managed.continue"
+                | "work.runs.managed.follow"
+                | "work.runs.managed.wake"
+                | "work.decisions.decide"
                 | "work.verify.task"
                 | "work.verify.get"
                 | "work.enhancements.refine"

@@ -12,7 +12,35 @@
    */
   import { onDestroy, tick } from "svelte";
   import { ShieldQuestion, Check, X, Copy, LoaderCircle } from "@lucide/svelte";
-  import type { ToolItem } from "../../mavi/types";
+  import type { MaviPolicyStatus, ToolItem } from "../../mavi/types";
+
+  const POLICY_STATUS_LABEL: Record<MaviPolicyStatus, string> = {
+    allowed: "Allowed",
+    demoted: "Demoted",
+    granted: "Granted",
+    widened: "Widened",
+    degraded: "Degraded",
+    warned: "Warned",
+    blocked: "Blocked",
+    unchecked: "Unchecked",
+  };
+
+  function policyTone(status: MaviPolicyStatus): "ok" | "warn" | "danger" | "neutral" {
+    switch (status) {
+      case "allowed":
+      case "granted":
+        return "ok";
+      case "blocked":
+        return "danger";
+      case "demoted":
+      case "widened":
+      case "degraded":
+      case "warned":
+        return "warn";
+      default:
+        return "neutral";
+    }
+  }
   import { hunksFromInput } from "../../mavi/changes";
   import { describeTool, isEditTool } from "../../mavi/rows";
   import { createCopyFlash } from "../../desktop/clipboard";
@@ -53,6 +81,7 @@
   let why = $derived(
     tool.name === "Bash" && typeof tool.input.description === "string" ? tool.input.description : null,
   );
+  let verdict = $derived(tool.approval?.policyVerdict ?? null);
 
   async function answer(decision: "allow" | "deny") {
     if (busy) return;
@@ -148,12 +177,28 @@
     {#if tool.parentId}
       <span class="gp-chip shrink-0" data-tone="warn" title="Asked by a subagent the agent started">Subagent</span>
     {/if}
+    {#if verdict}
+      <span
+        class="gp-chip shrink-0"
+        data-tone={policyTone(verdict.status)}
+        data-policy-status={verdict.status}
+        data-testid="mavi-policy-verdict-badge"
+        title={verdict.rule ? `Policy rule: ${verdict.rule}` : `Manvi policy verdict: ${POLICY_STATUS_LABEL[verdict.status]}`}
+      >
+        {POLICY_STATUS_LABEL[verdict.status]}
+      </span>
+    {/if}
     {#if tool.approval?.reason && tool.approval.reason !== subject}
       <span class="text-meta text-textMuted truncate ml-auto">{tool.approval.reason}</span>
     {/if}
   </header>
 
   <div class="mavi-approval-body">
+    {#if verdict && (verdict.reason || verdict.rule)}
+      <p class="text-meta text-textMuted mb-2" data-testid="mavi-policy-verdict-reason">
+        {#if verdict.reason}{verdict.reason}{/if}{#if verdict.rule}{verdict.reason ? " " : ""}<span class="font-mono text-micro">({verdict.rule})</span>{/if}
+      </p>
+    {/if}
     {#if bypass && tool.name !== "AskUserQuestion"}
       <p class="text-meta text-textMuted mb-2" data-bypass-note>
         This thread is in Bypass, and Claude Code still asked: some of its own safety checks stay on in Bypass. Read it before you allow it.

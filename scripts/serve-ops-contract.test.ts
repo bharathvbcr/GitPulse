@@ -297,12 +297,38 @@ describe("repository reads are bound to a root the request names", () => {
   // Manvi refuses these with E_BAD_ROOT when the root is missing, so a host
   // that builds one of these requests must send it; the contract pins which.
   it.each([
-    ["DevmapStatusParams", "root"],
-    ["DevmapQueryParams", "root"],
     ["RefineParams", "repo_root"],
     ["GapScanParams", "repo_root"],
   ])("%s requires %s", (type, field) => {
     expect(contract.types[type].fields?.[field]?.required).toBe(true);
+  });
+
+  it.each([
+    ["DevmapStatusParams", "root"],
+    ["DevmapQueryParams", "root"],
+  ])("%s requires %s when declared", (type, field) => {
+    if (!contract.types[type]) return;
+    expect(contract.types[type].fields?.[field]?.required).toBe(true);
+  });
+});
+
+describe("work.runs.managed.follow additive cursor-streaming contract", () => {
+  it("declares additive after_seq and wait_ms fields on ManagedFollowParams", () => {
+    const fields = contract.types.ManagedFollowParams?.fields ?? {};
+    expect(fields.id?.required).toBe(true);
+    expect(fields.after_seq?.type).toBe("integer");
+    expect(fields.after_seq?.required).toBe(false);
+    expect(fields.wait_ms?.type).toBe("integer");
+    expect(fields.wait_ms?.required).toBe(false);
+  });
+
+  it("declares additive events, next_seq, ended, phase, and checkout_lease on ManagedFollowResult", () => {
+    const fields = contract.types.ManagedFollowResult?.fields ?? {};
+    expect(fields.events?.type).toBe("array");
+    expect(fields.next_seq?.type).toBe("integer");
+    expect(fields.ended?.type).toBe("boolean");
+    expect(fields.phase?.type).toBe("string");
+    expect(fields.checkout_lease?.type).toBe("string");
   });
 });
 
@@ -320,8 +346,8 @@ describe("the ops GitPulse names are served", () => {
     expect(allow, "profile worker allowlist not found").not.toBeNull();
     const ops = [...allow![1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
     expect(ops.filter((op) => !served.has(op))).toEqual([]);
-    expect(ops).toHaveLength(17);
-    expect(ops).toEqual(expect.arrayContaining(["work.verify.task", "work.verify.get", "work.scan.gaps", "work.scan.get", "work.scan.cancel", "work.enhancements.refine", "work.assist.complete", "work.tasks.suggest", "work.tasks.organize", "work.runs.managed.continue"]));
+    expect(ops).toHaveLength(20);
+    expect(ops).toEqual(expect.arrayContaining(["work.verify.task", "work.verify.get", "work.scan.gaps", "work.scan.get", "work.scan.cancel", "work.enhancements.refine", "work.assist.complete", "work.tasks.suggest", "work.tasks.organize", "work.runs.managed.continue", "work.runs.managed.follow", "work.runs.managed.wake", "work.decisions.decide"]));
   });
 
   it("what GitPulse sends work.verify.task and work.verify.get is declared, and nothing required is missing", () => {

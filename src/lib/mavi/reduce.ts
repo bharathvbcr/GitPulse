@@ -22,13 +22,41 @@ import type {
   MaviAttachmentInfo,
   MaviAttachmentKind,
   MaviHunk,
+  MaviPolicyStatus,
+  MaviPolicyVerdict,
   ThinkingItem,
   ThreadState,
   TimelineItem,
   ToolItem,
   TurnEndItem,
   TurnSummary,
+  TurnVerification,
 } from "./types";
+
+const POLICY_STATUSES: ReadonlySet<MaviPolicyStatus> = new Set([
+  "allowed",
+  "demoted",
+  "granted",
+  "widened",
+  "degraded",
+  "warned",
+  "blocked",
+  "unchecked",
+]);
+
+function parsePolicyVerdict(raw: unknown): MaviPolicyVerdict | null {
+  const v = obj(raw);
+  if (!v) return null;
+  const status = str(v.status) as MaviPolicyStatus | null;
+  if (!status || !POLICY_STATUSES.has(status)) return null;
+  return {
+    status,
+    reason: str(v.reason),
+    rule: str(v.rule),
+    risk: str(v.risk),
+    fallbackReason: str(v.fallback_reason) ?? str(v.fallbackReason),
+  };
+}
 
 export const MAX_ITEMS = 4000;
 const MAX_STDERR = 200;
@@ -396,11 +424,15 @@ function onControlRequest(state: ThreadState, line: Json): void {
   const input = hidden ? {} : sent;
   const tool = toolById(state, toolId) ?? newTool(state, toolId, str(request.tool_name) ?? "tool", input, null);
   if (Object.keys(tool.input).length === 0) tool.input = input;
+  const policyVerdict = parsePolicyVerdict(request.policy_verdict);
+  const decisionId = str(request.decision_id);
   tool.approval = {
     requestId,
     state: "open",
-    reason: str(request.description) ?? str(request.decision_reason),
+    reason: str(request.description) ?? str(request.decision_reason) ?? policyVerdict?.reason ?? null,
     ...(hidden ? { hiddenBytes: num(sent.bytes) ?? 0 } : {}),
+    ...(decisionId ? { decisionId } : {}),
+    ...(policyVerdict ? { policyVerdict } : {}),
   };
 }
 
@@ -591,6 +623,25 @@ function onMavi(state: ThreadState, line: Json): void {
         reason: str(line.reason),
       };
       break;
+    case "mavi_turn_verification": {
+      const targetTurn = num(line.turn) === null ? state.turn : num(line.turn)! + scratchOf(state).turnBase;
+      const verification: TurnVerification = {
+        status: str(line.status) ?? "unchecked",
+        summary: str(line.summary) ?? "Verification recorded.",
+        checksTotal: num(line.checks_total) ?? 0,
+        checksSkipped: num(line.checks_skipped) ?? 0,
+        evidenceId: str(line.evidence_id),
+        details: str(line.details),
+      };
+      for (let i = state.items.length - 1; i >= 0; i--) {
+        const item = state.items[i]!;
+        if (item.kind === "turn_end" && (item.turn === targetTurn || targetTurn === 0)) {
+          item.verification = verification;
+          break;
+        }
+      }
+      break;
+    }
     case "mavi_stderr": {
       const text = str(line.text);
       if (text) {

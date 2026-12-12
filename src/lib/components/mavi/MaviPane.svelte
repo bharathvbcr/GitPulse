@@ -613,6 +613,27 @@
                 {STATUS_LABEL[status]}
               </span>
             {/if}
+            {#if summary?.managed}
+              <span
+                class="gp-chip shrink-0"
+                data-tone="accent"
+                data-testid="mavi-managed-badge"
+                title={summary.managed_run_id ? `Delegated to Manvi run ${summary.managed_run_id}` : "Delegated to Manvi managed run"}
+              >
+                Managed by Manvi
+              </span>
+            {/if}
+            {#if summary?.managed && summary.checkout_lease}
+              <span
+                class="text-micro text-textMuted shrink-0"
+                data-testid="mavi-checkout-lease"
+              >
+                · Checkout lease:
+                <span class={summary.checkout_lease === "active" ? "text-ok font-medium" : "text-textMuted font-medium"}>
+                  {summary.checkout_lease}
+                </span>
+              </span>
+            {/if}
           </div>
           <div class="mavi-meta flex items-center gap-1.5 text-micro text-textMuted min-w-0 whitespace-nowrap overflow-hidden">
             {#if record.target.kind === "ssh"}<Server size={10} aria-hidden="true" />{:else}<Laptop size={10} aria-hidden="true" />{/if}
@@ -645,11 +666,11 @@
               class="gp-btn"
               data-variant="ghost"
               data-size="sm"
-              aria-label="End agent"
-              title="End this thread's agent process; the conversation can be resumed"
+              aria-label={summary?.managed ? "Stop run" : "End agent"}
+              title={summary?.managed ? "Stop this Manvi managed run and release its checkout lease" : "End this thread's agent process; the conversation can be resumed"}
               onclick={openEndDialog}
             >
-              <Square size={11} aria-hidden="true" /> <span class="mavi-head-label">End agent</span>
+              <Square size={11} aria-hidden="true" /> <span class="mavi-head-label">{summary?.managed ? "Stop run" : "End agent"}</span>
             </button>
           {/if}
         </div>

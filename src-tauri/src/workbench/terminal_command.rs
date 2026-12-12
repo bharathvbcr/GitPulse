@@ -1318,7 +1318,7 @@ pub(super) fn is_terminal_provider(provider: &str) -> bool {
 /// `codingagent.ManagedProviders`; the two are checked against each other by
 /// `managed-provider-parity-contract`.
 pub(super) fn is_managed_provider(provider: &str) -> bool {
-    matches!(provider, "codex" | "claude" | "agy")
+    matches!(provider, "codex" | "claude" | "agy" | "manvi")
 }
 
 pub(super) fn program(provider: &str) -> Result<String, WorkbenchError> {

@@ -33,7 +33,7 @@
     planPathAttachments,
     readBrowserFiles,
   } from "../../mavi/attachments";
-  import type { MaviAttachmentDraft } from "../../mavi/types";
+  import type { ManagedProvidersReport, MaviAttachmentDraft } from "../../mavi/types";
   import {
     applyTriggerReplacement,
     buildAgentModelOptions,
@@ -121,13 +121,33 @@
   let defaultAgyModel = $derived(modelChoiceOf($agentDefaultsStore.defaults, "agy").model ?? "");
 
   let agentChosen = false;
-  let agent = $state<"claude" | "agy">(untrack(() => initialAgent ?? maviPrefs.defaultAgent));
+  let agent = $state<"claude" | "agy" | "manvi">(untrack(() => initialAgent ?? maviPrefs.defaultAgent));
+  let managedReport = $state<ManagedProvidersReport | null>(null);
+  let manviProviderState = $derived(
+    managedReport?.providers.find((p) => p.backend === "manvi") ?? null,
+  );
+  let activeManagedState = $derived(
+    where === "local"
+      ? managedReport?.providers.find((p) => p.backend === (agent === "agy" ? "acp" : agent)) ?? null
+      : null,
+  );
   $effect(() => {
     const pref = maviPrefs.defaultAgent;
     if (!initialAgent && !agentChosen) {
       agent = pref;
       if (pref === "agy" && untrack(() => where) === "ssh") where = "local";
     }
+  });
+  onMount(() => {
+    if (!isTauri()) return;
+    void maviClient
+      .managedProviders()
+      .then((report) => {
+        managedReport = report;
+      })
+      .catch(() => {
+        managedReport = null;
+      });
   });
 
   let where = $state<"local" | "ssh">("local");
@@ -447,12 +467,12 @@
     promptEl?.focus();
   }
 
-  function switchAgent(nextAgent: "claude" | "agy") {
+  function switchAgent(nextAgent: "claude" | "agy" | "manvi") {
     if (agent === nextAgent) return;
     agentChosen = true;
     agent = nextAgent;
-    model = nextAgent === "claude" ? defaultClaudeModel : defaultAgyModel;
-    if (nextAgent === "agy") {
+    model = nextAgent === "claude" ? defaultClaudeModel : nextAgent === "agy" ? defaultAgyModel : "";
+    if (nextAgent === "agy" || nextAgent === "manvi") {
       where = "local";
       acknowledged = false;
     }
@@ -661,6 +681,7 @@
         mode,
         acknowledged: mode === "bypass" ? acknowledged : false,
         model: model.trim() || undefined,
+        backend: agent === "manvi" ? "manvi" : "claude",
         firstMessage: finalMessage,
         attachments: attachments.length > 0 ? [...attachments] : undefined,
       });
@@ -841,8 +862,14 @@
             data-testid="mavi-start-agent-pill"
             onclick={() => togglePopover("agent")}
           >
-            <LauncherIcon kind={agent} size={13} />
-            <span class="font-medium text-textPrimary">{agent === "agy" ? "Antigravity" : "Claude Code"}</span>
+            {#if agent === "manvi"}
+              <Laptop size={13} class="text-accent shrink-0" aria-hidden="true" />
+            {:else}
+              <LauncherIcon kind={agent} size={13} />
+            {/if}
+            <span class="font-medium text-textPrimary">
+              {agent === "agy" ? "Antigravity" : agent === "manvi" ? "Manvi Local" : "Claude Code"}
+            </span>
             <span class="text-textMuted font-mono truncate">{model.trim() || "Default"}</span>
             <ChevronDown size={11} class="text-textMuted" aria-hidden="true" />
           </button>
@@ -881,8 +908,21 @@
                     <LauncherIcon kind="agy" size={12} />
                     <span>Antigravity</span>
                   </button>
+                  <button
+                    type="button"
+                    class="gp-seg-btn flex-1 inline-flex items-center justify-center gap-1.5"
+                    data-active={agent === "manvi"}
+                    aria-pressed={agent === "manvi"}
+                    disabled={manviProviderState !== null && !manviProviderState.available}
+                    title={manviProviderState?.reason ?? "Run local LLM via Manvi native agent.Loop"}
+                    onclick={() => switchAgent("manvi")}
+                  >
+                    <Laptop size={12} aria-hidden="true" />
+                    <span>Manvi</span>
+                  </button>
                 </div>
 
+                {#if agent !== "manvi"}
                 <div class="flex items-center justify-between gap-2 px-1">
                   <span class="gp-label">Models</span>
                   <button
@@ -893,12 +933,13 @@
                     disabled={activeCatalogLoading}
                     aria-label="Refresh models"
                     title="Refresh model list"
-                    onclick={() => void loadAgentModels(agent, true)}
+                    onclick={() => void loadAgentModels(agent === "agy" ? "agy" : "claude", true)}
                   >
                     <RefreshCw size={11} class={activeCatalogLoading ? "animate-spin" : ""} aria-hidden="true" />
                     <span>Refresh</span>
                   </button>
                 </div>
+                {/if}
 
                 <div class="flex flex-col gap-0.5 max-h-48 overflow-y-auto">
                   <button
@@ -1231,6 +1272,17 @@
     <div class="gp-notice text-meta w-full mx-0" data-tone="warn" role="status">
       {terminalAgentsHere === 1 ? "An agent terminal is" : `${terminalAgentsHere} agent terminals are`} running in this checkout.
       Its edits would show in this thread as other changes; a new worktree keeps them apart.
+    </div>
+  {/if}
+
+  {#if where === "local" && activeManagedState?.available}
+    <div class="w-full flex items-center justify-center gap-2 text-meta text-textMuted" data-testid="mavi-new-managed-status">
+      <span class="gp-chip" data-tone="accent">Managed by Manvi</span>
+      <span>· Checkout lease active on start{managedReport?.socketMode ? " · Survives UI reloads" : ""}</span>
+    </div>
+  {:else if where === "local" && (managedReport?.notice || (activeManagedState && !activeManagedState.available && activeManagedState.reason))}
+    <div class="gp-notice text-meta w-full mx-0" data-tone="warn" role="status" data-testid="mavi-new-managed-fallback">
+      {activeManagedState?.reason ?? managedReport?.notice}
     </div>
   {/if}
 

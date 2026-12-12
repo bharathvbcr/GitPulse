@@ -7,15 +7,20 @@
       "chat.forget",
       "chat.prepare",
       "chat.settle",
+      "governance.status",
       "hello",
       "local.scan",
+      "policy.bundle.verify_and_apply",
       "policy.check.command",
-      "policy.check.file"
+      "policy.check.file",
+      "serve.cancel"
     ],
     "optional": [
-      "devmap.query",
-      "devmap.status",
       "harness.resolve",
+      "pr.cluster",
+      "pr.execute",
+      "pr.plan",
+      "pr.sync",
       "serve.status",
       "serve.stop_all",
       "serve.takeover",
@@ -27,6 +32,10 @@
       "work.automation.list",
       "work.automation.prepare",
       "work.automation.put",
+      "work.budget.record",
+      "work.budget.register",
+      "work.budget.release",
+      "work.budget.status",
       "work.decisions.claim",
       "work.decisions.create",
       "work.decisions.decide",
@@ -56,6 +65,12 @@
       "work.items.list",
       "work.items.put",
       "work.items.restore",
+      "work.mavi.answer",
+      "work.mavi.interrupt",
+      "work.mavi.poll",
+      "work.mavi.send",
+      "work.mavi.start",
+      "work.mavi.stop",
       "work.notifications.ack",
       "work.notifications.activate",
       "work.notifications.activations.list",
@@ -90,6 +105,7 @@
       "work.store.upgrade",
       "work.tasks.organize",
       "work.tasks.suggest",
+      "work.verify.cancel",
       "work.verify.get",
       "work.verify.task",
       "work.workspaces.delete",
@@ -98,14 +114,522 @@
       "work.workspaces.put"
     ]
   },
+  "operations": {
+    "capability.probe": {
+      "params": "ProbeParams",
+      "result": "ProbeResult"
+    },
+    "chat.forget": {
+      "params": "ForgetParams",
+      "result": "ForgetResult"
+    },
+    "chat.prepare": {
+      "params": "PrepareParams",
+      "result": "PrepareResult"
+    },
+    "chat.settle": {
+      "params": "SettleParams",
+      "result": "SettleResult"
+    },
+    "governance.status": {
+      "params": "GovernanceStatusParams",
+      "result": "GovernanceSummary"
+    },
+    "harness.resolve": {
+      "params": "HarnessResolveParams",
+      "result": "HarnessResolveResult"
+    },
+    "hello": {
+      "params": "HelloParams",
+      "result": "HelloResult"
+    },
+    "local.scan": {
+      "params": "ScanParams",
+      "result": "ScanResult"
+    },
+    "policy.bundle.verify_and_apply": {
+      "params": "PolicyBundleVerifyAndApplyParams",
+      "result": "PolicyBundleApplyResult"
+    },
+    "policy.check.command": {
+      "params": "CommandCheckParams",
+      "result": "PolicyDecision"
+    },
+    "policy.check.file": {
+      "params": "FileCheckParams",
+      "result": "PolicyDecision"
+    },
+    "pr.cluster": {
+      "params": "PRClusterParams",
+      "result": "PRCommandResult"
+    },
+    "pr.execute": {
+      "params": "PRExecuteParams",
+      "result": "PRCommandResult"
+    },
+    "pr.plan": {
+      "params": "PRPlanParams",
+      "result": "PRCommandResult"
+    },
+    "pr.sync": {
+      "params": "PRSyncParams",
+      "result": "PRCommandResult"
+    },
+    "serve.cancel": {
+      "params": "ServeCancelParams",
+      "result": "ServeCancelResult"
+    },
+    "serve.status": {
+      "result": "ServeStatusResult"
+    },
+    "serve.stop_all": {
+      "params": "ServeStopAllParams",
+      "result": "ServeStopAllResult"
+    },
+    "serve.takeover": {
+      "result": "ServeTakeoverResult"
+    },
+    "work.assist.complete": {
+      "params": "AssistCompleteParams",
+      "result": "AssistCompleteResult"
+    },
+    "work.attention.get": {
+      "passthrough": "dc-store"
+    },
+    "work.attention.list": {
+      "passthrough": "dc-store"
+    },
+    "work.attention.update": {
+      "passthrough": "dc-store"
+    },
+    "work.automation.get": {
+      "passthrough": "dc-store"
+    },
+    "work.automation.list": {
+      "passthrough": "dc-store"
+    },
+    "work.automation.prepare": {
+      "passthrough": "dc-store"
+    },
+    "work.automation.put": {
+      "passthrough": "dc-store"
+    },
+    "work.budget.record": {
+      "params": "BudgetRecordParams",
+      "result": "BudgetGroupStatus"
+    },
+    "work.budget.register": {
+      "params": "BudgetRegisterParams",
+      "result": "BudgetGroupStatus"
+    },
+    "work.budget.release": {
+      "params": "BudgetReleaseParams",
+      "result": "OKResult"
+    },
+    "work.budget.status": {
+      "params": "BudgetStatusParams",
+      "result": "BudgetGroupStatus"
+    },
+    "work.decisions.claim": {
+      "passthrough": "dc-store"
+    },
+    "work.decisions.create": {
+      "passthrough": "dc-store"
+    },
+    "work.decisions.decide": {
+      "passthrough": "dc-store"
+    },
+    "work.decisions.get": {
+      "passthrough": "dc-store"
+    },
+    "work.decisions.list": {
+      "passthrough": "dc-store"
+    },
+    "work.decisions.resolve": {
+      "passthrough": "dc-store"
+    },
+    "work.enhancements.accept": {
+      "passthrough": "dc-store"
+    },
+    "work.enhancements.claim": {
+      "passthrough": "dc-store"
+    },
+    "work.enhancements.complete": {
+      "passthrough": "dc-store"
+    },
+    "work.enhancements.configuration": {
+      "result": "EnhancementConfiguration"
+    },
+    "work.enhancements.create": {
+      "passthrough": "dc-store"
+    },
+    "work.enhancements.dismiss": {
+      "passthrough": "dc-store"
+    },
+    "work.enhancements.generate": {
+      "params": "EnhancementGenerateParams",
+      "result": "RawJSON"
+    },
+    "work.enhancements.get": {
+      "passthrough": "dc-store"
+    },
+    "work.enhancements.list": {
+      "passthrough": "dc-store"
+    },
+    "work.enhancements.recover": {
+      "passthrough": "dc-store"
+    },
+    "work.enhancements.refine": {
+      "params": "RefineParams",
+      "result": "RefineResult"
+    },
+    "work.enhancements.revise": {
+      "passthrough": "dc-store"
+    },
+    "work.enhancements.undo": {
+      "passthrough": "dc-store"
+    },
+    "work.enhancements.wake": {
+      "result": "AutomaticStatus"
+    },
+    "work.enhancements.worker": {
+      "result": "AutomaticStatus"
+    },
+    "work.events.list": {
+      "passthrough": "dc-store"
+    },
+    "work.items.brief.get": {
+      "passthrough": "dc-store"
+    },
+    "work.items.delete": {
+      "passthrough": "dc-store"
+    },
+    "work.items.get": {
+      "passthrough": "dc-store"
+    },
+    "work.items.history": {
+      "passthrough": "dc-store"
+    },
+    "work.items.list": {
+      "passthrough": "dc-store"
+    },
+    "work.items.put": {
+      "passthrough": "dc-store"
+    },
+    "work.items.restore": {
+      "passthrough": "dc-store"
+    },
+    "work.mavi.answer": {
+      "params": "MaviAnswerParams",
+      "result": "OKResult"
+    },
+    "work.mavi.interrupt": {
+      "params": "MaviControlParams",
+      "result": "OKResult"
+    },
+    "work.mavi.poll": {
+      "params": "MaviPollParams",
+      "result": "MaviPollResult"
+    },
+    "work.mavi.send": {
+      "params": "MaviSendParams",
+      "result": "OKResult"
+    },
+    "work.mavi.start": {
+      "params": "MaviStartParams",
+      "result": "MaviStartResult"
+    },
+    "work.mavi.stop": {
+      "params": "MaviControlParams",
+      "result": "OKResult"
+    },
+    "work.notifications.ack": {
+      "passthrough": "dc-store"
+    },
+    "work.notifications.activate": {
+      "passthrough": "dc-store"
+    },
+    "work.notifications.activations.list": {
+      "passthrough": "dc-store"
+    },
+    "work.notifications.claim": {
+      "passthrough": "dc-store"
+    },
+    "work.notifications.delivery.get": {
+      "passthrough": "dc-store"
+    },
+    "work.notifications.finish": {
+      "passthrough": "dc-store"
+    },
+    "work.notifications.pending.list": {
+      "passthrough": "dc-store"
+    },
+    "work.notifications.settings.get": {
+      "passthrough": "dc-store"
+    },
+    "work.notifications.settings.put": {
+      "passthrough": "dc-store"
+    },
+    "work.repositories.get": {
+      "passthrough": "dc-store"
+    },
+    "work.repositories.list": {
+      "passthrough": "dc-store"
+    },
+    "work.repositories.put": {
+      "passthrough": "dc-store"
+    },
+    "work.repositories.relink": {
+      "passthrough": "dc-store"
+    },
+    "work.runs.cancel": {
+      "passthrough": "dc-store"
+    },
+    "work.runs.claim": {
+      "passthrough": "dc-store"
+    },
+    "work.runs.finish": {
+      "passthrough": "dc-store"
+    },
+    "work.runs.get": {
+      "passthrough": "dc-store"
+    },
+    "work.runs.list": {
+      "passthrough": "dc-store"
+    },
+    "work.runs.managed.activate": {
+      "params": "ManagedActivateParams",
+      "result": "RawJSON"
+    },
+    "work.runs.managed.continue": {
+      "params": "ManagedContinueParams",
+      "result": "ManagedContinueResult"
+    },
+    "work.runs.managed.follow": {
+      "params": "ManagedFollowParams",
+      "result": "ManagedFollowResult"
+    },
+    "work.runs.managed.prepare": {
+      "params": "ManagedPrepareParams",
+      "result": "ManagedPrepared"
+    },
+    "work.runs.managed.stop": {
+      "params": "ManagedStopParams",
+      "result": "OKResult"
+    },
+    "work.runs.managed.wake": {
+      "params": "ManagedWakeParams",
+      "result": "OKResult"
+    },
+    "work.runs.prepare": {
+      "passthrough": "dc-store"
+    },
+    "work.runs.protocol": {
+      "passthrough": "dc-store"
+    },
+    "work.runs.started": {
+      "passthrough": "dc-store"
+    },
+    "work.scan.cancel": {
+      "params": "GapScanReadParams",
+      "result": "ScanView"
+    },
+    "work.scan.gaps": {
+      "params": "GapScanParams",
+      "result": "ScanView"
+    },
+    "work.scan.get": {
+      "params": "GapScanReadParams",
+      "result": "ScanView"
+    },
+    "work.store.compact": {
+      "passthrough": "dc-store"
+    },
+    "work.store.upgrade": {
+      "passthrough": "dc-store"
+    },
+    "work.tasks.organize": {
+      "params": "OrganizeParams",
+      "result": "OrganizeResult"
+    },
+    "work.tasks.suggest": {
+      "params": "SuggestParams",
+      "result": "SuggestResult"
+    },
+    "work.verify.cancel": {
+      "params": "VerifyCancelParams",
+      "result": "VerifyCancelResult"
+    },
+    "work.verify.get": {
+      "params": "VerifyGetParams",
+      "result": "VerifyResult"
+    },
+    "work.verify.task": {
+      "params": "VerifyTaskParams",
+      "result": "VerifyResult"
+    },
+    "work.workspaces.delete": {
+      "passthrough": "dc-store"
+    },
+    "work.workspaces.get": {
+      "passthrough": "dc-store"
+    },
+    "work.workspaces.list": {
+      "passthrough": "dc-store"
+    },
+    "work.workspaces.put": {
+      "passthrough": "dc-store"
+    }
+  },
+  "errors": [
+    "E_BAD_REQUEST",
+    "E_BAD_ROOT",
+    "E_BUDGET_EXCEEDED",
+    "E_BUSY",
+    "E_CANCELLED",
+    "E_CONTINUE_LIMIT",
+    "E_CONTINUE_PENDING",
+    "E_CONTINUE_RATE",
+    "E_CONTINUE_UNRESOLVED",
+    "E_CONTINUE_UNSUPPORTED",
+    "E_CONTROLLER_BUSY",
+    "E_DEPENDENCY",
+    "E_HARNESS_BUSY",
+    "E_HARNESS_MATERIALISE",
+    "E_HARNESS_NOT_FOUND",
+    "E_HARNESS_REFUSED",
+    "E_INTERNAL",
+    "E_NOT_SERVED",
+    "E_PROVIDER_AUTH",
+    "E_RUN_ENDED",
+    "E_SIGNATURE_INVALID",
+    "E_TOO_LARGE",
+    "E_TURN_IN_FLIGHT",
+    "E_UNREACHABLE"
+  ],
+  "unknown_request_fields": {
+    "capability.probe": "ignore",
+    "chat.forget": "ignore",
+    "chat.prepare": "ignore",
+    "chat.settle": "ignore",
+    "governance.status": "reject",
+    "harness.resolve": "reject",
+    "hello": "ignore",
+    "local.scan": "ignore",
+    "policy.bundle.verify_and_apply": "reject",
+    "policy.check.command": "ignore",
+    "policy.check.file": "ignore",
+    "pr.cluster": "reject",
+    "pr.execute": "reject",
+    "pr.plan": "reject",
+    "pr.sync": "reject",
+    "serve.cancel": "reject",
+    "serve.status": "ignore",
+    "serve.stop_all": "reject",
+    "serve.takeover": "ignore",
+    "work.assist.complete": "reject",
+    "work.attention.get": "reject",
+    "work.attention.list": "reject",
+    "work.attention.update": "reject",
+    "work.automation.get": "reject",
+    "work.automation.list": "reject",
+    "work.automation.prepare": "reject",
+    "work.automation.put": "reject",
+    "work.budget.record": "reject",
+    "work.budget.register": "reject",
+    "work.budget.release": "reject",
+    "work.budget.status": "reject",
+    "work.decisions.claim": "reject",
+    "work.decisions.create": "reject",
+    "work.decisions.decide": "reject",
+    "work.decisions.get": "reject",
+    "work.decisions.list": "reject",
+    "work.decisions.resolve": "reject",
+    "work.enhancements.accept": "reject",
+    "work.enhancements.claim": "reject",
+    "work.enhancements.complete": "reject",
+    "work.enhancements.configuration": "reject",
+    "work.enhancements.create": "reject",
+    "work.enhancements.dismiss": "reject",
+    "work.enhancements.generate": "reject",
+    "work.enhancements.get": "reject",
+    "work.enhancements.list": "reject",
+    "work.enhancements.recover": "reject",
+    "work.enhancements.refine": "reject",
+    "work.enhancements.revise": "reject",
+    "work.enhancements.undo": "reject",
+    "work.enhancements.wake": "reject",
+    "work.enhancements.worker": "reject",
+    "work.events.list": "reject",
+    "work.items.brief.get": "reject",
+    "work.items.delete": "reject",
+    "work.items.get": "reject",
+    "work.items.history": "reject",
+    "work.items.list": "reject",
+    "work.items.put": "reject",
+    "work.items.restore": "reject",
+    "work.mavi.answer": "reject",
+    "work.mavi.interrupt": "reject",
+    "work.mavi.poll": "reject",
+    "work.mavi.send": "reject",
+    "work.mavi.start": "reject",
+    "work.mavi.stop": "reject",
+    "work.notifications.ack": "reject",
+    "work.notifications.activate": "reject",
+    "work.notifications.activations.list": "reject",
+    "work.notifications.claim": "reject",
+    "work.notifications.delivery.get": "reject",
+    "work.notifications.finish": "reject",
+    "work.notifications.pending.list": "reject",
+    "work.notifications.settings.get": "reject",
+    "work.notifications.settings.put": "reject",
+    "work.repositories.get": "reject",
+    "work.repositories.list": "reject",
+    "work.repositories.put": "reject",
+    "work.repositories.relink": "reject",
+    "work.runs.cancel": "reject",
+    "work.runs.claim": "reject",
+    "work.runs.finish": "reject",
+    "work.runs.get": "reject",
+    "work.runs.list": "reject",
+    "work.runs.managed.activate": "reject",
+    "work.runs.managed.continue": "reject",
+    "work.runs.managed.follow": "reject",
+    "work.runs.managed.prepare": "reject",
+    "work.runs.managed.stop": "reject",
+    "work.runs.managed.wake": "ignore",
+    "work.runs.prepare": "reject",
+    "work.runs.protocol": "reject",
+    "work.runs.started": "reject",
+    "work.scan.cancel": "reject",
+    "work.scan.gaps": "reject",
+    "work.scan.get": "reject",
+    "work.store.compact": "reject",
+    "work.store.upgrade": "reject",
+    "work.tasks.organize": "reject",
+    "work.tasks.suggest": "reject",
+    "work.verify.cancel": "reject",
+    "work.verify.get": "reject",
+    "work.verify.task": "reject",
+    "work.workspaces.delete": "reject",
+    "work.workspaces.get": "reject",
+    "work.workspaces.list": "reject",
+    "work.workspaces.put": "reject"
+  },
   "types": {
     "AssistCompleteParams": {
       "type": "object",
       "required": false,
       "fields": {
+        "caller_class": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
         "dry_run": {
           "type": "boolean",
-          "required": false
+          "required": false,
+          "omitempty": true
         },
         "max_output_tokens": {
           "type": "integer",
@@ -113,11 +637,13 @@
         },
         "system": {
           "type": "string",
-          "required": false
+          "required": false,
+          "omitempty": true
         },
         "user": {
           "type": "string",
-          "required": false
+          "required": false,
+          "omitempty": true
         }
       }
     },
@@ -175,6 +701,119 @@
         }
       }
     },
+    "AutomaticStatus": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "next_check_at": {
+          "type": "integer",
+          "required": true
+        },
+        "ok": {
+          "type": "boolean",
+          "required": true
+        },
+        "proposal_id": {
+          "type": "string",
+          "required": true
+        },
+        "reason": {
+          "type": "string",
+          "required": true
+        },
+        "state": {
+          "type": "string",
+          "required": true
+        },
+        "task_id": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "BudgetGroupStatus": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "active_runs": {
+          "type": "integer",
+          "required": true
+        },
+        "exhausted": {
+          "type": "boolean",
+          "required": true
+        },
+        "group_id": {
+          "type": "string",
+          "required": true
+        },
+        "max_budget_usd": {
+          "type": "number",
+          "required": true
+        },
+        "remaining_usd": {
+          "type": "number",
+          "required": true
+        },
+        "spent_usd": {
+          "type": "number",
+          "required": true
+        }
+      }
+    },
+    "BudgetRecordParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "cost_usd": {
+          "type": "number",
+          "required": true
+        },
+        "group_id": {
+          "type": "string",
+          "required": true
+        },
+        "run_id": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        }
+      }
+    },
+    "BudgetRegisterParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "group_id": {
+          "type": "string",
+          "required": true
+        },
+        "max_budget_usd": {
+          "type": "number",
+          "required": true
+        }
+      }
+    },
+    "BudgetReleaseParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "group_id": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "BudgetStatusParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "group_id": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
     "CommandCheckParams": {
       "type": "object",
       "required": false,
@@ -182,6 +821,8 @@
         "allowed_commands": {
           "type": "array",
           "required": false,
+          "omitempty": true,
+          "nullable": true,
           "items": {
             "type": "string",
             "required": false
@@ -193,20 +834,25 @@
         },
         "enforce_allowlist": {
           "type": "boolean",
-          "required": false
+          "required": false,
+          "omitempty": true
         },
         "root": {
           "type": "string",
-          "required": false
+          "required": false,
+          "omitempty": true
         },
         "scope": {
           "type": "object",
           "required": false,
+          "omitempty": true,
           "nullable": true,
           "fields": {
             "allowed_commands": {
               "type": "array",
               "required": false,
+              "omitempty": true,
+              "nullable": true,
               "items": {
                 "type": "string",
                 "required": false
@@ -215,6 +861,8 @@
             "forbidden_changes": {
               "type": "array",
               "required": false,
+              "omitempty": true,
+              "nullable": true,
               "items": {
                 "type": "string",
                 "required": false
@@ -223,6 +871,8 @@
             "planned_files": {
               "type": "array",
               "required": false,
+              "omitempty": true,
+              "nullable": true,
               "items": {
                 "type": "string",
                 "required": false
@@ -234,97 +884,115 @@
             },
             "worktree": {
               "type": "string",
-              "required": false
+              "required": false,
+              "omitempty": true
+            }
+          }
+        },
+        "secret_gate": {
+          "type": "object",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "fields": {
+            "engine": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "gate": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "hits_total": {
+              "type": "integer",
+              "required": false,
+              "omitempty": true
+            },
+            "reason": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "skipped_total": {
+              "type": "integer",
+              "required": false,
+              "omitempty": true
+            },
+            "status": {
+              "type": "string",
+              "required": true
             }
           }
         }
       }
     },
-    "DevmapQueryParams": {
+    "EnhancementConfiguration": {
       "type": "object",
       "required": false,
       "fields": {
-        "at": {
+        "model": {
           "type": "string",
-          "required": false
-        },
-        "budget": {
-          "type": "integer",
-          "required": false
-        },
-        "content": {
-          "type": "string",
-          "required": false
-        },
-        "depth": {
-          "type": "integer",
           "required": true
         },
-        "exact": {
+        "model_source": {
+          "type": "string",
+          "required": true
+        },
+        "ok": {
           "type": "boolean",
-          "required": false
+          "required": true
         },
-        "file": {
-          "type": "string",
-          "required": false
-        },
-        "filter": {
-          "type": "string",
-          "required": false
-        },
-        "kind": {
+        "provider": {
           "type": "string",
           "required": true
         },
-        "limit": {
-          "type": "integer",
-          "required": false
-        },
-        "min_confidence": {
-          "type": "number",
-          "required": false
-        },
-        "min_rung": {
-          "type": "string",
-          "required": false
-        },
-        "query": {
-          "type": "string",
-          "required": false
-        },
-        "root": {
-          "type": "string",
-          "required": true
-        },
-        "route": {
-          "type": "string",
-          "required": false
-        },
-        "since": {
-          "type": "string",
-          "required": false
-        },
-        "targets": {
+        "providers": {
           "type": "array",
-          "required": false,
+          "required": true,
+          "nullable": true,
           "items": {
             "type": "string",
             "required": false
           }
-        },
-        "to": {
-          "type": "string",
-          "required": false
         }
       }
     },
-    "DevmapStatusParams": {
+    "EnhancementGenerateParams": {
       "type": "object",
       "required": false,
       "fields": {
-        "root": {
+        "expected_revision": {
+          "type": "integer",
+          "required": true
+        },
+        "id": {
           "type": "string",
           "required": true
+        },
+        "request_id": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "Error": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "code": {
+          "type": "string",
+          "required": true
+        },
+        "message": {
+          "type": "string",
+          "required": true
+        },
+        "retryable": {
+          "type": "boolean",
+          "required": false,
+          "omitempty": true
         }
       }
     },
@@ -334,11 +1002,19 @@
       "fields": {
         "internal": {
           "type": "boolean",
-          "required": false
+          "required": false,
+          "omitempty": true
         },
         "op": {
           "type": "string",
-          "required": false
+          "required": false,
+          "omitempty": true,
+          "enum": [
+            "create",
+            "modify",
+            "delete",
+            "write"
+          ]
         },
         "path": {
           "type": "string",
@@ -351,11 +1027,14 @@
         "scope": {
           "type": "object",
           "required": false,
+          "omitempty": true,
           "nullable": true,
           "fields": {
             "allowed_commands": {
               "type": "array",
               "required": false,
+              "omitempty": true,
+              "nullable": true,
               "items": {
                 "type": "string",
                 "required": false
@@ -364,6 +1043,8 @@
             "forbidden_changes": {
               "type": "array",
               "required": false,
+              "omitempty": true,
+              "nullable": true,
               "items": {
                 "type": "string",
                 "required": false
@@ -372,6 +1053,8 @@
             "planned_files": {
               "type": "array",
               "required": false,
+              "omitempty": true,
+              "nullable": true,
               "items": {
                 "type": "string",
                 "required": false
@@ -383,9 +1066,30 @@
             },
             "worktree": {
               "type": "string",
-              "required": false
+              "required": false,
+              "omitempty": true
             }
           }
+        }
+      }
+    },
+    "ForgetParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "session_id": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "ForgetResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "forgotten": {
+          "type": "boolean",
+          "required": true
         }
       }
     },
@@ -395,7 +1099,8 @@
       "fields": {
         "max_proposals": {
           "type": "integer",
-          "required": false
+          "required": false,
+          "omitempty": true
         },
         "repo_root": {
           "type": "string",
@@ -403,7 +1108,8 @@
         },
         "since": {
           "type": "string",
-          "required": false
+          "required": false,
+          "omitempty": true
         }
       }
     },
@@ -417,6 +1123,66 @@
         }
       }
     },
+    "GovernanceStatusParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "root": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        }
+      }
+    },
+    "GovernanceSummary": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "active_grant_count": {
+          "type": "integer",
+          "required": true
+        },
+        "degraded_checks": {
+          "type": "array",
+          "required": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "non_strict_reasons": {
+          "type": "array",
+          "required": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "posture_tier": {
+          "type": "string",
+          "required": true
+        },
+        "serve_posture": {
+          "type": "string",
+          "required": true
+        },
+        "strict_run": {
+          "type": "boolean",
+          "required": true
+        },
+        "weakened_flags": {
+          "type": "array",
+          "required": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        }
+      }
+    },
     "HarnessResolveParams": {
       "type": "object",
       "required": false,
@@ -427,7 +1193,8 @@
         },
         "root": {
           "type": "string",
-          "required": false
+          "required": false,
+          "omitempty": true
         },
         "session_id": {
           "type": "string",
@@ -439,15 +1206,22 @@
           "fields": {
             "inline": {
               "type": "any",
-              "required": false
+              "required": false,
+              "omitempty": true
             },
             "kind": {
               "type": "string",
-              "required": true
+              "required": true,
+              "enum": [
+                "repo",
+                "named",
+                "inline"
+              ]
             },
             "name": {
               "type": "string",
-              "required": false
+              "required": false,
+              "omitempty": true
             }
           }
         }
@@ -464,6 +1238,8 @@
         "notes": {
           "type": "array",
           "required": false,
+          "omitempty": true,
+          "nullable": true,
           "items": {
             "type": "string",
             "required": false
@@ -472,6 +1248,7 @@
         "rejected": {
           "type": "array",
           "required": true,
+          "nullable": true,
           "items": {
             "type": "object",
             "required": false,
@@ -490,6 +1267,7 @@
         "roles": {
           "type": "array",
           "required": true,
+          "nullable": true,
           "items": {
             "type": "object",
             "required": false,
@@ -497,6 +1275,8 @@
               "allowed_tools": {
                 "type": "array",
                 "required": false,
+                "omitempty": true,
+                "nullable": true,
                 "items": {
                   "type": "string",
                   "required": false
@@ -512,11 +1292,13 @@
               },
               "read_only": {
                 "type": "boolean",
-                "required": false
+                "required": false,
+                "omitempty": true
               },
               "system_prompt": {
                 "type": "string",
-                "required": false
+                "required": false,
+                "omitempty": true
               }
             }
           }
@@ -524,6 +1306,7 @@
         "sections": {
           "type": "array",
           "required": true,
+          "nullable": true,
           "items": {
             "type": "object",
             "required": false,
@@ -546,6 +1329,7 @@
         "skills": {
           "type": "array",
           "required": true,
+          "nullable": true,
           "items": {
             "type": "object",
             "required": false,
@@ -567,9 +1351,25 @@
       "type": "object",
       "required": false,
       "fields": {
+        "budget_authority": {
+          "type": "boolean",
+          "required": false,
+          "omitempty": true
+        },
         "host": {
           "type": "string",
-          "required": false
+          "required": false,
+          "omitempty": true
+        },
+        "max_protocol": {
+          "type": "integer",
+          "required": false,
+          "omitempty": true
+        },
+        "min_protocol": {
+          "type": "integer",
+          "required": false,
+          "omitempty": true
         },
         "protocol": {
           "type": "integer",
@@ -581,17 +1381,127 @@
       "type": "object",
       "required": false,
       "fields": {
-        "managed_providers": {
+        "allow_neighbors": {
+          "type": "boolean",
+          "required": true
+        },
+        "allow_same_dir": {
+          "type": "boolean",
+          "required": true
+        },
+        "assist_caller_classes": {
           "type": "array",
           "required": false,
+          "omitempty": true,
+          "nullable": true,
           "items": {
             "type": "string",
             "required": false
           }
         },
+        "budget_rpc": {
+          "type": "boolean",
+          "required": false,
+          "omitempty": true
+        },
+        "command_allowlist_default": {
+          "type": "string",
+          "required": true
+        },
+        "governance": {
+          "type": "object",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "fields": {
+            "active_grant_count": {
+              "type": "integer",
+              "required": true
+            },
+            "degraded_checks": {
+              "type": "array",
+              "required": true,
+              "nullable": true,
+              "items": {
+                "type": "string",
+                "required": false
+              }
+            },
+            "non_strict_reasons": {
+              "type": "array",
+              "required": true,
+              "nullable": true,
+              "items": {
+                "type": "string",
+                "required": false
+              }
+            },
+            "posture_tier": {
+              "type": "string",
+              "required": true
+            },
+            "serve_posture": {
+              "type": "string",
+              "required": true
+            },
+            "strict_run": {
+              "type": "boolean",
+              "required": true
+            },
+            "weakened_flags": {
+              "type": "array",
+              "required": true,
+              "nullable": true,
+              "items": {
+                "type": "string",
+                "required": false
+              }
+            }
+          }
+        },
+        "hard_rules": {
+          "type": "boolean",
+          "required": true
+        },
+        "hard_rules_origin": {
+          "type": "string",
+          "required": true
+        },
+        "managed_capabilities": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "managed_providers": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "max_protocol": {
+          "type": "integer",
+          "required": false,
+          "omitempty": true
+        },
+        "min_protocol": {
+          "type": "integer",
+          "required": false,
+          "omitempty": true
+        },
         "op_limits": {
           "type": "map",
           "required": false,
+          "omitempty": true,
+          "nullable": true,
           "items": {
             "type": "object",
             "required": false,
@@ -610,6 +1520,7 @@
         "ops": {
           "type": "array",
           "required": true,
+          "nullable": true,
           "items": {
             "type": "string",
             "required": false
@@ -617,7 +1528,11 @@
         },
         "posture": {
           "type": "string",
-          "required": true
+          "required": true,
+          "enum": [
+            "devcouncil",
+            "host"
+          ]
         },
         "protocol": {
           "type": "integer",
@@ -626,6 +1541,7 @@
         "withheld_provider_env": {
           "type": "array",
           "required": true,
+          "nullable": true,
           "items": {
             "type": "string",
             "required": false
@@ -644,6 +1560,8 @@
         "allowed_commands": {
           "type": "array",
           "required": false,
+          "omitempty": true,
+          "nullable": true,
           "items": {
             "type": "string",
             "required": false
@@ -652,6 +1570,8 @@
         "forbidden_changes": {
           "type": "array",
           "required": false,
+          "omitempty": true,
+          "nullable": true,
           "items": {
             "type": "string",
             "required": false
@@ -660,6 +1580,8 @@
         "planned_files": {
           "type": "array",
           "required": false,
+          "omitempty": true,
+          "nullable": true,
           "items": {
             "type": "string",
             "required": false
@@ -671,7 +1593,34 @@
         },
         "worktree": {
           "type": "string",
-          "required": false
+          "required": false,
+          "omitempty": true
+        }
+      }
+    },
+    "ManagedActivateParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "id": {
+          "type": "string",
+          "required": true
+        },
+        "owner_id": {
+          "type": "string",
+          "required": true
+        },
+        "process_id": {
+          "type": "integer",
+          "required": true
+        },
+        "process_start": {
+          "type": "string",
+          "required": true
+        },
+        "session_id": {
+          "type": "string",
+          "required": true
         }
       }
     },
@@ -686,15 +1635,18 @@
         "message": {
           "type": "string",
           "required": false,
+          "omitempty": true,
           "nullable": true
         },
         "queue_if_busy": {
           "type": "boolean",
-          "required": false
+          "required": false,
+          "omitempty": true
         },
         "request_id": {
           "type": "string",
-          "required": false
+          "required": false,
+          "omitempty": true
         }
       }
     },
@@ -702,21 +1654,61 @@
       "type": "object",
       "required": false,
       "fields": {
+        "budget_exceeded": {
+          "type": "boolean",
+          "required": false,
+          "omitempty": true
+        },
+        "cost_usd": {
+          "type": "number",
+          "required": false,
+          "omitempty": true
+        },
         "idle_deadline": {
           "type": "integer",
-          "required": false
+          "required": false,
+          "omitempty": true
         },
         "max_turns": {
           "type": "integer",
           "required": true
         },
+        "no_progress_steps": {
+          "type": "integer",
+          "required": false,
+          "omitempty": true
+        },
+        "repeated": {
+          "type": "boolean",
+          "required": false,
+          "omitempty": true
+        },
         "request_id": {
           "type": "string",
-          "required": false
+          "required": false,
+          "omitempty": true
+        },
+        "stalled": {
+          "type": "boolean",
+          "required": false,
+          "omitempty": true
         },
         "state": {
           "type": "string",
-          "required": true
+          "required": true,
+          "enum": [
+            "delivered",
+            "queued",
+            "parked",
+            "running",
+            "unresolved",
+            "ended"
+          ]
+        },
+        "truncated_by_steps": {
+          "type": "boolean",
+          "required": false,
+          "omitempty": true
         },
         "turn": {
           "type": "integer",
@@ -724,10 +1716,262 @@
         }
       }
     },
+    "ManagedFollowParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "after_seq": {
+          "type": "integer",
+          "required": false,
+          "omitempty": true,
+          "nullable": true
+        },
+        "id": {
+          "type": "string",
+          "required": true
+        },
+        "message": {
+          "type": "string",
+          "required": false,
+          "omitempty": true,
+          "nullable": true
+        },
+        "wait_ms": {
+          "type": "integer",
+          "required": false,
+          "omitempty": true
+        }
+      }
+    },
+    "ManagedFollowResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "checkout_lease": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "cwd": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "ended": {
+          "type": "boolean",
+          "required": false,
+          "omitempty": true
+        },
+        "events": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "object",
+            "required": false,
+            "fields": {
+              "cancelled_id": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "cost_usd": {
+                "type": "number",
+                "required": false,
+                "omitempty": true
+              },
+              "request": {
+                "type": "object",
+                "required": false,
+                "omitempty": true,
+                "nullable": true,
+                "fields": {
+                  "decision_id": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "digest": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "id": {
+                    "type": "string",
+                    "required": true
+                  },
+                  "kind": {
+                    "type": "string",
+                    "required": true
+                  },
+                  "payload": {
+                    "type": "string",
+                    "required": true
+                  },
+                  "questions": {
+                    "type": "array",
+                    "required": false,
+                    "omitempty": true,
+                    "nullable": true,
+                    "items": {
+                      "type": "object",
+                      "required": false,
+                      "fields": {
+                        "header": {
+                          "type": "string",
+                          "required": true
+                        },
+                        "id": {
+                          "type": "string",
+                          "required": true
+                        },
+                        "isSecret": {
+                          "type": "boolean",
+                          "required": true
+                        },
+                        "question": {
+                          "type": "string",
+                          "required": true
+                        }
+                      }
+                    }
+                  },
+                  "thread_id": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "turn_id": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  }
+                }
+              },
+              "resolved_id": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "seq": {
+                "type": "integer",
+                "required": true
+              },
+              "status": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "text": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "tools": {
+                "type": "array",
+                "required": false,
+                "omitempty": true,
+                "nullable": true,
+                "items": {
+                  "type": "object",
+                  "required": false,
+                  "fields": {
+                    "id": {
+                      "type": "string",
+                      "required": true
+                    },
+                    "input": {
+                      "type": "string",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "name": {
+                      "type": "string",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "output": {
+                      "type": "string",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "parent_id": {
+                      "type": "string",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "status": {
+                      "type": "string",
+                      "required": false,
+                      "omitempty": true
+                    }
+                  }
+                }
+              },
+              "truncated_by_steps": {
+                "type": "boolean",
+                "required": false,
+                "omitempty": true
+              },
+              "turn_id": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              }
+            }
+          }
+        },
+        "message": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "mode": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "next_seq": {
+          "type": "integer",
+          "required": false,
+          "omitempty": true
+        },
+        "phase": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "provider": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "state": {
+          "type": "string",
+          "required": true
+        },
+        "thread_id": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        }
+      }
+    },
     "ManagedPrepareParams": {
       "type": "object",
       "required": false,
       "fields": {
+        "budget_envelope": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "budget_group": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
         "expected_revision": {
           "type": "integer",
           "required": true
@@ -735,6 +1979,7 @@
         "harness": {
           "type": "object",
           "required": false,
+          "omitempty": true,
           "nullable": true,
           "fields": {
             "kind": {
@@ -751,13 +1996,29 @@
           "type": "string",
           "required": true
         },
+        "max_budget_usd": {
+          "type": "number",
+          "required": false,
+          "omitempty": true
+        },
         "max_continuations": {
           "type": "integer",
-          "required": false
+          "required": false,
+          "omitempty": true
+        },
+        "max_turns": {
+          "type": "integer",
+          "required": false,
+          "omitempty": true
         },
         "request_id": {
           "type": "string",
           "required": true
+        },
+        "stall_limit": {
+          "type": "integer",
+          "required": false,
+          "omitempty": true
         }
       }
     },
@@ -767,11 +2028,13 @@
       "fields": {
         "harness_digest": {
           "type": "string",
-          "required": false
+          "required": false,
+          "omitempty": true
         },
         "harness_recovery": {
           "type": "string",
-          "required": false
+          "required": false,
+          "omitempty": true
         },
         "id": {
           "type": "string",
@@ -876,6 +2139,352 @@
         }
       }
     },
+    "ManagedStopParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "id": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "ManagedWakeParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "id": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        }
+      }
+    },
+    "MaviAnswerParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "answers": {
+          "type": "map",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "array",
+            "required": false,
+            "nullable": true,
+            "items": {
+              "type": "string",
+              "required": false
+            }
+          }
+        },
+        "decision": {
+          "type": "string",
+          "required": true
+        },
+        "request_id": {
+          "type": "string",
+          "required": true
+        },
+        "session_id": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "MaviControlParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "session_id": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "MaviPollParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "session_id": {
+          "type": "string",
+          "required": true
+        },
+        "wait_ms": {
+          "type": "integer",
+          "required": false,
+          "omitempty": true
+        }
+      }
+    },
+    "MaviPollResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "budget_exceeded": {
+          "type": "boolean",
+          "required": false,
+          "omitempty": true
+        },
+        "cost_usd": {
+          "type": "number",
+          "required": false,
+          "omitempty": true
+        },
+        "ended": {
+          "type": "boolean",
+          "required": true
+        },
+        "events": {
+          "type": "array",
+          "required": true,
+          "nullable": true,
+          "items": {
+            "type": "object",
+            "required": false,
+            "fields": {
+              "cancelled_id": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "cost_usd": {
+                "type": "number",
+                "required": false,
+                "omitempty": true
+              },
+              "request": {
+                "type": "object",
+                "required": false,
+                "omitempty": true,
+                "nullable": true,
+                "fields": {
+                  "digest": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "id": {
+                    "type": "string",
+                    "required": true
+                  },
+                  "kind": {
+                    "type": "string",
+                    "required": true
+                  },
+                  "payload": {
+                    "type": "string",
+                    "required": true
+                  },
+                  "thread_id": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "turn_id": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  }
+                }
+              },
+              "resolved_id": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "status": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "text": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "tools": {
+                "type": "array",
+                "required": false,
+                "omitempty": true,
+                "nullable": true,
+                "items": {
+                  "type": "object",
+                  "required": false,
+                  "fields": {
+                    "id": {
+                      "type": "string",
+                      "required": true
+                    },
+                    "input": {
+                      "type": "string",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "name": {
+                      "type": "string",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "output": {
+                      "type": "string",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "parent_id": {
+                      "type": "string",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "status": {
+                      "type": "string",
+                      "required": false,
+                      "omitempty": true
+                    }
+                  }
+                }
+              },
+              "truncated_by_steps": {
+                "type": "boolean",
+                "required": false,
+                "omitempty": true
+              },
+              "turn_id": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              }
+            }
+          }
+        },
+        "exit_error": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "no_progress_steps": {
+          "type": "integer",
+          "required": false,
+          "omitempty": true
+        },
+        "repeated": {
+          "type": "boolean",
+          "required": false,
+          "omitempty": true
+        },
+        "stalled": {
+          "type": "boolean",
+          "required": false,
+          "omitempty": true
+        },
+        "truncated_by_steps": {
+          "type": "boolean",
+          "required": false,
+          "omitempty": true
+        }
+      }
+    },
+    "MaviSendParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "message": {
+          "type": "string",
+          "required": true
+        },
+        "session_id": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "MaviStartParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "acknowledge_bypass": {
+          "type": "boolean",
+          "required": false,
+          "omitempty": true
+        },
+        "budget_group": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "cwd": {
+          "type": "string",
+          "required": true
+        },
+        "max_budget_usd": {
+          "type": "number",
+          "required": false,
+          "omitempty": true
+        },
+        "max_turns": {
+          "type": "integer",
+          "required": false,
+          "omitempty": true
+        },
+        "mode": {
+          "type": "string",
+          "required": true
+        },
+        "provider": {
+          "type": "string",
+          "required": true
+        },
+        "resume": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "session_id": {
+          "type": "string",
+          "required": true
+        },
+        "stall_limit": {
+          "type": "integer",
+          "required": false,
+          "omitempty": true
+        }
+      }
+    },
+    "MaviStartResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "model": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "process_id": {
+          "type": "integer",
+          "required": true
+        },
+        "provider_thread_id": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "session_id": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "OKResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "ok": {
+          "type": "boolean",
+          "required": true
+        }
+      }
+    },
     "OpLimit": {
       "type": "object",
       "required": false,
@@ -896,11 +2505,13 @@
       "fields": {
         "repository_id": {
           "type": "string",
-          "required": false
+          "required": false,
+          "omitempty": true
         },
         "request_id": {
           "type": "string",
-          "required": false
+          "required": false,
+          "omitempty": true
         }
       }
     },
@@ -911,6 +2522,7 @@
         "changes": {
           "type": "array",
           "required": true,
+          "nullable": true,
           "items": {
             "type": "object",
             "required": false,
@@ -960,7 +2572,8 @@
             },
             "note": {
               "type": "string",
-              "required": false
+              "required": false,
+              "omitempty": true
             },
             "read": {
               "type": "integer",
@@ -983,6 +2596,7 @@
         "differs": {
           "type": "array",
           "required": true,
+          "nullable": true,
           "items": {
             "type": "string",
             "required": false
@@ -995,6 +2609,7 @@
         "groups": {
           "type": "array",
           "required": true,
+          "nullable": true,
           "items": {
             "type": "object",
             "required": false,
@@ -1010,6 +2625,7 @@
               "members": {
                 "type": "array",
                 "required": true,
+                "nullable": true,
                 "items": {
                   "type": "string",
                   "required": false
@@ -1029,6 +2645,7 @@
         "order": {
           "type": "array",
           "required": true,
+          "nullable": true,
           "items": {
             "type": "object",
             "required": false,
@@ -1036,6 +2653,7 @@
               "ids": {
                 "type": "array",
                 "required": true,
+                "nullable": true,
                 "items": {
                   "type": "string",
                   "required": false
@@ -1054,7 +2672,366 @@
         },
         "request_id": {
           "type": "string",
-          "required": false
+          "required": false,
+          "omitempty": true
+        }
+      }
+    },
+    "PRClusterParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "base_ref": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "locked_branches": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "root": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "PRCommandResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "decision_id": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "ok": {
+          "type": "boolean",
+          "required": true
+        },
+        "op": {
+          "type": "string",
+          "required": true
+        },
+        "output": {
+          "type": "any",
+          "required": false,
+          "omitempty": true
+        },
+        "refusal": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "refusal_code": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "root": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "PRExecuteParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "approval_receipt": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "approved_by": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "base_ref": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "decision_id": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "delete_branch": {
+          "type": "boolean",
+          "required": false,
+          "omitempty": true
+        },
+        "expected_head_shas": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "locked_branches": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "merge_method": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "plan_hash": {
+          "type": "string",
+          "required": true
+        },
+        "rate_limit_delay_ms": {
+          "type": "integer",
+          "required": false,
+          "omitempty": true,
+          "nullable": true
+        },
+        "root": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "PRPlanParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "base_ref": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "delete_branch": {
+          "type": "boolean",
+          "required": false,
+          "omitempty": true
+        },
+        "locked_branches": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "merge_method": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "root": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "PRSyncParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "offline": {
+          "type": "boolean",
+          "required": false,
+          "omitempty": true
+        },
+        "pr_numbers": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "integer",
+            "required": false
+          }
+        },
+        "remote": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "root": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "PolicyBundleApplyResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "allowed_commands_count": {
+          "type": "integer",
+          "required": true
+        },
+        "applied": {
+          "type": "boolean",
+          "required": true
+        },
+        "bundle_id": {
+          "type": "string",
+          "required": true
+        },
+        "bundle_name": {
+          "type": "string",
+          "required": true
+        },
+        "bundle_version": {
+          "type": "string",
+          "required": true
+        },
+        "forbidden_changes_count": {
+          "type": "integer",
+          "required": true
+        },
+        "sha256": {
+          "type": "string",
+          "required": true
+        },
+        "signer_device_id": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "space_id": {
+          "type": "string",
+          "required": true
+        },
+        "version": {
+          "type": "integer",
+          "required": true
+        }
+      }
+    },
+    "PolicyBundleVerifyAndApplyParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "bundle_json": {
+          "type": "string",
+          "required": true
+        },
+        "pinned_public_key_b64": {
+          "type": "string",
+          "required": true
+        },
+        "sha256": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "signature_b64": {
+          "type": "string",
+          "required": true
+        },
+        "signed_payload": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "signer_device_id": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "space_id": {
+          "type": "string",
+          "required": true
+        },
+        "version": {
+          "type": "integer",
+          "required": true
+        }
+      }
+    },
+    "PolicyDecision": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "action": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "allow",
+            "warn",
+            "deny"
+          ]
+        },
+        "degraded": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "demoted": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "grant_id": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "granted_by": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "reason": {
+          "type": "string",
+          "required": true
+        },
+        "rule": {
+          "type": "string",
+          "required": true
+        },
+        "severity": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "hard",
+            "soft",
+            "warn",
+            "none"
+          ]
+        },
+        "target": {
+          "type": "string",
+          "required": true
+        },
+        "task_id": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "widened": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
         }
       }
     },
@@ -1068,41 +3045,54 @@
         },
         "harness_digest": {
           "type": "string",
-          "required": false
+          "required": false,
+          "omitempty": true
         },
         "messages": {
           "type": "array",
           "required": true,
+          "nullable": true,
           "items": {
             "type": "object",
             "required": false,
             "fields": {
               "role": {
                 "type": "string",
-                "required": true
+                "required": true,
+                "enum": [
+                  "user",
+                  "assistant",
+                  "tool"
+                ]
               },
               "text": {
                 "type": "string",
-                "required": false
+                "required": false,
+                "omitempty": true
               },
               "tool_call_id": {
                 "type": "string",
-                "required": false
+                "required": false,
+                "omitempty": true
               },
               "tool_calls": {
                 "type": "array",
                 "required": false,
+                "omitempty": true,
+                "nullable": true,
                 "items": {
                   "type": "object",
                   "required": false,
                   "fields": {
                     "arguments": {
                       "type": "string",
-                      "required": false
+                      "required": false,
+                      "omitempty": true
                     },
                     "id": {
                       "type": "string",
-                      "required": false
+                      "required": false,
+                      "omitempty": true
                     },
                     "name": {
                       "type": "string",
@@ -1116,15 +3106,18 @@
         },
         "observed_prompt_tokens": {
           "type": "integer",
-          "required": false
+          "required": false,
+          "omitempty": true
         },
         "overhead": {
           "type": "integer",
-          "required": false
+          "required": false,
+          "omitempty": true
         },
         "reserved_output": {
           "type": "integer",
-          "required": false
+          "required": false,
+          "omitempty": true
         },
         "session_id": {
           "type": "string",
@@ -1132,22 +3125,27 @@
         },
         "system": {
           "type": "string",
-          "required": false
+          "required": false,
+          "omitempty": true
         },
         "tools": {
           "type": "array",
           "required": false,
+          "omitempty": true,
+          "nullable": true,
           "items": {
             "type": "object",
             "required": false,
             "fields": {
               "description": {
                 "type": "string",
-                "required": false
+                "required": false,
+                "omitempty": true
               },
               "input_schema": {
                 "type": "any",
-                "required": false
+                "required": false,
+                "omitempty": true
               },
               "name": {
                 "type": "string",
@@ -1184,15 +3182,18 @@
         },
         "prefix_moved": {
           "type": "boolean",
-          "required": false
+          "required": false,
+          "omitempty": true
         },
         "prefix_note": {
           "type": "string",
-          "required": false
+          "required": false,
+          "omitempty": true
         },
         "steps": {
           "type": "array",
           "required": true,
+          "nullable": true,
           "items": {
             "type": "object",
             "required": false,
@@ -1203,7 +3204,8 @@
               },
               "occurrence": {
                 "type": "integer",
-                "required": false
+                "required": false,
+                "omitempty": true
               },
               "text": {
                 "type": "string",
@@ -1230,6 +3232,110 @@
         }
       }
     },
+    "ProbeParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "assume_model_served": {
+          "type": "boolean",
+          "required": false,
+          "omitempty": true
+        },
+        "base_url": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "declared_context_window": {
+          "type": "integer",
+          "required": false,
+          "omitempty": true
+        },
+        "max_output_tokens": {
+          "type": "integer",
+          "required": false,
+          "omitempty": true
+        },
+        "model": {
+          "type": "string",
+          "required": true
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "required": false,
+          "omitempty": true
+        },
+        "trust_declared": {
+          "type": "boolean",
+          "required": false,
+          "omitempty": true
+        }
+      }
+    },
+    "ProbeResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "capabilities_known": {
+          "type": "boolean",
+          "required": true
+        },
+        "context_window": {
+          "type": "integer",
+          "required": true
+        },
+        "describe": {
+          "type": "string",
+          "required": true
+        },
+        "discovered": {
+          "type": "boolean",
+          "required": true
+        },
+        "embedding": {
+          "type": "boolean",
+          "required": true
+        },
+        "max_output_tokens": {
+          "type": "integer",
+          "required": true
+        },
+        "model": {
+          "type": "string",
+          "required": true
+        },
+        "served": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "source": {
+          "type": "string",
+          "required": true
+        },
+        "supports_reasoning": {
+          "type": "boolean",
+          "required": true
+        },
+        "supports_tools": {
+          "type": "boolean",
+          "required": true
+        },
+        "supports_vision": {
+          "type": "boolean",
+          "required": true
+        }
+      }
+    },
+    "RawJSON": {
+      "type": "any",
+      "required": false
+    },
     "RefineParams": {
       "type": "object",
       "required": false,
@@ -1252,6 +3358,468 @@
         }
       }
     },
+    "RefineResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "applied": {
+          "type": "boolean",
+          "required": true
+        },
+        "dropped": {
+          "type": "array",
+          "required": true,
+          "nullable": true,
+          "items": {
+            "type": "object",
+            "required": false,
+            "fields": {
+              "kind": {
+                "type": "string",
+                "required": true
+              },
+              "reason": {
+                "type": "string",
+                "required": true
+              },
+              "ref": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              }
+            }
+          }
+        },
+        "enhancement_id": {
+          "type": "string",
+          "required": true
+        },
+        "grounding": {
+          "type": "object",
+          "required": true,
+          "fields": {
+            "board": {
+              "type": "object",
+              "required": true,
+              "fields": {
+                "has_more": {
+                  "type": "boolean",
+                  "required": true
+                },
+                "scanned": {
+                  "type": "integer",
+                  "required": true
+                },
+                "total": {
+                  "type": "integer",
+                  "required": true
+                }
+              }
+            },
+            "generation_id": {
+              "type": "integer",
+              "required": false,
+              "omitempty": true
+            },
+            "index_fresh": {
+              "type": "boolean",
+              "required": true
+            },
+            "reason": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "status": {
+              "type": "string",
+              "required": true,
+              "enum": [
+                "grounded",
+                "unavailable",
+                "no_symbols"
+              ]
+            },
+            "symbols": {
+              "type": "array",
+              "required": true,
+              "nullable": true,
+              "items": {
+                "type": "object",
+                "required": false,
+                "fields": {
+                  "definitions": {
+                    "type": "object",
+                    "required": true,
+                    "fields": {
+                      "shown": {
+                        "type": "integer",
+                        "required": true
+                      },
+                      "total": {
+                        "type": "integer",
+                        "required": true
+                      },
+                      "truncated": {
+                        "type": "boolean",
+                        "required": true
+                      }
+                    }
+                  },
+                  "error": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "found": {
+                    "type": "boolean",
+                    "required": true
+                  },
+                  "impact": {
+                    "type": "object",
+                    "required": false,
+                    "omitempty": true,
+                    "nullable": true,
+                    "fields": {
+                      "shown": {
+                        "type": "integer",
+                        "required": true
+                      },
+                      "total": {
+                        "type": "integer",
+                        "required": true
+                      },
+                      "truncated": {
+                        "type": "boolean",
+                        "required": true
+                      },
+                      "walk_incomplete": {
+                        "type": "string",
+                        "required": false,
+                        "omitempty": true
+                      }
+                    }
+                  },
+                  "symbol": {
+                    "type": "string",
+                    "required": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        "limits": {
+          "type": "object",
+          "required": true,
+          "fields": {
+            "max_criteria": {
+              "type": "integer",
+              "required": true
+            },
+            "max_proposals": {
+              "type": "integer",
+              "required": true
+            },
+            "max_splits": {
+              "type": "integer",
+              "required": true
+            }
+          }
+        },
+        "model": {
+          "type": "string",
+          "required": true
+        },
+        "ok": {
+          "type": "boolean",
+          "required": true
+        },
+        "proposal": {
+          "type": "object",
+          "required": true,
+          "fields": {
+            "acceptance_criteria": {
+              "type": "array",
+              "required": true,
+              "nullable": true,
+              "items": {
+                "type": "object",
+                "required": false,
+                "fields": {
+                  "cites": {
+                    "type": "array",
+                    "required": true,
+                    "nullable": true,
+                    "items": {
+                      "type": "string",
+                      "required": false
+                    }
+                  },
+                  "text": {
+                    "type": "string",
+                    "required": true
+                  }
+                }
+              }
+            },
+            "duplicate_of": {
+              "type": "array",
+              "required": true,
+              "nullable": true,
+              "items": {
+                "type": "object",
+                "required": false,
+                "fields": {
+                  "cites": {
+                    "type": "array",
+                    "required": true,
+                    "nullable": true,
+                    "items": {
+                      "type": "string",
+                      "required": false
+                    }
+                  },
+                  "id": {
+                    "type": "string",
+                    "required": true
+                  },
+                  "reason": {
+                    "type": "string",
+                    "required": true
+                  }
+                }
+              }
+            },
+            "rationale": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "split_into": {
+              "type": "array",
+              "required": true,
+              "nullable": true,
+              "items": {
+                "type": "object",
+                "required": false,
+                "fields": {
+                  "cites": {
+                    "type": "array",
+                    "required": true,
+                    "nullable": true,
+                    "items": {
+                      "type": "string",
+                      "required": false
+                    }
+                  },
+                  "description": {
+                    "type": "string",
+                    "required": true
+                  },
+                  "title": {
+                    "type": "string",
+                    "required": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        "provider": {
+          "type": "string",
+          "required": true
+        },
+        "request_id": {
+          "type": "string",
+          "required": true
+        },
+        "source_revision": {
+          "type": "integer",
+          "required": true
+        },
+        "task_id": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "Request": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "id": {
+          "type": "string",
+          "required": true
+        },
+        "op": {
+          "type": "string",
+          "required": true
+        },
+        "params": {
+          "type": "any",
+          "required": false,
+          "omitempty": true
+        }
+      }
+    },
+    "Response": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "error": {
+          "type": "object",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "fields": {
+            "code": {
+              "type": "string",
+              "required": true
+            },
+            "message": {
+              "type": "string",
+              "required": true
+            },
+            "retryable": {
+              "type": "boolean",
+              "required": false,
+              "omitempty": true
+            }
+          }
+        },
+        "id": {
+          "type": "string",
+          "required": true
+        },
+        "ok": {
+          "type": "boolean",
+          "required": true
+        },
+        "result": {
+          "type": "any",
+          "required": false,
+          "omitempty": true
+        }
+      }
+    },
+    "ScanParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "capabilities": {
+          "type": "boolean",
+          "required": false,
+          "omitempty": true
+        },
+        "endpoints": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "required": false,
+          "omitempty": true
+        }
+      }
+    },
+    "ScanResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "capabilities": {
+          "type": "boolean",
+          "required": true
+        },
+        "scanned": {
+          "type": "integer",
+          "required": true
+        },
+        "servers": {
+          "type": "array",
+          "required": true,
+          "nullable": true,
+          "items": {
+            "type": "object",
+            "required": false,
+            "fields": {
+              "base_url": {
+                "type": "string",
+                "required": true
+              },
+              "models": {
+                "type": "array",
+                "required": true,
+                "nullable": true,
+                "items": {
+                  "type": "object",
+                  "required": false,
+                  "fields": {
+                    "capabilities_known": {
+                      "type": "boolean",
+                      "required": true
+                    },
+                    "context_window": {
+                      "type": "integer",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "context_window_source": {
+                      "type": "string",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "id": {
+                      "type": "string",
+                      "required": true
+                    },
+                    "implausible_window": {
+                      "type": "integer",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "supports_completion": {
+                      "type": "boolean",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "supports_reasoning": {
+                      "type": "boolean",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "supports_tools": {
+                      "type": "boolean",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "supports_vision": {
+                      "type": "boolean",
+                      "required": false,
+                      "omitempty": true
+                    }
+                  }
+                }
+              },
+              "runtime": {
+                "type": "string",
+                "required": true
+              },
+              "version": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              }
+            }
+          }
+        }
+      }
+    },
     "ScanView": {
       "type": "object",
       "required": false,
@@ -1271,6 +3839,7 @@
         "coverage": {
           "type": "array",
           "required": true,
+          "nullable": true,
           "items": {
             "type": "object",
             "required": false,
@@ -1281,11 +3850,13 @@
               },
               "detail": {
                 "type": "string",
-                "required": false
+                "required": false,
+                "omitempty": true
               },
               "hidden": {
                 "type": "integer",
-                "required": false
+                "required": false,
+                "omitempty": true
               },
               "status": {
                 "type": "string",
@@ -1296,19 +3867,23 @@
         },
         "error": {
           "type": "string",
-          "required": false
+          "required": false,
+          "omitempty": true
         },
         "finished_at": {
           "type": "integer",
-          "required": false
+          "required": false,
+          "omitempty": true
         },
         "index_generation": {
           "type": "integer",
-          "required": false
+          "required": false,
+          "omitempty": true
         },
         "joined": {
           "type": "boolean",
-          "required": false
+          "required": false,
+          "omitempty": true
         },
         "max_proposals": {
           "type": "integer",
@@ -1325,17 +3900,20 @@
         "proposals": {
           "type": "array",
           "required": true,
+          "nullable": true,
           "items": {
             "type": "object",
             "required": false,
             "fields": {
               "attached_item_id": {
                 "type": "string",
-                "required": false
+                "required": false,
+                "omitempty": true
               },
               "attached_item_title": {
                 "type": "string",
-                "required": false
+                "required": false,
+                "omitempty": true
               },
               "category": {
                 "type": "string",
@@ -1356,6 +3934,7 @@
               "labels": {
                 "type": "array",
                 "required": true,
+                "nullable": true,
                 "items": {
                   "type": "string",
                   "required": false
@@ -1368,6 +3947,8 @@
               "signals": {
                 "type": "array",
                 "required": false,
+                "omitempty": true,
+                "nullable": true,
                 "items": {
                   "type": "object",
                   "required": false,
@@ -1404,13 +3985,45 @@
         },
         "since": {
           "type": "string",
-          "required": false
+          "required": false,
+          "omitempty": true
         },
         "started_at": {
           "type": "integer",
           "required": true
         },
         "state": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "running",
+            "done",
+            "deadline",
+            "cancelled",
+            "failed"
+          ]
+        }
+      }
+    },
+    "ServeCancelParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "id": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "ServeCancelResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "cancelled": {
+          "type": "boolean",
+          "required": true
+        },
+        "id": {
           "type": "string",
           "required": true
         }
@@ -1427,23 +4040,64 @@
         "continue": {
           "type": "object",
           "required": false,
+          "omitempty": true,
           "nullable": true,
           "fields": {
+            "budget_exceeded": {
+              "type": "boolean",
+              "required": false,
+              "omitempty": true
+            },
+            "cost_usd": {
+              "type": "number",
+              "required": false,
+              "omitempty": true
+            },
             "idle_deadline": {
               "type": "integer",
-              "required": false
+              "required": false,
+              "omitempty": true
             },
             "max_turns": {
               "type": "integer",
               "required": true
             },
+            "no_progress_steps": {
+              "type": "integer",
+              "required": false,
+              "omitempty": true
+            },
+            "repeated": {
+              "type": "boolean",
+              "required": false,
+              "omitempty": true
+            },
             "request_id": {
               "type": "string",
-              "required": false
+              "required": false,
+              "omitempty": true
+            },
+            "stalled": {
+              "type": "boolean",
+              "required": false,
+              "omitempty": true
             },
             "state": {
               "type": "string",
-              "required": true
+              "required": true,
+              "enum": [
+                "delivered",
+                "queued",
+                "parked",
+                "running",
+                "unresolved",
+                "ended"
+              ]
+            },
+            "truncated_by_steps": {
+              "type": "boolean",
+              "required": false,
+              "omitempty": true
             },
             "turn": {
               "type": "integer",
@@ -1469,7 +4123,8 @@
         },
         "provider": {
           "type": "string",
-          "required": false
+          "required": false,
+          "omitempty": true
         },
         "session_id": {
           "type": "string",
@@ -1485,6 +4140,14 @@
           "type": "boolean",
           "required": true
         },
+        "controller_state": {
+          "type": "string",
+          "required": true
+        },
+        "has_controller": {
+          "type": "boolean",
+          "required": true
+        },
         "idle_exit_ms": {
           "type": "integer",
           "required": true
@@ -1492,6 +4155,7 @@
         "jobs": {
           "type": "array",
           "required": true,
+          "nullable": true,
           "items": {
             "type": "object",
             "required": false,
@@ -1503,23 +4167,64 @@
               "continue": {
                 "type": "object",
                 "required": false,
+                "omitempty": true,
                 "nullable": true,
                 "fields": {
+                  "budget_exceeded": {
+                    "type": "boolean",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "cost_usd": {
+                    "type": "number",
+                    "required": false,
+                    "omitempty": true
+                  },
                   "idle_deadline": {
                     "type": "integer",
-                    "required": false
+                    "required": false,
+                    "omitempty": true
                   },
                   "max_turns": {
                     "type": "integer",
                     "required": true
                   },
+                  "no_progress_steps": {
+                    "type": "integer",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "repeated": {
+                    "type": "boolean",
+                    "required": false,
+                    "omitempty": true
+                  },
                   "request_id": {
                     "type": "string",
-                    "required": false
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "stalled": {
+                    "type": "boolean",
+                    "required": false,
+                    "omitempty": true
                   },
                   "state": {
                     "type": "string",
-                    "required": true
+                    "required": true,
+                    "enum": [
+                      "delivered",
+                      "queued",
+                      "parked",
+                      "running",
+                      "unresolved",
+                      "ended"
+                    ]
+                  },
+                  "truncated_by_steps": {
+                    "type": "boolean",
+                    "required": false,
+                    "omitempty": true
                   },
                   "turn": {
                     "type": "integer",
@@ -1545,7 +4250,8 @@
               },
               "provider": {
                 "type": "string",
-                "required": false
+                "required": false,
+                "omitempty": true
               },
               "session_id": {
                 "type": "string",
@@ -1565,6 +4271,10 @@
         "protocol": {
           "type": "integer",
           "required": true
+        },
+        "waiting_clients": {
+          "type": "integer",
+          "required": true
         }
       }
     },
@@ -1574,7 +4284,8 @@
       "fields": {
         "wait_ms": {
           "type": "integer",
-          "required": false
+          "required": false,
+          "omitempty": true
         }
       }
     },
@@ -1585,6 +4296,7 @@
         "pending": {
           "type": "array",
           "required": true,
+          "nullable": true,
           "items": {
             "type": "string",
             "required": false
@@ -1593,6 +4305,7 @@
         "stopped": {
           "type": "array",
           "required": true,
+          "nullable": true,
           "items": {
             "type": "string",
             "required": false
@@ -1614,26 +4327,161 @@
         }
       }
     },
+    "SettleParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "assume_prefill": {
+          "type": "boolean",
+          "required": false,
+          "omitempty": true
+        },
+        "content": {
+          "type": "string",
+          "required": true
+        },
+        "finish_reason": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "max_tokens_applied": {
+          "type": "integer",
+          "required": false,
+          "omitempty": true
+        },
+        "output_tokens": {
+          "type": "integer",
+          "required": false,
+          "omitempty": true
+        },
+        "reasoning_out_of_band": {
+          "type": "boolean",
+          "required": false,
+          "omitempty": true
+        },
+        "server_parsed_calls": {
+          "type": "boolean",
+          "required": false,
+          "omitempty": true
+        },
+        "tools": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "object",
+            "required": false,
+            "fields": {
+              "description": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "input_schema": {
+                "type": "any",
+                "required": false,
+                "omitempty": true
+              },
+              "name": {
+                "type": "string",
+                "required": true
+              }
+            }
+          }
+        }
+      }
+    },
+    "SettleResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "calls": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "object",
+            "required": false,
+            "fields": {
+              "arguments": {
+                "type": "string",
+                "required": true
+              },
+              "name": {
+                "type": "string",
+                "required": true
+              }
+            }
+          }
+        },
+        "format": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "prefill_disproved": {
+          "type": "boolean",
+          "required": false,
+          "omitempty": true
+        },
+        "reasoning": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "reclassified": {
+          "type": "boolean",
+          "required": false,
+          "omitempty": true
+        },
+        "retry_message": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "text": {
+          "type": "string",
+          "required": true
+        },
+        "truncated": {
+          "type": "boolean",
+          "required": false,
+          "omitempty": true
+        },
+        "truncated_mid_call": {
+          "type": "boolean",
+          "required": false,
+          "omitempty": true
+        }
+      }
+    },
     "SuggestParams": {
       "type": "object",
       "required": false,
       "fields": {
         "limit": {
           "type": "integer",
-          "required": false
+          "required": false,
+          "omitempty": true
         },
         "max_priority": {
           "type": "integer",
           "required": false,
+          "omitempty": true,
           "nullable": true
         },
         "repository_id": {
           "type": "string",
-          "required": false
+          "required": false,
+          "omitempty": true
         },
         "request_id": {
           "type": "string",
-          "required": false
+          "required": false,
+          "omitempty": true
         }
       }
     },
@@ -1644,6 +4492,7 @@
         "blocked": {
           "type": "array",
           "required": true,
+          "nullable": true,
           "items": {
             "type": "object",
             "required": false,
@@ -1651,6 +4500,7 @@
               "blocked_by": {
                 "type": "array",
                 "required": true,
+                "nullable": true,
                 "items": {
                   "type": "string",
                   "required": false
@@ -1729,11 +4579,13 @@
         },
         "request_id": {
           "type": "string",
-          "required": false
+          "required": false,
+          "omitempty": true
         },
         "suggestions": {
           "type": "array",
           "required": true,
+          "nullable": true,
           "items": {
             "type": "object",
             "required": false,
@@ -1761,6 +4613,7 @@
               "signals": {
                 "type": "array",
                 "required": true,
+                "nullable": true,
                 "items": {
                   "type": "object",
                   "required": false,
@@ -1811,6 +4664,30 @@
         }
       }
     },
+    "VerifyCancelParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "request_id": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "VerifyCancelResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "cancelled": {
+          "type": "boolean",
+          "required": true
+        },
+        "request_id": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
     "VerifyGetParams": {
       "type": "object",
       "required": false,
@@ -1821,7 +4698,8 @@
         },
         "request_id": {
           "type": "string",
-          "required": false
+          "required": false,
+          "omitempty": true
         }
       }
     },
@@ -1848,6 +4726,7 @@
                 "paths": {
                   "type": "array",
                   "required": true,
+                  "nullable": true,
                   "items": {
                     "type": "string",
                     "required": false
@@ -1866,6 +4745,7 @@
             "criteria": {
               "type": "array",
               "required": true,
+              "nullable": true,
               "items": {
                 "type": "object",
                 "required": false,
@@ -1873,6 +4753,7 @@
                   "findings": {
                     "type": "array",
                     "required": true,
+                    "nullable": true,
                     "items": {
                       "type": "string",
                       "required": false
@@ -1904,6 +4785,7 @@
             "degraded": {
               "type": "array",
               "required": true,
+              "nullable": true,
               "items": {
                 "type": "string",
                 "required": false
@@ -1937,6 +4819,7 @@
                 "degraded": {
                   "type": "array",
                   "required": true,
+                  "nullable": true,
                   "items": {
                     "type": "string",
                     "required": false
@@ -1949,6 +4832,7 @@
                 "findings": {
                   "type": "array",
                   "required": true,
+                  "nullable": true,
                   "items": {
                     "type": "string",
                     "required": false
@@ -1957,6 +4841,7 @@
                 "omitted": {
                   "type": "array",
                   "required": true,
+                  "nullable": true,
                   "items": {
                     "type": "string",
                     "required": false
@@ -1996,6 +4881,7 @@
                 "candidates": {
                   "type": "array",
                   "required": true,
+                  "nullable": true,
                   "items": {
                     "type": "string",
                     "required": false
@@ -2046,6 +4932,11 @@
         "base": {
           "type": "string",
           "required": true
+        },
+        "budget_envelope": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
         },
         "head": {
           "type": "string",
