@@ -1,9 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import type { IssueInfo } from "../ops/model";
+import type { TaskCard } from "./client";
 import type { IssueSyncLink, OutboxEntry } from "./githubSync";
 import {
   buildOutboxIdempotencyKey,
   describeSyncField,
+  findLinkedTaskForIssue,
   isActiveOutboxEntry,
   issueInfoToSnapshot,
   parseGitHubRepoSlug,
@@ -218,6 +220,57 @@ describe("syncChipForCard", () => {
       tone: "accent",
       state: "pushing",
     });
+  });
+
+  it("reports Outbox stale instead of Synced when outboxUnavailable is true and no active entry is known", () => {
+    expect(syncChipForCard(makeLink({ issue_number: 142 }), [], { outboxUnavailable: true })).toMatchObject({
+      label: "#142 Outbox stale",
+      tone: "warn",
+      state: "outbox_unavailable",
+    });
+    // Preserved outcome_unknown entry still takes precedence over outboxUnavailable
+    expect(
+      syncChipForCard(makeLink({ issue_number: 142 }), [makeOutbox({ state: "outcome_unknown" })], { outboxUnavailable: true }),
+    ).toMatchObject({
+      label: "#142 Delivery unknown",
+      tone: "warn",
+      state: "outcome_unknown",
+    });
+  });
+});
+
+describe("findLinkedTaskForIssue", () => {
+  const makeCard = (id: string, title: string): TaskCard => ({
+    id,
+    revision: 1,
+    updated_at: 1700000000,
+    title,
+    kind: "bug",
+    status: "ready",
+    priority: 2,
+    severity: null,
+    owner: null,
+    due_at: null,
+    labels: [],
+    repository_ids: ["repo-1"],
+    primary_repository_id: "repo-1",
+    home_workspace_id: null,
+    position: 0,
+    parent_item_id: null,
+    archived: false,
+    completed_at: null,
+  });
+
+  it("resolves a task from durable sync links even when title/label markers were replaced", () => {
+    const renamed = makeCard("task-1", "Renamed after accepting inbound title");
+    const links = new Map<string, IssueSyncLink>([
+      ["task-1", makeLink({ task_id: "task-1", repo_slug: "acme/waylode", issue_number: 142 })],
+    ]);
+
+    expect(findLinkedTaskForIssue([renamed], links, 142, "acme/waylode")).toBe(renamed);
+    expect(findLinkedTaskForIssue([renamed], links, 142, "ACME/WAYLODE")).toBe(renamed);
+    expect(findLinkedTaskForIssue([renamed], links, 142, "other/repo")).toBeUndefined();
+    expect(findLinkedTaskForIssue([renamed], links, 999, "acme/waylode")).toBeUndefined();
   });
 });
 

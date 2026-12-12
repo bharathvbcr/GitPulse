@@ -7,6 +7,7 @@
  */
 
 import type { IssueInfo } from "../ops/model";
+import type { TaskCard } from "./client";
 import {
   listGitHubIssueSync,
   listOutboxEntries,
@@ -28,7 +29,7 @@ export interface SyncCardChip {
   /** Tooltip describing the sync or outbox state in full. */
   title: string;
   /** Machine-readable state for styling and tests. */
-  state: "conflict" | "outcome_unknown" | "failed" | "pushing" | "pending_proposal" | "synced";
+  state: "conflict" | "outcome_unknown" | "failed" | "pushing" | "pending_proposal" | "outbox_unavailable" | "synced";
   issueNumber: number | null;
 }
 
@@ -102,14 +103,39 @@ export function isActiveOutboxEntry(entry: Pick<OutboxEntry, "state">): boolean 
 }
 
 /**
+ * Resolves a task for a GitHub issue from loaded durable sync links first,
+ * matching the link's issue number and repository slug before falling back
+ * to title/label marker heuristics.
+ */
+export function findLinkedTaskForIssue(
+  tasks: readonly TaskCard[] | null,
+  syncLinksByTask: ReadonlyMap<string, IssueSyncLink>,
+  issueNumber: number,
+  repoSlug?: string | null,
+): TaskCard | undefined {
+  if (!Array.isArray(tasks) || issueNumber <= 0 || syncLinksByTask.size === 0) return undefined;
+  const normalizedSlug = typeof repoSlug === "string" && repoSlug.trim() ? repoSlug.trim().toLowerCase() : null;
+  for (const task of tasks) {
+    const link = syncLinksByTask.get(task.id);
+    if (!link || link.issue_number !== issueNumber) continue;
+    if (normalizedSlug && link.repo_slug.trim().toLowerCase() !== normalizedSlug) continue;
+    return task;
+  }
+  return undefined;
+}
+
+/**
  * Selects the single concise sync status chip to show on a TaskBoard card.
  *
  * Enforces the one-chip-per-card rule by prioritizing actionable outbox states
- * over inbound proposals over clean synced links.
+ * over inbound proposals over clean synced links. When `outboxUnavailable` is
+ * true and no active outbox entry is already known, surfaces a stale warning
+ * instead of falsely reporting a healthy "Synced" state.
  */
 export function syncChipForCard(
   link: IssueSyncLink | undefined,
   outboxEntries: readonly OutboxEntry[] | undefined = undefined,
+  options: { outboxUnavailable?: boolean } = {},
 ): SyncCardChip | null {
   const activeEntries = (outboxEntries ?? []).filter(isActiveOutboxEntry);
   const issueNum = link?.issue_number ?? activeEntries.find((e) => e.issue_number !== null)?.issue_number ?? null;
@@ -175,6 +201,16 @@ export function syncChipForCard(
       tone: "warn",
       title: `${link.repo_slug} #${link.issue_number} has ${count} changed field${count === 1 ? "" : "s"} waiting for review.`,
       state: "pending_proposal",
+      issueNumber: link.issue_number,
+    };
+  }
+
+  if (options.outboxUnavailable) {
+    return {
+      label: `${prefix}Outbox stale`,
+      tone: "warn",
+      title: `Linked to ${link.repo_slug} #${link.issue_number}, but outbox status is currently unavailable. Refreshing automatically.`,
+      state: "outbox_unavailable",
       issueNumber: link.issue_number,
     };
   }

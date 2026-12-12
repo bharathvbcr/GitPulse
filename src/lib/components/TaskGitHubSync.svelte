@@ -23,7 +23,6 @@
     enqueueOutboxWrite,
     getGitHubIssueSync,
     linkGitHubIssue,
-    listOutboxEntries,
     pollGitHubIssue,
     previewOutboxWrite,
     type IssueSyncLink,
@@ -35,6 +34,7 @@
     buildOutboxIdempotencyKey,
     describeSyncField,
     isActiveOutboxEntry,
+    listAllOutboxEntries,
     summarizeOutboxConflicts,
   } from "../workbench/githubSyncUi";
 
@@ -45,6 +45,7 @@
     disabled = false,
     onTaskUpdated,
     onSyncChanged,
+    onAcceptingChange,
   }: {
     task: Task;
     repoPath?: string;
@@ -52,12 +53,14 @@
     disabled?: boolean;
     onTaskUpdated: (saved: Task) => void;
     onSyncChanged?: () => void;
+    onAcceptingChange?: (accepting: boolean) => void;
   } = $props();
 
   let link = $state<IssueSyncLink | null>(null);
   let outboxEntries = $state<OutboxEntry[]>([]);
   let loading = $state(false);
   let loadError = $state("");
+  let outboxLoadError = $state("");
   let actionError = $state("");
   let statusNote = $state("");
 
@@ -72,6 +75,7 @@
 
   let selectedFields = $state<SyncField[]>([]);
   let preview = $state<OutboxPreview | null>(null);
+  let previewIdempotencyKey = $state<string | null>(null);
   let pushConfirmed = $state(false);
 
   let disposed = false;
@@ -79,6 +83,7 @@
 
   onDestroy(() => {
     disposed = true;
+    if (accepting) onAcceptingChange?.(false);
   });
 
   const activeOutbox = $derived(outboxEntries.filter(isActiveOutboxEntry));
@@ -116,26 +121,28 @@
     const ticket = ++loadTicket;
     loading = true;
     loadError = "";
+    outboxLoadError = "";
     try {
-      const [linkResult, outboxResult] = await Promise.all([
+      const [linkOutcome, outboxOutcome] = await Promise.allSettled([
         getGitHubIssueSync({ task_id: taskId }).catch((cause: unknown) => {
           if (cause instanceof WorkbenchError && cause.code === "not_found") return null;
           throw cause;
         }),
-        listOutboxEntries({ task_id: taskId, limit: 25 }).catch(() => ({
-          items: [] as OutboxEntry[],
-          total: 0,
-          has_more: false,
-          next_cursor: null,
-        })),
+        listAllOutboxEntries({ task_id: taskId }),
       ]);
       if (disposed || ticket !== loadTicket) return;
-      link = linkResult;
-      outboxEntries = outboxResult.items;
-      syncSelectedFields(linkResult);
-    } catch (cause) {
-      if (disposed || ticket !== loadTicket) return;
-      loadError = explainError(cause);
+      if (linkOutcome.status === "fulfilled") {
+        link = linkOutcome.value;
+        syncSelectedFields(linkOutcome.value);
+      } else {
+        loadError = explainError(linkOutcome.reason);
+      }
+      if (outboxOutcome.status === "fulfilled") {
+        outboxEntries = outboxOutcome.value;
+        outboxLoadError = "";
+      } else {
+        outboxLoadError = `Outbox status unavailable: ${explainError(outboxOutcome.reason)}`;
+      }
     } finally {
       if (!disposed && ticket === loadTicket) loading = false;
     }
@@ -145,9 +152,11 @@
     const id = task.id;
     untrack(() => {
       preview = null;
+      previewIdempotencyKey = null;
       pushConfirmed = false;
       actionError = "";
       statusNote = "";
+      outboxLoadError = "";
       void loadSyncData(id);
     });
   });
@@ -189,11 +198,14 @@
       link = updated;
       if (!nextValue) {
         preview = null;
+        previewIdempotencyKey = null;
         pushConfirmed = false;
       }
       statusNote = nextValue
         ? "Outbound GitHub writes enabled for this linked issue."
-        : "Outbound GitHub writes disabled for this linked issue.";
+        : activeOutbox.length > 0
+          ? "Outbound GitHub writes disabled for new pushes. Cancel any queued entries below separately."
+          : "Outbound GitHub writes disabled for this linked issue.";
       onSyncChanged?.();
     } catch (cause) {
       if (!disposed) actionError = explainError(cause);
@@ -237,6 +249,7 @@
       return;
     }
     accepting = true;
+    onAcceptingChange?.(true);
     actionError = "";
     statusNote = "";
     try {
@@ -258,6 +271,7 @@
       if (!disposed) actionError = explainError(cause);
     } finally {
       if (!disposed) accepting = false;
+      onAcceptingChange?.(false);
     }
   }
 
@@ -301,6 +315,7 @@
       });
       if (disposed) return;
       preview = result;
+      previewIdempotencyKey = buildOutboxIdempotencyKey(task.id, result.op, result.payload_digest);
       pushConfirmed = false;
     } catch (cause) {
       if (!disposed) actionError = explainError(cause);
@@ -315,7 +330,7 @@
     actionError = "";
     statusNote = "";
     try {
-      const idempotencyKey = buildOutboxIdempotencyKey(task.id, preview.op, preview.payload_digest);
+      const idempotencyKey = previewIdempotencyKey ?? buildOutboxIdempotencyKey(task.id, preview.op, preview.payload_digest);
       const enqueued = await enqueueOutboxWrite({
         task_id: task.id,
         op: preview.op,
@@ -327,13 +342,17 @@
         idempotency_key: idempotencyKey,
       });
       if (disposed) return;
+      // Once durable enqueue commits, clear the confirmation preview so a
+      // delivery failure surfaces the existing outbox entry instead of
+      // allowing a duplicate enqueue with a fresh key.
+      preview = null;
+      previewIdempotencyKey = null;
+      pushConfirmed = false;
       const delivered = await deliverOutboxEntry({
         id: enqueued.id,
         repo_path: repoPath,
       });
       if (disposed) return;
-      preview = null;
-      pushConfirmed = false;
       await loadSyncData(task.id);
       if (disposed) return;
       if (delivered.state === "delivered") {
@@ -415,7 +434,7 @@
   }
 </script>
 
-{#if link || activeOutbox.length > 0 || loadError}
+{#if link || activeOutbox.length > 0 || loadError || outboxLoadError}
   <section class="gh-sync" data-testid="task-github-sync" data-ephemeral>
     <div class="gh-sync-head">
       <h3 class="gh-sync-title">
@@ -431,6 +450,14 @@
 
     {#if loadError}
       <div class="gp-notice" data-tone="danger" role="alert">{loadError}</div>
+    {/if}
+    {#if outboxLoadError}
+      <div class="gp-notice" data-tone="warn" role="status" data-testid="task-sync-outbox-error">
+        <span>{outboxLoadError}</span>
+        <button type="button" class="gp-btn shrink-0" data-size="sm" disabled={busy} onclick={() => void loadSyncData(task.id)}>
+          Refresh
+        </button>
+      </div>
     {/if}
 
     {#if link}
@@ -610,7 +637,8 @@
               {/if}
               {#if preview.payload.fields.includes("body")}
                 <div class="gh-diff-add">
-                  + Body: {preview.payload.body.trim() ? preview.payload.body.trim().slice(0, 140) : "(empty)"}{preview.payload.body.trim().length > 140 ? "…" : ""}
+                  <span>+ Body:</span>
+                  <pre class="gh-diff-body" data-testid="task-sync-preview-body">{preview.payload.body.trim() ? preview.payload.body : "(empty)"}</pre>
                 </div>
               {/if}
               {#if preview.payload.fields.includes("labels")}
@@ -671,7 +699,7 @@
                 data-size="sm"
                 data-testid="task-sync-cancel-preview-btn"
                 disabled={delivering}
-                onclick={() => { preview = null; pushConfirmed = false; }}
+                onclick={() => { preview = null; previewIdempotencyKey = null; pushConfirmed = false; }}
               >
                 Cancel
               </button>
@@ -715,8 +743,17 @@
                   <div><strong>Remote state:</strong> {entry.conflict.remote.state}</div>
                 </div>
               {/if}
+              {#if entry.state === "outcome_unknown"}
+                <p class="gh-entry-note">
+                  Reconcile with GitHub first. Cancelling only clears local tracking and does not undo updates already applied on GitHub.
+                </p>
+              {:else if entry.state === "pending" && link && !link.outbound_opt_in}
+                <p class="gh-entry-note">
+                  Outbound writes are disabled for new pushes. Cancel this queued entry or re-enable outbound writes to deliver it.
+                </p>
+              {/if}
               <div class="gh-actions">
-                {#if entry.state === "pending" || entry.state === "outcome_unknown"}
+                {#if entry.state === "outcome_unknown" || (entry.state === "pending" && (!link || link.outbound_opt_in))}
                   <button
                     type="button"
                     class="gp-btn"
@@ -742,6 +779,7 @@
                     data-size="sm"
                     data-testid="task-sync-outbox-cancel"
                     disabled={busy}
+                    title={entry.state === "outcome_unknown" ? "Clears local tracking only; does not undo changes already applied on GitHub" : "Cancel this queued outbox entry"}
                     onclick={() => void cancelEntry(entry)}
                   >
                     {#if cancellingId === entry.id}
@@ -749,7 +787,7 @@
                     {:else}
                       <X size={12} />
                     {/if}
-                    <span>Cancel entry</span>
+                    <span>{entry.state === "outcome_unknown" ? "Cancel entry (local only)" : "Cancel entry"}</span>
                   </button>
                 {/if}
               </div>
@@ -923,6 +961,18 @@
   }
   .gh-diff-add {
     color: rgb(var(--c-ok));
+  }
+  .gh-diff-body {
+    margin: 2px 0 0;
+    padding: 4px 6px;
+    max-height: 180px;
+    overflow: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+    border-radius: var(--gp-r-sm);
+    background: rgb(var(--c-bg) / 0.65);
+    font-family: inherit;
+    font-size: inherit;
   }
   .gh-digest {
     margin-top: 4px;

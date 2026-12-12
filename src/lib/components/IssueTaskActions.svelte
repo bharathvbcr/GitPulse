@@ -17,7 +17,7 @@
   import {
     batchCreateTasksFromIssues,
     createTaskFromIssue,
-    findTaskForIssue,
+    findTaskForIssue as findTaskForIssueHeuristic,
     linkedIssueNumber,
     listAllRepositoryTasks,
     TASK_CATALOG_UNREAD_MESSAGE,
@@ -28,6 +28,7 @@
     type IssueSyncLink,
   } from "../workbench/githubSync";
   import {
+    findLinkedTaskForIssue,
     issueInfoToSnapshot,
     listAllGitHubIssueSync,
     parseGitHubRepoSlug,
@@ -79,15 +80,37 @@
   let repoTasksError = $state<string | null>(null);
   let repoRemoteSlug = $state<string | null>(null);
   let syncLinksByTask = $state<ReadonlyMap<string, IssueSyncLink>>(new Map());
+  /** Saved task IDs keyed by issue number whose initial `github_sync.link` failed and can be retried link-only. */
+  let pendingLinkRetries = $state<ReadonlyMap<number, string>>(new Map());
   let taskAddingNumber = $state<number | null>(null);
+  let linkingIssueNumber = $state<number | null>(null);
   let pollingIssueNumber = $state<number | null>(null);
   let batchAdding = $state(false);
+
+  /**
+   * Resolves an imported task from loaded durable sync links first (matching
+   * issue number and repository slug), falling back to the title/label marker
+   * heuristic only for legacy unlinked tasks.
+   */
+  function findTaskForIssue(tasks: readonly TaskCard[] | null, issueNumber: number): TaskCard | undefined {
+    if (!Array.isArray(tasks) || issueNumber <= 0) return undefined;
+    const matchedIssue = issues.find((item) => item.number === issueNumber);
+    const slug = matchedIssue ? resolveIssueSlug(matchedIssue) : repoRemoteSlug;
+    return findLinkedTaskForIssue(tasks, syncLinksByTask, issueNumber, slug)
+      ?? findTaskForIssueHeuristic(tasks, issueNumber);
+  }
 
   const unimportedIssues = $derived(issues.filter((issue) => !findTaskForIssue(repoTasks, issue.number)));
   // Unknown, not zero: with no catalog every issue would look new.
   const unimportedCount = $derived(repoTasks === null ? 0 : unimportedIssues.length);
   const importPaused = $derived(repoTasks === null && issues.length > 0);
-  const working = $derived(reporting || batchAdding || taskAddingNumber !== null || pollingIssueNumber !== null);
+  const working = $derived(
+    reporting ||
+      batchAdding ||
+      taskAddingNumber !== null ||
+      linkingIssueNumber !== null ||
+      pollingIssueNumber !== null,
+  );
 
   async function openExternal(url: string) {
     try {
@@ -166,7 +189,15 @@
         repoTasks = tasks;
         repoTasksError = null;
         repoRemoteSlug = parseGitHubRepoSlug(registered.remote_url);
-        syncLinksByTask = new Map(links.map((item) => [item.task_id, item]));
+        const nextLinks = new Map(links.map((item) => [item.task_id, item]));
+        syncLinksByTask = nextLinks;
+        if (pendingLinkRetries.size > 0) {
+          const remaining = new Map<number, string>();
+          for (const [issueNumber, taskId] of pendingLinkRetries) {
+            if (!nextLinks.has(taskId)) remaining.set(issueNumber, taskId);
+          }
+          pendingLinkRetries = remaining;
+        }
       }
     } catch (err) {
       // Unknown, not empty: importing against a catalog that was not read
@@ -186,6 +217,17 @@
     const next = new Map(syncLinksByTask);
     next.set(link.task_id, link);
     syncLinksByTask = next;
+    if (pendingLinkRetries.has(link.issue_number)) {
+      const remaining = new Map(pendingLinkRetries);
+      remaining.delete(link.issue_number);
+      pendingLinkRetries = remaining;
+    }
+  }
+
+  function rememberPendingLinkRetry(issueNumber: number, taskId: string) {
+    const next = new Map(pendingLinkRetries);
+    next.set(issueNumber, taskId);
+    pendingLinkRetries = next;
   }
 
   async function linkCreatedTask(taskId: string, issue: IssueInfo): Promise<IssueSyncLink | null> {
@@ -201,6 +243,30 @@
     });
     recordSyncLink(link);
     return link;
+  }
+
+  async function retryLinkIssue(issue: IssueInfo, taskId: string) {
+    const repoPath = $repoStore.currentPath;
+    if (!repoPath || working) return;
+    linkingIssueNumber = issue.number;
+    notice = null;
+    try {
+      const linked = await linkCreatedTask(taskId, issue);
+      if ($repoStore.currentPath !== repoPath) return;
+      if (linked) {
+        toastStore.success(`Linked issue #${issue.number} for two-way sync`);
+        say(`Linked existing task for issue #${issue.number} to GitHub sync.`, { tasks: true });
+      } else {
+        say(`Couldn't resolve a GitHub repository slug for issue #${issue.number}.`, { tone: "danger" });
+      }
+    } catch (err) {
+      if ($repoStore.currentPath === repoPath) {
+        rememberPendingLinkRetry(issue.number, taskId);
+        say(failure("link", `issue #${issue.number}`, err), { tone: "danger" });
+      }
+    } finally {
+      linkingIssueNumber = null;
+    }
   }
 
   async function syncIssueNow(issue: IssueInfo, link: IssueSyncLink) {
@@ -252,7 +318,8 @@
         try {
           await linkCreatedTask(saved.id, issue);
         } catch (linkErr) {
-          linkWarning = ` (${failure("link", "GitHub sync", linkErr)})`;
+          rememberPendingLinkRetry(issue.number, saved.id);
+          linkWarning = ` (${failure("link", "GitHub sync", linkErr)} Use Link sync on the row to link without creating another task.)`;
         }
         toastStore.success(`Created task for issue #${issue.number}`);
         say(`Task [#${issue.number}] created. Available on the Tasks board for agent handoff.${linkWarning}`, {
@@ -302,6 +369,7 @@
           try {
             await linkCreatedTask(created.id, matched);
           } catch {
+            rememberPendingLinkRetry(matched.number, created.id);
             linkFailures += 1;
           }
         }
@@ -310,7 +378,7 @@
             `Created ${result.created.length} task${result.created.length === 1 ? "" : "s"} from GitHub issues`,
           );
           const linkNote = linkFailures > 0
-            ? ` ${linkFailures} couldn't be linked for two-way sync.`
+            ? ` ${linkFailures} couldn't be linked for two-way sync. Use Link sync on those rows to link the saved tasks.`
             : "";
           say(`Added ${result.created.length} task${result.created.length === 1 ? "" : "s"} to Tasks board for agent handoff.${linkNote}`, {
             tone: linkFailures > 0 ? "danger" : "info",
@@ -369,6 +437,7 @@
       repoTasksError = null;
       repoRemoteSlug = null;
       syncLinksByTask = new Map();
+      pendingLinkRetries = new Map();
       notice = null;
       reportOpen = false;
       if (repo) void loadRepoTasks(repo);
@@ -393,6 +462,7 @@
 {#snippet rowAction(issue: IssueInfo)}
   {@const inTask = findTaskForIssue(repoTasks, issue.number)}
   {@const syncLink = inTask ? syncLinksByTask.get(inTask.id) : undefined}
+  {@const pendingRetryTaskId = !syncLink ? pendingLinkRetries.get(issue.number) : undefined}
   {#if inTask}
     <button
       type="button"
@@ -432,6 +502,24 @@
         {:else}
           <RefreshCw size={11} />
           <span>Sync now</span>
+        {/if}
+      </button>
+    {:else if pendingRetryTaskId}
+      <button
+        type="button"
+        class="gp-btn"
+        data-size="sm"
+        data-testid="issue-sync-link-retry"
+        onclick={() => void retryLinkIssue(issue, pendingRetryTaskId)}
+        disabled={working}
+        title={`Link the existing task for issue #${issue.number} to GitHub sync without creating a duplicate task`}
+      >
+        {#if linkingIssueNumber === issue.number}
+          <LoaderCircle size={11} class="animate-spin text-accent" />
+          <span>Linking…</span>
+        {:else}
+          <RefreshCw size={11} />
+          <span>Link sync</span>
         {/if}
       </button>
     {/if}

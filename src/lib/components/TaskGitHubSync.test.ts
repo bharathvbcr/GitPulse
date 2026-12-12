@@ -34,6 +34,8 @@ const sampleTask: Task = {
   checklist: [],
   links: [],
   parent_item_id: null,
+  archived: false,
+  completed_at: null,
 };
 
 describe("TaskGitHubSync component & guardrails", () => {
@@ -50,7 +52,7 @@ describe("TaskGitHubSync component & guardrails", () => {
 
   it("wires link metadata, outbound opt-in toggle, Poll now, and inbound proposal controls", () => {
     expect(syncSource).toContain("getGitHubIssueSync({ task_id: taskId })");
-    expect(syncSource).toContain("listOutboxEntries({ task_id: taskId");
+    expect(syncSource).toContain("listAllOutboxEntries({ task_id: taskId })");
     expect(syncSource).toContain("linkGitHubIssue({");
     expect(syncSource).toContain("outbound_opt_in: nextValue");
     expect(syncSource).toContain("pollGitHubIssue({");
@@ -113,13 +115,14 @@ describe("TaskEditor and TaskBoard GitHub sync wiring", () => {
     expect(editorSource).toContain('import TaskGitHubSync from "./TaskGitHubSync.svelte"');
     expect(editorSource).toContain("<TaskGitHubSync");
     expect(editorSource).toContain("onTaskUpdated={applied}");
+    expect(editorSource).toContain("onAcceptingChange={(busy) => { syncAccepting = busy; }}");
     expect(syncSource).toContain("data-ephemeral");
   });
 
   it("renders a single concise sync chip in both boardCard and listRow and exposes Sync issues in TaskBoard toolbar", () => {
     expect(boardSource).toContain("listAllGitHubIssueSync");
     expect(boardSource).toContain("listAllOutboxEntries");
-    expect(boardSource).toContain("syncChipForCard(syncLinks.get(card.id), outboxByTask.get(card.id))");
+    expect(boardSource).toContain("syncChipForCard(syncLinks.get(card.id), outboxByTask.get(card.id), { outboxUnavailable })");
     expect(boardSource.match(/data-testid="card-github-sync"/g)?.length).toBe(2);
     expect(boardSource).toContain('data-testid="task-sync-issues-btn"');
     expect(boardSource).toContain("pollLinkedIssuesBatch(");

@@ -84,6 +84,8 @@
   let pendingDelete = $state<{ id: string; request_id: string; expected_revision: number } | null>(null);
   let dirty = $state(false);
   let enhancementBusy = $state(false);
+  /** True while GitHub sync is applying an inbound proposal and refreshing the saved task. */
+  let syncAccepting = $state(false);
   /** Unsaved edits to a suggestion; also part of `enhancementBusy` (see `onEditing`). */
   let suggestionEditing = $state(false);
   /** Busy for a reason only waiting can end: a model run or an unconfirmed result. */
@@ -731,7 +733,7 @@
     }
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
       e.preventDefault();
-      if (enhancementBusy) { shortcutBlocked = `Wait for ${assistName} to finish before saving.`; return; }
+      if (enhancementBusy || syncAccepting) { shortcutBlocked = syncAccepting ? "Wait for GitHub sync to finish applying updates before saving." : `Wait for ${assistName} to finish before saving.`; return; }
       void save();
     }
     if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "c") {
@@ -803,7 +805,7 @@
     oninput={markDirty}
     onchange={markDirty}
   >
-    <fieldset disabled={saving || reloading || pending !== null || pendingDelete !== null}>
+    <fieldset disabled={saving || reloading || pending !== null || pendingDelete !== null || syncAccepting}>
       <div class="pane" hidden={Boolean(current) && tab !== "task"} id={panelId(group, "task")} role={current ? "tabpanel" : undefined} aria-labelledby={current ? tabId(group, "task") : undefined}>
         <!--
           One column, numbered sections, in an order `editorSections` owns.
@@ -1169,6 +1171,7 @@
                 disabled={saving || reloading || pending !== null || pendingDelete !== null || enhancementBusy}
                 onTaskUpdated={applied}
                 {onSyncChanged}
+                onAcceptingChange={(busy) => { syncAccepting = busy; }}
               />
             {/if}
           {/each}

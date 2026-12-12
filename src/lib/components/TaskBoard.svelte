@@ -155,6 +155,8 @@
   let syncLinks = $state<ReadonlyMap<string, IssueSyncLink>>(new Map());
   /** Outbox entries grouped by `task_id` for concise card status chips. */
   let outboxByTask = $state<ReadonlyMap<string, OutboxEntry[]>>(new Map());
+  /** True when the latest outbox read failed so linked cards show a stale state rather than "Synced". */
+  let outboxUnavailable = $state(false);
   /** Toolbar bulk-sync state (`Sync issues`). */
   let syncingIssues = $state(false);
   let syncIssuesProgress = $state<{ completed: number; total: number } | null>(null);
@@ -905,6 +907,7 @@
         if (candidatesComplete(set) && JSON.stringify(current.scope) === JSON.stringify(target)) inProgressCount = (pages.in_progress?.items ?? []).filter((card) => !hiddenHere(card)).length;
         keepSelected(pages);
         settled(quiet);
+        void loadGitHubSyncState(generation);
         void fillBoard(generation, key, target, current);
         return "applied";
       }
@@ -1001,6 +1004,7 @@
         if (live() && candidates === shown && shown && candidatesComplete(shown)) {
           if (JSON.stringify(current.scope) === JSON.stringify(target)) inProgressCount = (columns.in_progress?.items ?? []).filter((card) => !hiddenHere(card)).length;
           settled(true);
+          void loadGitHubSyncState(generation);
         }
         if (!stale() && candidates && canLoadMore(candidates) && !live()) background.schedule();
         return;
@@ -1088,26 +1092,33 @@
     }
   }
   async function loadGitHubSyncState(generation: number) {
-    try {
-      const [links, outbox] = await Promise.all([
-        listAllGitHubIssueSync().catch(() => [] as IssueSyncLink[]),
-        listAllOutboxEntries().catch(() => [] as OutboxEntry[]),
-      ]);
-      if (generation !== revision || disposed) return;
-      syncLinks = new Map(links.map((item) => [item.task_id, item]));
+    const [linksResult, outboxResult] = await Promise.allSettled([
+      listAllGitHubIssueSync(),
+      listAllOutboxEntries(),
+    ]);
+    if (generation !== revision || disposed) return;
+    let shouldRetry = false;
+    if (linksResult.status === "fulfilled") {
+      syncLinks = new Map(linksResult.value.map((item) => [item.task_id, item]));
+    } else {
+      shouldRetry = true;
+    }
+    if (outboxResult.status === "fulfilled") {
       const grouped = new Map<string, OutboxEntry[]>();
-      for (const entry of outbox) {
+      for (const entry of outboxResult.value) {
         const list = grouped.get(entry.task_id);
         if (list) list.push(entry);
         else grouped.set(entry.task_id, [entry]);
       }
       outboxByTask = grouped;
-    } catch {
-      if (generation === revision && !disposed) {
-        syncLinks = new Map();
-        outboxByTask = new Map();
-      }
+      outboxUnavailable = false;
+    } else {
+      // Preserve any previously known outbox state (e.g. outcome_unknown) and
+      // mark outbox status stale instead of falsely showing "Synced".
+      outboxUnavailable = true;
+      shouldRetry = true;
     }
+    if (shouldRetry) background.schedule();
   }
   function resolveTaskRepoPath(card: Pick<TaskCard, "primary_repository_id">): string | null {
     if (repositoryPath) return repositoryPath;
@@ -2812,7 +2823,7 @@
   {@const chrome = cardChrome(card, now)}
   {@const agents = agentsByTask.get(card.id)}
   {@const flag = checkoutFlag(checkouts.get(card.primary_repository_id))}
-  {@const syncChip = syncChipForCard(syncLinks.get(card.id), outboxByTask.get(card.id))}
+  {@const syncChip = syncChipForCard(syncLinks.get(card.id), outboxByTask.get(card.id), { outboxUnavailable })}
   <button
     type="button"
     class="card bg-surface"
@@ -2861,7 +2872,7 @@
   {@const chrome = cardChrome(card, now)}
   {@const agents = agentsByTask.get(card.id)}
   {@const flag = checkoutFlag(checkouts.get(card.primary_repository_id))}
-  {@const syncChip = syncChipForCard(syncLinks.get(card.id), outboxByTask.get(card.id))}
+  {@const syncChip = syncChipForCard(syncLinks.get(card.id), outboxByTask.get(card.id), { outboxUnavailable })}
   <button
     type="button"
     class="row gp-card"

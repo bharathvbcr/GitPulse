@@ -130,6 +130,8 @@ describe("IssueTaskActions task integration", () => {
     expect(source).toContain("pollGitHubIssue({");
     expect(source).toContain('data-testid="issue-sync-pending"');
     expect(source).toContain('data-testid="issue-sync-now"');
+    expect(source).toContain('data-testid="issue-sync-link-retry"');
+    expect(source).toContain("findLinkedTaskForIssue(");
     expect(source).toContain("<span>Sync now</span>");
   });
 });
