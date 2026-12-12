@@ -2343,9 +2343,23 @@ fn schedule_tool_probe_refresh(key: ToolProbeKey) {
             return;
         }
     }
-    let spawned = std::thread::Builder::new()
-        .name("gitpulse-cov-probe".into())
-        .spawn(move || {
+    struct InFlightGuard(ToolProbeKey);
+    impl Drop for InFlightGuard {
+        fn drop(&mut self) {
+            let in_flight =
+                TOOL_PROBE_IN_FLIGHT.get_or_init(|| std::sync::Mutex::new(HashSet::new()));
+            in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.0);
+        }
+    }
+
+    let spawned = crate::supervisor::spawn_one_of_many(
+        "gitpulse-cov-probe",
+        "coverage tool probe",
+        move || {
+            let _in_flight_guard = InFlightGuard(key);
             if let Some(available) = run_tool_probe_live(key) {
                 let cache = TOOL_PROBE_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
                 {
@@ -2362,13 +2376,8 @@ fn schedule_tool_probe_refresh(key: ToolProbeKey) {
                 }
                 TOOL_PROBE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
             }
-            let in_flight =
-                TOOL_PROBE_IN_FLIGHT.get_or_init(|| std::sync::Mutex::new(HashSet::new()));
-            in_flight
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&key);
-        });
+        },
+    );
     if spawned.is_err() {
         in_flight
             .lock()
