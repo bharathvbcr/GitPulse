@@ -1,5 +1,6 @@
 import { tick } from "svelte";
 import { get } from "svelte/store";
+import { interfaceStore } from "../src/lib/stores/interfaceStore";
 import { repoStore } from "../src/lib/stores/repoStore";
 import { themeStore } from "../src/lib/stores/themeStore";
 import { createChecks } from "./checks";
@@ -36,6 +37,7 @@ export async function runPopoutChecks({ state, setRoute, reportUrl }: PopoutChec
   const resultEl = document.getElementById("result");
 
   try {
+    interfaceStore.setTerminalGpu(false);
     themeStore.setTheme("dark");
     await settleFrames();
 
@@ -169,7 +171,8 @@ export async function runPopoutChecks({ state, setRoute, reportUrl }: PopoutChec
       () => `${resolveCountBeforeFallback} -> ${state.resolveRepoCalls.length}`,
     );
 
-    // 4. Detached Terminal route with explicit repo path.
+    // 4. Detached Terminal route with explicit repo path (same repo already open).
+    const resolveCountBeforeSameRepo = state.resolveRepoCalls.length;
     setRoute(`?popout=terminal&repo=${encodeURIComponent(diffRepo)}`);
     await waitFor(
       () => document.querySelector('[data-testid="popout-header"]')?.textContent?.includes("Detached Terminal") === true,
@@ -189,6 +192,11 @@ export async function runPopoutChecks({ state, setRoute, reportUrl }: PopoutChec
       "terminal header displays repository path",
       () => termHeader?.textContent?.includes(diffRepo) === true,
       () => termHeader?.textContent,
+    );
+    check(
+      "terminal route skips redundant openRepo when repoStore.currentPath already matches",
+      () => state.resolveRepoCalls.length === resolveCountBeforeSameRepo,
+      () => `${resolveCountBeforeSameRepo} -> ${state.resolveRepoCalls.length}`,
     );
 
     await waitFor(
@@ -210,11 +218,26 @@ export async function runPopoutChecks({ state, setRoute, reportUrl }: PopoutChec
       () => JSON.stringify(spawned),
     );
 
-    // Push additional output over the tauriMocks Channel and confirm it is delivered.
+    // Wait for xterm to mount and render the initial spawn banner before pushing additional output.
+    const terminalRowsText = () =>
+      [...document.querySelectorAll(".xterm-rows > div")]
+        .map((row) => row.textContent ?? "")
+        .join("\n");
+    await waitFor(
+      () => terminalRowsText().includes("popout terminal ready"),
+      "detached terminal initial banner render",
+    );
+
+    // Push additional output over the tauriMocks Channel and confirm xterm renders it.
     const pushed = state.pushTerminalOutput(spawned.id, "popout-channel-ok\r\n");
+    await waitFor(
+      () => terminalRowsText().includes("popout-channel-ok"),
+      "detached terminal rendered pushed output",
+    );
     check(
-      "tauriMocks pushOutput delivers bytes to the detached terminal channel",
-      () => pushed === true,
+      "tauriMocks pushOutput delivers and renders bytes in the detached terminal",
+      () => pushed === true && terminalRowsText().includes("popout-channel-ok"),
+      () => terminalRowsText().trim().slice(0, 200),
     );
     await settleFrames(4);
     const termMain = document.querySelector<HTMLElement>('[data-testid="popout-stage"] main');

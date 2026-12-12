@@ -1,6 +1,3 @@
-import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 interface MockRepoState {
@@ -41,8 +38,9 @@ const mockRepoState = hoisted.mockRepoStore;
 import { render } from "svelte/server";
 import PopoutShell from "./PopoutShell.svelte";
 
-const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "PopoutShell.svelte"), "utf8");
-
+// Note: Vitest runs in `node` using `svelte/server` (which strips `onMount`),
+// so live `onMount` `repoStore.openRepo` boot + same-repo/missing-repo guard
+// behavior is verified end-to-end in `harness/popoutChecks.ts`.
 describe("PopoutShell", () => {
   beforeEach(() => {
     hoisted.openRepo.mockReset();
@@ -79,7 +77,7 @@ describe("PopoutShell", () => {
     expect(body).not.toContain('aria-label="Loading Detached Terminal"');
   });
 
-  it("renders Detached Terminal, falls back to repoStore.currentPath, and wires LazyView props", () => {
+  it("renders Detached Terminal and falls back to repoStore.currentPath when repo query is absent", () => {
     mockRepoState.set({
       currentPath: "/work/fallback-repo",
       openTabs: [{ id: "tab-1", path: "/work/fallback-repo", name: "fallback-repo" }],
@@ -94,24 +92,17 @@ describe("PopoutShell", () => {
     expect(body).toContain("/work/fallback-repo");
     expect(body).toContain('aria-label="Loading Detached Terminal"');
     expect(body).not.toContain('aria-label="Loading Detached Diff"');
-
-    // Pin the LazyView loaders and terminal props contract so refactors cannot drop them.
-    expect(source).toContain('const loadDiffViewer: ViewLoader = () => import("./DiffViewer.svelte")');
-    expect(source).toContain('const loadTerminalPanel: ViewLoader = () => import("./TerminalPanel.svelte")');
-    expect(source).toContain("repoPath: target.repoPath ?? $repoStore.currentPath");
-    expect(source).toContain("visible: true");
-    expect(source).toContain("checkouts: $repoStore.openTabs");
   });
 
-  it("boots the requested repository in onMount only when it differs from currentPath", () => {
-    // Svelte 5's server compiler strips `onMount`; live execution of the mount
-    // hook is verified in `harness/popoutChecks.ts`, and its exact guard is
-    // pinned here so a refactor cannot drop or widen the openRepo call.
-    const mountIdx = source.indexOf("onMount(() => {");
-    expect(mountIdx).toBeGreaterThan(-1);
-    const mountBlock = source.slice(mountIdx, source.indexOf("});", mountIdx) + 3);
-    expect(mountBlock).toContain("const repoPath = target?.repoPath;");
-    expect(mountBlock).toContain("if (repoPath && $repoStore.currentPath !== repoPath)");
-    expect(mountBlock).toContain("void repoStore.openRepo(repoPath);");
+  it("prefers explicit repo query over repoStore.currentPath in the header", () => {
+    mockRepoState.set({
+      currentPath: "/work/fallback-repo",
+      openTabs: [{ id: "tab-1", path: "/work/fallback-repo", name: "fallback-repo" }],
+    });
+    vi.stubGlobal("window", { location: { search: "?popout=terminal&repo=%2Fwork%2Fexplicit" } });
+    const { body } = render(PopoutShell);
+
+    expect(body).toContain("/work/explicit");
+    expect(body).not.toContain("/work/fallback-repo");
   });
 });
