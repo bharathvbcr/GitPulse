@@ -875,4 +875,44 @@ describe("maviStore panes and shared context", () => {
     } as unknown as Parameters<typeof buildClientTranscript>[0];
     expect(buildClientTranscript(tl)).toBe("User: [shared context from “Other”] Carry on");
   });
+
+  it("persists backend and launcherId on create and forwards them on resume", async () => {
+    const store = await freshStore();
+    const codexKey = await store.create({
+      target: local,
+      mode: "ask",
+      backend: "codex",
+      firstMessage: "Audit codex",
+    });
+    expect(host.started[0]).toMatchObject({ repoPath: "/repo", mode: "ask", backend: "codex" });
+    expect(store.record(codexKey)).toMatchObject({ backend: "codex" });
+
+    const acpKey = await store.create({
+      target: local,
+      mode: "edit",
+      backend: "acp",
+      launcherId: "opencode-acp",
+      firstMessage: "Audit acp",
+    });
+    expect(host.started[1]).toMatchObject({
+      repoPath: "/repo",
+      mode: "edit",
+      backend: "acp",
+      launcherId: "opencode-acp",
+    });
+    expect(store.record(acpKey)).toMatchObject({ backend: "acp", launcherId: "opencode-acp" });
+
+    // Resuming forwards persisted backend and launcherId back to cmd_mavi_start.
+    await store.resume(codexKey);
+    expect(host.started[2]).toMatchObject({ repoPath: "/repo", mode: "ask", backend: "codex" });
+    expect((host.started[2] as Record<string, unknown>).launcherId).toBeUndefined();
+
+    await store.resume(acpKey);
+    expect(host.started[3]).toMatchObject({
+      repoPath: "/repo",
+      mode: "edit",
+      backend: "acp",
+      launcherId: "opencode-acp",
+    });
+  });
 });

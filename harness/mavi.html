@@ -216,6 +216,40 @@
         return { decision: "skip_unavailable", facts: { available: false, is_fresh: false, schema_ok: false, already_building: false }, reason: null };
       case "cmd_mavi_list":
         return scenario === "empty" ? [] : [sessionSummary(MAIN_SESSION), sessionSummary(DONE_SESSION)];
+      case "cmd_mavi_start": {
+        const params = new URLSearchParams(location.search);
+        if (params.get("trust") === "untrusted" && !window.__harnessTrusted) {
+          throw {
+            kind: "repository_trust_required",
+            message: "This repository is not trusted.",
+            detail: { path: args?.request?.repoPath ?? ROOT },
+          };
+        }
+        const id = `mavi-new-${Date.now()}`;
+        const backend = args?.request?.backend ?? "claude";
+        const target = args?.request?.repoPath
+          ? { kind: "local", root: args.request.repoPath }
+          : { kind: "ssh", host: args?.request?.host ?? "devbox", dir: args?.request?.dir ?? "~" };
+        const started = summary(id, "ready", { backend, target, mode: args?.request?.mode ?? "ask", touched: [] });
+        sessionStates.set(id, { phase: "ready", extra: { backend, target, mode: args?.request?.mode ?? "ask", touched: [] } });
+        return started;
+      }
+      case "cmd_repository_trust":
+        return {
+          path: args?.repoPath ?? ROOT,
+          identity: "harness-id",
+          scope: window.__harnessTrusted ? "repo" : "inert",
+          trusted: Boolean(window.__harnessTrusted),
+          always_ask: false,
+          has_worktrees: false,
+          extends_to_worktrees: false,
+          reasons: [],
+        };
+      case "cmd_inspect_trusted_folder":
+        return null;
+      case "cmd_grant_repository_trust":
+        window.__harnessTrusted = true;
+        return null;
       case "cmd_mavi_events": {
         if (args.id === MAIN_SESSION && scenario === "history") {
           const history = historyText.split("\n").filter(Boolean);
@@ -258,6 +292,16 @@
       case "cmd_agent_defaults_save":
         if (args?.defaults && typeof args.defaults === "object") savedAgentDefaults = args.defaults;
         return agentDefaultsView();
+      case "cmd_mavi_backends": {
+        const params = new URLSearchParams(location.search);
+        const claudeInstalled = params.get("claude") !== "missing";
+        return [
+          { backend: "claude", launcher_id: null, label: "Claude Code", binary: "claude", installed: claudeInstalled },
+          { backend: "codex", launcher_id: null, label: "Codex", binary: "codex", installed: true },
+          { backend: "agy", launcher_id: null, label: "Antigravity", binary: "agy", installed: true },
+          { backend: "acp", launcher_id: "opencode-acp", label: "OpenCode ACP", binary: "opencode", installed: true },
+        ];
+      }
       case "cmd_mavi_ssh_hosts":
         return ["devbox", "gpu-box", "build-01"];
       case "cmd_mavi_ssh_probe":

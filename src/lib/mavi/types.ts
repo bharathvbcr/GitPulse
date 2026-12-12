@@ -11,6 +11,15 @@ export type MaviTarget =
 /** Backend agent runtime powering a Mavi thread (`MaviBackend` in session.rs). */
 export type MaviBackend = "claude" | "codex" | "acp";
 
+/** `MaviBackendAvailability` in src-tauri/src/mavi/mod.rs (`cmd_mavi_backends`). */
+export interface MaviBackendAvailability {
+  readonly backend: MaviBackend | "agy";
+  readonly launcher_id: string | null;
+  readonly label: string;
+  readonly binary: string;
+  readonly installed: boolean;
+}
+
 /** The host's phase for a thread (`Phase` in session.rs). */
 export type MaviPhase = "ready" | "idle" | "working" | "approval" | "ended";
 

@@ -32,6 +32,7 @@ import {
 } from "./threads";
 import type {
   MaviAttachmentDraft,
+  MaviBackend,
   MaviEntry,
   MaviSummary,
   MaviSummaryEngine,
@@ -190,6 +191,8 @@ export interface NewThreadOptions {
   mode: MaviModeId;
   acknowledged?: boolean;
   model?: string;
+  backend?: MaviBackend;
+  launcherId?: string | null;
   firstMessage: string;
   attachments?: readonly MaviAttachmentDraft[];
   /** The pane the thread opens in; the focused one when absent. */
@@ -580,12 +583,18 @@ class MaviStore {
         : { host: options.target.host, dir: options.target.dir, mode: options.mode };
     if (options.acknowledged) request.acknowledged = true;
     if (options.model) request.model = options.model;
+    if (options.backend) request.backend = options.backend;
+    if (options.backend === "acp" && options.launcherId?.trim()) {
+      request.launcherId = options.launcherId.trim();
+    }
     // The key exists before the agent does: the host names the agent's tabs by it.
     const threadKey = newKey();
     request.threadKey = threadKey;
     const summary = await maviClient.start(request);
     const target: MaviTarget = summary.target;
     const now = Date.now();
+    const backend = options.backend ?? summary.backend;
+    const launcherId = backend === "acp" ? options.launcherId?.trim() || null : null;
     const record: ThreadRecord = {
       key: threadKey,
       sessionId: summary.id,
@@ -593,6 +602,8 @@ class MaviStore {
       target,
       mode: options.mode,
       model: options.model ?? null,
+      ...(options.backend || backend !== "claude" ? { backend } : {}),
+      ...(launcherId ? { launcherId } : {}),
       conversationId: null,
       createdAt: now,
       lastActivityAt: now,
@@ -630,6 +641,8 @@ class MaviStore {
         : { host: record.target.host, dir: record.target.dir, mode: record.mode as MaviModeId };
     if (record.conversationId) base.resume = record.conversationId;
     if (record.model) base.model = record.model;
+    if (record.backend) base.backend = record.backend;
+    if (record.backend === "acp" && record.launcherId) base.launcherId = record.launcherId;
     if (acknowledged) base.acknowledged = true;
     base.threadKey = key;
     delete this.errors[key];

@@ -78,6 +78,21 @@ describe("thread records in storage", () => {
     writeThreadRecords(null, [record("a")]);
     writeThreadRecords({ getItem: () => null, setItem: () => { throw new Error("full"); } }, [record("a")]);
   });
+
+  it("round-trips valid backend and launcherId and ignores invalid values", () => {
+    const storage = new MemoryStorage();
+    writeThreadRecords(storage, [
+      record("codex-thread", { backend: "codex", launcherId: "ignored-for-codex", lastActivityAt: 3 }),
+      record("acp-thread", { backend: "acp", launcherId: "opencode-acp", lastActivityAt: 2 }),
+      record("invalid-backend", { backend: "unknown" as never, launcherId: "x", lastActivityAt: 1 }),
+    ]);
+    const parsed = readThreadRecords(storage);
+    expect(parsed.map((r) => ({ key: r.key, backend: r.backend, launcherId: r.launcherId }))).toEqual([
+      { key: "codex-thread", backend: "codex", launcherId: undefined },
+      { key: "acp-thread", backend: "acp", launcherId: "opencode-acp" },
+      { key: "invalid-backend", backend: undefined, launcherId: undefined },
+    ]);
+  });
 });
 
 describe("labels", () => {

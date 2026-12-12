@@ -912,6 +912,81 @@ pub async fn cmd_mavi_conversation_check(
     .await
 }
 
+/// Availability of one local Mavi agent backend, probed from `PATH` without
+/// spawning external processes.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct MaviBackendAvailability {
+    /// `"claude"`, `"codex"`, `"acp"`, or `"agy"`.
+    pub backend: String,
+    /// Custom launcher id in `tools.json` when `backend == "acp"`.
+    pub launcher_id: Option<String>,
+    /// Human-readable label shown in the composer's agent switcher.
+    pub label: String,
+    /// Binary name or path checked against `PATH`.
+    pub binary: String,
+    /// Whether `resolve(&binary)` found an executable file on `PATH`.
+    pub installed: bool,
+}
+
+fn probe_backends_with<F>(
+    custom: Vec<crate::tool_config::CustomLauncherProfile>,
+    mut is_installed: F,
+) -> Vec<MaviBackendAvailability>
+where
+    F: FnMut(&str) -> bool,
+{
+    let mut out = vec![
+        MaviBackendAvailability {
+            backend: "claude".into(),
+            launcher_id: None,
+            label: "Claude Code".into(),
+            binary: "claude".into(),
+            installed: is_installed("claude"),
+        },
+        MaviBackendAvailability {
+            backend: "codex".into(),
+            launcher_id: None,
+            label: "Codex".into(),
+            binary: "codex".into(),
+            installed: is_installed("codex"),
+        },
+        MaviBackendAvailability {
+            backend: "agy".into(),
+            launcher_id: None,
+            label: "Antigravity".into(),
+            binary: "agy".into(),
+            installed: is_installed("agy"),
+        },
+    ];
+    for profile in custom {
+        if profile.mode != crate::tool_config::CustomLauncherMode::Acp {
+            continue;
+        }
+        let installed = is_installed(&profile.binary);
+        out.push(MaviBackendAvailability {
+            backend: "acp".into(),
+            launcher_id: Some(profile.id),
+            label: profile.label,
+            binary: profile.binary,
+            installed,
+        });
+    }
+    out
+}
+
+fn probe_backends() -> Vec<MaviBackendAvailability> {
+    probe_backends_with(crate::tool_config::custom_launchers(), |program| {
+        resolve(program).is_ok()
+    })
+}
+
+/// Checks local binary availability for built-in Mavi backends (`claude`,
+/// `codex`, `agy`) and configured ACP custom launchers off the main thread.
+#[tauri::command(async)]
+pub async fn cmd_mavi_backends() -> Result<Vec<MaviBackendAvailability>, IpcError> {
+    off_thread(move || Ok(probe_backends())).await
+}
+
 /// The concrete hosts in `~/.ssh/config`.
 #[tauri::command(async)]
 pub async fn cmd_mavi_ssh_hosts() -> Result<Vec<String>, IpcError> {
@@ -1233,5 +1308,54 @@ mod tests {
         assert_eq!(infos[0].size_bytes, Some(5));
         assert_eq!(infos[1].kind, "directory");
         assert_eq!(infos[1].name, "nested");
+    }
+
+    #[test]
+    fn probe_backends_checks_builtin_and_acp_launchers_only() {
+        let custom = vec![
+            crate::tool_config::CustomLauncherProfile {
+                id: "opencode-acp".into(),
+                label: "OpenCode ACP".into(),
+                binary: "opencode".into(),
+                args: vec!["acp".into()],
+                env: std::collections::BTreeMap::new(),
+                mode: crate::tool_config::CustomLauncherMode::Acp,
+                ready_pattern: None,
+            },
+            crate::tool_config::CustomLauncherProfile {
+                id: "my-shell-tool".into(),
+                label: "My Terminal Tool".into(),
+                binary: "mytool".into(),
+                args: vec![],
+                env: std::collections::BTreeMap::new(),
+                mode: crate::tool_config::CustomLauncherMode::Terminal,
+                ready_pattern: None,
+            },
+            crate::tool_config::CustomLauncherProfile {
+                id: "missing-acp".into(),
+                label: "Missing ACP".into(),
+                binary: "missing-bin".into(),
+                args: vec![],
+                env: std::collections::BTreeMap::new(),
+                mode: crate::tool_config::CustomLauncherMode::Acp,
+                ready_pattern: None,
+            },
+        ];
+
+        let probed = probe_backends_with(custom, |bin| matches!(bin, "codex" | "agy" | "opencode"));
+        assert_eq!(probed.len(), 5);
+        assert_eq!(probed[0].backend, "claude");
+        assert!(!probed[0].installed);
+        assert_eq!(probed[1].backend, "codex");
+        assert!(probed[1].installed);
+        assert_eq!(probed[2].backend, "agy");
+        assert!(probed[2].installed);
+        assert_eq!(probed[3].backend, "acp");
+        assert_eq!(probed[3].launcher_id.as_deref(), Some("opencode-acp"));
+        assert_eq!(probed[3].label, "OpenCode ACP");
+        assert!(probed[3].installed);
+        assert_eq!(probed[4].backend, "acp");
+        assert_eq!(probed[4].launcher_id.as_deref(), Some("missing-acp"));
+        assert!(!probed[4].installed);
     }
 }

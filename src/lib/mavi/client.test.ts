@@ -25,7 +25,7 @@ beforeEach(() => {
 
 describe("maviClient", () => {
   it("sends every command under its cmd_mavi_ name with the host's argument names", async () => {
-    const request = { repoPath: "/r", mode: "ask" as const };
+    const request = { repoPath: "/r", mode: "ask" as const, backend: "acp" as const, launcherId: "opencode-acp" };
     const attachment = { path: "/r/a.png", name: "a.png", kind: "image" as const, mimeType: "image/png", sizeBytes: 42 };
     await maviClient.start(request);
     await maviClient.send("s", "hi");
@@ -42,6 +42,7 @@ describe("maviClient", () => {
     await maviClient.list();
     await maviClient.events("s", 4);
     await maviClient.fileDiff("s", "a.ts");
+    await maviClient.backends();
     await maviClient.sshHosts();
     await maviClient.sshProbe("gpu", "~/x");
     await maviClient.conversationCheck("/r", "c");
@@ -62,6 +63,7 @@ describe("maviClient", () => {
       ["cmd_mavi_list", undefined],
       ["cmd_mavi_events", { id: "s", after: 4 }],
       ["cmd_mavi_file_diff", { id: "s", path: "a.ts" }],
+      ["cmd_mavi_backends", undefined],
       ["cmd_mavi_ssh_hosts", undefined],
       ["cmd_mavi_ssh_probe", { host: "gpu", dir: "~/x" }],
       ["cmd_mavi_conversation_check", { repoPath: "/r", conversationId: "c" }],

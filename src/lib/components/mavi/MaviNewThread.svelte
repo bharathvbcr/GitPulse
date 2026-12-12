@@ -23,6 +23,8 @@
   import { MAVI_SSH_MODES, maviClient, type MaviModeId, type Probe } from "../../mavi/client";
   import { maviStore } from "../../mavi/store.svelte";
   import { maviPrefs } from "../../mavi/prefs.svelte";
+  import { readIpcError } from "../../ipc/invoke";
+  import { requestRepositoryTrust } from "../../repos/repositoryTrust";
   import {
     MAX_MAVI_ATTACHMENTS,
     attachmentDraftFromInfo,
@@ -33,7 +35,7 @@
     planPathAttachments,
     readBrowserFiles,
   } from "../../mavi/attachments";
-  import type { MaviAttachmentDraft } from "../../mavi/types";
+  import type { MaviAttachmentDraft, MaviBackend, MaviBackendAvailability } from "../../mavi/types";
   import {
     applyTriggerReplacement,
     buildAgentModelOptions,
@@ -117,15 +119,54 @@
     }
   }
 
+  type ComposerAgent = MaviBackend | "agy";
+
+  const FALLBACK_BUILTIN_BACKENDS: readonly MaviBackendAvailability[] = [
+    { backend: "claude", launcher_id: null, label: "Claude Code", binary: "claude", installed: true },
+    { backend: "codex", launcher_id: null, label: "Codex", binary: "codex", installed: true },
+    { backend: "agy", launcher_id: null, label: "Antigravity", binary: "agy", installed: true },
+  ];
+
   let defaultClaudeModel = $derived(modelChoiceOf($agentDefaultsStore.defaults, "claude").model ?? "");
   let defaultAgyModel = $derived(modelChoiceOf($agentDefaultsStore.defaults, "agy").model ?? "");
 
   let agentChosen = false;
-  let agent = $state<"claude" | "agy">(untrack(() => initialAgent ?? maviPrefs.defaultAgent));
+  let agent = $state<ComposerAgent>(untrack(() => initialAgent ?? maviPrefs.defaultAgent));
+  let selectedLauncherId = $state<string | null>(null);
+  let probedBackends = $state<MaviBackendAvailability[] | null>(null);
+  let builtinBackends = $derived(
+    probedBackends
+      ? probedBackends.filter((b) => b.backend !== "acp")
+      : FALLBACK_BUILTIN_BACKENDS,
+  );
+  let acpBackends = $derived(
+    probedBackends
+      ? probedBackends.filter((b) => b.backend === "acp" && !!b.launcher_id)
+      : [],
+  );
+  let activeAcpLauncher = $derived(
+    agent === "acp" && selectedLauncherId
+      ? acpBackends.find((b) => b.launcher_id === selectedLauncherId) ?? null
+      : null,
+  );
+  let activeAgentLabel = $derived(
+    agent === "agy"
+      ? "Antigravity"
+      : agent === "codex"
+        ? "Codex"
+        : agent === "acp"
+          ? activeAcpLauncher?.label ?? selectedLauncherId ?? "ACP"
+          : "Claude Code",
+  );
+  let activeIconKind = $derived<"claude" | "codex" | "agy" | "shell">(
+    agent === "acp" ? "shell" : agent,
+  );
+
   $effect(() => {
     const pref = maviPrefs.defaultAgent;
     if (!initialAgent && !agentChosen) {
       agent = pref;
+      selectedLauncherId = null;
       if (pref === "agy" && untrack(() => where) === "ssh") where = "local";
     }
   });
@@ -239,7 +280,10 @@
   let modelsLoading = $derived(
     claudeCatalogState?.status === "loading" || agyCatalogState?.status === "loading",
   );
-  let activeCatalogState = $derived(agent === "claude" ? claudeCatalogState : agyCatalogState);
+  let supportsModelCatalog = $derived(agent === "claude" || agent === "agy");
+  let activeCatalogState = $derived(
+    agent === "claude" ? claudeCatalogState : agent === "agy" ? agyCatalogState : undefined,
+  );
   let activeCatalogLoading = $derived(activeCatalogState?.status === "loading");
   let activeCatalogError = $derived(
     activeCatalogState?.status === "failed" ? activeCatalogState.message : null,
@@ -287,7 +331,9 @@
   let activeMenuIndex = $derived(menuCount > 0 ? Math.min(selectedIndex, menuCount - 1) : 0);
 
   let pickerModelsForActiveAgent = $derived(
-    allAgentModels.filter((opt) => opt.agent === agent && !opt.isAgentDefault),
+    supportsModelCatalog
+      ? allAgentModels.filter((opt) => opt.agent === agent && !opt.isAgentDefault)
+      : [],
   );
 
   /** A live thread already works in this repository: the host allows one per worktree. */
@@ -314,6 +360,13 @@
 
   let starting = $state(false);
   let error = $state<string | null>(null);
+  let trustNeeded = $state<string | null>(null);
+  let trusting = $state(false);
+
+  $effect(() => {
+    void $currentRepoPath;
+    trustNeeded = null;
+  });
 
   function fit() {
     if (!promptEl) return;
@@ -326,14 +379,54 @@
   }
 
   onMount(() => {
-    void maviClient.sshHosts().then((list) => (hosts = list)).catch(() => (hosts = []));
+    let alive = true;
+    void maviClient.sshHosts().then((list) => {
+      if (alive) hosts = list;
+    }).catch(() => {
+      if (alive) hosts = [];
+    });
+    void maviClient
+      .backends()
+      .then((list) => {
+        if (!alive || !Array.isArray(list) || list.length === 0) return;
+        probedBackends = list;
+        if (initialAgent || agentChosen) return;
+        const currentEntry = list.find(
+          (b) => b.backend === agent && (agent !== "acp" || b.launcher_id === selectedLauncherId),
+        );
+        if (currentEntry && !currentEntry.installed) {
+          const fallback =
+            list.find((b) => b.backend !== "agy" && b.installed) ??
+            list.find((b) => b.installed);
+          if (fallback) {
+            agent = fallback.backend;
+            selectedLauncherId = fallback.backend === "acp" ? fallback.launcher_id : null;
+            model =
+              fallback.backend === "claude"
+                ? defaultClaudeModel
+                : fallback.backend === "agy"
+                  ? defaultAgyModel
+                  : "";
+            if (fallback.backend !== "claude") {
+              where = "local";
+              acknowledged = false;
+            }
+          }
+        }
+      })
+      .catch(() => {});
     if (message) fit();
     if (typeof document !== "undefined" && !document.querySelector("[data-dialog-scrim]")) {
       promptEl?.focus();
     }
+    return () => {
+      alive = false;
+    };
   });
 
-  let defaultForAgent = $derived(agent === "claude" ? defaultClaudeModel : defaultAgyModel);
+  let defaultForAgent = $derived(
+    agent === "claude" ? defaultClaudeModel : agent === "agy" ? defaultAgyModel : "",
+  );
   let modelOverridden = $derived(model.trim() !== defaultForAgent);
   let agyModelDiffersFromDefault = $derived(agent === "agy" && model.trim() !== defaultAgyModel);
   let agyHasInMemoryImage = $derived(
@@ -348,6 +441,7 @@
       (agent === "agy"
         ? !!$currentRepoPath
         : (mode !== "bypass" || acknowledged) &&
+          (agent !== "acp" || !!selectedLauncherId) &&
           (where === "local" ? !!$currentRepoPath : host.trim().length > 0 && dir.trim().length > 0 && probeOk)),
   );
 
@@ -413,6 +507,7 @@
   async function selectAgentModel(opt: AgentModelOption) {
     agentChosen = true;
     agent = opt.agent;
+    selectedLauncherId = null;
     model = opt.model ?? (opt.agent === "claude" ? defaultClaudeModel : defaultAgyModel);
     if (opt.agent === "agy") {
       where = "local";
@@ -447,12 +542,14 @@
     promptEl?.focus();
   }
 
-  function switchAgent(nextAgent: "claude" | "agy") {
-    if (agent === nextAgent) return;
+  function switchBackend(nextBackend: ComposerAgent, launcherId: string | null = null) {
+    const nextLauncher = nextBackend === "acp" ? launcherId : null;
+    if (agent === nextBackend && selectedLauncherId === nextLauncher) return;
     agentChosen = true;
-    agent = nextAgent;
-    model = nextAgent === "claude" ? defaultClaudeModel : defaultAgyModel;
-    if (nextAgent === "agy") {
+    agent = nextBackend;
+    selectedLauncherId = nextLauncher;
+    model = nextBackend === "claude" ? defaultClaudeModel : nextBackend === "agy" ? defaultAgyModel : "";
+    if (nextBackend !== "claude") {
       where = "local";
       acknowledged = false;
     }
@@ -623,6 +720,7 @@
     if (!ready || starting) return;
     starting = true;
     error = null;
+    trustNeeded = null;
     try {
       const finalMessage = message.trim();
       if (agent === "agy") {
@@ -661,14 +759,43 @@
         mode,
         acknowledged: mode === "bypass" ? acknowledged : false,
         model: model.trim() || undefined,
+        backend: agent,
+        launcherId: agent === "acp" ? selectedLauncherId : undefined,
         firstMessage: finalMessage,
         attachments: attachments.length > 0 ? [...attachments] : undefined,
       });
       onStarted(key);
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      const refusal = readIpcError(e);
+      if (refusal?.kind === "repository_trust_required") {
+        const detail = refusal.detail;
+        const named = detail && typeof detail === "object" ? (detail as { path?: unknown }).path : undefined;
+        trustNeeded = typeof named === "string" && named ? named : ($currentRepoPath ?? null);
+        error = null;
+      } else {
+        trustNeeded = null;
+        error = e instanceof Error ? e.message : String(e);
+      }
     } finally {
       starting = false;
+    }
+  }
+
+  /** Asks the user to trust the refused repository, then retries launching the thread automatically. */
+  async function trustAndRetry() {
+    const wanted = trustNeeded;
+    if (!wanted || trusting) return;
+    trusting = true;
+    error = null;
+    try {
+      const approved = await requestRepositoryTrust(wanted, "Trust Repository", undefined, { offerExtension: false });
+      if (!approved) return;
+      trustNeeded = null;
+      await start();
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    } finally {
+      trusting = false;
     }
   }
 
@@ -841,8 +968,8 @@
             data-testid="mavi-start-agent-pill"
             onclick={() => togglePopover("agent")}
           >
-            <LauncherIcon kind={agent} size={13} />
-            <span class="font-medium text-textPrimary">{agent === "agy" ? "Antigravity" : "Claude Code"}</span>
+            <LauncherIcon kind={activeIconKind} size={13} />
+            <span class="font-medium text-textPrimary">{activeAgentLabel}</span>
             <span class="text-textMuted font-mono truncate">{model.trim() || "Default"}</span>
             <ChevronDown size={11} class="text-textMuted" aria-hidden="true" />
           </button>
@@ -854,50 +981,102 @@
               in:popupEnter
               out:popoverExit
               data-mavi-start-pop={`${uid}-agent`}
-              class="mavi-start-popover fixed gp-menu w-72"
+              class="mavi-start-popover fixed gp-menu w-80"
               style:z-index={LAYERS.MENU}
               role="dialog"
               aria-label="Agent and model"
             >
               <div class="p-2.5 flex flex-col gap-2.5">
-                <div class="gp-segmented w-full" data-size="sm" role="group" aria-label="Agent">
-                  <button
-                    type="button"
-                    class="gp-seg-btn flex-1 inline-flex items-center justify-center gap-1.5"
-                    data-active={agent === "claude"}
-                    aria-pressed={agent === "claude"}
-                    onclick={() => switchAgent("claude")}
-                  >
-                    <LauncherIcon kind="claude" size={12} />
-                    <span>Claude Code</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="gp-seg-btn flex-1 inline-flex items-center justify-center gap-1.5"
-                    data-active={agent === "agy"}
-                    aria-pressed={agent === "agy"}
-                    onclick={() => switchAgent("agy")}
-                  >
-                    <LauncherIcon kind="agy" size={12} />
-                    <span>Antigravity</span>
-                  </button>
+                <div class="flex items-center justify-between px-1 pb-0.5">
+                  <span class="text-xs font-semibold text-textPrimary">Agent and model</span>
                 </div>
 
-                <div class="flex items-center justify-between gap-2 px-1">
+                <div class="flex flex-col gap-0.5" role="group" aria-label="Agent">
+                  {#each builtinBackends as item (item.backend)}
+                    {@const selected = agent === item.backend}
+                    <button
+                      type="button"
+                      class="gp-menu-item justify-between gap-2"
+                      class:bg-surfaceHover={selected}
+                      class:opacity-60={probedBackends !== null && !item.installed}
+                      aria-pressed={selected}
+                      data-testid={`mavi-backend-${item.backend}`}
+                      onclick={() => switchBackend(item.backend)}
+                    >
+                      <span class="inline-flex items-center gap-2 min-w-0">
+                        <span class="w-3.5 inline-flex items-center justify-center shrink-0">
+                          {#if selected}<Check size={12} class="text-accent" aria-hidden="true" />{/if}
+                        </span>
+                        <LauncherIcon kind={item.backend === "acp" ? "shell" : item.backend} size={12} />
+                        <span class="text-xs truncate" class:text-textPrimary={selected || item.installed} class:font-medium={selected} class:text-textMuted={!selected && !item.installed}>
+                          {item.label}
+                        </span>
+                      </span>
+                      {#if probedBackends !== null}
+                        <span
+                          class="mavi-backend-badge shrink-0"
+                          data-installed={item.installed}
+                        >
+                          {item.installed ? "Installed" : "Not installed"}
+                        </span>
+                      {/if}
+                    </button>
+                  {/each}
+                </div>
+
+                {#if acpBackends.length > 0}
+                  <div class="flex flex-col gap-1 pt-1" role="group" aria-label="ACP Launchers">
+                    <span class="gp-label px-1">ACP Launchers</span>
+                    {#each acpBackends as item (item.launcher_id)}
+                      {@const selected = agent === "acp" && selectedLauncherId === item.launcher_id}
+                      <button
+                        type="button"
+                        class="gp-menu-item justify-between gap-2"
+                        class:bg-surfaceHover={selected}
+                        class:opacity-60={!item.installed}
+                        aria-pressed={selected}
+                        data-testid={`mavi-backend-acp-${item.launcher_id}`}
+                        onclick={() => switchBackend("acp", item.launcher_id)}
+                      >
+                        <span class="inline-flex items-center gap-2 min-w-0">
+                          <span class="w-3.5 inline-flex items-center justify-center shrink-0">
+                            {#if selected}<Check size={12} class="text-accent" aria-hidden="true" />{/if}
+                          </span>
+                          <LauncherIcon kind="shell" size={12} />
+                          <span class="text-xs truncate" class:text-textPrimary={selected || item.installed} class:font-medium={selected} class:text-textMuted={!selected && !item.installed}>
+                            {item.label}
+                          </span>
+                        </span>
+                        <span
+                          class="mavi-backend-badge shrink-0"
+                          data-installed={item.installed}
+                        >
+                          {item.installed ? "Installed" : "Not installed"}
+                        </span>
+                      </button>
+                    {/each}
+                  </div>
+                {/if}
+
+                <div class="flex items-center justify-between gap-2 px-1 pt-1">
                   <span class="gp-label">Models</span>
-                  <button
-                    type="button"
-                    class="gp-btn"
-                    data-variant="ghost"
-                    data-size="sm"
-                    disabled={activeCatalogLoading}
-                    aria-label="Refresh models"
-                    title="Refresh model list"
-                    onclick={() => void loadAgentModels(agent, true)}
-                  >
-                    <RefreshCw size={11} class={activeCatalogLoading ? "animate-spin" : ""} aria-hidden="true" />
-                    <span>Refresh</span>
-                  </button>
+                  {#if supportsModelCatalog}
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-variant="ghost"
+                      data-size="sm"
+                      disabled={activeCatalogLoading}
+                      aria-label="Refresh models"
+                      title="Refresh model list"
+                      onclick={() => {
+                        if (agent === "claude" || agent === "agy") void loadAgentModels(agent, true);
+                      }}
+                    >
+                      <RefreshCw size={11} class={activeCatalogLoading ? "animate-spin" : ""} aria-hidden="true" />
+                      <span>Refresh</span>
+                    </button>
+                  {/if}
                 </div>
 
                 <div class="flex flex-col gap-0.5 max-h-48 overflow-y-auto">
@@ -915,15 +1094,17 @@
                     {#if !model.trim()}<Check size={12} class="text-accent shrink-0" aria-hidden="true" />{/if}
                   </button>
 
-                  {#if activeCatalogLoading && pickerModelsForActiveAgent.length === 0}
-                    <div class="flex items-center gap-1.5 px-2.5 py-1.5 text-micro text-textMuted">
-                      <LoaderCircle size={11} class="animate-spin shrink-0" aria-hidden="true" />
-                      <span>Loading models…</span>
-                    </div>
-                  {:else if activeCatalogError && pickerModelsForActiveAgent.length === 0}
-                    <p class="px-2.5 py-1.5 text-micro text-warn leading-snug">{activeCatalogError}</p>
-                  {:else if pickerModelsForActiveAgent.length === 0}
-                    <p class="px-2.5 py-1.5 text-micro text-textMuted">No models listed.</p>
+                  {#if supportsModelCatalog}
+                    {#if activeCatalogLoading && pickerModelsForActiveAgent.length === 0}
+                      <div class="flex items-center gap-1.5 px-2.5 py-1.5 text-micro text-textMuted">
+                        <LoaderCircle size={11} class="animate-spin shrink-0" aria-hidden="true" />
+                        <span>Loading models…</span>
+                      </div>
+                    {:else if activeCatalogError && pickerModelsForActiveAgent.length === 0}
+                      <p class="px-2.5 py-1.5 text-micro text-warn leading-snug">{activeCatalogError}</p>
+                    {:else if pickerModelsForActiveAgent.length === 0}
+                      <p class="px-2.5 py-1.5 text-micro text-textMuted">No models listed.</p>
+                    {/if}
                   {/if}
 
                   {#each pickerModelsForActiveAgent as opt (opt.id)}
@@ -1026,8 +1207,12 @@
                     class="gp-seg-btn flex-1 inline-flex items-center justify-center gap-1.5"
                     data-active={where === "ssh"}
                     aria-pressed={where === "ssh"}
-                    disabled={agent === "agy"}
-                    title={agent === "agy" ? "Antigravity sessions run locally in the terminal dock" : "Run on an SSH host"}
+                    disabled={agent !== "claude"}
+                    title={agent === "agy"
+                      ? "Antigravity sessions run locally in the terminal dock"
+                      : agent !== "claude"
+                        ? "SSH is supported only for Claude Code threads"
+                        : "Run on an SSH host"}
                     onclick={chooseSsh}
                   >
                     <Server size={12} aria-hidden="true" />
@@ -1060,8 +1245,8 @@
           {/if}
         </div>
 
-        <!-- Mode pill (Claude Code native threads) -->
-        {#if agent === "claude"}
+        <!-- Mode pill (native Mavi threads) -->
+        {#if agent !== "agy"}
           <MaviModePicker
             {mode}
             place="below"
@@ -1137,7 +1322,31 @@
     </div>
   </div>
 
-  {#if error}
+  {#if trustNeeded}
+    <div
+      class="gp-notice gp-notice-error w-full mx-0 flex items-center justify-between gap-3"
+      role="alert"
+      data-testid="mavi-trust-banner"
+    >
+      <div class="flex items-center gap-2 min-w-0">
+        <TriangleAlert size={14} class="text-danger shrink-0" aria-hidden="true" />
+        <span class="text-meta leading-snug">
+          This repository is not trusted for terminals and agents. Git and Waylode's read tools work here; starting a session in it needs your approval.
+        </span>
+      </div>
+      <button
+        type="button"
+        class="gp-btn shrink-0"
+        data-size="sm"
+        data-testid="mavi-trust-repository"
+        disabled={trusting}
+        onclick={() => void trustAndRetry()}
+      >
+        {#if trusting}<LoaderCircle size={12} class="animate-spin" aria-hidden="true" />{/if}
+        <span>Trust this repository</span>
+      </button>
+    </div>
+  {:else if error}
     <p class="gp-notice gp-notice-error text-meta w-full mx-0" role="alert">{error}</p>
   {/if}
 
@@ -1217,7 +1426,7 @@
     </div>
   {/if}
 
-  {#if mode === "bypass" && agent === "claude"}
+  {#if mode === "bypass" && agent !== "agy"}
     <div class="gp-notice w-full mx-0" data-tone="danger">
       <Checkbox
         label="I understand the agent will run any command and edit any file without asking."
@@ -1280,6 +1489,22 @@
   .mavi-start-popover {
     max-height: min(72vh, 26rem);
     overflow-y: auto;
+  }
+  .mavi-backend-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 6px;
+    border-radius: var(--gp-radius-sm, 4px);
+    border: 1px solid rgb(var(--c-border) / 0.65);
+    background: rgb(var(--c-bg) / 0.6);
+    font-family: var(--font-mono);
+    font-size: var(--text-micro);
+    line-height: 1.25;
+    color: rgb(var(--c-text-muted));
+  }
+  .mavi-backend-badge[data-installed="false"] {
+    border-color: rgb(var(--c-border) / 0.35);
+    color: rgb(var(--c-text-faint));
   }
   .mavi-ssh {
     container-type: inline-size;
