@@ -34,6 +34,28 @@ export interface UpdateCheck {
   installMethod: string;
   recommendedAsset: string | null;
   checksumsUrl: string | null;
+  /** True when the current bundle type supports signed in-app updates via tauri-plugin-updater. */
+  canInstallInApp: boolean;
+}
+
+/** Mirrors `crate::updates::AppUpdateInstallOutcome` (serde `camelCase`). */
+export interface AppUpdateInstallOutcome {
+  installed: boolean;
+  version: string;
+  channel: string;
+  installMethod: string;
+  restartRequired: boolean;
+}
+
+/** Install methods supported by `tauri-plugin-updater` for signed in-app updates. */
+export const UPDATER_SUPPORTED_INSTALL_METHODS = [
+  "macos_app",
+  "linux_appimage",
+  "windows_installer",
+] as const;
+
+export function supportsInAppUpdater(installMethod: string): boolean {
+  return (UPDATER_SUPPORTED_INSTALL_METHODS as readonly string[]).includes(installMethod);
 }
 
 /** How the check reads to a user. Never collapses "failed" into "current". */
@@ -170,19 +192,22 @@ export function formatChecksumsCommand(result: UpdateCheck, os: string): string 
     return `grep "${asset}" "${manifest}" | sha256sum -c -`;
   }
   if (os === "windows") {
-    return `Get-FileHash ".\\${asset}" -Algorithm SHA256`;
+    return `$expected = (Select-String -Path ".\\${manifest}" -Pattern "${asset}$").Line.Split()[0]; $actual = (Get-FileHash ".\\${asset}" -Algorithm SHA256).Hash; if ($actual -ieq $expected) { "OK" } else { throw "Checksum mismatch: $actual != $expected" }`;
   }
   return null;
 }
 
 /**
  * Install-method-aware upgrade instructions for an available release.
- * Never claims an in-app auto-installer exists; always points to the matching
- * manual upgrade path and checksum verification.
+ * Supported desktop bundles offer signed in-app installation with manual
+ * fallback steps; package-managed installs stay on manual package manager commands.
  */
 export function describeInstallGuidance(result: UpdateCheck): InstallGuidance | null {
   if (!result.checked || !result.updateAvailable) return null;
   const asset = result.recommendedAsset;
+  const inAppNote = result.canInstallInApp
+    ? "Use Download & install update above to apply the signed update in-app, or "
+    : "";
   switch (result.installMethod) {
     case "macos_translocated":
       return {
@@ -197,8 +222,8 @@ export function describeInstallGuidance(result: UpdateCheck): InstallGuidance | 
       return {
         title: "Upgrade macOS app bundle",
         steps: asset
-          ? `Download ${asset} from GitHub Releases, verify its SHA-256 checksum, quit Waylode, and replace /Applications/Waylode.app.`
-          : "Download the universal .dmg from GitHub Releases, quit Waylode, and replace /Applications/Waylode.app.",
+          ? `${inAppNote}download ${asset} from GitHub Releases, verify its SHA-256 checksum, quit Waylode, and replace /Applications/Waylode.app.`
+          : `${inAppNote}download the universal .dmg from GitHub Releases, quit Waylode, and replace /Applications/Waylode.app.`,
         warning:
           "Unsigned / ad-hoc builds may require re-approving Gatekeeper or refreshing login LaunchAgents (`launchctl bootout` / re-toggling Launch at login in Settings) after replacing the bundle.",
       };
@@ -206,8 +231,8 @@ export function describeInstallGuidance(result: UpdateCheck): InstallGuidance | 
       return {
         title: "Upgrade Linux AppImage",
         steps: asset
-          ? `Download ${asset}, verify its SHA-256 checksum, run chmod +x "${asset}", and replace your existing AppImage.`
-          : "Download the matching .AppImage from GitHub Releases, verify its SHA-256 checksum, mark it executable, and replace your existing AppImage.",
+          ? `${inAppNote}download ${asset}, verify its SHA-256 checksum, run chmod +x "${asset}", and replace your existing AppImage.`
+          : `${inAppNote}download the matching .AppImage from GitHub Releases, verify its SHA-256 checksum, mark it executable, and replace your existing AppImage.`,
       };
     case "linux_deb":
       return {
@@ -232,8 +257,8 @@ export function describeInstallGuidance(result: UpdateCheck): InstallGuidance | 
       return {
         title: "Upgrade on Windows",
         steps: asset
-          ? `Download ${asset} (or the matching .msi) from GitHub Releases, verify its SHA-256 checksum, and run the installer to upgrade in place.`
-          : "Download the Windows installer from GitHub Releases, verify its SHA-256 checksum, and run it to upgrade in place.",
+          ? `${inAppNote}download ${asset} (or the matching .msi) from GitHub Releases, verify its SHA-256 checksum, and run the installer to upgrade in place.`
+          : `${inAppNote}download the Windows installer from GitHub Releases, verify its SHA-256 checksum, and run it to upgrade in place.`,
       };
     case "dev_build":
       return {
@@ -258,6 +283,28 @@ export function describeInstallGuidance(result: UpdateCheck): InstallGuidance | 
  * contract check rather than passing unverified.
  */
 const APP_UPDATE_COMMAND = "cmd_check_app_update";
+const APP_UPDATE_INSTALL_COMMAND = "cmd_install_app_update";
+
+export type UpdateInstallInvoker = (
+  command: string,
+  args: { includeBetas: boolean },
+) => Promise<AppUpdateInstallOutcome>;
+
+const defaultInstallInvoker: UpdateInstallInvoker = (_command, args) =>
+  invoke<AppUpdateInstallOutcome>(APP_UPDATE_INSTALL_COMMAND, {
+    includeBetas: args.includeBetas,
+  });
+
+/**
+ * Downloads, verifies the minisign signature, and installs a signed update via
+ * `tauri-plugin-updater` for supported desktop bundle types.
+ */
+export function installAppUpdate(
+  invokeFn: UpdateInstallInvoker = defaultInstallInvoker,
+): Promise<AppUpdateInstallOutcome> {
+  const includeBetas = get(interfaceStore).includeBetaUpdates === true;
+  return invokeFn(APP_UPDATE_INSTALL_COMMAND, { includeBetas });
+}
 
 /** The command's arguments: which releases the check may announce. */
 export interface UpdateCheckArgs {
@@ -372,6 +419,7 @@ async function performUpdateCheck(
       installMethod: "unknown",
       recommendedAsset: null,
       checksumsUrl: null,
+      canInstallInApp: false,
     };
     commitResult(failed);
     return failed;

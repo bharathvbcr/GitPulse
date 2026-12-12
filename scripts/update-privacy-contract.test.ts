@@ -19,6 +19,12 @@ const release = readFileSync(
   new URL("../src-tauri/src/tool_install/release.rs", import.meta.url),
   "utf8",
 );
+const tauriConf = JSON.parse(
+  readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"),
+);
+const defaultCapability = JSON.parse(
+  readFileSync(new URL("../src-tauri/capabilities/default.json", import.meta.url), "utf8"),
+);
 
 function bodyOf(source: string, signaturePrefix: string): string {
   const start = source.indexOf(signaturePrefix);
@@ -34,8 +40,9 @@ describe("update check privacy contract", () => {
   const gitCmdWrapperBody = bodyOf(updates, "fn build_isolated_git_command(");
   const gitCmdBody = bodyOf(updates, "fn build_isolated_git_command_in(");
   const probeBody = bodyOf(updates, "fn release_is_published_with_timeout(");
+  const updaterUrlBody = bodyOf(updates, "pub fn updater_manifest_url(");
   const seamBody = bodyOf(processEnv, "pub(crate) fn build_capture_command_in(");
-  const curlHeadBody = bodyOf(release, "fn curl_head_args_with_timeout(");
+  const httpHeadClientBody = bodyOf(release, "fn build_http_head_client(");
   const httpHeadBody = bodyOf(release, "pub(crate) fn http_head_ok_with_timeout(");
 
   it("runs the check outside any repository", () => {
@@ -91,15 +98,50 @@ describe("update check privacy contract", () => {
     expect(entryBody).toContain("CHECK_TOTAL_TIMEOUT");
   });
 
-  it("hardens the curl HEAD probe against ~/.curlrc, protocol downgrade, redirect loops and truncation", () => {
-    expect(curlHeadBody).toContain('["-q", "-sI", "-L"]');
-    expect(curlHeadBody).toContain("CURL_HTTPS_ONLY");
-    expect(curlHeadBody).toContain('"--max-redirs"');
-    expect(curlHeadBody).toContain('"--connect-timeout"');
-    expect(curlHeadBody).toContain('"--max-time"');
-    expect(httpHeadBody).toContain('require_complete("curl head")');
-    for (const leak of ["-H", "--header", "-u", "--user", "--netrc", "Authorization", "token"]) {
-      expect(curlHeadBody, `curl HEAD args must not carry ${leak}`).not.toContain(leak);
+  it("uses in-process reqwest for HEAD probes with HTTPS-only, bounded redirects/timeouts, and no user credentials", () => {
+    expect(httpHeadBody).toContain("build_http_head_client(");
+    expect(httpHeadClientBody).toContain("reqwest::Client::builder()");
+    expect(httpHeadClientBody).toContain("https_only(true)");
+    expect(httpHeadClientBody).toContain("reqwest::redirect::Policy::limited(");
+    expect(httpHeadClientBody).toContain("connect_timeout(");
+    expect(httpHeadClientBody).toContain("timeout(");
+    expect(httpHeadBody).not.toContain('"curl"');
+    expect(httpHeadClientBody).not.toContain('"curl"');
+    for (const leak of ["Authorization", "token", "bearer", "netrc", "cookie"]) {
+      expect(httpHeadBody.toLowerCase(), `HEAD probe must not carry ${leak}`).not.toContain(
+        leak.toLowerCase(),
+      );
+      expect(httpHeadClientBody.toLowerCase(), `HEAD client must not carry ${leak}`).not.toContain(
+        leak.toLowerCase(),
+      );
     }
+  });
+
+  it("pins tauri-plugin-updater channel endpoints at build time without exposing raw updater permissions or user telemetry", () => {
+    const updaterCfg = tauriConf.plugins?.updater;
+    expect(updaterCfg).toBeDefined();
+    expect(typeof updaterCfg.pubkey).toBe("string");
+    expect(updaterCfg.pubkey.trim().length).toBeGreaterThan(20);
+    expect(Array.isArray(updaterCfg.endpoints)).toBe(true);
+    expect(updaterCfg.endpoints).toEqual([
+      "https://github.com/bharathvbcr/GitPulse/releases/latest/download/latest.json",
+      "https://github.com/bharathvbcr/GitPulse/releases/download/beta/beta.json",
+    ]);
+    for (const endpoint of updaterCfg.endpoints) {
+      expect(endpoint.startsWith("https://")).toBe(true);
+      expect(endpoint).not.toMatch(/token|auth|user|repo_path/i);
+    }
+
+    expect(updaterUrlBody).toContain("REPOSITORY_URL");
+    expect(updaterUrlBody).toContain("latest.json");
+    expect(updaterUrlBody).toContain("beta.json");
+    for (const leak of ["Authorization", "token", "repo_path", "bearer"]) {
+      expect(updaterUrlBody, `updater_manifest_url must not carry ${leak}`).not.toContain(leak);
+    }
+
+    // Webviews must invoke our opt-in Rust commands, never raw updater:default.
+    expect(defaultCapability.permissions).toContain("allow-cmd-check-app-update");
+    expect(defaultCapability.permissions).toContain("allow-cmd-install-app-update");
+    expect(defaultCapability.permissions).not.toContain("updater:default");
   });
 });

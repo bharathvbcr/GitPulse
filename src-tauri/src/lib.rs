@@ -342,6 +342,7 @@ pub fn run() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--background"]),
         ))
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(crate::watcher::WatcherState::default())
         .manage(desktop::DesktopState::default())
         .manage(workbench::WorkbenchState::default())
@@ -1075,6 +1076,7 @@ pub fn run() {
             cmd_onboarding_clone_source,
             cmd_tool_capability_refresh,
             cmd_check_app_update,
+            cmd_install_app_update,
             cmd_mods_list,
             cmd_mods_install,
             cmd_mods_set_enabled,

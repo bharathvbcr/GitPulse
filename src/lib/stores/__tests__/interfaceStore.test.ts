@@ -201,6 +201,18 @@ describe("interfaceStore", () => {
     expect(prefs.dismissedUpdateVersion).toBe("");
   });
 
+  it("defaults includeBetaUpdates to true on -beta.N builds and false on stable builds while honoring explicit false opt-outs", async () => {
+    const { defaultIncludeBetaUpdates } = await import("../interfaceStore");
+    expect(defaultIncludeBetaUpdates("0.2.0-beta.2")).toBe(true);
+    expect(defaultIncludeBetaUpdates("1.0.0-beta.10")).toBe(true);
+    expect(defaultIncludeBetaUpdates("0.2.0")).toBe(false);
+    expect(defaultIncludeBetaUpdates("unknown")).toBe(false);
+
+    // Explicit false opt-out must persist across reload.
+    interfaceStore.setIncludeBetaUpdates(false);
+    expect(get(interfaceStore).includeBetaUpdates).toBe(false);
+  });
+
   it("leaves automatic coverage generation opt-in by default", () => {
     // This one runs the repository's own test suites and writes artifacts
     // into the working tree; it must never be on unless the user said so.

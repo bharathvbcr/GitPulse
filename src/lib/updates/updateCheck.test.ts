@@ -12,13 +12,16 @@ import {
   describeInstallGuidance,
   describeUpdateCheck,
   formatChecksumsCommand,
+  installAppUpdate,
   isBetaVersion,
   isDismissed,
   lastUpdateCheck,
   maybeNotifyUpdate,
   resetUpdateCheckStateForTests,
   shouldAutoCheck,
+  supportsInAppUpdater,
   updateCheckInFlight,
+  type AppUpdateInstallOutcome,
   type UpdateCheck,
 } from "./updateCheck";
 
@@ -42,6 +45,7 @@ function result(overrides: Partial<UpdateCheck> = {}): UpdateCheck {
     recommendedAsset: "Waylode_1.2.3_universal.dmg",
     checksumsUrl:
       "https://github.com/bharathvbcr/GitPulse/releases/download/v1.2.3/Waylode_1.2.3_SHA256SUMS.txt",
+    canInstallInApp: true,
     ...overrides,
   };
 }
@@ -176,6 +180,9 @@ describe("isBetaVersion, checksums, and install guidance", () => {
     );
     expect(win).toContain("Get-FileHash");
     expect(win).toContain("Waylode_1.2.3_x64-setup.exe");
+    expect(win).toContain("Waylode_1.2.3_SHA256SUMS.txt");
+    expect(win).toContain("Select-String");
+    expect(win).toContain("-ieq");
 
     expect(formatChecksumsCommand(result({ recommendedAsset: null }), "macos")).toBeNull();
     expect(formatChecksumsCommand(result({ updateAvailable: false }), "macos")).toBeNull();
@@ -222,6 +229,27 @@ describe("isBetaVersion, checksums, and install guidance", () => {
     expect(describeInstallGuidance(result({ installMethod: "unknown" }))?.title).toBe(
       "Manual upgrade",
     );
+  });
+  it("routes supported bundle types to in-app updater and keeps package managers manual", async () => {
+    for (const method of ["macos_app", "linux_appimage", "windows_installer"]) {
+      expect(supportsInAppUpdater(method)).toBe(true);
+    }
+    for (const method of ["linux_deb", "linux_rpm", "macos_translocated", "dev_build", "unknown"]) {
+      expect(supportsInAppUpdater(method)).toBe(false);
+    }
+
+    interfaceStore.setIncludeBetaUpdates(true);
+    const outcome: AppUpdateInstallOutcome = {
+      installed: true,
+      version: "0.2.0-beta.3",
+      channel: "beta",
+      installMethod: "macos_app",
+      restartRequired: true,
+    };
+    const invokeFn = vi.fn().mockResolvedValue(outcome);
+    const installed = await installAppUpdate(invokeFn);
+    expect(invokeFn).toHaveBeenCalledWith("cmd_install_app_update", { includeBetas: true });
+    expect(installed).toEqual(outcome);
   });
 });
 

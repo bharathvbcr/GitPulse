@@ -76,6 +76,7 @@
     "allow-cmd-catch-up",
     "allow-cmd-change-index",
     "allow-cmd-check-app-update",
+    "allow-cmd-install-app-update",
     "allow-cmd-checkout-branch",
     "allow-cmd-checkout-detached",
     "allow-cmd-cherry-pick",
