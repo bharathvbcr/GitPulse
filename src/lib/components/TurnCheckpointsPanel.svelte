@@ -139,7 +139,7 @@
       if (repoPath !== targetRepo) return;
       const message = formatError(err, "turn-checkpoints");
       restoreError = message;
-      if (isDirtyWorktreeError(message)) {
+      if (isDirtyWorktreeError(err)) {
         dirtyRefusal = true;
       }
     } finally {

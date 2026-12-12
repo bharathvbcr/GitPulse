@@ -4,7 +4,15 @@ const { invoke } = vi.hoisted(() => ({
   invoke: vi.fn().mockResolvedValue({}),
 }));
 
-vi.mock("../ipc/invoke", () => ({ invoke }));
+vi.mock("../ipc/invoke", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../ipc/invoke")>();
+  return {
+    ...actual,
+    invoke,
+  };
+});
+
+import { IpcError } from "../ipc/invoke";
 
 import {
   diffTurnCheckpoint,
@@ -162,16 +170,25 @@ describe("turnCheckpoints IPC wrappers", () => {
 });
 
 describe("turnCheckpoints helpers", () => {
-  it("detects dirty working-tree refusal messages", () => {
+  it("detects typed dirty working-tree refusal errors", () => {
+    expect(
+      isDirtyWorktreeError(
+        new IpcError(
+          "dirty_worktree",
+          "working tree has uncommitted changes; pass force=true to overwrite them",
+        ),
+      ),
+    ).toBe(true);
+    expect(
+      isDirtyWorktreeError(
+        new IpcError("unclassified", "working tree has uncommitted changes; pass force=true"),
+      ),
+    ).toBe(false);
     expect(
       isDirtyWorktreeError(
         "working tree has uncommitted changes; pass force=true to overwrite them",
       ),
-    ).toBe(true);
-    expect(
-      isDirtyWorktreeError("working tree became dirty before restore; pass force=true to overwrite"),
-    ).toBe(true);
-    expect(isDirtyWorktreeError("cannot restore while a rebase is in progress")).toBe(false);
+    ).toBe(false);
   });
   it("counts and formats guardrail omissions", () => {
     const omissions = baseOmissions({

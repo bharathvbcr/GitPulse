@@ -1,7 +1,7 @@
 /**
  * IPC helpers and pure formatters for `refs/gitpulse/turns/` checkpoint browsing.
  */
-import { invoke } from "../ipc/invoke";
+import { invoke, ipcErrorKind } from "../ipc/invoke";
 import type { OpSnapshotList, OpUndoOutcome, OpUndoPlan } from "../ops/model";
 import type { Guarded } from "../stores/harnessStore";
 
@@ -141,13 +141,8 @@ export async function undoTurnCheckpointRestore(
 }
 
 /** True when a restore error indicates a dirty working tree requiring `force: true`. */
-export function isDirtyWorktreeError(message: string): boolean {
-  const lower = message.toLowerCase();
-  return (
-    lower.includes("uncommitted changes") ||
-    lower.includes("working tree became dirty") ||
-    lower.includes("force=true")
-  );
+export function isDirtyWorktreeError(error: unknown): boolean {
+  return ipcErrorKind(error) === "dirty_worktree";
 }
 
 export function totalOmittedFiles(omissions: Omissions): number {
