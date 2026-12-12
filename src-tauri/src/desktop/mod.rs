@@ -165,31 +165,39 @@ pub fn handle_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) 
             }
         }
     }
-    if matches!(event, WindowEvent::Destroyed) && window.label() == "main" {
+    if matches!(event, WindowEvent::Destroyed) {
         let app = window.app_handle();
-        if let Some(desktop) = app.try_state::<DesktopState>() {
-            desktop.hibernation.set_main_ready(false);
-            let lifecycle = desktop.hibernation.lifecycle();
-            if lifecycle == hibernate::MainWindowLifecycle::Hibernating {
-                hibernate::complete_hibernated_transition(app);
-            } else if lifecycle != hibernate::MainWindowLifecycle::Waking
-                && lifecycle != hibernate::MainWindowLifecycle::Hibernated
-            {
-                desktop
-                    .hibernation
-                    .set_lifecycle(hibernate::MainWindowLifecycle::Hibernated);
-                crate::workbench::external_changes::note_main_window_on_screen(false);
-            }
-            if desktop.hibernation.take_wake_after_destroy() {
-                let wake_app = app.clone();
-                if let Err(error) = app.run_on_main_thread(move || {
-                    if let Err(err) = reveal_main(&wake_app) {
-                        log::warn!(target: "desktop", "Could not reveal main window after destroy: {err}");
+        if window.label() == "main" {
+            if let Some(desktop) = app.try_state::<DesktopState>() {
+                desktop.hibernation.set_main_ready(false);
+                let lifecycle = desktop.hibernation.lifecycle();
+                if lifecycle == hibernate::MainWindowLifecycle::Hibernating {
+                    hibernate::complete_hibernated_transition(app);
+                } else if lifecycle != hibernate::MainWindowLifecycle::Waking
+                    && lifecycle != hibernate::MainWindowLifecycle::Hibernated
+                {
+                    desktop
+                        .hibernation
+                        .set_lifecycle(hibernate::MainWindowLifecycle::Hibernated);
+                    crate::workbench::external_changes::note_main_window_on_screen(false);
+                }
+                if desktop.hibernation.take_wake_after_destroy() {
+                    let wake_app = app.clone();
+                    if let Err(error) = app.run_on_main_thread(move || {
+                        if let Err(err) = reveal_main(&wake_app) {
+                            log::warn!(target: "desktop", "Could not reveal main window after destroy: {err}");
+                        }
+                    }) {
+                        log::warn!(target: "desktop", "Could not schedule post-destroy wake: {error}");
                     }
-                }) {
-                    log::warn!(target: "desktop", "Could not schedule post-destroy wake: {error}");
                 }
             }
+        } else if let Some(terminals) = app.try_state::<crate::terminal::TerminalSessions>() {
+            crate::terminal::schedule_window_teardown(
+                app,
+                terminals.inner(),
+                window.label().to_owned(),
+            );
         }
     }
     if let WindowEvent::CloseRequested { api, .. } = event {

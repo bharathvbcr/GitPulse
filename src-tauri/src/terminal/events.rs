@@ -48,6 +48,14 @@ pub trait SessionEvents: Send + Sync {
     fn host_adopted(&self) {}
     /// A session was recorded in the durable ledger: the recovery view changed.
     fn session_recorded(&self) {}
+    /// Whether the Tauri window with `label` still exists in this app.
+    ///
+    /// Implementations without a Tauri app handle (headless tests, the daemon)
+    /// return `true` so dead-sink recovery only detaches when a window is
+    /// confirmed gone.
+    fn window_exists(&self, _label: &str) -> bool {
+        true
+    }
 }
 
 /// The engine's events, inside the app: the Tauri events and banners the
@@ -92,6 +100,11 @@ impl<R: tauri::Runtime> SessionEvents for AppEvents<R> {
 
     fn session_recorded(&self) {
         self.session_ledger.emit_view(&self.app);
+    }
+
+    fn window_exists(&self, label: &str) -> bool {
+        use tauri::Manager as _;
+        self.app.get_webview_window(label).is_some()
     }
 
     fn host_adopted(&self) {
