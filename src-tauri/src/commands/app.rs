@@ -630,11 +630,12 @@ pub async fn cmd_features_save(
 /// one the view never mentioned is shown at full rate.
 #[tauri::command(async)]
 pub async fn cmd_session_alerts_visible(
+    window: tauri::WebviewWindow,
     terminals: State<'_, crate::terminal::TerminalSessions>,
     session_ids: Vec<String>,
     background_ids: Option<Vec<String>>,
 ) -> Result<(), IpcError> {
-    crate::alerts::set_visible_sessions(session_ids);
+    crate::alerts::set_visible_sessions_for_window(window.label(), session_ids);
     crate::terminal::set_background_sessions(&terminals, &background_ids.unwrap_or_default());
     Ok(())
 }

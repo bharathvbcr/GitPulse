@@ -293,9 +293,7 @@ impl Env for Live {
         self.retention.next_check_in(now)
     }
     fn query_window(&self) -> bool {
-        self.app.get_webview_window("main").is_some_and(|window| {
-            window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(true)
-        })
+        crate::desktop::workspace_windows::any_visible_workspace_window(&self.app)
     }
     fn poll(&mut self) -> Result<bool, String> {
         let path = match self.host.0.path.clone() {

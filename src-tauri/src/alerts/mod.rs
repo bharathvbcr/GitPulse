@@ -596,12 +596,13 @@ struct Hub {
     intake: Intake,
     counters: Arc<Counters>,
     running: Arc<std::sync::atomic::AtomicBool>,
-    /// The sessions the renderer last reported as on screen — plural, because
-    /// a split terminal shows two at once and silencing only one of them would
-    /// be arbitrary. An empty list means "nothing reported", which is treated
-    /// as unattended: failing toward a banner is the safe direction when the
-    /// renderer is the thing that has gone quiet.
-    visible: Arc<Mutex<Vec<String>>>,
+    /// The sessions each workspace window last reported as on screen — keyed
+    /// by window label so focused popouts and `"main"` track attendance
+    /// independently. A split terminal shows two at once and silencing only one
+    /// of them would be arbitrary. An absent or empty list means "nothing
+    /// reported", which is treated as unattended: failing toward a banner is
+    /// the safe direction when the renderer is the thing that has gone quiet.
+    visible: Arc<Mutex<VisibleSessions>>,
     last_error: Arc<Mutex<Option<String>>>,
     /// What every session stands asking for, as the worker last decided it.
     /// Announcements are events, and an event emitted while no page was
@@ -622,7 +623,7 @@ pub fn start(host: Arc<dyn Host>) {
     let (intake, receiver) = Intake::channel(counters.clone());
     let intake = intake.guarded_by(host.clone());
     let bells = intake.bells();
-    let visible = Arc::new(Mutex::new(Vec::new()));
+    let visible = Arc::new(Mutex::new(VisibleSessions::default()));
     let last_error = Arc::new(Mutex::new(None));
     let standing = Arc::new(Mutex::new(Vec::new()));
     let running = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -763,27 +764,72 @@ pub fn record_scan_drops(count: u64) {
     }
 }
 
-/// How many on-screen sessions are tracked. A split terminal shows two; the
-/// cap is a bound on an IPC-supplied list, not a product limit.
+/// How many on-screen sessions are tracked per window. A split terminal shows
+/// two; the cap is a bound on an IPC-supplied list, not a product limit.
 const MAX_VISIBLE: usize = 8;
 
-/// Reports which sessions the user can actually see.
-pub fn set_visible_sessions(keys: Vec<String>) {
-    let Some(hub) = hub() else { return };
-    if let Ok(mut slot) = hub.visible.lock() {
-        *slot = keys
+/// Maximum distinct window labels tracked in [`VisibleSessions`].
+const MAX_VISIBLE_WINDOWS: usize = 64;
+
+#[derive(Default)]
+struct VisibleSessions {
+    by_window: std::collections::HashMap<String, Vec<String>>,
+}
+
+impl VisibleSessions {
+    fn set_for_window(&mut self, window_label: &str, keys: Vec<String>) {
+        if window_label.is_empty() || window_label.len() > 128 {
+            return;
+        }
+        let filtered: Vec<String> = keys
             .into_iter()
             .filter(|key| !key.is_empty() && key.len() <= 128)
             .take(MAX_VISIBLE)
             .collect();
+        if filtered.is_empty() {
+            self.by_window.remove(window_label);
+            return;
+        }
+        if !self.by_window.contains_key(window_label) && self.by_window.len() >= MAX_VISIBLE_WINDOWS
+        {
+            return;
+        }
+        self.by_window.insert(window_label.to_owned(), filtered);
+    }
+
+    fn clear_window(&mut self, window_label: &str) {
+        self.by_window.remove(window_label);
+    }
+
+    fn is_visible_in_window(&self, window_label: &str, key: &str) -> bool {
+        self.by_window
+            .get(window_label)
+            .is_some_and(|visible| visible.iter().any(|seen| seen == key))
     }
 }
 
-/// Whether the renderer says this session is on screen.
-pub fn session_is_visible(key: &str) -> bool {
+/// Reports which sessions the user can actually see inside `window_label`.
+pub fn set_visible_sessions_for_window(window_label: &str, keys: Vec<String>) {
+    let Some(hub) = hub() else { return };
+    if let Ok(mut slot) = hub.visible.lock() {
+        slot.set_for_window(window_label, keys);
+    }
+}
+
+/// Clears any reported visible sessions for `window_label` (on reload,
+/// hibernation, or window destroy).
+pub fn clear_visible_sessions_for_window(window_label: &str) {
+    let Some(hub) = hub() else { return };
+    if let Ok(mut slot) = hub.visible.lock() {
+        slot.clear_window(window_label);
+    }
+}
+
+/// Whether `window_label` currently reports `key` as on screen.
+pub fn session_is_visible_in_window(window_label: &str, key: &str) -> bool {
     hub()
         .and_then(|hub| hub.visible.lock().ok())
-        .is_some_and(|visible| visible.iter().any(|seen| seen == key))
+        .is_some_and(|visible| visible.is_visible_in_window(window_label, key))
 }
 
 /// The hook's record of replies it stopped waiting for, read beside the socket
@@ -1945,3 +1991,29 @@ mod text_tests;
 
 #[cfg(test)]
 mod snapshot_tests;
+
+#[cfg(test)]
+mod visible_sessions_tests {
+    use super::VisibleSessions;
+
+    #[test]
+    fn visible_sessions_are_scoped_per_window_and_cleared_independently() {
+        let mut visible = VisibleSessions::default();
+        visible.set_for_window("main", vec!["sess-main".into()]);
+        visible.set_for_window("waylode-popout-terminal-1", vec!["sess-popout".into()]);
+
+        assert!(visible.is_visible_in_window("main", "sess-main"));
+        assert!(!visible.is_visible_in_window("main", "sess-popout"));
+        assert!(visible.is_visible_in_window("waylode-popout-terminal-1", "sess-popout"));
+        assert!(!visible.is_visible_in_window("waylode-popout-terminal-1", "sess-main"));
+
+        // Clearing one window does not disturb another window's visibility.
+        visible.clear_window("main");
+        assert!(!visible.is_visible_in_window("main", "sess-main"));
+        assert!(visible.is_visible_in_window("waylode-popout-terminal-1", "sess-popout"));
+
+        // Setting an empty list clears that window's entry.
+        visible.set_for_window("waylode-popout-terminal-1", vec![]);
+        assert!(!visible.is_visible_in_window("waylode-popout-terminal-1", "sess-popout"));
+    }
+}
