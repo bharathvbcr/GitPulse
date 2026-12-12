@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import OperationBanner, { armedLabel } from "./OperationBanner.svelte";
+import OperationBanner, { armedLabel } from "@waylode/ui/components/OperationBanner.svelte";
 import { stripMarkupComments } from "../dom/markupText";
 import { IDLE_OPERATION, type OperationState, type RepoOperation } from "../repos/operation";
 

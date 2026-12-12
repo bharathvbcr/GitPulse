@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import TuningApply from "./TuningApply.svelte";
+import TuningApply from "@waylode/ui/components/TuningApply.svelte";
 import type { TuningAdvice } from "../storage/types";
 
 function advice(over: Partial<TuningAdvice> = {}): TuningAdvice {

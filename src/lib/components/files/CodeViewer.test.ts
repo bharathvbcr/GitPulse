@@ -4,10 +4,10 @@ import { fileURLToPath } from "node:url";
 import { compile } from "svelte/compiler";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import CodeViewer from "./CodeViewer.svelte";
+import CodeViewer from "@waylode/ui/components/files/CodeViewer.svelte";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const source = readFileSync(join(here, "CodeViewer.svelte"), "utf8");
+const source = readFileSync(join(here, "../../../../packages/waylode-ui/src/components/files/CodeViewer.svelte"), "utf8");
 
 describe("CodeViewer", () => {
   it("renders immutable previews without an Edit or Save control", () => {

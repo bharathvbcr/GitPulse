@@ -16,7 +16,7 @@ import { compile } from "svelte/compiler";
  *   handler would intercept on the desktop shell (Chrome has no such handler);
  * - no native `window.confirm`, which blocks the webview.
  */
-const source = readFileSync(new URL("./TaskBoard.svelte", import.meta.url), "utf8");
+const source = readFileSync(new URL("../../../packages/waylode-ui/src/components/TaskBoard.svelte", import.meta.url), "utf8");
 
 describe("TaskBoard source contracts", () => {
   it("compiles", () => {

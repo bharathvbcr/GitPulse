@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
 import { get } from "svelte/store";
 import { invoke } from "@tauri-apps/api/core";
-import HostReliefPanel from "../components/health/HostReliefPanel.svelte";
+import HostReliefPanel from "@waylode/ui/components/health/HostReliefPanel.svelte";
 import {
   endRequestOutcome,
   hostRelief,

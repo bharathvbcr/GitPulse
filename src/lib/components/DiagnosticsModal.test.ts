@@ -9,7 +9,7 @@ import DiagnosticsModal, {
   hiddenByFilterNotice,
   isCurrentBackendLoad,
   selectedDiagnosticEntries,
-} from "./DiagnosticsModal.svelte";
+} from "@waylode/ui/components/DiagnosticsModal.svelte";
 import { diagnostics, formatDiagnosticReport, groupDiagnostics } from "../diagnostics/diagnostics";
 import { withBackendLogSection } from "../diagnostics/report";
 
@@ -24,7 +24,7 @@ vi.mock("../diagnostics/logFiles", async (importOriginal) => ({
 }));
 
 const here = dirname(fileURLToPath(import.meta.url));
-const source = readFileSync(join(here, "DiagnosticsModal.svelte"), "utf8");
+const source = readFileSync(join(here, "../../../packages/waylode-ui/src/components/DiagnosticsModal.svelte"), "utf8");
 
 describe("DiagnosticsModal", () => {
   it("renders nothing while closed", () => {

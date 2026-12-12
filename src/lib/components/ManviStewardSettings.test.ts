@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import ManviStewardSettings from "./ManviStewardSettings.svelte";
+import ManviStewardSettings from "@waylode/ui/components/ManviStewardSettings.svelte";
 import {
   DEFAULT_MANVI_STEWARD_SETTINGS,
   EMPTY_MANVI_STEWARD_STATUS,

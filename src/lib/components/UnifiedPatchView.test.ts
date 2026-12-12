@@ -1,9 +1,9 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import UnifiedPatchView from "./UnifiedPatchView.svelte";
+import UnifiedPatchView from "@waylode/ui/components/UnifiedPatchView.svelte";
 
-const source = readFileSync(new URL("./UnifiedPatchView.svelte", import.meta.url), "utf8");
+const source = readFileSync(new URL("../../../packages/waylode-ui/src/components/UnifiedPatchView.svelte", import.meta.url), "utf8");
 
 function buildLargePatch(lines: number): string {
   const header = `diff --git a/big.ts b/big.ts\n--- a/big.ts\n+++ b/big.ts\n@@ -1,1 +1,${lines} @@\n`;

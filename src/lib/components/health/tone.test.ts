@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import HealthSummaryCard from "./HealthSummaryCard.svelte";
+import HealthSummaryCard from "@waylode/ui/components/health/HealthSummaryCard.svelte";
 import { issueNoticeTone, roleTextClass, roleTone, severityTone, updateKindTextClass } from "./tone";
 import type { HealthTone } from "../../health/summary";
 

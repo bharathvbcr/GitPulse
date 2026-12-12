@@ -4,9 +4,9 @@ import { readFileSync } from "node:fs";
 // its import graph then happens while the file is collected, outside the 5 s
 // per-test timeout it used to exhaust on a loaded host.
 import { render } from "svelte/server";
-import PulseHotspotMap from "./PulseHotspotMap.svelte";
+import PulseHotspotMap from "@waylode/ui/components/pulse/PulseHotspotMap.svelte";
 
-const source = readFileSync(new URL("./PulseHotspotMap.svelte", import.meta.url), "utf8");
+const source = readFileSync(new URL("../../../../packages/waylode-ui/src/components/pulse/PulseHotspotMap.svelte", import.meta.url), "utf8");
 
 /**
  * "High churn, low coverage" is only meaningful if "no coverage data" is kept
@@ -60,7 +60,7 @@ describe("PulseHotspotMap rescan action", () => {
 
   it("calls the parent's rescan, which forces the one shared coverage metric", () => {
     expect(source).toContain("onclick={() => onRescanCoverage?.()}");
-    const view = readFileSync(new URL("./PulseView.svelte", import.meta.url), "utf8");
+    const view = readFileSync(new URL("../../../../packages/waylode-ui/src/components/pulse/PulseView.svelte", import.meta.url), "utf8");
     expect(view).toContain("onRescanCoverage={rescanCoverage}");
     expect(view).toContain("coverageMetric.refresh(path, { force: true })");
   });

@@ -4,6 +4,7 @@
    `if (!hidden)`) that no component uses. harness/ imports this sheet too. */
 @import "tailwindcss" source(none);
 @source "./";
+@source "../packages/waylode-ui/src";
 @source "../index.html";
 @source "../harness";
 

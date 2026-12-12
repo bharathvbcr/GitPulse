@@ -22,7 +22,8 @@ vi.mock("../platform", async (importOriginal) => ({
 }));
 
 const here = dirname(fileURLToPath(import.meta.url));
-const original = readFileSync(join(here, "SessionAlertSettings.svelte"), "utf8");
+const uiComponents = join(here, "../../../packages/waylode-ui/src/components");
+const original = readFileSync(join(uiComponents, "SessionAlertSettings.svelte"), "utf8");
 // Outside src/, in the ignored tmp/ at the repository root: see "the generated
 // copy" below. The copy's relative imports are made absolute, so it loads the
 // very modules (and mocks) the original would.
@@ -89,7 +90,7 @@ beforeAll(() => {
   const loaded = original
     .replace(DRAFT_LINE, "let draft = $state<SessionAlertSettings | null>({ ...DEFAULT_SESSION_ALERT_SETTINGS });")
     .replace("  hookReplyMisses,\n", "  hookReplyMisses,\n    DEFAULT_SESSION_ALERT_SETTINGS,\n")
-    .replace(/from "(\.\.?\/[^"]+)"/g, (_match, specifier: string) => `from "${join(here, specifier).replaceAll("\\", "/")}"`);
+    .replace(/from "(\.\.?\/[^"]+)"/g, (_match, specifier: string) => `from "${join(uiComponents, specifier).replaceAll("\\", "/")}"`);
   expect(loaded).toContain("DEFAULT_SESSION_ALERT_SETTINGS,");
   expect(loaded).not.toMatch(/from "\.\.?\//);
   writeFileSync(generatedPath, loaded);

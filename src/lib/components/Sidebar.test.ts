@@ -3,11 +3,11 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import Sidebar, { workingTreeSegments } from "./Sidebar.svelte";
+import Sidebar, { workingTreeSegments } from "@waylode/ui/components/Sidebar.svelte";
 import { summarizeStatuses, type StatusLike } from "../files/fileStatus";
 
 const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "Sidebar.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/Sidebar.svelte"),
   "utf8"
 );
 
@@ -336,7 +336,7 @@ describe("Sidebar change lists", () => {
   });
 
   it("persists section collapse flags under the sections storage key", async () => {
-    expect(source).toContain('from "../sidebar/layoutStore"');
+    expect(source).toContain('from "$waylode-lib/sidebar/layoutStore"');
     const layoutStoreSource = readFileSync(
       join(dirname(fileURLToPath(import.meta.url)), "../sidebar/layoutStore.ts"),
       "utf8"
@@ -355,14 +355,14 @@ describe("Sidebar change lists", () => {
 
   it("switches between Git and File Explorer in both expanded header and collapsed rail, keeps Explorer lazy, and supports drag-to-terminal", () => {
     const explorerPaneSource = readFileSync(
-      join(dirname(fileURLToPath(import.meta.url)), "SidebarExplorerPane.svelte"),
+      join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/SidebarExplorerPane.svelte"),
       "utf8",
     );
     // Expanded switcher + collapsed rail navigation buttons with icons. The
     // expanded switcher is its own component; SidebarViewSwitch.test.ts
     // renders it and holds its test ids.
     const switchSource = readFileSync(
-      join(dirname(fileURLToPath(import.meta.url)), "SidebarViewSwitch.svelte"),
+      join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/SidebarViewSwitch.svelte"),
       "utf8",
     );
     expect(switchSource).toContain('data-testid="sidebar-view-switcher"');
@@ -420,7 +420,7 @@ describe("Sidebar change lists", () => {
     // The panel itself always exists, so the tab's aria-controls resolves.
     expect(source).toContain('id={panelId("sidebar-view", "graph")}');
     const paneSource = readFileSync(
-      join(dirname(fileURLToPath(import.meta.url)), "SidebarGraphPane.svelte"),
+      join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/SidebarGraphPane.svelte"),
       "utf8",
     );
     // The Diff view's History graph, not a second implementation, under its
@@ -451,7 +451,7 @@ describe("Sidebar change lists", () => {
 
   it("opens the Explorer page from a double-click on the docked Explorer's empty space or chrome, never a row", () => {
     const explorerPaneSource = readFileSync(
-      join(dirname(fileURLToPath(import.meta.url)), "SidebarExplorerPane.svelte"),
+      join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/SidebarExplorerPane.svelte"),
       "utf8",
     );
     const root = explorerPaneSource.slice(
@@ -461,7 +461,7 @@ describe("Sidebar change lists", () => {
     // One decision owns which targets count (opensExplorerPage); a row keeps
     // its own double-click, which pins the file where its click opened it.
     expect(root).toMatch(/ondblclick=\{\(event\) => \{\s*if \(opensExplorerPage\(event\)\) openExplorerPage\(\);\s*\}\}/);
-    expect(explorerPaneSource).toContain('import { opensExplorerPage } from "../files/explorerPageGesture"');
+    expect(explorerPaneSource).toContain('import { opensExplorerPage } from "$waylode-lib/files/explorerPageGesture"');
     // Navigation goes through the page owner every other entry point uses.
     expect(explorerPaneSource).toMatch(/function openExplorerPage\(\) \{\s*repoStore\.setActiveTab\("code", "explorer"\);/);
     // A gesture alone is mouse-only; the same move is one labelled button.

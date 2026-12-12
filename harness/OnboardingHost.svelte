@@ -15,8 +15,8 @@
   import type { Writable } from "svelte/store";
   // The gate, as App mounts it: it decides when the tour's chunk loads, so the
   // harness has to go through it or it tests a mount path production never takes.
-  import ProductTour from "../src/lib/components/onboarding/ProductTourGate.svelte";
-  import Logo from "../src/lib/components/Logo.svelte";
+  import ProductTour from "@waylode/ui/components/onboarding/ProductTourGate.svelte";
+  import Logo from "@waylode/ui/components/Logo.svelte";
   import { VIEW_REGISTRY } from "../src/lib/views/viewRegistry";
   import type { ProductTourStore } from "../src/lib/tools/productTour";
   import { trapFocus } from "../src/lib/ui/focusTrap";

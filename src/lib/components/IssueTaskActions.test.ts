@@ -3,11 +3,11 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import IssueTaskActions from "./IssueTaskActions.svelte";
+import IssueTaskActions from "@waylode/ui/components/IssueTaskActions.svelte";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const source = readFileSync(join(here, "IssueTaskActions.svelte"), "utf8");
-const panel = readFileSync(join(here, "GitHubPanel.svelte"), "utf8");
+const source = readFileSync(join(here, "../../../packages/waylode-ui/src/components/IssueTaskActions.svelte"), "utf8");
+const panel = readFileSync(join(here, "../../../packages/waylode-ui/src/components/GitHubPanel.svelte"), "utf8");
 
 const issue = { number: 7, title: "Crash on open", state: "OPEN", url: "https://example.invalid/7", labels: ["bug"], updated_at: "", author: "a" };
 

@@ -195,7 +195,7 @@ describe("Work's Refresh button", () => {
   });
 
   it("WorkView's button asks for a forced refresh and nothing else does", () => {
-    const view = readFileSync(new URL("../components/WorkView.svelte", import.meta.url), "utf8");
+    const view = readFileSync(new URL("../../../packages/waylode-ui/src/components/WorkView.svelte", import.meta.url), "utf8");
     expect(view.match(/refresh\(\s*\$repoStore\.currentPath\s*,\s*true\s*\)/g)).toHaveLength(1);
     expect(view).toMatch(/function refresh\(\s*repo: string,\s*force = false\s*\)/);
   });
@@ -211,8 +211,8 @@ describe("Work's Refresh button", () => {
 });
 
 describe("the panels read through the owner", () => {
-  const panel = readFileSync(new URL("../components/GitHubPanel.svelte", import.meta.url), "utf8");
-  const issues = readFileSync(new URL("../components/IssueTaskActions.svelte", import.meta.url), "utf8");
+  const panel = readFileSync(new URL("../../../packages/waylode-ui/src/components/GitHubPanel.svelte", import.meta.url), "utf8");
+  const issues = readFileSync(new URL("../../../packages/waylode-ui/src/components/IssueTaskActions.svelte", import.meta.url), "utf8");
 
   it("neither asks the backend for the context itself", () => {
     expect(panel).not.toContain('"cmd_github_context"');

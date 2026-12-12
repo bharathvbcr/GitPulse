@@ -3,8 +3,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import TerminalPanel from "./TerminalPanel.svelte";
-import DockHeader from "./DockHeader.svelte";
+import TerminalPanel from "@waylode/ui/components/TerminalPanel.svelte";
+import DockHeader from "@waylode/ui/components/DockHeader.svelte";
 import { stripMarkupTags } from "../dom/markupText";
 import { sessionCountLabel } from "../terminal/sessionList";
 
@@ -19,13 +19,13 @@ const headerProps = {
 };
 
 const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "TerminalPanel.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/TerminalPanel.svelte"),
   "utf8",
 );
 // The dock's header row moved out of the panel into DockHeader.svelte; the
 // assertions that used to read its markup from the panel read it from here.
 const headerSource = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "DockHeader.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/DockHeader.svelte"),
   "utf8",
 );
 
@@ -71,14 +71,14 @@ describe("TerminalPanel source contracts & safety hygiene", () => {
 
 describe("TerminalPanel docked Explorer: double-click opens the Explorer page", () => {
   const dockSource = readFileSync(
-    join(dirname(fileURLToPath(import.meta.url)), "TerminalDock.svelte"),
+    join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/TerminalDock.svelte"),
     "utf8",
   );
   const asideStart = source.indexOf('data-testid="terminal-explorer-sidebar"');
   const asideTag = source.slice(source.lastIndexOf("<aside", asideStart), source.indexOf(">\n", asideStart));
 
   it("routes a double-click on the aside's empty space or title strip through the shared decision", () => {
-    expect(source).toContain('import { opensExplorerPage } from "../files/explorerPageGesture"');
+    expect(source).toContain('import { opensExplorerPage } from "$waylode-lib/files/explorerPageGesture"');
     expect(asideTag).toMatch(/ondblclick=\{\(event\) => \{\s*if \(onOpenExplorerPage && opensExplorerPage\(event\)\) onOpenExplorerPage\(\);\s*\}\}/);
     expect(source).toContain("onOpenExplorerPage?: () => void;");
   });
@@ -460,7 +460,7 @@ describe("TerminalPanel agent-session record", () => {
     expect(claim).toContain("isPromptLauncher(claimed.launcher)");
     expect(claim).not.toMatch(/claimed\.launcher === "(claude|codex|grok|agy)"/);
     expect(claim).toContain("claimed.prompt !== undefined");
-    expect(source).toMatch(/import \{[^}]*\bisPromptLauncher\b[^}]*\} from "\.\.\/terminal\/launchRequests"/);
+    expect(source).toMatch(/import \{[^}]*\bisPromptLauncher\b[^}]*\} from "\$waylode-lib\/terminal\/launchRequests"/);
   });
 });
 
@@ -861,7 +861,7 @@ describe("TerminalPanel reads a failed listing as failed, not empty", () => {
     const effect = source.slice(source.indexOf("if (!stripRestorePending) return;"), source.indexOf("A restored background tab takes its session over"));
     expect(effect).toContain("const failed = $detachedAdoptionFailed;");
     expect(effect).toMatch(/settled,\s+failed,\s+timedOut,/);
-    const bridge = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "SessionNotificationBridge.svelte"), "utf8");
+    const bridge = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/SessionNotificationBridge.svelte"), "utf8");
     expect(bridge).toContain("retryListing(() => adoptDetachedSessions(");
   });
 });
@@ -891,7 +891,7 @@ describe("TerminalPanel cross-repo and folderMode split wiring", () => {
   });
 
   it("wires 5-arg onOpenFileSplit, onRevealDirectory, and docked ExplorerRail revealRequest to TerminalSession", () => {
-    expect(source).toContain('import { requestTreeReveal, treeRevealRequest } from "../files/revealRequests";');
+    expect(source).toContain('import { requestTreeReveal, treeRevealRequest } from "$waylode-lib/files/revealRequests";');
     expect(source).toContain("revealRequest={$treeRevealRequest}");
     expect(source).toContain("onOpenFileSplit={(path, line, column, fallbackPath, extra) =>");
     expect(source).toContain("checkout: extra?.checkout ?? tab.checkout,");
@@ -904,7 +904,7 @@ describe("TerminalPanel cross-repo and folderMode split wiring", () => {
 
 describe("gate posture on the tab strip (spec 004 T-05)", () => {
   it("labels a tab from the shared posture helper, not a launcher list of its own", () => {
-    expect(source).toContain('import { gatePostureBadge, isolationReducedBadge, oscAttentionLabel, oscStatusBadge } from "../terminal/dockAgents";');
+    expect(source).toContain('import { gatePostureBadge, isolationReducedBadge, oscAttentionLabel, oscStatusBadge } from "$waylode-lib/terminal/dockAgents";');
     expect(source).toContain("{#if gatePostureBadge(tab.launcher)}{@const gate = gatePostureBadge(tab.launcher)}");
     expect(source).toContain('data-testid="terminal-tab-no-gate" title={gate.title}> · {gate.label}</span>');
     expect(source).not.toMatch(/launcher === "agy"[^\n]*No gate/);

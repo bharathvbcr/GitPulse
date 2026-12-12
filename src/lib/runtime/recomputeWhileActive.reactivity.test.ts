@@ -110,11 +110,11 @@ describe("derived work under Svelte's reactivity runtime", () => {
 describe("what the technique cannot reach", () => {
   it("FleetView and the GitHub panels are wired as the behaviour assumes (structure, not exact text)", async () => {
     const { readFileSync } = await import("node:fs");
-    const fleet = readFileSync(join(ROOT, "src/lib/components/FleetView.svelte"), "utf8");
+    const fleet = readFileSync(join(ROOT, "packages/waylode-ui/src/components/FleetView.svelte"), "utf8");
     // Three store-fed deriveds gated on the `active` prop.
     expect(fleet.match(/recomputeWhileActive\(\s*\(\)\s*=>\s*active\b/g)).toHaveLength(3);
     expect(fleet).toMatch(/let\s*\{\s*active\s*=\s*true\s*\}/);
-    const panel = readFileSync(join(ROOT, "src/lib/components/GitHubPanel.svelte"), "utf8");
+    const panel = readFileSync(join(ROOT, "packages/waylode-ui/src/components/GitHubPanel.svelte"), "utf8");
     // The mount path is the only reader that may reuse a fresh read.
     expect(panel.match(/loadFor\(\s*repo\s*,\s*false\s*\)/g)).toHaveLength(1);
   });

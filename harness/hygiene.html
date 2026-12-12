@@ -15,9 +15,9 @@
 <script type="module">
   import "../src/app.css";
   import { mount, unmount } from "svelte";
-  import HygienePanel from "../src/lib/components/HygienePanel.svelte";
-  import GlobalCleaner from "../src/lib/components/GlobalCleaner.svelte";
-  import HygieneDefaultsPanel from "../src/lib/components/HygieneDefaultsPanel.svelte";
+  import HygienePanel from "@waylode/ui/components/HygienePanel.svelte";
+  import GlobalCleaner from "@waylode/ui/components/GlobalCleaner.svelte";
+  import HygieneDefaultsPanel from "@waylode/ui/components/HygieneDefaultsPanel.svelte";
   // Hygiene settings persist, so a previous run's override would otherwise
   // decide what this run observes about defaults and inheritance.
   for (const key of Object.keys(localStorage)) if (key.startsWith("gitpulse:hygiene:")) localStorage.removeItem(key);

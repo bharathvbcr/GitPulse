@@ -150,21 +150,21 @@
       const { repoStore } = await import("../src/lib/stores/repoStore");
       const { freshnessStore } = await import("../src/lib/provenance/store");
       const { coverageMetric, locMetric, storageMetric } = await import("../src/lib/metrics/repoMetrics");
-      const FileTreePanel = (await import("../src/lib/components/files/FileTreePanel.svelte")).default;
-      const WorktreesPanel = (await import("../src/lib/components/WorktreesPanel.svelte")).default;
-      const BranchList = (await import("../src/lib/components/BranchList.svelte")).default;
-      const GitHubPanel = (await import("../src/lib/components/GitHubPanel.svelte")).default;
-      const ReflogViewer = (await import("../src/lib/components/ReflogViewer.svelte")).default;
-      const CodeStackViewer = (await import("../src/lib/components/CodeStackViewer.svelte")).default;
-      const TrustExtensionBanner = (await import("../src/lib/components/TrustExtensionBanner.svelte")).default;
-      const CommitDetails = (await import("../src/lib/components/CommitDetails.svelte")).default;
-      const LivePulseDashboard = (await import("../src/lib/components/files/LivePulseDashboard.svelte")).default;
-      const PulseView = (await import("../src/lib/components/pulse/PulseView.svelte")).default;
-      const StoragePanel = (await import("../src/lib/components/StoragePanel.svelte")).default;
-      const LanguageSegment = (await import("../src/lib/components/LanguageSegment.svelte")).default;
-      const WorkView = (await import("../src/lib/components/WorkView.svelte")).default;
-      const DiffViewer = (await import("../src/lib/components/DiffViewer.svelte")).default;
-      const CommitComposer = (await import("../src/lib/components/CommitComposer.svelte")).default;
+      const FileTreePanel = (await import("@waylode/ui/components/files/FileTreePanel.svelte")).default;
+      const WorktreesPanel = (await import("@waylode/ui/components/WorktreesPanel.svelte")).default;
+      const BranchList = (await import("@waylode/ui/components/BranchList.svelte")).default;
+      const GitHubPanel = (await import("@waylode/ui/components/GitHubPanel.svelte")).default;
+      const ReflogViewer = (await import("@waylode/ui/components/ReflogViewer.svelte")).default;
+      const CodeStackViewer = (await import("@waylode/ui/components/CodeStackViewer.svelte")).default;
+      const TrustExtensionBanner = (await import("@waylode/ui/components/TrustExtensionBanner.svelte")).default;
+      const CommitDetails = (await import("@waylode/ui/components/CommitDetails.svelte")).default;
+      const LivePulseDashboard = (await import("@waylode/ui/components/files/LivePulseDashboard.svelte")).default;
+      const PulseView = (await import("@waylode/ui/components/pulse/PulseView.svelte")).default;
+      const StoragePanel = (await import("@waylode/ui/components/StoragePanel.svelte")).default;
+      const LanguageSegment = (await import("@waylode/ui/components/LanguageSegment.svelte")).default;
+      const WorkView = (await import("@waylode/ui/components/WorkView.svelte")).default;
+      const DiffViewer = (await import("@waylode/ui/components/DiffViewer.svelte")).default;
+      const CommitComposer = (await import("@waylode/ui/components/CommitComposer.svelte")).default;
 
       // Each subscription delivers its snapshot synchronously and may record
       // it (PulseView writes a history point), so a resubscription per publish

@@ -193,7 +193,7 @@ describe("claimedFileOpen: which checkout a sidebar file request opens and keeps
   // active tab may be an agent hosted in another checkout of the repository
   // (`TerminalTab.checkout`); the file must not follow it there.
   const panelSource = readFileSync(
-    join(dirname(fileURLToPath(import.meta.url)), "../components/TerminalPanel.svelte"),
+    join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/TerminalPanel.svelte"),
     "utf8",
   );
   const request = (extra: Record<string, unknown>) =>
@@ -439,7 +439,7 @@ describe("a session start in a repository that is not trusted", () => {
   });
 
   it("is consulted by the panel when it decides whether a launch will open its first tab", () => {
-    const panel = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../components/TerminalPanel.svelte"), "utf8");
+    const panel = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/TerminalPanel.svelte"), "utf8");
     expect(panel).toMatch(/function requestWillOpenFirstTab[\s\S]*terminalLaunchRequests\.awaiting\(repoPath, pathOpts\)/);
   });
 

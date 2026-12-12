@@ -12,21 +12,21 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { get } from "svelte/store";
 import { compile } from "svelte/compiler";
 import { render } from "svelte/server";
-import StatusBar from "./StatusBar.svelte";
-import TerminalPill from "./TerminalPill.svelte";
+import StatusBar from "@waylode/ui/components/StatusBar.svelte";
+import TerminalPill from "@waylode/ui/components/TerminalPill.svelte";
 import { interfaceStore } from "../stores/interfaceStore";
 import { terminalSessions } from "../terminal/sessionRegistry";
 
 const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "TerminalPill.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/TerminalPill.svelte"),
   "utf8",
 );
 const menuSource = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "TerminalPillMenu.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/TerminalPillMenu.svelte"),
   "utf8",
 );
 const statusBarSource = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "StatusBar.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/StatusBar.svelte"),
   "utf8",
 );
 

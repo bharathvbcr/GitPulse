@@ -17,7 +17,7 @@ import {
 } from "./workConflicts";
 
 const lib = join(dirname(fileURLToPath(import.meta.url)), "..");
-const read = (path: string) => readFileSync(join(lib, path), "utf8");
+const read = (path: string) => readFileSync(path.startsWith("components/") ? join(lib, "..", "..", "packages", "waylode-ui", "src", path) : join(lib, path), "utf8");
 
 describe("the conflict editor's door", () => {
   beforeEach(() => {

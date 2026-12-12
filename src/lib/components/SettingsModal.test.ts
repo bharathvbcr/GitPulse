@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import SettingsModal from "./SettingsModal.svelte";
+import SettingsModal from "@waylode/ui/components/SettingsModal.svelte";
 import { SETTINGS_SECTIONS } from "../ui/settingsSections";
 import { SETTINGS_CATALOG, matchSettings } from "../ui/settingsCatalog";
 import { SETTINGS_GROUPS } from "../ui/settingsGroups";
@@ -15,23 +15,23 @@ import { resetHostPlatformForTests } from "../stores/platformStore";
 import { MANVI_FOCUS_LIST } from "../ui/manviFocus";
 
 const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "SettingsModal.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/SettingsModal.svelte"),
   "utf8",
 );
 
 // Appearance and Permissions rows moved out of the modal into their own components;
 // all three files stamp `data-setting` ids.
 const appearanceSource = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "AppearanceSettings.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/AppearanceSettings.svelte"),
   "utf8",
 );
 const permissionsSource = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "PermissionsSettings.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/PermissionsSettings.svelte"),
   "utf8",
 );
 
 const awakeSource = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "AwakeSettings.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/AwakeSettings.svelte"),
   "utf8",
 );
 

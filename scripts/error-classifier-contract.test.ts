@@ -21,6 +21,7 @@ import { classifierMatches } from "./error-classifier-scan";
  * error-classifier-evasion.test.ts.
  */
 const SRC = fileURLToPath(new URL("../src/", import.meta.url));
+const UI_SRC = fileURLToPath(new URL("../packages/waylode-ui/src/", import.meta.url));
 const GUARD = "lib/ipc/invoke.ts";
 
 interface Entry {
@@ -145,11 +146,13 @@ describe("the list pins exact lines", () => {
 describe("no error is classified by its text", () => {
   const allowed = [...NOT_A_CLASSIFIER, ...REMAINING_TEXT_READERS];
   const found = new Map<string, number>();
-  for (const full of walk(SRC)) {
-    const file = path.relative(SRC, full).split(path.sep).join("/");
-    if (file === GUARD) continue;
-    for (const match of classifierMatches(full, readFileSync(full, "utf8"))) {
-      found.set(key(file, match.line), (found.get(key(file, match.line)) ?? 0) + 1);
+  for (const [root, prefix] of [[SRC, ""], [UI_SRC, "lib/"]] as const) {
+    for (const full of walk(root)) {
+      const file = prefix + path.relative(root, full).split(path.sep).join("/");
+      if (file === GUARD) continue;
+      for (const match of classifierMatches(full, readFileSync(full, "utf8"))) {
+        found.set(key(file, match.line), (found.get(key(file, match.line)) ?? 0) + 1);
+      }
     }
   }
 

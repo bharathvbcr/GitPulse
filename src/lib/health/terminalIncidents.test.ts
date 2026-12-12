@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import TerminalIncidentsSection from "../components/health/TerminalIncidentsSection.svelte";
+import TerminalIncidentsSection from "@waylode/ui/components/health/TerminalIncidentsSection.svelte";
 import {
   MAX_INCIDENTS_SHOWN,
   describeSender,
@@ -47,7 +47,7 @@ describe("terminal incidents", () => {
 
   it("is a catalogued Health section and uses the command and event the backend defines", () => {
     const here = dirname(fileURLToPath(import.meta.url));
-    const read = (p: string) => readFileSync(join(here, p), "utf8");
+    const read = (p: string) => readFileSync(join(here, p.startsWith("../components/") ? `../../../packages/waylode-ui/src/components/${p.slice("../components/".length)}` : p), "utf8");
     expect(read("sections.ts")).toContain('id: "terminal-incidents"');
     expect(read("terminalIncidents.ts")).toContain('"cmd_terminal_incidents"');
     // One owner for the event name: the Health view subscribes through the

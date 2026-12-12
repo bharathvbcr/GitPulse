@@ -18,7 +18,7 @@ const css = read("src/app.css");
 const PAGES = [
   "StoragePanel", "FirebasePanel", "GitHubPanel", "CodeStackViewer", "WorkView", "HygienePanel",
   "RepoPanel", "OutgoingCommitReview", "CoverageViewer", "GlobalCleaner", "AgentsView", "HealthPanel",
-].map((n) => `src/lib/components/${n}.svelte`);
+].map((n) => `packages/waylode-ui/src/components/${n}.svelte`);
 
 /** A width that is not a cap: the parent's own measure, or none. */
 const NOT_A_CAP = /^max-w-(?:full|none|min|max|fit|0|\[\d*\.?\d+%\]|\[var\(.*\)\])$/;
@@ -96,7 +96,7 @@ describe("migrated pages carry no fixed content cap", () => {
   // design-lint rule 19 is the authority (it also finds new pages by what they render).
   it("design-lint rule 19 always reads the same pages", () => {
     const lint = read("scripts/design-lint.mjs");
-    for (const file of PAGES) expect(lint, file).toContain(file.replace("src/lib/components/", "").replace(".svelte", ""));
+    for (const file of PAGES) expect(lint, file).toContain(file.replace("packages/waylode-ui/src/components/", "").replace(".svelte", ""));
   });
 
   for (const file of PAGES) {
@@ -114,14 +114,14 @@ describe("migrated pages carry no fixed content cap", () => {
 
   it("the full-pane pages sit in PageBody or gp-page", () => {
     for (const name of ["StoragePanel", "GitHubPanel", "HealthPanel", "CodeStackViewer"]) {
-      expect(read(`src/lib/components/${name}.svelte`), name).toMatch(/<PageBody\b/);
+      expect(read(`packages/waylode-ui/src/components/${name}.svelte`), name).toMatch(/<PageBody\b/);
     }
-    expect(read("src/lib/components/AgentsView.svelte")).toMatch(/class="gp-page"/);
-    expect(read("src/lib/components/pulse/PulseView.svelte")).toMatch(/class="gp-page /);
+    expect(read("packages/waylode-ui/src/components/AgentsView.svelte")).toMatch(/class="gp-page"/);
+    expect(read("packages/waylode-ui/src/components/pulse/PulseView.svelte")).toMatch(/class="gp-page /);
   });
 
   it("GitHubPanel's listings split on the pane's width, not the window's", () => {
-    const text = read("src/lib/components/GitHubPanel.svelte");
+    const text = read("packages/waylode-ui/src/components/GitHubPanel.svelte");
     expect(text).toMatch(/grid-cols-1 @4xl:grid-cols-3/);
     expect(text).toMatch(/@4xl:col-span-2/);
     expect(text).not.toMatch(/\bxl:(?:grid-cols|col-span)/);
@@ -135,7 +135,7 @@ describe("migrated pages carry no fixed content cap", () => {
       "pulse/PulseExtensionChurn", "health/HostLoadSection",
     ];
     for (const name of files) {
-      const text = read(`src/lib/components/${name}.svelte`);
+      const text = read(`packages/waylode-ui/src/components/${name}.svelte`);
       expect(text.match(/(?<![\w@:-])(?:sm|md|lg|xl|2xl):(?:grid-cols|col-span|flex-row|flex-col)/g) ?? [], name).toEqual([]);
     }
   });

@@ -125,7 +125,7 @@ const {repoStore}=await import("../src/lib/stores/repoStore.ts");
 const {themeStore}=await import("../src/lib/stores/themeStore.ts");
 const {interfaceStore}=await import("../src/lib/stores/interfaceStore.ts");
 const {toastStore}=await import("../src/lib/stores/toastStore.ts");
-const DiffViewer=(await import("../src/lib/components/DiffViewer.svelte")).default;
+const DiffViewer=(await import("@waylode/ui/components/DiffViewer.svelte")).default;
 const {results,check,stopped}=createChecks();
 const preview=document.getElementById("preview");
 const wait=(ms=60)=>new Promise(r=>setTimeout(r,ms));

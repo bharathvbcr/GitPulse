@@ -1,5 +1,5 @@
 <script lang="ts">
-  import SendToAgent from "../src/lib/components/SendToAgent.svelte";
+  import SendToAgent from "@waylode/ui/components/SendToAgent.svelte";
   import type { AttentionSignal } from "../src/lib/workbench/client";
 
   // A CI notice's row, and an attempt's run card, as the two places the action

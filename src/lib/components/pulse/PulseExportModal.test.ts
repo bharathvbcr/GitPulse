@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 
-const source = readFileSync(new URL("./PulseExportModal.svelte", import.meta.url), "utf8");
-const dialog = readFileSync(new URL("../Dialog.svelte", import.meta.url), "utf8");
+const source = readFileSync(new URL("../../../../packages/waylode-ui/src/components/pulse/PulseExportModal.svelte", import.meta.url), "utf8");
+const dialog = readFileSync(new URL("../../../../packages/waylode-ui/src/components/Dialog.svelte", import.meta.url), "utf8");
 
 describe("PulseExportModal component", () => {
   it("delegates card generation to the tested exporter", () => {
@@ -34,7 +34,7 @@ describe("PulseExportModal component", () => {
   });
 
   it("uses the resilient clipboard seam and exposes denied copy attempts", () => {
-    expect(source).toContain('from "../../desktop/clipboard"');
+    expect(source).toContain('from "$waylode-lib/desktop/clipboard"');
     expect(source).toContain("await copyText(svgContent)");
     expect(source).not.toContain("navigator.clipboard");
     expect(source).toContain("Couldn't copy the SVG");
@@ -47,7 +47,7 @@ describe("PulseExportModal component", () => {
   });
 
   it("saves through the native save seam and shows what happened", () => {
-    expect(source).toContain('from "../../desktop/saveFile"');
+    expect(source).toContain('from "$waylode-lib/desktop/saveFile"');
     expect(source).not.toContain("createObjectURL");
     // A failed save is an alert in the footer; a save or a requested download is a status.
     expect(source).toContain('role={saveNote.tone === "danger" ? "alert" : "status"}');

@@ -143,7 +143,7 @@
       const { interfaceStore } = await import("../src/lib/stores/interfaceStore.ts");
       const { toastStore } = await import("../src/lib/stores/toastStore.ts");
       const { agentsRepositoryScope } = await import("../src/lib/agents/scope.ts");
-      const FleetView = (await import("../src/lib/components/FleetView.svelte")).default;
+      const FleetView = (await import("@waylode/ui/components/FleetView.svelte")).default;
 
       const { results, check, stopped } = createChecks();
       const wait = (ms = 60) => new Promise((resolve) => setTimeout(resolve, ms));

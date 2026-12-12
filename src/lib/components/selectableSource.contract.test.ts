@@ -16,7 +16,7 @@ import { describe, expect, it } from "vitest";
  * spans opt in, the gutters stay opted out, and the stylesheet grants it.
  */
 const here = dirname(fileURLToPath(import.meta.url));
-const source = (path: string) => readFileSync(join(here, path), "utf8");
+const source = (path: string) => readFileSync(join(here, path.endsWith(".svelte") && !path.startsWith("..") ? `../../../packages/waylode-ui/src/components/${path}` : path), "utf8");
 const css = readFileSync(new URL("../../app.css", import.meta.url), "utf8");
 
 describe("diff and blame source text is selectable", () => {

@@ -259,7 +259,7 @@
       const { get } = await import("svelte/store");
       at.repo = () => get(repoStore.currentPath);
       const { diagnostics } = await import("../src/lib/diagnostics/diagnostics.ts");
-      const HealthPanel = (await import("../src/lib/components/HealthPanel.svelte")).default;
+      const HealthPanel = (await import("@waylode/ui/components/HealthPanel.svelte")).default;
 
       // The automatic-scan settle (runtime/autoScan.ts) is shortened to nothing
       // for every check that is about something else; the scan-lifecycle checks

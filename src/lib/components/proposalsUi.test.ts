@@ -4,13 +4,14 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
 import { compile } from "svelte/compiler";
-import TaskRefine from "./TaskRefine.svelte";
+import TaskRefine from "@waylode/ui/components/TaskRefine.svelte";
 import { refineResult } from "../workbench/proposals";
 import { refine, task } from "../workbench/proposals.fixtures";
 import type { Task } from "../workbench/client";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 const here = dirname(fileURLToPath(import.meta.url));
+const uiComponents = join(here, "..", "..", "..", "packages", "waylode-ui", "src", "components");
 
 describe("TaskRefine renders", () => {
   const shown = (over: Record<string, unknown> = {}, t: Task = task) => render(TaskRefine, { props: { task: t, repositoryPath: "/r", onApplied: () => {}, initial: refineResult(refine(over)) } }).body;
@@ -29,7 +30,7 @@ describe("TaskRefine renders", () => {
   it("offers 'apply anyway' only after the host held a split, and never before", () => {
     const body = shown();
     expect(body).not.toContain("task-refine-related");
-    expect(readFileSync(join(here, "TaskRefine.svelte"), "utf8")).toMatch(/task-refine-apply-anyway[\s\S]*apply\(held!\.splits\.flatMap/);
+    expect(readFileSync(join(uiComponents, "TaskRefine.svelte"), "utf8")).toMatch(/task-refine-apply-anyway[\s\S]*apply\(held!\.splits\.flatMap/);
   });
   it("a task that moved since the proposal disables Apply and says to ask again", () => {
     const body = shown({}, { ...task, revision: 5 });
@@ -64,22 +65,22 @@ describe("TaskRefine renders", () => {
     // its form, and passes `dirty` as `disabled`. A part checkbox whose change
     // reached the form disabled Apply the moment it was ticked, so a split could
     // never be applied from the sheet.
-    const editor = readFileSync(join(here, "TaskEditor.svelte"), "utf8");
+    const editor = readFileSync(join(uiComponents, "TaskEditor.svelte"), "utf8");
     const editorForm = /<form id="task-editor-form-[\s\S]*?\n\s*>/.exec(editor)?.[0] ?? "";
     expect(editorForm).toMatch(/onchange=\{markDirty\}/);
     // The handler's one exemption is a staging box marked data-ephemeral; every
     // other change, a refine checkbox included, would still mark the sheet.
     const markDirty = /function markDirty\(event: Event\) \{[\s\S]*?\n  \}/.exec(editor)?.[0] ?? "";
     expect(markDirty).toMatch(/closest\("\[data-ephemeral\]"\)\) return;\s*dirty = true;/);
-    expect(readFileSync(join(here, "TaskRefine.svelte"), "utf8")).not.toMatch(/data-ephemeral/);
-    const root = /^<section class="refine".*$/m.exec(readFileSync(join(here, "TaskRefine.svelte"), "utf8"))?.[0] ?? "";
+    expect(readFileSync(join(uiComponents, "TaskRefine.svelte"), "utf8")).not.toMatch(/data-ephemeral/);
+    const root = /^<section class="refine".*$/m.exec(readFileSync(join(uiComponents, "TaskRefine.svelte"), "utf8"))?.[0] ?? "";
     expect(root).toMatch(/oninput=\{\(event\) => event\.stopPropagation\(\)\}/);
     expect(root).toMatch(/onchange=\{\(event\) => event\.stopPropagation\(\)\}/);
   });
 });
 
 describe("glass that floats over content is blurred", () => {
-  const read = (file: string) => readFileSync(join(here, file), "utf8");
+  const read = (file: string) => readFileSync(join(uiComponents, file), "utf8");
   // `gp-glass` alone paints a 40-58% fill and no blur (`app.css`: only
   // `.gp-menu`, `shadow-float` and `shadow-pop` are filtered). A surface in the
   // flow of the page sits on the shell's smooth field, where that is the design;
@@ -99,9 +100,13 @@ describe("glass that floats over content is blurred", () => {
       if (entry.isDirectory()) return glassUsers(root, path);
       return entry.name.endsWith(".svelte") && readFileSync(join(root, path), "utf8").includes("gp-glass") ? [path] : [];
     });
+  const allGlassUsers = (root: string): string[] => [
+    ...glassUsers(root, "src"),
+    ...glassUsers(root, "packages/waylode-ui/src"),
+  ];
   it("every gp-glass user is either float-tier or in the page's flow", () => {
     const root = join(here, "../../..");
-    const files = glassUsers(root);
+    const files = allGlassUsers(root);
     expect(files.length).toBeGreaterThan(10);
     for (const file of files) {
       const name = file.split("/").pop()!;
@@ -113,7 +118,7 @@ describe("glass that floats over content is blurred", () => {
     // by a Tailwind utility, by one of its own classes in the file's style, or
     // portaled out of its parent: any of those lays it over other content.
     const root = join(here, "../../..");
-    const files = glassUsers(root);
+    const files = allGlassUsers(root);
     const offenders: string[] = [];
     for (const file of files) {
       const source = readFileSync(join(root, file), "utf8");
@@ -141,10 +146,10 @@ describe("glass that floats over content is blurred", () => {
 
 describe("TaskRefine compiles and is mounted in the task editor", () => {
   it("TaskRefine compiles", () => {
-    const { warnings } = compile(readFileSync(join(here, "TaskRefine.svelte"), "utf8"), { generate: "client", filename: "TaskRefine.svelte" });
+    const { warnings } = compile(readFileSync(join(uiComponents, "TaskRefine.svelte"), "utf8"), { generate: "client", filename: "TaskRefine.svelte" });
     expect(warnings.filter((w) => w.code !== "css-unused-selector")).toEqual([]);
   });
   it("TaskEditor hosts refine in the assist section", () => {
-    expect(readFileSync(join(here, "TaskEditor.svelte"), "utf8")).toContain("<TaskRefine");
+    expect(readFileSync(join(uiComponents, "TaskEditor.svelte"), "utf8")).toContain("<TaskRefine");
   });
 });

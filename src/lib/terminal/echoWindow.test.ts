@@ -22,7 +22,7 @@ describe("what opens the echo window of the output write queue", () => {
 
   it("is what TerminalSession.svelte checks before it stamps lastKeystrokeAt", () => {
     const source = readFileSync(
-      join(dirname(fileURLToPath(import.meta.url)), "../components/TerminalSession.svelte"),
+      join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/TerminalSession.svelte"),
       "utf8",
     );
     expect(source).toContain("if (!isTerminalReplyOnly(data)) lastKeystrokeAt = performance.now();");

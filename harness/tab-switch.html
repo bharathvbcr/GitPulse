@@ -357,7 +357,7 @@
       // seconds of work that has nothing to do with a switch. Pulled in now,
       // the app's own import of it is a cache hit.
       const loadStarted = performance.now();
-      await import("../src/lib/components/HistoryView.svelte");
+      await import("@waylode/ui/components/HistoryView.svelte");
       const viewLoadMs = Math.round(performance.now() - loadStarted);
 
       const { results, check: hardCheck, stopped } = createChecks();

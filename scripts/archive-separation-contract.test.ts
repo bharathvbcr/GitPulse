@@ -116,9 +116,9 @@ describe("the seam", () => {
    */
   it("is the only place in the app that decides what archived means", () => {
     const surfaces = [
-      "src/lib/components/TaskArchive.svelte",
-      "src/lib/components/TaskBoard.svelte",
-      "src/lib/components/TaskContextMenu.svelte",
+      "packages/waylode-ui/src/components/TaskArchive.svelte",
+      "packages/waylode-ui/src/components/TaskBoard.svelte",
+      "packages/waylode-ui/src/components/TaskContextMenu.svelte",
       "src/lib/workbench/taskMenu.ts",
       "src/lib/ui/taskView.ts",
     ];

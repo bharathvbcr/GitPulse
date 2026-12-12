@@ -7,6 +7,7 @@ import { EXIT_MS } from "../motion/tokens";
 import { popoverExit } from "./popover";
 
 const SRC = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
+const UI_SRC = join(SRC, "..", "packages", "waylode-ui", "src");
 
 function svelteFiles(dir: string): string[] {
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
@@ -71,10 +72,10 @@ describe("every popover the action places leaves with the shared exit", () => {
     "lib/components/TaskBoard.svelte": { tag: /out:fly/, why: "the scope rail overlay flies out" },
   };
 
-  const found = svelteFiles(SRC).flatMap((file) => {
-    const rel = relative(SRC, file).replaceAll("\\", "/");
-    return popoverTags(readFileSync(file, "utf8")).map((tag) => ({ rel, tag }));
-  });
+  const found = [
+    ...svelteFiles(SRC).map((file) => ({ file, rel: relative(SRC, file).replaceAll("\\", "/") })),
+    ...svelteFiles(UI_SRC).map((file) => ({ file, rel: "lib/" + relative(UI_SRC, file).replaceAll("\\", "/") })),
+  ].flatMap(({ file, rel }) => popoverTags(readFileSync(file, "utf8")).map((tag) => ({ rel, tag })));
 
   it("finds the popovers it is meant to police", () => {
     expect(found.length).toBeGreaterThanOrEqual(25);
@@ -96,7 +97,7 @@ describe("every popover the action places leaves with the shared exit", () => {
   });
 
   it("is the repository strip's exit too: RepoTabBar no longer keeps its own popupExit", () => {
-    const bar = readFileSync(join(SRC, "lib/components/RepoTabBar.svelte"), "utf8");
+    const bar = readFileSync(join(UI_SRC, "components/RepoTabBar.svelte"), "utf8");
     expect(bar).not.toContain("popupExit");
     expect(bar.match(/in:popupEnter\s+out:popoverExit/g)).toHaveLength(2);
     expect(readFileSync(join(SRC, "lib/ui/headerMotion.ts"), "utf8")).not.toMatch(/export const popupExit\b/);

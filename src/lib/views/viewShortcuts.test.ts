@@ -18,7 +18,7 @@ const menuRs = readFileSync(
   "utf8",
 );
 const sheet = readFileSync(
-  new URL("../components/ShortcutsModal.svelte", import.meta.url),
+  new URL("../../../packages/waylode-ui/src/components/ShortcutsModal.svelte", import.meta.url),
   "utf8",
 );
 

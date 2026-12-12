@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import LanguageLogo from "./LanguageLogo.svelte";
+import LanguageLogo from "@waylode/ui/components/LanguageLogo.svelte";
 import { ICON_KEYS, type LanguageIconKey } from "../language/languageLogos";
 
 describe("LanguageLogo", () => {

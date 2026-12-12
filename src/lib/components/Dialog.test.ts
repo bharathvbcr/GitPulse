@@ -3,13 +3,13 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createRawSnippet } from "svelte";
 import { compile } from "svelte/compiler";
 import { render } from "svelte/server";
-import Dialog, { closesOnKey, preferredFocus, sheetOffset, sheetSlide } from "./Dialog.svelte";
+import Dialog, { closesOnKey, preferredFocus, sheetOffset, sheetSlide } from "@waylode/ui/components/Dialog.svelte";
 import { BACKDROP_IN_MS, BACKDROP_OUT_MS, CARD_IN_MS, CARD_OUT_MS } from "../ui/transitions";
 import { setReduceMotionOverride, type MediaMatch } from "../motion/easing";
 import { LAYERS } from "../ui/layers";
 import { trapFocus } from "../ui/focusTrap";
 
-const source = readFileSync(new URL("./Dialog.svelte", import.meta.url), "utf8");
+const source = readFileSync(new URL("../../../packages/waylode-ui/src/components/Dialog.svelte", import.meta.url), "utf8");
 
 const text = (value: string) => createRawSnippet(() => ({ render: () => `<p>${value}</p>` }));
 

@@ -4,10 +4,10 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { compile } from "svelte/compiler";
 import { render } from "svelte/server";
-import CodeGraphCanvas from "./CodeGraphCanvas.svelte";
+import CodeGraphCanvas from "@waylode/ui/components/CodeGraphCanvas.svelte";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const source = readFileSync(join(here, "CodeGraphCanvas.svelte"), "utf8");
+const source = readFileSync(join(here, "../../../packages/waylode-ui/src/components/CodeGraphCanvas.svelte"), "utf8");
 
 describe("CodeGraphCanvas", () => {
   it("compiles", () => {
@@ -56,7 +56,7 @@ describe("CodeGraphCanvas interaction cost and recovery", () => {
   it("lays out in a fixed content space, so a resize never re-lays out", () => {
     expect(source).toContain("buildCodeGraphModel(payload, CODE_GRAPH_LAYOUT_WIDTH, CODE_GRAPH_LAYOUT_HEIGHT)");
     expect(source).not.toMatch(/buildCodeGraphModel\(payload,\s*width,\s*height\)/);
-    expect(source).toContain('from "../codeintel/codeMap"');
+    expect(source).toContain('from "$waylode-lib/codeintel/codeMap"');
     expect(source).not.toContain("vendored/");
   });
 

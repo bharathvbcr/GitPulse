@@ -3,7 +3,7 @@ import { render } from "svelte/server";
 import { createAttendance } from "../terminal/attendance";
 import { moveMaviAttendance } from "./notify";
 import type { ToolItem } from "./types";
-import MaviApproval from "../components/mavi/MaviApproval.svelte";
+import MaviApproval from "@waylode/ui/components/mavi/MaviApproval.svelte";
 
 const opened: string[] = [];
 vi.mock("./store.svelte", () => ({

@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it, beforeEach } from "vitest";
 import { render } from "svelte/server";
-import ToastContainer from "./ToastContainer.svelte";
+import ToastContainer from "@waylode/ui/components/ToastContainer.svelte";
 import { toastStore } from "../stores/toastStore";
 
 describe("ToastContainer", () => {
@@ -67,7 +67,7 @@ describe("ToastContainer", () => {
 });
 
 describe("the live region exists before the content lands in it", () => {
-  const source = readFileSync(new URL("./ToastContainer.svelte", import.meta.url), "utf8");
+  const source = readFileSync(new URL("../../../packages/waylode-ui/src/components/ToastContainer.svelte", import.meta.url), "utf8");
 
   it("puts aria-live on a persistent wrapper, not on each inserted toast", () => {
     // A live region has to be in the DOM before content arrives to be watched;

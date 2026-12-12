@@ -365,7 +365,8 @@ export function scan(): ScanResult {
   let storeSites = 0;
   let statesSeen = 0;
   let runeModules = 0;
-  const files = runeFiles(SRC);
+  const UI_SRC = fileURLToPath(new URL("../packages/waylode-ui/src", import.meta.url));
+  const files = [...runeFiles(SRC), ...runeFiles(UI_SRC)];
 
   for (const file of files) {
     const raw = readFileSync(file, "utf8");

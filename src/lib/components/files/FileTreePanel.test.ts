@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { functionBody } from "../../stores/sourceScan";
 import { compile } from "svelte/compiler";
 
-const source = readFileSync(new URL("./FileTreePanel.svelte", import.meta.url), "utf8");
+const source = readFileSync(new URL("../../../../packages/waylode-ui/src/components/files/FileTreePanel.svelte", import.meta.url), "utf8");
 
 /**
  * What the explorer does is checked by rendering it: `harness/file-tree.html`
@@ -146,7 +146,7 @@ describe("FileTreePanel source contracts", () => {
     expect(pill).not.toContain("flex-wrap");
     expect(pill).not.toContain("@max-");
 
-    const viewer = readFileSync(new URL("../FileViewer.svelte", import.meta.url), "utf8");
+    const viewer = readFileSync(new URL("../../../../packages/waylode-ui/src/components/FileViewer.svelte", import.meta.url), "utf8");
     expect(viewer).not.toContain("data-search-toggle");
     expect(viewer).not.toContain("toggleSearchRail");
   });
@@ -238,7 +238,7 @@ describe("FileTreePanel source contracts", () => {
   });
 
   it("threads onOpenRepo and supportsBrowseFolder through ExplorerRail into FileTreePanel without leaking repoStore into TerminalPanel", () => {
-    const rail = readFileSync(new URL("./ExplorerRail.svelte", import.meta.url), "utf8");
+    const rail = readFileSync(new URL("../../../../packages/waylode-ui/src/components/files/ExplorerRail.svelte", import.meta.url), "utf8");
     expect(rail).toContain("onOpenRepo");
     expect(rail).toContain("supportsBrowseFolder");
     expect(source).toContain("onOpenRepo?:");

@@ -97,7 +97,7 @@ describe("the port radar gate", () => {
 
 describe("the radar in TerminalSession.svelte", () => {
   const source = readFileSync(
-    join(dirname(fileURLToPath(import.meta.url)), "../components/TerminalSession.svelte"),
+    join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/TerminalSession.svelte"),
     "utf8",
   );
   it("asks the gate before every probe and feeds it the shell's marks and server-looking output", () => {

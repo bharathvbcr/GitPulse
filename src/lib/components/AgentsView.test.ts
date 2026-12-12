@@ -13,11 +13,11 @@ import { sessionActivity, setSignalledAsksForReader } from "../terminal/sessionA
 import { terminalSessions } from "../terminal/sessionRegistry";
 import { requestInboxFocus, takeInboxFocus } from "../agents/inboxFocus";
 import { agentsRepositoryScope, setAgentsRepositoryScope } from "../agents/scope";
-import AgentInbox from "./AgentInbox.svelte";
-import AgentsView from "./AgentsView.svelte";
-import MaviAgentsTable from "./mavi/MaviAgentsTable.svelte";
+import AgentInbox from "@waylode/ui/components/AgentInbox.svelte";
+import AgentsView from "@waylode/ui/components/AgentsView.svelte";
+import MaviAgentsTable from "@waylode/ui/components/mavi/MaviAgentsTable.svelte";
 
-const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "AgentsView.svelte"), "utf8");
+const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/AgentsView.svelte"), "utf8");
 
 describe("AgentsView", () => {
   it("does not call an unread task board an empty workspace", () => {
@@ -387,7 +387,7 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
 
   it("routes focusAgentRequest('inbox:<thread_key>') via inboxFocus to Inbox view and selects the target thread", () => {
     const appSource = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../App.svelte"), "utf8");
-    const inboxSource = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "./AgentInbox.svelte"), "utf8");
+    const inboxSource = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/AgentInbox.svelte"), "utf8");
 
     expect(appSource).toContain('if (id.startsWith("inbox:"))');
     expect(appSource).toContain("requestInboxFocus(");

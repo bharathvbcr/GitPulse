@@ -121,7 +121,7 @@ describe("anchorDownload", () => {
 });
 
 describe("the exports route through saveExport", () => {
-  const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
+  const read = (path: string) => readFileSync(new URL(path.startsWith("../components/") ? `../../../packages/waylode-ui/src/components/${path.slice("../components/".length)}` : path, import.meta.url), "utf8");
   const sources = {
     theme: read("../components/ThemeFileSettings.svelte"),
     pulse: read("../components/pulse/PulseExportModal.svelte"),

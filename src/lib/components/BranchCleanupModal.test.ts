@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "BranchCleanupModal.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/BranchCleanupModal.svelte"),
   "utf8",
 );
 
@@ -24,7 +24,7 @@ describe("BranchCleanupModal backups read failure", () => {
     // credential redaction the diagnostics seam applies. The modal opens from
     // several surfaces (the Ops pane that named it is retired), so it reports
     // as itself.
-    expect(source).toContain('import { reportPanelError } from "../diagnostics/report";');
+    expect(source).toContain('import { reportPanelError } from "$waylode-lib/diagnostics/report";');
     expect(source).not.toContain("formatError");
   });
 

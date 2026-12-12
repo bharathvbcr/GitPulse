@@ -927,13 +927,13 @@ describe("the committed gate config", () => {
   it("allow-lists nothing but the brand marks (rule 4), the model picker's invisible native select (rule 12), Firebase's own word \"project\" two agent prompts and the embedded browser's reload (rule 14)", () => {
     const cfg = readGateConfig(configFile);
     expect(cfg.allow.map((e) => `${e.rule}:${e.file}${e.term ? `:${e.term}` : ""}`)).toEqual([
-      "4:src/lib/components/Logo.svelte",
-      "4:src/lib/components/files/MarkDevLogo.svelte",
-      "14:src/lib/components/FirebasePanel.svelte:project",
+      "4:packages/waylode-ui/src/components/Logo.svelte",
+      "4:packages/waylode-ui/src/components/files/MarkDevLogo.svelte",
+      "14:packages/waylode-ui/src/components/FirebasePanel.svelte:project",
       "14:src/lib/workbench/taskCompose.ts:snake_case identifier",
       "14:src/lib/secrets/agentPrompt.ts:project",
-      "14:src/lib/components/BrowserSession.svelte:Reload",
-      "12:src/lib/components/HarnessBadge.svelte:<select>",
+      "14:packages/waylode-ui/src/components/BrowserSession.svelte:Reload",
+      "12:packages/waylode-ui/src/components/HarnessBadge.svelte:<select>",
     ]);
   });
 

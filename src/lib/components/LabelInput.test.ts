@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { compile } from "svelte/compiler";
 
-const source = readFileSync(new URL("./LabelInput.svelte", import.meta.url), "utf8");
+const source = readFileSync(new URL("../../../packages/waylode-ui/src/components/LabelInput.svelte", import.meta.url), "utf8");
 
 describe("LabelInput", () => {
   it("compiles a chip editor that commits on Enter and comma", () => {

@@ -9,7 +9,7 @@ vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) })
 import { MAVI_MODES, MAVI_SSH_MODE_NOTE, MAVI_SSH_MODES, maviModesFor } from "./client";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const read = (...parts: string[]) => readFileSync(join(here, ...parts), "utf8");
+const read = (...parts: string[]) => readFileSync(parts[0] === ".." && parts[1] === "components" ? join(here, "..", "..", "..", "packages", "waylode-ui", "src", ...parts.slice(1)) : join(here, ...parts), "utf8");
 
 describe("remote Mavi threads offer only the remote modes (spec 004 T-06)", () => {
   it("offers Plan only, Ask first and Edit files over ssh, and every mode on this Mac", () => {

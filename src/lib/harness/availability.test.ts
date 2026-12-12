@@ -61,13 +61,13 @@ describe("harness permission availability", () => {
     expect(harnessPostureLabel("")).toBeNull();
     expect(harnessPostureLabel("   ")).toBeNull();
     expect(harnessPostureLabel(undefined)).toBeNull();
-    expect(readFileSync(new URL("../components/ManviConnection.svelte", import.meta.url), "utf8")).not.toContain("harness.posture}");
+    expect(readFileSync(new URL("../../../packages/waylode-ui/src/components/ManviConnection.svelte", import.meta.url), "utf8")).not.toContain("harness.posture}");
   });
 
   it("routes every MANVI status surface through the same permission truth", () => {
     const components = [
-      "../components/HarnessBadge.svelte",
-      "../components/ManviConnection.svelte",
+      "../../../packages/waylode-ui/src/components/HarnessBadge.svelte",
+      "../../../packages/waylode-ui/src/components/ManviConnection.svelte",
       // Whether Overview offers Policy activity is decided here, for WorkView and the
       // palette (its own module, so neither pulls policyPresentation into the entry chunk).
       "./policyActivityVisible.ts",

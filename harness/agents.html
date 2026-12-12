@@ -231,7 +231,7 @@
       const { noteForegroundFocus } = await import("../src/lib/runtime/foreground.ts");
       const { terminalSessions } = await import("../src/lib/terminal/sessionRegistry.ts");
       const { sessionActivity } = await import("../src/lib/terminal/sessionActivity.ts");
-      const AgentsView = (await import("../src/lib/components/AgentsView.svelte")).default;
+      const AgentsView = (await import("@waylode/ui/components/AgentsView.svelte")).default;
 
       const { results, check, stopped } = createChecks();
       const stage = document.querySelector("#stage");
@@ -640,7 +640,7 @@
         // The task sheet lists the same threads under a task, in a column as
         // narrow as the sheet's side. A bare-uuid sender must give way to the
         // summary rather than push the row past the column.
-        const TaskRelations = (await import("../src/lib/components/TaskRelations.svelte")).default;
+        const TaskRelations = (await import("@waylode/ui/components/TaskRelations.svelte")).default;
         const { threads: [linked] } = fixtures.cmd_inbox_read();
         const sheet = document.createElement("div");
         sheet.style.width = "300px";

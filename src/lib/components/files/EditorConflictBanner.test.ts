@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import EditorConflictBanner from "./EditorConflictBanner.svelte";
+import EditorConflictBanner from "@waylode/ui/components/files/EditorConflictBanner.svelte";
 import { overwriteNote } from "../../files/overwriteNote";
 
 const props = {

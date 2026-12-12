@@ -2,13 +2,13 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { compile } from "svelte/compiler";
 import { render } from "svelte/server";
-import TaskRelations from "./TaskRelations.svelte";
+import TaskRelations from "@waylode/ui/components/TaskRelations.svelte";
 import type { Task, TaskCard } from "../workbench/client";
 import type { TaskReadiness } from "../workbench/readiness";
 import type { AgentInboxThread } from "../agents/inboxTypes";
 
-const relationsSource = readFileSync(new URL("./TaskRelations.svelte", import.meta.url), "utf8");
-const editorSource = readFileSync(new URL("./TaskEditor.svelte", import.meta.url), "utf8");
+const relationsSource = readFileSync(new URL("../../../packages/waylode-ui/src/components/TaskRelations.svelte", import.meta.url), "utf8");
+const editorSource = readFileSync(new URL("../../../packages/waylode-ui/src/components/TaskEditor.svelte", import.meta.url), "utf8");
 
 const savedParent: Task = {
   id: "task-parent-1",

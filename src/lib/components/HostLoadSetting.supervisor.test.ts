@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
-import HostLoadSetting from "./HostLoadSetting.svelte";
+import HostLoadSetting from "@waylode/ui/components/HostLoadSetting.svelte";
 import {
   DEFAULT_HOST_LOAD_SETTINGS,
   type HostLoadSettings,

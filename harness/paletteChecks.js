@@ -5,10 +5,10 @@ import { mockIPC } from "@tauri-apps/api/mocks";
 import { repoStore } from "../src/lib/stores/repoStore";
 import { invalidateRepoListing } from "../src/lib/files/repoListing";
 import { themeStore } from "../src/lib/stores/themeStore";
-import CommandPalette from "../src/lib/components/CommandPalette.svelte";
+import CommandPalette from "@waylode/ui/components/CommandPalette.svelte";
 import { FRECENCY_KEY } from "../src/lib/palette/model";
 import { graphStore } from "../src/lib/stores/graphStore";
-import PromptModal from "../src/lib/components/PromptModal.svelte";
+import PromptModal from "@waylode/ui/components/PromptModal.svelte";
 import { cancelPrompt, completePrompt } from "../src/lib/stores/modalStore";
 
 const params = new URLSearchParams(location.search);

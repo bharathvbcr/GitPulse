@@ -92,7 +92,7 @@ describe("pollHostLoad", () => {
 });
 
 describe("HostLoadInputSetting", () => {
-  const source = readFileSync(new URL("../components/HostLoadInputSetting.svelte", import.meta.url), "utf8");
+  const source = readFileSync(new URL("../../../packages/waylode-ui/src/components/HostLoadInputSetting.svelte", import.meta.url), "utf8");
 
   it("polls through pollHostLoad, never a bare interval", () => {
     expect(source).toContain("return pollHostLoad();");

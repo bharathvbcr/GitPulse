@@ -83,7 +83,7 @@
       };
       const { mount } = await import("svelte");
       const { harnessStore } = await import("../src/lib/stores/harnessStore");
-      const HarnessBadge = (await import("../src/lib/components/HarnessBadge.svelte")).default;
+      const HarnessBadge = (await import("@waylode/ui/components/HarnessBadge.svelte")).default;
       harnessStore.subscribe((state) => {
         document.getElementById("preference").textContent = state.preferred
           ? `${state.preferred.model} at ${state.preferred.base_url}` : "Automatic";

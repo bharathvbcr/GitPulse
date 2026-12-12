@@ -2,9 +2,9 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { compile } from "svelte/compiler";
 import { render } from "svelte/server";
-import AttentionInbox from "./AttentionInbox.svelte";
+import AttentionInbox from "@waylode/ui/components/AttentionInbox.svelte";
 
-const source = readFileSync(new URL("./AttentionInbox.svelte", import.meta.url), "utf8");
+const source = readFileSync(new URL("../../../packages/waylode-ui/src/components/AttentionInbox.svelte", import.meta.url), "utf8");
 
 describe("AttentionInbox", () => {
   it("compiles", () => {

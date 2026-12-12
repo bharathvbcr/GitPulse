@@ -479,6 +479,122 @@ export function pinReading(reader, devcouncil, head, checkout, file, parse) {
 export const SERVE_CONTRACT = path.join("contracts", "serve.ops.schema.json");
 
 /**
+ * Extracts `version = "x.y.z"` from a `[package]` Cargo.toml manifest.
+ * @param {string} toml
+ * @returns {string | null}
+ */
+export function cargoPackageVersion(toml) {
+  const pkgSection = toml.match(/\[package\][\s\S]*?(?=\n\[|$)/);
+  const body = pkgSection ? pkgSection[0] : toml;
+  const m = body.match(/^\s*version\s*=\s*"([^"]+)"/m);
+  return m ? m[1] : null;
+}
+
+/**
+ * Extracts the pinned version for a named crate from Cargo.lock.
+ * @param {string} lockText
+ * @param {string} crateName
+ * @returns {string | null}
+ */
+export function cargoLockVersion(lockText, crateName) {
+  const escaped = crateName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(`\\[\\[package\\]\\][\\s\\S]*?name\\s*=\\s*"${escaped}"\\s*\\nversion\\s*=\\s*"([^"]+)"`);
+  const m = lockText.match(re);
+  return m ? m[1] : null;
+}
+
+/**
+ * Verifies version pin parity for shared `waylode-remote-gate` and `@waylode/ui`
+ * packages between the current repo and its sibling edition checkout (e.g.
+ * `GitPulse` <-> `GitPulse-labs`).
+ *
+ * @param {string} currentRoot
+ * @param {string | null} siblingRoot
+ * @param {string} [siblingLabel]
+ * @returns {Row[]}
+ */
+export function sharedPackageParityRows(currentRoot, siblingRoot, siblingLabel = "sibling edition") {
+  /** @type {Row[]} */
+  const rows = [];
+
+  // 1. waylode-remote-gate crate pin parity
+  const gateReader = `waylode-remote-gate pin (${siblingLabel})`;
+  const curGateToml = path.join(currentRoot, "crates", "waylode-remote-gate", "Cargo.toml");
+  const curGateLock = path.join(currentRoot, "src-tauri", "Cargo.lock");
+  if (!existsSync(curGateToml) || !existsSync(curGateLock)) {
+    rows.push({ reader: gateReader, verdict: "unverifiable", detail: "crates/waylode-remote-gate or src-tauri/Cargo.lock missing in current repo" });
+  } else {
+    const curVer = cargoPackageVersion(readFileSync(curGateToml, "utf8"));
+    const curLockVer = cargoLockVersion(readFileSync(curGateLock, "utf8"), "waylode-remote-gate");
+    if (!curVer || !curLockVer) {
+      rows.push({ reader: gateReader, verdict: "unverifiable", detail: "could not parse waylode-remote-gate version or Cargo.lock pin" });
+    } else if (curVer !== curLockVer) {
+      rows.push({ reader: gateReader, verdict: "stale", detail: `manifest ${curVer} != Cargo.lock ${curLockVer}` });
+    } else if (!siblingRoot) {
+      rows.push({ reader: gateReader, verdict: "absent", detail: `no ${siblingLabel} checkout found (local pin ${curVer})` });
+    } else {
+      const sibGateToml = path.join(siblingRoot, "crates", "waylode-remote-gate", "Cargo.toml");
+      const sibGateLock = path.join(siblingRoot, "src-tauri", "Cargo.lock");
+      if (!existsSync(sibGateToml) || !existsSync(sibGateLock)) {
+        rows.push({ reader: gateReader, verdict: "stale", detail: `${siblingLabel} missing crates/waylode-remote-gate or src-tauri/Cargo.lock` });
+      } else {
+        const sibVer = cargoPackageVersion(readFileSync(sibGateToml, "utf8"));
+        const sibLockVer = cargoLockVersion(readFileSync(sibGateLock, "utf8"), "waylode-remote-gate");
+        if (!sibVer || !sibLockVer) {
+          rows.push({ reader: gateReader, verdict: "unverifiable", detail: `could not parse waylode-remote-gate version in ${siblingLabel}` });
+        } else if (sibVer !== curVer || sibLockVer !== curVer) {
+          rows.push({
+            reader: gateReader,
+            verdict: "stale",
+            detail: `local ${curVer}, ${siblingLabel} manifest ${sibVer} / lock ${sibLockVer}`,
+          });
+        } else {
+          rows.push({ reader: gateReader, verdict: "match", detail: `waylode-remote-gate ${curVer} pinned in both repos` });
+        }
+      }
+    }
+  }
+
+  // 2. @waylode/ui package pin parity
+  const uiReader = `@waylode/ui pin (${siblingLabel})`;
+  const curUiPkg = path.join(currentRoot, "packages", "waylode-ui", "package.json");
+  const curRootPkg = path.join(currentRoot, "package.json");
+  if (!existsSync(curUiPkg) || !existsSync(curRootPkg)) {
+    rows.push({ reader: uiReader, verdict: "unverifiable", detail: "packages/waylode-ui/package.json or package.json missing in current repo" });
+  } else {
+    const curUiVer = JSON.parse(readFileSync(curUiPkg, "utf8"))?.version ?? null;
+    const curUiDep = JSON.parse(readFileSync(curRootPkg, "utf8"))?.dependencies?.["@waylode/ui"] ?? null;
+    if (typeof curUiVer !== "string" || typeof curUiDep !== "string") {
+      rows.push({ reader: uiReader, verdict: "unverifiable", detail: "missing @waylode/ui version or root dependency pin" });
+    } else if (!siblingRoot) {
+      rows.push({ reader: uiReader, verdict: "absent", detail: `no ${siblingLabel} checkout found (local pin ${curUiVer})` });
+    } else {
+      const sibUiPkg = path.join(siblingRoot, "packages", "waylode-ui", "package.json");
+      const sibRootPkg = path.join(siblingRoot, "package.json");
+      if (!existsSync(sibUiPkg) || !existsSync(sibRootPkg)) {
+        rows.push({ reader: uiReader, verdict: "stale", detail: `${siblingLabel} missing packages/waylode-ui/package.json or package.json` });
+      } else {
+        const sibUiVer = JSON.parse(readFileSync(sibUiPkg, "utf8"))?.version ?? null;
+        const sibUiDep = JSON.parse(readFileSync(sibRootPkg, "utf8"))?.dependencies?.["@waylode/ui"] ?? null;
+        if (typeof sibUiVer !== "string" || typeof sibUiDep !== "string") {
+          rows.push({ reader: uiReader, verdict: "unverifiable", detail: `missing @waylode/ui pin in ${siblingLabel}` });
+        } else if (sibUiVer !== curUiVer || sibUiDep !== curUiDep) {
+          rows.push({
+            reader: uiReader,
+            verdict: "stale",
+            detail: `local ${curUiVer} (${curUiDep}), ${siblingLabel} ${sibUiVer} (${sibUiDep})`,
+          });
+        } else {
+          rows.push({ reader: uiReader, verdict: "match", detail: `@waylode/ui ${curUiVer} (${curUiDep}) pinned in both repos` });
+        }
+      }
+    }
+  }
+
+  return rows;
+}
+
+/**
  * A copied contract against its owner's file, byte for byte. Unlike a schema
  * number, there is nothing to compare but the text, so any difference is
  * stale: the copy no longer describes what the owner speaks.
@@ -719,6 +835,9 @@ export async function collect({ app, timeoutMs, env = process.env }) {
   const rows = readings.map((reading) => judge(owner, reading));
   rows.push(contractRow("Waylode copy of Manvi's serve contract", path.join(REPO_ROOT, SERVE_CONTRACT), manvi));
   rows.push(toolNamesRowAt(devcouncil, vendoredDevmapRev()));
+  const siblingName = path.basename(REPO_ROOT).toLowerCase().includes("labs") ? "GitPulse" : "GitPulse-labs";
+  const siblingRoot = checkout(siblingName, env.WAYLODE_SIBLING_REPO);
+  rows.push(...sharedPackageParityRows(REPO_ROOT, siblingRoot, siblingName));
   return { owner, ownerError: null, devcouncil, rows };
 }
 

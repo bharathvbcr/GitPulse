@@ -90,7 +90,7 @@ describe("scanChunkForServerUrl", () => {
 
 describe("the output hook in TerminalSession.svelte", () => {
   const source = readFileSync(
-    join(dirname(fileURLToPath(import.meta.url)), "../components/TerminalSession.svelte"),
+    join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/TerminalSession.svelte"),
     "utf8",
   );
   it("goes through the gated scan and never streams every chunk through a decoder", () => {

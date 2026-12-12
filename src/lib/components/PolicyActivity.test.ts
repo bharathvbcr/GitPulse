@@ -11,11 +11,11 @@ import {
   adoptionOffered,
   createRepositoryRefreshTimer,
 } from "../harness/policyPresentation";
-import PolicyActivity from "./PolicyActivity.svelte";
+import PolicyActivity from "@waylode/ui/components/PolicyActivity.svelte";
 import { policyActivityVisible } from "../harness/policyPresentation";
 
 const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "PolicyActivity.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/PolicyActivity.svelte"),
   "utf8",
 );
 

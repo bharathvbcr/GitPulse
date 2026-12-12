@@ -19,7 +19,8 @@ function svelteFiles(dir: string): string[] {
  * that ran and passed, so every suppression must say why it is correct.
  */
 describe("a11y suppression contract", () => {
-  const files = svelteFiles(SRC);
+  const UI_SRC = fileURLToPath(new URL("../packages/waylode-ui/src", import.meta.url));
+  const files = [...svelteFiles(SRC), ...svelteFiles(UI_SRC)];
 
   it("covers the component tree", () => {
     expect(files.length).toBeGreaterThan(40);

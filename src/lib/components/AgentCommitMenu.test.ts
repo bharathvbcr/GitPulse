@@ -3,10 +3,10 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import AgentCommitMenu from "./AgentCommitMenu.svelte";
+import AgentCommitMenu from "@waylode/ui/components/AgentCommitMenu.svelte";
 
 const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "AgentCommitMenu.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/AgentCommitMenu.svelte"),
   "utf8",
 );
 

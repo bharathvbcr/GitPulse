@@ -2,14 +2,14 @@ import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { compile } from "svelte/compiler";
 import { render } from "svelte/server";
-import ViewBar from "./ViewBar.svelte";
+import ViewBar from "@waylode/ui/components/ViewBar.svelte";
 import { interfaceStore } from "../stores/interfaceStore";
 import { repoStore } from "../stores/repoStore";
 
 // Server-rendered output and source contracts only. What needs a live page (the
 // row's height under a global surface, the container-query tiers, the context
 // content moving into the slot) is checked in harness/tab-switch.html.
-const source = readFileSync(new URL("./ViewBar.svelte", import.meta.url), "utf8");
+const source = readFileSync(new URL("../../../packages/waylode-ui/src/components/ViewBar.svelte", import.meta.url), "utf8");
 
 const bar = () => render(ViewBar, { props: { conflictedCount: 0 } }).body;
 
@@ -118,7 +118,7 @@ describe("ViewBar", () => {
     expect(source).toContain('data-testid="viewbar-uncommitted"');
     expect(source).toContain('aria-label="Preview {dirty} uncommitted changes"');
     expect(source).toContain("void repoStore.previewUncommitted()");
-    const switcher = readFileSync(new URL("./ViewTabBar.svelte", import.meta.url), "utf8");
+    const switcher = readFileSync(new URL("../../../packages/waylode-ui/src/components/ViewTabBar.svelte", import.meta.url), "utf8");
     expect(switcher).not.toContain("previewUncommitted");
   });
 

@@ -3,9 +3,9 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import LeaderHud from "./LeaderHud.svelte";
-import KeybindingsSettings from "./KeybindingsSettings.svelte";
-import ViewBar from "./ViewBar.svelte";
+import LeaderHud from "@waylode/ui/components/LeaderHud.svelte";
+import KeybindingsSettings from "@waylode/ui/components/KeybindingsSettings.svelte";
+import ViewBar from "@waylode/ui/components/ViewBar.svelte";
 import { keymapStore } from "../stores/keymapStore";
 import { focusModeStore } from "../stores/focusModeStore";
 
@@ -56,7 +56,7 @@ describe("LeaderHud, KeybindingsSettings, and Focus Mode", () => {
     expect(appSource).toContain("e.stopImmediatePropagation()");
 
     // 2. DiffViewer consults keymapStore (Vim Triage j/k hunk stepping, rebinds, unbinds, leader guard)
-    const diffSource = readFileSync(join(here, "DiffViewer.svelte"), "utf8");
+    const diffSource = readFileSync(join(here, "../../../packages/waylode-ui/src/components/DiffViewer.svelte"), "utf8");
     expect(diffSource).toContain("keymapStore.resolve(event, \"diff\"");
     expect(diffSource).toContain("keymapStore.resolveSequence(bracketPrefix, event, \"diff\")");
     expect(diffSource).toContain('case "diff.next_hunk":');
@@ -65,15 +65,15 @@ describe("LeaderHud, KeybindingsSettings, and Focus Mode", () => {
     expect(diffSource).toContain("KEYMAP_ACTION_EVENT");
 
     // 3. CodeViewer guards leaderActive, resolves view:code keymap & sequences, and handles KEYMAP_ACTION_EVENT
-    const codeSource = readFileSync(join(here, "files", "CodeViewer.svelte"), "utf8");
+    const codeSource = readFileSync(join(here, "../../../packages/waylode-ui/src/components/files/CodeViewer.svelte"), "utf8");
     expect(codeSource).toContain("if (keymapStore.getState().leaderActive)");
     expect(codeSource).toContain('keymapStore.resolve(e, "view:code"');
     expect(codeSource).toContain('keymapStore.resolveSequence("g", e, "view:code")');
     expect(codeSource).toContain("KEYMAP_ACTION_EVENT");
 
     // 4. WorktreesPanel and MaviApproval consume dispatched surface keymap actions
-    const worktreesSource = readFileSync(join(here, "WorktreesPanel.svelte"), "utf8");
-    const maviApprovalSource = readFileSync(join(here, "mavi", "MaviApproval.svelte"), "utf8");
+    const worktreesSource = readFileSync(join(here, "../../../packages/waylode-ui/src/components/WorktreesPanel.svelte"), "utf8");
+    const maviApprovalSource = readFileSync(join(here, "../../../packages/waylode-ui/src/components/mavi/MaviApproval.svelte"), "utf8");
     expect(worktreesSource).toContain("KEYMAP_ACTION_EVENT");
     expect(maviApprovalSource).toContain("KEYMAP_ACTION_EVENT");
   });

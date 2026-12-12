@@ -3,12 +3,12 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import ReleasePublish from "./ReleasePublish.svelte";
+import ReleasePublish from "@waylode/ui/components/ReleasePublish.svelte";
 import { asRunOutcome, type WorkflowRunInfo } from "../github/types";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const source = readFileSync(join(here, "ReleasePublish.svelte"), "utf8");
-const panel = readFileSync(join(here, "GitHubPanel.svelte"), "utf8");
+const source = readFileSync(join(here, "../../../packages/waylode-ui/src/components/ReleasePublish.svelte"), "utf8");
+const panel = readFileSync(join(here, "../../../packages/waylode-ui/src/components/GitHubPanel.svelte"), "utf8");
 
 const release = {
   tag_name: "v1.2.3",

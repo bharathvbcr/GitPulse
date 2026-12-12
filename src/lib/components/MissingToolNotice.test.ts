@@ -5,9 +5,9 @@ import { compile } from "svelte/compiler";
 import { render } from "svelte/server";
 import type { ToolsStatus } from "../tools/externalTools";
 import { onboardingStore } from "../tools/onboardingStore";
-import MissingToolNotice from "./MissingToolNotice.svelte";
+import MissingToolNotice from "@waylode/ui/components/MissingToolNotice.svelte";
 
-const source = readFileSync(new URL("./MissingToolNotice.svelte", import.meta.url), "utf8");
+const source = readFileSync(new URL("../../../packages/waylode-ui/src/components/MissingToolNotice.svelte", import.meta.url), "utf8");
 
 function tools(devmapInstalled: boolean): ToolsStatus {
   const tool = (installed: boolean) => ({ installed }) as ToolsStatus["devmap"];

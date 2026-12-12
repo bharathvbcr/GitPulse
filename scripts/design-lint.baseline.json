@@ -22,8 +22,8 @@
       "name": "color-literals",
       "total": 17,
       "files": {
-        "src/lib/components/Logo.svelte": 8,
-        "src/lib/components/files/MarkDevLogo.svelte": 9
+        "packages/waylode-ui/src/components/Logo.svelte": 8,
+        "packages/waylode-ui/src/components/files/MarkDevLogo.svelte": 9
       }
     },
     "5": {
@@ -65,7 +65,7 @@
       "name": "widget-dialects",
       "total": 1,
       "files": {
-        "src/lib/components/HarnessBadge.svelte": 1
+        "packages/waylode-ui/src/components/HarnessBadge.svelte": 1
       }
     },
     "13": {
@@ -77,8 +77,8 @@
       "name": "banned-ui-terms",
       "total": 9,
       "files": {
-        "src/lib/components/BrowserSession.svelte": 2,
-        "src/lib/components/FirebasePanel.svelte": 4,
+        "packages/waylode-ui/src/components/BrowserSession.svelte": 2,
+        "packages/waylode-ui/src/components/FirebasePanel.svelte": 4,
         "src/lib/secrets/agentPrompt.ts": 1,
         "src/lib/workbench/taskCompose.ts": 2
       }

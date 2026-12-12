@@ -28,7 +28,7 @@ import { describe, expect, it } from "vitest";
  * check discovers dialogs by finding the markup shape itself, so a new dialog
  * is covered the day it is written.
  */
-const componentsDir = fileURLToPath(new URL("../src/lib/components/", import.meta.url));
+const componentsDir = fileURLToPath(new URL("../packages/waylode-ui/src/components/", import.meta.url));
 const css = readFileSync(new URL("../src/app.css", import.meta.url), "utf8");
 const cargoToml = readFileSync(new URL("../src-tauri/Cargo.toml", import.meta.url), "utf8");
 const baseConf = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"));
@@ -769,7 +769,7 @@ describe("macOS material", () => {
     // the harnesses and tests match as the top rows) and other platforms wear
     // `bg-background`.
     const source = readFileSync(
-      new URL("../src/lib/components/StatusBar.svelte", import.meta.url),
+      new URL("../packages/waylode-ui/src/components/StatusBar.svelte", import.meta.url),
       "utf8",
     );
     const footer = source.match(/<footer[\s\S]*?class="([^"]+)"/)?.[1];
@@ -828,7 +828,7 @@ describe("macOS material", () => {
     // bar), so the reduced-transparency rules below cover both with no second
     // list.
     const app = readFileSync(new URL("../src/App.svelte", import.meta.url), "utf8");
-    const viewBar = readFileSync(new URL("../src/lib/components/ViewBar.svelte", import.meta.url), "utf8");
+    const viewBar = readFileSync(new URL("../packages/waylode-ui/src/components/ViewBar.svelte", import.meta.url), "utf8");
     const header = app.slice(app.indexOf("<header"), app.indexOf("<header") + 400);
     expect(header).toMatch(/class="[^"]*\bgp-glass\b[^"]*\bgp-repo-tabs\b/);
     expect(viewBar).toMatch(/class="[^"]*\bgp-glass\b[^"]*\bgp-repo-tabs\b/);

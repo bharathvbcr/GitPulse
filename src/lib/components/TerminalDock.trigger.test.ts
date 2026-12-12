@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 const dir = dirname(fileURLToPath(import.meta.url));
-const read = (name: string) => readFileSync(join(dir, name), "utf8");
+const read = (name: string) => readFileSync(join(dir, name.endsWith(".svelte") && !name.startsWith("..") ? `../../../packages/waylode-ui/src/components/${name}` : name), "utf8");
 
 describe("terminal dock trigger exemption", () => {
   const dock = read("TerminalDock.svelte");

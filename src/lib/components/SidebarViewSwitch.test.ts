@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import SidebarViewSwitch from "./SidebarViewSwitch.svelte";
+import SidebarViewSwitch from "@waylode/ui/components/SidebarViewSwitch.svelte";
 import type { SidebarView } from "../sidebar/layoutStore";
 
 function body(view: SidebarView): string {

@@ -3,8 +3,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import StatusBar from "./StatusBar.svelte";
-import { preloadMountForTests } from "./LazyMount.svelte";
+import StatusBar from "@waylode/ui/components/StatusBar.svelte";
+import { preloadMountForTests } from "@waylode/ui/components/LazyMount.svelte";
 import { loadHostLoadSegment } from "./lazyLoaders";
 import { interfaceStore } from "../stores/interfaceStore";
 import { hostLoadStatusFixture } from "../../../harness/hostLoadFixture";
@@ -15,12 +15,12 @@ import {
 } from "../stores/hostLoadStore";
 
 const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "StatusBar.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/StatusBar.svelte"),
   "utf8",
 );
 
 const badgeSource = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "HarnessBadge.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/HarnessBadge.svelte"),
   "utf8",
 );
 

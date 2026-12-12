@@ -21,11 +21,11 @@ describe("onboarding integration and native permission purposes", () => {
     // The tour rides its own chunk (19 KB the entry chunk was over budget for):
     // App mounts the gate, which reads the saved tour at launch and loads the
     // tour through the shared loader only once it is open.
-    expect(app).toContain('import ProductTour from "./lib/components/onboarding/ProductTourGate.svelte";');
-    expect(app).not.toContain('import ProductTour from "./lib/components/onboarding/ProductTour.svelte"');
+    expect(app).toContain('import ProductTour from "@waylode/ui/components/onboarding/ProductTourGate.svelte";');
+    expect(app).not.toContain('import ProductTour from "@waylode/ui/components/onboarding/ProductTour.svelte"');
     expect(app).not.toContain("load={loadProductTour}");
-    const gate = read("src/lib/components/onboarding/ProductTourGate.svelte");
-    expect(gate).toContain('import { loadProductTour } from "../lazyLoaders";');
+    const gate = read("packages/waylode-ui/src/components/onboarding/ProductTourGate.svelte");
+    expect(gate).toContain('import { loadProductTour } from "$waylode-lib/components/lazyLoaders";');
     expect(gate).toContain("onMount(() => tour.initialize());");
     expect(gate).toContain('window.addEventListener("waylode:open-walkthrough"');
     expect(app).toContain("<ProductTour onOpenRepository={() => repoStore.pickAndOpenRepo()}");
@@ -35,15 +35,15 @@ describe("onboarding integration and native permission purposes", () => {
     expect(app).toContain('repoStore.setActiveTab(view)');
     expect(app).toContain('repositoryPath={$repoStore.currentPath}');
     expect(app).toContain('settingsOpen={isSettingsModalOpen}');
-    const repoTabs = read("src/lib/components/RepoTabBar.svelte");
+    const repoTabs = read("packages/waylode-ui/src/components/RepoTabBar.svelte");
     expect(repoTabs).toContain('data-tour="repository"');
-    expect(read("src/lib/components/ViewTabBar.svelte")).toContain('data-tour="views"');
+    expect(read("packages/waylode-ui/src/components/ViewTabBar.svelte")).toContain('data-tour="views"');
     // The surface tabs name their tour stops as data (`tour: ...`, rendered as data-tour).
     expect(repoTabs).toContain('tour: "fleet"');
     expect(repoTabs).toContain('tour: "agents"');
     expect(repoTabs).toContain('tour: "tasks"');
     expect(repoTabs).toContain("data-tour={spec.tour}");
-    expect(read("src/lib/components/StatusBar.svelte")).toContain('data-tour="palette"');
+    expect(read("packages/waylode-ui/src/components/StatusBar.svelte")).toContain('data-tour="palette"');
   });
 
   it("keeps the title bar clear of the walkthrough pill and replays from Settings", () => {
@@ -55,10 +55,10 @@ describe("onboarding integration and native permission purposes", () => {
     expect(app).not.toContain("productTour.open()");
     expect(app).not.toContain('from "./lib/tools/productTour"');
 
-    const settings = read("src/lib/components/SettingsModal.svelte");
-    expect(settings).toContain('import { productTour } from "../tools/productTour";');
+    const settings = read("packages/waylode-ui/src/components/SettingsModal.svelte");
+    expect(settings).toContain('import { productTour } from "$waylode-lib/tools/productTour";');
     // The row moved into AppearanceSettings; the modal still owns replayWalkthrough and hands it down.
-    const appearance = read("src/lib/components/AppearanceSettings.svelte");
+    const appearance = read("packages/waylode-ui/src/components/AppearanceSettings.svelte");
     expect(appearance).toContain('data-setting="walkthrough-replay"');
     expect(appearance).toContain("onclick={onReplayTour}");
     expect(settings).toContain("onReplayTour={replayWalkthrough}");

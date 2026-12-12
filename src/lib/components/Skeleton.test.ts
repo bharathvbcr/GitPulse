@@ -3,7 +3,7 @@ import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import Skeleton from "./Skeleton.svelte";
+import Skeleton from "@waylode/ui/components/Skeleton.svelte";
 
 describe("Skeleton", () => {
   it("renders with status role and aria attributes", () => {
@@ -19,7 +19,7 @@ describe("Skeleton", () => {
     const { body } = render(Skeleton, { props: {} });
     expect(body).toContain("opacity-0");
     expect(body).toContain('data-skeleton-shown="false"');
-    const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "Skeleton.svelte"), "utf8");
+    const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/Skeleton.svelte"), "utf8");
     expect(source).toContain("startSkeletonGate(");
     expect(source).toContain("out:holdThenLeave|global");
     expect(source).toContain("gate?.holdRemainingMs()");
@@ -33,7 +33,7 @@ describe("Skeleton", () => {
     // List a caller here, with the reason, only if it swaps the skeleton into
     // the same box without taking flow space the replacement needs.
     const HOLD_KEPT: Record<string, string> = {};
-    const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "Skeleton.svelte"), "utf8");
+    const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/Skeleton.svelte"), "utf8");
     expect(source).toMatch(/hold = false,/);
     const root = join(dirname(fileURLToPath(import.meta.url)), "..");
     const offenders: string[] = [];
@@ -53,6 +53,7 @@ describe("Skeleton", () => {
       }
     };
     walk(root);
+    walk(join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "packages", "waylode-ui", "src", "components"));
     expect(seen).toBeGreaterThan(40);
     expect(offenders).toEqual([]);
   });

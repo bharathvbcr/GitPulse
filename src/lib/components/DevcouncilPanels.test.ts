@@ -5,10 +5,10 @@ import { describe, expect, it } from "vitest";
 import { compile } from "svelte/compiler";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const suite = readFileSync(join(here, "DevcouncilSuitePanel.svelte"), "utf8");
-const integration = readFileSync(join(here, "AgentIntegrationPanel.svelte"), "utf8");
-const settings = readFileSync(join(here, "SettingsModal.svelte"), "utf8");
-const externalTools = readFileSync(join(here, "ExternalToolsPanel.svelte"), "utf8");
+const suite = readFileSync(join(here, "../../../packages/waylode-ui/src/components/DevcouncilSuitePanel.svelte"), "utf8");
+const integration = readFileSync(join(here, "../../../packages/waylode-ui/src/components/AgentIntegrationPanel.svelte"), "utf8");
+const settings = readFileSync(join(here, "../../../packages/waylode-ui/src/components/SettingsModal.svelte"), "utf8");
+const externalTools = readFileSync(join(here, "../../../packages/waylode-ui/src/components/ExternalToolsPanel.svelte"), "utf8");
 
 describe("DevcouncilSuitePanel", () => {
   it("compiles", () => {

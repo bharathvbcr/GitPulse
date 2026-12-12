@@ -13,9 +13,9 @@ vi.mock("../platform", async (importOriginal) => ({
 const { loadAgentDefaults, resetAgentDefaultsForTests } = await import("../stores/agentDefaultsStore");
 const { resetHostPlatformForTests } = await import("../stores/platformStore");
 const { keepsTerminalsRunning, withKeepTerminalsRunning } = await import("../terminal/agentDefaults");
-const { default: KeepTerminalsSetting } = await import("./KeepTerminalsSetting.svelte");
+const { default: KeepTerminalsSetting } = await import("@waylode/ui/components/KeepTerminalsSetting.svelte");
 
-const source = readFileSync(new URL("./KeepTerminalsSetting.svelte", import.meta.url), "utf8");
+const source = readFileSync(new URL("../../../packages/waylode-ui/src/components/KeepTerminalsSetting.svelte", import.meta.url), "utf8");
 
 beforeEach(() => {
   invoke.mockReset();

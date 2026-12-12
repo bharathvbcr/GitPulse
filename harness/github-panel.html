@@ -286,7 +286,7 @@
       const { filterStore } = await import("../src/lib/stores/filterStore.ts");
       const { harnessStore } = await import("../src/lib/stores/harnessStore.ts");
       const { isMacOS } = await import("../src/lib/platform.ts");
-      const GitHubPanel = (await import("../src/lib/components/GitHubPanel.svelte")).default;
+      const GitHubPanel = (await import("@waylode/ui/components/GitHubPanel.svelte")).default;
 
       const verdicts = [];
       const recordVerdict = harnessStore.recordVerdict;

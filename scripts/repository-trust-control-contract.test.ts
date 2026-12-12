@@ -26,8 +26,8 @@ const TRUST_RS = path.join(ROOT, "src-tauri", "src", "repository_trust.rs");
 // above the branch list so it cannot scroll out of sight. This pin followed it
 // — and caught the move, which is the point of naming a file rather than
 // grepping the tree for the words.
-const BANNER = path.join(ROOT, "src", "lib", "components", "TrustExtensionBanner.svelte");
-const SIDEBAR = path.join(ROOT, "src", "lib", "components", "Sidebar.svelte");
+const BANNER = path.join(ROOT, "packages", "waylode-ui", "src", "components", "TrustExtensionBanner.svelte");
+const SIDEBAR = path.join(ROOT, "packages", "waylode-ui", "src", "components", "Sidebar.svelte");
 
 function read(file: string): string {
   return readFileSync(file, "utf8");

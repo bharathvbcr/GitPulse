@@ -4,11 +4,11 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "PulseView.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../../packages/waylode-ui/src/components/pulse/PulseView.svelte"),
   "utf8",
 );
 const heatmap = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "PulseHeatmap.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../../packages/waylode-ui/src/components/pulse/PulseHeatmap.svelte"),
   "utf8",
 );
 
@@ -129,7 +129,7 @@ describe("PulseHeatmap click-to-filter", () => {
 });
 
 describe("PulseView diagnostics affordance", () => {
-  const source = readFileSync(new URL("./PulseView.svelte", import.meta.url), "utf8");
+  const source = readFileSync(new URL("../../../../packages/waylode-ui/src/components/pulse/PulseView.svelte", import.meta.url), "utf8");
 
   it("routes the user to Diagnostics, where the backend log tail lands", () => {
     expect(source).toContain('new CustomEvent("gitpulse:diagnostics")');

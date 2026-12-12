@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import ImageDiffViewer from "./ImageDiffViewer.svelte";
+import ImageDiffViewer from "@waylode/ui/components/ImageDiffViewer.svelte";
 
 // The pane's states are rendered server-side here; the live behaviour — a
 // previous file's picture clearing on selection, Retry reading again — is
@@ -57,7 +57,7 @@ describe("ImageDiffViewer states", () => {
   });
 
   it("wires Try again to the caller's handler", () => {
-    const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "ImageDiffViewer.svelte"), "utf8");
+    const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/ImageDiffViewer.svelte"), "utf8");
     expect(source).toContain('onclick={onRetry}>Try again</button>');
   });
 
@@ -80,7 +80,7 @@ describe("ImageDiffViewer states", () => {
   });
 
   it("scales SVG artwork cleanly in 2-up comparison mode", () => {
-    const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "ImageDiffViewer.svelte"), "utf8");
+    const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/ImageDiffViewer.svelte"), "utf8");
     expect(source).toContain('isSvgDiff ? "w-full h-full object-contain p-3" : "max-w-full max-h-full object-contain"');
   });
 });

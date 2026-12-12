@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const read = (name: string) => readFileSync(join(here, name), "utf8");
+const read = (name: string) => readFileSync(join(here, name.endsWith(".svelte") && !name.startsWith("..") ? `../../../packages/waylode-ui/src/components/${name}` : name), "utf8");
 
 describe("ft-038e6ba5 wiring", () => {
   it("a typed answer withdraws the notifier's alert", () => {

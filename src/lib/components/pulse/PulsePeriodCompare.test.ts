@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { render } from "svelte/server";
-import PulsePeriodCompare from "./PulsePeriodCompare.svelte";
+import PulsePeriodCompare from "@waylode/ui/components/pulse/PulsePeriodCompare.svelte";
 import { visibleMarkupText } from "../../dom/markupText";
 import type { PulseCommitSummary } from "../../pulse/types";
 
-const source = readFileSync(new URL("./PulsePeriodCompare.svelte", import.meta.url), "utf8");
+const source = readFileSync(new URL("../../../../packages/waylode-ui/src/components/pulse/PulsePeriodCompare.svelte", import.meta.url), "utf8");
 
 describe("PulsePeriodCompare component", () => {
   it("delegates the period arithmetic to the tested metric", () => {
@@ -14,7 +14,7 @@ describe("PulsePeriodCompare component", () => {
   });
 
   it("is told whether the scan was cut, as the rhythm strip is", () => {
-    const view = readFileSync(new URL("./PulseView.svelte", import.meta.url), "utf8");
+    const view = readFileSync(new URL("../../../../packages/waylode-ui/src/components/pulse/PulseView.svelte", import.meta.url), "utf8");
     expect(view).toContain("<PulsePeriodCompare commits={visibleCommits} truncated={report.truncated} />");
   });
 });

@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import { get } from "svelte/store";
-import PageSearch from "./PageSearch.svelte";
+import PageSearch from "@waylode/ui/components/PageSearch.svelte";
 import { repoStore } from "../stores/repoStore";
 import { interfaceStore } from "../stores/interfaceStore";
 import { activeSectionFor } from "../views/viewRegistry";
@@ -13,9 +13,9 @@ import {
   registerPageSearch,
   registerStandingFilter,
   type FindProvider,
-} from "../search/pageSearch.svelte";
+} from "$waylode-lib/search/pageSearch.svelte";
 
-const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "PageSearch.svelte"), "utf8");
+const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/PageSearch.svelte"), "utf8");
 
 /** The place the field reads, from the store as the field itself reads it. */
 function currentScope() {

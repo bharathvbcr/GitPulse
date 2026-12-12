@@ -4,10 +4,10 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { functionBody } from "../stores/sourceScan";
 import { render } from "svelte/server";
-import BranchTagCleanup from "./BranchTagCleanup.svelte";
+import BranchTagCleanup from "@waylode/ui/components/BranchTagCleanup.svelte";
 
 const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "BranchTagCleanup.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/BranchTagCleanup.svelte"),
   "utf8",
 );
 

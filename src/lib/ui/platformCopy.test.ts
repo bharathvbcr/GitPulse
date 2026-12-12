@@ -339,7 +339,7 @@ describe("bundleInstallTip", () => {
 
   it("keeps the macOS wording out of the Setup wizard itself", async () => {
     const { readFileSync } = await import("node:fs");
-    const wizard = readFileSync(new URL("../components/onboarding/SetupWizard.svelte", import.meta.url), "utf8");
+    const wizard = readFileSync(new URL("../../../packages/waylode-ui/src/components/onboarding/SetupWizard.svelte", import.meta.url), "utf8");
     expect(wizard).toContain("bundleInstallTip($hostPlatform.os)");
     expect(wizard).not.toMatch(/\bon macOS\b|macOS tip/);
   });

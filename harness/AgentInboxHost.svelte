@@ -1,6 +1,6 @@
 <script lang="ts">
   import { untrack } from "svelte";
-  import AgentInbox from "../src/lib/components/AgentInbox.svelte";
+  import AgentInbox from "@waylode/ui/components/AgentInbox.svelte";
   import type { AgentInboxThread } from "../src/lib/agents/inboxTypes";
   import type { MobileKickoffDirective } from "../src/lib/agents/collaboration";
 

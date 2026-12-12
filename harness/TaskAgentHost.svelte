@@ -1,6 +1,6 @@
 <script lang="ts">
-  import TaskAgentPanel from "../src/lib/components/TaskAgentPanel.svelte";
-  import TerminalDock from "../src/lib/components/TerminalDock.svelte";
+  import TaskAgentPanel from "@waylode/ui/components/TaskAgentPanel.svelte";
+  import TerminalDock from "@waylode/ui/components/TerminalDock.svelte";
   import { onMount } from "svelte";
   import { listen } from "@tauri-apps/api/event";
   import { bindAttention } from "../src/lib/terminal/sessionActivity";
@@ -16,7 +16,7 @@
   let paneKey = $state(0);
   // As SessionNotificationBridge does in the app: announcements feed the pane.
   onMount(() => { let stop: (() => void) | null = null; void bindAttention(listen).then((unlisten) => { stop = unlisten; }); return () => stop?.(); });
-  const load = () => import("../src/lib/components/TerminalPanel.svelte");
+  const load = () => import("@waylode/ui/components/TerminalPanel.svelte");
 </script>
 
 <div class="h-screen flex gap-4 p-4 bg-background text-textPrimary">

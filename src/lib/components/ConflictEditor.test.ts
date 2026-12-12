@@ -15,10 +15,10 @@ import ConflictEditor, {
   conflictDraftKey,
   flushCustomDrafts,
   type ConflictCustomDrafts,
-} from "./ConflictEditor.svelte";
+} from "@waylode/ui/components/ConflictEditor.svelte";
 
 const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "ConflictEditor.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/ConflictEditor.svelte"),
   "utf8",
 );
 const appCss = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "..", "app.css"), "utf8");
@@ -300,7 +300,7 @@ describe("ConflictEditor custom draft lifecycle", () => {
       expect(openingTagContaining("button", label), label).toContain("disabled={isSaving}");
     }
     expect(source).toContain("<ConflictComparison {chunk} disabled={isSaving}");
-    const comparison = readFileSync(new URL("./ConflictComparison.svelte", import.meta.url), "utf8");
+    const comparison = readFileSync(new URL("../../../packages/waylode-ui/src/components/ConflictComparison.svelte", import.meta.url), "utf8");
     expect(comparison).toContain("<button {disabled} aria-pressed={chunk.resolution === accept}");
     expect(comparison).toContain("<button {disabled} aria-pressed={chunk.resolution === both}");
     expect(openingTagContaining("textarea", "Type the exact content this conflict"))

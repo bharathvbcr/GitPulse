@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { render } from "svelte/server";
 import type { VisualCommitRow } from "../canvas/GraphRenderer";
-import GraphNodeTooltip from "./GraphNodeTooltip.svelte";
+import GraphNodeTooltip from "@waylode/ui/components/GraphNodeTooltip.svelte";
 import { interfaceStore } from "../stores/interfaceStore";
 
 const row: VisualCommitRow = {
@@ -196,7 +196,7 @@ describe("GraphNodeTooltip author line", () => {
 });
 
 describe("GraphNodeTooltip id line layout", () => {
-  const source = readFileSync(new URL("./GraphNodeTooltip.svelte", import.meta.url), "utf8");
+  const source = readFileSync(new URL("../../../packages/waylode-ui/src/components/GraphNodeTooltip.svelte", import.meta.url), "utf8");
 
   it("lets the chips wrap under the commit id instead of squeezing it", () => {
     // The id is a break-all span; with the kind, branch-line and mainline

@@ -32,8 +32,8 @@ describe("retryListing stays out of the terminal dock's modules", () => {
   it("imports nothing, so the entry chunk's session bridge does not pull in the split-tree model", () => {
     const here = dirname(fileURLToPath(import.meta.url));
     expect(readFileSync(join(here, "retryListing.ts"), "utf8")).not.toMatch(/^\s*import\s/m);
-    const bridge = readFileSync(join(here, "..", "components", "SessionNotificationBridge.svelte"), "utf8");
-    expect(bridge).toContain('from "../terminal/retryListing"');
+    const bridge = readFileSync(join(here, "../../../packages/waylode-ui/src/components/SessionNotificationBridge.svelte"), "utf8");
+    expect(bridge).toContain('from "$waylode-lib/terminal/retryListing"');
     expect(bridge).not.toMatch(/from\s+["'][^"']*\/reloadRestore["']/);
   });
 });

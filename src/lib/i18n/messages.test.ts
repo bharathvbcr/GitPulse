@@ -6,6 +6,7 @@ import { EN, type MessageKey } from "./messages";
 import { createTranslator, t } from "./translate";
 
 const srcRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
+const uiSrcRoot = join(srcRoot, "..", "packages", "waylode-ui", "src");
 
 function sourceFiles(dir: string): string[] {
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
@@ -18,7 +19,7 @@ function sourceFiles(dir: string): string[] {
 describe("message catalogue", () => {
   it("has no key that no source file looks up", () => {
     const own = ["messages.ts", "translate.ts"];
-    const text = sourceFiles(srcRoot)
+    const text = [...sourceFiles(srcRoot), ...sourceFiles(uiSrcRoot)]
       .filter((file) => !own.some((name) => file.endsWith(join("i18n", name))))
       .map((file) => readFileSync(file, "utf8"))
       .join("\n");

@@ -27,7 +27,7 @@ const rustSource = filesUnder(path.join(ROOT, "src-tauri", "src"), [".rs"])
   .join("\n");
 
 // The whole frontend, not just src/lib: the watcher listener lives in App.svelte.
-const frontendSource = filesUnder(path.join(ROOT, "src"), [".ts", ".svelte"])
+const frontendSource = [...filesUnder(path.join(ROOT, "src"), [".ts", ".svelte"]), ...filesUnder(path.join(ROOT, "packages", "waylode-ui", "src"), [".ts", ".svelte"])]
   .map((f) => readFileSync(f, "utf8"))
   .join("\n");
 

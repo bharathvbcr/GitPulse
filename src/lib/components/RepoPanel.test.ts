@@ -3,10 +3,10 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import RepoPanel from "./RepoPanel.svelte";
+import RepoPanel from "@waylode/ui/components/RepoPanel.svelte";
 import { parseRemoteList } from "../repos/remotes";
 
-const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "RepoPanel.svelte"), "utf8");
+const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/RepoPanel.svelte"), "utf8");
 
 describe("RepoPanel remotes", () => {
   it("renders the remotes heading", () => {

@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import SettingSegment from "./SettingSegment.svelte";
+import SettingSegment from "@waylode/ui/components/SettingSegment.svelte";
 
 const options = [
   { value: "names", label: "Names" },
@@ -33,7 +33,7 @@ describe("SettingSegment size", () => {
   // until that became a single contents toggle; Reflog's source switch is the
   // compact size's caller now.
   it("is the compact size in Reflog's source switch", () => {
-    const reflog = readFileSync(new URL("./ReflogViewer.svelte", import.meta.url), "utf8");
+    const reflog = readFileSync(new URL("../../../packages/waylode-ui/src/components/ReflogViewer.svelte", import.meta.url), "utf8");
     const segment = reflog.slice(reflog.indexOf("<SettingSegment"), reflog.indexOf("/>", reflog.indexOf("<SettingSegment")));
     expect(segment).toContain('ariaLabel="Reflog source"');
     expect(segment).toContain('size="sm"');

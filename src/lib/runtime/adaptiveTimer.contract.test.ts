@@ -7,21 +7,21 @@ import { describe, expect, it } from "vitest";
  * go through `createAdaptiveTimer`, which is the pause-and-stretch scheduler.
  */
 const CONVERTED = [
-  "components/GlobalCleaner.svelte",
-  "components/HygienePanel.svelte",
+  "../../packages/waylode-ui/src/components/GlobalCleaner.svelte",
+  "../../packages/waylode-ui/src/components/HygienePanel.svelte",
   "desktop/StatusPopover.svelte",
-  "components/TaskBoard.svelte",
-  "components/TaskArchive.svelte",
-  "components/TaskManviAssist.svelte",
-  "components/files/LivePulseDashboard.svelte",
+  "../../packages/waylode-ui/src/components/TaskBoard.svelte",
+  "../../packages/waylode-ui/src/components/TaskArchive.svelte",
+  "../../packages/waylode-ui/src/components/TaskManviAssist.svelte",
+  "../../packages/waylode-ui/src/components/files/LivePulseDashboard.svelte",
   // Grants refresh while the Policy activity disclosure is open.
-  "components/PolicyActivity.svelte",
+  "../../packages/waylode-ui/src/components/PolicyActivity.svelte",
   // The delivery poll's timeline ticker fires every second while a run is in
   // flight, and its `live` state outlives the window being hidden.
-  "components/GitHubPanel.svelte",
-  "components/FirebasePanel.svelte",
-  "components/health/SecretsSection.svelte",
-  "components/AgentsView.svelte",
+  "../../packages/waylode-ui/src/components/GitHubPanel.svelte",
+  "../../packages/waylode-ui/src/components/FirebasePanel.svelte",
+  "../../packages/waylode-ui/src/components/health/SecretsSection.svelte",
+  "../../packages/waylode-ui/src/components/AgentsView.svelte",
 ] as const;
 
 describe("background UI timers follow the load cadence", () => {

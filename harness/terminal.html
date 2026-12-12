@@ -3997,7 +3997,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           // TerminalPill hover dropdown: rich session cards with agent icon, repo logo, repo/worktree, title & truthful agent status
           {
             const { mount: mountComp, unmount: unmountComp } = await import("svelte");
-            const TerminalPill = (await import("../src/lib/components/TerminalPill.svelte")).default;
+            const TerminalPill = (await import("@waylode/ui/components/TerminalPill.svelte")).default;
             const pillHost = document.createElement("div");
             pillHost.style.cssText = "position:fixed;top:12px;left:12px;z-index:9999;";
             document.body.appendChild(pillHost);
@@ -4204,7 +4204,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           {
             const { mount: mountComp, unmount: unmountComp } = await import("svelte");
             const { get: getStore } = await import("svelte/store");
-            const Sidebar = (await import("../src/lib/components/Sidebar.svelte")).default;
+            const Sidebar = (await import("@waylode/ui/components/Sidebar.svelte")).default;
             const { layoutStore, sidebarNavStore, sidebarExplorerDocked } = await import("../src/lib/sidebar/layoutStore.ts");
             const { toastStore } = await import("../src/lib/stores/toastStore.ts");
             const initialSidebarCollapsed = getStore(layoutStore).collapsed;

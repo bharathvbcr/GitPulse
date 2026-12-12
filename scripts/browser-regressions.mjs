@@ -546,8 +546,8 @@ async function runHarness(harness, engine, nativeBinary = null, sharedViteCacheD
     const optimizeEntries = process.env.GITPULSE_HARNESS_ENTRIES_ONLY === "1"
       ? [`harness/${harness}.html`]
       : sharedCache
-        ? ["harness/*.html", "src/lib/components/**/*.svelte"]
-        : [`harness/${harness}.html`, "src/lib/components/**/*.svelte"];
+        ? ["harness/*.html", "packages/waylode-ui/src/components/**/*.svelte", "src/lib/components/**/*.svelte"]
+        : [`harness/${harness}.html`, "packages/waylode-ui/src/components/**/*.svelte", "src/lib/components/**/*.svelte"];
     server = await createServer({
       plugins: [receiver],
       cacheDir: process.env.GITPULSE_VITE_CACHE_DIR || sharedViteCacheDir || path.join(profile, "vite-cache"),

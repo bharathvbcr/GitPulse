@@ -5,8 +5,8 @@ import { describe, expect, it } from "vitest";
 import { openFileAtAnchor, PENDING_ANCHOR_TTL_MS, requestAnchor, takeAnchor } from "./pendingAnchor";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const component = readFileSync(join(here, "../components/MarkdownContent.svelte"), "utf8");
-const viewer = readFileSync(join(here, "../components/files/MarkDevViewer.svelte"), "utf8");
+const component = readFileSync(join(here, "../../../packages/waylode-ui/src/components/MarkdownContent.svelte"), "utf8");
+const viewer = readFileSync(join(here, "../../../packages/waylode-ui/src/components/files/MarkDevViewer.svelte"), "utf8");
 
 describe("pendingAnchor", () => {
   it("hands a cross-file fragment to the viewer of that file exactly once", () => {

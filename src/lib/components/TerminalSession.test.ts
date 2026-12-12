@@ -10,7 +10,7 @@ import TerminalSession, {
   isTranslucentHexColor,
   probeTerminalLinkTarget,
   shouldRefit,
-} from "./TerminalSession.svelte";
+} from "@waylode/ui/components/TerminalSession.svelte";
 import type { ResolvedPathTarget } from "../files/explorerFolder";
 
 /**
@@ -19,7 +19,7 @@ import type { ResolvedPathTarget } from "../files/explorerFolder";
  * describe session behaviour, not strip behaviour.
  */
 const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "TerminalSession.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/TerminalSession.svelte"),
   "utf8",
 );
 

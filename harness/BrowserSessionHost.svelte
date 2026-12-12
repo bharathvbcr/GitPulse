@@ -5,7 +5,7 @@
    * wide the panel is, and whether it is mounted at all. The page drives them
    * through `window.__gpBrowserHost`.
    */
-  import TerminalPanel from "../src/lib/components/TerminalPanel.svelte";
+  import TerminalPanel from "@waylode/ui/components/TerminalPanel.svelte";
 
   let visible = $state(true);
   let width = $state(900);

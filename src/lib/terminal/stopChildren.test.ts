@@ -31,7 +31,7 @@ describe("stopChildrenQuestion", () => {
 });
 
 describe("Stop children call site", () => {
-  const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../components/TerminalPanel.svelte"), "utf8");
+  const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/TerminalPanel.svelte"), "utf8");
   const start = source.indexOf("async function stopActiveChildren()");
   const end = source.indexOf("function handleAgentOpenFile(", start);
   const body = source.slice(start, end);

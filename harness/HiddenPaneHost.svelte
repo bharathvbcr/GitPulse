@@ -1,7 +1,7 @@
 <script lang="ts">
-  import Sidebar from "../src/lib/components/Sidebar.svelte";
-  import TerminalDock from "../src/lib/components/TerminalDock.svelte";
-  import VirtualList from "../src/lib/components/VirtualList.svelte";
+  import Sidebar from "@waylode/ui/components/Sidebar.svelte";
+  import TerminalDock from "@waylode/ui/components/TerminalDock.svelte";
+  import VirtualList from "@waylode/ui/components/VirtualList.svelte";
 
   /**
    * The row App.svelte builds around the sidebar and the dock: a relative row

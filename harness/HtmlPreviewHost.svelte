@@ -6,9 +6,9 @@
    * - `MediaViewer` (simulating TerminalFilePane's LazyMount delegation)
    */
   import { untrack } from "svelte";
-  import FileTreePanel from "../src/lib/components/files/FileTreePanel.svelte";
-  import HtmlPreviewViewer from "../src/lib/components/files/HtmlPreviewViewer.svelte";
-  import MediaViewer from "../src/lib/components/files/MediaViewer.svelte";
+  import FileTreePanel from "@waylode/ui/components/files/FileTreePanel.svelte";
+  import HtmlPreviewViewer from "@waylode/ui/components/files/HtmlPreviewViewer.svelte";
+  import MediaViewer from "@waylode/ui/components/files/MediaViewer.svelte";
 
   interface ViewerProps {
     repoPath: string;

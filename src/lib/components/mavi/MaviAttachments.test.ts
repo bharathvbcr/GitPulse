@@ -2,19 +2,19 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import { compile } from "svelte/compiler";
 import { render } from "svelte/server";
-import MaviAttachmentBar from "./MaviAttachmentBar.svelte";
-import MaviComposer from "./MaviComposer.svelte";
-import MaviNewThread from "./MaviNewThread.svelte";
-import MaviTimeline from "./MaviTimeline.svelte";
+import MaviAttachmentBar from "@waylode/ui/components/mavi/MaviAttachmentBar.svelte";
+import MaviComposer from "@waylode/ui/components/mavi/MaviComposer.svelte";
+import MaviNewThread from "@waylode/ui/components/mavi/MaviNewThread.svelte";
+import MaviTimeline from "@waylode/ui/components/mavi/MaviTimeline.svelte";
 import { emptyThread } from "../../mavi/reduce";
 import type { MaviAttachmentDraft, MaviAttachmentInfo, ThreadState } from "../../mavi/types";
 
-const attachmentBarSource = readFileSync(new URL("./MaviAttachmentBar.svelte", import.meta.url), "utf8");
-const composerSource = readFileSync(new URL("./MaviComposer.svelte", import.meta.url), "utf8");
-const newThreadSource = readFileSync(new URL("./MaviNewThread.svelte", import.meta.url), "utf8");
-const viewSource = readFileSync(new URL("./MaviView.svelte", import.meta.url), "utf8");
-const paneSource = readFileSync(new URL("./MaviPane.svelte", import.meta.url), "utf8");
-const timelineSource = readFileSync(new URL("./MaviTimeline.svelte", import.meta.url), "utf8");
+const attachmentBarSource = readFileSync(new URL("../../../../packages/waylode-ui/src/components/mavi/MaviAttachmentBar.svelte", import.meta.url), "utf8");
+const composerSource = readFileSync(new URL("../../../../packages/waylode-ui/src/components/mavi/MaviComposer.svelte", import.meta.url), "utf8");
+const newThreadSource = readFileSync(new URL("../../../../packages/waylode-ui/src/components/mavi/MaviNewThread.svelte", import.meta.url), "utf8");
+const viewSource = readFileSync(new URL("../../../../packages/waylode-ui/src/components/mavi/MaviView.svelte", import.meta.url), "utf8");
+const paneSource = readFileSync(new URL("../../../../packages/waylode-ui/src/components/mavi/MaviPane.svelte", import.meta.url), "utf8");
+const timelineSource = readFileSync(new URL("../../../../packages/waylode-ui/src/components/mavi/MaviTimeline.svelte", import.meta.url), "utf8");
 
 function makeDraft(overrides: Partial<MaviAttachmentDraft> = {}): MaviAttachmentDraft {
   return {

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import ContentSearch from "../src/lib/components/ContentSearch.svelte";
+  import ContentSearch from "@waylode/ui/components/ContentSearch.svelte";
 
   // Explorer's one search field lives in FileTreePanel; this stands in for it
   // in Contents mode so the results panel is checked on its own.

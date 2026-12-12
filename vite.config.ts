@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { defineConfig, type Plugin } from "vite";
 import { svelte } from "@sveltejs/vite-plugin-svelte";
 import tailwindcss from "@tailwindcss/vite";
@@ -134,6 +135,12 @@ export function gitpulseTauriFullReload(
 // https://vitejs.dev/config/
 const buildStamp = appBuild();
 export default defineConfig({
+  resolve: {
+    alias: {
+      "@waylode/ui": fileURLToPath(new URL("./packages/waylode-ui/src", import.meta.url)),
+      "$waylode-lib": fileURLToPath(new URL("./src/lib", import.meta.url)),
+    },
+  },
   plugins: [
     tailwindcss(),
     gitpulseIgnoreNestedWorktrees(),

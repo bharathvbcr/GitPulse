@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
-import { noticeSummary } from "./GraphNotices.svelte";
+import { noticeSummary } from "@waylode/ui/components/GraphNotices.svelte";
 
-const source = readFileSync(new URL("./GraphNotices.svelte", import.meta.url), "utf8");
-const history = readFileSync(new URL("./HistoryView.svelte", import.meta.url), "utf8");
+const source = readFileSync(new URL("../../../packages/waylode-ui/src/components/GraphNotices.svelte", import.meta.url), "utf8");
+const history = readFileSync(new URL("../../../packages/waylode-ui/src/components/HistoryView.svelte", import.meta.url), "utf8");
 const store = readFileSync(
   new URL("../stores/graphStore.ts", import.meta.url),
   "utf8",

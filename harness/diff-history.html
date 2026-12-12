@@ -102,7 +102,7 @@ const {mount,tick}=await import("svelte");
 const {get}=await import("svelte/store");
 const {repoStore}=await import("../src/lib/stores/repoStore.ts");
 const {graphStore}=await import("../src/lib/stores/graphStore.ts");
-const DiffViewer=(await import("../src/lib/components/DiffViewer.svelte")).default;
+const DiffViewer=(await import("@waylode/ui/components/DiffViewer.svelte")).default;
 const {results,check,stopped}=createChecks();
 const preview=document.getElementById("preview");
 const wait=(ms=60)=>new Promise(r=>setTimeout(r,ms));

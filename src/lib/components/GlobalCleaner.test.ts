@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "GlobalCleaner.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/GlobalCleaner.svelte"),
   "utf8",
 );
 
@@ -48,7 +48,7 @@ describe("GlobalCleaner status read failures", () => {
   });
 
   it("formats every rejection with formatError, never String(e)", () => {
-    expect(source).toContain('import { formatError } from "../ui/formatError";');
+    expect(source).toContain('import { formatError } from "$waylode-lib/ui/formatError";');
     expect(source).not.toContain("String(e)");
     expect(source.match(/formatError\(e\)/g)?.length).toBe(7);
   });

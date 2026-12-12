@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
 import { get, writable } from "svelte/store";
-import HarnessBadge from "./HarnessBadge.svelte";
+import HarnessBadge from "@waylode/ui/components/HarnessBadge.svelte";
 import { MANVI_FOCUS_IDS } from "../ui/manviFocus";
 import {
   harnessStore,
@@ -17,7 +17,7 @@ import {
 import { interfaceStore } from "../stores/interfaceStore";
 
 const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "HarnessBadge.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/HarnessBadge.svelte"),
   "utf8",
 );
 

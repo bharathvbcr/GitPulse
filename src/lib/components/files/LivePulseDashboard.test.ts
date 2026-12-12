@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { functionBody } from "../../stores/sourceScan";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const source = readFileSync(join(here, "LivePulseDashboard.svelte"), "utf8");
+const source = readFileSync(join(here, "../../../../packages/waylode-ui/src/components/files/LivePulseDashboard.svelte"), "utf8");
 
 describe("LivePulseDashboard", () => {
   it("computes live uncommitted modifications from repoStore statuses", () => {
@@ -29,7 +29,7 @@ describe("LivePulseDashboard", () => {
     // is what puts it under check:types — assert the named type, so reverting
     // to an inline shape (and out of the contract) fails.
     expect(source).toContain("invoke<LanguageInfo>");
-    expect(source).toContain('import type { LanguageInfo } from "../../files/types"');
+    expect(source).toContain('import type { LanguageInfo } from "$waylode-lib/files/types"');
     expect(source).toContain('"cmd_detect_language"');
     // File history goes through the one owner (`files/fileHistory.ts`), which
     // reads `cmd_get_commit_graph` and keeps a failed read distinct from none.
@@ -107,7 +107,7 @@ describe("LivePulseDashboard", () => {
       source.indexOf("</script>"),
     );
     // headTip.test.ts drives the fallback itself.
-    expect(source).toContain('import { currentHeadTip } from "../../stores/headTip";');
+    expect(source).toContain('import { currentHeadTip } from "$waylode-lib/stores/headTip";');
     expect(selectionEffect).toContain("void $currentHeadTip;");
     expect(source).not.toContain("cmd_get_head_id");
   });

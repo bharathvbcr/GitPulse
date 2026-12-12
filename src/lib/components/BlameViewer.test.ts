@@ -13,7 +13,7 @@ const here = dirname(fileURLToPath(import.meta.url));
  * diagnostics reporting in Chrome. Only what a rendered page cannot see stays
  * here, as a contract on the source.
  */
-const source = readFileSync(join(here, "BlameViewer.svelte"), "utf8");
+const source = readFileSync(join(here, "../../../packages/waylode-ui/src/components/BlameViewer.svelte"), "utf8");
 
 describe("BlameViewer source contracts", () => {
   it("holds blame rows in raw state: replaced wholesale, never written in place", () => {
@@ -38,7 +38,7 @@ describe("BlameViewer source contracts", () => {
     expect(body).not.toContain("w-72");
     expect(source).not.toContain("<FileTreeColumn");
     expect(source).not.toContain("<FileTreePanel");
-    const viewer = readFileSync(join(here, "FileViewer.svelte"), "utf8");
+    const viewer = readFileSync(join(here, "../../../packages/waylode-ui/src/components/FileViewer.svelte"), "utf8");
     const row = viewer.slice(viewer.indexOf("flex-1 flex min-h-0 overflow-hidden relative"));
     const column = row.indexOf("<FileTreeColumn");
     expect(column).toBeGreaterThan(-1);

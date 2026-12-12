@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import ShortcutsModal from "./ShortcutsModal.svelte";
+import ShortcutsModal from "@waylode/ui/components/ShortcutsModal.svelte";
 import { resetHostPlatformForTests } from "../stores/platformStore";
 import type { HostOS } from "../platform";
 

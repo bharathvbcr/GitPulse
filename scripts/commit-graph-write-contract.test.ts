@@ -43,14 +43,17 @@ function fnBody(source: string, name: string): string {
 const WRITE = /cmd_commit_graph_write(?!_plan|_cancel)\b/;
 
 describe("the frontend reaches the write from one place", () => {
-  const frontend = sources("src", (name) => /\.(ts|svelte)$/.test(name) && !isTest(name));
+  const frontend = [
+    ...sources("src", (name) => /\.(ts|svelte)$/.test(name) && !isTest(name)),
+    ...sources("packages/waylode-ui/src", (name) => /\.(ts|svelte)$/.test(name) && !isTest(name)),
+  ];
 
   it("only the write flow invokes cmd_commit_graph_write, and only the component builds the flow", () => {
     const code = (file: string) => read(file).replace(/\/\*[\s\S]*?\*\/|<!--[\s\S]*?-->|\/\/.*/g, "");
     const invokers = frontend.filter((file) => WRITE.test(code(file)));
-    expect(invokers.map((file) => relative("src", file).split(sep).join("/"))).toEqual(["lib/health/commitGraphWrite.ts"]);
+    expect(invokers.map((file) => (file.includes("packages/waylode-ui/src") ? "lib/" + relative("packages/waylode-ui/src", file) : (file.includes("packages/waylode-ui/src") ? "lib/" + relative("packages/waylode-ui/src", file) : relative("src", file))).split(sep).join("/"))).toEqual(["lib/health/commitGraphWrite.ts"]);
     const builders = frontend.filter((file) => read(file).includes("createCommitGraphWriteFlow("));
-    expect(builders.map((file) => relative("src", file).split(sep).join("/")).sort()).toEqual([
+    expect(builders.map((file) => (file.includes("packages/waylode-ui/src") ? "lib/" + relative("packages/waylode-ui/src", file) : (file.includes("packages/waylode-ui/src") ? "lib/" + relative("packages/waylode-ui/src", file) : relative("src", file))).split(sep).join("/")).sort()).toEqual([
       "lib/components/CommitGraphWrite.svelte",
       "lib/health/commitGraphWrite.ts",
     ]);
@@ -71,7 +74,7 @@ describe("the frontend reaches the write from one place", () => {
   });
 
   it("the component calls confirm from exactly one click handler: the confirm button", () => {
-    const component = read("src/lib/components/CommitGraphWrite.svelte");
+    const component = read("packages/waylode-ui/src/components/CommitGraphWrite.svelte");
     expect(component.match(/flow\.confirm\(\)/g)).toHaveLength(1);
     const at = component.indexOf("flow.confirm()");
     expect(component.slice(component.lastIndexOf("<button", at), at)).toContain(
@@ -85,7 +88,7 @@ describe("the frontend reaches the write from one place", () => {
   });
 
   it("the preview shows no speedup figure and says what the click leaves behind", () => {
-    const component = read("src/lib/components/CommitGraphWrite.svelte");
+    const component = read("packages/waylode-ui/src/components/CommitGraphWrite.svelte");
     const flow = read("src/lib/health/commitGraphWrite.ts");
     for (const ui of [component, flow]) {
       expect(ui).not.toMatch(/\b\d+(\.\d+)?\s?[x×]\b|times faster|speed-?up|faster than/i);
@@ -95,7 +98,7 @@ describe("the frontend reaches the write from one place", () => {
   });
 
   it("the panel mounts the component and never invokes the command itself", () => {
-    const panel = read("src/lib/components/StoragePanel.svelte");
+    const panel = read("packages/waylode-ui/src/components/StoragePanel.svelte");
     expect(panel).toContain("<CommitGraphWrite");
     expect(panel).not.toMatch(/cmd_commit_graph_write/);
   });

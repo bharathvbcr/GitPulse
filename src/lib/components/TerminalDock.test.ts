@@ -3,11 +3,11 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import TerminalDock, { MAX_HOSTED_IDLE_PANELS, pruneHostedTerminalsLru } from "./TerminalDock.svelte";
+import TerminalDock, { MAX_HOSTED_IDLE_PANELS, pruneHostedTerminalsLru } from "@waylode/ui/components/TerminalDock.svelte";
 import { TERMINAL_DOCK_DEFAULT_HEIGHT, TERMINAL_DOCK_MAX_HEIGHT, terminalDockCssHeight } from "../terminal/dockMetrics";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const source = readFileSync(join(here, "TerminalDock.svelte"), "utf8");
+const source = readFileSync(join(here, "../../../packages/waylode-ui/src/components/TerminalDock.svelte"), "utf8");
 const app = readFileSync(join(here, "..", "..", "App.svelte"), "utf8");
 
 const loader = () => Promise.resolve({ default: (() => {}) as never });
@@ -95,7 +95,7 @@ describe("TerminalDock", () => {
     // whichever repository's panel held it, hidden if that was not the
     // active one, and an adopted session's tab was queued for a dock nobody
     // opened.
-    const bridge = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "SessionNotificationBridge.svelte"), "utf8");
+    const bridge = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/SessionNotificationBridge.svelte"), "utf8");
     expect(bridge).toContain("await focusTerminalSession(record)");
     expect(bridge).not.toMatch(/record\.reveal\(\)/);
   });
@@ -296,7 +296,7 @@ describe("App hosts the terminal as a dock, not a view", () => {
     expect(source).toMatch(/if \(!column \|\| !open\) return;\s*const scope/);
     // The tab bar the scope names is the view bar's root.
     const viewBarTag = /<nav\b[^>]*\sdata-viewbar(?:\s|>)/;
-    expect(readFileSync(join(here, "ViewBar.svelte"), "utf8")).toMatch(viewBarTag);
+    expect(readFileSync(join(here, "../../../packages/waylode-ui/src/components/ViewBar.svelte"), "utf8")).toMatch(viewBarTag);
     expect(viewBarTag.test(`<nav\n${"\n".repeat(5000)}class="x">`)).toBe(false);
   });
 

@@ -2,8 +2,8 @@ import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { createRawSnippet } from "svelte";
 import { render } from "svelte/server";
-import DiffFileRail from "./DiffFileRail.svelte";
-import DiffHistoryGraph from "./DiffHistoryGraph.svelte";
+import DiffFileRail from "@waylode/ui/components/DiffFileRail.svelte";
+import DiffHistoryGraph from "@waylode/ui/components/DiffHistoryGraph.svelte";
 import { buildFileRail, type RailInput } from "../diff/fileRail";
 import type { VisualCommitRow } from "../canvas/GraphRenderer";
 
@@ -175,7 +175,7 @@ describe("DiffFileRail tells its files apart", () => {
 });
 
 describe("DiffViewer wiring", () => {
-  const source = readFileSync(new URL("./DiffViewer.svelte", import.meta.url), "utf8");
+  const source = readFileSync(new URL("../../../packages/waylode-ui/src/components/DiffViewer.svelte", import.meta.url), "utf8");
 
   it("carries its own file list so reading a second file is not a round trip", () => {
     // The regression: a commit's files are listed by CommitDetails, which
@@ -380,7 +380,7 @@ describe("DiffHistoryGraph", () => {
 });
 
 describe("DiffFileRail resize handle", () => {
-  const source = readFileSync(new URL("./DiffFileRail.svelte", import.meta.url), "utf8");
+  const source = readFileSync(new URL("../../../packages/waylode-ui/src/components/DiffFileRail.svelte", import.meta.url), "utf8");
 
   it("is a real window splitter, not a pointer-only grab strip", () => {
     // A drag handle with no keyboard path is unreachable without a mouse, and

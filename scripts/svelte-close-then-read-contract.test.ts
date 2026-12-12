@@ -82,7 +82,7 @@ describe("svelte close-then-read contract", () => {
   });
 
   it("no component reads a {@const} after closing the block it derives from", () => {
-    const files = svelteFiles(SRC);
+    const files = [...svelteFiles(SRC), ...svelteFiles(fileURLToPath(new URL("../packages/waylode-ui/src", import.meta.url)))];
     // A walk that found nothing would pass vacuously.
     expect(files.length).toBeGreaterThan(100);
     const offenders = files.flatMap((file) =>

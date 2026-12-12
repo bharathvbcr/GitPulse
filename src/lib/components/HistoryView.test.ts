@@ -3,13 +3,13 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import ViewSectionTabs from "./ViewSectionTabs.svelte";
+import ViewSectionTabs from "@waylode/ui/components/ViewSectionTabs.svelte";
 import { destinationGuide, tipGuideKey } from "../views/viewGuide";
 import { sectionsFor } from "../views/viewRegistry";
 import { panelId } from "../dom/tablist";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const read = (name: string) => readFileSync(join(here, name), "utf8");
+const read = (name: string) => readFileSync(join(here, name.endsWith(".svelte") && !name.startsWith("..") ? `../../../packages/waylode-ui/src/components/${name}` : name), "utf8");
 const history = read("HistoryView.svelte");
 const sectionBar = read("ViewSectionTabs.svelte");
 const viewBar = read("ViewBar.svelte");

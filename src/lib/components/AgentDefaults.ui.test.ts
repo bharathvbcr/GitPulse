@@ -14,11 +14,11 @@ import { describe, expect, it } from "vitest";
 import { SETTINGS_CATALOG } from "../ui/settingsCatalog";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const panel = readFileSync(join(here, "AgentDefaultsSettings.svelte"), "utf8");
-const limit = readFileSync(join(here, "AgentLimitSetting.svelte"), "utf8");
-const sources = readFileSync(join(here, "AgentSettingSourcesSetting.svelte"), "utf8");
-const session = readFileSync(join(here, "TerminalSession.svelte"), "utf8");
-const modal = readFileSync(join(here, "SettingsModal.svelte"), "utf8");
+const panel = readFileSync(join(here, "../../../packages/waylode-ui/src/components/AgentDefaultsSettings.svelte"), "utf8");
+const limit = readFileSync(join(here, "../../../packages/waylode-ui/src/components/AgentLimitSetting.svelte"), "utf8");
+const sources = readFileSync(join(here, "../../../packages/waylode-ui/src/components/AgentSettingSourcesSetting.svelte"), "utf8");
+const session = readFileSync(join(here, "../../../packages/waylode-ui/src/components/TerminalSession.svelte"), "utf8");
+const modal = readFileSync(join(here, "../../../packages/waylode-ui/src/components/SettingsModal.svelte"), "utf8");
 
 /**
  * Markup and script comments removed, repeated until nothing changes: one

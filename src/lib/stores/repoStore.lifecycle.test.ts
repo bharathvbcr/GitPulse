@@ -8,7 +8,7 @@ const repoStore = readFileSync(
   "utf8"
 );
 const tabBar = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "../components/RepoTabBar.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/RepoTabBar.svelte"),
   "utf8"
 );
 

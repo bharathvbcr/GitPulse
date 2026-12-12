@@ -4,8 +4,8 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const source = readFileSync(join(here, "StaleWorktrees.svelte"), "utf8");
-const panel = readFileSync(join(here, "StoragePanel.svelte"), "utf8");
+const source = readFileSync(join(here, "../../../packages/waylode-ui/src/components/StaleWorktrees.svelte"), "utf8");
+const panel = readFileSync(join(here, "../../../packages/waylode-ui/src/components/StoragePanel.svelte"), "utf8");
 
 describe("StaleWorktrees source contracts", () => {
   it("is mounted in the Storage panel with the report's repository and storage report", () => {

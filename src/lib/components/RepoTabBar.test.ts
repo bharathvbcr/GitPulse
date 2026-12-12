@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import { compile } from "svelte/compiler";
 import { get } from "svelte/store";
-import RepoTabBar from "./RepoTabBar.svelte";
+import RepoTabBar from "@waylode/ui/components/RepoTabBar.svelte";
 
 import { repoStore } from "../stores/repoStore";
 import { interfaceStore } from "../stores/interfaceStore";
@@ -12,7 +12,7 @@ import { terminalSessions } from "../terminal/sessionRegistry";
 // Server-rendered output and one compile contract only. Everything that needs a
 // live page (menus and their focus, reorder, groups, drag, layout, the chips)
 // is checked in harness/repo-tabs.html, on Chrome and WebKit.
-const source = readFileSync(new URL("./RepoTabBar.svelte", import.meta.url), "utf8");
+const source = readFileSync(new URL("../../../packages/waylode-ui/src/components/RepoTabBar.svelte", import.meta.url), "utf8");
 
 describe("RepoTabBar", () => {
   it("ignores the tab-changing shortcuts while a prompt is open, before any of them runs", () => {

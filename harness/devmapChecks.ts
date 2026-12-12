@@ -392,7 +392,7 @@ export async function runPanelChecks(stage: HTMLElement, check: DevmapCheck): Pr
   const fixture = await import("./devmapPanelFixture");
   const { holdForeground } = await import("./foreground");
   const { repoStore } = await import("../src/lib/stores/repoStore");
-  const { default: RepoMapPanel } = await import("../src/lib/components/RepoMapPanel.svelte");
+  const { default: RepoMapPanel } = await import("@waylode/ui/components/RepoMapPanel.svelte");
 
   holdForeground();
   fixture.installPanelIpc();

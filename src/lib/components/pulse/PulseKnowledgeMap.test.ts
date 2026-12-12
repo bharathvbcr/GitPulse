@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 
-const source = readFileSync(new URL("./PulseKnowledgeMap.svelte", import.meta.url), "utf8");
+const source = readFileSync(new URL("../../../../packages/waylode-ui/src/components/pulse/PulseKnowledgeMap.svelte", import.meta.url), "utf8");
 
 describe("PulseKnowledgeMap component", () => {
   it("shows a loading state instead of an empty bus factor", () => {
@@ -35,7 +35,7 @@ describe("PulseKnowledgeMap component", () => {
 });
 
 describe("PulseKnowledgeMap failure state", () => {
-  const source = readFileSync(new URL("./PulseKnowledgeMap.svelte", import.meta.url), "utf8");
+  const source = readFileSync(new URL("../../../../packages/waylode-ui/src/components/pulse/PulseKnowledgeMap.svelte", import.meta.url), "utf8");
 
   it("renders a failed blame scan distinctly from an empty one", () => {
     expect(source).toMatch(/error\?: string \| null/);

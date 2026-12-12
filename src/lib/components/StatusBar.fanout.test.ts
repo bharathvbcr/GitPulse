@@ -14,7 +14,7 @@ import { createRepoStore, type InvokeFn } from "../stores/repoStore";
  * instead is each link of the chain: which stores the component's source binds,
  * and, on the real store, how often each of them notifies per publish.
  */
-const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "StatusBar.svelte"), "utf8");
+const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/StatusBar.svelte"), "utf8");
 
 /** `const xStore = repoStore.x;` bindings: the field stores the component subscribes to. */
 function boundFieldStores(): Record<string, string> {

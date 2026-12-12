@@ -4,10 +4,10 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import { escapeRegExp } from "../text/lineSearch";
-import WorktreesPanel from "./WorktreesPanel.svelte";
+import WorktreesPanel from "@waylode/ui/components/WorktreesPanel.svelte";
 
 const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "WorktreesPanel.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/WorktreesPanel.svelte"),
   "utf8"
 );
 
@@ -304,7 +304,7 @@ describe("WorktreesPanel legacy-trust extension", () => {
     // merely read by it: the repository and generation are both unchanged
     // across a grant, so an unconsidered count would return early and leave
     // every row showing the gaps the grant just closed.
-    expect(source).toContain('import { trustExtended } from "../repos/trustExtension"');
+    expect(source).toContain('import { trustExtended } from "$waylode-lib/repos/trustExtension"');
     const effect = source.slice(source.indexOf("const generation = $derived($repoStore.generation);"), source.indexOf("async function load"));
     expect(effect).toContain("void $trustExtended;");
     expect(effect).not.toContain("return;");

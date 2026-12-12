@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { compile } from "svelte/compiler";
 import { render } from "svelte/server";
-import SvgPreviewViewer from "./SvgPreviewViewer.svelte";
+import SvgPreviewViewer from "@waylode/ui/components/files/SvgPreviewViewer.svelte";
 import {
   clearRememberedSvgViewModes,
   clearSvgPreviewPreferences,
@@ -14,8 +14,8 @@ import {
 } from "../../files/svgPreview";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const source = readFileSync(join(here, "SvgPreviewViewer.svelte"), "utf8");
-const mediaSource = readFileSync(join(here, "MediaViewer.svelte"), "utf8");
+const source = readFileSync(join(here, "../../../../packages/waylode-ui/src/components/files/SvgPreviewViewer.svelte"), "utf8");
+const mediaSource = readFileSync(join(here, "../../../../packages/waylode-ui/src/components/files/MediaViewer.svelte"), "utf8");
 
 afterEach(() => {
   clearSvgViewMode();

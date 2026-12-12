@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const source = readFileSync(join(here, "LappiSettings.svelte"), "utf8");
+const source = readFileSync(join(here, "../../../packages/waylode-ui/src/components/LappiSettings.svelte"), "utf8");
 
 /** The `description` attribute of the toggle whose `label` is `label`. */
 function descriptionOf(label: string): string {

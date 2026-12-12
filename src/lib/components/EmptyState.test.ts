@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import EmptyState from "./EmptyState.svelte";
+import EmptyState from "@waylode/ui/components/EmptyState.svelte";
 import { FolderOpen, Plus } from "@lucide/svelte";
 
 describe("EmptyState", () => {

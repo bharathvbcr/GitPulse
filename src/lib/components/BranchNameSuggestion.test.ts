@@ -4,11 +4,11 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import { functionBody } from "../stores/sourceScan";
-import BranchNameSuggestion from "./BranchNameSuggestion.svelte";
+import BranchNameSuggestion from "@waylode/ui/components/BranchNameSuggestion.svelte";
 
 const dir = dirname(fileURLToPath(import.meta.url));
-const source = readFileSync(join(dir, "BranchNameSuggestion.svelte"), "utf8");
-const worktrees = readFileSync(join(dir, "WorktreesPanel.svelte"), "utf8");
+const source = readFileSync(join(dir, "../../../packages/waylode-ui/src/components/BranchNameSuggestion.svelte"), "utf8");
+const worktrees = readFileSync(join(dir, "../../../packages/waylode-ui/src/components/WorktreesPanel.svelte"), "utf8");
 
 describe("BranchNameSuggestion", () => {
   it("renders nothing until the model is ready for a repository", () => {

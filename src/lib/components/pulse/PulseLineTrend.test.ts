@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { render } from "svelte/server";
-import PulseLineTrend from "./PulseLineTrend.svelte";
+import PulseLineTrend from "@waylode/ui/components/pulse/PulseLineTrend.svelte";
 import { visibleMarkupText } from "../../dom/markupText";
 import type { PulseCommitSummary } from "../../pulse/types";
 
-const source = readFileSync(new URL("./PulseLineTrend.svelte", import.meta.url), "utf8");
+const source = readFileSync(new URL("../../../../packages/waylode-ui/src/components/pulse/PulseLineTrend.svelte", import.meta.url), "utf8");
 
 /**
  * The LOC anchor comes from a scan that can be partial or fail outright. A

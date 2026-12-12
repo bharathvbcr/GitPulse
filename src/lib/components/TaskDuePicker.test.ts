@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { compile } from "svelte/compiler";
 
-const source = readFileSync(new URL("./TaskDuePicker.svelte", import.meta.url), "utf8");
+const source = readFileSync(new URL("../../../packages/waylode-ui/src/components/TaskDuePicker.svelte", import.meta.url), "utf8");
 /** Everything the component renders, with the doc comment and logic stripped. */
 const markup = source.slice(source.indexOf("</script>") + "</script>".length);
 
@@ -17,8 +17,8 @@ describe("TaskDuePicker", () => {
     // land on the same second, and they can only do that by going through one
     // parser. `parseQuickAddDue` is that parser; `taskDue` is the only other
     // thing allowed to produce a timestamp here.
-    expect(source).toContain('from "../workbench/taskQuickAdd"');
-    expect(source).toContain('from "../workbench/taskDue"');
+    expect(source).toContain('from "$waylode-lib/workbench/taskQuickAdd"');
+    expect(source).toContain('from "$waylode-lib/workbench/taskDue"');
     expect(source).toContain("parseQuickAddDue(word, now())");
     expect(source).toContain("readDuePhrase(phrase, value, now())");
     // No second weekday table, offset regex or hour constant.

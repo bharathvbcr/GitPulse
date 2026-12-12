@@ -5,9 +5,9 @@ import { describe, expect, it } from "vitest";
 import { MAX_SUSPECT_CONE_DEPTH } from "../codeintel/client";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const list = readFileSync(join(here, "SuspectsList.svelte"), "utf8");
-const bar = readFileSync(join(here, "SuspectsQueryBar.svelte"), "utf8");
-const details = readFileSync(join(here, "CommitDetails.svelte"), "utf8");
+const list = readFileSync(join(here, "../../../packages/waylode-ui/src/components/SuspectsList.svelte"), "utf8");
+const bar = readFileSync(join(here, "../../../packages/waylode-ui/src/components/SuspectsQueryBar.svelte"), "utf8");
+const details = readFileSync(join(here, "../../../packages/waylode-ui/src/components/CommitDetails.svelte"), "utf8");
 const query = readFileSync(join(here, "..", "codeintel", "suspectsQuery.ts"), "utf8");
 const rust = readFileSync(
   join(here, "..", "..", "..", "src-tauri", "src", "codeintel", "suspects.rs"),

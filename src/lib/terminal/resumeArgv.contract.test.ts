@@ -109,7 +109,7 @@ describe("S2-07 single resume-argv owner contract", () => {
       [],
     );
 
-    const terminalSession = readFileSync(join(srcRoot, "lib/components/TerminalSession.svelte"), "utf8");
+    const terminalSession = readFileSync(join(srcRoot, "../packages/waylode-ui/src/components/TerminalSession.svelte"), "utf8");
     expect(terminalSession).toContain("resume: spawnResume");
     expect(terminalSession).toContain("reopenRowId");
   });

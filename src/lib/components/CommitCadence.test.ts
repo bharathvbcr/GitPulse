@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 
-const source = readFileSync(new URL("./CommitCadence.svelte", import.meta.url), "utf8");
+const source = readFileSync(new URL("../../../packages/waylode-ui/src/components/CommitCadence.svelte", import.meta.url), "utf8");
 
 /**
  * The bucketing itself is covered in metrics/commitCadence.test.ts. What

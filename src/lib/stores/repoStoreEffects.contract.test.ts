@@ -28,9 +28,14 @@ import { codeOnly, svelteFiles } from "./sourceScan";
  */
 
 const SRC = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
+const UI_SRC = join(SRC, "..", "packages", "waylode-ui", "src");
+const allSvelteFiles = () => [...svelteFiles(SRC), ...svelteFiles(UI_SRC)];
 
-/** A path under SRC with forward slashes, so the lists below read the same on Windows. */
-const rel = (file: string) => relative(SRC, file).replaceAll("\\", "/");
+/** A path under SRC (or packages/waylode-ui/src normalized to lib/) with forward slashes, so the lists below read the same on Windows. */
+const rel = (file: string) =>
+  file.startsWith(UI_SRC)
+    ? "lib/" + relative(UI_SRC, file).replaceAll("\\", "/")
+    : relative(SRC, file).replaceAll("\\", "/");
 
 interface EffectRead {
   line: number;
@@ -117,7 +122,7 @@ describe("file tree array identity", () => {
   });
 
   it("FileTreePanel feeds its derived chain from one identity-stable statuses read", () => {
-    const panel = readFileSync(join(SRC, "lib", "components", "files", "FileTreePanel.svelte"), "utf8");
+    const panel = readFileSync(join(UI_SRC, "components", "files", "FileTreePanel.svelte"), "utf8");
     const script = codeOnly(firstScriptBlock(panel)?.inner ?? "");
     expect(script).toMatch(/const statuses = \$derived\(\$repoStore\.statuses\)/);
     // A fresh array built straight from the whole store defeats it: a derived
@@ -207,7 +212,7 @@ describe("array operations on $repoStore", () => {
 
   it("matches the known list: no new whole-store array reads, none left uncounted", () => {
     const found: Record<string, number> = {};
-    for (const file of svelteFiles(SRC)) {
+    for (const file of allSvelteFiles()) {
       const count = reads(readFileSync(file, "utf8"));
       if (count > 0) found[rel(file)] = count;
     }
@@ -223,7 +228,7 @@ describe("array operations on $repoStore", () => {
  */
 describe("StatusBar takes no whole-store read", () => {
   it("never reads $repoStore, in script or markup", () => {
-    const bar = readFileSync(join(SRC, "lib", "components", "StatusBar.svelte"), "utf8");
+    const bar = readFileSync(join(UI_SRC, "components", "StatusBar.svelte"), "utf8");
     expect(bar).not.toMatch(/\$repoStore\b/);
   });
 });
@@ -239,12 +244,15 @@ describe("counts come from the projection", () => {
   const recount = /statuses\s*\.\s*filter\(\s*\(?\s*\w+\s*\)?\s*=>\s*\w+\.is_(?:conflicted|staged)\s*\)\s*\.\s*length/;
 
   it.each(COMPONENTS)("%s does not recount statuses itself", (file) => {
-    expect(readFileSync(join(SRC, file), "utf8")).not.toMatch(recount);
+    const full = file.startsWith("lib/components/")
+      ? join(UI_SRC, file.slice("lib/".length))
+      : join(SRC, file);
+    expect(readFileSync(full, "utf8")).not.toMatch(recount);
   });
 
   it("every count the projection takes has a consumer", () => {
     const consumers = (field: string) =>
-      svelteFiles(SRC).filter((file) => new RegExp(`\\$repoStore\\.${field}\\b|repoStore\\.${field}\\b`).test(readFileSync(file, "utf8")));
+      allSvelteFiles().filter((file) => new RegExp(`\\$repoStore\\.${field}\\b|repoStore\\.${field}\\b`).test(readFileSync(file, "utf8")));
     expect(consumers("conflictedCount").length).toBeGreaterThan(0);
     expect(consumers("stagedCount").length).toBeGreaterThan(0);
   });
@@ -280,14 +288,14 @@ describe("effects never read $repoStore", () => {
     // `repoStore.currentPath` is the canonical key. A private
     // `$derived($repoStore.currentPath)` behaves the same today and drifts
     // tomorrow — each copy grew its own guard beside it.
-    const copies = svelteFiles(SRC).filter((file) =>
+    const copies = allSvelteFiles().filter((file) =>
       /\$derived\(\s*\$repoStore\.currentPath\s*\)/.test(readFileSync(file, "utf8")),
     );
     expect(copies.map(rel)).toEqual([]);
   });
 
   it("holds for every component", () => {
-    const offenders = svelteFiles(SRC).flatMap((file) =>
+    const offenders = allSvelteFiles().flatMap((file) =>
       effectStoreReads(readFileSync(file, "utf8")).map(
         ({ line, read }) => `${rel(file)}:${line} ${read}`,
       ),

@@ -14,7 +14,20 @@
     "noUnusedParameters": true,
     "noFallthroughCasesInSwitch": true,
     "skipLibCheck": true,
-    "types": ["node", "vite/client"]
+    "types": ["node", "vite/client"],
+    "paths": {
+      "@waylode/ui": ["./packages/waylode-ui/src/index.ts"],
+      "@waylode/ui/*": ["./packages/waylode-ui/src/*"],
+      "$waylode-lib/*": ["./src/lib/*"]
+    }
   },
-  "include": ["src/**/*.d.ts", "src/**/*.ts", "src/**/*.svelte", "harness/**/*.svelte", "harness/**/*.ts"]
+  "include": [
+    "src/**/*.d.ts",
+    "src/**/*.ts",
+    "src/**/*.svelte",
+    "harness/**/*.svelte",
+    "harness/**/*.ts",
+    "packages/waylode-ui/src/**/*.ts",
+    "packages/waylode-ui/src/**/*.svelte"
+  ]
 }

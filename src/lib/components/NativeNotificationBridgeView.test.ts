@@ -4,11 +4,11 @@ import { fileURLToPath } from "node:url";
 import { compile } from "svelte/compiler";
 import { render } from "svelte/server";
 import { describe, expect, it } from "vitest";
-import NativeNotificationBridgeView from "./NativeNotificationBridgeView.svelte";
+import NativeNotificationBridgeView from "@waylode/ui/components/NativeNotificationBridgeView.svelte";
 import type { Attention, NotificationDelivery } from "../workbench/client";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const source = readFileSync(join(here, "NativeNotificationBridgeView.svelte"), "utf8");
+const source = readFileSync(join(here, "../../../packages/waylode-ui/src/components/NativeNotificationBridgeView.svelte"), "utf8");
 
 const deliveryFixture = {
   id: "n1",

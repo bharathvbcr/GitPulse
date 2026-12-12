@@ -3,13 +3,13 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
-import DockConsoleSection, { type ConsoleExecutionEntry } from "./DockConsoleSection.svelte";
+import DockConsoleSection, { type ConsoleExecutionEntry } from "@waylode/ui/components/DockConsoleSection.svelte";
 import type { CollisionRisk } from "../insights/types";
 import type { PolicyVerdict } from "../stores/harnessStore";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const source = readFileSync(join(here, "DockConsoleSection.svelte"), "utf8");
-const panelSource = readFileSync(join(here, "TerminalPanel.svelte"), "utf8");
+const source = readFileSync(join(here, "../../../packages/waylode-ui/src/components/DockConsoleSection.svelte"), "utf8");
+const panelSource = readFileSync(join(here, "../../../packages/waylode-ui/src/components/TerminalPanel.svelte"), "utf8");
 
 function makeVerdict(status: PolicyVerdict["status"], reason = ""): PolicyVerdict {
   return {

@@ -232,7 +232,7 @@ describe("ensureNonEmptyWindow", () => {
 
 describe("every fixed-row list windows through this owner", () => {
   const read = (path: string) =>
-    readFileSync(new URL(`../components/${path}`, import.meta.url), "utf8");
+    readFileSync(new URL(`../../../packages/waylode-ui/src/components/${path}`, import.meta.url), "utf8");
 
   // BranchList is deliberately NOT in these lists any more: a two-line branch
   // row is taller than the headers around it, so it windows through
@@ -264,7 +264,7 @@ describe("every fixed-row list windows through this owner", () => {
     // scrollTop and renders a windowed slice has to name one of the two
     // windowing modules. A third, hand-rolled implementation would show up
     // here as a component with the state but neither import.
-    const dir = new URL("../components/", import.meta.url);
+    const dir = new URL("../../../packages/waylode-ui/src/components/", import.meta.url);
     const windowed = readdirSync(dir)
       .filter((name) => name.endsWith(".svelte"))
       .map((name) => ({ name, source: readFileSync(new URL(name, dir), "utf8") }))

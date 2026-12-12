@@ -1,10 +1,10 @@
 <script lang="ts">
-  import CoverageViewer from "../src/lib/components/CoverageViewer.svelte";
-  import TerminalDock from "../src/lib/components/TerminalDock.svelte";
+  import CoverageViewer from "@waylode/ui/components/CoverageViewer.svelte";
+  import TerminalDock from "@waylode/ui/components/TerminalDock.svelte";
   import { repoStore } from "../src/lib/stores/repoStore";
   import { themeStore } from "../src/lib/stores/themeStore";
   let { setMode }: { setMode: (mode: string) => void } = $props();
-  const load = () => import("../src/lib/components/TerminalPanel.svelte");
+  const load = () => import("@waylode/ui/components/TerminalPanel.svelte");
   let narrow = $state(0);
 </script>
 

@@ -1,7 +1,7 @@
 <script lang="ts">
-  import SettingsModal from "../src/lib/components/SettingsModal.svelte";
+  import SettingsModal from "@waylode/ui/components/SettingsModal.svelte";
   // App mounts this once; panels that confirm through askConfirm render nothing without it.
-  import PromptModal from "../src/lib/components/PromptModal.svelte";
+  import PromptModal from "@waylode/ui/components/PromptModal.svelte";
 
   let isOpen = $state(true);
   // Exposed so the probe can drive the closed -> open transition, which is

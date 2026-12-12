@@ -22,6 +22,7 @@ import {
   rustConstant,
   schemasAt,
   serverReading,
+  sharedPackageParityRows,
   summarize,
   toolNamesRow,
   toolNamesRowAt,
@@ -606,4 +607,59 @@ process.stdin.on("data", (c) => {
       expect(row.detail).toContain("devmap-extract 91, DevCouncil writes 94");
     },
   );
+});
+
+describe("sharedPackageParityRows", () => {
+  function writeRepoFixture(root: string, gateVer: string, lockGateVer: string, uiVer: string, uiDep: string) {
+    mkdirSync(path.join(root, "crates", "waylode-remote-gate"), { recursive: true });
+    mkdirSync(path.join(root, "src-tauri"), { recursive: true });
+    mkdirSync(path.join(root, "packages", "waylode-ui"), { recursive: true });
+    writeFileSync(
+      path.join(root, "crates", "waylode-remote-gate", "Cargo.toml"),
+      `[package]\nname = "waylode-remote-gate"\nversion = "${gateVer}"\n`,
+    );
+    writeFileSync(
+      path.join(root, "src-tauri", "Cargo.lock"),
+      `[[package]]\nname = "waylode-remote-gate"\nversion = "${lockGateVer}"\n`,
+    );
+    writeFileSync(
+      path.join(root, "packages", "waylode-ui", "package.json"),
+      JSON.stringify({ name: "@waylode/ui", version: uiVer }),
+    );
+    writeFileSync(
+      path.join(root, "package.json"),
+      JSON.stringify({ name: "waylode", dependencies: { "@waylode/ui": uiDep } }),
+    );
+  }
+
+  it("reports match when both repos pin identical waylode-remote-gate and @waylode/ui versions", () => {
+    const a = mkdtempSync(path.join(tmpdir(), "waylode-pin-a-"));
+    const b = mkdtempSync(path.join(tmpdir(), "waylode-pin-b-"));
+    tempDirs.push(a, b);
+    writeRepoFixture(a, "0.2.0-beta.2", "0.2.0-beta.2", "0.2.0-beta.2", "file:./packages/waylode-ui");
+    writeRepoFixture(b, "0.2.0-beta.2", "0.2.0-beta.2", "0.2.0-beta.2", "file:./packages/waylode-ui");
+
+    const rows = sharedPackageParityRows(a, b, "GitPulse-labs");
+    expect(rows.map((r) => r.verdict)).toEqual(["match", "match"]);
+  });
+
+  it("reports stale when sibling pins diverge", () => {
+    const a = mkdtempSync(path.join(tmpdir(), "waylode-pin-a-"));
+    const b = mkdtempSync(path.join(tmpdir(), "waylode-pin-b-"));
+    tempDirs.push(a, b);
+    writeRepoFixture(a, "0.2.0-beta.2", "0.2.0-beta.2", "0.2.0-beta.2", "file:./packages/waylode-ui");
+    writeRepoFixture(b, "0.2.0-beta.1", "0.2.0-beta.1", "0.2.0-beta.1", "file:./packages/waylode-ui");
+
+    const rows = sharedPackageParityRows(a, b, "GitPulse-labs");
+    expect(rows.map((r) => r.verdict)).toEqual(["stale", "stale"]);
+  });
+
+  it("reports absent when sibling checkout is not present", () => {
+    const a = mkdtempSync(path.join(tmpdir(), "waylode-pin-a-"));
+    tempDirs.push(a);
+    writeRepoFixture(a, "0.2.0-beta.2", "0.2.0-beta.2", "0.2.0-beta.2", "file:./packages/waylode-ui");
+
+    const rows = sharedPackageParityRows(a, null, "GitPulse-labs");
+    expect(rows.map((r) => r.verdict)).toEqual(["absent", "absent"]);
+  });
 });

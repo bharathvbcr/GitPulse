@@ -4,10 +4,10 @@ import { fileURLToPath } from "node:url";
 import { compile } from "svelte/compiler";
 import { render } from "svelte/server";
 import { describe, expect, it } from "vitest";
-import FindField from "./FindField.svelte";
+import FindField from "@waylode/ui/components/FindField.svelte";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const source = readFileSync(join(here, "FindField.svelte"), "utf8");
+const source = readFileSync(join(here, "../../../packages/waylode-ui/src/components/FindField.svelte"), "utf8");
 
 describe("FindField", () => {
   it("compiles with zero accessibility warnings and opens inline without a wrapper element", () => {

@@ -1,6 +1,6 @@
 <script lang="ts">
-  import PullRequestDetail from "../src/lib/components/github/PullRequestDetail.svelte";
-  import PullRequestCreate from "../src/lib/components/github/PullRequestCreate.svelte";
+  import PullRequestDetail from "@waylode/ui/components/github/PullRequestDetail.svelte";
+  import PullRequestCreate from "@waylode/ui/components/github/PullRequestCreate.svelte";
 
   let {
     onChanged,

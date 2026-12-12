@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
-import AwakeSettings from "../components/AwakeSettings.svelte";
+import AwakeSettings from "@waylode/ui/components/AwakeSettings.svelte";
 import { resetHostPlatformForTests } from "../stores/platformStore";
 import {
   VENTILATION_SAFETY_NOTICE,
@@ -31,7 +31,7 @@ import { defaultAwakeConfig } from "./types";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const clientSource = readFileSync(join(here, "client.ts"), "utf8");
-const settingsSource = readFileSync(join(here, "../components/AwakeSettings.svelte"), "utf8");
+const settingsSource = readFileSync(join(here, "../../../packages/waylode-ui/src/components/AwakeSettings.svelte"), "utf8");
 
 const AWAKE_COMMANDS = [
   "cmd_awake_status",

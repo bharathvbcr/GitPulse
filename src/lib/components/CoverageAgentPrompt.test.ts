@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
-const source = readFileSync(new URL("./CoverageAgentPrompt.svelte", import.meta.url), "utf8");
+const source = readFileSync(new URL("../../../packages/waylode-ui/src/components/CoverageAgentPrompt.svelte", import.meta.url), "utf8");
 
 describe("CoverageAgentPrompt", () => {
   it("finds the repository's agent session under the shared path identity, not an exact string", () => {

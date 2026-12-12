@@ -8,7 +8,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
 import { readable } from "svelte/store";
-import StatusBar from "./StatusBar.svelte";
+import StatusBar from "@waylode/ui/components/StatusBar.svelte";
 import { interfaceStore } from "../stores/interfaceStore";
 
 const poll = vi.hoisted(() => ({ since: null as number | null }));

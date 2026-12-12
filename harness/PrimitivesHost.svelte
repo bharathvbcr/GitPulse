@@ -1,8 +1,8 @@
 <script lang="ts">
-  import Toggle from "../src/lib/components/Toggle.svelte";
-  import Checkbox from "../src/lib/components/Checkbox.svelte";
-  import Slider from "../src/lib/components/Slider.svelte";
-  import Dialog from "../src/lib/components/Dialog.svelte";
+  import Toggle from "@waylode/ui/components/Toggle.svelte";
+  import Checkbox from "@waylode/ui/components/Checkbox.svelte";
+  import Slider from "@waylode/ui/components/Slider.svelte";
+  import Dialog from "@waylode/ui/components/Dialog.svelte";
 
   /**
    * The shared primitives with nothing around them, so each check drives one

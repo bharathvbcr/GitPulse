@@ -23,7 +23,7 @@ interface XtermLike {
 const lines = (from: number, count: number) => Array.from({ length: count }, (_, i) => `line ${from + i}\r\n`).join("");
 const write = (term: XtermLike, data: string) => new Promise<void>((resolve) => term.write(data, resolve));
 const here = dirname(fileURLToPath(import.meta.url));
-const session = readFileSync(join(here, "..", "components", "TerminalSession.svelte"), "utf8");
+const session = readFileSync(join(here, "../../../packages/waylode-ui/src/components/TerminalSession.svelte"), "utf8");
 
 describe("isScrolledBack", () => {
   it("is true only while the view is above the newest output", () => {

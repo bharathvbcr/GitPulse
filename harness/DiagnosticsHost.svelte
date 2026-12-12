@@ -1,8 +1,8 @@
 <script lang="ts">
-  import BlameViewer from "../src/lib/components/BlameViewer.svelte";
-  import RepoMapPanel from "../src/lib/components/RepoMapPanel.svelte";
-  import MarkDevViewer from "../src/lib/components/files/MarkDevViewer.svelte";
-  import DiagnosticsModal from "../src/lib/components/DiagnosticsModal.svelte";
+  import BlameViewer from "@waylode/ui/components/BlameViewer.svelte";
+  import RepoMapPanel from "@waylode/ui/components/RepoMapPanel.svelte";
+  import MarkDevViewer from "@waylode/ui/components/files/MarkDevViewer.svelte";
+  import DiagnosticsModal from "@waylode/ui/components/DiagnosticsModal.svelte";
   import { keyedList } from "../src/lib/ui/eachKeys";
   import { createPaneCrashReporter } from "../src/lib/diagnostics/paneCrash";
 

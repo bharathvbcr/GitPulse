@@ -360,7 +360,7 @@ describe("rafWriteQueue leading-edge write", () => {
 describe("the pane's write queue", () => {
   it("opts into the leading-edge write", () => {
     const source = readFileSync(
-      join(dirname(fileURLToPath(import.meta.url)), "../components/TerminalSession.svelte"),
+      join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/TerminalSession.svelte"),
       "utf8",
     );
     expect(LEADING_WRITE_MAX_BYTES).toBeLessThanOrEqual(8192);
@@ -477,7 +477,7 @@ describe("rafWriteQueue slow lane (pane not on screen)", () => {
 
 describe("the pane's slow lane wiring", () => {
   const source = readFileSync(
-    join(dirname(fileURLToPath(import.meta.url)), "../components/TerminalSession.svelte"),
+    join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/TerminalSession.svelte"),
     "utf8",
   );
   it("is slow while off screen and flushes when it comes on screen", () => {

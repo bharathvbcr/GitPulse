@@ -7,7 +7,7 @@
    * column so a harness can drive both behaviors against a real viewer.
    */
   import type { Component } from "svelte";
-  import PageSearch from "../src/lib/components/PageSearch.svelte";
+  import PageSearch from "@waylode/ui/components/PageSearch.svelte";
   import { providePageSearchScope, type PageScope } from "../src/lib/search/pageSearch.svelte";
 
   let { scope, viewer, viewerProps = {} }: { scope: PageScope; viewer: Component<Record<string, unknown>>; viewerProps?: Record<string, unknown> } = $props();

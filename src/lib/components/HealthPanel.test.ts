@@ -3,11 +3,11 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import HealthPanel, { dependabotFreshness } from "./HealthPanel.svelte";
+import HealthPanel, { dependabotFreshness } from "@waylode/ui/components/HealthPanel.svelte";
 import { HEALTH_SECTIONS } from "../health/sections";
 
 const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "HealthPanel.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "../../../packages/waylode-ui/src/components/HealthPanel.svelte"),
   "utf8",
 );
 

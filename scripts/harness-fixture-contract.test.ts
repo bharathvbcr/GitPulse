@@ -207,7 +207,7 @@ describe("harness fixtures speak the CodeintelResponse wire shape", () => {
  * attributes, so each one it names must exist on the panel.
  */
 describe("the stress harness can arm what it claims to stress", () => {
-  const terminalPanel = src("../src/lib/components/TerminalPanel.svelte");
+  const terminalPanel = src("../packages/waylode-ui/src/components/TerminalPanel.svelte");
 
   it("installs IPC through the shared mock layer, not a hand-rolled one", () => {
     expect(fixtures).toMatch(/mockIPC\([\s\S]*shouldMockEvents: true/);

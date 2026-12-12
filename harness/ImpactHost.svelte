@@ -12,8 +12,8 @@
    * same chips, same order, same `ml-auto` split — so the rung control is
    * measured in the row it actually has to survive.
    */
-  import BlastRadiusPanel from "../src/lib/components/BlastRadiusPanel.svelte";
-  import RungFilterControl from "../src/lib/components/RungFilterControl.svelte";
+  import BlastRadiusPanel from "@waylode/ui/components/BlastRadiusPanel.svelte";
+  import RungFilterControl from "@waylode/ui/components/RungFilterControl.svelte";
   import { hedgedCount } from "../src/lib/codeintel/blastGlance";
   import { fileGlance, markerForHonesty } from "../src/lib/codeintel/previewSummary";
   import type { PreviewFileHonesty } from "../src/lib/codeintel/previewSummary";

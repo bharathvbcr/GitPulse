@@ -104,7 +104,7 @@ const {graphStore}=await import("../src/lib/stores/graphStore.ts");
 const {sidebarNavStore,layoutStore}=await import("../src/lib/sidebar/layoutStore.ts");
 const {SIDEBAR_MIN_WIDTH}=await import("../src/lib/sidebar/metrics.ts");
 const {terminalDockExpanded}=await import("../src/lib/terminal/dockExpansion.ts");
-const Sidebar=(await import("../src/lib/components/Sidebar.svelte")).default;
+const Sidebar=(await import("@waylode/ui/components/Sidebar.svelte")).default;
 const {results,check,stopped}=createChecks();
 const preview=document.getElementById("preview");
 const wait=(ms=60)=>new Promise(r=>setTimeout(r,ms));

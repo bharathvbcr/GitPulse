@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { render } from "svelte/server";
-import PulseDora from "./PulseDora.svelte";
+import PulseDora from "@waylode/ui/components/pulse/PulseDora.svelte";
 import type { DoraReport } from "../../pulse/types";
 
-const source = readFileSync(new URL("./PulseDora.svelte", import.meta.url), "utf8");
+const source = readFileSync(new URL("../../../../packages/waylode-ui/src/components/pulse/PulseDora.svelte", import.meta.url), "utf8");
 
 /**
  * A report whose every other number is non-zero, so "0%" and "—" in the body
@@ -72,7 +72,7 @@ describe("PulseDora component", () => {
 });
 
 describe("PulseDora failure state", () => {
-  const source = readFileSync(new URL("./PulseDora.svelte", import.meta.url), "utf8");
+  const source = readFileSync(new URL("../../../../packages/waylode-ui/src/components/pulse/PulseDora.svelte", import.meta.url), "utf8");
 
   it("renders a failed delivery scan distinctly from zero deploys", () => {
     expect(source).toMatch(/error\?: string \| null/);

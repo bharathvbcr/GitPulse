@@ -3,15 +3,16 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import GithubAlertsSection from "./GithubAlertsSection.svelte";
-import HealthSection from "./HealthSection.svelte";
-import HealthTable from "./HealthTable.svelte";
+import GithubAlertsSection from "@waylode/ui/components/health/GithubAlertsSection.svelte";
+import HealthSection from "@waylode/ui/components/health/HealthSection.svelte";
+import HealthTable from "@waylode/ui/components/health/HealthTable.svelte";
 import * as sections from "../../health/sections";
 import { HEALTH_SECTIONS } from "../../health/sections";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const source = (file: string) => readFileSync(join(here, file), "utf8");
-const componentFiles = readdirSync(here).filter((name) => name.endsWith(".svelte"));
+const uiHealthDir = join(here, "../../../../packages/waylode-ui/src/components/health");
+const source = (file: string) => readFileSync(join(uiHealthDir, file), "utf8");
+const componentFiles = readdirSync(uiHealthDir).filter((name) => name.endsWith(".svelte"));
 
 /**
  * The branch-order contract for GitHub alerts, which used to be asserted
@@ -209,7 +210,7 @@ describe("HealthTable", () => {
   it("pins the short columns so a name keeps the spare width", () => {
     // Equal shares made the severity badge as wide as the advisory, and let
     // "devDependencies" break mid-word while Current sat in the same width.
-    const panel = readFileSync(join(here, "../HealthPanel.svelte"), "utf8");
+    const panel = readFileSync(join(here, "../../../../packages/waylode-ui/src/components/HealthPanel.svelte"), "utf8");
     const block = (name: string) => panel.slice(panel.indexOf(`const ${name}`), panel.indexOf("];", panel.indexOf(`const ${name}`)));
     for (const name of ["DEPENDABOT_COLUMNS", "VULNERABILITY_COLUMNS"]) {
       const cols = block(name);
@@ -262,7 +263,7 @@ describe("Health components fill the pane and share one link affordance", () => 
   });
 
   it("keeps the catalog and the components agreed on section ids", () => {
-    const panel = readFileSync(join(here, "..", "HealthPanel.svelte"), "utf8");
+    const panel = readFileSync(join(here, "../../../../packages/waylode-ui/src/components/HealthPanel.svelte"), "utf8");
     const used = new Set(
       [...panel.matchAll(/\bid="([a-z-]+)"\s*$/gm)].map((m) => m[1]),
     );
@@ -277,7 +278,7 @@ describe("Health components fill the pane and share one link affordance", () => 
 });
 
 describe("HealthPanel — verdict first, identifiers truncated", () => {
-  const panel = readFileSync(join(here, "..", "HealthPanel.svelte"), "utf8");
+  const panel = readFileSync(join(here, "../../../../packages/waylode-ui/src/components/HealthPanel.svelte"), "utf8");
 
   it("puts the verdict ahead of the GitHub freshness line once a report is loaded", () => {
     // The freshness disclosure used to open the scroll in every state. With a

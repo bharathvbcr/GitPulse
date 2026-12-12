@@ -3,13 +3,13 @@ import { readFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { render } from "svelte/server";
-import BlastRadiusPanel from "./BlastRadiusPanel.svelte";
+import BlastRadiusPanel from "@waylode/ui/components/BlastRadiusPanel.svelte";
 import type { ComposedBlastRadius } from "../codeintel/blastCompose";
 import { QUERY_CANCELLED_REASON } from "../codeintel/blastCompose";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const blastSource = readFileSync(join(here, "BlastRadiusPanel.svelte"), "utf8");
-const rung = readFileSync(join(here, "RungFilterControl.svelte"), "utf8");
+const blastSource = readFileSync(join(here, "../../../packages/waylode-ui/src/components/BlastRadiusPanel.svelte"), "utf8");
+const rung = readFileSync(join(here, "../../../packages/waylode-ui/src/components/RungFilterControl.svelte"), "utf8");
 
 /** Verbatim kernel prose — the thing this panel exists to stop dumping on screen. */
 const KERNEL_ESSAY =

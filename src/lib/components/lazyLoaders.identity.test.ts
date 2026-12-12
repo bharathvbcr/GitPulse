@@ -18,18 +18,18 @@ import {
 // mounts whatever default export it gets, so a loader pointed at the wrong file
 // would draw the wrong surface without any error.
 const CASES = [
-  ["ProductTour", loadProductTour, () => import("./onboarding/ProductTour.svelte")],
-  ["MergeBranchDialog", loadMergeBranchDialog, () => import("./MergeBranchDialog.svelte")],
-  ["NativeNotificationBridgeView", loadNativeNotificationBridge, () => import("./NativeNotificationBridgeView.svelte")],
-  ["InterruptedAgentsNotice", loadInterruptedAgentsNotice, () => import("./InterruptedAgentsNotice.svelte")],
-  ["ViewGuideArt", loadViewGuideArt, () => import("./ViewGuideArt.svelte")],
-  ["HostLoadSegment", loadHostLoadSegment, () => import("./HostLoadSegment.svelte")],
-  ["RepoLogoBrowser", loadRepoLogoBrowser, () => import("./RepoLogoBrowser.svelte")],
-  ["RepoLogoChoices", loadRepoLogoChoices, () => import("./RepoLogoChoices.svelte")],
-  ["BlastRadiusPanel", loadBlastRadiusPanel, () => import("./BlastRadiusPanel.svelte")],
-  ["LanguageSegment", loadLanguageSegment, () => import("./LanguageSegment.svelte")],
-  ["SlotHost", loadSlotHost, () => import("./mods/SlotHost.svelte")],
-  ["WorkspacePresetPicker", loadWorkspacePresetPicker, () => import("./onboarding/WorkspacePresetPicker.svelte")],
+  ["ProductTour", loadProductTour, () => import("@waylode/ui/components/onboarding/ProductTour.svelte")],
+  ["MergeBranchDialog", loadMergeBranchDialog, () => import("@waylode/ui/components/MergeBranchDialog.svelte")],
+  ["NativeNotificationBridgeView", loadNativeNotificationBridge, () => import("@waylode/ui/components/NativeNotificationBridgeView.svelte")],
+  ["InterruptedAgentsNotice", loadInterruptedAgentsNotice, () => import("@waylode/ui/components/InterruptedAgentsNotice.svelte")],
+  ["ViewGuideArt", loadViewGuideArt, () => import("@waylode/ui/components/ViewGuideArt.svelte")],
+  ["HostLoadSegment", loadHostLoadSegment, () => import("@waylode/ui/components/HostLoadSegment.svelte")],
+  ["RepoLogoBrowser", loadRepoLogoBrowser, () => import("@waylode/ui/components/RepoLogoBrowser.svelte")],
+  ["RepoLogoChoices", loadRepoLogoChoices, () => import("@waylode/ui/components/RepoLogoChoices.svelte")],
+  ["BlastRadiusPanel", loadBlastRadiusPanel, () => import("@waylode/ui/components/BlastRadiusPanel.svelte")],
+  ["LanguageSegment", loadLanguageSegment, () => import("@waylode/ui/components/LanguageSegment.svelte")],
+  ["SlotHost", loadSlotHost, () => import("@waylode/ui/components/mods/SlotHost.svelte")],
+  ["WorkspacePresetPicker", loadWorkspacePresetPicker, () => import("@waylode/ui/components/onboarding/WorkspacePresetPicker.svelte")],
 ] as const;
 
 describe("deferred component loaders", () => {

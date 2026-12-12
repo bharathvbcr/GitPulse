@@ -1,7 +1,7 @@
 <script lang="ts">
-  import TerminalDock from "../src/lib/components/TerminalDock.svelte";
+  import TerminalDock from "@waylode/ui/components/TerminalDock.svelte";
   import { repoStore } from "../src/lib/stores/repoStore";
-  const load = () => import("../src/lib/components/TerminalPanel.svelte");
+  const load = () => import("@waylode/ui/components/TerminalPanel.svelte");
 </script>
 
 <!-- As in App.svelte: the dock lives in the repository view, which exists

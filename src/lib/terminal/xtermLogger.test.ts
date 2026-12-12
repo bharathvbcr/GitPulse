@@ -167,7 +167,7 @@ describe("real @xterm/xterm LogService integration", () => {
 
   it("wires xtermLogger and attachWebglAddon into TerminalSession.svelte", () => {
     const here = dirname(fileURLToPath(import.meta.url));
-    const source = readFileSync(join(here, "..", "components", "TerminalSession.svelte"), "utf8");
+    const source = readFileSync(join(here, "../../../packages/waylode-ui/src/components/TerminalSession.svelte"), "utf8");
     expect(source).toContain("logger: xtermLogger");
     expect(source).toContain("attachWebglAddon(t, () => new WebglAddon())");
   });

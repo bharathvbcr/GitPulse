@@ -1,9 +1,9 @@
 import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import MaviApproval from "./MaviApproval.svelte";
-import MaviChanges from "./MaviChanges.svelte";
-import MaviRail from "./MaviRail.svelte";
+import MaviApproval from "@waylode/ui/components/mavi/MaviApproval.svelte";
+import MaviChanges from "@waylode/ui/components/mavi/MaviChanges.svelte";
+import MaviRail from "@waylode/ui/components/mavi/MaviRail.svelte";
 import type { ThreadState, ToolItem } from "../../mavi/types";
 import { fallbackHostPlatform, type HostOS } from "../../platform";
 import { resetHostPlatformForTests } from "../../stores/platformStore";
@@ -54,7 +54,7 @@ describe("MaviApproval keyboard triage", () => {
   });
 
   it("guards keyboard answers behind Cmd/Ctrl chords in source", () => {
-    const source = readFileSync(new URL("./MaviApproval.svelte", import.meta.url), "utf8");
+    const source = readFileSync(new URL("../../../../packages/waylode-ui/src/components/mavi/MaviApproval.svelte", import.meta.url), "utf8");
     expect(source).toContain("const mod = event.metaKey || event.ctrlKey;");
     expect(source).toContain("if (!mod || event.altKey || event.shiftKey) return;");
     expect(source).toContain('void answer(denying ? "deny" : "allow");');
@@ -72,7 +72,7 @@ describe("MaviRail keyboard navigation", () => {
     });
     expect(body).toContain('aria-label="Mavi threads"');
 
-    const source = readFileSync(new URL("./MaviRail.svelte", import.meta.url), "utf8");
+    const source = readFileSync(new URL("../../../../packages/waylode-ui/src/components/mavi/MaviRail.svelte", import.meta.url), "utf8");
     expect(source).toContain("stepRailThreadKey");
     expect(source).toContain('lower === "j"');
     expect(source).toContain('lower === "k"');
@@ -147,7 +147,7 @@ describe("MaviChanges cross-worktree actions", () => {
     expect(body).toContain("Open in Diff");
     expect(body).toContain("Open in editor");
 
-    const source = readFileSync(new URL("./MaviChanges.svelte", import.meta.url), "utf8");
+    const source = readFileSync(new URL("../../../../packages/waylode-ui/src/components/mavi/MaviChanges.svelte", import.meta.url), "utf8");
     expect(source).toContain("let canOpen = $derived(Boolean(root));");
     expect(source).not.toContain("root === $currentRepoPath");
     expect(source).toContain("openInPreferredEditor(root, change.path, { line })");
