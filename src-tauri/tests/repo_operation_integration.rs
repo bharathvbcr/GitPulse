@@ -25,7 +25,7 @@ fn act(repo_path: &str, action: OperationAction) -> Result<String, CommandError>
         );
         Ok(())
     })
-    .map(|((), output)| output)
+    .map(|(_verdicts, output)| output)
 }
 use std::fs;
 use std::path::Path;
@@ -705,7 +705,7 @@ fn the_gate_is_shown_the_argv_that_runs() {
         Ok(argv.iter().map(|a| a.to_string()).collect::<Vec<_>>())
     })
     .unwrap();
-    assert_eq!(seen, vec!["git", "cherry-pick", "--abort"]);
+    assert_eq!(seen, vec![vec!["git", "cherry-pick", "--abort"]]);
     assert_eq!(repo_op::detect(repo.path()).unwrap(), None);
 }
 
