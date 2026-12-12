@@ -31,6 +31,9 @@ object WaylodeRustBridge {
 
     private val pendingHandshakes = ConcurrentHashMap<String, Long>()
     private val tunnelHandles = ConcurrentHashMap<String, Long>()
+    private val tunnelLifecycleLock = Any()
+    private val completingHandshakes = HashSet<String>()
+    private val closedWhileCompleting = HashSet<String>()
 
     init {
         try {
@@ -186,14 +189,35 @@ object WaylodeRustBridge {
     }
 
     fun tunnelHandshakeComplete(sessionId: String, msg2: ByteArray): String {
-        val handshakeHandle = pendingHandshakes.remove(sessionId)
-            ?: throw IllegalStateException("Noise IK pending handshake not found: $sessionId")
+        val handshakeHandle = synchronized(tunnelLifecycleLock) {
+            val handle = pendingHandshakes.remove(sessionId)
+                ?: throw IllegalStateException("Noise IK pending handshake not found: $sessionId")
+            completingHandshakes.add(sessionId)
+            handle
+        }
         var consumed = false
         return try {
             val (sessionHandle, handshakeHash) = nativeTunnelHandshakeComplete(handshakeHandle, msg2)
             consumed = true
-            tunnelHandles[sessionId] = sessionHandle
+            val closedConcurrently = synchronized(tunnelLifecycleLock) {
+                completingHandshakes.remove(sessionId)
+                val wasClosed = closedWhileCompleting.remove(sessionId)
+                if (!wasClosed) {
+                    tunnelHandles[sessionId] = sessionHandle
+                }
+                wasClosed
+            }
+            if (closedConcurrently) {
+                runCatching { nativeTunnelFree(sessionHandle) }
+                throw IllegalStateException("Noise IK tunnel session closed during handshake: $sessionId")
+            }
             Base64.encodeToString(handshakeHash, Base64.NO_WRAP)
+        } catch (err: Throwable) {
+            synchronized(tunnelLifecycleLock) {
+                completingHandshakes.remove(sessionId)
+                closedWhileCompleting.remove(sessionId)
+            }
+            throw err
         } finally {
             if (!consumed) {
                 runCatching { nativeTunnelHandshakeFree(handshakeHandle) }
@@ -220,9 +244,16 @@ object WaylodeRustBridge {
     }
 
     fun tunnelClose(sessionId: String) {
-        pendingHandshakes.remove(sessionId)?.let { nativeTunnelHandshakeFree(it) }
-        val handle = tunnelHandles.remove(sessionId) ?: return
-        nativeTunnelFree(handle)
+        val (pendingHandle, activeHandle) = synchronized(tunnelLifecycleLock) {
+            val pending = pendingHandshakes.remove(sessionId)
+            val active = tunnelHandles.remove(sessionId)
+            if (completingHandshakes.contains(sessionId)) {
+                closedWhileCompleting.add(sessionId)
+            }
+            pending to active
+        }
+        pendingHandle?.let { nativeTunnelHandshakeFree(it) }
+        activeHandle?.let { nativeTunnelFree(it) }
     }
 
     fun ensureWrappedIdentitySecret(context: Context, keyName: String): ByteArray {

@@ -2,7 +2,6 @@ package com.gitpulse.crypto
 
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -18,7 +17,10 @@ class WaylodeRustBridgeJniTest {
     fun canonicalHashAndRenderMatchDeterministically() {
         val h1 = WaylodeRustBridge.nativeHashCanonical("Bash", """{"b":2,"a":1}""", "/repo")
         val h2 = WaylodeRustBridge.nativeHashCanonical("Bash", """{"a":1,"b":2}""", "/repo")
-        assertEquals(64, h1.length)
+        assertEquals(
+            "053c3e56b16631930d9b0af328cbacbff92c3b04090e4acc092691a16efdb957",
+            h1,
+        )
         assertEquals(h1, h2)
 
         val rendered = WaylodeRustBridge.nativeRenderCanonicalToolInput("Bash", """{"b":2,"a":1}""", "/repo")
@@ -28,7 +30,10 @@ class WaylodeRustBridgeJniTest {
     @Test
     fun steeringAndApprovalSigningBytesValidateInputs() {
         val steerHash = WaylodeRustBridge.nativeHashSteeringText("run cargo test")
-        assertEquals(64, steerHash.length)
+        assertEquals(
+            "ff48aab21fbaa06b555873e714080e573e4a1d9638382fbe8e334d6cc541f8fb",
+            steerHash,
+        )
 
         val steerBytes = WaylodeRustBridge.nativeBuildSteeringSigningBytes(
             hostId = "dev_host_01",
@@ -129,6 +134,11 @@ class WaylodeRustBridgeJniTest {
             assertTrue(err.message.orEmpty().contains("ProtocolError::InvalidInput"))
         }
 
-        assertNotEquals(0L, 1L)
+        try {
+            WaylodeRustBridge.nativeTunnelDecrypt(999_999L, ByteArray(8 + 65_536))
+            fail("Expected IllegalArgumentException for oversized tunnel ciphertext")
+        } catch (err: IllegalArgumentException) {
+            assertTrue(err.message.orEmpty().contains("ProtocolError::TooLarge"))
+        }
     }
 }

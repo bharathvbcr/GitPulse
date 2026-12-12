@@ -19,13 +19,19 @@ export interface ValidateMobileAppConfigOptions {
 
 export function isReleaseMobileBuild(env: NodeJS.ProcessEnv = process.env): boolean {
   const easProfile = env.EAS_BUILD_PROFILE?.toLowerCase();
+  if (easProfile === "development") {
+    return false;
+  }
   if (easProfile === "production" || easProfile === "preview") {
     return true;
   }
-  if (env.EAS_BUILD === "true" && easProfile !== "development") {
+  if (env.EAS_BUILD === "true") {
     return true;
   }
   const appVariant = env.APP_VARIANT?.toLowerCase();
+  if (appVariant === "development") {
+    return false;
+  }
   if (appVariant === "production" || appVariant === "release") {
     return true;
   }
@@ -33,6 +39,22 @@ export function isReleaseMobileBuild(env: NodeJS.ProcessEnv = process.env): bool
     return true;
   }
   return env.NODE_ENV === "production";
+}
+
+function isValidReleaseUpdatesUrl(rawUrl: string): boolean {
+  if (
+    rawUrl.length === 0 ||
+    rawUrl === WAYLODE_PLACEHOLDER_UPDATES_URL ||
+    rawUrl.toLowerCase().includes(PLACEHOLDER_UUID)
+  ) {
+    return false;
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === "https:" && parsed.hostname.length > 0;
+  } catch {
+    return false;
+  }
 }
 
 export interface WaylodeUpdatesConfig {
@@ -204,12 +226,7 @@ export function validateMobileAppConfig(
 
   if (options.release === true) {
     const trimmedUrl = updates.url?.trim() ?? "";
-    if (
-      trimmedUrl.length === 0 ||
-      trimmedUrl === WAYLODE_PLACEHOLDER_UPDATES_URL ||
-      trimmedUrl.includes(PLACEHOLDER_UUID) ||
-      !trimmedUrl.startsWith("https://")
-    ) {
+    if (!isValidReleaseUpdatesUrl(trimmedUrl)) {
       throw new Error(
         `SECURITY VIOLATION (Opus M3): Release builds require a real HTTPS updates.url (got '${trimmedUrl || "<empty>"}'; placeholder ${WAYLODE_PLACEHOLDER_UPDATES_URL} is forbidden). Set WAYLODE_UPDATES_URL.`,
       );

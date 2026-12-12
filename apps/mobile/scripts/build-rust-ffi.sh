@@ -173,19 +173,25 @@ prepare_ios_headers() {
   local uniffi_config="${CRATE_DIR}/uniffi.toml"
   echo "Generating Swift UniFFI bindings from ${sample_lib}..."
   if command -v uniffi-bindgen >/dev/null 2>&1; then
-    uniffi-bindgen generate \
-      --library "${sample_lib}" \
-      --language swift \
-      --config "${uniffi_config}" \
-      --out-dir "${IOS_BINDGEN_STAGE}"
+    (
+      cd "${CRATE_DIR}"
+      uniffi-bindgen generate \
+        --library "${sample_lib}" \
+        --language swift \
+        --config "${uniffi_config}" \
+        --out-dir "${IOS_BINDGEN_STAGE}"
+    )
   else
-    cargo run --manifest-path "${CRATE_MANIFEST}" --locked \
-      --features uniffi-cli \
-      --bin uniffi-bindgen -- generate \
-      --library "${sample_lib}" \
-      --language swift \
-      --config "${uniffi_config}" \
-      --out-dir "${IOS_BINDGEN_STAGE}"
+    (
+      cd "${CRATE_DIR}"
+      cargo run --manifest-path "${CRATE_MANIFEST}" --locked \
+        --features uniffi-cli \
+        --bin uniffi-bindgen -- generate \
+        --library "${sample_lib}" \
+        --language swift \
+        --config "${uniffi_config}" \
+        --out-dir "${IOS_BINDGEN_STAGE}"
+    )
   fi
 
   local swift_src="${IOS_BINDGEN_STAGE}/WaylodeProtocol.swift"

@@ -190,6 +190,13 @@ export function withWaylodePushExtensions<T extends ExpoConfig>(
               fs.writeFileSync(path.join(targetDir, filename), content, "utf8");
             }
           }
+          const generatedSwift = path.resolve(
+            modConfig.modRequest.projectRoot,
+            "modules/waylode-crypto/ios/Generated/WaylodeProtocol.swift",
+          );
+          if (fs.existsSync(generatedSwift)) {
+            fs.copyFileSync(generatedSwift, path.join(targetDir, "WaylodeProtocol.swift"));
+          }
           return modConfig;
         },
       ]);

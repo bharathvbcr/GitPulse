@@ -15,6 +15,8 @@
 //!   JSON (`revocations_json: &str`); missing or stale lists fail closed rather than
 //!   silently bypassing revocation checks.
 
+use zeroize::Zeroizing;
+
 use crate::canonical::{
     approval_signing_bytes, canonical_tool_input_bytes, input_sha256_hex,
     parse_canonical_json_value, steering_signing_bytes, steering_text_sha256_hex,
@@ -190,7 +192,7 @@ pub fn seal_preview(
     recipient_x25519_pub: &[u8],
     plaintext: &[u8],
 ) -> Result<Vec<u8>> {
-    let seed = slice_to_array32(sender_ed25519_seed, "sender_ed25519_seed")?;
+    let seed = slice_to_secret_array32(sender_ed25519_seed, "sender_ed25519_seed")?;
     let pubkey = slice_to_array32(recipient_x25519_pub, "recipient_x25519_pub")?;
     crypto::seal_preview(sender_device_id, &seed, &pubkey, plaintext)
 }
@@ -202,7 +204,7 @@ pub fn open_preview(
     sender_ed25519_pub: &[u8],
     expected_sender_device_id: &str,
 ) -> Result<Vec<u8>> {
-    let secret = slice_to_array32(recipient_x25519_secret, "recipient_x25519_secret")?;
+    let secret = slice_to_secret_array32(recipient_x25519_secret, "recipient_x25519_secret")?;
     let sender_pub = slice_to_array32(sender_ed25519_pub, "sender_ed25519_pub")?;
     let opened = crypto::open_preview(
         sealed_bytes,
@@ -222,7 +224,7 @@ pub fn sign_relay_request(
     timestamp_ms: i64,
     body: &[u8],
 ) -> Result<RelayAuthHeaders> {
-    let seed = slice_to_array32(ed25519_seed, "ed25519_seed")?;
+    let seed = slice_to_secret_array32(ed25519_seed, "ed25519_seed")?;
     crypto::sign_relay_request(device_id, &seed, method, request_uri, timestamp_ms, body)
 }
 
@@ -240,7 +242,7 @@ pub fn tunnel_initiator_new(
     stream_id: &str,
     host_epoch: u64,
 ) -> Result<NoiseHandshake> {
-    let secret = slice_to_array32(local_x25519_secret, "local_x25519_secret")?;
+    let secret = slice_to_secret_array32(local_x25519_secret, "local_x25519_secret")?;
     let identity_pub = slice_to_array32(identity_pub_ed25519, "identity_pub_ed25519")?;
     let cert: DeviceCertificate = serde_json::from_str(remote_cert_json)
         .map_err(|e| ProtocolError::Json(format!("remote_cert_json: {e}")))?;
@@ -283,7 +285,7 @@ pub fn tunnel_responder_new(
     stream_id: &str,
     host_epoch: u64,
 ) -> Result<NoiseHandshake> {
-    let secret = slice_to_array32(local_x25519_secret, "local_x25519_secret")?;
+    let secret = slice_to_secret_array32(local_x25519_secret, "local_x25519_secret")?;
     let identity_pub = slice_to_array32(identity_pub_ed25519, "identity_pub_ed25519")?;
     let cert: DeviceCertificate = serde_json::from_str(expected_initiator_cert_json)
         .map_err(|e| ProtocolError::Json(format!("expected_initiator_cert_json: {e}")))?;
@@ -330,6 +332,19 @@ fn slice_to_array32(slice: &[u8], field: &str) -> Result<[u8; 32]> {
     slice
         .try_into()
         .map_err(|_| ProtocolError::InvalidInput(format!("{field} must be exactly 32 bytes")))
+}
+
+/// Copies a 32-byte secret key directly into a [`Zeroizing`] buffer so no unzeroized
+/// stack copy of key material remains in memory after the call returns.
+fn slice_to_secret_array32(slice: &[u8], field: &str) -> Result<Zeroizing<[u8; 32]>> {
+    if slice.len() != 32 {
+        return Err(ProtocolError::InvalidInput(format!(
+            "{field} must be exactly 32 bytes"
+        )));
+    }
+    let mut out = Zeroizing::new([0u8; 32]);
+    out.copy_from_slice(slice);
+    Ok(out)
 }
 
 /// UniFFI-exported iOS/Swift FFI bindings for `waylode-protocol`.

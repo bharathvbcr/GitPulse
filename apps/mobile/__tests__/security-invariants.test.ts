@@ -4,7 +4,9 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   buildMobileAppConfig,
+  isReleaseMobileBuild,
   WAYLODE_IOS_APP_GROUP,
+  WAYLODE_PLACEHOLDER_UPDATES_URL,
   validateMobileAppConfig,
 } from "../app.config";
 import {
@@ -564,8 +566,15 @@ describe("Opus M3 & M5: app.config.ts mandates New Architecture & code-signed ex
     ).toThrow(/New Architecture/i);
   });
 
-  it("validateMobileAppConfig fails closed on release builds when OTA certificate is missing or updates.url is placeholder", () => {
+  it("validateMobileAppConfig fails closed on release builds when OTA certificate is missing or updates.url is placeholder or invalid", () => {
     const base = buildMobileAppConfig({});
+    const placeholderConfig = {
+      ...base,
+      updates: {
+        ...base.updates,
+        url: WAYLODE_PLACEHOLDER_UPDATES_URL,
+      },
+    };
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "waylode-ota-cert-test-"));
     try {
       const certPath = path.join(tmpDir, "certificates", "code-signing-certificate.pem");
@@ -574,8 +583,23 @@ describe("Opus M3 & M5: app.config.ts mandates New Architecture & code-signed ex
 
       // Placeholder updates.url fails closed in release mode even when cert exists
       expect(() =>
-        validateMobileAppConfig(base, { release: true, projectRoot: tmpDir }),
+        validateMobileAppConfig(placeholderConfig, { release: true, projectRoot: tmpDir }),
       ).toThrow(/placeholder/i);
+
+      // Hostless https:// URL fails closed in release mode
+      expect(() =>
+        validateMobileAppConfig(
+          {
+            ...base,
+            updates: {
+              ...base.updates,
+              url: "https://",
+              codeSigningCertificate: "./certificates/code-signing-certificate.pem",
+            },
+          },
+          { release: true, projectRoot: tmpDir },
+        ),
+      ).toThrow(/HTTPS updates\.url/i);
 
       // Missing certificate file on disk fails closed in release mode even with real updates.url
       const realUrlConfig = {
@@ -590,12 +614,12 @@ describe("Opus M3 & M5: app.config.ts mandates New Architecture & code-signed ex
         validateMobileAppConfig(realUrlConfig, { release: true, projectRoot: tmpDir }),
       ).toThrow(/missing on disk/i);
 
-      // Both real updates.url and existing certificate file pass release validation
+      // Both real updates.url (including uppercase HTTPS scheme) and existing certificate file pass release validation
       const validReleaseConfig = {
         ...base,
         updates: {
           ...base.updates,
-          url: "https://u.expo.dev/12345678-1234-4123-8123-123456789abc",
+          url: "HTTPS://u.expo.dev/12345678-1234-4123-8123-123456789abc",
           codeSigningCertificate: "./certificates/code-signing-certificate.pem",
         },
       };
@@ -607,18 +631,38 @@ describe("Opus M3 & M5: app.config.ts mandates New Architecture & code-signed ex
     }
   });
 
+  it("isReleaseMobileBuild treats explicit development profile as non-release even with NODE_ENV=production", () => {
+    expect(
+      isReleaseMobileBuild({
+        EAS_BUILD: "true",
+        EAS_BUILD_PROFILE: "development",
+        NODE_ENV: "production",
+      }),
+    ).toBe(false);
+    expect(
+      isReleaseMobileBuild({
+        EAS_BUILD_PROFILE: "production",
+        NODE_ENV: "development",
+      }),
+    ).toBe(true);
+  });
+
   it("buildMobileAppConfig fails closed when EAS_BUILD_PROFILE=production has placeholder URL or missing cert", () => {
     const prevProfile = process.env.EAS_BUILD_PROFILE;
     const prevUrl = process.env.WAYLODE_UPDATES_URL;
+    const prevLegacyUrl = process.env.GITPULSE_UPDATES_URL;
     try {
       process.env.EAS_BUILD_PROFILE = "production";
       delete process.env.WAYLODE_UPDATES_URL;
+      delete process.env.GITPULSE_UPDATES_URL;
       expect(() => buildMobileAppConfig({})).toThrow(/placeholder/i);
     } finally {
       if (prevProfile === undefined) delete process.env.EAS_BUILD_PROFILE;
       else process.env.EAS_BUILD_PROFILE = prevProfile;
       if (prevUrl === undefined) delete process.env.WAYLODE_UPDATES_URL;
       else process.env.WAYLODE_UPDATES_URL = prevUrl;
+      if (prevLegacyUrl === undefined) delete process.env.GITPULSE_UPDATES_URL;
+      else process.env.GITPULSE_UPDATES_URL = prevLegacyUrl;
     }
   });
 

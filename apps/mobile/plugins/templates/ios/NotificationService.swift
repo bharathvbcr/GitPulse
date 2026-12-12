@@ -127,6 +127,14 @@ final class NotificationService: UNNotificationServiceExtension {
             expectedSenderDeviceId: expectedSenderDeviceId
         )
         return try JSONDecoder().decode(DecryptedPreview.self, from: plaintextBytes)
+        #elseif canImport(WaylodeProtocolFFI)
+        let plaintextBytes = try openPreview(
+            sealedBytes: sealedBytes,
+            recipientX25519Secret: x25519Secret,
+            senderEd25519Pub: senderEd25519Pub,
+            expectedSenderDeviceId: expectedSenderDeviceId
+        )
+        return try JSONDecoder().decode(DecryptedPreview.self, from: plaintextBytes)
         #else
         throw NseError.rustBridgeUnavailable
         #endif

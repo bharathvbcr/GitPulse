@@ -18,6 +18,12 @@ const MOBILE_ED_SEED: [u8; 32] = [0x44; 32];
 const MOBILE_X_SECRET: [u8; 32] = [0x55; 32];
 const MOBILE_P256_SECRET: [u8; 32] = [0x66; 32];
 
+fn random_test_nonce() -> String {
+    let mut buf = [0u8; 16];
+    getrandom::fill(&mut buf).expect("os rng");
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 #[test]
 fn uniffi_exports_full_crypto_and_tunnel_roundtrip() {
     let identity_pub = ed25519_public_from_secret(&IDENTITY_SEED);
@@ -64,7 +70,10 @@ fn uniffi_exports_full_crypto_and_tunnel_roundtrip() {
         "/repo".to_string(),
     )
     .expect("hash_canonical");
-    assert_eq!(hash.len(), 64);
+    assert_eq!(
+        hash,
+        "053c3e56b16631930d9b0af328cbacbff92c3b04090e4acc092691a16efdb957"
+    );
 
     let rendered = uniffi_exports::render_canonical_tool_input(
         "Bash".to_string(),
@@ -78,12 +87,13 @@ fn uniffi_exports_full_crypto_and_tunnel_roundtrip() {
     );
 
     // Approval signing bytes & verification
+    let approval_nonce = random_test_nonce();
     let signing_bytes = uniffi_exports::build_approval_signing_bytes(
         "dev_host_01".to_string(),
         "tkt-1".to_string(),
         hash.clone(),
         ApprovalDecisionKind::AllowOnce,
-        "nonce-1".to_string(),
+        approval_nonce.clone(),
         NOW,
         NOW + 300,
     )
@@ -97,7 +107,7 @@ fn uniffi_exports_full_crypto_and_tunnel_roundtrip() {
         "tkt-1",
         &hash,
         ApprovalDecisionKind::AllowOnce,
-        "nonce-1",
+        &approval_nonce,
         NOW,
         NOW + 300,
     )
@@ -119,14 +129,18 @@ fn uniffi_exports_full_crypto_and_tunnel_roundtrip() {
 
     // Steering hash & signing bytes
     let steer_hash = uniffi_exports::hash_steering_text("run cargo test".to_string());
-    assert_eq!(steer_hash.len(), 64);
+    assert_eq!(
+        steer_hash,
+        "ff48aab21fbaa06b555873e714080e573e4a1d9638382fbe8e334d6cc541f8fb"
+    );
+    let steering_nonce = random_test_nonce();
     let steer_bytes = uniffi_exports::build_steering_signing_bytes(
         "dev_host_01".to_string(),
         "sess-1".to_string(),
         "req-1".to_string(),
         "peer_inbox".to_string(),
         steer_hash,
-        "nonce-2".to_string(),
+        steering_nonce,
         NOW,
         NOW + 300,
     )

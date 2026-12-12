@@ -23,10 +23,15 @@ use jni::sys::{jbyteArray, jlong, jobject, jstring};
 use jni::JNIEnv;
 use zeroize::Zeroizing;
 
-use crate::crypto::{self, NoiseHandshake, TunnelSession};
+use crate::crypto::{self, NoiseHandshake, TunnelSession, MAX_TUNNEL_PLAINTEXT_BYTES};
 use crate::error::{ProtocolError, Result};
 use crate::uniffi_api;
-use crate::wire::ApprovalDecisionKind;
+use crate::wire::{ApprovalDecisionKind, MAX_PREVIEW_CT_BYTES};
+
+/// Maximum framed tunnel ciphertext size (8-byte sequence header + Noise 65535-byte message limit).
+const MAX_TUNNEL_CIPHERTEXT_BYTES: usize = 8 + 65_535;
+/// Maximum Noise IK handshake message size (Noise 65535-byte message limit).
+const MAX_NOISE_HANDSHAKE_MSG_BYTES: usize = 65_535;
 
 struct HandleRegistry<T> {
     next_id: i64,
@@ -207,6 +212,33 @@ fn get_string(env: &mut JNIEnv<'_>, s: &JString<'_>, field: &str) -> Result<Stri
 fn get_bytes(env: &JNIEnv<'_>, arr: &JByteArray<'_>, field: &str) -> Result<Vec<u8>> {
     if arr.is_null() {
         return Err(ProtocolError::InvalidInput(format!("{field} is null")));
+    }
+    env.convert_byte_array(arr).map_err(|e| {
+        ProtocolError::InvalidInput(format!("failed to read JNI byte array {field}: {e}"))
+    })
+}
+
+/// Checks the Java `byte[]` length before copying into Rust memory so an oversized
+/// peer frame cannot exhaust heap memory prior to protocol validation.
+fn get_bytes_bounded(
+    env: &JNIEnv<'_>,
+    arr: &JByteArray<'_>,
+    field: &str,
+    max_len: usize,
+) -> Result<Vec<u8>> {
+    if arr.is_null() {
+        return Err(ProtocolError::InvalidInput(format!("{field} is null")));
+    }
+    let raw_len = env.get_array_length(arr).map_err(|e| {
+        ProtocolError::InvalidInput(format!("failed to read JNI byte array length {field}: {e}"))
+    })?;
+    let len = usize::try_from(raw_len).map_err(|_| {
+        ProtocolError::InvalidInput(format!("invalid JNI byte array length for {field}"))
+    })?;
+    if len > max_len {
+        return Err(ProtocolError::TooLarge(format!(
+            "{field} exceeds maximum allowed length of {max_len} bytes (got {len})"
+        )));
     }
     env.convert_byte_array(arr).map_err(|e| {
         ProtocolError::InvalidInput(format!("failed to read JNI byte array {field}: {e}"))
@@ -457,7 +489,7 @@ pub extern "system" fn Java_com_gitpulse_crypto_WaylodeRustBridge_nativeOpenPrev
     expected_sender_device_id: JString<'local>,
 ) -> jbyteArray {
     run_jni(&mut env, std::ptr::null_mut(), |env| {
-        let sealed = get_bytes(env, &sealed_bytes, "sealedBytes")?;
+        let sealed = get_bytes_bounded(env, &sealed_bytes, "sealedBytes", MAX_PREVIEW_CT_BYTES)?;
         let secret = get_secret_bytes(env, &recipient_x25519_secret, "recipientX25519Secret")?;
         let sender_pub = get_bytes(env, &sender_ed25519_pub, "senderEd25519Pub")?;
         let expected_sender =
@@ -591,7 +623,7 @@ pub extern "system" fn Java_com_gitpulse_crypto_WaylodeRustBridge_nativeTunnelHa
     msg2: JByteArray<'local>,
 ) -> jobject {
     run_jni(&mut env, std::ptr::null_mut(), |env| {
-        let msg2_bytes = get_bytes(env, &msg2, "msg2")?;
+        let msg2_bytes = get_bytes_bounded(env, &msg2, "msg2", MAX_NOISE_HANDSHAKE_MSG_BYTES)?;
         let mut handshake = take_handshake(handshake_handle)?;
         let _ = handshake.read_message(&msg2_bytes)?;
         let session = handshake.into_transport()?;
@@ -631,7 +663,7 @@ pub extern "system" fn Java_com_gitpulse_crypto_WaylodeRustBridge_nativeTunnelEn
     plaintext: JByteArray<'local>,
 ) -> jbyteArray {
     run_jni(&mut env, std::ptr::null_mut(), |env| {
-        let plain = get_bytes(env, &plaintext, "plaintext")?;
+        let plain = get_bytes_bounded(env, &plaintext, "plaintext", MAX_TUNNEL_PLAINTEXT_BYTES)?;
         let session_arc = lookup_session(handle)?;
         let mut session = session_arc
             .lock()
@@ -650,7 +682,7 @@ pub extern "system" fn Java_com_gitpulse_crypto_WaylodeRustBridge_nativeTunnelDe
     ciphertext: JByteArray<'local>,
 ) -> jbyteArray {
     run_jni(&mut env, std::ptr::null_mut(), |env| {
-        let ct = get_bytes(env, &ciphertext, "ciphertext")?;
+        let ct = get_bytes_bounded(env, &ciphertext, "ciphertext", MAX_TUNNEL_CIPHERTEXT_BYTES)?;
         let session_arc = lookup_session(handle)?;
         let mut session = session_arc
             .lock()
@@ -681,10 +713,13 @@ pub extern "system" fn Java_com_gitpulse_crypto_WaylodeRustBridge_nativeDeriveEd
 ) -> jbyteArray {
     run_jni(&mut env, std::ptr::null_mut(), |env| {
         let secret_bytes = get_secret_bytes(env, &secret, "secret")?;
-        let seed: [u8; 32] = secret_bytes.as_slice().try_into().map_err(|_| {
-            ProtocolError::InvalidInput("secret must be exactly 32 bytes".to_string())
-        })?;
-        let seed = Zeroizing::new(seed);
+        if secret_bytes.len() != 32 {
+            return Err(ProtocolError::InvalidInput(
+                "secret must be exactly 32 bytes".to_string(),
+            ));
+        }
+        let mut seed = Zeroizing::new([0u8; 32]);
+        seed.copy_from_slice(&secret_bytes);
         let pub_bytes = crypto::ed25519_public_from_secret(&seed);
         new_jbytearray(env, &pub_bytes)
     })
@@ -701,10 +736,13 @@ pub extern "system" fn Java_com_gitpulse_crypto_WaylodeRustBridge_nativeDeriveX2
 ) -> jbyteArray {
     run_jni(&mut env, std::ptr::null_mut(), |env| {
         let secret_bytes = get_secret_bytes(env, &secret, "secret")?;
-        let seed: [u8; 32] = secret_bytes.as_slice().try_into().map_err(|_| {
-            ProtocolError::InvalidInput("secret must be exactly 32 bytes".to_string())
-        })?;
-        let seed = Zeroizing::new(seed);
+        if secret_bytes.len() != 32 {
+            return Err(ProtocolError::InvalidInput(
+                "secret must be exactly 32 bytes".to_string(),
+            ));
+        }
+        let mut seed = Zeroizing::new([0u8; 32]);
+        seed.copy_from_slice(&secret_bytes);
         let pub_bytes = crypto::x25519_public_from_secret(&seed);
         new_jbytearray(env, &pub_bytes)
     })
