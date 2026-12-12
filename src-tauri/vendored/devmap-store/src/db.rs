@@ -797,6 +797,28 @@ pub struct Store {
     /// The index is unfiltered; `min_confidence` is applied per request against
     /// the same rounding rule the SQL used, so the answer is unchanged.
     edge_index: Mutex<Option<(u32, std::sync::Arc<GenerationEdges>)>>,
+    /// The latest generation's trimmed non-empty docstrings keyed by
+    /// `qualified_name`, memoized by generation id.
+    ///
+    /// Populated on demand via [`Store::latest_docstrings_until`] using a
+    /// minimal JSON projection so repeated `ask` / `ask_evidence` (and scoped
+    /// or delta queries) do not re-decompress `extraction_json` on an
+    /// unchanged generation. Bounded to one generation id; committing a new
+    /// generation invalidates it automatically.
+    docstring_cache: Mutex<Option<GenerationDocstrings>>,
+    /// Generation-keyed cache for the unscoped name-only TF-IDF index used by
+    /// `search_semantic`. Type-erased because `SemanticIndex` lives in
+    /// `devmap-query`; bounded to one generation id and checked without holding
+    /// the SQLite connection lock.
+    semantic_name_index: Mutex<Option<(u32, std::sync::Arc<dyn std::any::Any + Send + Sync>)>>,
+    /// Generation-keyed cache for the unscoped name+docstring TF-IDF index
+    /// used by `ask` and `ask_evidence`. Bounded to one generation id and
+    /// checked without holding the SQLite connection lock.
+    semantic_ask_index: Mutex<Option<(u32, std::sync::Arc<dyn std::any::Any + Send + Sync>)>>,
+    /// Number of cold docstring-map loads performed from `extraction_json`
+    /// rows on this `Store` instance, for regression tests.
+    #[cfg(any(test, feature = "test-hooks"))]
+    docstring_cache_loads: std::sync::atomic::AtomicUsize,
     /// `(generation, node_count, edge_count)` for the generation last asked
     /// about.
     ///
@@ -1419,6 +1441,23 @@ pub struct DeadPage {
     /// disclosure from one generation beside findings from another describes
     /// neither.
     pub excluded: devmap_analyze::model::ExcludedPopulation,
+}
+
+/// `(generation_id, trimmed docstrings by qualified_name)` cached per
+/// generation on [`Store`].
+pub type GenerationDocstrings = (
+    u32,
+    std::sync::Arc<std::collections::HashMap<String, String>>,
+);
+
+/// Identifies which unscoped TF-IDF index cache slot on [`Store`] is being
+/// accessed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SemanticIndexKind {
+    /// Name-only TF-IDF index used by `search_semantic`.
+    NameOnly,
+    /// Name + docstring TF-IDF index used by `ask` and `ask_evidence`.
+    NameAndDocstring,
 }
 
 /// One consistent snapshot of a search: the matching rows, the count they were

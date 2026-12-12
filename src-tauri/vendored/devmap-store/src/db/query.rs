@@ -789,6 +789,140 @@ impl Store {
         Ok(Some(extractions))
     }
 
+    /// Trimmed non-empty docstrings of the latest generation, keyed by
+    /// `qualified_name` and memoized per generation id.
+    pub fn latest_docstrings(
+        &self,
+    ) -> Result<std::sync::Arc<std::collections::HashMap<String, String>>> {
+        Ok(self
+            .latest_docstrings_until(&mut || false)?
+            .unwrap_or_else(|| std::sync::Arc::new(std::collections::HashMap::new())))
+    }
+
+    /// [`Self::latest_docstrings`], abandoned when `stop` says so.
+    ///
+    /// Checks the generation-keyed cache without holding the SQLite connection
+    /// lock. On a cache miss, decodes each file's `extraction_json` using a
+    /// minimal docstring-only projection and checks `stop` before every row so
+    /// a cancelled caller releases the connection promptly and never caches a
+    /// partial map. `None` means stopped; an empty map means no generation (or
+    /// no docstrings).
+    pub fn latest_docstrings_until(
+        &self,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<std::sync::Arc<std::collections::HashMap<String, String>>>> {
+        Ok(self
+            .latest_docstrings_with_id_until(stop)?
+            .map(|(_, docstrings)| docstrings))
+    }
+
+    /// [`Self::latest_docstrings_until`], paired with the generation id the
+    /// docstrings were loaded from (or `0` when no generation exists).
+    pub fn latest_docstrings_with_id_until(
+        &self,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<crate::db::GenerationDocstrings>> {
+        if stop() {
+            return Ok(None);
+        }
+        let current = {
+            let conn = lock_conn(&self.conn)?;
+            Self::latest_generation_id_locked(&conn)?
+        };
+        let Some(current) = current else {
+            return Ok(Some((
+                0,
+                std::sync::Arc::new(std::collections::HashMap::new()),
+            )));
+        };
+        if let Ok(cache) = self.docstring_cache.lock() {
+            if let Some((generation, docstrings)) = cache.as_ref() {
+                if *generation == current {
+                    return Ok(Some((current, std::sync::Arc::clone(docstrings))));
+                }
+            }
+        }
+        let loaded = {
+            let conn = lock_conn(&self.conn)?;
+            let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+                return Ok(Some((
+                    0,
+                    std::sync::Arc::new(std::collections::HashMap::new()),
+                )));
+            };
+            #[cfg(any(test, feature = "test-hooks"))]
+            self.docstring_cache_loads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut stmt = snapshot.prepare(
+                "SELECT f.extraction_json, p.path
+                 FROM generation_files f
+                 JOIN paths p ON p.id = f.file_id
+                 WHERE f.generation_id = ?1
+                 ORDER BY p.path",
+            )?;
+            let mut rows = stmt.query(params![gen])?;
+            let mut map = std::collections::HashMap::new();
+            while let Some(row) = rows.next()? {
+                if stop() {
+                    return Ok(None);
+                }
+                let path: String = row.get(1)?;
+                let json = crate::payload_codec::decode_value(row.get_ref(0)?, &path)?;
+                crate::payload_codec::extend_docstrings_from_document(&json, &path, &mut map)?;
+            }
+            (gen, std::sync::Arc::new(map))
+        };
+        let (gen, docstrings) = loaded;
+        if let Ok(mut cache) = self.docstring_cache.lock() {
+            *cache = Some((gen, std::sync::Arc::clone(&docstrings)));
+        }
+        Ok(Some((gen, docstrings)))
+    }
+
+    /// Look up a cached unscoped TF-IDF index for `generation` without
+    /// acquiring the SQLite connection lock.
+    pub fn cached_semantic_index<T: Send + Sync + 'static>(
+        &self,
+        kind: crate::db::SemanticIndexKind,
+        generation: u32,
+    ) -> Option<std::sync::Arc<T>> {
+        let slot = match kind {
+            crate::db::SemanticIndexKind::NameOnly => &self.semantic_name_index,
+            crate::db::SemanticIndexKind::NameAndDocstring => &self.semantic_ask_index,
+        };
+        let cache = slot.lock().ok()?;
+        let (cached_gen, entry) = cache.as_ref()?;
+        if *cached_gen != generation {
+            return None;
+        }
+        std::sync::Arc::clone(entry).downcast::<T>().ok()
+    }
+
+    /// Store an unscoped TF-IDF index for `generation`, replacing any earlier
+    /// generation's entry. Does not acquire the SQLite connection lock.
+    pub fn store_semantic_index<T: Send + Sync + 'static>(
+        &self,
+        kind: crate::db::SemanticIndexKind,
+        generation: u32,
+        index: std::sync::Arc<T>,
+    ) {
+        let slot = match kind {
+            crate::db::SemanticIndexKind::NameOnly => &self.semantic_name_index,
+            crate::db::SemanticIndexKind::NameAndDocstring => &self.semantic_ask_index,
+        };
+        if let Ok(mut cache) = slot.lock() {
+            *cache = Some((generation, index));
+        }
+    }
+
+    /// Number of cold docstring-map loads executed from `extraction_json` on
+    /// this `Store` instance.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn docstring_cache_loads(&self) -> usize {
+        self.docstring_cache_loads
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// One file's stored extraction, or `None` when the latest generation does
     /// not contain it.
     ///
@@ -1979,4 +2113,214 @@ fn dead_evidence_from(
             .and_then(|byte| u32::try_from(byte).ok()),
         first_line: None,
     }))
+}
+
+#[cfg(test)]
+mod docstring_and_semantic_cache_tests {
+    use std::sync::Arc;
+
+    use crate::db::{SemanticIndexKind, Store};
+
+    #[test]
+    fn empty_store_returns_empty_docstrings_and_honors_cancel() {
+        let store = Store::open_in_memory().expect("in-memory store");
+        let docs = store.latest_docstrings().expect("latest_docstrings");
+        assert!(docs.is_empty());
+        assert_eq!(store.docstring_cache_loads(), 0);
+
+        let cancelled = store
+            .latest_docstrings_until(&mut || true)
+            .expect("cancelled call returns Ok(None)");
+        assert!(cancelled.is_none());
+    }
+
+    #[test]
+    fn semantic_index_cache_slots_are_independent_and_generation_keyed() {
+        let store = Store::open_in_memory().expect("in-memory store");
+        let name_v1 = Arc::new("name-index-v1".to_string());
+        let ask_v1 = Arc::new("ask-index-v1".to_string());
+
+        assert!(store
+            .cached_semantic_index::<String>(SemanticIndexKind::NameOnly, 1)
+            .is_none());
+        assert!(store
+            .cached_semantic_index::<String>(SemanticIndexKind::NameAndDocstring, 1)
+            .is_none());
+
+        store.store_semantic_index(SemanticIndexKind::NameOnly, 1, Arc::clone(&name_v1));
+        store.store_semantic_index(SemanticIndexKind::NameAndDocstring, 1, Arc::clone(&ask_v1));
+
+        let hit_name = store
+            .cached_semantic_index::<String>(SemanticIndexKind::NameOnly, 1)
+            .expect("name cache hit");
+        let hit_ask = store
+            .cached_semantic_index::<String>(SemanticIndexKind::NameAndDocstring, 1)
+            .expect("ask cache hit");
+        assert!(Arc::ptr_eq(&hit_name, &name_v1));
+        assert!(Arc::ptr_eq(&hit_ask, &ask_v1));
+
+        // Asking for generation 2 misses automatically without explicit invalidation.
+        assert!(store
+            .cached_semantic_index::<String>(SemanticIndexKind::NameOnly, 2)
+            .is_none());
+        assert!(store
+            .cached_semantic_index::<String>(SemanticIndexKind::NameAndDocstring, 2)
+            .is_none());
+
+        // Storing generation 2 replaces generation 1 (bounded to a single generation per slot).
+        let name_v2 = Arc::new("name-index-v2".to_string());
+        store.store_semantic_index(SemanticIndexKind::NameOnly, 2, Arc::clone(&name_v2));
+        assert!(store
+            .cached_semantic_index::<String>(SemanticIndexKind::NameOnly, 1)
+            .is_none());
+        assert!(Arc::ptr_eq(
+            &store
+                .cached_semantic_index::<String>(SemanticIndexKind::NameOnly, 2)
+                .expect("v2 hit"),
+            &name_v2
+        ));
+        // The ask slot is unaffected and still holds generation 1.
+        assert!(Arc::ptr_eq(
+            &store
+                .cached_semantic_index::<String>(SemanticIndexKind::NameAndDocstring, 1)
+                .expect("ask v1 still cached"),
+            &ask_v1
+        ));
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn docstring_cache_hits_on_same_generation_invalidates_on_commit_and_honors_cancel() {
+        use std::collections::HashMap;
+        use std::time::Duration;
+
+        use devmap_extract::treesitter::extract_treesitter_with_budget;
+        use devmap_resolve::Resolver;
+
+        use crate::db::GenerationWriteOpts;
+
+        let store = Store::open_in_memory().expect("in-memory store");
+        let budget = Duration::from_secs(30);
+
+        let save = |files: &[(&str, &str, Option<&str>)]| -> u32 {
+            let extractions: Vec<_> = files
+                .iter()
+                .map(|(path, src, doc)| {
+                    let mut ext = extract_treesitter_with_budget(path, "python", src, budget);
+                    for sym in &mut ext.symbols {
+                        if sym.kind == devmap_extract::model::SymbolKind::Function {
+                            sym.docstring = doc.map(str::to_string);
+                        }
+                    }
+                    ext
+                })
+                .collect();
+            let mut resolver = Resolver::new();
+            resolver.index_extractions(&extractions);
+            let resolution = resolver.resolve_all(&extractions).expect("resolve");
+            let analysis = devmap_analyze::analyze(&extractions, &resolution);
+            store
+                .save_generation_with_opts(
+                    &extractions,
+                    &resolution,
+                    &analysis,
+                    GenerationWriteOpts::default(),
+                )
+                .expect("save generation")
+        };
+
+        let gen1 = save(&[
+            (
+                "a.py",
+                "def alpha():\n    return 1\n",
+                Some("First alpha doc."),
+            ),
+            ("b.py", "def beta():\n    return 2\n", Some("   \t\n  ")),
+            (
+                "c.py",
+                "def gamma():\n    return 3\n",
+                Some("  Gamma doc  "),
+            ),
+        ]);
+
+        // Cancel after the first row: must return Ok(None) and NOT populate the cache.
+        let mut checks = 0usize;
+        let cancelled = store
+            .latest_docstrings_until(&mut || {
+                checks += 1;
+                checks >= 3 // check 1: entry, check 2: row 1, check 3: row 2 -> stop
+            })
+            .expect("cancelled cold load");
+        assert!(cancelled.is_none(), "cold load must honor cancellation");
+        assert_eq!(store.docstring_cache_loads(), 1);
+
+        // Full cold load succeeds and caches the map.
+        let (loaded_gen, docs1) = store
+            .latest_docstrings_with_id_until(&mut || false)
+            .expect("cold load")
+            .expect("not cancelled");
+        assert_eq!(loaded_gen, gen1);
+        assert_eq!(store.docstring_cache_loads(), 2);
+
+        // Verify parity with full Extraction deserialization.
+        let full_exts = store.latest_extractions().expect("latest_extractions");
+        let mut expected: HashMap<String, String> = HashMap::new();
+        for ext in &full_exts {
+            for sym in &ext.symbols {
+                if let Some(doc) = sym
+                    .docstring
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                {
+                    expected.insert(sym.qualified_name.clone(), doc.to_string());
+                }
+            }
+        }
+        assert_eq!(*docs1, expected);
+        assert_eq!(
+            docs1.get("a.py::alpha").map(String::as_str),
+            Some("First alpha doc.")
+        );
+        assert_eq!(
+            docs1.get("c.py::gamma").map(String::as_str),
+            Some("Gamma doc")
+        );
+        assert!(!docs1.contains_key("b.py::beta"));
+
+        // Second call on same generation hits cache (same Arc pointer, 0 additional loads).
+        let docs1_again = store
+            .latest_docstrings_until(&mut || false)
+            .expect("warm load")
+            .expect("not cancelled");
+        assert!(Arc::ptr_eq(&docs1, &docs1_again));
+        assert_eq!(store.docstring_cache_loads(), 2);
+
+        // Commit generation 2 with updated docstrings: cache invalidates automatically.
+        let gen2 = save(&[
+            (
+                "a.py",
+                "def alpha():\n    return 1\n",
+                Some("Updated alpha doc."),
+            ),
+            ("b.py", "def beta():\n    return 2\n", Some("New beta doc.")),
+        ]);
+        assert!(gen2 > gen1);
+
+        let (loaded_gen2, docs2) = store
+            .latest_docstrings_with_id_until(&mut || false)
+            .expect("gen2 load")
+            .expect("not cancelled");
+        assert_eq!(loaded_gen2, gen2);
+        assert_eq!(store.docstring_cache_loads(), 3);
+        assert_eq!(
+            docs2.get("a.py::alpha").map(String::as_str),
+            Some("Updated alpha doc.")
+        );
+        assert_eq!(
+            docs2.get("b.py::beta").map(String::as_str),
+            Some("New beta doc.")
+        );
+        assert!(!docs2.contains_key("c.py::gamma"));
+    }
 }

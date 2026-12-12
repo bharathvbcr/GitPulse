@@ -345,6 +345,11 @@ impl Store {
         Ok(Self {
             conn: Mutex::new(conn),
             edge_index: Mutex::new(None),
+            docstring_cache: Mutex::new(None),
+            semantic_name_index: Mutex::new(None),
+            semantic_ask_index: Mutex::new(None),
+            #[cfg(any(test, feature = "test-hooks"))]
+            docstring_cache_loads: std::sync::atomic::AtomicUsize::new(0),
             generation_counts: Mutex::new(None),
             fts_reachable: Mutex::new(None),
             generation_analysis_status: Mutex::new(None),
@@ -536,6 +541,11 @@ impl Store {
         Ok(Self {
             conn: Mutex::new(conn),
             edge_index: Mutex::new(None),
+            docstring_cache: Mutex::new(None),
+            semantic_name_index: Mutex::new(None),
+            semantic_ask_index: Mutex::new(None),
+            #[cfg(any(test, feature = "test-hooks"))]
+            docstring_cache_loads: std::sync::atomic::AtomicUsize::new(0),
             generation_counts: Mutex::new(None),
             fts_reachable: Mutex::new(None),
             generation_analysis_status: Mutex::new(None),
@@ -1440,6 +1450,11 @@ impl Store {
         Ok(Self {
             conn: Mutex::new(conn),
             edge_index: Mutex::new(None),
+            docstring_cache: Mutex::new(None),
+            semantic_name_index: Mutex::new(None),
+            semantic_ask_index: Mutex::new(None),
+            #[cfg(any(test, feature = "test-hooks"))]
+            docstring_cache_loads: std::sync::atomic::AtomicUsize::new(0),
             generation_counts: Mutex::new(None),
             fts_reachable: Mutex::new(None),
             generation_analysis_status: Mutex::new(None),
@@ -1463,6 +1478,11 @@ impl Store {
         Ok(Self {
             conn: Mutex::new(conn),
             edge_index: Mutex::new(None),
+            docstring_cache: Mutex::new(None),
+            semantic_name_index: Mutex::new(None),
+            semantic_ask_index: Mutex::new(None),
+            #[cfg(any(test, feature = "test-hooks"))]
+            docstring_cache_loads: std::sync::atomic::AtomicUsize::new(0),
             generation_counts: Mutex::new(None),
             fts_reachable: Mutex::new(None),
             generation_analysis_status: Mutex::new(None),

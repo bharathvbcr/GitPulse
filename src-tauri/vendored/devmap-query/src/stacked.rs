@@ -3097,6 +3097,41 @@ impl StackedStore {
         Ok(exts)
     }
 
+    /// Trimmed non-empty docstrings keyed by `qualified_name`, reusing the
+    /// base store's cached generation docstring map and applying delta overlay
+    /// extractions in memory.
+    pub fn merged_docstrings_cancellable(
+        &self,
+        cancel: &crate::cancel::Cancel,
+    ) -> Result<Arc<HashMap<String, String>>> {
+        let base_docstrings = self
+            .base
+            .latest_docstrings_until(&mut || cancel.check().is_err())?
+            .ok_or_else(|| anyhow::Error::new(crate::cancel::QueryCancelled))?;
+        if !self.has_delta_changes() {
+            return Ok(base_docstrings);
+        }
+        let mut merged = (*base_docstrings).clone();
+        for ext in self.overlay.added_extractions.values() {
+            for sym in &ext.symbols {
+                match sym
+                    .docstring
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                {
+                    Some(doc) => {
+                        merged.insert(sym.qualified_name.clone(), doc.to_string());
+                    }
+                    None => {
+                        merged.remove(&sym.qualified_name);
+                    }
+                }
+            }
+        }
+        Ok(Arc::new(merged))
+    }
+
     pub fn latest_clone_candidates(&self) -> Result<(Vec<devmap_analyze::CloneCandidate>, usize)> {
         let (mut candidates, mut unsigned) = self.base.latest_clone_candidates()?;
         if !self.has_delta_changes() {
@@ -5036,6 +5071,84 @@ mod tests {
             "the scope was resolved against a different file list than the rows"
         );
         drop(pauses);
+        let _ = remove_readonly_tree(&root);
+    }
+
+    /// Delta `ask`, `ask_evidence`, and `search_semantic` reuse the base
+    /// store's cached docstring map, apply `overlay.added_extractions` in
+    /// memory (including removed docstrings), and bypass the unscoped TF-IDF
+    /// index cache so delta IDF weights stay exact.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn stacked_delta_docstrings_and_queries_match_merged_extractions() {
+        let (root, mut stacked) = dirty_stacked_lane("delta-docstrings-parity");
+
+        // Inject a modified docstring and a removed docstring in overlay to
+        // test both overwrite and deletion against the cached base map.
+        for ext in stacked.overlay.added_extractions.values_mut() {
+            for sym in &mut ext.symbols {
+                if sym.name == "Handle" {
+                    sym.docstring = Some("Delta specialized request router".to_string());
+                } else {
+                    sym.docstring = None;
+                }
+            }
+        }
+
+        let cancel = crate::cancel::Cancel::new();
+        let merged_exts = stacked.merged_extractions_cancellable(&cancel).unwrap();
+        let expected_docs = crate::ask::docstring_by_qualified_name(&merged_exts);
+        let cached_merged_docs = stacked.merged_docstrings_cancellable(&cancel).unwrap();
+
+        // Every symbol present in the delta ranking corpus must see the exact
+        // same docstring from both paths.
+        let (corpus, _) = stacked.ranking_corpus(None).unwrap().expect("corpus");
+        for sym in &corpus.rows {
+            assert_eq!(
+                cached_merged_docs.get(&sym.qualified_name),
+                expected_docs.get(&sym.qualified_name),
+                "docstring mismatch for {}",
+                sym.qualified_name
+            );
+        }
+
+        // Subsequent delta queries must not re-decode base extraction_json.
+        let loads_after_first = stacked.base.docstring_cache_loads();
+        assert_eq!(loads_after_first, 1);
+
+        let engine = crate::StoreQueryEngine::new(&stacked.base).with_stacked(Some(&stacked));
+        let ask_resp = engine
+            .ask(
+                "delta specialized request router",
+                4000,
+                crate::ASK_DEFAULT_MIN_CONFIDENCE,
+            )
+            .unwrap();
+        assert!(
+            ask_resp.items.iter().any(|h| h.symbol_name == "Handle"),
+            "delta docstring should match Handle, got: {:?}",
+            ask_resp
+                .items
+                .iter()
+                .map(|h| &h.symbol_name)
+                .collect::<Vec<_>>()
+        );
+        let ev_pack = engine
+            .ask_evidence(
+                "delta specialized request router",
+                4000,
+                crate::ASK_DEFAULT_MIN_CONFIDENCE,
+            )
+            .unwrap();
+        assert!(!ev_pack.files.is_empty());
+        let sem_resp = engine.search_semantic("Handle Server", 4000).unwrap();
+        assert!(sem_resp.items.iter().any(|h| h.symbol_name == "Handle"));
+
+        assert_eq!(
+            stacked.base.docstring_cache_loads(),
+            loads_after_first,
+            "delta queries must reuse the base store's cached docstring map"
+        );
         let _ = remove_readonly_tree(&root);
     }
 

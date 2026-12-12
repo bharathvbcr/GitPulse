@@ -3016,7 +3016,11 @@ impl<'a> StoreQueryEngine<'a> {
                 }
                 report = Some(built);
             }
-            let mut response = self.search_semantic_over(query, token_budget, snapshot)?;
+            let use_cache = scope.is_none()
+                && kinds.is_empty()
+                && !self.stacked.is_some_and(|s| s.has_delta_changes());
+            let mut response =
+                self.search_semantic_over(query, token_budget, snapshot, use_cache)?;
             response.scope = report;
             Ok(response)
         })
@@ -3183,21 +3187,50 @@ impl<'a> StoreQueryEngine<'a> {
         query: &str,
         token_budget: u32,
         snapshot: devmap_store::SearchPage,
+        use_cache: bool,
     ) -> anyhow::Result<Response<SymbolHit>> {
         let coverage_gap = search_coverage_gap(analysis_status_gap(snapshot.analysis.as_ref()));
+        let generation = snapshot.generation;
         let symbols = snapshot.rows;
         if symbols.is_empty() || query.trim().is_empty() {
             let mut response = budget_take(Vec::new(), token_budget, |_| 0);
             response.walk_incomplete = coverage_gap;
             return Ok(response);
         }
-        // Both names, so a query can match either the bare symbol or the path
-        // and type it sits under.
-        let texts: Vec<String> = symbols
-            .iter()
-            .map(|s| format!("{} {}", s.name, s.qualified_name))
-            .collect();
-        let index = crate::semantic::SemanticIndex::build(&texts, &self.cancel)?;
+        let index = if use_cache {
+            if let Some(cached) = self
+                .store
+                .cached_semantic_index::<crate::semantic::SemanticIndex>(
+                    devmap_store::SemanticIndexKind::NameOnly,
+                    generation,
+                )
+            {
+                cached
+            } else {
+                // Both names, so a query can match either the bare symbol or the path
+                // and type it sits under.
+                let texts: Vec<String> = symbols
+                    .iter()
+                    .map(|s| format!("{} {}", s.name, s.qualified_name))
+                    .collect();
+                let built = std::sync::Arc::new(crate::semantic::SemanticIndex::build(
+                    &texts,
+                    &self.cancel,
+                )?);
+                self.store.store_semantic_index(
+                    devmap_store::SemanticIndexKind::NameOnly,
+                    generation,
+                    std::sync::Arc::clone(&built),
+                );
+                built
+            }
+        } else {
+            let texts: Vec<String> = symbols
+                .iter()
+                .map(|s| format!("{} {}", s.name, s.qualified_name))
+                .collect();
+            std::sync::Arc::new(crate::semantic::SemanticIndex::build(&texts, &self.cancel)?)
+        };
 
         let repo_root = snapshot.repo_root;
         let scored = index.score(query, &self.cancel)?;
@@ -3526,6 +3559,7 @@ impl<'a> StoreQueryEngine<'a> {
         scope: Option<&crate::scope::ResolvedScope>,
     ) -> anyhow::Result<(Response<SymbolHit>, Vec<String>)> {
         let coverage_gap = search_coverage_gap(analysis_status_gap(snapshot.analysis.as_ref()));
+        let generation = snapshot.generation;
         let symbols = snapshot.rows;
         if symbols.is_empty() || query.trim().is_empty() {
             let mut response = budget_take(Vec::new(), token_budget, |_| 0);
@@ -3533,27 +3567,62 @@ impl<'a> StoreQueryEngine<'a> {
             return Ok((response, Vec::new()));
         }
 
-        // The docstring read decodes every payload of the generation while
-        // holding the store's connection, so a caller that has already gone is
-        // asked first, and again between rows.
         self.cancel.check()?;
-        let extractions = if let Some(stacked) = self.stacked.filter(|s| s.has_delta_changes()) {
-            stacked.merged_extractions_cancellable(&self.cancel)?
-        } else {
-            latest_extractions_cancellable(self.store, &self.cancel)?
-        };
-        let docstrings = crate::ask::docstring_by_qualified_name(&extractions);
-        let texts: Vec<String> = symbols
-            .iter()
-            .map(|symbol| {
-                crate::ask::seed_text(
-                    &symbol.name,
-                    &symbol.qualified_name,
-                    docstrings.get(&symbol.qualified_name).map(String::as_str),
+        let delta_stacked = self.stacked.filter(|s| s.has_delta_changes());
+        let use_cache = scope.is_none() && delta_stacked.is_none();
+        let index = if use_cache {
+            if let Some(cached) = self
+                .store
+                .cached_semantic_index::<crate::semantic::SemanticIndex>(
+                    devmap_store::SemanticIndexKind::NameAndDocstring,
+                    generation,
                 )
-            })
-            .collect();
-        let index = crate::semantic::SemanticIndex::build(&texts, &self.cancel)?;
+            {
+                cached
+            } else {
+                let (doc_gen, docstrings) =
+                    latest_docstrings_with_id_cancellable(self.store, &self.cancel)?;
+                let texts: Vec<String> = symbols
+                    .iter()
+                    .map(|symbol| {
+                        crate::ask::seed_text(
+                            &symbol.name,
+                            &symbol.qualified_name,
+                            docstrings.get(&symbol.qualified_name).map(String::as_str),
+                        )
+                    })
+                    .collect();
+                let built = std::sync::Arc::new(crate::semantic::SemanticIndex::build(
+                    &texts,
+                    &self.cancel,
+                )?);
+                if doc_gen == generation {
+                    self.store.store_semantic_index(
+                        devmap_store::SemanticIndexKind::NameAndDocstring,
+                        generation,
+                        std::sync::Arc::clone(&built),
+                    );
+                }
+                built
+            }
+        } else {
+            let docstrings = if let Some(stacked) = delta_stacked {
+                stacked.merged_docstrings_cancellable(&self.cancel)?
+            } else {
+                latest_docstrings_with_id_cancellable(self.store, &self.cancel)?.1
+            };
+            let texts: Vec<String> = symbols
+                .iter()
+                .map(|symbol| {
+                    crate::ask::seed_text(
+                        &symbol.name,
+                        &symbol.qualified_name,
+                        docstrings.get(&symbol.qualified_name).map(String::as_str),
+                    )
+                })
+                .collect();
+            std::sync::Arc::new(crate::semantic::SemanticIndex::build(&texts, &self.cancel)?)
+        };
         let scored = index.score_terms(&crate::ask::question_terms(query), &self.cancel)?;
         if scored.is_empty() {
             let mut response = budget_take(Vec::new(), token_budget, |_| 0);
@@ -4531,6 +4600,20 @@ fn latest_extractions_cancellable(
 ) -> anyhow::Result<Vec<Extraction>> {
     store
         .latest_extractions_until(&mut || cancel.check().is_err())?
+        .ok_or_else(|| anyhow::Error::new(crate::cancel::QueryCancelled))
+}
+
+/// Generation-cached trimmed docstrings keyed by `qualified_name`, abandoned
+/// between rows if `cancel` trips during a cold load.
+fn latest_docstrings_with_id_cancellable(
+    store: &Store,
+    cancel: &Cancel,
+) -> anyhow::Result<(
+    u32,
+    std::sync::Arc<std::collections::HashMap<String, String>>,
+)> {
+    store
+        .latest_docstrings_with_id_until(&mut || cancel.check().is_err())?
         .ok_or_else(|| anyhow::Error::new(crate::cancel::QueryCancelled))
 }
 
