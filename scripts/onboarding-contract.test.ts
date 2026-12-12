@@ -19,14 +19,18 @@ describe("onboarding integration and native permission purposes", () => {
   it("mounts the production tour with existing actions", () => {
     const app = read("src/App.svelte");
     // The tour rides its own chunk (19 KB the entry chunk was over budget for):
-    // App mounts the gate, which reads the saved tour at launch and loads the
-    // tour through the shared loader only once it is open.
+    // App mounts the gate, which initializes the saved tour once a repository
+    // is open (or when opted in) and loads the tour through the shared loader
+    // only once it is open.
     expect(app).toContain('import ProductTour from "./lib/components/onboarding/ProductTourGate.svelte";');
     expect(app).not.toContain('import ProductTour from "./lib/components/onboarding/ProductTour.svelte"');
     expect(app).not.toContain("load={loadProductTour}");
     const gate = read("src/lib/components/onboarding/ProductTourGate.svelte");
     expect(gate).toContain('import { loadProductTour } from "../lazyLoaders";');
-    expect(gate).toContain("onMount(() => tour.initialize());");
+    expect(gate).not.toContain("onMount(() => tour.initialize());");
+    expect(gate).toMatch(
+      /\$effect\(\(\) => \{\s*if \(props\.repositoryPath \|\| autoOpenWithoutRepo\) \{\s*tour\.initialize\(\);\s*\}\s*\}\);/,
+    );
     expect(gate).toContain('window.addEventListener("waylode:open-walkthrough"');
     expect(app).toContain("<ProductTour onOpenRepository={() => repoStore.pickAndOpenRepo()}");
     expect(app).toContain("onSettings={() => (isSettingsModalOpen = true)}");
