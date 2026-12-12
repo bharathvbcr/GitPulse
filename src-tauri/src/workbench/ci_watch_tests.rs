@@ -1129,3 +1129,49 @@ fn an_enabled_watcher_still_sweeps() {
         .sweep_if_enabled(true, &world.store, &fake)
         .is_some());
 }
+
+#[test]
+fn mavi_branch_attempts_are_watched_and_matched_for_ci() {
+    const MAVI_BRANCH: &str = "mavi/fix-retry-ab12";
+    let world = world();
+    let _repo = world.attempt("mavi", Some(MAVI_BRANCH));
+
+    let found = attempt_in(&world.store, _repo.path(), MAVI_BRANCH)
+        .unwrap()
+        .expect("mavi/ branch should match attempt_in");
+    assert_eq!(found.branch, MAVI_BRANCH);
+    assert_eq!(found.task_id, "task-mavi");
+
+    assert!(is_attempt_head_ref("refs/heads/gitpulse/task-1"));
+    assert!(is_attempt_head_ref("refs/heads/mavi/fix-retry-ab12"));
+    assert!(!is_attempt_head_ref("refs/heads/feature/unrelated"));
+
+    let fake = Fake::new();
+    fake.say(listing(vec![ci_run(901, "in_progress", "", MAVI_BRANCH)]));
+    fake.say(listing(vec![ci_run(
+        901,
+        "completed",
+        "failure",
+        MAVI_BRANCH,
+    )]));
+
+    let mut watcher = Watcher::default();
+    let first = watcher.sweep(&world.store, &fake);
+    assert_eq!(first.polled, 1, "mavi/ attempt repository should be polled");
+    assert_eq!(fake.asked.get(), 1);
+
+    fake.advance(ACTIVE_POLL);
+    let second = watcher.sweep(&world.store, &fake);
+    assert_eq!(second.recorded, 1);
+    assert_eq!(fake.asked.get(), 2);
+
+    let logs = world.logs("mavi");
+    assert!(
+        logs.contains(MAVI_BRANCH),
+        "failed CI on mavi/ branch should be recorded on the task: {logs}"
+    );
+    assert!(
+        world.native_titles().iter().any(|t| t == FAILED_TITLE),
+        "failed CI on mavi/ branch should emit native failure notice"
+    );
+}

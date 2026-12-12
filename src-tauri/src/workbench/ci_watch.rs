@@ -77,7 +77,13 @@ const MAX_ATTEMPTS: u8 = 3;
 /// Run pages read per sweep, 200 runs each, newest first.
 const MAX_PAGES: usize = 3;
 const SWEEP_PERIOD: Duration = Duration::from_secs(5);
-const ATTEMPT_PREFIX: &str = "refs/heads/gitpulse/";
+const ATTEMPT_PREFIXES: &[&str] = &["refs/heads/gitpulse/", "refs/heads/mavi/"];
+
+pub(crate) fn is_attempt_head_ref(head_ref: &str) -> bool {
+    ATTEMPT_PREFIXES
+        .iter()
+        .any(|prefix| head_ref.starts_with(prefix))
+}
 
 /// A run the watcher is following: where it works and what CI should say about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,7 +134,7 @@ pub(crate) fn candidate_of(run: &Value, now: i64) -> Option<Candidate> {
     Some(Candidate {
         run_id: run["id"].as_str()?.to_owned(),
         task_id: run["task_id"].as_str()?.to_owned(),
-        attempt: head_ref.is_some_and(|name| name.starts_with(ATTEMPT_PREFIX)),
+        attempt: head_ref.is_some_and(is_attempt_head_ref),
         branch,
         checkout,
     })
@@ -781,7 +787,7 @@ pub(crate) fn attempt_in(
     branch: &str,
 ) -> Result<Option<Attempt>, WorkbenchError> {
     let head_ref = format!("refs/heads/{branch}");
-    if !head_ref.starts_with(ATTEMPT_PREFIX) {
+    if !is_attempt_head_ref(&head_ref) {
         return Ok(None);
     }
     let root = checkout

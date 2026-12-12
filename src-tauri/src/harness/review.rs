@@ -23,6 +23,16 @@ use crate::engine::git_cli;
 /// The branch prefix GitPulse gives a new attempt worktree
 /// (`workbench::agent_worktree`).
 pub(crate) const ATTEMPT_BRANCH_PREFIX: &str = "gitpulse/";
+/// The branch prefix Mavi gives a new thread worktree.
+pub(crate) const MAVI_BRANCH_PREFIX: &str = "mavi/";
+/// Branch prefixes recognized as agent attempt branches by the review gate.
+pub(crate) const ATTEMPT_BRANCH_PREFIXES: &[&str] = &[ATTEMPT_BRANCH_PREFIX, MAVI_BRANCH_PREFIX];
+
+pub(crate) fn is_attempt_branch(branch: &str) -> bool {
+    ATTEMPT_BRANCH_PREFIXES
+        .iter()
+        .any(|prefix| branch.starts_with(prefix))
+}
 
 /// Upper bound on the attempt branches one gate decision considers. A
 /// repository with more is refused rather than judged on a prefix of them.
@@ -105,14 +115,13 @@ pub(crate) fn attempts_landed(
     repo: &Path,
     revisions: &[String],
 ) -> Result<Vec<Landed>, CommandError> {
-    let listing = git_cli::git_text(
-        repo,
-        &[
-            "for-each-ref",
-            "--format=%(refname:short) %(objectname)",
-            &format!("refs/heads/{ATTEMPT_BRANCH_PREFIX}"),
-        ],
-    )?;
+    let ref_patterns: Vec<String> = ATTEMPT_BRANCH_PREFIXES
+        .iter()
+        .map(|prefix| format!("refs/heads/{prefix}"))
+        .collect();
+    let mut args = vec!["for-each-ref", "--format=%(refname:short) %(objectname)"];
+    args.extend(ref_patterns.iter().map(String::as_str));
+    let listing = git_cli::git_text(repo, &args)?;
     let attempts: Vec<Landed> = listing
         .lines()
         .filter_map(|line| line.split_once(' '))
@@ -472,5 +481,44 @@ mod tests {
         assert_eq!(payload["files_changed"], 1);
         assert_eq!(payload["head_oid"], tip.as_str());
         assert_eq!(payload["diff_digest"].as_str().unwrap().len(), 64);
+    }
+
+    #[test]
+    fn mavi_branches_are_matched_by_review_gate() {
+        assert!(is_attempt_branch("gitpulse/fix-1234abcd"));
+        assert!(is_attempt_branch("mavi/fix-retry-ab12"));
+        assert!(!is_attempt_branch("main"));
+        assert!(!is_attempt_branch("feature/mavi"));
+
+        let dir = crate::test_support::git_repo();
+        std::fs::write(dir.path().join("a.txt"), "a").unwrap();
+        git_in(dir.path(), &["add", "a.txt"]);
+        git_in(dir.path(), &["commit", "-q", "-m", "base"]);
+        git_in(dir.path(), &["switch", "-q", "-c", "mavi/fix-retry-ab12"]);
+        std::fs::write(dir.path().join("b.txt"), "b").unwrap();
+        git_in(dir.path(), &["add", "b.txt"]);
+        git_in(dir.path(), &["commit", "-q", "-m", "mavi change"]);
+        let tip = git_cli::git_text(dir.path(), &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        git_in(dir.path(), &["switch", "-q", "main"]);
+
+        let expect = vec![Landed {
+            branch: "mavi/fix-retry-ab12".to_string(),
+            tip: tip.clone(),
+        }];
+        for revision in [
+            "mavi/fix-retry-ab12".to_string(),
+            "refs/heads/mavi/fix-retry-ab12".to_string(),
+            tip.clone(),
+            format!("main..{tip}"),
+        ] {
+            assert_eq!(
+                attempts_landed(dir.path(), std::slice::from_ref(&revision)).unwrap(),
+                expect,
+                "{revision}"
+            );
+        }
     }
 }

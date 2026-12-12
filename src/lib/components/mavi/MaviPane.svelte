@@ -66,7 +66,15 @@
   import MaviModePicker from "./MaviModePicker.svelte";
   import MaviShareContext from "./MaviShareContext.svelte";
   import MaviSharedContextBar from "./MaviSharedContextBar.svelte";
+  import MaviWorktreeBar from "./MaviWorktreeBar.svelte";
   import Checkbox from "../Checkbox.svelte";
+  import { beginGeneration } from "../../async/guard";
+  import {
+    inspectMaviWorktree,
+    loadMaviBranchCi,
+    type MaviBranchCiState,
+    type MaviWorktreeState,
+  } from "../../mavi/worktreeActions";
 
   let {
     paneId,
@@ -88,6 +96,8 @@
     onOpenCustomize,
     onRequestEnd,
     onComposing,
+    onWorktreeState,
+    onLandConfirmChange,
   }: {
     paneId: string;
     threadKey: string | null;
@@ -110,6 +120,10 @@
     onRequestEnd: (request: EndRequest) => void;
     /** Told whether the pane shows the new-thread form, so the page's changes column can step aside. */
     onComposing?: (on: boolean) => void;
+    /** Reports the linked worktree state for this pane's local thread. */
+    onWorktreeState?: (state: MaviWorktreeState | null) => void;
+    /** Reports whether two-click land confirmation is armed in this pane. */
+    onLandConfirmChange?: (armed: boolean) => void;
   } = $props();
 
   let composing = $state(false);
@@ -121,6 +135,11 @@
   let paneEl: HTMLElement | undefined = $state();
   let newThreadRef: ReturnType<typeof MaviNewThread> | undefined = $state();
   let composerRef: ReturnType<typeof MaviComposer> | undefined = $state();
+  let worktreeBarRef: ReturnType<typeof MaviWorktreeBar> | undefined = $state();
+  let worktreeState = $state<MaviWorktreeState | null>(null);
+  let branchCi = $state<MaviBranchCiState>({ available: false, summary: null });
+  let landConfirm = $state(false);
+  const worktreeGen = beginGeneration();
   let osDropActive = $state(false);
   let inAppDropActive = $state(false);
   let mainDragDepth = 0;
@@ -178,6 +197,49 @@
     pendingHandoff = null;
     resumeAck = false;
     resumeError = null;
+    landConfirm = false;
+  }
+
+  /** Opens the inline commit form in the worktree bar (invoked from MaviChanges footer). */
+  export function openWorktreeCommit() {
+    worktreeBarRef?.openCommitForm();
+  }
+
+  /** Arms or confirms landing the worktree branch (invoked from MaviChanges footer). */
+  export function triggerWorktreeLand() {
+    void worktreeBarRef?.triggerLand();
+  }
+
+  async function refreshWorktreeBar(targetRoot: string | null) {
+    const token = worktreeGen.next();
+    if (!targetRoot) {
+      worktreeState = null;
+      branchCi = { available: false, summary: null };
+      landConfirm = false;
+      return;
+    }
+    try {
+      const wt = await inspectMaviWorktree(targetRoot);
+      if (!worktreeGen.isCurrent(token)) return;
+      worktreeState = wt;
+      if (!wt) {
+        branchCi = { available: false, summary: null };
+        landConfirm = false;
+        return;
+      }
+      try {
+        const ci = await loadMaviBranchCi(wt.root, wt.branch);
+        if (worktreeGen.isCurrent(token)) branchCi = ci;
+      } catch {
+        if (worktreeGen.isCurrent(token)) branchCi = { available: false, summary: null };
+      }
+    } catch {
+      if (worktreeGen.isCurrent(token)) {
+        worktreeState = null;
+        branchCi = { available: false, summary: null };
+        landConfirm = false;
+      }
+    }
   }
 
   // A different thread in this pane (the rail, a toast's "Open") starts clean.
@@ -466,6 +528,14 @@
   );
   let showNew = $derived(composing || maviStore.records.length === 0 || !record);
   $effect(() => onComposing?.(showNew));
+  $effect(() => onWorktreeState?.(showNew ? null : worktreeState));
+  $effect(() => onLandConfirmChange?.(landConfirm));
+  $effect(() => {
+    const targetRoot = !showNew && record?.target.kind === "local" ? record.target.root : null;
+    void $repoStore.generation;
+    void thread?.turn;
+    void refreshWorktreeBar(targetRoot);
+  });
 
   // Which open requests are on screen in this pane. The composer's "waiting
   // for your answer" bar points only at those that are not, so it never covers
@@ -704,6 +774,16 @@
         {@render headerExtra?.()}
       </div>
     </header>
+    {#if !showNew && record && worktreeState}
+      <MaviWorktreeBar
+        bind:this={worktreeBarRef}
+        bind:landConfirm
+        worktree={worktreeState}
+        ci={branchCi}
+        threadTitle={record.title}
+        onRefresh={() => refreshWorktreeBar(root)}
+      />
+    {/if}
 
     {#if showNew}
       <div class="flex-1 overflow-y-auto flex justify-center items-start mavi-new-wrap">
