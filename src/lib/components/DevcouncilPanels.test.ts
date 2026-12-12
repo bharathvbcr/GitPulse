@@ -104,7 +104,7 @@ describe("Settings → Agents", () => {
     // Policy pane's compact copy of it did.
     expect(settings).toMatch(/<ExternalToolsPanel onInstalled=\{\(tool\) => \{ if \(tool === "manvi"\) void harnessStore\.reconnect\(\); \}\} \/>/);
     expect(settings).toContain("<DevcouncilSuitePanel");
-    expect(settings).toContain("<AgentIntegrationPanel");
+    expect(settings).toContain("<AgentReadinessPanel");
   });
 
   it("scopes both panels to the agents section so they do not probe on every open", () => {

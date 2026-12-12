@@ -58,6 +58,8 @@
     SystemSettingsPane,
   } from "../../desktop/permissions";
   import Logo from "../Logo.svelte";
+  import AgentReadinessPanel from "../AgentReadinessPanel.svelte";
+  import { agentReadinessStore } from "../../stores/agentReadinessStore";
   import BrandMark from "../BrandMark.svelte";
 
   let {
@@ -171,7 +173,7 @@
           : step === "tasks"
             ? tasksOpen
             : step === "agents-setup"
-              ? agentsOpen || stackReady
+              ? $agentReadinessStore.snapshot?.machine_ready === true || $agentReadinessStore.tourSkipped
               : step === "permissions"
                 ? settingsVisited
                 : step === "tips" && tipsVisited,
@@ -628,6 +630,23 @@
             Waylode works out of the box and pairs with bundled MCP tools plus optional native CLIs when you want
             deeper automation.
           </p>
+          <div class="tour-tile" data-testid="tour-agent-readiness">
+            <AgentReadinessPanel
+              active={$tour.open && step === "agents-setup"}
+              repoPath={repositoryPath}
+              compact={true}
+              stage2InitiallyExpanded={false}
+            />
+          </div>
+          {#if $agentReadinessStore.snapshot?.machine_ready}
+            <p role="status" class="tour-success text-xs" data-testid="tour-agents-verified">
+              <Check size={15} /> Machine-wide agent connection and health checks passed.
+            </p>
+          {:else if $agentReadinessStore.tourSkipped}
+            <p role="status" class="text-xs text-textMuted" data-testid="tour-agents-skipped-note">
+              Agent setup skipped for now. You can revisit it anytime from Settings or the dock.
+            </p>
+          {/if}
           <div class="tour-tile space-y-2" data-testid="tour-tools-install">
             <div class="flex flex-wrap items-center justify-between gap-2">
               <span class="text-xs font-semibold text-textPrimary">Install DevCouncil &amp; Manvi</span>
@@ -728,6 +747,16 @@
             {/each}
           </div>
           <div class="flex flex-wrap gap-2">
+            {#if !$agentReadinessStore.snapshot?.machine_ready && !$agentReadinessStore.tourSkipped}
+              <button
+                type="button"
+                class="gp-btn"
+                data-testid="tour-agents-skip"
+                onclick={() => agentReadinessStore.skipTourAgentsSetup()}
+              >
+                Skip for now
+              </button>
+            {/if}
             <button type="button" class="gp-btn" onclick={onTools}>Advanced setup…</button>
             <button type="button" class="gp-btn" onclick={openAgentSettingsPanel}>
               <Bot size={14} /> Open Agent Settings

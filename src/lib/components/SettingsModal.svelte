@@ -127,8 +127,7 @@
     type ManviFocusId,
   } from "../ui/manviFocus";
   import DevcouncilSuitePanel from "./DevcouncilSuitePanel.svelte";
-  import AgentIntegrationPanel from "./AgentIntegrationPanel.svelte";
-  import AgentConnectPanel from "./AgentConnectPanel.svelte";
+  import AgentReadinessPanel from "./AgentReadinessPanel.svelte";
   import SessionAlertSettings from "./SessionAlertSettings.svelte";
   import AgentDefaultsSettings from "./AgentDefaultsSettings.svelte";
   import IsolationSettingsSection from "./IsolationSettingsSection.svelte";
@@ -2081,7 +2080,13 @@
                       </div>
                     {/if}
                     <div class="pt-3">
-                      <AgentConnectPanel active={isOpen && activeSection === "agents"} />
+                      <AgentReadinessPanel
+                        active={isOpen && activeSection === "agents"}
+                        repoPath={isOpen && activeSection === "agents"
+                          ? $repoStore.currentPath
+                          : null}
+                        stage2InitiallyExpanded={true}
+                      />
                     </div>
                   </div>
                 </section>
@@ -2110,17 +2115,6 @@
                         active={isOpen && activeSection === "agents"}
                       />
                     </div>
-                  </div>
-                </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["external-tools"])}>
-                  <!-- Part of the external-tools entry (it has no catalog row of
-                       its own), so it follows that entry's visibility. -->
-                  <div hidden={!shown("external-tools")}>
-                    <AgentIntegrationPanel
-                      repoPath={isOpen && activeSection === "agents"
-                        ? $repoStore.currentPath
-                        : null}
-                    />
                   </div>
                 </section>
                 </div>

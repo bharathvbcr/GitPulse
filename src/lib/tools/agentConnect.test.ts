@@ -217,10 +217,10 @@ describe("connect UI wiring", () => {
   });
 
   it("is reachable from Settings, the first-run card and the wizard's done step", () => {
-    expect(read("components/SettingsModal.svelte")).toContain("<AgentConnectPanel");
+    expect(read("components/SettingsModal.svelte")).toContain("<AgentReadinessPanel");
     expect(read("../App.svelte")).toContain('openSetupWizard("devmap", "connect")');
     const wizard = read("components/onboarding/SetupWizard.svelte");
-    expect(wizard).toContain("<AgentConnectPanel");
+    expect(wizard).toContain("<AgentReadinessPanel");
     expect(wizard).toMatch(/Connect your agent[\s\S]*Done/);
   });
 

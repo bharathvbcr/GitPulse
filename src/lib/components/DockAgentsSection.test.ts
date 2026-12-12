@@ -87,6 +87,20 @@ describe("DockAgentsSection", () => {
     expect(source).toContain("onclick={() => onLaunch(launcher.kind)}");
   });
 
+  it("renders a Not installed badge on uninstalled launchers and an Agent setup button when provided", () => {
+    const body = html({
+      launchers: [
+        { kind: "claude", label: "Claude", disabled: false, installed: true, title: "Start Claude" },
+        { kind: "codex", label: "Codex", disabled: false, installed: false, title: "Codex is not installed. Click to open Agent Setup." },
+      ],
+      onOpenReadiness: vi.fn(),
+    });
+    expect(body).toContain('data-testid="dock-agents-launch-missing-codex"');
+    expect(body).toContain("Not installed");
+    expect(body).not.toContain('data-testid="dock-agents-launch-missing-claude"');
+    expect(body).toContain('data-testid="dock-agents-open-readiness"');
+  });
+
   it("shows the empty state only when nothing runs anywhere", () => {
     const body = html({ here: [], elsewhere: [] });
     expect(body).toContain('data-testid="dock-agents-empty"');

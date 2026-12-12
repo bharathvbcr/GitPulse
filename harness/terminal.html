@@ -346,6 +346,39 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           case "cmd_set_recent_menu": return null;
           case "cmd_devcouncil_init": return {repo:args?.repoPath??"/fixture/GitPulse",state_dir:"/fixture/GitPulse/.devmap",exclude:{status:"already_ignored",source:"harness"},workspace_registry:null,workspace_reason:null,skipped_untrusted:[],skipped_unavailable:[],devmap_available:false};
           case "cmd_devmap_maybe_refresh": return {decision:"skip_unavailable",facts:{available:false,is_fresh:false,schema_ok:false,already_building:false},reason:null};
+          case "cmd_agent_readiness_status": return {
+            checked_at_ms: Date.now(),
+            overall: "ready",
+            machine_ready: true,
+            hosts: [
+              { key: "claude", label: "Claude Code", program: "claude", installed: true, resolved_path: "/usr/local/bin/claude", mcp_supported: true, mcp_registered: true, launcher_kind: "claude", install_hint: "npm install -g @anthropic-ai/claude-code" },
+              { key: "codex", label: "Codex", program: "codex", installed: true, resolved_path: "/usr/local/bin/codex", mcp_supported: true, mcp_registered: true, launcher_kind: "codex", install_hint: "npm install -g @openai/codex" },
+              { key: "agy", label: "Antigravity", program: "agy", installed: true, resolved_path: "/usr/local/bin/agy", mcp_supported: true, mcp_registered: true, launcher_kind: "agy", install_hint: "Install Antigravity" },
+              { key: "manvi", label: "Manvi", program: "manvi", installed: true, resolved_path: "/usr/local/bin/manvi", mcp_supported: false, mcp_registered: null, launcher_kind: "manvi", install_hint: "Install Manvi" },
+              { key: "grok", label: "Grok", program: "grok", installed: true, resolved_path: "/usr/local/bin/grok", mcp_supported: false, mcp_registered: null, launcher_kind: "grok", install_hint: "Install Grok" },
+            ],
+            connect_plan: { available: true, reason: "", mcp_path: "/usr/local/bin/waylode-mcp", hook_path: "/usr/local/bin/waylode-hook", agents_found: ["claude", "codex"], agent_commands: [], actions: [] },
+            probes: {
+              path_probe: { status: "pass", summary: "~/.local/bin is on your login-shell PATH", detail: "Verified ~/.local/bin is reachable.", remediation_commands: [], local_bin_on_path: true, shadowing_binaries: [], shell_name: "zsh" },
+              mcp_probe: { status: "pass", summary: "waylode-mcp stdio handshake passed", detail: "waylode-mcp 0.2.0", remediation_commands: [] },
+            },
+            repo_integration: null,
+          };
+          case "cmd_agent_readiness_apply_stage1": return {
+            results: [],
+            snapshot: {
+              checked_at_ms: Date.now(),
+              overall: "ready",
+              machine_ready: true,
+              hosts: [],
+              connect_plan: { available: true, reason: "", mcp_path: "/usr/local/bin/waylode-mcp", hook_path: "/usr/local/bin/waylode-hook", agents_found: [], agent_commands: [], actions: [] },
+              probes: {
+                path_probe: { status: "pass", summary: "~/.local/bin is on your login-shell PATH", detail: "Verified.", remediation_commands: [], local_bin_on_path: true, shadowing_binaries: [], shell_name: "zsh" },
+                mcp_probe: { status: "pass", summary: "waylode-mcp stdio handshake passed", detail: "waylode-mcp 0.2.0", remediation_commands: [] },
+              },
+              repo_integration: null,
+            },
+          };
           // What a file pane beside the terminal reads: the same 400-line
           // fixture the code view shows, so both ways of following a file
           // reference land on the same named line.

@@ -102,6 +102,9 @@
   import ExplorerRail from "./files/ExplorerRail.svelte";
   import DockHeader from "./DockHeader.svelte";
   import DockAgentsSection, { type DockAgentRow } from "./DockAgentsSection.svelte";
+  import AgentReadinessDrawer from "./AgentReadinessDrawer.svelte";
+  import { agentReadinessStore } from "../stores/agentReadinessStore";
+  import { isLauncherInstalled } from "../tools/agentReadiness";
   import DockConsoleSection, { type ConsoleExecutionEntry } from "./DockConsoleSection.svelte";
   import {
     clampExplorerSidebarWidth,
@@ -1929,12 +1932,25 @@
   const agentLaunchers = $derived(
     sessionTypes
       .filter((type) => isHandoffCapableLauncher(type.kind))
-      .map((type) => ({
-        kind: type.kind,
-        label: type.label,
-        disabled: !repoPath || !canCreateKind(type.kind),
-        title: capacityTitleFor(type.kind),
-      })),
+      .map((type) => {
+        const installed = isLauncherInstalled($agentReadinessStore.snapshot, type.kind);
+        if (installed === false) {
+          return {
+            kind: type.kind,
+            label: type.label,
+            disabled: false,
+            installed: false,
+            title: `${type.label} is not installed. Click to open Agent Setup.`,
+          };
+        }
+        return {
+          kind: type.kind,
+          label: type.label,
+          disabled: !repoPath || !canCreateKind(type.kind),
+          installed,
+          title: capacityTitleFor(type.kind),
+        };
+      }),
   );
   /** Agents here that want the reader: the dot on the header's Agents button. */
   const agentAttention = $derived(
@@ -1954,11 +1970,21 @@
     void tick().then(() => revealTab(id));
   }
   function launchAgent(kind: SessionKind) {
+    if (isLauncherInstalled($agentReadinessStore.snapshot, kind) === false) {
+      agentReadinessStore.openDrawer(kind);
+      return;
+    }
     const created = newTab(kind);
     if (!created) return;
     setSection("shell");
     void tick().then(() => revealTab(created));
   }
+
+  $effect(() => {
+    if (visible && section === "agents") {
+      void agentReadinessStore.ensureLoaded(repoPath || null);
+    }
+  });
   function goToAgentSession(key: string) {
     const session = $terminalSessions.find((candidate) => candidate.key === key);
     if (session) void goToSession(session);
@@ -8452,12 +8478,14 @@
         currentRepoPath={repoPath || null}
         currentRepoName={checkoutInfo?.label.repository ?? (repoPath ? displayName(repoPath) : null)}
         onOpenGlobalAgents={() => interfaceStore.setGlobalSurface("agents")}
+        onOpenReadiness={() => agentReadinessStore.openDrawer(null)}
         onSelect={selectAgentRow}
         onGoTo={goToAgentSession}
         onLaunch={launchAgent}
         onToggleFollow={() => { if (followAgent) stopFollowing(); else startFollowing(); }}
       />
     </div>
+    <AgentReadinessDrawer repoPath={repoPath || null} />
   {/if}
 
   {#if section === "console"}

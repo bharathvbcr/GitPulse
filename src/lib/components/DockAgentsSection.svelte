@@ -39,7 +39,7 @@
   interface Props {
     here: DockAgentRow[];
     elsewhere: DockAgentRow[];
-    launchers: { kind: SessionKind; label: string; disabled: boolean; title: string }[];
+    launchers: { kind: SessionKind; label: string; disabled: boolean; title: string; installed?: boolean | null }[];
     followAgent: boolean;
     canFollow: boolean;
     currentRepoPath?: string | null;
@@ -47,6 +47,7 @@
     initialGroupMode?: "auto" | "repo" | "flat";
     initialFilter?: DockAgentFilter;
     onOpenGlobalAgents?: () => void;
+    onOpenReadiness?: () => void;
     onSelect: (id: string) => void;
     onGoTo: (id: string) => void;
     onLaunch: (kind: SessionKind) => void;
@@ -64,6 +65,7 @@
     initialGroupMode = "auto",
     initialFilter = "all",
     onOpenGlobalAgents = undefined,
+    onOpenReadiness = undefined,
     onSelect,
     onGoTo,
     onLaunch,
@@ -395,15 +397,33 @@
           class="gp-btn"
           data-size="sm"
           data-testid="dock-agents-launch-{launcher.kind}"
+          data-installed={launcher.installed === false ? "false" : "true"}
           disabled={launcher.disabled}
           title={launcher.title}
           onclick={() => onLaunch(launcher.kind)}
         >
           <LauncherIcon kind={launcher.kind} size={12} class="shrink-0" />
           {launcher.label}
+          {#if launcher.installed === false}
+            <span class="gp-chip text-micro" data-tone="warn" data-testid="dock-agents-launch-missing-{launcher.kind}">
+              Not installed
+            </span>
+          {/if}
         </button>
       {/each}
       <div class="ml-auto flex items-center gap-1.5">
+        {#if onOpenReadiness}
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            data-testid="dock-agents-open-readiness"
+            title="Check agent CLIs, PATH, and Waylode MCP health"
+            onclick={onOpenReadiness}
+          >
+            Agent setup
+          </button>
+        {/if}
         <button
           type="button"
           class="gp-btn {followAgent ? 'text-accent bg-accent/15' : ''}"
