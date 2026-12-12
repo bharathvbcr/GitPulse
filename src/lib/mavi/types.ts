@@ -2,6 +2,7 @@
  * Mavi's typed model. Components read these shapes only; the agent's wire
  * format (Claude Code stream-json) stays inside `reduce.ts`.
  */
+import type { Omissions } from "../diff/turnCheckpoints";
 
 /** Where a thread's agent runs (`Target` in src-tauri/src/mavi/session.rs). */
 export type MaviTarget =
@@ -259,6 +260,23 @@ export interface TurnFiles {
   readonly reason: string | null;
 }
 
+/** A turn boundary checkpoint emitted by the local Mavi host (`mavi_turn_checkpoint`). */
+export interface MaviTurnCheckpoint {
+  readonly event: "turn_start" | "turn_end";
+  readonly outcome: string;
+  readonly id: string | null;
+  readonly refName: string | null;
+  readonly commit: string | null;
+  readonly tree: string | null;
+  readonly omissions: Omissions | null;
+  readonly reason: string | null;
+}
+
+export interface TurnCheckpoints {
+  readonly start: MaviTurnCheckpoint | null;
+  readonly end: MaviTurnCheckpoint | null;
+}
+
 export interface ThreadState {
   items: TimelineItem[];
   /** The newest turn number seen. */
@@ -277,6 +295,7 @@ export interface ThreadState {
   /** The host's receive time of the line being applied; null when unknown. Read while applying only. */
   lineAt: number | null;
   turnFiles: Record<number, TurnFiles>;
+  turnCheckpoints: Record<number, TurnCheckpoints>;
   stderr: string[];
   ended: string | null;
   lastSeq: number;

@@ -1446,3 +1446,178 @@ fn restore_turn_checkpoint_works_for_linked_worktree_without_detaching_head() {
         "refs/heads/other"
     );
 }
+
+#[test]
+fn restore_turn_checkpoint_paths_restores_subset_leaves_others_and_removes_post_checkpoint_files() {
+    let dir = init();
+    let root = dir.path();
+    std::fs::write(root.join("keep.txt"), "keep-v1\n").unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/auth.ts"), "export const v = 1;\n").unwrap();
+    git_ok(root, &["add", "keep.txt", "src/auth.ts"]);
+    git_ok(root, &["commit", "-q", "-m", "base files"]);
+
+    let rig = rig(5_000_000);
+    let captured = take(&dir, &rig.cfg);
+    assert_eq!(captured.outcome, CaptureOutcome::Captured, "{captured:?}");
+    let checkpoint_ref = captured.ref_name.unwrap();
+
+    // Mutate both files and add a new tracked file after the checkpoint.
+    std::fs::write(root.join("keep.txt"), "keep-v2\n").unwrap();
+    std::fs::write(root.join("src/auth.ts"), "export const v = 2;\n").unwrap();
+    std::fs::write(
+        root.join("src/session.ts"),
+        "export const createdAfter = true;\n",
+    )
+    .unwrap();
+    git_ok(root, &["add", "keep.txt", "src/auth.ts", "src/session.ts"]);
+    git_ok(root, &["commit", "-q", "-m", "turn 2 edits"]);
+
+    // Restore only src/auth.ts and src/session.ts; keep.txt must remain at v2.
+    let restored = restore_turn_checkpoint_paths(
+        root,
+        root,
+        &checkpoint_ref,
+        &["src/auth.ts".to_string(), "src/session.ts".to_string()],
+        false,
+    )
+    .unwrap();
+
+    assert_eq!(restored.checkpoint_ref, checkpoint_ref);
+    assert_eq!(restored.restored_paths, vec!["src/auth.ts".to_string()]);
+    assert_eq!(restored.removed_paths, vec!["src/session.ts".to_string()]);
+    assert!(restored.op_snapshot_ref.starts_with("refs/gitpulse/ops/"));
+    assert_eq!(
+        std::fs::read_to_string(root.join("src/auth.ts")).unwrap(),
+        "export const v = 1;\n"
+    );
+    assert!(
+        !root.join("src/session.ts").exists(),
+        "tracked file created after checkpoint should be removed"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("keep.txt")).unwrap(),
+        "keep-v2\n",
+        "unselected file must remain untouched"
+    );
+    assert_eq!(
+        git_ok(root, &["symbolic-ref", "-q", "HEAD"]),
+        "refs/heads/main"
+    );
+
+    let snapshots =
+        crate::engine::git_writer::GitWriter::list_op_snapshots(&path_of(&dir), 10).unwrap();
+    assert_eq!(snapshots.entries[0].op_ref, restored.op_snapshot_ref);
+    assert_eq!(
+        snapshots.entries[0].command,
+        "turn_checkpoint.restore_paths"
+    );
+}
+
+#[test]
+fn restore_turn_checkpoint_paths_rejects_traversal_absolute_nul_and_symlink_escapes() {
+    let dir = init();
+    let root = dir.path();
+    let rig = rig(6_000_000);
+    let captured = take(&dir, &rig.cfg);
+    let checkpoint_ref = captured.ref_name.unwrap();
+
+    let outside = tempfile::tempdir().unwrap();
+    let outside_file = outside.path().join("outside.txt");
+    std::fs::write(&outside_file, "secret\n").unwrap();
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(outside.path(), root.join("escape_link")).unwrap();
+    }
+
+    let empty_err =
+        restore_turn_checkpoint_paths(root, root, &checkpoint_ref, &[], true).unwrap_err();
+    assert!(!empty_err.is_empty());
+
+    for bad_path in [
+        "../outside.txt",
+        "sub/../../outside.txt",
+        "/etc/passwd",
+        "bad\0path.txt",
+        ".git/config",
+        "",
+    ] {
+        let err = restore_turn_checkpoint_paths(
+            root,
+            root,
+            &checkpoint_ref,
+            &[bad_path.to_string()],
+            true,
+        )
+        .unwrap_err();
+        assert!(!err.is_empty(), "expected rejection for {bad_path:?}");
+    }
+
+    #[cfg(unix)]
+    {
+        let symlink_err = restore_turn_checkpoint_paths(
+            root,
+            root,
+            &checkpoint_ref,
+            &["escape_link/outside.txt".to_string()],
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            symlink_err.contains("symlink") || symlink_err.contains("escapes"),
+            "{symlink_err}"
+        );
+    }
+
+    assert!(
+        refs_under(root, crate::engine::git_writer::OP_REF_PREFIX).is_empty(),
+        "rejected path-scoped restores must not write op snapshots"
+    );
+}
+
+#[test]
+fn restore_turn_checkpoint_paths_preserves_omitted_env_files() {
+    let dir = init();
+    let root = dir.path();
+    std::fs::write(root.join(".env"), "API_KEY=keep-me\n").unwrap();
+    std::fs::write(root.join(".env.local"), "LOCAL_SECRET=stay\n").unwrap();
+
+    let rig = rig(7_000_000);
+    let captured = take(&dir, &rig.cfg);
+    assert_eq!(captured.outcome, CaptureOutcome::Captured, "{captured:?}");
+    assert_eq!(captured.omissions.env_files, 2);
+    let checkpoint_ref = captured.ref_name.unwrap();
+
+    std::fs::write(root.join("tracked.txt"), "dirty-change\n").unwrap();
+
+    // Even if .env is included in paths alongside tracked.txt, it is untracked
+    // and omitted from the checkpoint tree, so it must never be deleted.
+    let restored = restore_turn_checkpoint_paths(
+        root,
+        root,
+        &checkpoint_ref,
+        &["tracked.txt".to_string(), ".env".to_string()],
+        true,
+    )
+    .unwrap();
+
+    assert_eq!(restored.restored_paths, vec!["tracked.txt".to_string()]);
+    assert!(
+        restored.removed_paths.is_empty(),
+        "untracked .env must not be removed: {:?}",
+        restored.removed_paths
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("tracked.txt")).unwrap(),
+        "base\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join(".env")).unwrap(),
+        "API_KEY=keep-me\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join(".env.local")).unwrap(),
+        "LOCAL_SECRET=stay\n"
+    );
+}

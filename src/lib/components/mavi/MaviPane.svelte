@@ -85,6 +85,7 @@
     onToggleChanges,
     onShowFile,
     onShowTurn,
+    onRestoreTurn,
     onOpenCustomize,
     onRequestEnd,
     onComposing,
@@ -106,6 +107,7 @@
     onToggleChanges: () => void;
     onShowFile: (path: string) => void;
     onShowTurn: (turn: number) => void;
+    onRestoreTurn?: (turn: number) => void;
     onOpenCustomize: () => void;
     onRequestEnd: (request: EndRequest) => void;
     /** Told whether the pane shows the new-thread form, so the page's changes column can step aside. */
@@ -762,6 +764,7 @@
           onDismissSummary={() => maviStore.clearSummary(record.key)}
           onAnswer={(requestId, decision, message) => maviStore.answer(record.key, requestId, decision, message)}
           onShowTurn={showTurn}
+          onRestoreTurn={(t) => onRestoreTurn?.(t)}
           onOpenFile={showFile}
           onOpenAttachment={openAttachmentFile}
         />

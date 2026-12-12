@@ -926,6 +926,7 @@ impl Session {
             note["attachments"] = json!(timeline_attachments);
         }
         self.note("mavi_user", note);
+        self.capture_turn_checkpoint(turn, crate::engine::turn_checkpoint::TurnEvent::TurnStart);
         let deliver = if self.has_backend_ctrl() {
             self.send_backend(super::codex::BackendControl::SendTurn {
                 text: text.trim_end().to_owned(),
@@ -1656,6 +1657,70 @@ impl Session {
         }
     }
 
+    /// Captures a turn checkpoint for local threads when `turn_checkpoints.enabled`
+    /// is set, records the ledger row, and emits a `mavi_turn_checkpoint` note.
+    fn capture_turn_checkpoint(&self, turn: u32, event: crate::engine::turn_checkpoint::TurnEvent) {
+        let MaviTarget::Local { root } = &self.target else {
+            return;
+        };
+        if !crate::tool_config::turn_checkpoint_settings().enabled {
+            return;
+        }
+        let label = format!("mavi turn {turn} ({})", event.as_str());
+        let cfg = crate::engine::turn_checkpoint::CaptureConfig::production();
+        let result = crate::engine::turn_checkpoint::capture_turn_checkpoint(
+            root,
+            &crate::engine::turn_checkpoint::CaptureRequest {
+                event,
+                session_id: Some(&self.id),
+                label: Some(&label),
+            },
+            &cfg,
+        );
+        crate::ledger::record_turn_checkpoint_event(
+            root,
+            Some(&self.id),
+            result.event.as_str(),
+            result.outcome.as_str(),
+            result.reason.as_deref(),
+            result.ref_name.as_deref(),
+            result.head.as_deref(),
+            &json!({
+                "untracked_found": result.omissions.untracked_found,
+                "untracked_admitted": result.omissions.untracked_admitted,
+                "untracked_omitted": result.omissions.untracked_omitted(),
+                "env_files": result.omissions.env_files,
+                "secret_flagged": result.omissions.secret_flagged,
+                "unreadable_or_special": result.omissions.unreadable_or_special,
+                "too_large": result.omissions.too_large,
+                "nested_repos": result.omissions.nested_repos,
+                "tool_state": result.omissions.tool_state,
+                "wholesale": result.omissions.wholesale,
+                "wholesale_detail": result.omissions.wholesale_detail,
+                "cap_files": result.omissions.cap_files,
+                "cap_bytes": result.omissions.cap_bytes,
+                "found_bytes": result.omissions.found_bytes,
+                "pruned": result.pruned,
+                "prune_error": result.prune_error,
+            }),
+            cfg.now_ms,
+        );
+        self.note(
+            "mavi_turn_checkpoint",
+            json!({
+                "turn": turn,
+                "event": result.event.as_str(),
+                "outcome": result.outcome.as_str(),
+                "id": result.id,
+                "ref_name": result.ref_name,
+                "commit": result.commit,
+                "tree": result.tree,
+                "omissions": result.omissions,
+                "reason": result.reason,
+            }),
+        );
+    }
+
     /// Fingerprints the worktree again and records what moved during the turn,
     /// off the processor thread (git status can take seconds).
     fn finish_turn(self: &Arc<Self>, baseline: Option<Fingerprint>, turn: u32) {
@@ -1686,6 +1751,7 @@ impl Session {
                     );
                 }
             }
+            me.capture_turn_checkpoint(turn, crate::engine::turn_checkpoint::TurnEvent::TurnEnd);
             me.core.lock().unwrap_or_else(|p| p.into_inner()).finishing = false;
         });
     }

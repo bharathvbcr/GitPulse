@@ -59,6 +59,7 @@
   let customizeOpen = $state(false);
   let focusPath = $state<string | null>(null);
   let focusTurn = $state<number | null>(null);
+  let restoreTurnRequest = $state<{ turn: number; nonce: number } | null>(null);
   let initError = $state<string | null>(null);
   let endDialogOpen = $state(false);
   let endDialogTarget = $state<EndRequest | null>(null);
@@ -229,8 +230,11 @@
   }
 
   let record = $derived(maviStore.openKey ? maviStore.record(maviStore.openKey) : undefined);
+  let summary = $derived(record ? maviStore.summaryOf(record) : null);
   let thread = $derived(record ? maviStore.timelines[record.key] : undefined);
   let root = $derived(record?.target.kind === "local" ? record.target.root : null);
+  let remote = $derived(record?.target.kind === "ssh");
+  let phase = $derived(summary?.phase ?? "idle");
   let hasChanges = $derived(thread ? hasAnyChange(thread) : false);
   let focusedComposing = $derived(!!composingPanes[maviStore.focusedPaneId]);
 
@@ -257,6 +261,7 @@
     changesFor = key;
     focusPath = null;
     focusTurn = null;
+    restoreTurnRequest = null;
   });
 
   function hideChanges() {
@@ -281,6 +286,13 @@
     focusTurn = turn;
     focusPath = null;
     changesOpen = true;
+  }
+
+  function requestRestoreTurn(turn: number) {
+    focusTurn = turn;
+    focusPath = null;
+    changesOpen = true;
+    restoreTurnRequest = { turn, nonce: (restoreTurnRequest?.nonce ?? 0) + 1 };
   }
 
   async function confirmEndSession(
@@ -366,6 +378,7 @@
           onToggleChanges={toggleChanges}
           onShowFile={showFile}
           onShowTurn={showTurn}
+          onRestoreTurn={requestRestoreTurn}
           onOpenCustomize={() => (customizeOpen = true)}
           onRequestEnd={(target) => {
             endDialogTarget = target;
@@ -412,9 +425,12 @@
         <MaviChanges
           {thread}
           {root}
+          {remote}
+          {phase}
           sessionId={record.sessionId}
           bind:focus={focusPath}
           bind:turn={focusTurn}
+          {restoreTurnRequest}
           onHide={hideChanges}
         />
       {/key}
