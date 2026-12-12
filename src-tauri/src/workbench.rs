@@ -1106,7 +1106,15 @@ impl WorkbenchState {
     /// builds the default one only when none is. Going through [`Self::worker`]
     /// with `None` instead would retire a model-selected enhancement worker
     /// mid-run just to ask a question that does not use the model.
-    fn worker_call_current(&self, method: &str, params: Value) -> Result<Value, WorkbenchError> {
+    pub(crate) fn is_open(&self) -> bool {
+        self.check_open().is_ok()
+    }
+
+    pub(crate) fn worker_call_current(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, WorkbenchError> {
         let worker = self.current_worker()?;
         self.call_worker(worker, method, params)
     }
@@ -1152,7 +1160,9 @@ impl WorkbenchState {
     /// that moves with a model selection, so going through [`Self::worker`]
     /// with `None` would retire a perfectly good enhancement worker mid-flight
     /// to learn something it had already told us.
-    fn worker_handshake(&self) -> Result<crate::harness::protocol::HelloResult, WorkbenchError> {
+    pub(crate) fn worker_handshake(
+        &self,
+    ) -> Result<crate::harness::protocol::HelloResult, WorkbenchError> {
         let worker = self.current_worker()?;
         if let Err(error) = self.check_open() {
             worker.shutdown();

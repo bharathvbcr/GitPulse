@@ -28,6 +28,7 @@
 pub(crate) mod alerts;
 pub mod codex;
 pub mod history;
+pub mod managed;
 pub mod session;
 pub mod ssh;
 pub mod summary;
@@ -364,15 +365,48 @@ fn start(
     request: StartRequest,
     emit: session::Emit,
 ) -> Result<MaviSummary, CommandError> {
+    start_with_workbench(state, None, request, emit)
+}
+
+fn start_with_workbench(
+    state: &MaviState,
+    workbench: Option<crate::workbench::WorkbenchState>,
+    request: StartRequest,
+    emit: session::Emit,
+) -> Result<MaviSummary, CommandError> {
     if request.backend != MaviBackend::Claude && request.host.is_some() {
         return Err(CommandError::plain(
-            "Codex and ACP Mavi threads currently run only in a local worktree.",
+            "Codex, ACP, and Manvi Mavi threads currently run only in a local worktree.",
         ));
     }
     if request.host.is_some() {
         refuse_unattended_remote(&request.mode)?;
     }
-    let claude_command_args = if request.backend == MaviBackend::Claude {
+
+    // Check whether local threads should delegate to Manvi managed runs over
+    // `manvi serve` after verifying `HelloResult::managed_adapter` (preserving
+    // 3-valued Present/Absent/Unknown). SSH threads always remain on `ssh.rs`.
+    let managed_dispatch = if request.host.is_none() {
+        workbench
+            .as_ref()
+            .map(|wb| managed::check_managed_dispatch(wb, request.backend))
+    } else {
+        None
+    };
+    let use_managed = matches!(
+        managed_dispatch,
+        Some(managed::ManagedDispatch::UseManaged { .. })
+    );
+
+    if request.backend == MaviBackend::Manvi && !use_managed {
+        let msg = match managed_dispatch {
+            Some(managed::ManagedDispatch::Fallback { notice, .. }) => notice,
+            _ => "Manvi local-LLM threads require `manvi serve` with `--workbench-db` and the `manvi` managed adapter.".to_owned(),
+        };
+        return Err(CommandError::plain(msg));
+    }
+
+    let claude_command_args = if request.backend == MaviBackend::Claude && !use_managed {
         Some(claude_args(&request)?)
     } else {
         None
@@ -510,87 +544,113 @@ fn start(
         crate::workbench::terminal_command::validate_model_id("model", m)?;
     }
 
-    let session = match request.backend {
-        MaviBackend::Claude => {
-            let args = claude_command_args.expect("claude args built");
-            let command = claude_command.expect("claude command built");
-            let mut history = earlier_turns(&request, &target)?;
-            history.resumed = resume_id;
-            let reconnect = match &target {
-                MaviTarget::Local { .. } => None,
-                MaviTarget::Ssh { host, dir } => {
-                    let host = host.clone();
-                    let dir = dir.clone();
-                    let base_request = request.clone();
-                    let _ = args;
-                    let factory: session::ReconnectFactory =
-                        Arc::new(move |observed_conv_id, current_mode| {
-                            let args =
-                                reconnect_args(&base_request, observed_conv_id, current_mode)?;
-                            let (program, path) = resolve("ssh")?;
-                            let mut command = ssh_command(&program, path);
-                            command.args(ssh::ssh_args(
-                                &host,
-                                &ssh::remote_command(&dir, "claude", &args),
-                            ));
-                            Ok(command)
-                        });
-                    Some(session::ReconnectPolicy {
-                        delays: ssh::SSH_RECONNECT_DELAYS.to_vec(),
-                        factory,
-                    })
-                }
-            };
-            Session::spawn_with_reconnect(
-                id.clone(),
-                target,
-                mode,
-                model,
-                command,
-                emit,
-                history,
-                reconnect,
-            )?
-        }
-        MaviBackend::Codex => {
-            let (approval_policy, sandbox_mode) =
-                codex::codex_policy_for_mode(&mode, request.acknowledged)?;
-            let (program, _) = resolve("codex")?;
-            let MaviTarget::Local { root } = &target else {
-                return Err(CommandError::plain("Codex requires a local worktree."));
-            };
-            let mut cfg =
-                crate::remote::codex_app_server::CodexLaunchConfig::default_for_repo(root);
-            cfg.program = PathBuf::from(program);
-            cfg.approval_policy = approval_policy;
-            cfg.sandbox_mode = sandbox_mode;
-            Session::spawn_codex(id.clone(), target, mode, model, cfg, emit, resume_id)?
-        }
-        MaviBackend::Acp => {
-            let launcher_id = request
-                .launcher_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    CommandError::plain("Select an ACP custom launcher profile first.")
-                })?;
-            let profile = crate::tool_config::custom_launcher(launcher_id).ok_or_else(|| {
-                CommandError::plain(format!("Unknown custom launcher '{launcher_id}'."))
-            })?;
-            if profile.mode != crate::tool_config::CustomLauncherMode::Acp {
-                return Err(CommandError::plain(format!(
-                    "Custom launcher '{launcher_id}' is configured for Terminal mode, not ACP."
-                )));
+    let session = if use_managed {
+        let MaviTarget::Local { root } = &target else {
+            return Err(CommandError::plain(
+                "Managed Manvi runs require a local worktree.",
+            ));
+        };
+        let cwd = root.clone();
+        let wb = workbench.expect("workbench present when use_managed");
+        Session::spawn_managed(
+            id.clone(),
+            request.backend,
+            target,
+            mode,
+            model,
+            cwd,
+            wb,
+            emit,
+            resume_id,
+        )?
+    } else {
+        match request.backend {
+            MaviBackend::Claude => {
+                let args = claude_command_args.expect("claude args built");
+                let command = claude_command.expect("claude command built");
+                let mut history = earlier_turns(&request, &target)?;
+                history.resumed = resume_id;
+                let reconnect = match &target {
+                    MaviTarget::Local { .. } => None,
+                    MaviTarget::Ssh { host, dir } => {
+                        let host = host.clone();
+                        let dir = dir.clone();
+                        let base_request = request.clone();
+                        let _ = args;
+                        let factory: session::ReconnectFactory =
+                            Arc::new(move |observed_conv_id, current_mode| {
+                                let args =
+                                    reconnect_args(&base_request, observed_conv_id, current_mode)?;
+                                let (program, path) = resolve("ssh")?;
+                                let mut command = ssh_command(&program, path);
+                                command.args(ssh::ssh_args(
+                                    &host,
+                                    &ssh::remote_command(&dir, "claude", &args),
+                                ));
+                                Ok(command)
+                            });
+                        Some(session::ReconnectPolicy {
+                            delays: ssh::SSH_RECONNECT_DELAYS.to_vec(),
+                            factory,
+                        })
+                    }
+                };
+                Session::spawn_with_reconnect(
+                    id.clone(),
+                    target,
+                    mode,
+                    model,
+                    command,
+                    emit,
+                    history,
+                    reconnect,
+                )?
             }
-            let MaviTarget::Local { root } = &target else {
-                return Err(CommandError::plain("ACP requires a local worktree."));
-            };
-            let cwd = root.clone();
-            let mut cfg = crate::acp::AcpLaunchConfig::new(profile.binary, &cwd);
-            cfg.args = profile.args;
-            cfg.env = profile.env;
-            Session::spawn_acp(id.clone(), target, mode, model, cfg, cwd, emit)?
+            MaviBackend::Codex => {
+                let (approval_policy, sandbox_mode) =
+                    codex::codex_policy_for_mode(&mode, request.acknowledged)?;
+                let (program, _) = resolve("codex")?;
+                let MaviTarget::Local { root } = &target else {
+                    return Err(CommandError::plain("Codex requires a local worktree."));
+                };
+                let mut cfg =
+                    crate::remote::codex_app_server::CodexLaunchConfig::default_for_repo(root);
+                cfg.program = PathBuf::from(program);
+                cfg.approval_policy = approval_policy;
+                cfg.sandbox_mode = sandbox_mode;
+                Session::spawn_codex(id.clone(), target, mode, model, cfg, emit, resume_id)?
+            }
+            MaviBackend::Acp => {
+                let launcher_id = request
+                    .launcher_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CommandError::plain("Select an ACP custom launcher profile first.")
+                    })?;
+                let profile = crate::tool_config::custom_launcher(launcher_id).ok_or_else(|| {
+                    CommandError::plain(format!("Unknown custom launcher '{launcher_id}'."))
+                })?;
+                if profile.mode != crate::tool_config::CustomLauncherMode::Acp {
+                    return Err(CommandError::plain(format!(
+                        "Custom launcher '{launcher_id}' is configured for Terminal mode, not ACP."
+                    )));
+                }
+                let MaviTarget::Local { root } = &target else {
+                    return Err(CommandError::plain("ACP requires a local worktree."));
+                };
+                let cwd = root.clone();
+                let mut cfg = crate::acp::AcpLaunchConfig::new(profile.binary, &cwd);
+                cfg.args = profile.args;
+                cfg.env = profile.env;
+                Session::spawn_acp(id.clone(), target, mode, model, cfg, cwd, emit)?
+            }
+            MaviBackend::Manvi => {
+                return Err(CommandError::plain(
+                    "Manvi local-LLM threads require `manvi serve` with the `manvi` managed adapter.",
+                ));
+            }
         }
     };
     let summary = session.summary();
@@ -666,11 +726,24 @@ fn tauri_emit(app: tauri::AppHandle) -> session::Emit {
 pub async fn cmd_mavi_start(
     app: tauri::AppHandle,
     state: tauri::State<'_, MaviState>,
+    workbench: tauri::State<'_, crate::workbench::WorkbenchState>,
     request: StartRequest,
 ) -> Result<MaviSummary, IpcError> {
     let state = state.inner().clone();
+    let workbench = workbench.inner().clone();
     let emit = tauri_emit(app);
-    off_thread(move || start(&state, request, emit)).await
+    off_thread(move || start_with_workbench(&state, Some(workbench), request, emit)).await
+}
+
+/// Reports live `HelloResult::managed_adapter` availability for local Mavi
+/// providers (preserving 3-valued `present`/`absent`/`unknown`) and any
+/// fallback notice when `manvi` or `--workbench-db` is unavailable.
+#[tauri::command(async)]
+pub async fn cmd_mavi_managed_providers(
+    workbench: tauri::State<'_, crate::workbench::WorkbenchState>,
+) -> Result<managed::ManagedProvidersReport, IpcError> {
+    let workbench = workbench.inner().clone();
+    off_thread(move || Ok(managed::inspect_managed_providers(&workbench))).await
 }
 
 /// Sends one user turn; returns the sequence number of its timeline line.

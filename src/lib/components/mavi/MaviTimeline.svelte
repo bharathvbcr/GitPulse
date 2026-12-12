@@ -286,6 +286,41 @@
     if (!end.ok) return end.subtype === "error_max_turns" ? "Hit the turn limit" : "Ended with an error";
     return end.summary?.category === "review_ready" ? "Ready for review" : end.summary?.category === "blocked" ? "Blocked" : "Done";
   }
+
+  let openEvidence = $state<Record<string, boolean>>({});
+
+  function verificationLabel(status: string): string {
+    switch (status.toLowerCase()) {
+      case "passed":
+      case "ok":
+        return "Passed";
+      case "failed":
+      case "error":
+        return "Failed";
+      case "degraded":
+      case "partial":
+        return "Degraded";
+      default:
+        return status.charAt(0).toUpperCase() + status.slice(1);
+    }
+  }
+
+  function verificationTone(status: string): "ok" | "warn" | "danger" | "neutral" {
+    switch (status.toLowerCase()) {
+      case "passed":
+      case "ok":
+        return "ok";
+      case "failed":
+      case "error":
+        return "danger";
+      case "degraded":
+      case "partial":
+      case "warned":
+        return "warn";
+      default:
+        return "neutral";
+    }
+  }
 </script>
 
 <svelte:window onpointerup={onPointerRelease} onpointercancel={onPointerRelease} ontouchend={onPointerRelease} />
@@ -447,6 +482,34 @@
               </button>
             {:else if files && !files.available}
               <span>· changes outside edit tools not tracked</span>
+            {/if}
+            {#if end.verification}
+              {@const evOpen = !!openEvidence[end.id]}
+              <div
+                class="w-full flex flex-wrap items-center gap-2 text-meta pt-0.5"
+                data-testid="mavi-turn-verification"
+                data-verification-status={end.verification.status}
+              >
+                <span class="gp-chip" data-tone={verificationTone(end.verification.status)}>
+                  Verification: {verificationLabel(end.verification.status)}
+                </span>
+                <span class="text-textMuted">{end.verification.summary}</span>
+                {#if end.verification.evidenceId || end.verification.details}
+                  <button
+                    type="button"
+                    class="text-accent hover:underline text-meta ml-auto"
+                    aria-expanded={evOpen}
+                    onclick={() => (openEvidence[end.id] = !evOpen)}
+                  >
+                    {evOpen ? "Hide evidence" : "View evidence"}
+                  </button>
+                {/if}
+                {#if evOpen}
+                  <div class="w-full gp-card px-2.5 py-2 mt-1 text-micro font-mono text-textMuted whitespace-pre-wrap select-text">
+                    {#if end.verification.evidenceId}Evidence ID: {end.verification.evidenceId}{"\n"}{/if}{#if end.verification.details}{end.verification.details}{:else}Recorded in Manvi dc-store ({end.verification.checksTotal} checks, {end.verification.checksSkipped} skipped).{/if}
+                  </div>
+                {/if}
+              </div>
             {/if}
             {#if end.summary?.needsAction}
               <div class="mavi-next w-full flex items-start gap-1.5 text-meta">

@@ -9,7 +9,45 @@ export type MaviTarget =
   | { readonly kind: "ssh"; readonly host: string; readonly dir: string };
 
 /** Backend agent runtime powering a Mavi thread (`MaviBackend` in session.rs). */
-export type MaviBackend = "claude" | "codex" | "acp";
+export type MaviBackend = "claude" | "codex" | "acp" | "manvi";
+
+/** 8-status Manvi policy verdict (`PolicyStatus` in src-tauri/src/harness/policy.rs). */
+export type MaviPolicyStatus =
+  | "allowed"
+  | "demoted"
+  | "granted"
+  | "widened"
+  | "degraded"
+  | "warned"
+  | "blocked"
+  | "unchecked";
+
+export interface MaviPolicyVerdict {
+  readonly status: MaviPolicyStatus;
+  readonly reason: string | null;
+  readonly rule: string | null;
+  readonly risk: string | null;
+  readonly fallbackReason: string | null;
+}
+
+/** 3-valued Manvi managed adapter availability (`ManagedAdapter` in protocol.rs). */
+export type ManagedAdapterState = "present" | "absent" | "unknown";
+
+export interface ManagedProviderAvailability {
+  readonly backend: MaviBackend;
+  readonly provider: string;
+  readonly managedAdapter: ManagedAdapterState;
+  readonly available: boolean;
+  readonly reason?: string | null;
+}
+
+export interface ManagedProvidersReport {
+  readonly manviAvailable: boolean;
+  readonly workbenchReady: boolean;
+  readonly socketMode: boolean;
+  readonly notice?: string | null;
+  readonly providers: readonly ManagedProviderAvailability[];
+}
 
 /** The host's phase for a thread (`Phase` in session.rs). */
 export type MaviPhase = "ready" | "idle" | "working" | "approval" | "ended";
@@ -35,6 +73,12 @@ export interface MaviSummary {
   readonly exit_ok: boolean;
   /** How the last turn ended: "ok", "failed" or "interrupted"; null before any. */
   readonly last_turn: string | null;
+  /** True when delegated to a Manvi managed run over `manvi serve`. */
+  readonly managed?: boolean;
+  /** Backing Manvi managed run ID when `managed` is true. */
+  readonly managed_run_id?: string;
+  /** Checkout lease state reported by Manvi (`active`, `released`, etc.). */
+  readonly checkout_lease?: string;
 }
 
 export interface MaviEntry {
@@ -196,6 +240,10 @@ export interface ToolItem {
     reason: string | null;
     /** Set when the host withheld the request's input (its size in bytes). */
     hiddenBytes?: number;
+    /** Manvi decision row id when delegated to a managed run. */
+    decisionId?: string | null;
+    /** 8-status Manvi policy verdict evaluated for this approval request. */
+    policyVerdict?: MaviPolicyVerdict | null;
   } | null;
   /** Running in the background after its call returned. */
   background: boolean;
@@ -228,6 +276,15 @@ export interface TurnSummary {
   readonly needsAction: string;
 }
 
+export interface TurnVerification {
+  readonly status: string;
+  readonly summary: string;
+  readonly checksTotal: number;
+  readonly checksSkipped: number;
+  readonly evidenceId: string | null;
+  readonly details: string | null;
+}
+
 export interface TurnEndItem {
   readonly kind: "turn_end";
   readonly id: string;
@@ -240,6 +297,8 @@ export interface TurnEndItem {
   /** This turn's cost: the cumulative total minus the previous total. */
   readonly costUsd: number | null;
   summary: TurnSummary | null;
+  /** Synced `work.verify.task` verdict from Manvi's dc-store, when available. */
+  verification?: TurnVerification | null;
   /** An earlier turn read from the transcript: no duration or cost is known. */
   readonly history: boolean;
 }
