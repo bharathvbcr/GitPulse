@@ -22,6 +22,7 @@
   import { onMount, tick, type Snippet } from "svelte";
   import {
     ArrowRightLeft,
+    Clock,
     Columns2,
     Laptop,
     MessagesSquare,
@@ -29,6 +30,7 @@
     PanelLeftOpen,
     PanelRightOpen,
     Paperclip,
+    Pause,
     Play,
     RotateCcw,
     Server,
@@ -56,6 +58,7 @@
   import { openApprovals } from "../../mavi/reduce";
   import { collectChanges, hasAnyChange } from "../../mavi/changes";
   import { STATUS_LABEL, statusTone, targetLabel } from "../../mavi/threads";
+  import { cooldownStore, formatCountdown, formatResetClock } from "../../workbench/cooldownStore.svelte";
   import { maviPrefs } from "../../mavi/prefs.svelte";
   import { LAYERS } from "../../ui/layers";
   import MaviTimeline from "./MaviTimeline.svelte";
@@ -451,6 +454,11 @@
   let movable = $derived(record ? canContinueInTerminal(record) : { ok: false as const, reason: "" });
   let working = $derived(summary?.phase === "working" || summary?.phase === "approval");
   let running = $derived(!!summary && summary.phase !== "ended");
+  let cooldown = $derived(
+    record?.sessionId
+      ? cooldownStore.forSession(record.sessionId) ?? summary?.cooldown ?? null
+      : null,
+  );
   let approvals = $derived(thread ? openApprovals(thread) : []);
   let status = $derived(record ? maviStore.status(record) : null);
   let hasChanges = $derived(thread ? hasAnyChange(thread) : false);
@@ -775,6 +783,73 @@
       <MaviChildTabs threadKey={record.key} onAsk={(text) => maviStore.send(record.key, text)} />
       {#if running}
         <MaviSharedContextBar threadKey={record.key} />
+        {#if cooldown}
+          {@const remainingMs = cooldownStore.remainingMs(cooldown)}
+          {@const resetClock = formatResetClock(cooldown.resume_at_ms)}
+          <div class="mavi-cooldown-wrap">
+            <div class="mavi-lane">
+              <div
+                class="mavi-cooldown-bar flex flex-wrap items-center justify-between gap-2.5"
+                role="status"
+                aria-live="polite"
+                data-testid="mavi-cooldown-bar"
+              >
+                <div class="flex items-center gap-2 min-w-0 text-xs text-textPrimary">
+                  <Clock size={14} class="text-warn shrink-0" aria-hidden="true" />
+                  <span class="truncate">
+                    {#if cooldown.retry_cap_reached}
+                      Usage limit reached · Auto-resume stopped after {cooldown.max_attempts} retries
+                    {:else if cooldown.paused}
+                      Usage limit reached · Auto-resume paused ({formatCountdown(remainingMs)} remaining)
+                    {:else}
+                      Usage limit reached · Auto-resume in
+                      <span class="mavi-cooldown-time text-warn">{formatCountdown(remainingMs)}</span>{#if resetClock} ({resetClock}){/if}{#if cooldown.stagger_total > 1} · Stagger slot {cooldown.stagger_slot} of {cooldown.stagger_total}{/if}
+                    {/if}
+                  </span>
+                </div>
+                <div class="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-variant="primary"
+                    data-size="sm"
+                    data-testid="mavi-cooldown-resume-btn"
+                    onclick={() => void cooldownStore.resumeNow(cooldown.id)}
+                  >
+                    Resume now
+                  </button>
+                  {#if !cooldown.retry_cap_reached}
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-variant="ghost"
+                      data-size="sm"
+                      aria-pressed={cooldown.paused}
+                      data-testid="mavi-cooldown-pause-btn"
+                      onclick={() => void cooldownStore.togglePause(cooldown)}
+                    >
+                      {#if cooldown.paused}
+                        <Play size={11} aria-hidden="true" /> Resume timer
+                      {:else}
+                        <Pause size={11} aria-hidden="true" /> Pause auto-resume
+                      {/if}
+                    </button>
+                  {/if}
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-variant="ghost"
+                    data-size="sm"
+                    data-testid="mavi-cooldown-cancel-btn"
+                    onclick={() => void cooldownStore.cancel(cooldown.id)}
+                  >
+                    Cancel auto-resume
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        {/if}
         {#key record.key}
           <MaviComposer
             bind:this={composerRef}
@@ -943,5 +1018,18 @@
   .mavi-drop-overlay {
     border: 2px dashed rgb(var(--c-accent) / 0.65);
     background: rgb(var(--c-accent) / 0.08);
+  }
+  .mavi-cooldown-wrap {
+    padding: 4px 0 8px;
+  }
+  .mavi-cooldown-bar {
+    padding: 8px 12px;
+    border-radius: var(--gp-r-lg);
+    border: 1px solid rgb(var(--c-warn) / 0.35);
+    background: rgb(var(--c-warn) / 0.08);
+  }
+  .mavi-cooldown-time {
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
   }
 </style>

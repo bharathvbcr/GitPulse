@@ -21,6 +21,7 @@ pub(crate) mod agy_plugin;
 pub(crate) mod ci_watch;
 pub(crate) mod claude_hook;
 pub mod conversation;
+pub mod cooldown_scheduler;
 #[doc(hidden)]
 #[cfg(feature = "gui")]
 pub mod external_changes;

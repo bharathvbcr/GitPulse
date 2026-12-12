@@ -65,6 +65,7 @@ pub enum SessionEndState {
     Running,
     ExitedClean,
     ExitedSignal,
+    RateLimited,
     AppQuit,
     Lost,
     Unreadable,
@@ -1130,6 +1131,51 @@ impl SessionLedger {
         changed
     }
 
+    /// Marks an exited terminal session as [`SessionEndState::RateLimited`] so it
+    /// surfaces as a resumable recovery offer once its provider cooldown expires.
+    pub fn mark_rate_limited(&self, terminal_id: &str, detail: Option<&str>) -> bool {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = now_ms();
+        let detail = detail.map(str::trim).filter(|s| !s.is_empty());
+        let mut changed = false;
+        for entry in guard.entries.iter_mut().rev() {
+            let Entry::Valid(row) = entry else { continue };
+            if row.terminal_id.as_deref() != Some(terminal_id) {
+                continue;
+            }
+            if row.withdrawn || row.end_state == SessionEndState::AppQuit {
+                return false;
+            }
+            if row.end_state != SessionEndState::RateLimited {
+                row.end_state = SessionEndState::RateLimited;
+                changed = true;
+            }
+            if row.ended_at.is_none() {
+                row.ended_at = Some(now);
+                changed = true;
+            }
+            let before_native = row.native_id.clone();
+            ensure_agy_fallback(row);
+            if row.native_id != before_native {
+                changed = true;
+            }
+            if let Some(msg) = detail {
+                if row.last_error.as_deref() != Some(msg) {
+                    row.last_error = Some(msg.to_owned());
+                    changed = true;
+                }
+            }
+            break;
+        }
+        if changed {
+            self.persist_locked(&guard.entries);
+        }
+        changed
+    }
+
     /// Startup reconciliation: any non-withdrawn `Running` row whose
     /// `terminal_id` is absent from `live_terminal_ids` (left behind by
     /// `SIGKILL`, crash, or reboot) transitions to [`SessionEndState::Lost`].
@@ -1619,15 +1665,18 @@ fn is_offer_end_state(state: SessionEndState) -> bool {
         SessionEndState::AppQuit
             | SessionEndState::Lost
             | SessionEndState::ExitedSignal
+            | SessionEndState::RateLimited
             | SessionEndState::Unreadable
     )
 }
 
 /// The conversation a row belongs to: its launcher and native id. The agy
-/// "continue" sentinel names no conversation, so it has no key.
+/// and codex "continue" sentinels name no specific conversation, so they have no key.
 fn conversation_key(row: &StoredRow) -> Option<(String, String)> {
     let native = row.native_id.as_deref()?;
-    if native == terminal_command::AGY_CONTINUE_SENTINEL {
+    if native == terminal_command::AGY_CONTINUE_SENTINEL
+        || native == terminal_command::CODEX_CONTINUE_SENTINEL
+    {
         return None;
     }
     Some((row.launcher.clone(), native.to_owned()))
@@ -1636,6 +1685,8 @@ fn conversation_key(row: &StoredRow) -> Option<(String, String)> {
 fn ensure_agy_fallback(row: &mut StoredRow) {
     if row.launcher == "agy" && row.native_id.is_none() {
         row.native_id = Some(terminal_command::AGY_CONTINUE_SENTINEL.to_owned());
+    } else if row.launcher == "codex" && row.native_id.is_none() {
+        row.native_id = Some(terminal_command::CODEX_CONTINUE_SENTINEL.to_owned());
     }
 }
 
@@ -1654,7 +1705,9 @@ fn normalize_launcher(raw: &str) -> String {
 
 fn sanitize_native_id(launcher: &str, native_id: Option<&str>) -> Option<String> {
     let sid = native_id.map(str::trim).filter(|s| !s.is_empty())?;
-    if launcher == "agy" && sid == terminal_command::AGY_CONTINUE_SENTINEL {
+    if (launcher == "agy" && sid == terminal_command::AGY_CONTINUE_SENTINEL)
+        || (launcher == "codex" && sid == terminal_command::CODEX_CONTINUE_SENTINEL)
+    {
         return Some(sid.to_owned());
     }
     if terminal_command::is_canonical_uuid(sid) {

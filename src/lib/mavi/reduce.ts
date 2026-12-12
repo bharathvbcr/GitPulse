@@ -16,6 +16,12 @@
  * - Unknown line types are skipped, never an error.
  */
 import { MAVI_MODES } from "./client";
+import {
+  formatCompactRemaining,
+  formatResetClock,
+  parseResetFromText,
+  parseResetTimestampMs,
+} from "../workbench/cooldownStore.svelte";
 import type {
   AssistantItem,
   BackgroundTask,
@@ -51,6 +57,7 @@ export function emptyThread(): ThreadState {
     stderr: [],
     ended: null,
     lastSeq: 0,
+    rateLimit: null,
   };
 }
 
@@ -655,9 +662,64 @@ function onMavi(state: ThreadState, line: Json): void {
     case "mavi_redacted":
       push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "info", text: "A line held a credential and was withheld." });
       break;
+    case "mavi_rate_limit":
+      onRateLimit(state, line, true);
+      break;
     default:
       break;
   }
+}
+
+function onRateLimit(state: ThreadState, json: Json, isSynthetic: boolean): void {
+  const info = obj(json.rate_limit_info) ?? json;
+  const status = str(info.status);
+  if (!isSynthetic && (!status || status === "allowed" || status === "allowed_warning")) {
+    return;
+  }
+  const nowMs = state.lineAt ?? Date.now();
+  let resetsAtMs =
+    parseResetTimestampMs(info.resets_at, nowMs) ??
+    parseResetTimestampMs(info.resetsAt, nowMs) ??
+    parseResetTimestampMs(info.reset_at, nowMs) ??
+    parseResetTimestampMs(info.resetAt, nowMs) ??
+    parseResetTimestampMs(json.resets_at, nowMs) ??
+    parseResetTimestampMs(json.resetsAt, nowMs);
+  let retryAfterSeconds =
+    num(info.retry_after_seconds) ??
+    num(info.retryAfterSeconds) ??
+    num(info.retry_after) ??
+    num(json.retry_after_seconds) ??
+    num(json.retryAfterSeconds) ??
+    num(json.retry_after);
+  const message =
+    str(info.message) ??
+    str(json.message) ??
+    str(info.detail) ??
+    null;
+  if (resetsAtMs === null && retryAfterSeconds === null && message) {
+    const parsed = parseResetFromText(message, nowMs);
+    resetsAtMs = parsed.resetsAtMs;
+    retryAfterSeconds = parsed.retryAfterSeconds;
+  }
+  if (resetsAtMs === null && retryAfterSeconds !== null && retryAfterSeconds > 0) {
+    resetsAtMs = nowMs + Math.round(retryAfterSeconds * 1000);
+  }
+  state.rateLimit = {
+    resetsAtMs,
+    retryAfterSeconds,
+    message,
+  };
+  let text = "The agent hit a usage limit.";
+  if (resetsAtMs !== null && resetsAtMs > nowMs) {
+    const clock = formatResetClock(resetsAtMs);
+    const rel = formatCompactRemaining(resetsAtMs - nowMs);
+    text = clock
+      ? `Usage limit reached — resets in ${rel} (${clock}).`
+      : `Usage limit reached — resets in ${rel}.`;
+  } else if (message) {
+    text = `Usage limit reached: ${message}`;
+  }
+  push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "warn", text });
 }
 
 /**
@@ -700,13 +762,8 @@ export function applyLine(state: ThreadState, line: string, seq = 0, at: number 
       return onResult(state, json, s);
     case "system":
       return onSystem(state, json, s);
-    case "rate_limit_event": {
-      const status = str(obj(json.rate_limit_info)?.status);
-      if (status && status !== "allowed" && status !== "allowed_warning") {
-        push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "warn", text: "The agent hit a usage limit." });
-      }
-      return;
-    }
+    case "rate_limit_event":
+      return onRateLimit(state, json, false);
     default:
       return;
   }

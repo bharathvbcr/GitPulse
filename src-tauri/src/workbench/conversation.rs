@@ -1012,7 +1012,7 @@ fn answer(session: &str, found: Transcript) -> ConversationTranscript {
 /// Checks whether `provider` exposes an on-disk transcript locator that can
 /// prove a conversation exists before offering or running `--resume`.
 pub fn has_transcript_locator(provider: &str) -> bool {
-    matches!(provider.trim(), "claude" | "agy" | "antigravity")
+    matches!(provider.trim(), "claude" | "agy" | "antigravity" | "codex")
 }
 
 /// Result of verifying whether a recorded session can be resumed right now.
@@ -1056,6 +1056,21 @@ pub(crate) fn check_session_resumability_with(
         };
     };
     if provider == "agy" && sid == super::terminal_command::AGY_CONTINUE_SENTINEL {
+        if !cwd.is_dir() {
+            return ProviderResumability {
+                resumable: false,
+                reason: Some(format!(
+                    "Working directory no longer exists: {}",
+                    cwd.display()
+                )),
+            };
+        }
+        return ProviderResumability {
+            resumable: true,
+            reason: None,
+        };
+    }
+    if provider == "codex" && sid == super::terminal_command::CODEX_CONTINUE_SENTINEL {
         if !cwd.is_dir() {
             return ProviderResumability {
                 resumable: false,
@@ -1116,11 +1131,73 @@ pub fn check_session_resumability(
         if prov == "agy" || prov == "antigravity" {
             let homes = antigravity_homes();
             search_antigravity_homes(&homes, sid)
+        } else if prov == "codex" {
+            let homes = codex_homes();
+            search_codex_homes(&homes, sid)
         } else {
             let configs = claude_config_dirs();
             search_claude_configs(&configs, sid)
         }
     })
+}
+
+fn codex_homes() -> Vec<PathBuf> {
+    let mut homes = Vec::new();
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+    if let Some(env_home) = var("CODEX_HOME") {
+        homes.push(PathBuf::from(env_home));
+    }
+    if let Some(home) = var("HOME")
+        .or_else(|| var("USERPROFILE"))
+        .map(PathBuf::from)
+    {
+        let default_home = home.join(".codex");
+        if !homes.contains(&default_home) {
+            homes.push(default_home);
+        }
+    }
+    homes
+}
+
+fn search_codex_homes(homes: &[PathBuf], sid: &str) -> Transcript {
+    let needle = sid.to_ascii_lowercase();
+    for home in homes {
+        let sessions_dir = home.join("sessions");
+        if !sessions_dir.is_dir() {
+            continue;
+        }
+        if search_codex_dir(&sessions_dir, &needle, 4) {
+            return Transcript::Found;
+        }
+    }
+    Transcript::Absent
+}
+
+fn search_codex_dir(dir: &Path, needle: &str, depth: usize) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if search_codex_dir(&path, needle, depth - 1) {
+                return true;
+            }
+        } else if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            let lower = name.to_ascii_lowercase();
+            if lower.ends_with(".jsonl") && lower.contains(needle) {
+                if let Ok(meta) = entry.metadata() {
+                    if meta.len() > 0 {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Checks whether a saved transcript exists for `provider` and canonical UUID `session`.
@@ -1131,6 +1208,9 @@ pub(crate) fn has_saved_transcript(provider: &str, session: &str) -> bool {
     if provider == "agy" || provider == "antigravity" {
         let homes = antigravity_homes();
         matches!(search_antigravity_homes(&homes, session), Transcript::Found)
+    } else if provider == "codex" {
+        let homes = codex_homes();
+        matches!(search_codex_homes(&homes, session), Transcript::Found)
     } else if provider == "claude" {
         let configs = claude_config_dirs();
         matches!(search_claude_configs(&configs, session), Transcript::Found)
@@ -1610,7 +1690,7 @@ mod tests {
     #[test]
     fn provider_without_transcript_locator_and_shells_are_not_resumable_with_reasons() {
         let cwd = tempfile::tempdir().unwrap();
-        for provider in ["codex", "grok", "manvi"] {
+        for provider in ["grok", "manvi"] {
             let status =
                 super::check_session_resumability_with(provider, Some(ID), cwd.path(), |_, _| {
                     unreachable!("locator should not be called")

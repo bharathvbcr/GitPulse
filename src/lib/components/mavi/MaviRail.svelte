@@ -13,6 +13,7 @@
   import { maviStore } from "../../mavi/store.svelte";
   import { stepRailThreadKey } from "../../mavi/triageJump";
   import { STATUS_LABEL, STATUS_PRIORITY, statusTone, targetLabel, type ThreadRecord } from "../../mavi/threads";
+  import { cooldownStore, formatCompactRemaining } from "../../workbench/cooldownStore.svelte";
   import { formatAge } from "../../storage/format";
   import { createAdaptiveTimer } from "../../runtime/adaptiveTimer";
 
@@ -206,6 +207,7 @@
         {#each group.records as record (record.key)}
           {@const status = maviStore.status(record)}
           {@const tone = statusTone(status)}
+          {@const cooldown = record.sessionId ? cooldownStore.forSession(record.sessionId) ?? maviStore.summaryOf(record)?.cooldown ?? null : null}
           <li
             class="mavi-thread"
             class:mavi-thread-open={maviStore.openKey === record.key}
@@ -250,7 +252,11 @@
                 <span class="min-w-0 flex-1">
                   <span class="block truncate text-xs text-textPrimary">{record.title}</span>
                   <span class="block text-micro" class:text-warn={tone === "warn"} class:text-danger={tone === "danger"} class:text-textMuted={tone !== "warn" && tone !== "danger"}>
-                    {STATUS_LABEL[status]}{record.lastActivityAt ? ` · ${age(record.lastActivityAt)}` : ""}
+                    {#if status === "rate_limited" && cooldown}
+                      {STATUS_LABEL[status]} · {cooldown.paused ? "Paused" : formatCompactRemaining(cooldownStore.remainingMs(cooldown))}
+                    {:else}
+                      {STATUS_LABEL[status]}{record.lastActivityAt ? ` · ${age(record.lastActivityAt)}` : ""}
+                    {/if}
                   </span>
                 </span>
               </button>

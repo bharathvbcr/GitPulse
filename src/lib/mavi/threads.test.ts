@@ -94,7 +94,8 @@ describe("labels", () => {
   });
 
   it("gives every status a tone", () => {
-    expect(["needs_you", "working", "background", "failed", "review", "done", "idle", "not_running"].map((s) => statusTone(s as never))).toEqual([
+    expect(["needs_you", "rate_limited", "working", "background", "failed", "review", "done", "idle", "not_running"].map((s) => statusTone(s as never))).toEqual([
+      "warn",
       "warn",
       "accent",
       "accent",

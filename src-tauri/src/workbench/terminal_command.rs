@@ -920,6 +920,9 @@ pub(crate) fn is_canonical_uuid(id: &str) -> bool {
 /// signal or app quit before reporting a conversation UUID, resolved by
 /// [`resume`] into `agy --continue --add-dir <checkout>`.
 pub const AGY_CONTINUE_SENTINEL: &str = "__agy_continue__";
+/// Sentinel `session_id` used when resuming the most recent Codex CLI session
+/// in a checkout (`codex resume --last`).
+pub const CODEX_CONTINUE_SENTINEL: &str = "__codex_continue__";
 
 /// The provider-specific flag pair that assigns a *fresh* conversation id
 /// ahead of launch (`claude --session-id <uuid>`).
@@ -993,6 +996,17 @@ pub fn resume(provider: &str, session_id: &str, checkout: &Path) -> Result<Vec<S
                 ));
             }
             Ok(vec!["--conversation".into(), sid.to_ascii_lowercase()])
+        }
+        "codex" => {
+            if sid == CODEX_CONTINUE_SENTINEL {
+                return Ok(vec!["resume".into(), "--last".into()]);
+            }
+            if !is_canonical_uuid(sid) {
+                return Err(format!(
+                    "Codex resume requires a canonical session UUID, got {sid:?}."
+                ));
+            }
+            Ok(vec!["resume".into(), sid.to_ascii_lowercase()])
         }
         _ => Err(format!(
             "Provider {provider:?} does not support resuming conversations from Waylode."
@@ -4092,7 +4106,15 @@ mod hook_launch_tests {
             super::resume("agy", super::AGY_CONTINUE_SENTINEL, repo).unwrap(),
             vec!["--continue", "--add-dir", "/tmp/repo"]
         );
-        assert!(super::resume("codex", SID, repo).is_err());
+        assert_eq!(
+            super::resume("codex", SID, repo).unwrap(),
+            vec!["resume", SID]
+        );
+        assert_eq!(
+            super::resume("codex", super::CODEX_CONTINUE_SENTINEL, repo).unwrap(),
+            vec!["resume", "--last"]
+        );
+        assert!(super::resume("codex", "not-a-uuid", repo).is_err());
         assert!(super::resume("grok", SID, repo).is_err());
         assert!(super::resume("", SID, repo).is_err());
         assert!(super::resume("claude", "not-a-uuid", repo).is_err());

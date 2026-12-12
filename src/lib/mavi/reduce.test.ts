@@ -463,3 +463,58 @@ describe("mavi_mode", () => {
     expect(state.items).toHaveLength(countBefore);
   });
 });
+
+describe("rate_limit_event and mavi_rate_limit", () => {
+  it("parses resets_at from rate_limit_event and ignores allowed statuses", () => {
+    const now = Date.UTC(2026, 5, 1, 12, 0, 0);
+    const state = emptyThread();
+
+    applyLine(state, JSON.stringify({ type: "rate_limit_event", rate_limit_info: { status: "allowed" } }), 1, now);
+    expect(state.items).toHaveLength(0);
+    expect(state.rateLimit).toBeNull();
+
+    const resetsAtSec = Math.floor((now + 15 * 60_000) / 1000);
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "rate_limit_event",
+        rate_limit_info: { status: "rejected", resets_at: resetsAtSec },
+      }),
+      2,
+      now,
+    );
+    expect(state.rateLimit?.resetsAtMs).toBe(resetsAtSec * 1000);
+    expect(state.items.at(-1)).toMatchObject({
+      kind: "notice",
+      tone: "warn",
+    });
+    expect((state.items.at(-1) as { text: string }).text).toContain("resets in 15m");
+  });
+
+  it("parses synthetic mavi_rate_limit with retry_after_seconds and fallback message", () => {
+    const now = Date.UTC(2026, 5, 1, 12, 0, 0);
+    const state = emptyThread();
+
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "mavi_rate_limit",
+        provider: "codex",
+        retry_after_seconds: 600,
+        message: "Codex usage limit exceeded",
+      }),
+      1,
+      now,
+    );
+    expect(state.rateLimit).toEqual({
+      resetsAtMs: now + 600_000,
+      retryAfterSeconds: 600,
+      message: "Codex usage limit exceeded",
+    });
+    expect(state.items.at(-1)).toMatchObject({
+      kind: "notice",
+      tone: "warn",
+    });
+    expect((state.items.at(-1) as { text: string }).text).toContain("resets in 10m");
+  });
+});

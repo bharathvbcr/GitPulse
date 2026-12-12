@@ -107,6 +107,8 @@
     "allow-cmd-config-export",
     "allow-cmd-config-import",
     "allow-cmd-conflict-snapshot",
+    "allow-cmd-cooldown-action",
+    "allow-cmd-cooldown-list",
     "allow-cmd-create-branch",
     "allow-cmd-create-tag",
     "allow-cmd-daemon-status",
