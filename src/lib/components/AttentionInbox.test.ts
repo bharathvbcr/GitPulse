@@ -68,6 +68,7 @@ describe("AttentionInbox", () => {
     expect(source).toContain(">Try again</button>");
     expect(source).toContain(">Refresh inbox</button>");
     expect(source).toContain("<EmptyState");
+    expect(source).toContain('<div class="empty">');
     expect(source).not.toContain('<p class="empty">None</p>');
     expect(source).not.toContain('<div role="alert">{error}</div>');
     expect(source).not.toContain('<p role="status">{notice}</p>');

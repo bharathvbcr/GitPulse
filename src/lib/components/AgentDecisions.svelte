@@ -24,6 +24,11 @@
     active && rows.some((item) => item.state === "pending" && item.actionable && !isDecisionExpired(item, nowMs)),
   );
   $effect(() => {
+    if (active) {
+      nowMs = Date.now();
+    }
+  });
+  $effect(() => {
     if (!hasPendingActionable) return;
     return createAdaptiveTimer(() => { nowMs = Date.now(); }, 1_000);
   });
@@ -110,10 +115,21 @@
             {/each}
           </ul>
         {/if}
+        {#if presentation.scopeNotes.length > 0}
+          <div class="decision-scope" data-testid="decision-scope-notes">
+            {#each presentation.scopeNotes as note (note)}
+              <span class="gp-chip" data-tone="warn" data-kind="label">{note}</span>
+            {/each}
+          </div>
+        {/if}
         {#if presentation.hunks.length > 0}
+          {@const totalHunkLines = presentation.hunks.reduce((sum, h) => sum + h.lines.length, 0)}
           <div class="decision-hunks">
             <MaviHunks hunks={presentation.hunks} numbered={false} maxLines={40} />
           </div>
+          {#if totalHunkLines > 40}
+            <p class="decision-preview-note">Preview truncated to 40 lines. Open Raw request payload below to inspect the complete request before approving.</p>
+          {/if}
         {/if}
         {#if presentation.questions.length > 0 && !(item.state === "pending" && item.actionable && questions[item.id]?.length)}
           <ul class="decision-questions">
@@ -178,6 +194,8 @@
   .decision-files,.decision-questions{margin:0;padding-left:18px;display:flex;flex-direction:column;gap:2px;color:rgb(var(--c-text))}
   .decision-files code{font-family:monospace;font-size:var(--text-meta)}
   .decision-hunks{max-height:12rem;overflow:auto}
+  .decision-scope{display:flex;flex-wrap:wrap;gap:6px}
+  .decision-preview-note{font-size:var(--text-meta);color:rgb(var(--c-warn))}
   .decision-options{color:rgb(var(--c-text-muted))}
   .decision-cwd{font-family:monospace;font-size:var(--text-meta)}
   .decision-expired{color:rgb(var(--c-danger));font-weight:500}

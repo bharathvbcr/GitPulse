@@ -151,6 +151,7 @@
 
   let lastLoadedRepoPath: string | undefined = undefined;
   let refreshEpoch = 0;
+  let mutationEpoch = 0;
   let inFlightRefreshRepo: string | null = null;
 
   function notifyInboxChanged() {
@@ -164,6 +165,7 @@
     if (!initialThreads && activeRepo !== lastLoadedRepoPath) {
       lastLoadedRepoPath = activeRepo;
       refreshEpoch += 1;
+      mutationEpoch += 1;
       inFlightRefreshRepo = null;
       threads = [];
       lanes = [];
@@ -411,6 +413,7 @@
     if (!targetThread) return;
     const targetRepo = repoPath;
     const startEpoch = refreshEpoch;
+    const mutationId = ++mutationEpoch;
     busy = true;
     error = "";
     notice = "";
@@ -444,9 +447,10 @@
         return;
       }
 
+      const liveThread = threads.find((t) => t.thread_key === targetKey) ?? targetThread;
       const now = Date.now();
       const newMsg: BusMessage = persistedMsg ?? {
-        seq: (targetThread.latest_msg?.seq ?? 0) + 1,
+        seq: (liveThread.latest_msg?.seq ?? 0) + 1,
         from_agent: "developer",
         to_agent: targetAgent,
         kind: "reply",
@@ -456,10 +460,12 @@
         thread_key: targetKey,
       };
 
-      targetThread.status = "answered";
-      targetThread.updated_at_ms = newMsg.created_at_ms;
-      targetThread.latest_msg = newMsg;
-      targetThread.messages = [...targetThread.messages, newMsg];
+      liveThread.status = "answered";
+      liveThread.updated_at_ms = Math.max(liveThread.updated_at_ms, newMsg.created_at_ms);
+      liveThread.latest_msg = newMsg;
+      if (!liveThread.messages.some((m) => m.seq === newMsg.seq && m.created_at_ms === newMsg.created_at_ms)) {
+        liveThread.messages = [...liveThread.messages, newMsg];
+      }
       threads = [...threads];
 
       notice = "Response sent to agent";
@@ -468,7 +474,7 @@
         error = failure("send", "the response", err);
       }
     } finally {
-      if (startEpoch === refreshEpoch) {
+      if (mutationId === mutationEpoch) {
         busy = false;
       }
     }
@@ -506,6 +512,7 @@
     if (!targetThread) return;
     const targetRepo = repoPath;
     const startEpoch = refreshEpoch;
+    const mutationId = ++mutationEpoch;
     busy = true;
     error = "";
     try {
@@ -531,11 +538,12 @@
         return;
       }
 
+      const liveThread = threads.find((t) => t.thread_key === targetKey) ?? targetThread;
       const now = Date.now();
       const withdrawMsg: BusMessage = persistedMsg ?? {
-        seq: (targetThread.latest_msg?.seq ?? 0) + 1,
+        seq: (liveThread.latest_msg?.seq ?? 0) + 1,
         from_agent: "developer",
-        to_agent: targetThread.from_agent,
+        to_agent: liveThread.from_agent,
         kind: "withdraw",
         body: `Ask withdrawn: ${reason}`,
         branch: null,
@@ -543,10 +551,12 @@
         thread_key: targetKey,
       };
 
-      targetThread.status = "withdrawn";
-      targetThread.updated_at_ms = withdrawMsg.created_at_ms;
-      targetThread.latest_msg = withdrawMsg;
-      targetThread.messages = [...targetThread.messages, withdrawMsg];
+      liveThread.status = "withdrawn";
+      liveThread.updated_at_ms = Math.max(liveThread.updated_at_ms, withdrawMsg.created_at_ms);
+      liveThread.latest_msg = withdrawMsg;
+      if (!liveThread.messages.some((m) => m.seq === withdrawMsg.seq && m.created_at_ms === withdrawMsg.created_at_ms)) {
+        liveThread.messages = [...liveThread.messages, withdrawMsg];
+      }
       threads = [...threads];
 
       isWithdrawing = false;
@@ -557,7 +567,7 @@
         error = failure("withdraw", "the ask", err);
       }
     } finally {
-      if (startEpoch === refreshEpoch) {
+      if (mutationId === mutationEpoch) {
         busy = false;
       }
     }
@@ -572,6 +582,7 @@
     const targetRepo = repoPath;
     const startEpoch = refreshEpoch;
     let expectedEpoch = startEpoch;
+    const mutationId = ++mutationEpoch;
     busy = true;
     error = "";
     notice = "";
@@ -679,7 +690,7 @@
         error = failure("post", "the structured ask", err);
       }
     } finally {
-      if (expectedEpoch === refreshEpoch) {
+      if (mutationId === mutationEpoch) {
         busy = false;
       }
     }
@@ -698,6 +709,7 @@
     }
     const startEpoch = refreshEpoch;
     let expectedEpoch = startEpoch;
+    const mutationId = ++mutationEpoch;
     busy = true;
     error = "";
     notice = "";
@@ -732,7 +744,7 @@
         error = failure("break down", "the task", err);
       }
     } finally {
-      if (expectedEpoch === refreshEpoch) {
+      if (mutationId === mutationEpoch) {
         busy = false;
       }
     }
@@ -779,6 +791,7 @@
     if (selectedKeys.size === 0 || busy) return;
     const targetRepo = repoPath;
     const startEpoch = refreshEpoch;
+    const mutationId = ++mutationEpoch;
     busy = true;
     error = "";
     notice = "";
@@ -806,7 +819,7 @@
         error = failure("withdraw", "the selected asks", err);
       }
     } finally {
-      if (startEpoch === refreshEpoch) {
+      if (mutationId === mutationEpoch) {
         busy = false;
       }
     }
@@ -816,6 +829,7 @@
     if (selectedKeys.size === 0 || !batchNote.trim() || busy) return;
     const targetRepo = repoPath;
     const startEpoch = refreshEpoch;
+    const mutationId = ++mutationEpoch;
     busy = true;
     error = "";
     notice = "";
@@ -845,7 +859,7 @@
         error = failure("resolve", "the selected threads", err);
       }
     } finally {
-      if (startEpoch === refreshEpoch) {
+      if (mutationId === mutationEpoch) {
         busy = false;
       }
     }
@@ -857,6 +871,7 @@
     const targetRepo = repoPath;
     const startEpoch = refreshEpoch;
     let expectedEpoch = startEpoch;
+    const mutationId = ++mutationEpoch;
     const provider = kickoffProvider;
     const mode = kickoffMode;
     busy = true;
@@ -895,7 +910,7 @@
         error = failure("kick off", "the agent session", err);
       }
     } finally {
-      if (expectedEpoch === refreshEpoch) {
+      if (mutationId === mutationEpoch) {
         busy = false;
       }
     }
@@ -931,6 +946,7 @@
     kickoffProvider = directive.provider;
     kickoffMode = directive.mode;
     if (onkickoff) {
+      const mutationId = ++mutationEpoch;
       busy = true;
       error = "";
       notice = "";
@@ -942,7 +958,7 @@
         }
         return;
       } finally {
-        if (startEpoch === refreshEpoch) {
+        if (mutationId === mutationEpoch) {
           busy = false;
         }
       }
@@ -962,6 +978,7 @@
     const targetRepo = repoPath;
     const startEpoch = refreshEpoch;
     let expectedEpoch = startEpoch;
+    const mutationId = ++mutationEpoch;
     busy = true;
     error = "";
     notice = "";
@@ -1003,7 +1020,7 @@
         error = failure("apply", "the subtasks from mobile companion", err);
       }
     } finally {
-      if (expectedEpoch === refreshEpoch) {
+      if (mutationId === mutationEpoch) {
         busy = false;
       }
     }
@@ -1034,6 +1051,7 @@
       error = "Target peer and handoff title are required";
       return;
     }
+    const mutationId = ++mutationEpoch;
     busy = true;
     error = "";
     notice = "";
@@ -1061,7 +1079,9 @@
     } catch (err: unknown) {
       error = failure("offer", "work handoff", err);
     } finally {
-      busy = false;
+      if (mutationId === mutationEpoch) {
+        busy = false;
+      }
     }
   }
 
@@ -1070,6 +1090,7 @@
     action: "accept" | "decline" | "progress" | "complete" | "fail" | "cancel",
   ) {
     if (!repoPath) return;
+    const mutationId = ++mutationEpoch;
     busy = true;
     error = "";
     notice = "";
@@ -1086,7 +1107,9 @@
     } catch (err: unknown) {
       error = failure("update", "work handoff", err);
     } finally {
-      busy = false;
+      if (mutationId === mutationEpoch) {
+        busy = false;
+      }
     }
   }
 
@@ -1095,6 +1118,7 @@
       error = "Source peer and destination peer are required to transfer claims";
       return;
     }
+    const mutationId = ++mutationEpoch;
     busy = true;
     error = "";
     notice = "";
@@ -1112,7 +1136,9 @@
     } catch (err: unknown) {
       error = failure("transfer", "peer claims", err);
     } finally {
-      busy = false;
+      if (mutationId === mutationEpoch) {
+        busy = false;
+      }
     }
   }
 </script>
@@ -1643,7 +1669,7 @@
         <div class="p-2" data-testid="loading-threads">
           <Skeleton variant="card" count={3} />
         </div>
-      {:else if filteredThreads.length === 0}
+      {:else if filteredThreads.length === 0 && !(error && threads.length === 0)}
         <div data-testid="empty-threads">
           <EmptyState
             compact

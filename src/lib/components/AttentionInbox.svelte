@@ -131,12 +131,14 @@
       <Skeleton variant="card" count={2} />
     </div>
   {:else if result?.items.length === 0}
-    <EmptyState
-      compact
-      icon={Inbox}
-      title={filter === "unread" ? "No unread notifications" : filter === "active" ? "No active notifications" : "No notifications"}
-      hint={filter === "active" ? "Agent requests and CI signals that need you appear here." : filter === "unread" ? "You're caught up on unread notifications." : "Notifications for this scope will appear here."}
-    />
+    <div class="empty">
+      <EmptyState
+        compact
+        icon={Inbox}
+        title={filter === "unread" ? "No unread notifications" : filter === "active" ? "No active notifications" : "No notifications"}
+        hint={filter === "active" ? "Agent requests and CI signals that need you appear here." : filter === "unread" ? "You're caught up on unread notifications." : "Notifications for this scope will appear here."}
+      />
+    </div>
   {/if}
   {#if items.length > 0}
     <div class="pile" class:open={pile.peeks === 0} data-testid="notification-pile">

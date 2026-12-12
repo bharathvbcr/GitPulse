@@ -573,5 +573,14 @@ describe("AgentInbox", () => {
     // Refresh button should be disabled while the initial read is loading.
     expect(html).toMatch(/<button[^>]*disabled=""[^>]*aria-label="Refresh inbox"|<button[^>]*aria-label="Refresh inbox"[^>]*disabled=""/);
   });
+
+  it("releases mutation busy via mutationEpoch, reconciles threads by key, and suppresses empty-threads on read error", async () => {
+    const { readFileSync } = await import("node:fs");
+    const source = readFileSync(new URL("./AgentInbox.svelte", import.meta.url), "utf8");
+    expect(source).toContain("let mutationEpoch = 0;");
+    expect(source).toContain("if (mutationId === mutationEpoch)");
+    expect(source).toContain("threads.find((t) => t.thread_key === targetKey)");
+    expect(source).toContain("filteredThreads.length === 0 && !(error && threads.length === 0)");
+  });
 });
 

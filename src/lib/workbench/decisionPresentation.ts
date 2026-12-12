@@ -8,10 +8,18 @@
  */
 import { hunksFromInput } from "../mavi/changes";
 import { isEditTool, shortPath } from "../mavi/rows";
-import type { MaviHunk } from "../mavi/types";
 import type { AgentDecision } from "./client";
 
 export type DecisionCategory = "command" | "edit" | "tool" | "question" | "generic" | "malformed";
+
+/** Workbench-owned diff hunk shape so callers do not depend on Mavi internals. */
+export interface DecisionHunk {
+  readonly oldStart: number;
+  readonly oldLines: number;
+  readonly newStart: number;
+  readonly newLines: number;
+  readonly lines: readonly string[];
+}
 
 export interface DecisionQuestionSummary {
   readonly prompt: string;
@@ -28,8 +36,10 @@ export interface DecisionPresentation {
   readonly command: string | null;
   /** File paths targeted by an edit or file-change request. */
   readonly files: readonly string[];
-  /** Proposed diff hunks extracted from Edit/MultiEdit/Write/NotebookEdit inputs. */
-  readonly hunks: readonly MaviHunk[];
+  /** Proposed diff hunks extracted from edit or file-change inputs. */
+  readonly hunks: readonly DecisionHunk[];
+  /** Scope-changing parameters (for example `replace_all: true`) the reviewer should see before approving. */
+  readonly scopeNotes: readonly string[];
   /** Question prompts extracted from question requests. */
   readonly questions: readonly DecisionQuestionSummary[];
   /** True when the raw payload was not a valid JSON object. */
@@ -48,26 +58,48 @@ function asNonEmptyString(value: unknown): string | null {
   return trimmed ? trimmed : null;
 }
 
+const PLAIN_ARG_RE = /^[A-Za-z0-9_./:=,@%+-]+$/;
+
+function formatArgvPart(arg: string): string {
+  if (arg.length === 0) return "''";
+  if (PLAIN_ARG_RE.test(arg)) return arg;
+  return `'${arg.replace(/'/g, "'\\''")}'`;
+}
+
 function formatCommand(value: unknown): string | null {
   const direct = asNonEmptyString(value);
   if (direct) return direct;
   if (Array.isArray(value)) {
-    const parts = value.filter((part): part is string => typeof part === "string" && part.length > 0);
-    if (parts.length > 0) return parts.join(" ");
+    const parts = value.filter((part): part is string => typeof part === "string");
+    if (parts.length > 0 && parts.some((part) => part.length > 0)) {
+      return parts.map(formatArgvPart).join(" ");
+    }
   }
   return null;
 }
 
-function extractToolEnvelope(parsed: JsonRecord): { toolName: string; input: JsonRecord } | null {
+function extractToolEnvelope(
+  parsed: JsonRecord,
+): { toolName: string; input: JsonRecord; description: string | null } | null {
   const controlReq = asRecord(parsed.request);
   if (controlReq) {
     const toolName = asNonEmptyString(controlReq.tool_name) ?? asNonEmptyString(controlReq.name);
     const input = asRecord(controlReq.input);
-    if (toolName && input) return { toolName, input };
+    const description = firstDistinct([
+      asNonEmptyString(controlReq.description),
+      asNonEmptyString(controlReq.reason),
+      asNonEmptyString(controlReq.summary),
+    ]);
+    if (toolName && input) return { toolName, input, description };
   }
   const directName = asNonEmptyString(parsed.tool_name) ?? asNonEmptyString(parsed.name);
   const directInput = asRecord(parsed.input);
-  if (directName && directInput) return { toolName: directName, input: directInput };
+  const directDescription = firstDistinct([
+    asNonEmptyString(parsed.description),
+    asNonEmptyString(parsed.reason),
+    asNonEmptyString(parsed.summary),
+  ]);
+  if (directName && directInput) return { toolName: directName, input: directInput, description: directDescription };
   return null;
 }
 
@@ -84,8 +116,19 @@ function extractFilesFromInput(input: JsonRecord, cwd: string): string[] {
   push(input.path);
   if (Array.isArray(input.changes)) {
     for (const entry of input.changes) {
-      const record = asRecord(entry);
-      if (record) push(record.path ?? record.file_path);
+      if (typeof entry === "string") {
+        push(entry);
+      } else {
+        const record = asRecord(entry);
+        if (record) push(record.path ?? record.file_path);
+      }
+    }
+  } else {
+    const changesMap = asRecord(input.changes);
+    if (changesMap) {
+      for (const pathKey of Object.keys(changesMap)) {
+        push(pathKey);
+      }
     }
   }
   if (Array.isArray(input.files)) {
@@ -98,6 +141,111 @@ function extractFilesFromInput(input: JsonRecord, cwd: string): string[] {
     }
   }
   return files;
+}
+
+function parseUnifiedDiffHunks(diffText: string): DecisionHunk[] {
+  const rawLines = diffText.replace(/\r\n/g, "\n").split("\n");
+  if (rawLines.length > 1 && rawLines[rawLines.length - 1] === "") rawLines.pop();
+  const hunks: DecisionHunk[] = [];
+  let current: { oldStart: number; oldLines: number; newStart: number; newLines: number; lines: string[] } | null = null;
+  const flush = () => {
+    if (current && current.lines.length > 0) hunks.push(current);
+    current = null;
+  };
+  const HUNK_HEADER_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
+  for (const line of rawLines) {
+    const header = HUNK_HEADER_RE.exec(line);
+    if (header) {
+      flush();
+      current = {
+        oldStart: Number(header[1]),
+        oldLines: header[2] !== undefined ? Number(header[2]) : 1,
+        newStart: Number(header[3]),
+        newLines: header[4] !== undefined ? Number(header[4]) : 1,
+        lines: [],
+      };
+      continue;
+    }
+    if (
+      line.startsWith("diff --git ") ||
+      line.startsWith("index ") ||
+      line.startsWith("--- ") ||
+      line.startsWith("+++ ") ||
+      line.startsWith("\\ No newline")
+    ) {
+      continue;
+    }
+    if (line.startsWith("+") || line.startsWith("-") || line.startsWith(" ")) {
+      if (!current) {
+        current = { oldStart: 0, oldLines: 0, newStart: 0, newLines: 0, lines: [] };
+      }
+      current.lines.push(line);
+      if (line.startsWith("+")) current.newLines += 1;
+      else if (line.startsWith("-")) current.oldLines += 1;
+      else {
+        current.oldLines += 1;
+        current.newLines += 1;
+      }
+    }
+  }
+  flush();
+  return hunks;
+}
+
+function hunksFromChangeEntry(entry: unknown): DecisionHunk[] {
+  if (typeof entry === "string") {
+    return parseUnifiedDiffHunks(entry);
+  }
+  const record = asRecord(entry);
+  if (!record) return [];
+  const diffText =
+    asNonEmptyString(record.diff) ??
+    asNonEmptyString(record.unified_diff) ??
+    asNonEmptyString(record.patch);
+  if (diffText) return parseUnifiedDiffHunks(diffText);
+  if (typeof record.new_string === "string") {
+    return hunksFromInput({ name: "Edit", input: record });
+  }
+  if (typeof record.content === "string") {
+    return hunksFromInput({ name: "Write", input: record });
+  }
+  return [];
+}
+
+function extractEditHunks(toolName: string, input: JsonRecord): DecisionHunk[] {
+  const primary = hunksFromInput({ name: toolName, input });
+  if (primary.length > 0) return primary;
+  const hunks: DecisionHunk[] = [];
+  const topDiff =
+    asNonEmptyString(input.diff) ??
+    asNonEmptyString(input.unified_diff) ??
+    asNonEmptyString(input.patch);
+  if (topDiff) hunks.push(...parseUnifiedDiffHunks(topDiff));
+  if (Array.isArray(input.changes)) {
+    for (const entry of input.changes) {
+      hunks.push(...hunksFromChangeEntry(entry));
+    }
+  } else {
+    const changesMap = asRecord(input.changes);
+    if (changesMap) {
+      for (const entry of Object.values(changesMap)) {
+        hunks.push(...hunksFromChangeEntry(entry));
+      }
+    }
+  }
+  return hunks;
+}
+
+function extractEditScopeNotes(input: JsonRecord): string[] {
+  const notes: string[] = [];
+  const hasReplaceAll =
+    input.replace_all === true ||
+    (Array.isArray(input.edits) &&
+      input.edits.some((entry) => asRecord(entry)?.replace_all === true));
+  if (hasReplaceAll) {
+    notes.push("Replaces all matching occurrences in the file");
+  }
+  return notes;
 }
 
 function extractQuestions(rawQuestions: unknown): DecisionQuestionSummary[] {
@@ -147,6 +295,7 @@ export function presentDecision(
     command: null,
     files: [],
     hunks: [],
+    scopeNotes: [],
     questions: [],
   };
 
@@ -232,13 +381,14 @@ export function presentDecision(
 
   // 2. Claude/Mavi tool envelope (Bash, Edit/MultiEdit/Write/NotebookEdit, or other tools)
   if (envelope) {
-    const { toolName, input } = envelope;
+    const { toolName, input, description: envelopeDescription } = envelope;
     if (toolName === "Bash") {
       const command = formatCommand(input.command);
       const description = firstDistinct([
         asNonEmptyString(input.description),
         asNonEmptyString(input.summary),
         asNonEmptyString(input.reason),
+        envelopeDescription,
         asNonEmptyString(item.reason),
       ]);
       return {
@@ -253,7 +403,8 @@ export function presentDecision(
 
     if (isEditTool(toolName)) {
       const files = extractFilesFromInput(input, item.cwd);
-      const hunks = hunksFromInput({ name: toolName, input });
+      const hunks = extractEditHunks(toolName, input);
+      const scopeNotes = extractEditScopeNotes(input);
       const verb = toolName === "Write" ? "Write" : "Edit";
       const headline = files.length === 1
         ? `${verb} ${files[0]}`
@@ -264,6 +415,7 @@ export function presentDecision(
         asNonEmptyString(input.description),
         asNonEmptyString(input.summary),
         asNonEmptyString(input.reason),
+        envelopeDescription,
         asNonEmptyString(item.reason),
       ]);
       return {
@@ -273,6 +425,7 @@ export function presentDecision(
         description,
         files,
         hunks,
+        scopeNotes,
         malformed: false,
       };
     }
@@ -285,7 +438,13 @@ export function presentDecision(
       files[0] ?? null,
     ]);
     const description = firstDistinct(
-      [asNonEmptyString(input.description), asNonEmptyString(input.summary), asNonEmptyString(input.reason), asNonEmptyString(item.reason)],
+      [
+        asNonEmptyString(input.description),
+        asNonEmptyString(input.summary),
+        asNonEmptyString(input.reason),
+        envelopeDescription,
+        asNonEmptyString(item.reason),
+      ],
       target,
     );
     return {
@@ -324,7 +483,10 @@ export function presentDecision(
     method === "applyPatchApproval" ||
     files.length > 0 ||
     typeof params.new_string === "string" ||
-    typeof params.content === "string";
+    typeof params.content === "string" ||
+    typeof params.diff === "string" ||
+    typeof params.unified_diff === "string" ||
+    typeof params.patch === "string";
   if (isEditPayload) {
     const toolName =
       Array.isArray(params.edits)
@@ -334,7 +496,8 @@ export function presentDecision(
           : typeof params.content === "string"
             ? "Write"
             : "Edit";
-    const hunks = hunksFromInput({ name: toolName, input: params });
+    const hunks = extractEditHunks(toolName, params);
+    const scopeNotes = extractEditScopeNotes(params);
     const headline = files.length === 1
       ? `Edit ${files[0]}`
       : files.length > 1
@@ -353,6 +516,7 @@ export function presentDecision(
       description,
       files,
       hunks,
+      scopeNotes,
       malformed: false,
     };
   }

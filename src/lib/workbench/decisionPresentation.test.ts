@@ -33,6 +33,53 @@ describe("presentDecision", () => {
     expect(result.category).toBe("command");
     expect(result.command).toBe("git status --short");
     expect(result.description).toBe("Inspect dirty files");
+
+    const quoted = presentDecision({
+      ...baseItem,
+      payload: JSON.stringify({
+        method: "item/commandExecution/requestApproval",
+        params: { command: ["printf", "%s", "two words", "", "it's"] },
+      }),
+    });
+    expect(quoted.category).toBe("command");
+    expect(quoted.command).toBe("printf %s 'two words' '' 'it'\\''s'");
+  });
+
+  it("preserves control_request envelope description when input has no description", () => {
+    const tool = presentDecision({
+      ...baseItem,
+      payload: JSON.stringify({
+        type: "control_request",
+        request: {
+          subtype: "can_use_tool",
+          tool_name: "Bash",
+          description: "Run targeted unit tests before committing",
+          input: { command: "bun run test" },
+        },
+      }),
+    });
+    expect(tool.category).toBe("command");
+    expect(tool.description).toBe("Run targeted unit tests before committing");
+  });
+
+  it("surfaces replace_all scope notes on Edit and MultiEdit requests", () => {
+    const edit = presentDecision({
+      ...baseItem,
+      payload: JSON.stringify({
+        type: "control_request",
+        request: {
+          tool_name: "Edit",
+          input: {
+            file_path: "/workspace/GitPulse/src/app.ts",
+            old_string: "foo",
+            new_string: "bar",
+            replace_all: true,
+          },
+        },
+      }),
+    });
+    expect(edit.category).toBe("edit");
+    expect(edit.scopeNotes).toEqual(["Replaces all matching occurrences in the file"]);
   });
 
   it("formats Claude/Mavi Bash and Edit control_request payloads with proposed hunks", () => {
@@ -74,24 +121,45 @@ describe("presentDecision", () => {
     expect(edit.hunks[0].lines).toContain("+const a = 2;");
   });
 
-  it("formats Codex fileChange approval payloads with relative paths", () => {
-    const edit = presentDecision({
+  it("formats Codex fileChange approval payloads with relative paths and diff hunks", () => {
+    const arrayChanges = presentDecision({
       ...baseItem,
       payload: JSON.stringify({
         method: "item/fileChange/requestApproval",
         params: {
           changes: [
-            { path: "/workspace/GitPulse/src/a.ts" },
+            { path: "/workspace/GitPulse/src/a.ts", diff: "@@ -1,1 +1,1 @@\n-const x = 1;\n+const x = 2;" },
             { path: "/workspace/GitPulse/src/b.ts" },
           ],
           reason: "Apply refactor",
         },
       }),
     });
-    expect(edit.category).toBe("edit");
-    expect(edit.headline).toBe("Edit 2 files");
-    expect(edit.files).toEqual(["src/a.ts", "src/b.ts"]);
-    expect(edit.description).toBe("Apply refactor");
+    expect(arrayChanges.category).toBe("edit");
+    expect(arrayChanges.headline).toBe("Edit 2 files");
+    expect(arrayChanges.files).toEqual(["src/a.ts", "src/b.ts"]);
+    expect(arrayChanges.description).toBe("Apply refactor");
+    expect(arrayChanges.hunks).toHaveLength(1);
+    expect(arrayChanges.hunks[0].lines).toEqual(["-const x = 1;", "+const x = 2;"]);
+
+    const objectChanges = presentDecision({
+      ...baseItem,
+      payload: JSON.stringify({
+        method: "item/fileChange/requestApproval",
+        params: {
+          changes: {
+            "/workspace/GitPulse/src/c.ts": {
+              unified_diff: "@@ -10,1 +10,1 @@\n-oldLine()\n+newLine()",
+            },
+          },
+        },
+      }),
+    });
+    expect(objectChanges.category).toBe("edit");
+    expect(objectChanges.headline).toBe("Edit src/c.ts");
+    expect(objectChanges.files).toEqual(["src/c.ts"]);
+    expect(objectChanges.hunks).toHaveLength(1);
+    expect(objectChanges.hunks[0].lines).toEqual(["-oldLine()", "+newLine()"]);
   });
 
   it("formats non-edit tool permission payloads", () => {
@@ -189,8 +257,10 @@ describe("AgentDecisions component integration", () => {
   it("wires structured summaries, collapsible disclosures, and createAdaptiveTimer expiry", () => {
     expect(source).toContain("presentDecision(item)");
     expect(source).toContain("isDecisionExpired(item, nowMs)");
+    expect(source).toContain("if (active) {\n      nowMs = Date.now();\n    }");
     expect(source).toContain("createAdaptiveTimer(() => { nowMs = Date.now(); }, 1_000)");
     expect(source).toContain("if (!hasPendingActionable) return;");
+    expect(source).toContain("presentation.scopeNotes");
     expect(source).toContain("<summary>Raw request payload</summary>");
     expect(source).toContain("<summary>Request identity</summary>");
     expect(source).toContain('aria-label="Complete agent request"');
