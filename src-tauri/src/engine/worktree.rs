@@ -13975,9 +13975,16 @@ some-future-field whatever
             "per-worktree divergence walks"
         );
         // The one lookup is the default base's: the remote HEAD symref is
-        // what every computation of it starts with (git_reader's marker).
+        // what every computation of it starts with (git_reader's marker),
+        // answered in-process via gix or via git CLI fallback.
+        let default_base_lookups =
+            spawned_with(std::slice::from_ref(&root), "refs/remotes/origin/HEAD")
+                + crate::engine::git_reader::symbolic_ref_reads::count_in_dir(
+                    &root,
+                    "refs/remotes/origin/HEAD",
+                );
         assert!(
-            spawned_with(std::slice::from_ref(&root), "refs/remotes/origin/HEAD") == 1,
+            default_base_lookups == 1,
             "expected exactly one default-base lookup"
         );
         // And what it measures is what git measures.
@@ -14190,14 +14197,21 @@ some-future-field whatever
         }
     }
 
-    /// `worktree list` processes run in `root`.
+    /// `worktree list` reads run in `root` by either backend: a `git worktree
+    /// list --porcelain` child, or an in-process `gix` read
+    /// ([`worktree_list_reads`]).
     fn listings_in(root: &Path) -> usize {
-        crate::engine::process::spawn_log::spawns_in(root)
+        let cli = crate::engine::process::spawn_log::spawns_in(root)
             .iter()
             .filter(|argv| {
                 argv.iter().any(|a| a == "list") && argv.iter().any(|a| a == "--porcelain")
             })
-            .count()
+            .count();
+        let gix = worktree_list_reads::in_dir(root)
+            .into_iter()
+            .filter(|backend| *backend == worktree_list_reads::ReadBackend::Gix)
+            .count();
+        cli + gix
     }
 
     /// Whether a listing of `root` is gathering callers right now.
@@ -17662,13 +17676,20 @@ some-future-field whatever
                 .filter(|argv| argv.iter().any(|a| a == needle))
                 .count()
         };
+        let default_base_lookups = || {
+            count("refs/remotes/origin/HEAD")
+                + crate::engine::git_reader::symbolic_ref_reads::count_in_dir(
+                    &root,
+                    "refs/remotes/origin/HEAD",
+                )
+        };
         crate::engine::ref_cache::eager(|| {
             let cold = list_worktrees(root.to_str().unwrap()).expect("list");
             assert_eq!(cold.len(), 51);
-            assert_eq!(count("refs/remotes/origin/HEAD"), 1, "cold lookups");
+            assert_eq!(default_base_lookups(), 1, "cold lookups");
             let spawned = crate::engine::process::spawn_log::spawns_in(&root).len();
             let _ = list_worktrees(root.to_str().unwrap()).expect("list");
-            assert_eq!(count("refs/remotes/origin/HEAD"), 1, "warm lookups");
+            assert_eq!(default_base_lookups(), 1, "warm lookups");
             let again = crate::engine::process::spawn_log::spawns_in(&root).len();
             eprintln!("root spawns cold={spawned} warm-extra={}", again - spawned);
         });

@@ -4681,6 +4681,40 @@ pub(crate) fn head_id_in_process(repo: &Path) -> Result<Option<String>, CommandE
     }
 }
 
+/// Test-only record of in-process `gix` [`symbolic_ref_target`] reads, keyed by
+/// canonical repository directory. Mirrors `worktree_list_reads` so tests that
+/// count default-base lookups (`refs/remotes/origin/HEAD`) observe in-process
+/// `gix` reads alongside any `git symbolic-ref` CLI fallback spawns without
+/// double-counting.
+#[cfg(test)]
+pub(crate) mod symbolic_ref_reads {
+    use crate::engine::process::canonicalize_plain;
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock, PoisonError};
+
+    fn log() -> &'static Mutex<HashMap<PathBuf, Vec<String>>> {
+        static LOG: OnceLock<Mutex<HashMap<PathBuf, Vec<String>>>> = OnceLock::new();
+        LOG.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn key(dir: &Path) -> PathBuf {
+        canonicalize_plain(dir).unwrap_or_else(|_| dir.to_path_buf())
+    }
+
+    pub(super) fn record(dir: &Path, refname: &str) {
+        let mut guard = log().lock().unwrap_or_else(PoisonError::into_inner);
+        guard.entry(key(dir)).or_default().push(refname.to_string());
+    }
+
+    pub(crate) fn count_in_dir(dir: &Path, refname: &str) -> usize {
+        let guard = log().lock().unwrap_or_else(PoisonError::into_inner);
+        guard.get(&key(dir)).map_or(0, |refs| {
+            refs.iter().filter(|r| r.as_str() == refname).count()
+        })
+    }
+}
+
 /// Attempts [`symbolic_ref_target`] in-process via [`crate::engine::gix_pool`].
 ///
 /// Returns `Ok(Some(answer))` when `gix` answered conclusively, `Ok(None)` when
@@ -4715,6 +4749,10 @@ fn symbolic_ref_target_gix(
         // or unreadable refs are never misclassified as "not a symbolic ref".
         Ok(None) | Err(_) => Ok(None),
     };
+    #[cfg(test)]
+    if matches!(result, Ok(Some(_))) {
+        symbolic_ref_reads::record(repo, refname);
+    }
     result
 }
 
@@ -9744,6 +9782,15 @@ mod tests {
     /// computations.
     const DEFAULT_BASE_MARKER: &str = "refs/remotes/origin/HEAD";
 
+    fn default_base_lookups_in(repo: &Path) -> usize {
+        let cli = crate::engine::process::spawn_log::spawns_in(repo)
+            .iter()
+            .filter(|argv| argv.iter().any(|arg| arg == DEFAULT_BASE_MARKER))
+            .count();
+        let gix = symbolic_ref_reads::count_in_dir(repo, DEFAULT_BASE_MARKER);
+        cli + gix
+    }
+
     /// One `hydrate` asks `list_branches`, `list_tags` and `branch_stats` in
     /// parallel, and each resolved the default base itself: five git processes
     /// apiece, measured at ~3x per refresh. Unchanged repository state must be
@@ -9761,12 +9808,7 @@ mod tests {
         let dir = init_repo_with_remotes(&["origin"], "main");
         let repo = dir.path().canonicalize().unwrap();
         let path = repo.to_string_lossy().into_owned();
-        let lookups = || {
-            crate::engine::process::spawn_log::spawns_in(&repo)
-                .iter()
-                .filter(|argv| argv.iter().any(|arg| arg == DEFAULT_BASE_MARKER))
-                .count()
-        };
+        let lookups = || default_base_lookups_in(&repo);
         let before = lookups();
         GitReader::list_branches(&path).expect("branches");
         GitReader::list_tags(&path).expect("tags");
@@ -10108,12 +10150,7 @@ mod tests {
     fn a_refused_default_base_is_not_memoized_body() {
         let dir = init_repo_with_remotes(&["origin"], "main");
         let repo = dir.path().canonicalize().unwrap();
-        let lookups = || {
-            crate::engine::process::spawn_log::spawns_in(&repo)
-                .iter()
-                .filter(|argv| argv.iter().any(|arg| arg == DEFAULT_BASE_MARKER))
-                .count()
-        };
+        let lookups = || default_base_lookups_in(&repo);
         let refused = crate::engine::process::with_forced_spawn_failure(|| default_base(&repo));
         assert_eq!(
             refused.base, None,
@@ -10183,12 +10220,7 @@ mod tests {
         let repo = dir.path().canonicalize().unwrap();
         let lookups = {
             let repo = repo.clone();
-            move || {
-                crate::engine::process::spawn_log::spawns_in(&repo)
-                    .iter()
-                    .filter(|argv| argv.iter().any(|arg| arg == DEFAULT_BASE_MARKER))
-                    .count()
-            }
+            move || default_base_lookups_in(&repo)
         };
         let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
         let leader = {
@@ -10356,10 +10388,7 @@ mod tests {
         for caller in callers {
             caller.join().unwrap();
         }
-        let lookups = crate::engine::process::spawn_log::spawns_in(&repo)
-            .iter()
-            .filter(|argv| argv.iter().any(|arg| arg == DEFAULT_BASE_MARKER))
-            .count();
+        let lookups = default_base_lookups_in(&repo);
         assert_eq!(lookups, 1);
     }
 
@@ -17702,10 +17731,7 @@ __GP_PULSE__\0def456\0abc123\x001700000100\0second\0Ada\0ada@example.com\0\0\
     // ---- CARD 20 adversarial review ------------------------------------
 
     fn adv_lookups(repo: &Path) -> usize {
-        crate::engine::process::spawn_log::spawns_in(repo)
-            .iter()
-            .filter(|argv| argv.iter().any(|arg| arg == DEFAULT_BASE_MARKER))
-            .count()
+        default_base_lookups_in(repo)
     }
 
     /// Attack 1: `include.path` is not stamped. The doc says the 60 s TTL
