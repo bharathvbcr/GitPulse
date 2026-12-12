@@ -25,7 +25,8 @@ use super::pty_gate::{
 #[cfg(unix)]
 use super::pty_stream::{ObserverEvent, ObserverStream, PtyStreams, RESET};
 #[cfg(unix)]
-use super::ptyd_handoff::{connect_desktop_controller, PtydPeerCoordinator};
+use super::ptyd_handoff::connect_desktop_controller;
+use super::ptyd_handoff::PtydPeerCoordinator;
 use super::revocations::{
     issue_device_certificate, issue_revocation_list, DeviceCertificate, DeviceKind,
     InMemoryTrustAnchor, PlatformTrustAnchor, RevocationCache, SignedRevocationList,

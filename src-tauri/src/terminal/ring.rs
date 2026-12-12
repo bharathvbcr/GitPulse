@@ -44,7 +44,7 @@ pub(super) trait Tap: Send + Sync {
 ///
 /// Same non-blocking contract as [`Tap`]: must never block on I/O or wait on a
 /// lock that anything holding the ring's lock could be waiting for.
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 pub(super) trait ObserverTap: Send + Sync {
     fn chunk(&self, session: &str, data: &[u8]);
 }
@@ -56,7 +56,7 @@ pub(super) trait ObserverTap: Send + Sync {
 #[derive(Default)]
 pub(super) struct Taps {
     armed: Mutex<HashMap<String, Arc<dyn Tap>>>,
-    #[cfg(any(unix, test))]
+    #[cfg(unix)]
     observer_tap: Mutex<Option<Arc<dyn ObserverTap>>>,
 }
 
@@ -64,7 +64,7 @@ impl Taps {
     /// Registers an engine-wide observer fan-out tap attached to every newly
     /// created session ring so observers receive live output even on detached
     /// sessions (`Route::Hold`).
-    #[cfg(any(unix, test))]
+    #[cfg(unix)]
     pub(super) fn set_observer_tap(&self, tap: Arc<dyn ObserverTap>) {
         *self
             .observer_tap
@@ -72,7 +72,7 @@ impl Taps {
             .unwrap_or_else(PoisonError::into_inner) = Some(tap);
     }
 
-    #[cfg(any(unix, test))]
+    #[cfg(unix)]
     fn current_observer_tap(&self) -> Option<Arc<dyn ObserverTap>> {
         self.observer_tap
             .lock()
@@ -148,7 +148,7 @@ pub(super) struct Ring {
     /// Where every appended chunk is also copied, when something armed one.
     tap: Option<Arc<dyn Tap>>,
     /// Session id + engine-wide observer fan-out tap, when registered.
-    #[cfg(any(unix, test))]
+    #[cfg(unix)]
     observer_tap: Option<(String, Arc<dyn ObserverTap>)>,
 }
 
@@ -180,7 +180,7 @@ impl Ring {
             written: 0,
             detached_at: None,
             tap: None,
-            #[cfg(any(unix, test))]
+            #[cfg(unix)]
             observer_tap: None,
         }
     }
@@ -189,7 +189,7 @@ impl Ring {
     pub(super) fn for_session(taps: &Taps, session: &str) -> Self {
         Self {
             tap: taps.claim(session),
-            #[cfg(any(unix, test))]
+            #[cfg(unix)]
             observer_tap: taps
                 .current_observer_tap()
                 .map(|tap| (session.to_owned(), tap)),
@@ -202,7 +202,7 @@ impl Ring {
         if let Some(tap) = &self.tap {
             tap.chunk(data);
         }
-        #[cfg(any(unix, test))]
+        #[cfg(unix)]
         if let Some((session, observer)) = &self.observer_tap {
             observer.chunk(session, data);
         }
@@ -241,7 +241,7 @@ impl Ring {
     /// Read-only snapshot of the newest bytes kept in the ring, oldest first.
     /// Does not clear `detached_at`, so an observer reading the ring never
     /// disturbs a controller's detached-loss accounting.
-    #[cfg(any(unix, test))]
+    #[cfg(unix)]
     pub(super) fn snapshot_bytes(&self) -> Vec<u8> {
         self.bytes.iter().copied().collect()
     }

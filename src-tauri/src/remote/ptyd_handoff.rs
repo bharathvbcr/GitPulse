@@ -24,6 +24,7 @@ use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 #[cfg(unix)]
 use std::path::Path;
+#[cfg(unix)]
 use std::sync::{Arc, Mutex};
 #[cfg(unix)]
 use std::time::{Duration, Instant};
@@ -44,14 +45,14 @@ pub struct PeerConnectResult {
 /// or interrupting this observer connection.
 #[derive(Default)]
 pub struct PtydPeerCoordinator {
+    #[cfg(unix)]
     state: Arc<Mutex<DaemonObserverState>>,
 }
 
+#[cfg(unix)]
 #[derive(Default)]
 struct DaemonObserverState {
-    #[cfg(unix)]
     link: Option<UnixStream>,
-    #[cfg(unix)]
     redact: bool,
 }
 
