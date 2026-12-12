@@ -446,7 +446,10 @@ pub fn open_with_malformed_content_rules(
             "com.waylode.browser.malformed-rules-probe",
             "not-valid-content-rule-json",
         )?;
-        Err(BrowserError::Native(
+        // Return a non-`Native` error so callers asserting fail-closed
+        // `BrowserError::Native` compilation failure fail explicitly instead of
+        // false-passing, while still aborting before any unfiltered pane opens.
+        Err(BrowserError::Refused(
             "malformed content rule list unexpectedly compiled".into(),
         ))
     })
