@@ -1082,7 +1082,9 @@ deferred under load is deferred here too.
 {TRUST_PARAGRAPH}
 
 A key=value is typed by the tool's schema: a string property takes the text as
-it is, any other type takes JSON (limit=20, include=true, paths='[\"a\"]').
+it is, a string-array property also accepts a bare unbracketed value as a
+single-item array (paths=a or paths='[\"a\",\"b\"]'), and any other type takes
+JSON (limit=20, include=true).
 --json takes a whole argument object inline, from stdin (-) or a file (@path);
 a key given twice, in either form, is refused. A tool that changes state (its
 readOnlyHint is false) runs only with --write.
@@ -1816,8 +1818,10 @@ fn insert_once(
 }
 
 /// Types a `key=value` by the property's declared schema type: a string
-/// property takes the text as it is (so `title=42` is the string "42"), and
-/// every other type takes JSON. A key the tool does not declare is refused
+/// property takes the text as it is (so `title=42` is the string "42"), a
+/// string-array property wraps any unbracketed value as a single-item string
+/// array (so `paths=123` is `["123"]`, while `paths=["a","b"]` parses as JSON),
+/// and every other type takes JSON. A key the tool does not declare is refused
 /// here, with the keys it does take, rather than left for validation.
 fn typed_value(tool: &Value, key: &str, raw: &str) -> Result<Value, String> {
     let properties = &tool["inputSchema"]["properties"];
@@ -1835,6 +1839,12 @@ fn typed_value(tool: &Value, key: &str, raw: &str) -> Result<Value, String> {
     };
     match schema["type"].as_str() {
         Some("string") => Ok(Value::String(raw.to_owned())),
+        Some("array")
+            if schema["items"]["type"].as_str() == Some("string")
+                && !raw.trim_start().starts_with('[') =>
+        {
+            Ok(Value::Array(vec![Value::String(raw.to_owned())]))
+        }
         declared => serde_json::from_str(raw).map_err(|_| {
             format!(
                 "{key} takes {}; {raw:?} is not JSON (quote strings inside arrays and objects, or use --json)",
@@ -2759,6 +2769,44 @@ mod cli_tests {
             panic!("parse failed")
         };
         assert_eq!(arguments, json!({ "repo_path": "/a=b" }));
+
+        // A string-array property parses bracketed JSON arrays, wraps any
+        // unbracketed value (including JSON-scalar-looking text like 123, true,
+        // or null) as a single-element string array, and still rejects
+        // malformed `[...]` array syntax or non-string array schemas.
+        let string_array_tool = json!({
+            "name": "test_arrays",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "paths": { "type": "array", "items": { "type": "string" } },
+                    "ids": { "type": "array", "items": { "type": "integer" } }
+                }
+            }
+        });
+        assert_eq!(
+            typed_value(&string_array_tool, "paths", r#"["src/a.rs","src/b.rs"]"#),
+            Ok(json!(["src/a.rs", "src/b.rs"]))
+        );
+        assert_eq!(
+            typed_value(&string_array_tool, "paths", "src/main.rs"),
+            Ok(json!(["src/main.rs"]))
+        );
+        for scalar in ["123", "true", "null"] {
+            assert_eq!(
+                typed_value(&string_array_tool, "paths", scalar),
+                Ok(json!([scalar])),
+                "scalar-looking bare string-array value {scalar:?} should wrap as a string array"
+            );
+        }
+        let malformed = typed_value(&string_array_tool, "paths", "[src/main.rs]").unwrap_err();
+        assert!(
+            malformed.contains("array") && malformed.contains("JSON"),
+            "{malformed}"
+        );
+        let non_string_array = typed_value(&string_array_tool, "ids", "foo").unwrap_err();
+        assert!(non_string_array.contains("array"), "{non_string_array}");
+        assert!(usage(false).contains("single-item array"));
     }
 
     #[test]
