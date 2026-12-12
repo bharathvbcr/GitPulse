@@ -247,6 +247,25 @@ describe("first-party manifest coverage contract", () => {
     expect(manifestCoverageProblems(firstParty, workflow, dependabot)).toEqual([]);
   });
 
+  it("runs govulncheck with the gusset build tag and keeps sibling pins aligned with ci.yml", () => {
+    const auditWf = asMap(parseWorkflowYaml(workflow) as YamlNode);
+    const ciWf = asMap(parseWorkflowYaml(read(".github/workflows/ci.yml")) as YamlNode);
+    const govulnJob = asMap(asMap(auditWf?.get("jobs"))?.get("govulncheck"));
+    const gussetJob = asMap(asMap(ciWf?.get("jobs"))?.get("gusset"));
+
+    const govulnEnv = asMap(govulnJob?.get("env"));
+    const gussetEnv = asMap(gussetJob?.get("env"));
+    expect(asScalar(govulnEnv?.get("DEVCOUNCIL_PIN"))).toBe(asScalar(gussetEnv?.get("DEVCOUNCIL_PIN")));
+    expect(asScalar(govulnEnv?.get("GUSSET_PIN"))).toBe(asScalar(gussetEnv?.get("GUSSET_PIN")));
+
+    const steps = asList(govulnJob?.get("steps")) ?? [];
+    const hasGussetScan = steps.some((step) => {
+      const run = asScalar(asMap(step)?.get("run")) ?? "";
+      return run.includes("cgo-env.sh --export") && /\bgovulncheck\s+-tags\s+gusset\b/.test(run);
+    });
+    expect(hasGussetScan, "govulncheck job must run a gusset-tagged scan with cgo-env.sh --export").toBe(true);
+  });
+
   describe("the rule fails when a new manifest is missing from CI or Dependabot", () => {
     it("reports a missing bun.lock from both bun-audit.yml and dependabot.yml", () => {
       const problems = manifestCoverageProblems([...firstParty, "packages/new-pkg/bun.lock"], workflow, dependabot);

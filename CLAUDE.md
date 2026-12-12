@@ -105,8 +105,8 @@ Do not add DevMap's whole-file ownership marker to this mixed, maintained guide.
 Run the same multi-manifest checks locally that `.github/workflows/bun-audit.yml` runs in CI:
 
 - **Bun (`bun.lock`)**: run `bun audit --ignore=GHSA-gcqx-w48m-w2h4 --ignore=GHSA-fc5q-39xc-vjpf` at the repository root (matching the dated dev-only ignores in `.github/workflows/bun-audit.yml`), and unmodified `bun audit` in `packages/waylode-core` and `apps/mobile`.
-- **Rust (`Cargo.lock`)**: run `cargo deny --manifest-path <manifest> check --config src-tauri/deny.toml --all-features` for each of `src-tauri/Cargo.toml`, `crates/waylode-worktree/Cargo.toml`, `crates/waylode-gate-proxy/Cargo.toml`, `src-tauri/crates/waylode-vt/Cargo.toml`, and `src-tauri/crates/waylode-protocol/Cargo.toml`.
-- **Go (`go/go.mod`)**: with the `DevCouncil` and `gusset` sibling checkouts present beside this repository (matching the `replace` directives in `go/go.mod`), run `govulncheck ./...` from `go/` (install with `go install golang.org/x/vuln/cmd/govulncheck@v1.10.0`).
+- **Rust (`Cargo.lock`)**: run `cargo deny --manifest-path <manifest> --config src-tauri/deny.toml --all-features check` for each of `src-tauri/Cargo.toml`, `crates/waylode-worktree/Cargo.toml`, `crates/waylode-gate-proxy/Cargo.toml`, `src-tauri/crates/waylode-vt/Cargo.toml`, and `src-tauri/crates/waylode-protocol/Cargo.toml`.
+- **Go (`go/go.mod`)**: with the `DevCouncil` and `gusset` sibling checkouts present beside this repository (matching the `replace` directives in `go/go.mod`), run `govulncheck ./...` from `go/` and — after `eval "$(../DevCouncil/rust/gusset-engine/cgo-env.sh --export)"` from the repo root — `govulncheck -tags gusset ./...` from `go/` (install with `go install golang.org/x/vuln/cmd/govulncheck@v1.10.0`).
 
 ## Pull request review (Sourcery)
 

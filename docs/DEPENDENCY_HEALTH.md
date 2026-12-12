@@ -250,12 +250,13 @@ for manifest in \
   crates/waylode-gate-proxy/Cargo.toml \
   src-tauri/crates/waylode-vt/Cargo.toml \
   src-tauri/crates/waylode-protocol/Cargo.toml; do
-  cargo deny --manifest-path "$manifest" check --config src-tauri/deny.toml --all-features
+  cargo deny --manifest-path "$manifest" --config src-tauri/deny.toml --all-features check
 done
 
 # Go (requires sibling ../DevCouncil and ../gusset checkouts matching go/go.mod)
 go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
 (cd go && govulncheck ./...)
+(eval "$(../DevCouncil/rust/gusset-engine/cgo-env.sh --export)" && cd go && govulncheck -tags gusset ./...)
 ```
 
 ### Release SBOMs and checksums
