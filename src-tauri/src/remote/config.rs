@@ -405,8 +405,10 @@ pub fn evaluate_relay_gate(
     let mut org_id = None;
     let mut relay_url = cfg
         .relay_url
-        .clone()
-        .filter(|u| !u.trim().is_empty())
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(str::to_string)
         .unwrap_or_else(|| DEFAULT_CLOUD_RELAY_URL.to_string());
 
     if cfg.tier == Tier::Enterprise {
@@ -426,8 +428,9 @@ pub fn evaluate_relay_gate(
             pty_input_entitled = cfg.pty_input_entitled && bundle.allow_pty_input;
             org_id = Some(bundle.org_id.clone());
             if let Some(bundle_url) = &bundle.relay_url {
-                if !bundle_url.trim().is_empty() {
-                    relay_url = bundle_url.clone();
+                let trimmed = bundle_url.trim();
+                if !trimmed.is_empty() {
+                    relay_url = trimmed.to_string();
                 }
             }
         } else if cfg

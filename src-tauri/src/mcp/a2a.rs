@@ -2326,7 +2326,7 @@ fn collect_deduped_peer_inbox(
     // cross-repository scopes, and `limit` caps never consume unreturned mailbox messages.
     let t_filter = thread_key.map(str::trim).filter(|s| !s.is_empty());
     let caller_common = crate::harness::steward::canonical_common_dir(repo_path);
-    let mut mailbox_req_by_msg_id = std::collections::HashMap::<String, String>::new();
+    let mut mailbox_req_by_msg_id = std::collections::HashMap::<String, Vec<String>>::new();
     // Creation time of each returned-or-cut row that has no bus seq to page by.
     let mut mailbox_only_ms = std::collections::HashMap::<String, u64>::new();
     let mut ack_errors: Vec<String> = Vec::new();
@@ -2351,11 +2351,20 @@ fn collect_deduped_peer_inbox(
                 }
                 _ => None,
             };
-            if let (Some(ref want_common), Some(recorded_root)) = (&caller_common, env_repo_root) {
-                let matches_repo = crate::harness::steward::canonical_common_dir(recorded_root)
-                    .as_ref()
-                    == Some(want_common);
-                if !matches_repo {
+            if let Some(ref want_common) = caller_common {
+                if let Some(recorded_root) = env_repo_root {
+                    let matches_repo = crate::harness::steward::canonical_common_dir(recorded_root)
+                        .as_ref()
+                        == Some(want_common);
+                    if !matches_repo {
+                        continue;
+                    }
+                } else if matches!(
+                    env.provenance,
+                    EnvelopeProvenance::UntrustedSpacePeer { .. }
+                ) {
+                    // Require a non-empty matching repo_root for untrusted space
+                    // peer messages so they cannot leak across repository boundaries.
                     continue;
                 }
             }
@@ -2530,11 +2539,17 @@ fn collect_deduped_peer_inbox(
                 if from_bus {
                     on_bus.insert(synthesized.seq);
                 }
-                mailbox_req_by_msg_id.insert(env_id.clone(), env.claim.request_id);
+                mailbox_req_by_msg_id
+                    .entry(env_id.clone())
+                    .or_default()
+                    .push(env.claim.request_id);
                 seen_ids.insert(env_id);
                 combined.push(synthesized);
             } else {
-                mailbox_req_by_msg_id.insert(env_id, env.claim.request_id);
+                mailbox_req_by_msg_id
+                    .entry(env_id)
+                    .or_default()
+                    .push(env.claim.request_id);
             }
         }
     }
@@ -2662,11 +2677,16 @@ fn collect_deduped_peer_inbox(
                         }
                     };
                     for mid in &returned_ids {
-                        let mut claimed = claim(mid);
-                        if let Some(req_id) = mailbox_req_by_msg_id.get(mid) {
-                            if req_id != mid {
+                        let mut claimed = false;
+                        if let Some(req_ids) = mailbox_req_by_msg_id.get(mid) {
+                            for req_id in req_ids {
                                 claimed |= claim(req_id);
                             }
+                            if !req_ids.iter().any(|r| r == mid) && !mid.contains(':') {
+                                claimed |= claim(mid);
+                            }
+                        } else {
+                            claimed |= claim(mid);
                         }
                         if claimed {
                             mb_only_acked += 1;
