@@ -466,6 +466,7 @@ fn write_regular_file(path: &Path, contents: &[u8], executable: bool) -> Result<
     Ok(())
 }
 
+#[cfg(test)]
 fn rewrite_agy_hooks_for(
     raw_hooks_json: &str,
     wrapper_hook_path: &Path,
