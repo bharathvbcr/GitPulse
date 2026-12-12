@@ -43,7 +43,7 @@
   import { repositoryAccessGuidance, shortcutTextLabel } from "../../ui/platformCopy";
   import { fade } from "svelte/transition";
   import { backdropFadeOut } from "../../ui/transitions";
-  import { trapFocus } from "../../ui/focusTrap";
+  import { nativeDialog } from "../../ui/nativeDialog";
   import { LAYERS } from "../../ui/layers";
   import { scrollEdgeFade } from "../../ui/scrollEdgeFade";
   import { VIEW_REGISTRY } from "../../views/viewRegistry";
@@ -302,17 +302,32 @@
     }
   }
 
-  function guide(node: HTMLElement) {
+  function guide(node: HTMLDialogElement) {
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const dialogAction = nativeDialog(node, {
+      modal: !live,
+      dismissable: true,
+      dismissOnBackdrop: false,
+      onDismiss: () => tour.dismiss(),
+      autofocus: false,
+      restoreFocus: false,
+    });
     heading?.focus();
     $effect(() => {
+      dialogAction.update({
+        modal: !live,
+        dismissable: true,
+        dismissOnBackdrop: false,
+        onDismiss: () => tour.dismiss(),
+        autofocus: false,
+        restoreFocus: false,
+      });
       if (live) return observeTourTarget(selector, node, (rect, next) => { target = rect; position = next; });
       target = null;
-      const trap = trapFocus(node, { autofocus: false });
-      return () => trap.destroy();
     });
     return {
       destroy() {
+        dialogAction.destroy();
         // Do not steal focus from a picker, trust prompt, or other app surface.
         if (node.contains(document.activeElement) || document.activeElement === document.body) {
           const replay = document.querySelector<HTMLElement>("[data-tour='replay']");
@@ -412,24 +427,19 @@
       style:height={`${target.height + 8}px`}
     ></div>
   {/if}
-  <div
-    class:tour-modal={!live}
-    class:tour-live={live}
-    out:fade={backdropFadeOut()}
-    style:z-index={live ? LAYERS.TOUR : LAYERS.MODAL}
+  <dialog
+    class="gp-dialog gp-card shadow-float rounded-2xl tour-card"
+    class:tour-coach={live}
+    style:left={live ? `${position.left}px` : undefined}
+    style:top={live ? `${position.top}px` : undefined}
+    style:z-index={live ? LAYERS.TOUR : undefined}
+    aria-modal={!live}
+    data-non-modal={live ? "true" : undefined}
+    aria-labelledby="product-tour-title"
+    tabindex="-1"
+    onkeydown={keydown}
+    use:guide
   >
-    <div
-      class="gp-card shadow-float rounded-2xl tour-card"
-      class:tour-coach={live}
-      style:left={live ? `${position.left}px` : undefined}
-      style:top={live ? `${position.top}px` : undefined}
-      role="dialog"
-      aria-modal={!live}
-      aria-labelledby="product-tour-title"
-      tabindex="-1"
-      onkeydown={keydown}
-      use:guide
-    >
       <header class="flex items-center justify-between gap-3 shrink-0">
         <span class="text-xs text-textMuted flex items-center gap-2">
           <Compass size={16} class="text-accent shrink-0" />
@@ -895,15 +905,12 @@
           {/if}
         </div>
       </footer>
-    </div>
-  </div>
+  </dialog>
 {/if}
 
 <style>
-  .tour-modal { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; padding: 16px; background: color-mix(in srgb, black 40%, transparent); }
-  .tour-live { position: fixed; inset: 0; pointer-events: none; }
   .tour-card { width: min(560px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); overflow: hidden; padding: 24px; display: flex; flex-direction: column; gap: 14px; pointer-events: auto; }
-  .tour-coach { position: absolute; width: min(400px, calc(100vw - 32px)); padding: 20px; }
+  .tour-coach { position: fixed; margin: 0; width: min(400px, calc(100vw - 32px)); padding: 20px; }
   .tour-spotlight { position: fixed; border: 2px solid var(--color-accent); border-radius: var(--gp-r-md); box-shadow: 0 0 0 4px color-mix(in srgb, var(--color-accent) 15%, transparent); pointer-events: none; }
   .tour-tile { border: 1px solid var(--color-edge); background: color-mix(in srgb, var(--color-surfaceHover) 45%, transparent); border-radius: var(--gp-r-md); padding: 10px 12px; }
   .tour-success { display: flex; align-items: flex-start; gap: 8px; color: var(--color-textPrimary); }

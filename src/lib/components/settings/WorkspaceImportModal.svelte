@@ -6,9 +6,7 @@
     type WorkspaceImportPreview,
   } from "../../settings/platformOps";
   import { repoStore } from "../../stores/repoStore";
-  import { LAYERS } from "../../ui/layers";
-  import { trapFocus } from "../../ui/focusTrap";
-  import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../../ui/transitions";
+  import { nativeDialog } from "../../ui/nativeDialog";
   import { formatError } from "../../ui/formatError";
 
   let {
@@ -48,21 +46,16 @@
 </script>
 
 {#if isOpen}
-  <div
-    class="gp-scrim bg-black/50 flex items-center justify-center p-4 gp-gpu"
-    style:z-index={LAYERS.MODAL}
-    in:fade={backdropFade()}
-    out:fade={backdropFadeOut()}
+  <dialog
+    class="gp-dialog gp-gpu w-full max-w-2xl"
+    use:nativeDialog={{ onDismiss: () => onClose?.() }}
+    aria-modal="true"
+    aria-labelledby="workspace-importer-title"
+    tabindex="-1"
+    data-testid="workspace-import-modal"
   >
     <div
-      use:trapFocus
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="workspace-importer-title"
-      class="gp-card w-full max-w-2xl max-h-[82vh] flex flex-col bg-surface shadow-float overflow-hidden"
-      in:scale={cardScale()}
-      out:scale={cardScaleOut()}
-      data-testid="workspace-import-modal"
+      class="gp-card w-full max-h-[82vh] flex flex-col bg-surface shadow-float overflow-hidden"
     >
       <header class="flex items-center justify-between gap-2 px-4 py-3 bg-background/40">
         <h2 id="workspace-importer-title" class="text-sm font-semibold text-textPrimary">
@@ -172,5 +165,5 @@
         {/if}
       </div>
     </div>
-  </div>
+  </dialog>
 {/if}

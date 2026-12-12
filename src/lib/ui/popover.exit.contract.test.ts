@@ -60,8 +60,13 @@ describe("popoverExit", () => {
   });
 });
 
-describe("every popover the action places leaves with the shared exit", () => {
-  /** Elements that carry `use:popover` for dismissal only and own a different exit. Each names the evidence. */
+describe("every popover the action places leaves with native CSS or the shared exit", () => {
+  /**
+   * Elements that carry `use:popover` for dismissal only and own a different exit,
+   * plus top-layer `popover="auto"` elements whose enter/exit transitions are
+   * handled by CSS `@starting-style` + `transition-behavior: allow-discrete`
+   * (`.gp-popover` in `src/app.css`).
+   */
   const OWN_EXIT: Record<string, { tag: RegExp; why: string }> = {
     "lib/components/Sidebar.svelte": { tag: /out:panelOut/, why: "the floating sidebar slides out" },
     "lib/components/TerminalDock.svelte": {
@@ -70,6 +75,8 @@ describe("every popover the action places leaves with the shared exit", () => {
     },
     "lib/components/TaskBoard.svelte": { tag: /out:fly/, why: "the scope rail overlay flies out" },
   };
+
+  const isNativePopover = (tag: string) => /\bpopover="auto"/.test(tag) && /\bgp-popover\b/.test(tag);
 
   const found = svelteFiles(SRC).flatMap((file) => {
     const rel = relative(SRC, file).replaceAll("\\", "/");
@@ -80,19 +87,47 @@ describe("every popover the action places leaves with the shared exit", () => {
     expect(found.length).toBeGreaterThanOrEqual(25);
   });
 
-  it("has out:popoverExit on each one, or names the exit it has instead", () => {
+  it("uses native popover=\"auto\" with .gp-popover CSS exit, out:popoverExit, or a named exit", () => {
     const missing = found
-      .filter(({ rel, tag }) => !/\bout:popoverExit\b/.test(tag) && !OWN_EXIT[rel]?.tag.test(tag))
+      .filter(({ rel, tag }) => !isNativePopover(tag) && !/\bout:popoverExit\b/.test(tag) && !OWN_EXIT[rel]?.tag.test(tag))
       .map(({ rel, tag }) => `${rel}: ${tag.slice(0, 120).replace(/\s+/g, " ")}`);
     expect(missing).toEqual([]);
   });
 
-  it("lets only the listed elements keep their own exit, and the shared one covers the rest", () => {
+  it("promotes all five dialog popovers via native popover=\"auto\" without use:portal or out:popoverExit", () => {
+    const dialogPopovers = [
+      "lib/components/WorkspaceActions.svelte",
+      "lib/components/LanguageSegment.svelte",
+      "lib/components/mavi/MaviCustomizePopover.svelte",
+      "lib/components/mavi/MaviModePicker.svelte",
+      "lib/components/mavi/MaviShareContext.svelte",
+    ];
+    for (const rel of dialogPopovers) {
+      const tags = found.filter((entry) => entry.rel === rel).map((entry) => entry.tag);
+      expect(tags.length, rel).toBeGreaterThanOrEqual(1);
+      for (const tag of tags) {
+        expect(tag, rel).toContain('popover="auto"');
+        expect(tag, rel).toContain("gp-popover");
+        expect(tag, rel).not.toContain("use:portal");
+        expect(tag, rel).not.toContain("out:popoverExit");
+      }
+    }
+  });
+
+  it("defines CSS @starting-style and transition-behavior: allow-discrete for top-layer dialogs and popovers", () => {
+    const css = readFileSync(join(SRC, "app.css"), "utf8");
+    expect(css).toContain("dialog.gp-dialog");
+    expect(css).toContain("[popover].gp-popover");
+    expect(css).toContain("@starting-style");
+    expect(css).toContain("transition-behavior: allow-discrete");
+  });
+
+  it("lets only the listed elements keep their own exit, and native or shared exits cover the rest", () => {
     for (const { rel, tag } of found) {
       if (OWN_EXIT[rel]?.tag.test(tag)) expect(tag, `${rel}: ${OWN_EXIT[rel].why}`).not.toMatch(/\bout:popoverExit\b/);
     }
-    const shared = found.filter(({ tag }) => /\bout:popoverExit\b/.test(tag));
-    expect(shared.length).toBeGreaterThanOrEqual(22);
+    const covered = found.filter(({ tag }) => isNativePopover(tag) || /\bout:popoverExit\b/.test(tag));
+    expect(covered.length).toBeGreaterThanOrEqual(22);
   });
 
   it("is the repository strip's exit too: RepoTabBar no longer keeps its own popupExit", () => {

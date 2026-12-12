@@ -11,8 +11,7 @@
     cardScaleOut,
   } from "../ui/transitions";
   import { rebasePlanProblem, moveRebaseItem, seedRebasePlan, shouldReseed, type RebaseStep } from "../rebase/planner";
-  import { trapFocus } from "../ui/focusTrap";
-  import { LAYERS } from "../ui/layers";
+  import { nativeDialog } from "../ui/nativeDialog";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
   import { reportPanelError } from "../diagnostics/report";
   import { describeFailure } from "../ui/copy/describeFailure";
@@ -130,24 +129,16 @@
 </script>
 
 {#if isOpen}
-  <div
-    role="dialog"
+  <dialog
     aria-modal="true"
     aria-labelledby="rebase-modal-title"
     tabindex="-1"
-    onclick={(e) => e.target === e.currentTarget && requestClose()}
-    onkeydown={(e) => e.key === "Escape" && requestClose()}
-    in:fade={backdropFade()}
-    out:fade={backdropFadeOut()}
-    class="gp-scrim bg-black/40 flex items-center justify-center p-4 select-none gp-gpu"
-    style="z-index: {LAYERS.MODAL}"
+    use:nativeDialog={{ dismissable: !isExecuting, onDismiss: requestClose }}
+    class="gp-dialog gp-gpu w-full max-w-xl select-none"
   >
     <!-- Modal Card -->
     <div
-      use:trapFocus
-      in:scale={cardScale()}
-      out:scale={cardScaleOut()}
-      class="w-full max-w-xl gp-card shadow-float rounded-2xl overflow-hidden flex flex-col font-sans text-xs gp-gpu"
+      class="w-full gp-card shadow-float rounded-2xl overflow-hidden flex flex-col font-sans text-xs gp-gpu"
     >
       <div class="p-4 flex items-center justify-between">
         <h2 id="rebase-modal-title" class="flex items-center gap-2 text-sm font-semibold text-textPrimary">
@@ -267,5 +258,5 @@
         </button>
       </div>
     </div>
-  </div>
+  </dialog>
 {/if}

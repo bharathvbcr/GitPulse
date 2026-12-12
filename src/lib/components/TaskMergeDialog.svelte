@@ -15,12 +15,8 @@
    */
   import { onMount, tick, untrack } from "svelte";
   import { Merge, X } from "@lucide/svelte";
-  import { portal } from "../dom/portal";
-  import { trapFocus } from "../ui/focusTrap";
+  import { nativeDialog } from "../ui/nativeDialog";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
-  import { LAYERS } from "../ui/layers";
-  import { fade, scale } from "svelte/transition";
-  import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../ui/transitions";
   import { explainError, mergeTasks, type MergeResult, type TaskCard } from "../workbench/client";
 
   let { cards, repositoryId, onClose, onMerged }: {
@@ -60,8 +56,16 @@
   }
 </script>
 
-<div use:portal class="merge-backdrop gp-scrim bg-black/50" role="presentation" style="z-index:{LAYERS.PROMPT}" in:fade={backdropFade()} out:fade={backdropFadeOut()}>
-  <div class="merge-dialog gp-card gp-glass shadow-float" in:scale={cardScale()} out:scale={cardScaleOut()} role="dialog" aria-modal="true" aria-label="Merge tasks" tabindex="-1" onkeydown={key} use:trapFocus={{initial: () => cancelButton}} data-testid="task-merge-dialog">
+<dialog
+  class="gp-dialog merge-dialog-shell"
+  aria-modal="true"
+  aria-label="Merge tasks"
+  tabindex="-1"
+  onkeydown={key}
+  use:nativeDialog={{ dismissable: !busy, onDismiss: close, initialFocus: () => cancelButton ?? null }}
+  data-testid="task-merge-dialog"
+>
+  <div class="merge-dialog gp-card gp-glass shadow-float">
     <header><h2>Merge {cards.length} tasks</h2><button type="button" class="gp-icon-btn" data-size="md" aria-label="Close merge" disabled={busy} onclick={close}><X size={16} /></button></header>
     <div class="body" data-dialog-body use:scrollEdgeFade>
       {#if result === null}
@@ -95,10 +99,10 @@
       {/if}
     </footer>
   </div>
-</div>
+</dialog>
 <style>
-  .merge-backdrop{position:fixed;inset:0;display:grid;place-items:center;padding:20px;color:rgb(var(--c-text))}
-  .merge-dialog{width:min(520px,100%);max-height:calc(100dvh - 40px);display:flex;flex-direction:column;border-radius:var(--gp-r-xl);overflow:hidden}
+  .merge-dialog-shell{width:min(520px,calc(100vw - 40px));color:rgb(var(--c-text))}
+  .merge-dialog{width:100%;max-height:calc(100dvh - 40px);display:flex;flex-direction:column;border-radius:var(--gp-r-xl);overflow:hidden}
   header,footer{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:16px 20px;flex-shrink:0}
   h2{font-size:var(--text-base);font-weight:600;margin:0}
   .body{padding:0 20px;overflow:auto;scroll-padding-block:2rem;font-size:var(--text-xs)}

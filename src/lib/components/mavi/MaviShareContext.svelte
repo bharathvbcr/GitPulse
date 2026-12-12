@@ -6,10 +6,7 @@
    * Nothing is sent from here; the reader still reads and sends the message.
    */
   import { Share2 } from "@lucide/svelte";
-  import { portal } from "../../dom/portal";
-  import { LAYERS } from "../../ui/layers";
-  import { popupEnter } from "../../ui/headerMotion";
-  import { popover, popoverExit, restoreFocusTo, type PopoverOptions } from "../../ui/popover";
+  import { popover, restoreFocusTo, type PopoverOptions } from "../../ui/popover";
   import { toastStore } from "../../stores/toastStore";
   import { maviStore } from "../../mavi/store.svelte";
   import { STATUS_LABEL, targetLabel, type ThreadRecord } from "../../mavi/threads";
@@ -25,6 +22,7 @@
 
   const dismissal: PopoverOptions = $derived({
     anchor: { kind: "element", element: triggerEl, gap: 6, align: "end" },
+    restoreFocusTo: triggerEl,
     inset: 8,
     dismiss: {
       inside: `[data-mavi-share="${uid}"]`,
@@ -82,14 +80,11 @@
 
   {#if open}
     <div
-      use:portal={"body"}
+      popover="auto"
       use:popover={dismissal}
-      in:popupEnter
-      out:popoverExit
       data-mavi-share={uid}
       data-testid="mavi-share-context-menu"
-      class="fixed gp-menu w-80"
-      style:z-index={LAYERS.MENU}
+      class="fixed gp-menu gp-popover w-80"
       role="dialog"
       aria-label="Share context from another thread"
     >

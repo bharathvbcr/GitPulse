@@ -31,8 +31,7 @@
     type CapabilityGrant,
     type PolicyDryRunResult,
   } from "../harness/policySimulator";
-  import { LAYERS } from "../ui/layers";
-  import { trapFocus } from "../ui/focusTrap";
+  import { nativeDialog } from "../ui/nativeDialog";
 
   /**
    * Policy activity, as a disclosure on Work → Overview: the grant ledger and
@@ -663,17 +662,16 @@
 </section>
 
 {#if grantModalOpen}
-  <div
-    class="fixed inset-0 gp-scrim flex items-center justify-center p-4"
-    style:z-index={LAYERS.MODAL}
-    role="dialog"
+  <dialog
+    class="gp-dialog w-full max-w-md"
     aria-modal="true"
     aria-label="Grant scoped capability"
+    tabindex="-1"
     data-testid="policy-grant-modal"
-    use:trapFocus
+    use:nativeDialog={{ dismissable: !grantSubmitting, onDismiss: () => (grantModalOpen = false) }}
   >
     <form
-      class="gp-card w-full max-w-md p-4 space-y-3 bg-surface shadow-float"
+      class="gp-card w-full p-4 space-y-3 bg-surface shadow-float"
       onsubmit={submitCapabilityGrant}
     >
       <div class="flex items-center justify-between gap-2">
@@ -755,5 +753,5 @@
         </button>
       </div>
     </form>
-  </div>
+  </dialog>
 {/if}

@@ -16,8 +16,7 @@
   import { modStore } from "../mods/modStore";
   import { crashDeps as deps } from "../diagnostics/crashIpc";
   import { describeError } from "../ui/copy/describeFailure";
-  import { trapFocus } from "../ui/focusTrap";
-  import { portal } from "../dom/portal";
+  import { nativeDialog } from "../ui/nativeDialog";
   import { LAYERS } from "../ui/layers";
   import Checkbox from "./Checkbox.svelte";
   import {
@@ -261,19 +260,22 @@
 {/if}
 
 {#if view && open}
-  <div
-    use:portal={"body"}
-    role="dialog"
+  <dialog
     aria-modal="true"
     aria-labelledby="crash-report-title"
     aria-describedby="crash-report-description"
-    class="gp-scrim bg-black/40 flex items-center justify-center p-4"
-    style="z-index: {LAYERS.MODAL}"
+    tabindex="-1"
+    use:nativeDialog={{
+      dismissable: !busy,
+      dismissOnBackdrop: false,
+      onDismiss: () => resolve(false),
+      autofocus: false,
+    }}
+    class="gp-dialog w-full max-w-2xl"
     data-testid="crash-report-dialog"
   >
     <div
-      use:trapFocus={{ autofocus: false }}
-      class="gp-card w-full max-w-2xl max-h-[90vh] rounded-2xl shadow-float flex flex-col overflow-hidden text-textPrimary text-xs"
+      class="gp-card w-full max-h-[90vh] rounded-2xl shadow-float flex flex-col overflow-hidden text-textPrimary text-xs"
     >
       <div class="p-5 pb-3 flex items-start justify-between gap-3">
         <div>
@@ -400,5 +402,5 @@
         </div>
       </div>
     </div>
-  </div>
+  </dialog>
 {/if}

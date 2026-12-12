@@ -83,9 +83,8 @@
     cardScale,
     cardScaleOut,
   } from "../ui/transitions";
-  import { trapFocus } from "../ui/focusTrap";
+  import { nativeDialog } from "../ui/nativeDialog";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
-  import { LAYERS } from "../ui/layers";
   import { copyText } from "../desktop/clipboard";
   import { invoke } from "../ipc/invoke";
   import {
@@ -557,23 +556,15 @@
 </script>
 
 {#if isOpen}
-  <div
-    role="dialog"
+  <dialog
     aria-modal="true"
     aria-label="Diagnostics"
     tabindex="-1"
-    onclick={(e) => e.target === e.currentTarget && onClose?.()}
-    onkeydown={(e) => e.key === "Escape" && onClose?.()}
-    in:fade={backdropFade()}
-    out:fade={backdropFadeOut()}
-    class="gp-scrim bg-black/40 flex items-center justify-center p-4 select-none gp-gpu"
-    style="z-index: {LAYERS.MODAL}"
+    use:nativeDialog={{ onDismiss: () => onClose?.() }}
+    class="gp-dialog gp-gpu w-full max-w-4xl select-none"
   >
     <div
-      use:trapFocus
-      in:scale={cardScale()}
-      out:scale={cardScaleOut()}
-      class="w-full max-w-4xl max-h-[calc(100vh-2rem)] min-h-0 gp-card shadow-float rounded-2xl overflow-hidden flex flex-col font-sans text-xs gp-gpu"
+      class="w-full max-h-[calc(100vh-2rem)] min-h-0 gp-card shadow-float rounded-2xl overflow-hidden flex flex-col font-sans text-xs gp-gpu"
     >
       <div class="p-4 gp-section-edge flex items-center justify-between gap-3">
         <div class="flex items-center gap-2 text-sm font-semibold text-textPrimary shrink-0">
@@ -949,5 +940,5 @@
         </div>
       </div>
     </div>
-  </div>
+  </dialog>
 {/if}

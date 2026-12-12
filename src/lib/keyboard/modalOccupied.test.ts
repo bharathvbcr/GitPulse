@@ -21,15 +21,17 @@ describe("isModalOccupied", () => {
     expect(isModalOccupied(doc(true))).toBe(true);
   });
 
-  it("asks for any aria-modal surface by default", () => {
+  it("asks for any aria-modal or open modal dialog surface by default", () => {
     const fake = doc(false);
     isModalOccupied(fake);
-    expect(fake.seen).toEqual(['[aria-modal="true"]']);
+    expect(fake.seen).toEqual(['[aria-modal="true"], dialog[open]:not([data-non-modal])']);
   });
 
   it("excludes the named surface, matching the command palette's own check", () => {
     const fake = doc(false);
     isModalOccupied(fake, "data-command-palette");
-    expect(fake.seen).toEqual(['[aria-modal="true"]:not([data-command-palette])']);
+    expect(fake.seen).toEqual([
+      '[aria-modal="true"]:not([data-command-palette]), dialog[open]:not([data-non-modal]):not([data-command-palette])',
+    ]);
   });
 });

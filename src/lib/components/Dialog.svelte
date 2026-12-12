@@ -72,25 +72,21 @@
 
 <script lang="ts">
   import type { Snippet } from "svelte";
-  import { fade, scale } from "svelte/transition";
   import { X } from "@lucide/svelte";
-  import { backdropFade, backdropFadeOut } from "../ui/transitions";
-  import { trapFocus } from "../ui/focusTrap";
-  import { LAYERS } from "../ui/layers";
+  import { nativeDialog } from "../ui/nativeDialog";
 
   /**
-   * The one dialog and sheet shell (design language section 9): a scrim, a
-   * card, a title, a body and an optional footer. Callers supply content; the
-   * shell owns the stacking, the focus trap, Escape, the scrim click, the
-   * enter and exit transitions and the reduced-motion handling, so a dialog
-   * can no longer ship without an outro.
+   * The one dialog and sheet shell (design language section 9): a native
+   * `<dialog>` promoted to the top layer via `showModal()`, a title, a body
+   * and an optional footer. Callers supply content; the shell owns the top-layer
+   * inertness, native Escape (`cancel`) handling, backdrop click, CSS
+   * `@starting-style` / `allow-discrete` enter and exit transitions, and
+   * reduced-motion handling.
    *
    * `size`: `md` is 480 wide, `lg` 720, and `sheet` is a full-height panel
    * anchored to `edge` that slides in with a transform. Focus moves into the
-   * card on open and returns to the element that held it when the dialog
-   * closes (the focus trap records it on mount). In WebKit a mouse click does
-   * not focus a button, so a dialog opened by click returns focus to nothing
-   * in particular; it is exact for keyboard opens.
+   * card on open (preferring body, then footer, over the Close button) and
+   * returns to the element that held it when the dialog closes.
    *
    * `open` is bindable and `onclose` fires after the shell sets it false. Set
    * `dismissable={false}` to disable Escape, the scrim click and the close
@@ -129,39 +125,26 @@
 
   function close() {
     if (!dismissable) return;
+    if (!open) return;
     open = false;
     onclose?.();
   }
 
-  function onKeydown(event: KeyboardEvent) {
-    if (!closesOnKey(event, dismissable)) return;
+  function onCancel(event: Event) {
     event.preventDefault();
-    event.stopPropagation();
-    close();
+    if (closesOnKey({ key: "Escape" }, dismissable)) {
+      close();
+    }
   }
 
-  // A press that starts inside the card and ends on the scrim (a text
-  // selection dragged past the edge) is not a click on the scrim.
-  let pressedOnScrim = false;
-  function onScrimPointerDown(event: PointerEvent) {
-    pressedOnScrim = event.target === event.currentTarget;
-  }
-  function onScrimClick(event: MouseEvent) {
-    const hit = pressedOnScrim && event.target === event.currentTarget;
-    pressedOnScrim = false;
-    if (hit) close();
+  function resolveInitialFocus(dialogEl: HTMLElement): HTMLElement {
+    const requested = initialFocus ? initialFocus() : null;
+    if (requested) return requested;
+    const preferred = preferredFocus(dialogEl);
+    return preferred instanceof HTMLElement ? preferred : dialogEl;
   }
 
-  function trapped(card: HTMLElement) {
-    return trapFocus(card, {
-      initial: () => {
-        const requested = initialFocus ? initialFocus() : null;
-        if (requested) return requested;
-        const preferred = preferredFocus(card);
-        return preferred instanceof HTMLElement ? preferred : card;
-      },
-    });
-  }
+  let dialogEl: HTMLDialogElement | undefined = $state();
 
   const sheetRadius = $derived(
     edge === "left"
@@ -171,64 +154,34 @@
 </script>
 
 {#if open}
-  <!-- The card's transitions are `|global`: Svelte transitions are local by
-       default, and the card sits in a nested `{#if sheet}` block, so a local
-       outro would be skipped when `open` (the outer block) goes false and the
-       card would vanish with the scrim's fade as its only exit. -->
-  <!-- Justified: the scrim is a pointer-only dismiss target. Keyboard users
-       close the dialog with Escape on the card (role="dialog", which owns the
-       key handler), so a key handler here would be a second, unreachable path. -->
-  <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-  <div
-    role="presentation"
-    data-dialog-scrim
-    onpointerdown={onScrimPointerDown}
-    onclick={onScrimClick}
-    in:fade={backdropFade()}
-    out:fade={backdropFadeOut()}
-    class="gp-scrim gp-gpu flex select-none bg-black/50 {sheet
-      ? edge === 'left'
-        ? 'justify-start'
-        : 'justify-end'
-      : 'items-center justify-center p-4'}"
-    style="z-index: {LAYERS.MODAL};"
+  <dialog
+    bind:this={dialogEl}
+    aria-modal="true"
+    aria-labelledby={titleId}
+    tabindex="-1"
+    data-dialog-size={size}
+    data-dialog-edge={sheet ? edge : undefined}
+    use:nativeDialog={{
+      dismissable,
+      onDismiss: close,
+      initialFocus: () => (dialogEl ? resolveInitialFocus(dialogEl) : null),
+    }}
+    oncancel={onCancel}
+    class="gp-dialog gp-gpu select-none {sheet
+      ? 'h-full w-full max-w-120'
+      : size === 'lg'
+        ? 'w-full max-w-180'
+        : 'w-full max-w-120'}"
   >
-    {#if sheet}
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={titleId}
-        tabindex="-1"
-        data-dialog-size={size}
-        use:trapped
-        onkeydown={onKeydown}
-        in:sheetSlide|global={{ edge }}
-        out:sheetSlide|global={{ edge, outro: true }}
-        class="gp-card gp-gpu flex h-full w-full max-w-120 select-text flex-col overflow-hidden shadow-float"
-        style="border-radius: {sheetRadius}; --gp-r-outer: var(--gp-r-xl);"
-      >
-        {@render shell()}
-      </div>
-    {:else}
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={titleId}
-        tabindex="-1"
-        data-dialog-size={size}
-        use:trapped
-        onkeydown={onKeydown}
-        in:scale|global={cardScale()}
-        out:scale|global={cardScaleOut()}
-        class="gp-card gp-gpu flex max-h-[85vh] w-full select-text flex-col overflow-hidden shadow-float {size === 'lg'
-          ? 'max-w-180'
-          : 'max-w-120'}"
-        style="border-radius: var(--gp-r-xl); --gp-r-outer: var(--gp-r-xl);"
-      >
-        {@render shell()}
-      </div>
-    {/if}
-  </div>
+    <div
+      class="gp-card gp-gpu flex w-full select-text flex-col overflow-hidden shadow-float {sheet
+        ? 'h-full'
+        : 'max-h-[85vh]'}"
+      style="border-radius: {sheet ? sheetRadius : 'var(--gp-r-xl)'}; --gp-r-outer: var(--gp-r-xl);"
+    >
+      {@render shell()}
+    </div>
+  </dialog>
 {/if}
 
 {#snippet shell()}

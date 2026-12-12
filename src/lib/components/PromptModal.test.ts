@@ -11,7 +11,7 @@ afterEach(() => {
 describe("PromptModal", () => {
   it("renders nothing while no prompt is pending", () => {
     const { body } = render(PromptModal);
-    expect(body).not.toContain('role="dialog"');
+    expect(body).not.toContain("<dialog");
   });
 
   it("renders a text prompt from the modal store", () => {
@@ -21,7 +21,8 @@ describe("PromptModal", () => {
       placeholder: "feat: …",
     });
     const { body } = render(PromptModal);
-    expect(body).toContain('role="dialog"');
+    expect(body).toContain("<dialog");
+    expect(body).toContain('aria-modal="true"');
     expect(body).toContain('aria-label="Quick Commit"');
     expect(body).toContain("Quick Commit");
     expect(body).toContain("Stage all changes");

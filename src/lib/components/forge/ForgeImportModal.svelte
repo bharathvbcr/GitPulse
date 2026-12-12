@@ -18,9 +18,7 @@
   import type { GitHubContext } from "../../github/types";
   import { newID, putTask, type Task } from "../../workbench/client";
   import { currentRepoPath } from "../../stores/repoStore";
-  import { LAYERS } from "../../ui/layers";
-  import { trapFocus } from "../../ui/focusTrap";
-  import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../../ui/transitions";
+  import { nativeDialog } from "../../ui/nativeDialog";
   import { formatError } from "../../ui/formatError";
   import { openExternal } from "../../desktop/openExternal";
   import Checkbox from "../Checkbox.svelte";
@@ -213,21 +211,16 @@
 </script>
 
 {#if isOpen}
-  <div
-    class="gp-scrim bg-black/50 flex items-center justify-center p-4 gp-gpu"
-    style:z-index={LAYERS.MODAL}
-    in:fade={backdropFade()}
-    out:fade={backdropFadeOut()}
+  <dialog
+    class="gp-dialog gp-gpu w-full max-w-3xl"
+    use:nativeDialog={{ onDismiss: () => onClose?.() }}
+    aria-modal="true"
+    aria-labelledby="forge-import-modal-title"
+    tabindex="-1"
+    data-testid="forge-import-modal"
   >
     <div
-      use:trapFocus
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="forge-import-modal-title"
-      class="gp-card w-full max-w-3xl max-h-[85vh] flex flex-col bg-surface shadow-float overflow-hidden"
-      in:scale={cardScale()}
-      out:scale={cardScaleOut()}
-      data-testid="forge-import-modal"
+      class="gp-card w-full max-h-[85vh] flex flex-col bg-surface shadow-float overflow-hidden"
     >
       <header class="flex items-center justify-between gap-2 px-4 py-3 bg-background/40">
         <div class="flex items-center gap-2">
@@ -475,5 +468,5 @@
         {/if}
       </div>
     </div>
-  </div>
+  </dialog>
 {/if}

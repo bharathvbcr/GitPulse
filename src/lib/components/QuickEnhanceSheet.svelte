@@ -1,12 +1,8 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { Sparkles, X } from "@lucide/svelte";
-  import { portal } from "../dom/portal";
-  import { trapFocus } from "../ui/focusTrap";
-  import { LAYERS } from "../ui/layers";
-  import { cardScale, cardScaleOut, backdropFade, backdropFadeOut } from "../ui/transitions";
+  import { nativeDialog } from "../ui/nativeDialog";
   import Skeleton from "./Skeleton.svelte";
-  import { fade, scale } from "svelte/transition";
   import { getTask, explainError, type LockableField, type Task } from "../workbench/client";
   import { hiddenTaskDetails, visibleHiddenDetails } from "../workbench/taskOrganize";
   import { bounded } from "../workbench/taskActions";
@@ -102,29 +98,27 @@
   a right-edge drawer rendered in place is one `contain:paint` ancestor away
   from being clipped by a pane it is supposed to float over.
 -->
-<div
-  use:portal={"body"}
-  class="gp-scrim bg-black/40 flex justify-end gp-gpu"
-  style="z-index: {LAYERS.MODAL}"
-  role="presentation"
-  onclick={(e) => { if (e.target === e.currentTarget && (!busy || editing)) void requestClose(); }}
+<dialog
+  class="gp-dialog gp-gpu h-full"
+  style="width: min(var(--gp-task-sheet-w), 96vw)"
+  data-dialog-size="sheet"
+  data-dialog-edge="right"
+  aria-modal="true"
+  aria-labelledby="quick-enhance-title"
+  tabindex="-1"
+  use:nativeDialog={{
+    dismissable: !busy || editing,
+    onDismiss: () => { void requestClose(); },
+    autofocus: true,
+  }}
   onkeydown={onKey}
-  in:fade={backdropFade()}
-  out:fade={backdropFadeOut()}
 >
   <!-- Same material, width token and header/footer rhythm as the task sheet
        it sits beside: these two are read one after the other, and a drawer
        that looks like a different application is the tell that they were
        styled by two people. -->
   <div
-    use:trapFocus={{ autofocus: true }}
-    in:scale={cardScale()}
-    out:scale={cardScaleOut()}
-    class="gp-card gp-glass shadow-float h-full flex flex-col overflow-hidden text-xs text-textPrimary gp-gpu"
-    style="width: min(var(--gp-task-sheet-w), 96vw)"
-    role="dialog"
-    aria-modal="true"
-    aria-labelledby="quick-enhance-title"
+    class="gp-card gp-glass shadow-float h-full w-full flex flex-col overflow-hidden text-xs text-textPrimary gp-gpu"
   >
     <header class="px-[18px] pt-4 pb-2.5 flex items-start justify-between gap-3">
       <div class="min-w-0">
@@ -188,4 +182,4 @@
       <button type="button" class="gp-btn" disabled={!task || (busy && !editing)} onclick={() => void openEditor()}>Open full editor</button>
     </footer>
   </div>
-</div>
+</dialog>

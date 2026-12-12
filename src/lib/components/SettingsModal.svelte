@@ -12,10 +12,9 @@
     cardScale,
     cardScaleOut,
   } from "../ui/transitions";
-  import { trapFocus } from "../ui/focusTrap";
+  import { nativeDialog } from "../ui/nativeDialog";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
   import Checkbox from "./Checkbox.svelte";
-  import { LAYERS } from "../ui/layers";
   import {
     Settings,
     ShieldCheck,
@@ -932,12 +931,12 @@
 </script>
 
 {#if isOpen}
-  <div
-    role="dialog"
+  <dialog
     aria-modal="true"
     aria-labelledby="settings-modal-title"
     tabindex="-1"
-    onclick={(e) => e.target === e.currentTarget && onClose?.()}
+    data-backdrop-peek={peekPreview ? "true" : undefined}
+    use:nativeDialog={{ onDismiss: () => onClose?.() }}
     onkeydown={(e) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") {
         e.preventDefault();
@@ -947,16 +946,10 @@
       }
       return isDialogEscape(e) && onClose?.();
     }}
-    in:fade={backdropFade()}
-    out:fade={backdropFadeOut()}
-    class="gp-scrim {peekPreview ? 'bg-black/5' : 'bg-black/40'} flex items-center justify-center p-4 select-none gp-gpu transition-colors"
-    style="z-index: {LAYERS.MODAL}"
+    class="gp-dialog gp-gpu w-full max-w-5xl select-none"
   >
     <div
-      use:trapFocus
-      in:scale={cardScale()}
-      out:scale={cardScaleOut()}
-      class="w-full max-w-5xl h-184 max-h-[calc(100vh-2rem)] min-h-0 gp-card shadow-float rounded-2xl overflow-hidden flex flex-col font-sans text-xs gp-gpu transition-opacity {peekPreview ? 'opacity-25 hover:opacity-95' : ''}"
+      class="w-full h-184 max-h-[calc(100vh-2rem)] min-h-0 gp-card shadow-float rounded-2xl overflow-hidden flex flex-col font-sans text-xs gp-gpu transition-opacity {peekPreview ? 'opacity-25 hover:opacity-95' : ''}"
     >
       <div class="px-6 pt-5 pb-4 flex items-center justify-between gap-4 shrink-0">
         <div
@@ -2306,7 +2299,7 @@
         <button onclick={onClose} class="gp-btn" data-size="sm">Done</button>
       </div>
     </div>
-  </div>
+  </dialog>
   {#if workspaceImporterMounted}
     <LazyMount
       load={loadWorkspaceImporter}

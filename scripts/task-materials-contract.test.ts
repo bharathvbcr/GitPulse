@@ -37,7 +37,7 @@ describe("Tasks material coverage", () => {
 
   it("opens native notification review on the shared glass card, not an opaque plate", () => {
     const source = read("NativeNotificationBridgeView");
-    expect(source).toContain('class="native-activation gp-card gp-glass shadow-float"');
+    expect(source).toContain('class="gp-dialog native-activation gp-card gp-glass shadow-float"');
     expect(source).toContain('class="activation-error gp-card shadow-float"');
     expect(source).toContain('class="gp-btn"');
   });

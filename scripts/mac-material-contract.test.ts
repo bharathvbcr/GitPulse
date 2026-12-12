@@ -52,7 +52,7 @@ function svelteFiles(dir: string): string[] {
  * was found: four assertions below passed against zero scrims. The union is
  * the honest rule, because both spellings describe the same shape.
  */
-const SCRIM_SHAPE = /class="([^"]*(?:\bgp-scrim\b|\bfixed\b[^"]*\binset-0\b)[^"]*)"/g;
+const SCRIM_SHAPE = /class="([^"]*(?:\bgp-dialog\b|\bgp-scrim\b|\bfixed\b[^"]*\binset-0\b)[^"]*)"/g;
 
 const scrims = svelteFiles(componentsDir).flatMap((file) => {
   const source = readFileSync(file, "utf8");
@@ -74,8 +74,10 @@ describe("macOS material", () => {
     expect(scrims.length).toBeGreaterThanOrEqual(8);
   });
 
-  it("routes every full-screen scrim through .gp-scrim", () => {
-    const strays = scrims.filter((scrim) => !scrim.classes.includes("gp-scrim"));
+  it("routes every full-screen scrim through .gp-dialog or .gp-scrim", () => {
+    const strays = scrims.filter(
+      (scrim) => !scrim.classes.includes("gp-dialog") && !scrim.classes.includes("gp-scrim"),
+    );
     expect(strays.map((s) => `${s.file}: ${s.classes}`)).toEqual([]);
   });
 
@@ -87,7 +89,7 @@ describe("macOS material", () => {
   });
 
   it("turns the scrim's own filter off on macOS so the card is the only blur", () => {
-    expect(css).toMatch(/html\.macos \.gp-scrim \{[^}]*backdrop-filter: none;/);
+    expect(css).toMatch(/html\.macos \.gp-scrim,\s*html\.macos dialog\.gp-dialog::backdrop \{[^}]*backdrop-filter: none;/);
   });
 
   it("filters float surfaces only, never always-on chrome", () => {

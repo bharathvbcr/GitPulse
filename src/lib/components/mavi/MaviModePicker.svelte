@@ -19,10 +19,7 @@
     Sparkles,
   } from "@lucide/svelte";
   import { MAVI_MODES, MAVI_SSH_MODE_NOTE, maviModesFor, type MaviModeId } from "../../mavi/client";
-  import { portal } from "../../dom/portal";
-  import { LAYERS } from "../../ui/layers";
-  import { popupEnter } from "../../ui/headerMotion";
-  import { popover, popoverExit, restoreFocusTo, type PopoverOptions } from "../../ui/popover";
+  import { popover, restoreFocusTo, type PopoverOptions } from "../../ui/popover";
   import Checkbox from "../Checkbox.svelte";
 
   const MODE_ICONS: Record<MaviModeId, typeof Eye> = {
@@ -71,6 +68,7 @@
 
   let popoverOptions: PopoverOptions = $derived({
     anchor: { kind: "element", element: triggerEl, gap: 6, place, align: "start" },
+    restoreFocusTo: triggerEl,
     inset: 8,
     revision: `${confirmingBypass}:${localError ?? ""}`,
     dismiss: {
@@ -174,13 +172,10 @@
 
   {#if open}
     <div
-      use:portal={"body"}
+      popover="auto"
       use:popover={popoverOptions}
-      in:popupEnter
-      out:popoverExit
       data-mavi-mode-pop={uid}
-      class="mavi-mode-popover fixed gp-menu w-80"
-      style:z-index={LAYERS.MENU}
+      class="mavi-mode-popover fixed gp-menu gp-popover w-80"
       role="dialog"
       aria-label="Permission mode"
     >
