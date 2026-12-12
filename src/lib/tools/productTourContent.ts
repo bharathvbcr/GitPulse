@@ -191,7 +191,10 @@ export function privacyLayers(os: HostOS): readonly PrivacyLayerCard[] {
     {
       id: "repo-trust",
       title: "2. Waylode Repository Trust",
-      summary: "Waylode asks (Trust and Open) before anything in a repository can run its own code; a repository whose Git setup runs nothing opens for reading without a prompt. Separate from OS folder access.",
+      summary:
+        os === "windows"
+          ? "On Windows, Waylode asks for explicit approval (Trust and Open) before running a repository's own code (Git hooks, scripts, installs, agents, or terminals). Separate from OS folder access."
+          : "Waylode asks (Trust and Open) before anything in a repository can run its own code; a repository whose Git setup runs nothing opens for reading without a prompt. Separate from OS folder access.",
     },
     {
       id: "never-requested",

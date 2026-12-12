@@ -18,6 +18,8 @@
   import type { GitHubContext } from "../../github/types";
   import { newID, putTask, type Task } from "../../workbench/client";
   import { currentRepoPath } from "../../stores/repoStore";
+  import { hostPlatform } from "../../stores/platformStore";
+  import { forgeTokenSetupNote } from "../../ui/platformCopy";
   import { LAYERS } from "../../ui/layers";
   import { trapFocus } from "../../ui/focusTrap";
   import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../../ui/transitions";
@@ -39,6 +41,7 @@
     onImported?: (tasks: Task[]) => void;
   } = $props();
 
+  const windowsTokenNote = $derived(forgeTokenSetupNote($hostPlatform.os));
   let tabOverride = $state<"forge" | "trackers" | null>(null);
   const activeTab = $derived(tabOverride ?? initialTab);
   let busy = $state(false);
@@ -264,6 +267,11 @@
       </header>
 
       <div class="flex-1 overflow-y-auto p-4 flex flex-col gap-3">
+        {#if windowsTokenNote}
+          <div class="gp-notice text-meta" data-testid="forge-windows-token-note" role="note">
+            {windowsTokenNote}
+          </div>
+        {/if}
         {#if error}
           <div class="gp-notice text-meta" data-tone="danger" role="alert">{error}</div>
         {/if}

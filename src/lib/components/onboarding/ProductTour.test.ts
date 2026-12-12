@@ -45,4 +45,14 @@ describe("ProductTour scroll edge", () => {
     expect(source).toContain("runInstallStack");
     expect(source).toContain("Install DevCouncil &amp; Manvi");
   });
+
+  it("gates macOS signing and notifications diagnostics behind macOS and renders non-macOS summary copy", () => {
+    expect(source).toContain('{#if $hostPlatform.os === "macos"}');
+    expect(source).toContain('data-testid="tour-live-permissions"');
+    expect(source).toContain('data-testid="tour-non-mac-permissions"');
+    expect(source).toContain("nonMacPermissionsSummary($hostPlatform.os)");
+    expect(source).toContain("repositoryAccessGuidance($hostPlatform.os)");
+    expect(source).toContain('if (step === "permissions" && $hostPlatform.os === "macos")');
+    expect(source).toContain("%LOCALAPPDATA%\\Waylode\\bin");
+  });
 });

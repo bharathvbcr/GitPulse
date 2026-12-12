@@ -300,6 +300,71 @@ fn hard_link_or_copy_links_without_cmd_shims() {
     assert!(!fx.home.join(".local/bin/waylode-mcp.cmd").exists());
 }
 
+#[test]
+fn windows_link_path_uses_localappdata_waylode_bin_and_exe_suffix() {
+    let fx = fixture();
+    let local_app_data = fx.home.join("AppData/Local");
+    let resolved = link_path_for(&fx.home, Some(&local_app_data), "waylode-mcp", true);
+    assert_eq!(
+        resolved,
+        local_app_data
+            .join("Waylode")
+            .join("bin")
+            .join("waylode-mcp.exe")
+    );
+    let fallback = link_path_for(&fx.home, None, "waylode-hook", true);
+    assert_eq!(
+        fallback,
+        fx.home
+            .join("AppData")
+            .join("Local")
+            .join("Waylode")
+            .join("bin")
+            .join("waylode-hook.exe")
+    );
+    let cmd = windows_replace_command(&fx.bundle.join("waylode-mcp.exe"), &resolved);
+    assert!(cmd.starts_with("Copy-Item -Force -LiteralPath "));
+    assert!(!cmd.contains("ln -sfn"));
+    assert!(windows_add_path_command().contains(r"%LOCALAPPDATA%\Waylode\bin"));
+}
+
+#[test]
+fn windows_managed_copy_upgrades_stale_waylode_binary_and_blocks_foreign_files() {
+    let fx = fixture();
+    let bin = fx.home.join("AppData/Local/Waylode/bin");
+    let src_v1 = fx.bundle.join("waylode-mcp-v1.exe");
+    let src_v2 = fx.bundle.join("waylode-mcp-v2.exe");
+    let dst = bin.join("waylode-mcp.exe");
+    std::fs::write(&src_v1, b"waylode-binary-v1").unwrap();
+    std::fs::write(&src_v2, b"waylode-binary-v2").unwrap();
+
+    // Fresh install creates binary + receipt.
+    install_managed_copy_with_receipt(&src_v1, &dst).expect("initial managed install");
+    assert!(receipt_path_for(&dst).is_file());
+    assert!(is_waylode_managed_copy(&dst));
+    let (state, _) = inspect_windows_file_state(&dst, &src_v1);
+    assert_eq!(state, ConnectActionState::Done);
+
+    // When a new Waylode release ships, the stale managed copy returns Todo and upgrades cleanly.
+    let (state, detail) = inspect_windows_file_state(&dst, &src_v2);
+    assert_eq!(state, ConnectActionState::Todo, "{detail}");
+    assert!(detail.contains("Updates stale Waylode binary"), "{detail}");
+
+    install_managed_copy_with_receipt(&src_v2, &dst).expect("managed upgrade");
+    assert_eq!(std::fs::read(&dst).unwrap(), b"waylode-binary-v2");
+    let (state, _) = inspect_windows_file_state(&dst, &src_v2);
+    assert_eq!(state, ConnectActionState::Done);
+
+    // If a user replaces the executable with a foreign file, SHA-256 no longer matches the receipt,
+    // so inspect returns Blocked and install refuses to overwrite.
+    std::fs::write(&dst, b"user-custom-executable").unwrap();
+    assert!(!is_waylode_managed_copy(&dst));
+    let (state, detail) = inspect_windows_file_state(&dst, &src_v2);
+    assert_eq!(state, ConnectActionState::Blocked, "{detail}");
+    assert!(install_managed_copy_with_receipt(&src_v2, &dst).is_err());
+    assert_eq!(std::fs::read(&dst).unwrap(), b"user-custom-executable");
+}
+
 #[cfg(unix)]
 #[test]
 fn never_overwrites_a_file_or_a_link_pointing_elsewhere() {

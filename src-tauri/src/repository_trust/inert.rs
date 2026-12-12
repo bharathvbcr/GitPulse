@@ -227,7 +227,7 @@ pub(crate) fn assess_with(
 pub(crate) fn assess(_common: &Path) -> Result<(), NotInert> {
     // Ownership and mode are what make a config this user's own, and this build
     // has no way to read them, so nothing here is inert.
-    no("inert admission is not available on this platform")
+    no("automatic inert admission is not available on Windows; explicit repository trust approval is required")
 }
 
 #[cfg(unix)]

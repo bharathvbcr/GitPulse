@@ -24,7 +24,9 @@
 
 use crate::devmap::{host_cli_program, probe_host_clis_with, IntegrationHost};
 use crate::engine::process;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -309,11 +311,29 @@ fn cap(text: &str) -> String {
     cut
 }
 
+#[cfg(windows)]
+const LINK_BIN_DISPLAY: &str = "%LOCALAPPDATA%\\Waylode\\bin";
+#[cfg(not(windows))]
+const LINK_BIN_DISPLAY: &str = "~/.local/bin";
+
 /// Why a link can be in place and still not be found. The app cannot read the
 /// PATH of the shell an agent starts from (a GUI app's own PATH differs), so
 /// it says what depends on it instead of guessing.
+#[cfg(windows)]
+const PATH_NOTE: &str = "The MCP registration uses the full path and works either way; \
+     Claude Code hooks call waylode-hook by name, so %LOCALAPPDATA%\\Waylode\\bin must be on your User PATH.";
+#[cfg(not(windows))]
 const PATH_NOTE: &str = "The MCP registration uses the full path and works either way; \
      Claude Code hooks call waylode-hook by name, so ~/.local/bin must be on your shell's PATH.";
+
+const MANAGED_RECEIPT_SUFFIX: &str = ".waylode-receipt.json";
+const MANAGED_BY_WAYLODE: &str = "waylode";
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+struct ManagedBinaryReceipt {
+    managed_by: String,
+    sha256: String,
+}
 
 /// Whether `path` lies inside an ephemeral OS mount (macOS App Translocation or
 /// Linux AppImage `/tmp/.mount_*` FUSE mount).
@@ -321,16 +341,159 @@ fn is_ephemeral_mount(path: &Path) -> bool {
     crate::desktop::launch_agent::is_ephemeral_mount(path)
 }
 
-fn link_dest_name(name: &str) -> String {
-    if cfg!(windows) && !name.ends_with(".exe") {
+fn link_dest_name_for(name: &str, windows: bool) -> String {
+    if windows && !name.ends_with(".exe") {
         format!("{name}.exe")
     } else {
         name.to_string()
     }
 }
 
+fn link_dest_name(name: &str) -> String {
+    link_dest_name_for(name, cfg!(windows))
+}
+
+fn windows_link_dir(home: &Path, local_app_data: Option<&Path>) -> PathBuf {
+    local_app_data
+        .filter(|dir| dir.is_absolute())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| home.join("AppData").join("Local"))
+        .join("Waylode")
+        .join("bin")
+}
+
+fn link_path_for(home: &Path, local_app_data: Option<&Path>, name: &str, windows: bool) -> PathBuf {
+    let dir = if windows {
+        windows_link_dir(home, local_app_data)
+    } else {
+        home.join(".local").join("bin")
+    };
+    dir.join(link_dest_name_for(name, windows))
+}
+
 fn link_path(home: &Path, name: &str) -> PathBuf {
-    home.join(".local").join("bin").join(link_dest_name(name))
+    #[cfg(windows)]
+    {
+        let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        link_path_for(home, local_app_data.as_deref(), name, true)
+    }
+    #[cfg(not(windows))]
+    {
+        link_path_for(home, None, name, false)
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn powershell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_replace_command(source: &Path, dest: &Path) -> String {
+    format!(
+        "Copy-Item -Force -LiteralPath {} -Destination {}",
+        powershell_quote(&source.to_string_lossy()),
+        powershell_quote(&dest.to_string_lossy()),
+    )
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_add_path_command() -> String {
+    r#"[Environment]::SetEnvironmentVariable('Path', ([Environment]::GetEnvironmentVariable('Path', 'User') + ';%LOCALAPPDATA%\Waylode\bin'), 'User')"#
+        .to_string()
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn receipt_path_for(dest: &Path) -> PathBuf {
+    let mut raw = dest.as_os_str().to_os_string();
+    raw.push(MANAGED_RECEIPT_SUFFIX);
+    PathBuf::from(raw)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn file_sha256_hex(path: &Path) -> Result<String, String> {
+    let mut file =
+        std::fs::File::open(path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("could not hash {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn write_managed_receipt(dest: &Path, sha256: &str) -> Result<(), String> {
+    let receipt_path = receipt_path_for(dest);
+    let receipt = ManagedBinaryReceipt {
+        managed_by: MANAGED_BY_WAYLODE.to_string(),
+        sha256: sha256.to_string(),
+    };
+    let body = serde_json::to_string_pretty(&receipt)
+        .map_err(|e| format!("could not encode receipt for {}: {e}", dest.display()))?;
+    std::fs::write(&receipt_path, body)
+        .map_err(|e| format!("could not write receipt {}: {e}", receipt_path.display()))
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_waylode_managed_copy(dest: &Path) -> bool {
+    let receipt_path = receipt_path_for(dest);
+    let Ok(meta) = std::fs::symlink_metadata(&receipt_path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    let Ok(raw) = std::fs::read_to_string(&receipt_path) else {
+        return false;
+    };
+    let Ok(receipt) = serde_json::from_str::<ManagedBinaryReceipt>(&raw) else {
+        return false;
+    };
+    if receipt.managed_by != MANAGED_BY_WAYLODE {
+        return false;
+    }
+    file_sha256_hex(dest)
+        .ok()
+        .is_some_and(|actual| actual.eq_ignore_ascii_case(&receipt.sha256))
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn inspect_windows_file_state(dest: &Path, source: &Path) -> (ConnectActionState, String) {
+    if let (Ok(dest_sha), Ok(source_sha)) = (file_sha256_hex(dest), file_sha256_hex(source)) {
+        if dest_sha == source_sha {
+            return (
+                ConnectActionState::Done,
+                format!("Already installed for this app. {PATH_NOTE}"),
+            );
+        }
+    }
+    if is_waylode_managed_copy(dest) {
+        return (
+            ConnectActionState::Todo,
+            format!(
+                "Updates stale Waylode binary at {} from {}. {PATH_NOTE}",
+                dest.display(),
+                source.display()
+            ),
+        );
+    }
+    (
+        ConnectActionState::Blocked,
+        "Left alone: a file you put there is not managed by Waylode.".into(),
+    )
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -345,16 +508,29 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// the line that would repoint a link Connect leaves alone.
 fn inspect_link(dest: &Path, source: &Path) -> (ConnectActionState, String, Vec<String>) {
     let (state, detail) = inspect_link_state(dest, source);
-    let repoint = state == ConnectActionState::Blocked
-        && std::fs::symlink_metadata(dest).is_ok_and(|m| m.file_type().is_symlink());
-    let commands = if repoint {
-        vec![format!(
-            "ln -sfn {} {}",
-            shell_quote(&source.to_string_lossy()),
-            shell_quote(&dest.to_string_lossy())
-        )]
-    } else {
-        Vec::new()
+    #[cfg(windows)]
+    let commands =
+        if state == ConnectActionState::Blocked && std::fs::symlink_metadata(dest).is_ok() {
+            vec![
+                windows_replace_command(source, dest),
+                windows_add_path_command(),
+            ]
+        } else {
+            Vec::new()
+        };
+    #[cfg(not(windows))]
+    let commands = {
+        let repoint = state == ConnectActionState::Blocked
+            && std::fs::symlink_metadata(dest).is_ok_and(|m| m.file_type().is_symlink());
+        if repoint {
+            vec![format!(
+                "ln -sfn {} {}",
+                shell_quote(&source.to_string_lossy()),
+                shell_quote(&dest.to_string_lossy())
+            )]
+        } else {
+            Vec::new()
+        }
     };
     (state, detail, commands)
 }
@@ -433,16 +609,8 @@ fn inspect_link_state(dest: &Path, source: &Path) -> (ConnectActionState, String
         },
         Ok(_meta) => {
             #[cfg(windows)]
-            if _meta.is_file()
-                && std::fs::read(dest)
-                    .ok()
-                    .zip(std::fs::read(source).ok())
-                    .is_some_and(|(a, b)| a == b)
-            {
-                return (
-                    ConnectActionState::Done,
-                    format!("Already installed for this app. {PATH_NOTE}"),
-                );
+            if _meta.is_file() {
+                return inspect_windows_file_state(dest, source);
             }
             (
                 ConnectActionState::Blocked,
@@ -1634,9 +1802,9 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                     commands.push(format!("cargo uninstall {pkg}"));
                 }
                 let title = if legacy_alias {
-                    format!("Link legacy compat {name} into ~/.local/bin")
+                    format!("Link legacy compat {name} into {LINK_BIN_DISPLAY}")
                 } else {
-                    format!("Link {name} into ~/.local/bin")
+                    format!("Link {name} into {LINK_BIN_DISPLAY}")
                 };
                 plan.actions.push(ConnectAction {
                     id: format!("link:{name}"),
@@ -2336,6 +2504,62 @@ pub(crate) fn hard_link_or_copy(source: &Path, dest: &Path) -> Result<(), String
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+fn copy_binary_isolated(source: &Path, dest: &Path) -> Result<(), String> {
+    if let Some(dir) = dest.parent() {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+    }
+    std::fs::copy(source, dest)
+        .map(|_| ())
+        .map_err(|e| format!("could not copy {}: {e}", dest.display()))
+}
+
+/// Installs a Windows agent binary and writes a SHA-256 receipt beside it so
+/// future Waylode updates can upgrade managed copies safely while leaving
+/// user-placed executables untouched.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn install_managed_copy_with_receipt(source: &Path, dest: &Path) -> Result<(), String> {
+    let source_sha = file_sha256_hex(source)?;
+    match std::fs::symlink_metadata(dest) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            copy_binary_isolated(source, dest)?;
+            write_managed_receipt(dest, &source_sha)
+        }
+        Err(e) => Err(format!("could not inspect {}: {e}", dest.display())),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => Err(format!(
+            "refusing to overwrite non-regular file at {}",
+            dest.display()
+        )),
+        Ok(_) => {
+            if file_sha256_hex(dest)
+                .ok()
+                .is_some_and(|actual| actual == source_sha)
+            {
+                return write_managed_receipt(dest, &source_sha);
+            }
+            if !is_waylode_managed_copy(dest) {
+                return Err(format!(
+                    "refusing to overwrite unmanaged file at {}",
+                    dest.display()
+                ));
+            }
+            let mut backup_raw = dest.as_os_str().to_os_string();
+            backup_raw.push(".waylode-old");
+            let backup = PathBuf::from(backup_raw);
+            let _ = std::fs::remove_file(&backup);
+            std::fs::rename(dest, &backup)
+                .map_err(|e| format!("could not stage update for {}: {e}", dest.display()))?;
+            if let Err(err) = copy_binary_isolated(source, dest) {
+                let _ = std::fs::rename(&backup, dest);
+                return Err(err);
+            }
+            let _ = std::fs::remove_file(&backup);
+            write_managed_receipt(dest, &source_sha)
+        }
+    }
+}
+
 fn apply_link(dest: &Path, source: &Path) -> Result<(), String> {
     if let Some(dir) = dest.parent() {
         std::fs::create_dir_all(dir)
@@ -2384,7 +2608,7 @@ fn apply_link(dest: &Path, source: &Path) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
-        hard_link_or_copy(source, dest)
+        install_managed_copy_with_receipt(source, dest)
     }
     #[cfg(all(not(unix), not(windows)))]
     {

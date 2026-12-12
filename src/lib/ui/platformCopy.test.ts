@@ -2,6 +2,9 @@ import { describe, expect, it } from "vitest";
 import type { HostOS } from "../platform";
 import {
   bundleInstallTip,
+  forgeTokenSetupNote,
+  nonMacPermissionsSummary,
+  repoTrustBoundaryCopy,
   repositoryAccessGuidance,
   closedAppSchedulingReason,
   desktopNotificationsSupported,
@@ -342,5 +345,24 @@ describe("bundleInstallTip", () => {
     const wizard = readFileSync(new URL("../components/onboarding/SetupWizard.svelte", import.meta.url), "utf8");
     expect(wizard).toContain("bundleInstallTip($hostPlatform.os)");
     expect(wizard).not.toMatch(/\bon macOS\b|macOS tip/);
+  });
+});
+
+describe("Windows forge token setup note and non-macOS permissions copy", () => {
+  it("surfaces environment-variable forge token guidance only on Windows", () => {
+    const win = forgeTokenSetupNote("windows");
+    expect(win).toContain("GITHUB_TOKEN");
+    expect(win).toContain("GITLAB_TOKEN");
+    expect(win).not.toMatch(/\bmacOS\b/);
+    for (const os of ["macos", "linux", "unknown"] as const) {
+      expect(forgeTokenSetupNote(os)).toBeNull();
+    }
+  });
+
+  it("describes standard account access on Windows and Linux without promising Windows inert admission", () => {
+    expect(nonMacPermissionsSummary("windows")).toContain("Windows");
+    expect(nonMacPermissionsSummary("linux")).toContain("Linux");
+    expect(repoTrustBoundaryCopy("windows")).toContain("explicit repository trust approval");
+    expect(repoTrustBoundaryCopy("windows")).not.toContain("without asking");
   });
 });

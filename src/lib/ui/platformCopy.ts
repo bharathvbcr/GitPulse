@@ -370,6 +370,9 @@ export function repoTrustBoundaryCopy(os: HostOS): string {
   if (os === "macos") {
     return "macOS Files and Folders controls whether the operating system lets Waylode read a directory such as Desktop, Documents, or Downloads. Waylode Repository Trust is separate: it controls whether Waylode runs a repository's own code (its Git hooks, scripts, installs, agents and terminals). A repository whose Git setup runs nothing opens for Git and read-only tools without asking.";
   }
+  if (os === "windows") {
+    return "Windows folder permissions control whether Waylode can read files on disk. Waylode Repository Trust is separate: it controls whether Waylode runs a repository's own code (its Git hooks, scripts, installs, agents and terminals). On Windows, Waylode asks for explicit repository trust approval before running repository tools or Git operations.";
+  }
   return "Operating system folder permissions control whether Waylode can read files on disk. Waylode Repository Trust is separate: it controls whether Waylode runs a repository's own code (its Git hooks, scripts, installs, agents and terminals). A repository whose Git setup runs nothing opens for Git and read-only tools without asking.";
 }
 
@@ -422,4 +425,13 @@ export function keepAwakeBrightnessRestoreRefused(display: boolean, keyboard: bo
 /** Copy when the OS permissions section is viewed on non-macOS hosts. */
 export function nonMacPermissionsSummary(os: HostOS): string {
   return `Live per-pane privacy probes apply to macOS. On ${osDisplayName(os)}, Waylode uses standard account file permissions and desktop notifications without separate macOS privacy toggles.`;
+}
+
+/**
+ * Note shown in forge and issue-tracker setup on Windows, where non-interactive
+ * OS keychain lookup is not available and tokens are read from environment variables.
+ */
+export function forgeTokenSetupNote(os: HostOS): string | null {
+  if (os !== "windows") return null;
+  return "On Windows, Waylode reads forge and tracker tokens from environment variables (GITHUB_TOKEN, GITLAB_TOKEN, BITBUCKET_TOKEN, LINEAR_API_KEY, JIRA_API_TOKEN) rather than an OS keychain.";
 }

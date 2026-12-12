@@ -1,6 +1,12 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import ForgeImportModal from "./ForgeImportModal.svelte";
+import { parseHostPlatform } from "../../platform";
+import { resetHostPlatformForTests } from "../../stores/platformStore";
+
+afterEach(() => {
+  resetHostPlatformForTests();
+});
 
 describe("ForgeImportModal", () => {
   it("renders nothing when closed", () => {
@@ -9,6 +15,7 @@ describe("ForgeImportModal", () => {
   });
 
   it("renders GitLab/Bitbucket forge controls when open on forge tab", () => {
+    resetHostPlatformForTests(parseHostPlatform({ os: "macos" }));
     const { body } = render(ForgeImportModal, {
       props: { isOpen: true, initialTab: "forge" },
     });
@@ -18,6 +25,17 @@ describe("ForgeImportModal", () => {
     expect(body).toContain('data-testid="forge-load-btn"');
     expect(body).toContain("GitLab");
     expect(body).toContain("Bitbucket");
+    expect(body).not.toContain('data-testid="forge-windows-token-note"');
+  });
+
+  it("renders environment-variable forge token guidance on Windows", () => {
+    resetHostPlatformForTests(parseHostPlatform({ os: "windows" }));
+    const { body } = render(ForgeImportModal, {
+      props: { isOpen: true, initialTab: "forge" },
+    });
+    expect(body).toContain('data-testid="forge-windows-token-note"');
+    expect(body).toContain("GITHUB_TOKEN");
+    expect(body).toContain("GITLAB_TOKEN");
   });
 
   it("renders Linear/Jira tracker controls when open on trackers tab", () => {

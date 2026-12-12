@@ -40,7 +40,12 @@
   } from "../../tools/productTourContent";
   import { observeTourTarget, type TourRect } from "../../tools/productTourTarget";
   import { hostPlatform } from "../../stores/platformStore";
-  import { repositoryAccessGuidance, shortcutTextLabel } from "../../ui/platformCopy";
+  import {
+    nonMacPermissionsSummary,
+    osDisplayName,
+    repositoryAccessGuidance,
+    shortcutTextLabel,
+  } from "../../ui/platformCopy";
   import { fade } from "svelte/transition";
   import { backdropFadeOut } from "../../ui/transitions";
   import { trapFocus } from "../../ui/focusTrap";
@@ -242,7 +247,7 @@
       });
     }
 
-    if (step === "permissions") {
+    if (step === "permissions" && $hostPlatform.os === "macos") {
       untrack(() => {
         if (!permissionsLoaded || returnedFromSettings) {
           void loadPermissionsSnapshot(returnedFromSettings);
@@ -735,44 +740,61 @@
           </div>
         {:else if step === "permissions"}
           <p>{repositoryAccessGuidance($hostPlatform.os)}</p>
-          <div class="tour-tile space-y-2" data-testid="tour-live-permissions">
-            {#if permissionsLoading && !permissionsSnapshot}
-              <p class="text-xs text-textMuted">Checking live bundle signing and notification status…</p>
-            {:else if permissionsSnapshot}
-              <div class="flex items-center justify-between gap-2">
-                <span class="text-xs font-semibold text-textPrimary">App signing &amp; location</span>
-                {#if signingSummary}
-                  <span class="gp-chip" data-tone={isTranslocated ? "warn" : signingSummary.tone === "muted" ? undefined : signingSummary.tone}>
-                    {isTranslocated ? "Translocated" : signingSummary.label}
-                  </span>
-                {/if}
-              </div>
-              {#if isTranslocated}
-                <p class="text-xs text-warn leading-snug">
-                  Running from a translocated DMG path — move Waylode.app to /Applications so system permissions persist.
-                </p>
-              {:else if permissionsSnapshot.bundle.signing_kind === "adhoc" || permissionsSnapshot.bundle.signing_kind === "unsigned"}
-                <p class="text-xs text-textMuted leading-snug">{signingSummary?.persistenceNote}</p>
-              {:else if permissionsSnapshot.bundle.is_bundled}
-                <p class="text-xs text-textMuted leading-snug">{signingSummary?.locationNote}</p>
-              {:else}
-                <p class="text-xs text-textMuted leading-snug">{permissionsSnapshot.bundle.signing_detail}</p>
-              {/if}
-              {#if notifEntry}
-                <div class="flex items-center justify-between gap-2 pt-1">
-                  <span class="text-xs font-semibold text-textPrimary">Notifications</span>
-                  {#if notificationBadge}
-                    <span class="gp-chip" data-tone={notificationBadge.tone === "muted" ? undefined : notificationBadge.tone}>
-                      {notificationBadge.label}
+          {#if $hostPlatform.os === "macos"}
+            <div class="tour-tile space-y-2" data-testid="tour-live-permissions">
+              {#if permissionsLoading && !permissionsSnapshot}
+                <p class="text-xs text-textMuted">Checking live bundle signing and notification status…</p>
+              {:else if permissionsSnapshot}
+                <div class="flex items-center justify-between gap-2">
+                  <span class="text-xs font-semibold text-textPrimary">App signing &amp; location</span>
+                  {#if signingSummary}
+                    <span class="gp-chip" data-tone={isTranslocated ? "warn" : signingSummary.tone === "muted" ? undefined : signingSummary.tone}>
+                      {isTranslocated ? "Translocated" : signingSummary.label}
                     </span>
                   {/if}
                 </div>
-                <p class="text-xs text-textMuted leading-snug">{notifEntry.summary}</p>
+                {#if isTranslocated}
+                  <p class="text-xs text-warn leading-snug">
+                    Running from a translocated DMG path — move Waylode.app to /Applications so system permissions persist.
+                  </p>
+                {:else if permissionsSnapshot.bundle.signing_kind === "adhoc" || permissionsSnapshot.bundle.signing_kind === "unsigned"}
+                  <p class="text-xs text-textMuted leading-snug">{signingSummary?.persistenceNote}</p>
+                {:else if permissionsSnapshot.bundle.is_bundled}
+                  <p class="text-xs text-textMuted leading-snug">{signingSummary?.locationNote}</p>
+                {:else}
+                  <p class="text-xs text-textMuted leading-snug">{permissionsSnapshot.bundle.signing_detail}</p>
+                {/if}
+                {#if notifEntry}
+                  <div class="flex items-center justify-between gap-2 pt-1">
+                    <span class="text-xs font-semibold text-textPrimary">Notifications</span>
+                    {#if notificationBadge}
+                      <span class="gp-chip" data-tone={notificationBadge.tone === "muted" ? undefined : notificationBadge.tone}>
+                        {notificationBadge.label}
+                      </span>
+                    {/if}
+                  </div>
+                  <p class="text-xs text-textMuted leading-snug">{notifEntry.summary}</p>
+                {/if}
+              {:else if permissionsError}
+                <p class="text-xs text-textMuted">{permissionsError}</p>
               {/if}
-            {:else if permissionsError}
-              <p class="text-xs text-textMuted">{permissionsError}</p>
-            {/if}
-          </div>
+            </div>
+          {:else}
+            <div class="tour-tile flex items-start gap-2.5" data-testid="tour-non-mac-permissions">
+              <ShieldCheck size={16} class="text-accent shrink-0 mt-0.5" />
+              <div class="space-y-1 min-w-0">
+                <div class="text-xs font-semibold text-textPrimary">
+                  Standard {$hostPlatform.os === "unknown" ? "" : `${osDisplayName($hostPlatform.os)} `}account access
+                </div>
+                <p class="text-xs text-textMuted leading-snug">{nonMacPermissionsSummary($hostPlatform.os)}</p>
+                {#if $hostPlatform.os === "windows"}
+                  <p class="text-xs text-textMuted leading-snug">
+                    On Windows, plain repositories ask for explicit trust approval, and forge integrations read tokens from environment variables (<code class="font-mono">GITHUB_TOKEN</code>, <code class="font-mono">GITLAB_TOKEN</code>).
+                  </p>
+                {/if}
+              </div>
+            </div>
+          {/if}
           <div class="space-y-2">
             {#each privacyCards as layer (layer.id)}
               <div class="tour-tile">
@@ -780,6 +802,17 @@
                 <p class="text-xs text-textMuted mt-0.5 leading-snug">{layer.summary}</p>
               </div>
             {/each}
+            {#if $hostPlatform.os === "windows"}
+              <div class="tour-tile flex items-start gap-2" data-testid="tour-windows-cli-updates">
+                <Terminal size={14} class="text-textMuted shrink-0 mt-0.5" />
+                <div class="min-w-0">
+                  <div class="text-xs font-semibold text-textPrimary">Agent CLI updates</div>
+                  <p class="text-xs text-textMuted mt-0.5 leading-snug">
+                    Binaries install to <code class="font-mono">%LOCALAPPDATA%\Waylode\bin</code> and upgrade cleanly on app updates.
+                  </p>
+                </div>
+              </div>
+            {/if}
           </div>
           <p class="text-xs">
             Repository trust is a separate Waylode decision; it does not override denied folder access. Opening Waylode at login is optional in Settings.
