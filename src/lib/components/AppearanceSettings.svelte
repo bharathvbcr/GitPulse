@@ -12,6 +12,7 @@
     appearanceMaterialFloor,
     appearanceNotes,
     resolveAccent,
+    resolveActiveCustomTheme,
     type FieldLevel,
   } from "../ui/appearance/apply";
   import type { Density } from "../ui/appearance/density";
@@ -166,7 +167,7 @@
   // An imported theme brings its own accent; with the default preset still
   // selected, that accent is what draws, so no swatch may read as picked.
   const themeDrawsAccent = $derived(
-    prefs.customTheme !== null && prefs.customTheme.appearance === theme && prefs.customAccent === "" && prefs.accent === "blue",
+    resolveActiveCustomTheme(prefs, theme) !== null && prefs.customAccent === "" && prefs.accent === "blue",
   );
   // Drafts follow the stored value, but only when that value itself changes:
   // reading the whole preference object here would reset a half-typed field on

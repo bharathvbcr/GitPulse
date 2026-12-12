@@ -2,6 +2,7 @@
   import { Check, X } from "@lucide/svelte";
   import { interfaceStore } from "../stores/interfaceStore";
   import { themeStore } from "../stores/themeStore";
+  import { resolveActiveCustomTheme } from "../ui/appearance/apply";
   import { BUILTIN_BACKDROPS, builtinBackdropUrl, isBuiltinBackdrop } from "../ui/appearance/backdrops";
   import { THEME_PRESETS, sameTheme, type ThemePreset } from "../ui/appearance/presets";
   import { customWallpaper } from "../ui/appearance/wallpaperStore";
@@ -19,7 +20,7 @@
    */
   const prefs = $derived($interfaceStore);
   const theme = $derived($themeStore);
-  const active = $derived(prefs.customTheme);
+  const active = $derived(resolveActiveCustomTheme(prefs, theme));
   const custom = $derived($customWallpaper);
 
   let status = $state("");
@@ -38,7 +39,7 @@
   function clear() {
     if (active === null) return;
     const name = active.name;
-    interfaceStore.clearTheme();
+    interfaceStore.clearTheme(theme);
     status = `Removed “${name}”. Back to the default palette.`;
   }
 </script>

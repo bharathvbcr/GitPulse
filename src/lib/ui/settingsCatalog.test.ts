@@ -1,10 +1,14 @@
+import { get } from "svelte/store";
 import { describe, expect, it } from "vitest";
 import {
   SETTINGS_CATALOG,
+  isSectionModified,
   matchSettings,
   unsupportedSettingIds,
   type SettingRequirement,
 } from "./settingsCatalog";
+import { interfaceStore } from "../stores/interfaceStore";
+import { presetById } from "./appearance/presets";
 import { SETTINGS_SECTION_IDS, SETTINGS_SECTIONS } from "./settingsSections";
 
 describe("the settings catalog", () => {
@@ -252,5 +256,29 @@ describe("search on a host missing a capability", () => {
     expect(matchSettings("dock accessory").settings).toContain("hide-dock");
     expect(matchSettings("logo mark").settings).toContain("appearance.logoStyle");
     expect(matchSettings("cobalt lodestar oxblood gilded").settings).toContain("appearance.logoPalette");
+  });
+});
+
+describe("isSectionModified", () => {
+  it("treats a non-null customThemeByAppearance entry as an appearance modification", () => {
+    interfaceStore.reset();
+    const defaults = get(interfaceStore);
+    expect(isSectionModified("appearance", defaults)).toBe(false);
+    const dark = presetById("crimson")!.theme;
+    expect(
+      isSectionModified("appearance", {
+        ...defaults,
+        customTheme: null,
+        customThemeByAppearance: { dark, light: null },
+      }),
+    ).toBe(true);
+    const light = presetById("paper")!.theme;
+    expect(
+      isSectionModified("appearance", {
+        ...defaults,
+        customTheme: null,
+        customThemeByAppearance: { dark: null, light },
+      }),
+    ).toBe(true);
   });
 });

@@ -48,6 +48,7 @@ import { densityFromLegacy, type Density } from "../ui/appearance/density";
 import type { GitPulseTheme } from "../ui/appearance/themeSchema";
 import type { BackdropId } from "../ui/appearance/backdrops";
 import { clearThemePatch, presetPatch, themeSelectionPatch, type ThemePreset } from "../ui/appearance/presets";
+import { themeToPatch } from "../ui/appearance/themeFile";
 import type { BrandLogoPalette, BrandLogoStyle } from "../ui/appearance/brandLogo";
 import { syncBrandLogoStore } from "../ui/appearance/brandLogoStore";
 import { withSavedTheme, withoutSavedTheme, type SaveOutcome } from "../ui/appearance/savedThemes";
@@ -1167,7 +1168,7 @@ function createInterfaceStore() {
      * Takes the theme out of force, with whatever it stamped that is still as it
      * left it: a preset's wallpaper and material, any theme's corner scale and fonts.
      */
-    clearTheme: () => patch((prefs) => clearThemePatch(prefs)),
+    clearTheme: (appearance?: Appearance) => patch((prefs) => clearThemePatch(prefs, appearance)),
     /** Applies several appearance fields at once (an imported theme), as one save. */
     patchAppearance: (changes: Partial<AppearancePrefs>) => patch(changes),
     /**
@@ -1204,7 +1205,12 @@ function createInterfaceStore() {
     },
     /** Applies a theme from the reader's shelf, in its own appearance. The wallpaper is left as it is. */
     applyTheme: (theme: GitPulseTheme) => {
-      patch(themeSelectionPatch(theme));
+      patch((prefs) => themeSelectionPatch(theme, prefs));
+      themeStore.setTheme(theme.appearance);
+    },
+    /** Applies an imported theme, preserving the opposite appearance slot and switching to its mode. */
+    applyImportedTheme: (theme: GitPulseTheme) => {
+      patch((prefs) => themeToPatch(theme, prefs));
       themeStore.setTheme(theme.appearance);
     },
     /** Puts `theme` on the shelf. A full shelf refuses rather than dropping someone's theme. */

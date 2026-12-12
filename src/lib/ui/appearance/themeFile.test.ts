@@ -7,6 +7,8 @@ import {
   themeToPatch,
 } from "./themeFile";
 import { APPEARANCE_DEFAULTS, planAppearance, type AppearancePrefs } from "./apply";
+import { DEFAULT_ACCENT } from "../accents";
+import { presetById, presetPatch } from "./presets";
 import { validateTheme } from "./themeSchema";
 
 function prefs(changes: Partial<AppearancePrefs> = {}): AppearancePrefs {
@@ -58,6 +60,42 @@ describe("export then import", () => {
     if (!again.ok) return;
     expect(again.theme.colors.base).toBe("#101a2b");
     expect(again.theme.colors.contrast).toBe(0.6);
+  });
+
+  it("exports syntax and ansi maps from customThemeByAppearance[appearance] on round-trip", () => {
+    const darkParsed = validateTheme({
+      schema: "waylode-theme/1",
+      name: "Midnight Syntax",
+      appearance: "dark",
+      colors: { base: "#121622", accent: "#60a5fa" },
+      syntax: { keyword: "#c678dd", string: "#98c379", function: "#61afef" },
+      ansi: { red: "#e06c75", green: "#98c379", blue: "#61afef" },
+    });
+    const lightParsed = validateTheme({
+      schema: "waylode-theme/1",
+      name: "Daylight",
+      appearance: "light",
+      colors: { base: "#f8fafc", accent: "#2563eb" },
+    });
+    if (!darkParsed.ok || !lightParsed.ok) throw new Error("fixture");
+
+    // Legacy customTheme holds light while customThemeByAppearance.dark holds the dark theme.
+    const state = prefs({
+      customTheme: lightParsed.theme,
+      customThemeByAppearance: { dark: darkParsed.theme, light: lightParsed.theme },
+    });
+    const exported = exportCurrentTheme(state, "dark", "Midnight Export");
+    expect(exported.ok).toBe(true);
+    if (!exported.ok) return;
+    expect(exported.theme.colors.base).toBe("#121622");
+    expect(exported.theme.syntax).toEqual(darkParsed.theme.syntax);
+    expect(exported.theme.ansi).toEqual(darkParsed.theme.ansi);
+
+    const reimported = importThemeText(exported.json);
+    expect(reimported.ok).toBe(true);
+    if (!reimported.ok) return;
+    expect(reimported.theme.syntax).toEqual(darkParsed.theme.syntax);
+    expect(reimported.theme.ansi).toEqual(darkParsed.theme.ansi);
   });
 });
 
@@ -149,6 +187,33 @@ describe("themeToPatch", () => {
     if (!parsed.ok) throw new Error("fixture");
     const plan = planAppearance(prefs(themeToPatch(parsed.theme)), { theme: "dark", nativeMaterial: true });
     expect(plan.vars["--c-bg"]).toBeDefined();
+  });
+
+  it("updates customThemeByAppearance[appearance], preserves the opposite slot, resets accent, and beats an active preset", () => {
+    const darkPreset = presetById("crimson")!;
+    const lightPreset = presetById("paper")!;
+    const withDark = prefs({ ...presetPatch(darkPreset, APPEARANCE_DEFAULTS), accent: "teal", customAccent: "#123456" });
+    const withBoth = { ...withDark, ...presetPatch(lightPreset, withDark), accent: "teal" as const, customAccent: "#123456" };
+
+    const importedDark = validateTheme({
+      schema: "waylode-theme/1",
+      name: "Imported Dark",
+      appearance: "dark",
+      colors: { base: "#14101f", accent: "#c08cff" },
+    });
+    if (!importedDark.ok) throw new Error("fixture");
+
+    const patch = themeToPatch(importedDark.theme, withBoth);
+    expect(patch.accent).toBe(DEFAULT_ACCENT);
+    expect(patch.customAccent).toBe("");
+    expect(patch.customTheme).toBe(importedDark.theme);
+    expect(patch.customThemeByAppearance?.dark).toBe(importedDark.theme);
+    expect(patch.customThemeByAppearance?.light).toBe(lightPreset.theme);
+
+    const after = { ...withBoth, ...patch };
+    const plan = planAppearance(after, { theme: "dark", nativeMaterial: true });
+    // Imported dark base (#14101f = 20 16 31) renders immediately instead of being shadowed by Crimson.
+    expect(plan.vars["--c-bg"]).toBe("20 16 31");
   });
 });
 

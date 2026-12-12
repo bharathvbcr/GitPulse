@@ -132,4 +132,35 @@ describe("interfaceStore theme presets and the theme shelf", () => {
     expect(prefs.backdrop).toBe("none");
     expect(prefs.customTheme).toBeNull();
   });
+
+  it("applying a saved light theme preserves an existing dark theme slot", () => {
+    interfaceStore.applyPreset(presetById("crimson")!);
+    interfaceStore.applyTheme(theme("Daylight Shelf", "light"));
+    const prefs = get(interfaceStore);
+    expect(prefs.customThemeByAppearance?.dark?.name).toBe("Crimson");
+    expect(prefs.customThemeByAppearance?.light?.name).toBe("Daylight Shelf");
+    expect(themeStore.preference()).toBe("light");
+  });
+
+  it("applying an imported dark theme over an active dark preset updates the dark slot and preserves light", () => {
+    interfaceStore.applyPreset(presetById("crimson")!);
+    interfaceStore.applyPreset(presetById("paper")!);
+    interfaceStore.setAccent("teal");
+    interfaceStore.applyImportedTheme(theme("Imported Night", "dark"));
+    const prefs = get(interfaceStore);
+    expect(prefs.customThemeByAppearance?.dark?.name).toBe("Imported Night");
+    expect(prefs.customThemeByAppearance?.light?.name).toBe("Paper");
+    expect(prefs.accent).toBe("blue");
+    expect(prefs.customAccent).toBe("");
+    expect(themeStore.preference()).toBe("dark");
+  });
+
+  it("clearTheme(appearance) removes only the requested appearance slot", () => {
+    interfaceStore.applyPreset(presetById("crimson")!);
+    interfaceStore.applyTheme(theme("Daylight Shelf", "light"));
+    interfaceStore.clearTheme("light");
+    const prefs = get(interfaceStore);
+    expect(prefs.customThemeByAppearance?.light).toBeNull();
+    expect(prefs.customThemeByAppearance?.dark?.name).toBe("Crimson");
+  });
 });

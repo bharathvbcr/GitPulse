@@ -5,7 +5,7 @@ import { contrastRatio } from "../color/oklch";
 import { APPEARANCE_DEFAULTS, planAppearance, type AppearancePrefs } from "./apply";
 import { isBackdropId } from "./backdrops";
 import { derivedPalette, measureFloor, shippedPalette, worstContrast } from "./materialModel";
-import { THEME_PRESETS, presetById, presetPatch, sameTheme, themeSelectionPatch } from "./presets";
+import { THEME_PRESETS, clearThemePatch, presetById, presetPatch, sameTheme, themeSelectionPatch } from "./presets";
 import { validateTheme } from "./themeSchema";
 import { parseHex } from "../color/oklch";
 
@@ -208,5 +208,24 @@ describe("applying from the gallery", () => {
     const patch = themeSelectionPatch({ ...preset.theme, shape: { radiusScale: 0.5 } });
     expect(patch.radiusScale).toBe(0.5);
     expect("backdrop" in patch).toBe(false);
+  });
+
+  it("clearThemePatch with an explicit appearance clears only that mode and never wipes the opposite mode", () => {
+    const dark = presetById("crimson")!;
+    const light = presetById("paper")!;
+    const withDarkOnly: AppearancePrefs = {
+      ...APPEARANCE_DEFAULTS,
+      ...presetPatch(dark, APPEARANCE_DEFAULTS),
+    };
+    // Clearing light when only dark is set must be a no-op.
+    expect(clearThemePatch(withDarkOnly, "light")).toEqual({});
+
+    const withBoth: AppearancePrefs = {
+      ...withDarkOnly,
+      ...presetPatch(light, withDarkOnly),
+    };
+    const clearedLight = clearThemePatch(withBoth, "light");
+    expect(clearedLight.customThemeByAppearance?.light).toBeNull();
+    expect(clearedLight.customThemeByAppearance?.dark?.name).toBe(dark.theme.name);
   });
 });

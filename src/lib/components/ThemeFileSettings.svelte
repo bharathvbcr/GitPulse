@@ -5,12 +5,12 @@
   import { copyText } from "../desktop/clipboard";
   import { saveExport } from "../desktop/saveFile";
   import { describeFailure } from "../ui/copy/describeFailure";
+  import { resolveActiveCustomTheme } from "../ui/appearance/apply";
   import { sameTheme } from "../ui/appearance/presets";
   import { MAX_SAVED_THEMES } from "../ui/appearance/savedThemes";
   import {
     exportCurrentTheme,
     importThemeFile,
-    themeToPatch,
   } from "../ui/appearance/themeFile";
   import { MAX_VSCODE_JSON_BYTES, MAX_VSIX_BYTES } from "../ui/appearance/vscodeTheme";
   import type { GitPulseTheme } from "../ui/appearance/themeSchema";
@@ -35,7 +35,7 @@
 
   const prefs = $derived($interfaceStore);
   const theme = $derived($themeStore);
-  const active = $derived(prefs.customTheme);
+  const active = $derived(resolveActiveCustomTheme(prefs, theme));
   const chosenName = $derived(name.trim() === "" ? "My theme" : name.trim());
 
   function say(text: string) {
@@ -100,8 +100,7 @@
       fail("import", "the theme", result.reason);
       return;
     }
-    interfaceStore.patchAppearance(themeToPatch(result.theme));
-    themeStore.setTheme(result.theme.appearance);
+    interfaceStore.applyImportedTheme(result.theme);
     // Kept on the shelf too, so it can be switched back to after trying another.
     const shelved = interfaceStore.saveTheme(result.theme);
     name = result.theme.name;

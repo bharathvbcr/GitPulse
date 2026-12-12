@@ -18,7 +18,7 @@ import {
   type Oklch,
   type Rgb,
 } from "../color/oklch";
-import { MAX_NAME_LENGTH, validateTheme } from "./themeSchema";
+import { MAX_NAME_LENGTH, THEME_SYNTAX_KEYS, validateTheme, type ThemeSyntaxKey } from "./themeSchema";
 import type { ThemeImport } from "./themeFile";
 
 export const MAX_VSCODE_JSON_BYTES = 512 * 1024;
@@ -26,6 +26,8 @@ export const MAX_VSIX_BYTES = 2 * 1024 * 1024;
 export const MAX_VSIX_ENTRIES = 256;
 export const MAX_VSIX_ENTRY_BYTES = 512 * 1024;
 export const MAX_VSCODE_COLOR_KEYS = 3000;
+export const MAX_VSCODE_TOKEN_COLOR_RULES = 2000;
+export const MAX_VSCODE_SEMANTIC_TOKEN_KEYS = 500;
 export const MAX_INCLUDE_DEPTH = 4;
 export const MIN_STATUS_ACCENT_SEPARATION = 30;
 
@@ -295,6 +297,178 @@ function clearAndFitStatusColor(
   return formatHex(fitted);
 }
 
+const MAX_SCOPES_PER_TOKEN_RULE = 64;
+
+/**
+ * Ordered TextMate scope prefixes mapped to `THEME_SYNTAX_KEYS`.
+ * More specific compound prefixes (e.g. `keyword.operator`, `string.regexp`,
+ * `variable.other.property`, `support.type.property-name`) appear before their
+ * broader parents so scopes resolve to the most specific token key.
+ */
+const TEXTMATE_SCOPE_RULES: readonly {
+  readonly prefix: string;
+  readonly key: ThemeSyntaxKey;
+  readonly rank: number;
+}[] = [
+  { prefix: "keyword.operator", key: "operator", rank: 0 },
+  { prefix: "string.regexp", key: "regex", rank: 0 },
+  { prefix: "variable.other.property", key: "property", rank: 0 },
+  { prefix: "variable.other.object.property", key: "property", rank: 1 },
+  { prefix: "support.type.property-name", key: "property", rank: 2 },
+  { prefix: "meta.property-name", key: "property", rank: 3 },
+  { prefix: "entity.other.attribute-name", key: "attribute", rank: 0 },
+  { prefix: "meta.attribute", key: "attribute", rank: 1 },
+  { prefix: "meta.decorator", key: "attribute", rank: 2 },
+  { prefix: "keyword.control", key: "keyword", rank: 0 },
+  { prefix: "keyword", key: "keyword", rank: 1 },
+  { prefix: "storage.type", key: "keyword", rank: 2 },
+  { prefix: "storage.modifier", key: "keyword", rank: 3 },
+  { prefix: "storage", key: "keyword", rank: 4 },
+  { prefix: "entity.name.type", key: "type", rank: 0 },
+  { prefix: "entity.name.class", key: "type", rank: 1 },
+  { prefix: "entity.name.struct", key: "type", rank: 2 },
+  { prefix: "entity.name.interface", key: "type", rank: 3 },
+  { prefix: "entity.name.enum", key: "type", rank: 4 },
+  { prefix: "support.type", key: "type", rank: 5 },
+  { prefix: "support.class", key: "type", rank: 6 },
+  { prefix: "string.quoted", key: "string", rank: 0 },
+  { prefix: "string.template", key: "string", rank: 1 },
+  { prefix: "string", key: "string", rank: 2 },
+  { prefix: "constant.numeric", key: "number", rank: 0 },
+  { prefix: "entity.name.function", key: "function", rank: 0 },
+  { prefix: "support.function", key: "function", rank: 1 },
+  { prefix: "meta.function-call", key: "function", rank: 2 },
+  { prefix: "variable.other", key: "variable", rank: 0 },
+  { prefix: "variable.parameter", key: "variable", rank: 1 },
+  { prefix: "variable", key: "variable", rank: 2 },
+  { prefix: "punctuation.definition", key: "punctuation", rank: 0 },
+  { prefix: "punctuation.separator", key: "punctuation", rank: 1 },
+  { prefix: "punctuation.terminator", key: "punctuation", rank: 2 },
+  { prefix: "punctuation", key: "punctuation", rank: 3 },
+  { prefix: "meta.brace", key: "punctuation", rank: 4 },
+];
+
+const SEMANTIC_TOKEN_MAP: Readonly<Record<string, { readonly key: ThemeSyntaxKey; readonly rank: number }>> = {
+  keyword: { key: "keyword", rank: 0 },
+  type: { key: "type", rank: 0 },
+  class: { key: "type", rank: 1 },
+  interface: { key: "type", rank: 2 },
+  struct: { key: "type", rank: 3 },
+  enum: { key: "type", rank: 4 },
+  typeParameter: { key: "type", rank: 5 },
+  string: { key: "string", rank: 0 },
+  number: { key: "number", rank: 0 },
+  function: { key: "function", rank: 0 },
+  method: { key: "function", rank: 1 },
+  operator: { key: "operator", rank: 0 },
+  decorator: { key: "attribute", rank: 0 },
+  attribute: { key: "attribute", rank: 1 },
+  property: { key: "property", rank: 0 },
+  enumMember: { key: "property", rank: 1 },
+  regexp: { key: "regex", rank: 0 },
+  variable: { key: "variable", rank: 0 },
+  parameter: { key: "variable", rank: 1 },
+  punctuation: { key: "punctuation", rank: 0 },
+};
+
+function scopeMatchesPrefix(scope: string, prefix: string): boolean {
+  return scope === prefix || scope.startsWith(`${prefix}.`);
+}
+
+function splitRuleScopes(rawScope: unknown): string[] {
+  const rawList: string[] = [];
+  if (typeof rawScope === "string") {
+    rawList.push(...rawScope.split(","));
+  } else if (Array.isArray(rawScope)) {
+    for (const item of rawScope) {
+      if (rawList.length >= MAX_SCOPES_PER_TOKEN_RULE) break;
+      if (typeof item === "string") {
+        rawList.push(...item.split(","));
+      }
+    }
+  }
+  const scopes: string[] = [];
+  for (const item of rawList) {
+    if (scopes.length >= MAX_SCOPES_PER_TOKEN_RULE) break;
+    const trimmed = item.trim().toLowerCase();
+    if (!trimmed) continue;
+    // In descendant selectors like "source.ts keyword.control", match the target scope.
+    const leaf = trimmed.split(/\s+/).pop();
+    if (leaf) scopes.push(leaf);
+  }
+  return scopes;
+}
+
+/**
+ * Extracts bounded syntax token colors from VS Code `tokenColors` and
+ * `semanticTokenColors`, compositing alpha over `baseRgb` and fitting every
+ * color to `TEXT_MIN` contrast against `baseRgb`.
+ */
+function extractSyntaxTokens(
+  parsed: Record<string, unknown>,
+  baseRgb: Rgb,
+  appearance: Appearance,
+): Partial<Record<ThemeSyntaxKey, string>> {
+  const bestTextMate = new Map<ThemeSyntaxKey, { rank: number; rgb: Rgb }>();
+  if (Array.isArray(parsed.tokenColors)) {
+    const ruleLimit = Math.min(parsed.tokenColors.length, MAX_VSCODE_TOKEN_COLOR_RULES);
+    for (let i = 0; i < ruleLimit; i += 1) {
+      const rule = parsed.tokenColors[i];
+      if (!isPlainRecord(rule) || !isPlainRecord(rule.settings)) continue;
+      const rgb = parseHexWithAlpha(rule.settings.foreground, baseRgb);
+      if (!rgb) continue;
+      const scopes = splitRuleScopes(rule.scope);
+      for (const scope of scopes) {
+        const matched = TEXTMATE_SCOPE_RULES.find((entry) => scopeMatchesPrefix(scope, entry.prefix));
+        if (!matched) continue;
+        const existing = bestTextMate.get(matched.key);
+        if (!existing || matched.rank <= existing.rank) {
+          bestTextMate.set(matched.key, { rank: matched.rank, rgb });
+        }
+      }
+    }
+  }
+
+  const bestSemantic = new Map<ThemeSyntaxKey, { rank: number; rgb: Rgb }>();
+  if (isPlainRecord(parsed.semanticTokenColors)) {
+    const keys = Object.keys(parsed.semanticTokenColors);
+    const keyLimit = Math.min(keys.length, MAX_VSCODE_SEMANTIC_TOKEN_KEYS);
+    for (let i = 0; i < keyLimit; i += 1) {
+      const selector = keys[i];
+      const value = parsed.semanticTokenColors[selector];
+      const rawColor =
+        typeof value === "string"
+          ? value
+          : isPlainRecord(value)
+            ? value.foreground
+            : undefined;
+      const rgb = parseHexWithAlpha(rawColor, baseRgb);
+      if (!rgb) continue;
+      const colonIdx = selector.indexOf(":");
+      const hasLang = colonIdx >= 0;
+      const withoutLang = hasLang ? selector.slice(0, colonIdx) : selector;
+      const dotIdx = withoutLang.indexOf(".");
+      const hasModifier = dotIdx >= 0;
+      const tokenType = hasModifier ? withoutLang.slice(0, dotIdx) : withoutLang;
+      if (!Object.hasOwn(SEMANTIC_TOKEN_MAP, tokenType)) continue;
+      const mapping = SEMANTIC_TOKEN_MAP[tokenType];
+      const rank = mapping.rank + (hasModifier ? 10 : 0) + (hasLang ? 100 : 0);
+      const existing = bestSemantic.get(mapping.key);
+      if (!existing || rank <= existing.rank) {
+        bestSemantic.set(mapping.key, { rank, rgb });
+      }
+    }
+  }
+
+  const syntax: Partial<Record<ThemeSyntaxKey, string>> = {};
+  for (const key of THEME_SYNTAX_KEYS) {
+    const picked = bestSemantic.get(key) ?? bestTextMate.get(key);
+    if (!picked) continue;
+    syntax[key] = formatHex(fitReadableColor(picked.rgb, baseRgb, appearance));
+  }
+  return syntax;
+}
+
 function extractThemeNameFromFileName(fileName?: string): string | undefined {
   if (!fileName) return undefined;
   const leaf = fileName.split(/[\\/]/).pop() ?? "";
@@ -425,6 +599,8 @@ export function importVsCodeThemeObject(
     if (rgb) ansiEntries[ansiKey] = formatHex(fitReadableColor(rgb, baseRgb, appearance));
   }
 
+  const syntaxEntries = extractSyntaxTokens(parsed, baseRgb, appearance);
+
   const candidate = {
     schema: "waylode-theme/1",
     name: sanitizeThemeName(parsed.name, hints.fallbackName ?? "Imported VS Code Theme"),
@@ -441,6 +617,7 @@ export function importVsCodeThemeObject(
       ...(mutedRaw ? { textMuted: formatHex(fitReadableColor(mutedRaw, baseRgb, appearance)) } : {}),
     },
     ...(Object.keys(ansiEntries).length > 0 ? { ansi: ansiEntries } : {}),
+    ...(Object.keys(syntaxEntries).length > 0 ? { syntax: syntaxEntries } : {}),
   };
 
   const validated = validateTheme(candidate);
@@ -454,11 +631,12 @@ export function importVsCodeThemeObject(
     validated.theme.appearance,
   );
   if (!derived.ok) {
-    // Recompute accent & status colors against canonical contrast-safe base if the imported base failed deriveTokens.
+    // Recompute accent, status, and syntax colors against canonical contrast-safe base if the imported base failed deriveTokens.
     const safeBaseHex = SHIPPED_BASE_HEX[appearance];
     const safeBaseRgb = parseHexWithAlpha(safeBaseHex, initialBackdrop) ?? initialBackdrop;
     const safeAccentFit = fitReadableColor(accentRaw, safeBaseRgb, appearance);
     const safeAccentOklch = rgbToOklch(safeAccentFit);
+    const safeSyntaxEntries = extractSyntaxTokens(parsed, safeBaseRgb, appearance);
     const safeCandidate = {
       ...validated.theme,
       colors: {
@@ -470,6 +648,7 @@ export function importVsCodeThemeObject(
         danger: clearAndFitStatusColor(dangerRaw, STATUS_HUES.danger, safeAccentOklch, safeBaseRgb, appearance),
         info: clearAndFitStatusColor(infoRaw, STATUS_HUES.info, safeAccentOklch, safeBaseRgb, appearance),
       },
+      ...(Object.keys(safeSyntaxEntries).length > 0 ? { syntax: safeSyntaxEntries } : {}),
     };
     const rechecked = validateTheme(safeCandidate);
     if (!rechecked.ok) {
@@ -700,12 +879,28 @@ async function loadVsixThemeWithIncludes(
   if (Object.keys(mergedColors).length > MAX_VSCODE_COLOR_KEYS) {
     throw new Error(`Merged VS Code theme exceeds ${MAX_VSCODE_COLOR_KEYS} color keys.`);
   }
+  const baseTokenColors = Array.isArray(baseObj.tokenColors) ? baseObj.tokenColors : [];
+  const childTokenColors = Array.isArray(parsed.tokenColors) ? parsed.tokenColors : [];
+  const childTokenSlice = childTokenColors.slice(0, MAX_VSCODE_TOKEN_COLOR_RULES);
+  const baseTokenSlice = baseTokenColors.slice(0, MAX_VSCODE_TOKEN_COLOR_RULES - childTokenSlice.length);
+  const mergedTokenColors =
+    baseTokenSlice.length > 0 || childTokenSlice.length > 0
+      ? [...baseTokenSlice, ...childTokenSlice]
+      : undefined;
+  const baseSemantic = isPlainRecord(baseObj.semanticTokenColors) ? baseObj.semanticTokenColors : null;
+  const childSemantic = isPlainRecord(parsed.semanticTokenColors) ? parsed.semanticTokenColors : null;
+  const mergedSemantic =
+    baseSemantic || childSemantic
+      ? { ...(baseSemantic ?? {}), ...(childSemantic ?? {}) }
+      : undefined;
   return {
     ...baseObj,
     ...parsed,
     name: parsed.name ?? baseObj.name,
     type: parsed.type ?? baseObj.type,
     colors: mergedColors,
+    ...(mergedTokenColors ? { tokenColors: mergedTokenColors } : {}),
+    ...(mergedSemantic ? { semanticTokenColors: mergedSemantic } : {}),
   };
 }
 

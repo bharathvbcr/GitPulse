@@ -890,7 +890,8 @@ export function isSectionModified(
         prefs.uiFontScale !== 1 ||
         prefs.density !== "comfortable" ||
         prefs.backdrop !== "none" ||
-        prefs.customTheme !== null
+        prefs.customTheme !== null ||
+        Boolean(prefs.customThemeByAppearance?.dark || prefs.customThemeByAppearance?.light)
       );
     default:
       return false;

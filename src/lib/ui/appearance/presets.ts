@@ -15,7 +15,7 @@ import { DEFAULT_ACCENT } from "../accents";
 import { SHIPPED_CONTRAST, deriveTokens, type Appearance } from "../color/derive";
 import type { BackdropId } from "./backdrops";
 import { THEME_SCHEMA_ID, validateTheme, type GitPulseTheme } from "./themeSchema";
-import { APPEARANCE_DEFAULTS, type AppearancePrefs } from "./apply";
+import { APPEARANCE_DEFAULTS, resolveActiveCustomTheme, type AppearancePrefs } from "./apply";
 import { themeToPatch } from "./themeFile";
 
 export interface ThemePreset {
@@ -371,10 +371,11 @@ export function clearThemePatch(
   current: Pick<AppearancePrefs, ClearableFields>,
   appearanceToClear?: Appearance,
 ): Partial<AppearancePrefs> {
-  const targetAppearance = appearanceToClear ?? current.customTheme?.appearance;
-  const theme =
-    (targetAppearance ? current.customThemeByAppearance?.[targetAppearance] : null) ??
-    current.customTheme;
+  const theme = appearanceToClear
+    ? resolveActiveCustomTheme(current, appearanceToClear)
+    : (current.customTheme?.appearance
+        ? current.customThemeByAppearance?.[current.customTheme.appearance]
+        : null) ?? current.customTheme;
   if (theme === null) return {};
   const stamped = themeToPatch(theme);
   const keptUnless = <K extends "radiusScale" | "fontUi" | "fontMono">(key: K): Partial<AppearancePrefs> =>

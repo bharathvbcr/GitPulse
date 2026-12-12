@@ -1,10 +1,13 @@
 import { deflateRawSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import { deriveTokens, SHIPPED_CONTRAST } from "../color/derive";
-import { parseHex, rgbToOklch } from "../color/oklch";
+import { TEXT_MIN } from "../color/guard";
+import { contrastRatio, parseHex, rgbToOklch } from "../color/oklch";
+import { THEME_SYNTAX_KEYS, validateTheme } from "./themeSchema";
 import { importThemeText } from "./themeFile";
 import {
   MAX_VSCODE_COLOR_KEYS,
+  MAX_VSCODE_TOKEN_COLOR_RULES,
   MAX_VSIX_ENTRY_BYTES,
   MIN_STATUS_ACCENT_SEPARATION,
   clearHueFromAccent,
@@ -223,6 +226,73 @@ describe("importVsCodeThemeText", () => {
     );
     expect(tokens.ok).toBe(true);
   });
+
+  it("maps TextMate tokenColors and semanticTokenColors to contrast-checked THEME_SYNTAX_KEYS", () => {
+    const result = importVsCodeThemeText(
+      JSON.stringify({
+        name: "Token Rich",
+        type: "dark",
+        colors: {
+          "editor.background": "#141824",
+          "editor.foreground": "#e2e8f0",
+          focusBorder: "#60a5fa",
+        },
+        tokenColors: [
+          { scope: "keyword.control", settings: { foreground: "#c678dd" } },
+          { scope: "keyword.operator", settings: { foreground: "#56b6c2" } },
+          { scope: ["entity.name.type", "support.class"], settings: { foreground: "#e5c07b" } },
+          { scope: "string.quoted", settings: { foreground: "#98c379cc" } },
+          { scope: "string.regexp", settings: { foreground: "#f97316" } },
+          { scope: "constant.numeric", settings: { foreground: "#d19a66" } },
+          { scope: "entity.name.function", settings: { foreground: "#61afef" } },
+          { scope: "entity.other.attribute-name", settings: { foreground: "#fbbf24" } },
+          { scope: "variable.other.property", settings: { foreground: "#38bdf8" } },
+          { scope: "variable.other", settings: { foreground: "#222633" } }, // low contrast -> must be fitted
+          { scope: "punctuation.definition", settings: { foreground: "#94a3b8" } },
+        ],
+        semanticTokenColors: {
+          function: { foreground: "#a78bfa" },
+          keyword: "#f472b6",
+        },
+      }),
+    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(validateTheme(result.theme).ok).toBe(true);
+    expect(result.theme.syntax).toBeDefined();
+    const baseRgb = parseHex(result.theme.colors.base)!;
+    for (const key of THEME_SYNTAX_KEYS) {
+      const hex = result.theme.syntax?.[key];
+      expect(hex, `missing syntax.${key}`).toBeDefined();
+      const rgb = parseHex(hex!)!;
+      expect(contrastRatio(rgb, baseRgb), `syntax.${key} contrast`).toBeGreaterThanOrEqual(TEXT_MIN - 0.05);
+    }
+    // semanticTokenColors should take precedence over tokenColors for keyword and function.
+    expect(result.theme.syntax?.keyword).toBe("#f472b6");
+    expect(result.theme.syntax?.function).toBe("#a78bfa");
+    // Low-contrast variable color (#222633 on #141824) must have been lifted.
+    expect(result.theme.syntax?.variable).not.toBe("#222633");
+  });
+
+  it("bounds tokenColors processing to MAX_VSCODE_TOKEN_COLOR_RULES", () => {
+    const tokenColors: { scope: string; settings: { foreground: string } }[] = [];
+    for (let i = 0; i < MAX_VSCODE_TOKEN_COLOR_RULES; i += 1) {
+      tokenColors.push({ scope: `unknown.scope.${i}`, settings: { foreground: "#aaaaaa" } });
+    }
+    // Rule beyond MAX_VSCODE_TOKEN_COLOR_RULES must be ignored.
+    tokenColors.push({ scope: "keyword.control", settings: { foreground: "#f472b6" } });
+    const result = importVsCodeThemeText(
+      JSON.stringify({
+        name: "Bounded Tokens",
+        type: "dark",
+        colors: { "editor.background": "#141824", focusBorder: "#60a5fa" },
+        tokenColors,
+      }),
+    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.theme.syntax?.keyword).toBeUndefined();
+  });
 });
 
 describe("importVsixBytes", () => {
@@ -329,6 +399,54 @@ describe("importVsixBytes", () => {
     expect(pickedLight.theme.name).toBe("Suite Light");
     expect(pickedLight.theme.appearance).toBe("light");
     expect(pickedLight.theme.colors.base).toBe("#f8fafc");
+  });
+
+  it("merges tokenColors and semanticTokenColors across .vsix include chains", async () => {
+    const vsix = buildZipArchive([
+      {
+        name: "extension/package.json",
+        content: JSON.stringify({
+          displayName: "Inherited Syntax",
+          contributes: {
+            themes: [{ label: "Child Dark", uiTheme: "vs-dark", path: "./themes/child.json" }],
+          },
+        }),
+      },
+      {
+        name: "extension/themes/base.json",
+        content: JSON.stringify({
+          colors: { "editor.background": "#141824", focusBorder: "#60a5fa" },
+          tokenColors: [
+            { scope: "keyword.control", settings: { foreground: "#c678dd" } },
+            { scope: "string.quoted", settings: { foreground: "#98c379" } },
+          ],
+          semanticTokenColors: {
+            number: "#d19a66",
+            function: "#61afef",
+          },
+        }),
+      },
+      {
+        name: "extension/themes/child.json",
+        content: JSON.stringify({
+          include: "./base.json",
+          tokenColors: [
+            { scope: "keyword.control", settings: { foreground: "#f472b6" } },
+          ],
+          semanticTokenColors: {
+            function: "#a78bfa",
+          },
+        }),
+      },
+    ]);
+    const result = await importVsixBytes(vsix, "inherited.vsix", "dark");
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    // Child overrides keyword and function while inheriting string and number from base.
+    expect(result.theme.syntax?.keyword).toBe("#f472b6");
+    expect(result.theme.syntax?.string).toBe("#98c379");
+    expect(result.theme.syntax?.function).toBe("#a78bfa");
+    expect(result.theme.syntax?.number).toBe("#d19a66");
   });
 
   it("rejects circular includes, encrypted entries, and EOCD markers spoofed in ZIP comments", async () => {

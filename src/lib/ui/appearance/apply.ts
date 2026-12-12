@@ -435,6 +435,22 @@ function tripletChannels(triplet: string): Rgb {
   return [r, g, b];
 }
 
+/**
+ * Resolves the active custom theme for `appearance`, preferring the per-appearance
+ * slot over the legacy single-slot `customTheme` when its appearance matches.
+ */
+export function resolveActiveCustomTheme(
+  prefs: Pick<AppearancePrefs, "customTheme" | "customThemeByAppearance">,
+  appearance: Appearance,
+): GitPulseTheme | null {
+  const pairSlot = prefs.customThemeByAppearance?.[appearance] ?? null;
+  if (pairSlot !== null && pairSlot.appearance === appearance) return pairSlot;
+  if (prefs.customTheme !== null && prefs.customTheme.appearance === appearance) {
+    return prefs.customTheme;
+  }
+  return null;
+}
+
 export function planAppearance(prefs: AppearancePrefs, context: AppearanceContext): AppearancePlan {
   const vars: Record<string, string> = {};
   const attributes: Record<string, string | null> = {};
@@ -449,21 +465,15 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
   // Palette and accent. Resolve per-appearance custom theme first, falling back to
   // single-slot `customTheme` and then to the highest-priority enabled Mod theme
   // for this appearance.
-  const pairSlot = prefs.customThemeByAppearance?.[theme] ?? null;
-  const fallbackSingle = prefs.customTheme;
+  const activeCustomTheme = resolveActiveCustomTheme(prefs, theme);
   const modTheme = [...(context.modThemes ?? [])].reverse().find((t) => t.appearance === theme) ?? null;
-  const customTheme =
-    pairSlot && pairSlot.appearance === theme
-      ? pairSlot
-      : fallbackSingle !== null && fallbackSingle.appearance === theme
-        ? fallbackSingle
-        : modTheme;
+  const customTheme = activeCustomTheme ?? modTheme;
   const themeActive = customTheme !== null && customTheme.appearance === theme;
-  if (customTheme === null && fallbackSingle !== null && fallbackSingle.appearance !== theme) {
+  if (customTheme === null && prefs.customTheme !== null && prefs.customTheme.appearance !== theme) {
     notes.push({
       id: "theme-other-mode",
       tone: "info",
-      text: `“${fallbackSingle.name}” draws in ${fallbackSingle.appearance} mode. This window is ${theme}, so it uses the built-in palette.`,
+      text: `“${prefs.customTheme.name}” draws in ${prefs.customTheme.appearance} mode. This window is ${theme}, so it uses the built-in palette.`,
     });
   }
   const requestedAccent =

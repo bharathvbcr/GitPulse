@@ -15,6 +15,7 @@ import {
   nearestPreset,
   planAppearance,
   resolveAccent,
+  resolveActiveCustomTheme,
   sanitizeAppearance,
   writeAppearance,
   type AppearancePrefs,
@@ -607,5 +608,45 @@ describe("brand logo style & palette appearance tokens", () => {
 
     const gildedDark = planAppearance(prefs({ logoPalette: "gilded" }), mac);
     expect(gildedDark.vars["--brand-gradient"]).toContain("#fef08a");
+  });
+});
+
+describe("resolveActiveCustomTheme", () => {
+  it("prefers customThemeByAppearance[appearance] over legacy customTheme and matches appearance", () => {
+    const darkA = exportTheme({ name: "Dark A", appearance: "dark", colors: { base: "#111622", accent: "#60a5fa" } });
+    const darkB = exportTheme({ name: "Dark B", appearance: "dark", colors: { base: "#1c1024", accent: "#c084fc" } });
+    const lightA = exportTheme({ name: "Light A", appearance: "light", colors: { base: "#f6f1e7", accent: "#b4410f" } });
+    if (!darkA.ok || !darkB.ok || !lightA.ok) throw new Error("fixture invalid");
+
+    // Per-appearance slot takes precedence over legacy single-slot customTheme.
+    const both = prefs({
+      customTheme: darkA.theme,
+      customThemeByAppearance: { dark: darkB.theme, light: lightA.theme },
+    });
+    expect(resolveActiveCustomTheme(both, "dark")?.name).toBe("Dark B");
+    expect(resolveActiveCustomTheme(both, "light")?.name).toBe("Light A");
+
+    // Falls back to legacy customTheme when the per-appearance slot is empty.
+    const legacy = prefs({
+      customTheme: darkA.theme,
+      customThemeByAppearance: { dark: null, light: null },
+    });
+    expect(resolveActiveCustomTheme(legacy, "dark")?.name).toBe("Dark A");
+    expect(resolveActiveCustomTheme(legacy, "light")).toBeNull();
+  });
+
+  it("planAppearance resolves each mode from its own customThemeByAppearance slot", () => {
+    const dark = exportTheme({ name: "Night", appearance: "dark", colors: { base: "#14101f", accent: "#c08cff" } });
+    const light = exportTheme({ name: "Day", appearance: "light", colors: { base: "#f6f1e7", accent: "#b4410f" } });
+    if (!dark.ok || !light.ok) throw new Error("fixture invalid");
+
+    const state = prefs({
+      customTheme: light.theme,
+      customThemeByAppearance: { dark: dark.theme, light: light.theme },
+    });
+    const darkPlan = planAppearance(state, mac);
+    const lightPlan = planAppearance(state, macLight);
+    expect(darkPlan.vars["--c-bg"]).toBe("20 16 31");
+    expect(lightPlan.vars["--c-bg"]).toBe("246 241 231");
   });
 });

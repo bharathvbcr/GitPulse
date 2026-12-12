@@ -18,6 +18,7 @@ import {
   SHIPPED_FIELD,
   SHIPPED_RADIUS_SCALE,
   resolveAccent,
+  resolveActiveCustomTheme,
   rotateHueHex,
   type AppearancePrefs,
 } from "./apply";
@@ -134,11 +135,24 @@ export async function importThemeFile(
   return importThemeText(await file.text());
 }
 
-/** The preference changes importing `theme` makes. The palette stays in `customTheme`. */
-export function themeToPatch(theme: GitPulseTheme): Partial<AppearancePrefs> {
+/**
+ * The preference changes importing `theme` makes. Synchronizes both `customTheme`
+ * and `customThemeByAppearance[theme.appearance]` while preserving the opposite
+ * appearance slot, and resets accent overrides so the imported theme's accent draws.
+ */
+export function themeToPatch(
+  theme: GitPulseTheme,
+  current?: Pick<AppearancePrefs, "customThemeByAppearance">,
+): Partial<AppearancePrefs> {
   return {
     customTheme: theme,
-    // The theme brings its own accent; a leftover custom accent would hide it.
+    customThemeByAppearance: {
+      dark: current?.customThemeByAppearance?.dark ?? null,
+      light: current?.customThemeByAppearance?.light ?? null,
+      [theme.appearance]: theme,
+    },
+    // The theme brings its own accent; a leftover preset or custom accent would hide it.
+    accent: DEFAULT_ACCENT,
     customAccent: "",
     ...(theme.shape === undefined ? {} : { radiusScale: theme.shape.radiusScale }),
     ...(theme.fonts === undefined
@@ -172,8 +186,7 @@ export function exportCurrentTheme(
   appearance: Appearance,
   name: string,
 ): ThemeExportResult {
-  const active =
-    prefs.customTheme !== null && prefs.customTheme.appearance === appearance ? prefs.customTheme : null;
+  const active = resolveActiveCustomTheme(prefs, appearance);
   const base = active?.colors.base ?? SHIPPED_BASE_HEX[appearance];
   const contrast = active?.colors.contrast ?? SHIPPED_CONTRAST;
   const accentChosen = prefs.customAccent !== "" || prefs.accent !== DEFAULT_ACCENT;
@@ -200,6 +213,8 @@ export function exportCurrentTheme(
     ...(prefs.fontUi !== "" || prefs.fontMono !== ""
       ? { fonts: { ui: prefs.fontUi || SYSTEM_UI, mono: prefs.fontMono || SYSTEM_MONO } }
       : {}),
+    ...(active?.ansi ? { ansi: active.ansi } : {}),
+    ...(active?.syntax ? { syntax: active.syntax } : {}),
   });
   if (!result.ok) {
     const first = result.errors.slice(0, 3).map((error) => `${error.path} ${error.message}`);
