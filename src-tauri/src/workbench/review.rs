@@ -460,20 +460,55 @@ mod tests {
             .expect_err("an unreviewed attempt was allowed to merge");
         assert!(refused.contains(gate::RULE_UNREVIEWED), "{refused}");
         assert!(refused.contains("Blocked by GitPulse"), "{refused}");
+        fn pr_merge_argv(oid: &str) -> Vec<&str> {
+            vec![
+                "gh",
+                "pr",
+                "merge",
+                "42",
+                "--merge",
+                "--match-head-commit",
+                oid,
+                "--repo",
+                "owner/repo",
+            ]
+        }
+        let pr_refused = crate::harness::guard_command(repo, &pr_merge_argv(&tip))
+            .expect_err("an unreviewed attempt PR was allowed to merge");
+        assert!(pr_refused.contains(gate::RULE_UNREVIEWED), "{pr_refused}");
+        assert!(pr_refused.contains("Blocked by GitPulse"), "{pr_refused}");
         for argv in [
             vec!["git", "merge", "--squash", BRANCH],
             vec!["git", "merge", "--ff-only", &tip],
             vec!["git", "cherry-pick", "--no-edit", &tip],
+            pr_merge_argv(&tip),
         ] {
             let verdict = gate::gate(repo, &argv).expect_err("unreviewed landing allowed");
             assert_eq!(verdict.rule, gate::RULE_UNREVIEWED, "{argv:?}");
         }
-        // Branches that are not attempts, and resuming a merge, are not judged.
+        // Running `gh pr merge` while checked out on the attempt branch itself
+        // must still be refused (HEAD must not be skipped).
+        git(&root, &["switch", "-q", BRANCH]);
+        let on_attempt_branch = gate::gate(repo, &pr_merge_argv(&tip))
+            .expect_err("unreviewed PR merge allowed when HEAD is on attempt branch");
+        assert_eq!(on_attempt_branch.rule, gate::RULE_UNREVIEWED);
+        git(&root, &["switch", "-q", "main"]);
+        // Without `--match-head-commit`, falling back to `gh pr view` in a repo
+        // with no GitHub remote fails closed with `RULE_UNAVAILABLE`.
+        let unresolved = gate::gate(repo, &["gh", "pr", "merge", "42"])
+            .expect_err("unresolved gh pr merge must fail closed");
+        assert_eq!(unresolved.rule, gate::RULE_UNAVAILABLE);
+        // Branches that are not attempts, resuming a merge, and non-landing gh
+        // commands are not judged.
         git(&root, &["branch", "feature"]);
         assert!(gate::gate(repo, &["git", "merge", "feature"]).is_ok());
         assert!(gate::gate(repo, &["git", "merge", "--abort"]).is_ok());
+        assert!(gate::gate(repo, &["gh", "pr", "merge", "42", "--disable-auto"]).is_ok());
+        assert!(gate::gate(repo, &["gh", "pr", "create", "--title", "t"]).is_ok());
+        assert!(gate::gate(repo, &["gh", "pr", "review", "42", "--approve"]).is_ok());
 
-        // Approved: exactly this range lands.
+        // Approved: exactly this range lands (locally and via gh pr merge,
+        // including when HEAD is on the attempt branch).
         record(
             &state,
             &run,
@@ -489,6 +524,11 @@ mod tests {
             }
         );
         gate::gate(repo, &["git", "merge", "--no-edit", BRANCH]).expect("an approved range lands");
+        gate::gate(repo, &pr_merge_argv(&tip)).expect("an approved PR range lands");
+        git(&root, &["switch", "-q", BRANCH]);
+        gate::gate(repo, &pr_merge_argv(&tip))
+            .expect("an approved PR range lands from the attempt branch");
+        git(&root, &["switch", "-q", "main"]);
 
         // The branch moves after approval: stale, not approved.
         git(&root, &["switch", "-q", BRANCH]);
@@ -497,6 +537,9 @@ mod tests {
         let stale = gate::gate(repo, &["git", "merge", BRANCH])
             .expect_err("a moved branch landed on an old approval");
         assert_eq!(stale.rule, gate::RULE_STALE, "{}", stale.reason);
+        let pr_stale = gate::gate(repo, &pr_merge_argv(&moved))
+            .expect_err("a moved PR landed on an old approval");
+        assert_eq!(pr_stale.rule, gate::RULE_STALE, "{}", pr_stale.reason);
 
         // Changes requested on the new tip: refused with the note.
         record(
@@ -511,12 +554,41 @@ mod tests {
             gate::gate(repo, &["git", "merge", BRANCH]).expect_err("changes were requested");
         assert_eq!(asked.rule, gate::RULE_REFUSED);
         assert!(asked.reason.contains("add a test"), "{}", asked.reason);
+        let pr_asked =
+            gate::gate(repo, &pr_merge_argv(&moved)).expect_err("changes were requested on PR");
+        assert_eq!(pr_asked.rule, gate::RULE_REFUSED);
+        assert!(
+            pr_asked.reason.contains("add a test"),
+            "{}",
+            pr_asked.reason
+        );
         // A decided range cannot be decided again; a new commit is a new range.
         assert_eq!(
             record(&state, &run, &payload(&root, &run, &moved), "approve", None)
                 .unwrap_err()
                 .code,
             "already_decided"
+        );
+
+        // Denied on a new tip: refused for both local merge and gh pr merge.
+        git(&root, &["switch", "-q", BRANCH]);
+        let denied_tip = commit(&root, "denied.txt");
+        git(&root, &["switch", "-q", "main"]);
+        record(
+            &state,
+            &run,
+            &payload(&root, &run, &denied_tip),
+            "deny",
+            Some("wrong approach"),
+        )
+        .unwrap();
+        let pr_denied =
+            gate::gate(repo, &pr_merge_argv(&denied_tip)).expect_err("denied PR was allowed");
+        assert_eq!(pr_denied.rule, gate::RULE_REFUSED);
+        assert!(
+            pr_denied.reason.contains("wrong approach"),
+            "{}",
+            pr_denied.reason
         );
 
         // An explicit, explained override lands an unreviewed range.
@@ -543,14 +615,18 @@ mod tests {
         )
         .unwrap();
         gate::gate(repo, &["git", "merge", BRANCH]).expect("an explained override lands");
+        gate::gate(repo, &pr_merge_argv(&third)).expect("an explained override lands via PR");
 
         // Off for this repository: nothing is judged.
         git(&root, &["switch", "-q", BRANCH]);
-        commit(&root, "fourth.txt");
+        let fourth = commit(&root, "fourth.txt");
         git(&root, &["switch", "-q", "main"]);
         assert!(gate::gate(repo, &["git", "merge", BRANCH]).is_err());
+        assert!(gate::gate(repo, &pr_merge_argv(&fourth)).is_err());
         crate::tool_config::set_review_gate(Some(&gate::common_dir(&root).unwrap()), Some(false))
             .unwrap();
         assert!(gate::gate(repo, &["git", "merge", BRANCH]).is_ok());
+        assert!(gate::gate(repo, &pr_merge_argv(&fourth)).is_ok());
+        assert!(gate::gate(repo, &["gh", "pr", "merge", "42"]).is_ok());
     }
 }

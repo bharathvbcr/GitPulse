@@ -1,12 +1,12 @@
 //! The agent-output review gate (`docs/AGENT_OUTPUT_REVIEW.md`).
 //!
 //! An agent attempt works on its own `gitpulse/<task>-<id>` branch. With the
-//! gate on for a repository, a guarded Git action that would land an attempt's
+//! gate on for a repository, a guarded action that would land an attempt's
 //! commits on another branch — `git merge` in every form (fast-forward,
-//! `--squash`, `--no-ff`) or `git cherry-pick` — is refused unless a person
-//! recorded a `change_review` approving exactly the commit range being landed,
-//! or an explicit `merge_unreviewed` override for it. The record lives in the
-//! workbench store beside the run it reviews.
+//! `--squash`, `--no-ff`), `git cherry-pick`, or `gh pr merge` — is refused
+//! unless a person recorded a `change_review` approving exactly the commit
+//! range being landed, or an explicit `merge_unreviewed` override for it. The
+//! record lives in the workbench store beside the run it reviews.
 //!
 //! It runs inside [`super::guard_command`], before the harness is asked, so the
 //! panels, the attempt's **Merge** button and the GitPulse terminal are fenced
@@ -28,14 +28,32 @@ pub(crate) const ATTEMPT_BRANCH_PREFIX: &str = "gitpulse/";
 /// repository with more is refused rather than judged on a prefix of them.
 const MAX_ATTEMPT_BRANCHES: usize = 512;
 
-/// The revisions a guarded command would land on the current branch, or
-/// `None` when it lands nothing (a different verb, or `--abort`/`--continue`,
-/// which resume or drop an operation the gate already judged when it began).
-pub(crate) fn landed_revisions(argv: &[&str]) -> Option<Vec<String>> {
-    let (verb, rest) = match argv {
-        ["git", verb, rest @ ..] => (*verb, rest),
-        _ => return None,
-    };
+/// What a guarded command would land.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LandingCommand {
+    /// Local Git revisions (`git merge` / `git cherry-pick`).
+    GitRevisions(Vec<String>),
+    /// A GitHub pull request merge (`gh pr merge`).
+    GhPrMerge {
+        /// Positional PR selector (`<number> | <url> | <branch>`), if any.
+        /// When omitted, `gh pr merge` targets the pull request for the current branch.
+        selector: Option<String>,
+        /// Commit SHA from `--match-head-commit <oid>` (or `--match-head-commit=<oid>`).
+        match_head_commit: Option<String>,
+    },
+}
+
+/// The landing target a guarded command would land, or `None` when it lands
+/// nothing (a different verb, `--abort`/`--continue`, or `gh pr merge --disable-auto`).
+pub(crate) fn landed_revisions(argv: &[&str]) -> Option<LandingCommand> {
+    match argv {
+        ["git", verb, rest @ ..] => parse_git_landing(verb, rest),
+        ["gh", "pr", "merge", rest @ ..] => parse_gh_pr_merge(rest),
+        _ => None,
+    }
+}
+
+fn parse_git_landing(verb: &str, rest: &[&str]) -> Option<LandingCommand> {
     // Options that consume the next argument, per verb.
     let valued: &[&str] = match verb {
         "merge" => &[
@@ -82,7 +100,63 @@ pub(crate) fn landed_revisions(argv: &[&str]) -> Option<Vec<String>> {
         }
         revisions.push((*arg).to_string());
     }
-    (!revisions.is_empty()).then_some(revisions)
+    (!revisions.is_empty()).then_some(LandingCommand::GitRevisions(revisions))
+}
+
+fn parse_gh_pr_merge(rest: &[&str]) -> Option<LandingCommand> {
+    const VALUED: &[&str] = &[
+        "-A",
+        "--author-email",
+        "-b",
+        "--body",
+        "-F",
+        "--body-file",
+        "-t",
+        "--subject",
+        "-R",
+        "--repo",
+    ];
+    let mut selector: Option<String> = None;
+    let mut match_head_commit: Option<String> = None;
+    let mut args = rest.iter();
+    let mut options_done = false;
+    while let Some(arg) = args.next() {
+        if !options_done {
+            if matches!(*arg, "--disable-auto" | "--help" | "-h") {
+                return None;
+            }
+            if *arg == "--" {
+                options_done = true;
+                continue;
+            }
+            if *arg == "--match-head-commit" {
+                if let Some(oid) = args.next().filter(|s| !s.is_empty()) {
+                    match_head_commit = Some((*oid).to_string());
+                }
+                continue;
+            }
+            if let Some(oid) = arg.strip_prefix("--match-head-commit=") {
+                if !oid.is_empty() {
+                    match_head_commit = Some(oid.to_string());
+                }
+                continue;
+            }
+            if VALUED.contains(arg) {
+                args.next();
+                continue;
+            }
+            if arg.starts_with('-') {
+                continue;
+            }
+        }
+        if selector.is_none() {
+            selector = Some((*arg).to_string());
+        }
+    }
+    Some(LandingCommand::GhPrMerge {
+        selector,
+        match_head_commit,
+    })
 }
 
 /// One attempt branch a guarded command would land commits from.
@@ -94,17 +168,7 @@ pub(crate) struct Landed {
     pub tip: String,
 }
 
-/// The attempt branches whose commits `revisions` would land in `repo`.
-///
-/// A revision counts when it names an attempt branch, or resolves to a commit
-/// an attempt branch contains that the current `HEAD` does not — so landing an
-/// attempt's commit by its id, or by a range ending in it, is caught as well as
-/// landing it by name. Every lookup that fails is an error: a gate that could
-/// not tell must not answer "no attempt involved".
-pub(crate) fn attempts_landed(
-    repo: &Path,
-    revisions: &[String],
-) -> Result<Vec<Landed>, CommandError> {
+fn local_attempt_branches(repo: &Path) -> Result<Vec<Landed>, CommandError> {
     let listing = git_cli::git_text(
         repo,
         &[
@@ -121,9 +185,6 @@ pub(crate) fn attempts_landed(
             tip: tip.to_string(),
         })
         .collect();
-    if attempts.is_empty() {
-        return Ok(Vec::new());
-    }
     if attempts.len() > MAX_ATTEMPT_BRANCHES {
         return Err(format!(
             "this repository has {} attempt branches, more than the {MAX_ATTEMPT_BRANCHES} \
@@ -131,6 +192,24 @@ pub(crate) fn attempts_landed(
             attempts.len()
         )
         .into());
+    }
+    Ok(attempts)
+}
+
+/// The attempt branches whose commits `revisions` would land in `repo`.
+///
+/// A revision counts when it names an attempt branch, or resolves to a commit
+/// an attempt branch contains that the current `HEAD` does not — so landing an
+/// attempt's commit by its id, or by a range ending in it, is caught as well as
+/// landing it by name. Every lookup that fails is an error: a gate that could
+/// not tell must not answer "no attempt involved".
+pub(crate) fn attempts_landed(
+    repo: &Path,
+    revisions: &[String],
+) -> Result<Vec<Landed>, CommandError> {
+    let attempts = local_attempt_branches(repo)?;
+    if attempts.is_empty() {
+        return Ok(Vec::new());
     }
     let mut landed: Vec<Landed> = Vec::new();
     for revision in revisions {
@@ -177,6 +256,79 @@ fn push_unique(landed: &mut Vec<Landed>, attempt: &Landed) {
     }
 }
 
+/// The attempt branch a `gh pr merge` command would land, if any.
+///
+/// Matches `--match-head-commit` against local `refs/heads/gitpulse/*` refs
+/// without skipping commits contained in `HEAD` (since a developer may run
+/// `gh pr merge` while checked out on the attempt branch itself). Falls back
+/// to `gh pr view` when `--match-head-commit` is omitted or unresolved locally
+/// (for instance when the local branch was deleted after pushing, or the PR is
+/// not for an attempt branch), failing closed on lookup errors.
+pub(crate) fn pr_attempts_landed(
+    repo: &Path,
+    selector: Option<&str>,
+    match_head_commit: Option<&str>,
+) -> Result<Vec<Landed>, CommandError> {
+    resolve_pr_attempts_with(repo, selector, match_head_commit, |repo, sel| {
+        crate::github::view_pull_request_selector(&repo.to_string_lossy(), sel)
+    })
+}
+
+fn resolve_pr_attempts_with<F>(
+    repo: &Path,
+    selector: Option<&str>,
+    match_head_commit: Option<&str>,
+    lookup_pr: F,
+) -> Result<Vec<Landed>, CommandError>
+where
+    F: FnOnce(&Path, Option<&str>) -> Result<crate::github::PullRequestDetail, CommandError>,
+{
+    let attempts = local_attempt_branches(repo)?;
+    if let Some(oid) = match_head_commit {
+        let mut landed = Vec::new();
+        for attempt in &attempts {
+            if attempt.tip.eq_ignore_ascii_case(oid) {
+                push_unique(&mut landed, attempt);
+            }
+        }
+        if landed.is_empty() {
+            if let Ok(resolved) = git_cli::git_text(
+                repo,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    &format!("{oid}^{{commit}}"),
+                ],
+            ) {
+                let commit = resolved.trim();
+                for attempt in &attempts {
+                    if attempt.tip.eq_ignore_ascii_case(commit) {
+                        push_unique(&mut landed, attempt);
+                    }
+                }
+            }
+        }
+        if !landed.is_empty() {
+            return Ok(landed);
+        }
+    }
+    let detail = lookup_pr(repo, selector)
+        .map_err(|e| e.wrap(|e| format!("could not resolve pull request head: {e}")))?;
+    let branch = detail.head_ref.trim_prefix("refs/heads/");
+    if !branch.starts_with(ATTEMPT_BRANCH_PREFIX) {
+        return Ok(Vec::new());
+    }
+    let tip = detail.head_oid.trim();
+    if tip.is_empty() {
+        return Err(format!("pull request for {branch} returned no head commit").into());
+    }
+    Ok(vec![Landed {
+        branch: branch.to_string(),
+        tip: tip.to_string(),
+    }])
+}
+
 /// Whether `tip` contains `commit`. Git answers 0 for yes and 1 for no; any
 /// other outcome is an error, not a no.
 pub(crate) fn contains(repo: &Path, tip: &str, commit: &str) -> Result<bool, CommandError> {
@@ -206,7 +358,7 @@ pub(crate) const RULE_UNAVAILABLE: &str = "review.unavailable";
 /// returned as a verdict so [`super::guard_command`] records it in the ledger
 /// like every other gate decision.
 pub(crate) fn gate(repo_path: &str, argv: &[&str]) -> Result<(), Box<super::PolicyVerdict>> {
-    let Some(revisions) = landed_revisions(argv) else {
+    let Some(command) = landed_revisions(argv) else {
         return Ok(());
     };
     let repo = Path::new(repo_path);
@@ -217,7 +369,14 @@ pub(crate) fn gate(repo_path: &str, argv: &[&str]) -> Result<(), Box<super::Poli
     if matches!(enabled, Ok(false)) {
         return Ok(());
     }
-    let landed = match attempts_landed(repo, &revisions) {
+    let resolved = match &command {
+        LandingCommand::GitRevisions(revisions) => attempts_landed(repo, revisions),
+        LandingCommand::GhPrMerge {
+            selector,
+            match_head_commit,
+        } => pr_attempts_landed(repo, selector.as_deref(), match_head_commit.as_deref()),
+    };
+    let landed = match resolved {
         Ok(landed) => landed,
         // A revision that cannot be resolved lands nothing Git will accept;
         // whether it is an attempt is only the gate's business when it is on.
@@ -390,25 +549,168 @@ mod tests {
         let argv = |a: &[&'static str]| landed_revisions(a);
         assert_eq!(
             argv(&["git", "merge", "--no-edit", "gitpulse/x-1"]),
-            Some(vec!["gitpulse/x-1".to_string()])
+            Some(LandingCommand::GitRevisions(vec![
+                "gitpulse/x-1".to_string()
+            ]))
         );
         assert_eq!(
             argv(&["git", "merge", "--squash", "-m", "msg", "-s", "ort", "b"]),
-            Some(vec!["b".to_string()])
+            Some(LandingCommand::GitRevisions(vec!["b".to_string()]))
         );
         assert_eq!(
             argv(&["git", "cherry-pick", "--no-edit", "a1", "b2"]),
-            Some(vec!["a1".to_string(), "b2".to_string()])
+            Some(LandingCommand::GitRevisions(vec![
+                "a1".to_string(),
+                "b2".to_string()
+            ]))
         );
         assert_eq!(
             argv(&["git", "cherry-pick", "-m", "1", "c3"]),
-            Some(vec!["c3".to_string()])
+            Some(LandingCommand::GitRevisions(vec!["c3".to_string()]))
         );
         assert_eq!(argv(&["git", "merge", "--abort"]), None);
         assert_eq!(argv(&["git", "cherry-pick", "--continue"]), None);
         assert_eq!(argv(&["git", "commit", "-m", "x"]), None);
         assert_eq!(argv(&["git", "merge"]), None);
-        assert_eq!(argv(&["gh", "pr", "merge", "1"]), None);
+        assert_eq!(
+            argv(&["gh", "pr", "merge", "1"]),
+            Some(LandingCommand::GhPrMerge {
+                selector: Some("1".to_string()),
+                match_head_commit: None,
+            })
+        );
+        assert_eq!(
+            argv(&[
+                "gh",
+                "pr",
+                "merge",
+                "42",
+                "--squash",
+                "--match-head-commit",
+                "0123456789abcdef0123456789abcdef01234567",
+                "--delete-branch",
+                "--repo",
+                "owner/repo",
+            ]),
+            Some(LandingCommand::GhPrMerge {
+                selector: Some("42".to_string()),
+                match_head_commit: Some("0123456789abcdef0123456789abcdef01234567".to_string()),
+            })
+        );
+        assert_eq!(
+            argv(&[
+                "gh",
+                "pr",
+                "merge",
+                "--squash",
+                "-b",
+                "body text",
+                "-R",
+                "owner/repo",
+                "--match-head-commit=deadbeef",
+            ]),
+            Some(LandingCommand::GhPrMerge {
+                selector: None,
+                match_head_commit: Some("deadbeef".to_string()),
+            })
+        );
+        assert_eq!(argv(&["gh", "pr", "merge", "1", "--disable-auto"]), None);
+        assert_eq!(argv(&["gh", "pr", "create", "--title", "x"]), None);
+        assert_eq!(argv(&["gh", "pr", "review", "1", "--approve"]), None);
+    }
+
+    fn pr_detail(head_ref: &str, head_oid: &str) -> crate::github::PullRequestDetail {
+        crate::github::PullRequestDetail {
+            number: 42,
+            title: "Fix".to_string(),
+            state: "OPEN".to_string(),
+            url: "https://github.com/owner/repo/pull/42".to_string(),
+            is_draft: false,
+            author: "dev".to_string(),
+            head_ref: head_ref.to_string(),
+            base_ref: "main".to_string(),
+            head_oid: head_oid.to_string(),
+            body: String::new(),
+            body_truncated: false,
+            additions: 1,
+            deletions: 0,
+            changed_files: 1,
+            mergeable: "MERGEABLE".to_string(),
+            merge_state: "CLEAN".to_string(),
+            review_decision: String::new(),
+            ci_status: String::new(),
+        }
+    }
+
+    #[test]
+    fn pr_merge_matches_local_attempt_even_when_head_is_on_attempt_branch() {
+        let (dir, tip) = repo_with_attempt();
+        let expect = vec![Landed {
+            branch: "gitpulse/fix-1234abcd".to_string(),
+            tip: tip.clone(),
+        }];
+        // Checked out on main: matches locally without calling gh pr view.
+        let found = resolve_pr_attempts_with(dir.path(), Some("42"), Some(&tip), |_, _| {
+            panic!("local --match-head-commit match should not call gh pr view")
+        })
+        .unwrap();
+        assert_eq!(found, expect);
+
+        // Checked out on the attempt branch itself: HEAD must NOT be skipped.
+        git_in(dir.path(), &["switch", "-q", "gitpulse/fix-1234abcd"]);
+        let found_on_branch =
+            resolve_pr_attempts_with(dir.path(), Some("42"), Some(&tip), |_, _| {
+                panic!("local --match-head-commit match on attempt HEAD should not call gh pr view")
+            })
+            .unwrap();
+        assert_eq!(found_on_branch, expect);
+    }
+
+    #[test]
+    fn pr_merge_falls_back_to_pr_view_when_commit_is_missing_or_local_branch_deleted() {
+        let (dir, tip) = repo_with_attempt();
+        // Missing --match-head-commit: falls back to PR view.
+        let from_view = resolve_pr_attempts_with(dir.path(), Some("42"), None, |_, sel| {
+            assert_eq!(sel, Some("42"));
+            Ok(pr_detail("gitpulse/fix-1234abcd", &tip))
+        })
+        .unwrap();
+        assert_eq!(
+            from_view,
+            vec![Landed {
+                branch: "gitpulse/fix-1234abcd".to_string(),
+                tip: tip.clone(),
+            }]
+        );
+
+        // Non-attempt PR returns empty.
+        let non_attempt = resolve_pr_attempts_with(dir.path(), Some("7"), None, |_, _| {
+            Ok(pr_detail("feature/login", &tip))
+        })
+        .unwrap();
+        assert!(non_attempt.is_empty());
+
+        // Local branch deleted after pushing: --match-head-commit is unresolved
+        // locally, so it falls back to PR view and still catches the attempt.
+        git_in(dir.path(), &["branch", "-D", "gitpulse/fix-1234abcd"]);
+        let deleted_local = resolve_pr_attempts_with(dir.path(), Some("42"), Some(&tip), |_, _| {
+            Ok(pr_detail("gitpulse/fix-1234abcd", &tip))
+        })
+        .unwrap();
+        assert_eq!(
+            deleted_local,
+            vec![Landed {
+                branch: "gitpulse/fix-1234abcd".to_string(),
+                tip: tip.clone(),
+            }]
+        );
+
+        // Lookup failure fails closed with Err (which gate reports as RULE_UNAVAILABLE).
+        let err = resolve_pr_attempts_with(dir.path(), Some("42"), None, |_, _| {
+            Err("gh unavailable".into())
+        })
+        .unwrap_err();
+        assert!(err.message().contains("gh unavailable"), "{err:?}");
     }
 
     fn repo_with_attempt() -> (tempfile::TempDir, String) {

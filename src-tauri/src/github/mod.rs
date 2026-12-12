@@ -2931,6 +2931,34 @@ pub fn view_pull_request(repo_path: &str, number: u64) -> Result<PullRequestDeta
     parse_pr_view(&stdout).map_err(CommandError::from)
 }
 
+/// Reads one pull request by optional selector (`<number> | <url> | <branch>`,
+/// or the current branch when `None`) via `gh pr view`.
+pub(crate) fn view_pull_request_selector(
+    repo_path: &str,
+    selector: Option<&str>,
+) -> Result<PullRequestDetail, CommandError> {
+    if let Some(sel) = selector {
+        if let Ok(number) = sel.parse::<u64>() {
+            return view_pull_request(repo_path, number);
+        }
+        if sel.trim().is_empty() {
+            return Err("Invalid pull request selector".into());
+        }
+    }
+    let repo = validate_repo(repo_path)?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let mut args = pr_view_leading_args(selector.unwrap_or(""));
+    if selector.is_none() {
+        args.remove(2);
+    }
+    let stdout = run_gh(&remote, &args, Duration::from_secs(45), Some(&repo))?;
+    parse_pr_view(&stdout).map_err(CommandError::from)
+}
+
 /// Cap on inline pull request unified-diff payloads returned to the WebView.
 pub const MAX_PR_DIFF_BYTES: usize = 512 * 1024;
 
