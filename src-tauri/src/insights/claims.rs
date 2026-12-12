@@ -1192,7 +1192,11 @@ fn release_covers_claim(rel: &ReleasedMarker, claim: &FileClaim) -> bool {
         claim.mono_ms,
     ) {
         if !rb.is_empty() && rb == cb {
-            return rm >= cm;
+            return match rm.cmp(&cm) {
+                std::cmp::Ordering::Greater => true,
+                std::cmp::Ordering::Less => false,
+                std::cmp::Ordering::Equal => rel.ts_ms >= claim.ts_ms,
+            };
         }
     }
     rel.ts_ms >= claim.ts_ms

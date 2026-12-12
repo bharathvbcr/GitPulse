@@ -18,6 +18,7 @@ use waylode_lib::insights::claims::{
 };
 #[cfg(unix)]
 use waylode_lib::insights::claims::{append_claims, append_claims_repairing};
+use waylode_lib::lease_clock::{current_boot_id, current_mono_ms};
 #[cfg(unix)]
 use waylode_lib::procguard::LockedSpawn;
 
@@ -43,8 +44,8 @@ fn observed(tag: &str, i: usize, ts: u64) -> FileClaim {
         path: format!("src-tauri/src/insights/{tag}_{i:05}.rs"),
         worktree: WORKTREE.into(),
         ts_ms: ts,
-        boot_id: None,
-        mono_ms: None,
+        boot_id: current_boot_id().map(str::to_string),
+        mono_ms: current_mono_ms(),
         cwd: Some(WORKTREE.into()),
     }
 }
@@ -58,8 +59,8 @@ fn declared(id: usize, k: usize, j: usize, pad: usize, ts: u64) -> FileClaim {
         path: format!("src/declared/{id}_{k}_{j:03}_{}.rs", "x".repeat(pad)),
         worktree: "/Users/someone/Code/devtools/GitPulse/.gitpulse/worktrees/lane".into(),
         ts_ms: ts,
-        boot_id: None,
-        mono_ms: None,
+        boot_id: current_boot_id().map(str::to_string),
+        mono_ms: current_mono_ms(),
         cwd: None,
     }
 }
