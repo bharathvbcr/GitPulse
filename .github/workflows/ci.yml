@@ -105,6 +105,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: bun run check:types
 
+      - name: Pricing Catalog Contract Check
+        if: ${{ !cancelled() }}
+        run: bun run check:pricing-catalog
+
       # The vendored crates must be byte-identical to what VENDOR.json recorded.
       # No upstream checkout exists here, so this is the local-edit half of the
       # vendor check; drift from upstream is a refresh signal, never a CI

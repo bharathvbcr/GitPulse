@@ -19,6 +19,8 @@ export interface SessionSpendRow {
   cost_usd: number;
   cost_nano_usd: number;
   tripped: boolean;
+  pricing_catalog_version?: string;
+  unpriced_events?: number;
 }
 
 export interface SpendBreakerStatus {
@@ -33,6 +35,7 @@ export interface SpendSummary {
   repo_path: string;
   period_ym: string;
   pricing_source: string;
+  pricing_catalog_version: string;
   today_cost_usd: number;
   today_cost_nano_usd: number;
   month_cost_usd: number;
@@ -41,6 +44,7 @@ export interface SpendSummary {
   total_output_tokens: number;
   total_cache_read_tokens: number;
   total_cache_creation_tokens: number;
+  unpriced_events: number;
   sessions: SessionSpendRow[];
   breakers: SpendBreakerConfig;
   breaker_status: SpendBreakerStatus;

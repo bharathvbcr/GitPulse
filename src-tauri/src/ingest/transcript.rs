@@ -67,6 +67,9 @@ pub struct TokenUsage {
     pub output: u64,
     pub cache_read: u64,
     pub cache_creation: u64,
+    pub reasoning_tokens: u64,
+    pub web_search_requests: u64,
+    pub input_includes_cached: Option<bool>,
 }
 
 /// Which transcript line a call came from, for the row's identity.
@@ -126,6 +129,12 @@ pub struct ToolCall {
     /// What a [`USAGE_TOOL`] row counted.
     #[serde(skip)]
     pub usage: Option<TokenUsage>,
+    /// Model identifier for a [`USAGE_TOOL`] row, when reported by the transcript.
+    #[serde(skip)]
+    pub model: Option<String>,
+    /// Optional pull request number associated with this row, when reported.
+    #[serde(skip)]
+    pub pr_number: Option<u64>,
     /// The call was moved to the background: its input said
     /// `run_in_background`, or its result was Claude Code's answer to a call
     /// that outlived its timeout (`toolUseResult.backgroundTaskId`). The result
@@ -640,7 +649,14 @@ struct UsageRecord<'a> {
 struct UsageMessage<'a> {
     #[serde(borrow)]
     id: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    model: Option<Cow<'a, str>>,
     usage: Option<UsageWire>,
+}
+
+#[derive(Deserialize, Default)]
+struct ServerToolUseWire {
+    web_search_requests: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -649,16 +665,30 @@ struct UsageWire {
     output_tokens: Option<u64>,
     cache_read_input_tokens: Option<u64>,
     cache_creation_input_tokens: Option<u64>,
+    reasoning_tokens: Option<u64>,
+    web_search_requests: Option<u64>,
+    server_tool_use: Option<ServerToolUseWire>,
+    input_includes_cached: Option<bool>,
 }
 
 impl UsageWire {
     /// `None` when the record counted nothing at all, which is not a response
     /// that used zero tokens.
     fn counts(&self) -> Option<TokenUsage> {
+        let web_search_requests = self
+            .web_search_requests
+            .or_else(|| {
+                self.server_tool_use
+                    .as_ref()
+                    .and_then(|s| s.web_search_requests)
+            })
+            .unwrap_or(0);
         if self.input_tokens.is_none()
             && self.output_tokens.is_none()
             && self.cache_read_input_tokens.is_none()
             && self.cache_creation_input_tokens.is_none()
+            && self.reasoning_tokens.is_none()
+            && web_search_requests == 0
         {
             return None;
         }
@@ -667,6 +697,9 @@ impl UsageWire {
             output: self.output_tokens.unwrap_or(0),
             cache_read: self.cache_read_input_tokens.unwrap_or(0),
             cache_creation: self.cache_creation_input_tokens.unwrap_or(0),
+            reasoning_tokens: self.reasoning_tokens.unwrap_or(0),
+            web_search_requests,
+            input_includes_cached: self.input_includes_cached,
         })
     }
 }
@@ -816,15 +849,29 @@ impl Reader {
             }
             self.note_block(message_id, block);
             let message = &record["message"];
+            let mut usage_base = base;
+            usage_base.model = message["model"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             let counts = UsageWire {
                 input_tokens: message["usage"]["input_tokens"].as_u64(),
                 output_tokens: message["usage"]["output_tokens"].as_u64(),
                 cache_read_input_tokens: message["usage"]["cache_read_input_tokens"].as_u64(),
                 cache_creation_input_tokens: message["usage"]["cache_creation_input_tokens"]
                     .as_u64(),
+                reasoning_tokens: message["usage"]["reasoning_tokens"].as_u64(),
+                web_search_requests: message["usage"]["web_search_requests"].as_u64(),
+                server_tool_use: message["usage"]["server_tool_use"]["web_search_requests"]
+                    .as_u64()
+                    .map(|n| ServerToolUseWire {
+                        web_search_requests: Some(n),
+                    }),
+                input_includes_cached: message["usage"]["input_includes_cached"].as_bool(),
             }
             .counts();
-            out.extend(self.note_usage(base, message["id"].as_str(), counts));
+            out.extend(self.note_usage(usage_base, message["id"].as_str(), counts));
         } else {
             let Ok(record) = serde_json::from_str::<UsageRecord<'_>>(line) else {
                 return LineOutcome::Unreadable;
@@ -834,16 +881,21 @@ impl Reader {
                 record.session_id.as_deref().filter(|s| !s.is_empty()),
                 record.timestamp.as_deref().filter(|t| !t.is_empty()),
             ) {
+                let message = record.message.as_ref();
                 let base = ToolCall {
                     session_id: session.to_string(),
                     ts_utc: ts.to_string(),
                     version: record.version.as_deref().unwrap_or_default().to_string(),
                     cwd: record.cwd.as_deref().unwrap_or_default().to_string(),
                     git_branch: record.git_branch.as_deref().map(str::to_string),
+                    model: message
+                        .and_then(|m| m.model.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
                     ..ToolCall::default()
                 };
                 self.note_time(ts);
-                let message = record.message.as_ref();
                 self.note_block(
                     message.and_then(|m| m.id.as_deref()),
                     record.api_block_index,
@@ -2831,7 +2883,8 @@ mod reader_tests {
                 input: 3,
                 output: 42,
                 cache_read: 100,
-                cache_creation: 7
+                cache_creation: 7,
+                ..Default::default()
             }
         );
         assert_eq!(closed[0].message_id.as_deref(), Some("m1"));

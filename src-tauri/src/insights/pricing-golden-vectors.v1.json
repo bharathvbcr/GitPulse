@@ -1,0 +1,132 @@
+{
+  "schema_version": 1,
+  "catalog_version": "2026.12.1-manvi-v1",
+  "vectors": [
+    {
+      "name": "claude-fable-5-1_cached_and_search",
+      "model_id": "claude-fable-5-1",
+      "usage": {
+        "input": 50000,
+        "output": 2000,
+        "cache_read": 30000,
+        "cache_creation": 10000,
+        "reasoning_tokens": 500,
+        "web_search_requests": 2,
+        "input_includes_cached": true
+      },
+      "expected_cost_nano_usd": 352500000
+    },
+    {
+      "name": "claude-opus-5-5_cached_and_search",
+      "model_id": "claude-opus-5-5",
+      "usage": {
+        "input": 80000,
+        "output": 5000,
+        "cache_read": 50000,
+        "cache_creation": 10000,
+        "reasoning_tokens": 1200,
+        "web_search_requests": 1,
+        "input_includes_cached": true
+      },
+      "expected_cost_nano_usd": 250000000
+    },
+    {
+      "name": "claude-sonnet-5-5_cached_subtraction",
+      "model_id": "claude-sonnet-5-5",
+      "usage": {
+        "input": 120000,
+        "output": 4000,
+        "cache_read": 80000,
+        "cache_creation": 20000,
+        "reasoning_tokens": 1000,
+        "web_search_requests": 0,
+        "input_includes_cached": true
+      },
+      "expected_cost_nano_usd": 138000000
+    },
+    {
+      "name": "claude-haiku-5-5_standard_tier_at_100k_boundary",
+      "model_id": "claude-haiku-5-5",
+      "usage": {
+        "input": 100000,
+        "output": 3000,
+        "cache_read": 60000,
+        "cache_creation": 20000,
+        "reasoning_tokens": 500,
+        "web_search_requests": 1,
+        "input_includes_cached": true
+      },
+      "expected_cost_nano_usd": 16600000
+    },
+    {
+      "name": "claude-haiku-5-5_long_prompt_tier_above_100k",
+      "model_id": "claude-haiku-5-5",
+      "usage": {
+        "input": 100001,
+        "output": 3000,
+        "cache_read": 60000,
+        "cache_creation": 20000,
+        "reasoning_tokens": 500,
+        "web_search_requests": 3,
+        "input_includes_cached": true
+      },
+      "expected_cost_nano_usd": 63000500
+    },
+    {
+      "name": "claude-haiku-4-5_cached_subtraction",
+      "model_id": "claude-haiku-4-5",
+      "usage": {
+        "input": 40000,
+        "output": 2000,
+        "cache_read": 25000,
+        "cache_creation": 5000,
+        "reasoning_tokens": 0,
+        "web_search_requests": 0,
+        "input_includes_cached": true
+      },
+      "expected_cost_nano_usd": 28750000
+    },
+    {
+      "name": "claude-sonnet-5-5_presubtracted_transcript_source",
+      "model_id": "claude-sonnet-5-5",
+      "usage": {
+        "input": 20000,
+        "output": 4000,
+        "cache_read": 80000,
+        "cache_creation": 20000,
+        "reasoning_tokens": 0,
+        "web_search_requests": 1,
+        "input_includes_cached": false
+      },
+      "expected_cost_nano_usd": 148000000
+    },
+    {
+      "name": "claude-haiku-5-5_long_prompt_presubtracted_transcript_source",
+      "model_id": "claude-haiku-5-5",
+      "usage": {
+        "input": 20001,
+        "output": 3000,
+        "cache_read": 60000,
+        "cache_creation": 20000,
+        "reasoning_tokens": 500,
+        "web_search_requests": 3,
+        "input_includes_cached": false
+      },
+      "expected_cost_nano_usd": 63000500
+    },
+    {
+      "name": "reject_negative_uncached_remainder",
+      "model_id": "claude-opus-5-5",
+      "usage": {
+        "input": 1000,
+        "output": 100,
+        "cache_read": 700,
+        "cache_creation": 400,
+        "reasoning_tokens": 0,
+        "web_search_requests": 0,
+        "input_includes_cached": true
+      },
+      "expect_error": true
+    }
+  ]
+}

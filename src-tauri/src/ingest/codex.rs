@@ -337,6 +337,15 @@ impl CodexParser {
             return Parsed::skipped();
         }
         let cached = count("cached_input_tokens").unwrap_or(0);
+        let reasoning_tokens = count("reasoning_output_tokens")
+            .or_else(|| count("reasoning_tokens"))
+            .unwrap_or(0);
+        let web_search_requests = count("web_search_requests").unwrap_or(0);
+        let model = payload["model"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         Parsed {
             calls: vec![ToolCall {
                 session_id: self.thread.clone(),
@@ -345,11 +354,15 @@ impl CodexParser {
                 cwd: self.cwd.clone(),
                 tool: super::transcript::USAGE_TOOL.to_string(),
                 message_id: Some(response.to_string()),
+                model,
                 usage: Some(super::transcript::TokenUsage {
                     input: input.saturating_sub(cached),
                     output,
                     cache_read: cached,
                     cache_creation: count("cache_write_input_tokens").unwrap_or(0),
+                    reasoning_tokens,
+                    web_search_requests,
+                    input_includes_cached: None,
                 }),
                 ..ToolCall::default()
             }],
@@ -644,6 +657,7 @@ mod tests {
                 output: 1259,
                 cache_read: 5888,
                 cache_creation: 3,
+                ..Default::default()
             })
         );
     }

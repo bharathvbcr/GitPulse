@@ -1,0 +1,122 @@
+{
+  "schema_version": 1,
+  "catalog_version": "2026.12.1-manvi-v1",
+  "source": "manvi",
+  "checksum_sha256": "a18d0fbd073a0dd1dfd959d0ab285e105787d26469540676a80e27e37683e9de",
+  "models": [
+    {
+      "model_id": "claude-fable-5",
+      "provider": "anthropic",
+      "input": 10000,
+      "output": 50000,
+      "cache_write": 12500,
+      "cache_read": 1000,
+      "long_prompt_above": 0,
+      "reasoning_in_output": true,
+      "search_request": 10000000,
+      "input_includes_cached": true
+    },
+    {
+      "model_id": "claude-fable-5-1",
+      "provider": "anthropic",
+      "input": 10000,
+      "output": 50000,
+      "cache_write": 12500,
+      "cache_read": 250,
+      "long_prompt_above": 0,
+      "reasoning_in_output": true,
+      "search_request": 10000000,
+      "input_includes_cached": true
+    },
+    {
+      "model_id": "claude-haiku-4-5",
+      "provider": "anthropic",
+      "input": 1000,
+      "output": 5000,
+      "cache_write": 1250,
+      "cache_read": 100,
+      "long_prompt_above": 0,
+      "reasoning_in_output": true,
+      "search_request": 10000000,
+      "input_includes_cached": true
+    },
+    {
+      "model_id": "claude-haiku-5-5",
+      "provider": "anthropic",
+      "input": 100,
+      "output": 500,
+      "cache_write": 125,
+      "cache_read": 10,
+      "long_prompt_above": 100000,
+      "long_rates": {
+        "input": 500,
+        "output": 2500,
+        "cache_write": 625,
+        "cache_read": 50
+      },
+      "reasoning_in_output": true,
+      "search_request": 10000000,
+      "input_includes_cached": true
+    },
+    {
+      "model_id": "claude-opus-4-8",
+      "provider": "anthropic",
+      "input": 5000,
+      "output": 25000,
+      "cache_write": 6250,
+      "cache_read": 500,
+      "long_prompt_above": 0,
+      "reasoning_in_output": true,
+      "search_request": 10000000,
+      "input_includes_cached": true
+    },
+    {
+      "model_id": "claude-opus-5",
+      "provider": "anthropic",
+      "input": 5000,
+      "output": 25000,
+      "cache_write": 6250,
+      "cache_read": 500,
+      "long_prompt_above": 0,
+      "reasoning_in_output": true,
+      "search_request": 10000000,
+      "input_includes_cached": true
+    },
+    {
+      "model_id": "claude-opus-5-5",
+      "provider": "anthropic",
+      "input": 4000,
+      "output": 20000,
+      "cache_write": 5000,
+      "cache_read": 200,
+      "long_prompt_above": 0,
+      "reasoning_in_output": true,
+      "search_request": 10000000,
+      "input_includes_cached": true
+    },
+    {
+      "model_id": "claude-sonnet-5",
+      "provider": "anthropic",
+      "input": 2000,
+      "output": 10000,
+      "cache_write": 2500,
+      "cache_read": 200,
+      "long_prompt_above": 0,
+      "reasoning_in_output": true,
+      "search_request": 10000000,
+      "input_includes_cached": true
+    },
+    {
+      "model_id": "claude-sonnet-5-5",
+      "provider": "anthropic",
+      "input": 2000,
+      "output": 10000,
+      "cache_write": 2500,
+      "cache_read": 100,
+      "long_prompt_above": 0,
+      "reasoning_in_output": true,
+      "search_request": 10000000,
+      "input_includes_cached": true
+    }
+  ]
+}
