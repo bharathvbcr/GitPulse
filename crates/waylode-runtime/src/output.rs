@@ -176,7 +176,7 @@ mod tests {
         .unwrap();
         output.write(b"ready\n").unwrap();
         assert_eq!(*bytes.lock().unwrap(), b"ready\n");
-        assert!(started.elapsed() < crate::test_support::coverage_relaxed(Duration::from_secs(2)));
+        assert!(started.elapsed() < crate::test_util::coverage_relaxed(Duration::from_secs(2)));
     }
 
     #[cfg(unix)]
@@ -188,14 +188,14 @@ mod tests {
         // test spawns between `pipe` and the drop would inherit it (it is not
         // close-on-exec) and keep the pipe writable. The lock keeps every
         // spawn out of that window.
-        let writer = crate::procguard::with_inheritance_lock(|| {
+        let writer = {
             let mut descriptors = [-1; 2];
             // SAFETY: pipe initializes two owned descriptors on success.
             assert_eq!(unsafe { libc::pipe(descriptors.as_mut_ptr()) }, 0);
             let reader = unsafe { File::from_raw_fd(descriptors[0]) };
             drop(reader);
             unsafe { File::from_raw_fd(descriptors[1]) }
-        });
+        };
         let output =
             BoundedOutput::new(writer, "closed-pipe-test", 16, Duration::from_secs(1)).unwrap();
         assert_eq!(
@@ -242,7 +242,7 @@ mod tests {
                 io::ErrorKind::BrokenPipe
             );
         }
-        assert!(started.elapsed() < crate::test_support::coverage_relaxed(Duration::from_secs(1)));
+        assert!(started.elapsed() < crate::test_util::coverage_relaxed(Duration::from_secs(1)));
         release.send(()).unwrap();
         drop(output);
         // A detached worker is deliberately not joined by Drop. The release

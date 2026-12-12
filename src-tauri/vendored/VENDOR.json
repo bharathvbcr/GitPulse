@@ -249,7 +249,7 @@
         "dependencies.tree-sitter-python from the workspace"
       ],
       "files": {
-        "Cargo.toml": "4c7cf4e338cc643ad96fca19328e404eee92a45863340143d8f730ee19af3790",
+        "Cargo.toml": "42f1899347248290ed8dd783d52e32f5cbeb1e8fefe530937c65d4fcb39152d9",
         "src/clones.rs": "0d10dffbc731ad6f12dbe6e3c53d958d82699e658978c0cff3ed4993c5197cc5",
         "src/clustering.rs": "a154f73f80f7b95838207aeaf4f3a903a473bb90cf2330ce0013e53a79b13b6c",
         "src/dead_clusters/handed_on_sets_tests.rs": "8d24252b9b05bb0ddcfa169cb8fa4cc0082d666ebae6c03fe86deeed13585e8e",
@@ -327,7 +327,7 @@
         "target.'cfg(unix)'.dependencies.libc from the workspace"
       ],
       "files": {
-        "Cargo.toml": "f801ea7af7520c59930b552a2cf7a8d25ed700b504f4c0dce3cfffdf5085c42c",
+        "Cargo.toml": "d175c329d136309ca2ce6d335d87700f924782f6a2d35d538f0bc1d580c8e254",
         "build.rs": "b0714b359f5862b7cbe8b852a04b2402f85b65f1917f950d136fcca14ed0d5de",
         "src/agent_text.rs": "ee2b869ed4a768b3adda6816111e0fd1319a40afc1b8d986ca9e469b9d0ca901",
         "src/androidmanifest.rs": "cadc69ef58a9a5842929b72020c51141fd46f86f04e8f56f9a2c77d5b00e311d",
@@ -473,7 +473,7 @@
         "dropped [dev-dependencies]"
       ],
       "files": {
-        "Cargo.toml": "71a60cd8bbc559d021c05911b65a95c832ea0a802526a34f04831e9c09bc4bdb",
+        "Cargo.toml": "3def415128b0ae07b54b58ab7e9877b4429598f02de27d64fb41b3993448a78f",
         "assets/code-map/src/areaTree.ts": "ded2ded051ce143bb7817b0b976b8201c5ccfaa111b270442c56c9de8182ca14",
         "assets/code-map/src/areaTreeNav.ts": "3aecb26786f72e12ac975d87ffe65f981ec0dcb20713359a0ce1f2bd13e43f38",
         "assets/code-map/src/codeGraphRenderer.ts": "f0819e64f87e06b50feb2fc81cbed27cca32168bfa404831fb7d4335a7177630",
@@ -597,7 +597,7 @@
         "dropped [dev-dependencies]"
       ],
       "files": {
-        "Cargo.toml": "6615a283632ea697e77758b9897de07743ea827ac3b5e3a16a3d74001a380758",
+        "Cargo.toml": "5c2fcf24ee1ae3cccf83f01f3be554a6ffbd20c991c359b62204318d62304269",
         "src/builtins.rs": "77213866c1fbe163267cc6f9cb419bd72f95203330aa4deb312e6a5ad94b036b",
         "src/importpath.rs": "a8b321ac351589dcfe0413abdbe967fb85a98b59b8aaf1f39a6643d77f1b0c99",
         "src/lib.rs": "f955dc6e843be8d25865489b56279bc86457ffb503c086c8cd155d37de5afc8b",
@@ -665,7 +665,7 @@
         "dropped [dev-dependencies]"
       ],
       "files": {
-        "Cargo.toml": "461cf486305c6c456a80ebf35e16f903288d290007a96010d83ed29a72c98bde",
+        "Cargo.toml": "5c4a924143617a50ee0dc3c16b5baf7cbc9f6edeb8da2326c0c2af35c1d18f2b",
         "src/bin/hold_uncommitted_child.rs": "040ccd9abf12dfc582ab14fb004392042e234a2ba9be25daa3d3cc311ed016ba",
         "src/coverage.rs": "e09f4642bab7aad6abdc0c33a2e0023134bd0dd98a63b74b8b24c00190cba836",
         "src/csr/bitset.rs": "649d89cd1a5c91939541cdf528df46a605221137f7da0d793b1c9f68a428a589",

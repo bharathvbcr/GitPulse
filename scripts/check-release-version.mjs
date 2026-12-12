@@ -62,11 +62,13 @@ export const CRATE_NAME = "waylode";
  * @param {string} root
  */
 export function defaultSources(root) {
+  const rootLock = path.join(root, "Cargo.lock");
+  const legacyLock = path.join(root, "src-tauri", "Cargo.lock");
   return {
     packagePath: path.join(root, "package.json"),
     tauriConfPath: path.join(root, "src-tauri", "tauri.conf.json"),
     cargoTomlPath: path.join(root, "src-tauri", "Cargo.toml"),
-    cargoLockPath: path.join(root, "src-tauri", "Cargo.lock"),
+    cargoLockPath: existsSync(rootLock) || !existsSync(legacyLock) ? rootLock : legacyLock,
     // Discovery needs the root itself; the plugin manifests are not a fixed
     // set of paths.
     root,
@@ -356,11 +358,32 @@ export function discoverCrateLocks(root) {
 }
 
 /**
- * Crates under `crates/` that ship beside the app and report its version but
- * do not depend on the app crate, so their lock never records it and the
- * lock-based discovery cannot see them. Named here instead.
+ * Every `crates/<name>/Cargo.toml`, in a stable order.
+ *
+ * @param {string} root
+ * @returns {string[]} absolute manifest paths
  */
-export const APP_VERSIONED_CRATES = Object.freeze(["waylode-gate-proxy"]);
+export function discoverCrateManifests(root) {
+  /** @type {string[]} */
+  const manifests = [];
+  const crates = path.join(root, "crates");
+  if (isDirectory(crates)) {
+    for (const name of readdirSync(crates).sort()) {
+      const manifest = path.join(crates, name, "Cargo.toml");
+      if (existsSync(manifest)) manifests.push(manifest);
+    }
+  }
+  return manifests;
+}
+
+/**
+ * Crates under `crates/` that ship beside the app and report its version.
+ */
+export const APP_VERSIONED_CRATES = Object.freeze([
+  "waylode-gate-proxy",
+  "waylode-runtime",
+  "waylode-worktree",
+]);
 
 /**
  * Whether a `crates/<name>/` crate must track the app version: its lock
@@ -535,9 +558,40 @@ export function collectVersions(sources) {
   add("src-tauri/Cargo.toml", sources.cargoTomlPath, () =>
     parseCargoTomlVersion(readFileSync(sources.cargoTomlPath, "utf8")),
   );
-  add(`src-tauri/Cargo.lock (${CRATE_NAME})`, sources.cargoLockPath, () =>
+  const cargoLockRel =
+    path.relative(sources.root, sources.cargoLockPath).split(path.sep).join("/") ||
+    path.basename(sources.cargoLockPath);
+  add(`${cargoLockRel} (${CRATE_NAME})`, sources.cargoLockPath, () =>
     parseCargoLockVersion(readFileSync(sources.cargoLockPath, "utf8"), CRATE_NAME),
   );
+  // Workspace member crates under crates/<name>/ that share the root Cargo.lock
+  // (no per-crate Cargo.lock) and track the app version.
+  let rootLockText = null;
+  try {
+    rootLockText = readFileSync(sources.cargoLockPath, "utf8");
+  } catch {
+    // Already recorded as an error on cargoLockPath above.
+  }
+  for (const manifest of discoverCrateManifests(sources.root)) {
+    const ownLock = path.join(path.dirname(manifest), "Cargo.lock");
+    if (existsSync(ownLock)) continue; // handled by the standalone-lock loop below
+    const manifestRel = path.relative(sources.root, manifest).split(path.sep).join("/");
+    let manifestText = "";
+    try {
+      manifestText = readFileSync(manifest, "utf8");
+    } catch (err) {
+      found.push({ label: manifestRel, file: manifest, version: null, error: /** @type {Error} */ (err).message });
+      continue;
+    }
+    const crateName = parseCargoTomlName(manifestText);
+    if (!crateName || !APP_VERSIONED_CRATES.includes(crateName)) continue;
+    add(manifestRel, manifest, () => parseCargoTomlVersion(manifestText));
+    if (rootLockText !== null) {
+      add(`${cargoLockRel} (${crateName})`, sources.cargoLockPath, () =>
+        parseCargoLockVersion(rootLockText, crateName),
+      );
+    }
+  }
   // A crate under crates/ that depends on the app by path records the app's
   // version in its own lock, and `--locked` refuses to build it once that
   // copy lags. Its own `[package]` version and lock entry must also track the

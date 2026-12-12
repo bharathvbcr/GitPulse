@@ -22,12 +22,14 @@ import { fileURLToPath } from "node:url";
 import {
   BETA_BUNDLE_TARGETS,
   CRATE_NAME,
+  APP_VERSIONED_CRATES,
   MARKETPLACE_MANIFESTS,
   OPTIONAL_PLUGIN_MANIFESTS,
   REQUIRED_PLUGIN_MANIFEST,
   crateFollowsAppVersion,
   defaultSources,
   discoverCrateLocks,
+  discoverCrateManifests,
   discoverPluginPackages,
   msiVersion,
   parseCargoLockVersion,
@@ -352,9 +354,27 @@ export function bumpReleaseVersion(options) {
     }),
   );
 
-  // 3. src-tauri/Cargo.toml & src-tauri/Cargo.lock
+  // 3. src-tauri/Cargo.toml & workspace Cargo.lock (plus workspace crates under crates/<name>/)
   plan(sources.cargoTomlPath, (src) => rewriteCargoTomlVersion(src, version));
-  plan(sources.cargoLockPath, (src) => rewriteCargoLockVersion(src, CRATE_NAME, version));
+  /** @type {string[]} */
+  const workspaceCrateNames = [];
+  for (const manifest of discoverCrateManifests(root)) {
+    if (existsSync(path.join(path.dirname(manifest), "Cargo.lock"))) continue;
+    const manifestText = readFileSync(manifest, "utf8");
+    const crateName = parseCargoTomlName(manifestText);
+    if (!crateName || !APP_VERSIONED_CRATES.includes(crateName)) continue;
+    plan(manifest, (src) => rewriteCargoTomlVersion(src, version));
+    workspaceCrateNames.push(crateName);
+  }
+  plan(sources.cargoLockPath, (src) => {
+    let next = rewriteCargoLockVersion(src, CRATE_NAME, version);
+    for (const crateName of workspaceCrateNames) {
+      if (parseCargoLockVersion(next, crateName) !== null) {
+        next = rewriteCargoLockVersion(next, crateName, version);
+      }
+    }
+    return next;
+  });
 
   // 4. Companion crates under crates/<name>/ that track the app version: their
   // Cargo.lock records the app crate, or they are named in APP_VERSIONED_CRATES

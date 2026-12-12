@@ -26,6 +26,10 @@ const GUI_CRATES = [
   "tauri-plugin-single-instance",
   "rfd",
   "wry",
+  "markdev-html",
+  "markdev-highlight",
+  "markdev-vault",
+  "syntect",
 ];
 
 /** The text of one `[table]`, comments dropped, up to the next table header. */
@@ -124,38 +128,28 @@ describe("the gui feature owns every GUI-only crate", () => {
 });
 
 /**
- * A headless stand-in is compiled only with `--no-default-features`, so a rename
- * in the real module would pass every default-feature check and break only the
- * headless build. Each stand-in's public item names must exist in the real file.
+ * Headless stand-in files (`*_headless.rs`) were eliminated in favor of clean
+ * module boundaries and trait/hook abstractions so headless and GUI builds
+ * compile the same source files without cfg-divergent stubs.
  */
-describe("headless stand-ins keep the names their callers use", () => {
+describe("headless builds avoid *_headless.rs stand-in files", () => {
   const src = path.join(REPO_ROOT, "src-tauri", "src");
-  const itemNames = (text: string): string[] =>
-    [...text.matchAll(/^\s*(?:pub(?:\([a-z]+\))?\s+)?(?:async\s+)?(?:fn|struct|enum|const|static|type)\s+([A-Za-z_][A-Za-z0-9_]*)/gm)].map(
-      (match) => match[1],
-    );
-  const pairs: [string, string][] = [
-    ["workbench/notifications_headless.rs", "workbench/notifications.rs"],
-    ["workbench/external_changes_headless.rs", "workbench/external_changes.rs"],
-  ];
 
-  for (const [standIn, real] of pairs) {
-    it(`${standIn} declares only items that ${real} declares`, () => {
-      const names = itemNames(readFileSync(path.join(src, standIn), "utf8"));
-      expect(names.length, "the stand-in must declare something").toBeGreaterThan(0);
-      const realNames = new Set(itemNames(readFileSync(path.join(src, real), "utf8")));
-      expect(names.filter((name) => !realNames.has(name))).toEqual([]);
-    });
+  function findHeadlessStandIns(dir: string, rel = ""): string[] {
+    const found: string[] = [];
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const nextRel = rel ? `${rel}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        found.push(...findHeadlessStandIns(path.join(dir, entry.name), nextRel));
+      } else if (entry.name.endsWith("_headless.rs")) {
+        found.push(nextRel);
+      }
+    }
+    return found.sort();
   }
 
-  it("desktop_headless.rs includes only files that exist, at the real desktop paths", () => {
-    const text = readFileSync(path.join(src, "desktop_headless.rs"), "utf8");
-    const paths = [...text.matchAll(/#\[path = "([^"]+)"\]/g)].map((match) => match[1]);
-    expect(paths.length).toBeGreaterThan(0);
-    for (const file of paths) {
-      expect(file.startsWith("desktop/"), file).toBe(true);
-      expect(() => readFileSync(path.join(src, file), "utf8"), file).not.toThrow();
-    }
+  it("contains zero *_headless.rs stand-in files under src-tauri/src", () => {
+    expect(findHeadlessStandIns(src)).toEqual([]);
   });
 
   it("rt.rs offers block_on to both the gui and the headless build", () => {

@@ -15,8 +15,14 @@ fn manifest_dir() -> PathBuf {
 
 /// The resolved version of the only `vte` package in Cargo.lock.
 fn locked_vte_version() -> String {
-    let lock = std::fs::read_to_string(manifest_dir().join("Cargo.lock"))
-        .unwrap_or_else(|e| panic!("cannot read Cargo.lock: {e}"));
+    let local_lock = manifest_dir().join("Cargo.lock");
+    let lock_path = if local_lock.exists() {
+        local_lock
+    } else {
+        manifest_dir().join("../../../Cargo.lock")
+    };
+    let lock = std::fs::read_to_string(&lock_path)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", lock_path.display()));
     let versions: Vec<String> = lock
         .split("[[package]]")
         .filter(|block| block.lines().any(|l| l.trim() == "name = \"vte\""))

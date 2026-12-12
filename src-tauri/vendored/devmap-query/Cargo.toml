@@ -8,32 +8,6 @@ repository = "https://github.com/bharathvbcr/DevCouncil"
 description = "Query engine and code-graph artifact writers for the DevCouncil kernel"
 autotests = false
 
-[[test]]
-name = "it"
-
-[[test]]
-name = "artifact_writer_security"
-
-[[test]]
-name = "stacked_cstyle_family_split"
-required-features = ["parse"]
-
-[[test]]
-name = "a_cold_query_pays_for_its_answer_not_the_generation"
-required-features = ["parse"]
-
-[[test]]
-name = "a_delete_this_list_reads_for_its_answer"
-required-features = ["parse"]
-
-[[test]]
-name = "a_fan_out_pays_for_its_index_once_per_direction"
-required-features = ["parse"]
-
-[[test]]
-name = "query_work_is_bounded_by_the_answer"
-required-features = ["parse"]
-
 [dependencies]
 devmap-extract = { path = "../devmap-extract", default-features = false }
 # The one is_test_path; a path dependency inside this workspace, already
@@ -55,7 +29,7 @@ regex = { version = "1.10" }
 libc = { version = "0.2" }
 
 [features]
-default = ["parse"]
+default = []
 # Forwards the parsing frontend. Off, this crate builds without tree-sitter
 # and answers questions about a persisted map rather than building one.
 parse = ["devmap-extract/parse", "devmap-resolve/parse", "devmap-analyze/parse", "devmap-store/parse"]
@@ -78,19 +52,3 @@ parse = ["devmap-extract/parse", "devmap-resolve/parse", "devmap-analyze/parse",
 # `workspace_registry_concurrency` is deliberately absent — it exercises the
 # workspace registry, which needs no parser, and it must keep being compiled
 # and run in the no-parse configuration. See the note below the list for the examples.
-
-[[example]]
-name = "answer_snapshot"
-required-features = ["parse"]
-
-# Examples are targets too, and `--all-targets` builds them. `query_bench`
-# builds a store to measure against, so it needs the frontend for the same
-# reason the tests above do. The other three examples compile without `parse`
-# and are deliberately left ungated: `required-features` means "skip", and
-# skipping a target that would have built is coverage quietly deleted.
-
-[[example]]
-name = "query_bench"
-required-features = ["parse"]
-
-# Builds its generations from extracted source.

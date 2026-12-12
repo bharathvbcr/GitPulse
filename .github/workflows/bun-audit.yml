@@ -11,8 +11,10 @@ on:
     paths:
       - "package.json"
       - "bun.lock"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/**/Cargo.toml"
       - "src-tauri/Cargo.toml"
-      - "src-tauri/Cargo.lock"
       - "src-tauri/deny.toml"
       - "src-tauri/framework/**/Cargo.toml"
       - "src-tauri/vendored/**/Cargo.toml"
@@ -21,8 +23,10 @@ on:
     paths:
       - "package.json"
       - "bun.lock"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/**/Cargo.toml"
       - "src-tauri/Cargo.toml"
-      - "src-tauri/Cargo.lock"
       - "src-tauri/deny.toml"
       - "src-tauri/framework/**/Cargo.toml"
       - "src-tauri/vendored/**/Cargo.toml"

@@ -154,7 +154,7 @@ mod tests {
             "the call ran more than once"
         );
         assert!(answers.iter().all(|a| *a == 1), "{answers:?}");
-        assert!(started.elapsed() < crate::test_support::coverage_relaxed(Duration::from_secs(2)));
+        assert!(started.elapsed() < crate::test_util::coverage_relaxed(Duration::from_secs(2)));
     }
 
     #[test]
@@ -173,15 +173,11 @@ mod tests {
         };
         // The slow call is running before the fast one is timed against it.
         slow_started
-            .recv_timeout(crate::test_support::coverage_relaxed(Duration::from_secs(
-                10,
-            )))
+            .recv_timeout(crate::test_util::coverage_relaxed(Duration::from_secs(10)))
             .expect("the slow call never started");
         let started = Instant::now();
         assert_eq!(flights.run("fast", || 2), 2);
-        assert!(
-            started.elapsed() < crate::test_support::coverage_relaxed(Duration::from_millis(400))
-        );
+        assert!(started.elapsed() < crate::test_util::coverage_relaxed(Duration::from_millis(400)));
         assert_eq!(slow.join().unwrap(), 1);
     }
 
@@ -201,9 +197,7 @@ mod tests {
         };
         // The follower asks while the leader is running, not before it started.
         leader_started
-            .recv_timeout(crate::test_support::coverage_relaxed(Duration::from_secs(
-                10,
-            )))
+            .recv_timeout(crate::test_util::coverage_relaxed(Duration::from_secs(10)))
             .expect("the leader never started");
         let follower = flights.run("k", || 7);
         assert_eq!(follower, 7);

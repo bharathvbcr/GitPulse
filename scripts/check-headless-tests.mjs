@@ -75,7 +75,7 @@ export const CARGO_ARGS = [
  */
 export function headlessTargetDir(env = process.env) {
   const explicit = env.CARGO_TARGET_DIR;
-  const base = explicit ? path.resolve(REPO_ROOT, explicit) : path.join(REPO_ROOT, "src-tauri", "target");
+  const base = explicit ? path.resolve(REPO_ROOT, explicit) : path.join(REPO_ROOT, "target");
   return path.join(base, "headless");
 }
 

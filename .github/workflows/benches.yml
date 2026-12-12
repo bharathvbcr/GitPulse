@@ -69,7 +69,7 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: src-tauri
+          workspaces: .
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
 
       - name: Setup Node.js
@@ -96,7 +96,7 @@ jobs:
       - name: Build PTY helper binary
         run: |
           cargo build --release --manifest-path src-tauri/Cargo.toml --locked --bin waylode-ptyd
-          ptyd="$PWD/src-tauri/target/release/waylode-ptyd"
+          ptyd="$PWD/target/release/waylode-ptyd"
           test -x "$ptyd" || { echo "::error::missing $ptyd"; exit 1; }
           echo "GITPULSE_PTYD=$ptyd" >> "$GITHUB_ENV"
 

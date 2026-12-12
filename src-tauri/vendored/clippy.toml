@@ -1,0 +1,2 @@
+# Upstream vendored crates are linted upstream and must not inherit
+# `src-tauri/clippy.toml` (e.g. `procguard` disallowed-methods).

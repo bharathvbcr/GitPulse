@@ -1,4 +1,4 @@
-# cargo-nextest settings for the src-tauri workspace.
+# cargo-nextest settings for the workspace.
 #
 # Four test processes at a time, the same bound `.cargo/config.toml` puts on
 # libtest (`RUST_TEST_THREADS = "4"`) and for the same reason: these tests

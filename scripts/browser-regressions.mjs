@@ -197,7 +197,7 @@ export function nativeRunnerBinary(platform = process.platform, env = process.en
   const exe = platform === "win32" ? "webview_regressions.exe" : "webview_regressions";
   const targetDir = env.CARGO_TARGET_DIR
     ? path.resolve(repoRoot, env.CARGO_TARGET_DIR)
-    : path.join(repoRoot, "src-tauri", "target");
+    : path.join(repoRoot, "target");
   return path.join(targetDir, "debug", "examples", exe);
 }
 

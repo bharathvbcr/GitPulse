@@ -1776,7 +1776,7 @@ fn remote_config_reads_legacy_unversioned_and_refuses_future_version_and_oversiz
 fn relay_tls_stack_is_rustls() {
     // The lockfile is the resolved dependency graph for every target: a `native-tls` package
     // means some crate still brings the platform TLS stack in.
-    let lock = include_str!("../../Cargo.lock");
+    let lock = include_str!("../../../Cargo.lock");
     assert!(
         !lock.contains("name = \"native-tls\"\n"),
         "Cargo.lock still resolves native-tls; the relay client must use rustls"

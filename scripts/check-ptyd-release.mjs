@@ -47,7 +47,7 @@ export const FORBIDDEN = [/RunObserver/, /tauri_runtime_wry/];
 export function defaultBinaryPath(env = process.env) {
   const targetDir = env.CARGO_TARGET_DIR
     ? path.resolve(REPO_ROOT, env.CARGO_TARGET_DIR)
-    : path.join(REPO_ROOT, "src-tauri", "target");
+    : path.join(REPO_ROOT, "target");
   return path.join(targetDir, "release", "waylode-ptyd");
 }
 

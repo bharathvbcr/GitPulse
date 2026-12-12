@@ -59,8 +59,8 @@ describe("browser regression gate", () => {
     expect(engineDisplayName("webkit", "darwin")).toBe("WebKit");
     expect(engineDisplayName("chrome", "linux")).toBe("Chrome");
 
-    expect(nativeRunnerBinary("linux", {}, "/repo")).toBe(path.join("/repo", "src-tauri", "target", "debug", "examples", "webview_regressions"));
-    expect(nativeRunnerBinary("win32", {}, "/repo")).toBe(path.join("/repo", "src-tauri", "target", "debug", "examples", "webview_regressions.exe"));
+    expect(nativeRunnerBinary("linux", {}, "/repo")).toBe(path.join("/repo", "target", "debug", "examples", "webview_regressions"));
+    expect(nativeRunnerBinary("win32", {}, "/repo")).toBe(path.join("/repo", "target", "debug", "examples", "webview_regressions.exe"));
     expect(nativeRunnerBinary("linux", { CARGO_TARGET_DIR: "/custom-target" }, "/repo")).toBe(path.resolve("/custom-target", "debug", "examples", "webview_regressions"));
     expect(nativeRunnerBinary("linux", { GITPULSE_WEBVIEW_RUNNER_BIN: "/opt/bin/runner" }, "/repo")).toBe(path.resolve("/opt/bin/runner"));
   });
