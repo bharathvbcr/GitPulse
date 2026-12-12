@@ -47,6 +47,7 @@ use waylode_worktree::build_cache::{
 use waylode_worktree::campaign_formal::{
     audit_repo_campaign, CampaignController, LaneRole, LeaseMode, LeaseScope,
 };
+use waylode_worktree::pr::{execute_pr, PrArgs};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -203,6 +204,22 @@ SUBCOMMANDS:
 
     ref-inventory        Read-only inventory of non-standard ref namespaces (refs/backup, refs/gitpulse, etc.)
       --repo <path>      Repository checkout path (required)
+
+    pr                   Pull request deduplication, clustering, dry-run planning & approval-gated apply
+      sync | cluster | dry-run | apply  Action (required positional subcommand)
+      --repo <path>      Repository checkout path (required)
+      --remote <name>    Git remote name for sync (default: origin)
+      --pr <n1,n2,...>   Optional comma-separated PR numbers for sync
+      --offline          Inspect locally fetched refs/pull/<n>/head without contacting remote
+      --base <ref>       Base ref for cluster/dry-run/apply
+      --method <m>       Merge strategy for dry-run/apply: squash, merge, or rebase
+      --delete-branch    Request branch deletion for non-locked merged PRs
+      --locked-branch <b> Comma-separated locked-in branch names
+      --plan-hash <sha>  Verified SHA-256 plan_hash required by apply
+      --approval-receipt <r> Explicit owner approval receipt required by apply
+      --approved-by <id> Optional approver identifier for apply
+      --expect-head-sha <n=sha> Repeatable pinned head SHA assertion for apply
+      --rate-limit-delay-ms <ms> Delay in ms between remote mutations for apply
 ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -372,6 +389,7 @@ enum Subcommand {
     RefInventory {
         repo: String,
     },
+    Pr(Box<PrArgs>),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1184,6 +1202,108 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
             Subcommand::RefInventory {
                 repo: require_flag(repo, "--repo", "ref-inventory").map_err(map_err)?,
             }
+        }
+        "pr" => {
+            let mut action = None;
+            let mut repo = None;
+            let mut remote = None;
+            let mut pr_numbers = Vec::new();
+            let mut offline = false;
+            let mut base = None;
+            let mut method = None;
+            let mut delete_branch = false;
+            let mut locked_branches = Vec::new();
+            let mut plan_hash = None;
+            let mut approval_receipt = None;
+            let mut approved_by = None;
+            let mut expected_head_shas = Vec::new();
+            let mut rate_limit_delay_ms = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "sync" | "cluster" | "dry-run" | "apply" if action.is_none() => {
+                        action = Some(rest[i].clone());
+                    }
+                    "--repo" => repo = Some(take_val(rest, &mut i, "--repo").map_err(map_err)?),
+                    "--remote" => {
+                        remote = Some(take_val(rest, &mut i, "--remote").map_err(map_err)?)
+                    }
+                    "--pr" => {
+                        let raw = take_val(rest, &mut i, "--pr").map_err(map_err)?;
+                        let mut parts = Vec::new();
+                        split_csv_into(&raw, &mut parts).map_err(map_err)?;
+                        for p in parts {
+                            let parsed = p
+                                .parse::<u64>()
+                                .map_err(|_| (json_mode, format!("invalid u64 for --pr: {p:?}")))?;
+                            if parsed == 0 {
+                                return Err((json_mode, "--pr numbers must be >= 1".to_string()));
+                            }
+                            pr_numbers.push(parsed);
+                        }
+                    }
+                    "--offline" => offline = true,
+                    "--base" => base = Some(take_val(rest, &mut i, "--base").map_err(map_err)?),
+                    "--method" => {
+                        method = Some(take_val(rest, &mut i, "--method").map_err(map_err)?)
+                    }
+                    "--delete-branch" => delete_branch = true,
+                    "--locked-branch" => {
+                        let raw = take_val(rest, &mut i, "--locked-branch").map_err(map_err)?;
+                        split_csv_into(&raw, &mut locked_branches).map_err(map_err)?;
+                    }
+                    "--plan-hash" => {
+                        plan_hash = Some(take_val(rest, &mut i, "--plan-hash").map_err(map_err)?)
+                    }
+                    "--approval-receipt" => {
+                        approval_receipt =
+                            Some(take_val(rest, &mut i, "--approval-receipt").map_err(map_err)?)
+                    }
+                    "--approved-by" => {
+                        approved_by =
+                            Some(take_val(rest, &mut i, "--approved-by").map_err(map_err)?)
+                    }
+                    "--expect-head-sha" => {
+                        expected_head_shas
+                            .push(take_val(rest, &mut i, "--expect-head-sha").map_err(map_err)?);
+                    }
+                    "--rate-limit-delay-ms" => {
+                        let raw =
+                            take_val(rest, &mut i, "--rate-limit-delay-ms").map_err(map_err)?;
+                        let parsed = raw.parse::<u64>().map_err(|_| {
+                            (
+                                json_mode,
+                                format!("invalid u64 for --rate-limit-delay-ms: {raw:?}"),
+                            )
+                        })?;
+                        rate_limit_delay_ms = Some(parsed);
+                    }
+                    other => return Err((json_mode, format!("unknown flag for pr: {other}"))),
+                }
+                i += 1;
+            }
+            let act = action.ok_or_else(|| {
+                (
+                    json_mode,
+                    "pr requires an action: sync, cluster, dry-run, or apply".to_string(),
+                )
+            })?;
+            Subcommand::Pr(Box::new(PrArgs {
+                repo: require_flag(repo, "--repo", "pr").map_err(map_err)?,
+                action: act,
+                remote,
+                pr_numbers,
+                offline,
+                base,
+                method,
+                delete_branch,
+                locked_branches,
+                plan_hash,
+                approval_receipt,
+                approved_by,
+                expected_head_shas,
+                rate_limit_delay_ms,
+            }))
         }
         other => {
             return Err((
@@ -2517,6 +2637,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 "inventory": inventory,
             }))
         }
+        Subcommand::Pr(pr_args) => execute_pr(*pr_args),
     }
 }
 
@@ -3332,5 +3453,82 @@ mod tests {
         assert_eq!(batch["outcomes"][2]["ok"], json!(true));
         assert_eq!(run_git(repo, &["show", "main:one.txt"]), "one");
         assert_eq!(run_git(repo, &["show", "main:two.txt"]), "two");
+    }
+
+    #[test]
+    fn parse_pr_subcommands_matches_manvi_pr_tools_contract() {
+        let sync = parse_cli(&[
+            "pr".into(),
+            "sync".into(),
+            "--remote".into(),
+            "upstream".into(),
+            "--pr".into(),
+            "10,12".into(),
+            "--offline".into(),
+            "--repo".into(),
+            "/tmp/repo".into(),
+            "--json".into(),
+        ])
+        .expect("parse pr sync");
+        assert_eq!(
+            sync,
+            Invocation::Command {
+                json: true,
+                cmd: Subcommand::Pr(Box::new(PrArgs {
+                    repo: "/tmp/repo".into(),
+                    action: "sync".into(),
+                    remote: Some("upstream".into()),
+                    pr_numbers: vec![10, 12],
+                    offline: true,
+                    base: None,
+                    method: None,
+                    delete_branch: false,
+                    locked_branches: Vec::new(),
+                    plan_hash: None,
+                    approval_receipt: None,
+                    approved_by: None,
+                    expected_head_shas: Vec::new(),
+                    rate_limit_delay_ms: None,
+                })),
+            }
+        );
+
+        let apply = parse_cli(&[
+            "pr".into(),
+            "apply".into(),
+            "--plan-hash".into(),
+            "a".repeat(64),
+            "--approval-receipt".into(),
+            "rcpt-1".into(),
+            "--approved-by".into(),
+            "owner".into(),
+            "--base".into(),
+            "main".into(),
+            "--method".into(),
+            "squash".into(),
+            "--delete-branch".into(),
+            "--locked-branch".into(),
+            "main,release".into(),
+            "--expect-head-sha".into(),
+            "10=1111111111111111111111111111111111111111".into(),
+            "--rate-limit-delay-ms".into(),
+            "250".into(),
+            "--repo".into(),
+            "/tmp/repo".into(),
+            "--json".into(),
+        ])
+        .expect("parse pr apply");
+        match apply {
+            Invocation::Command {
+                json: true,
+                cmd: Subcommand::Pr(args),
+            } => {
+                assert_eq!(args.action, "apply");
+                assert_eq!(args.locked_branches, vec!["main", "release"]);
+                assert_eq!(args.rate_limit_delay_ms, Some(250));
+                assert!(args.delete_branch);
+            }
+            other => panic!("unexpected parse result: {other:?}"),
+        }
     }
 }
