@@ -171,6 +171,28 @@ fn judge_command_allowing(
     Ok(verdict)
 }
 
+/// Records a review-gate refusal produced before the harness was asked (such as
+/// the PR merge pre-check in `commands::forge`) in the ledger and returns its
+/// rendered refusal error, matching [`guard_command`].
+pub(crate) fn record_review_refusal(
+    repo_path: &str,
+    argv: &[&str],
+    refused: &PolicyVerdict,
+) -> String {
+    let command = render_command(argv);
+    let address = settled(|| crate::ledger::bindings::repository_address(repo_path));
+    let action = crate::ledger::action_for_argv(argv);
+    record_gate(
+        repo_path,
+        address.as_ref().ok(),
+        &action,
+        &command,
+        serde_json::to_string(argv).ok(),
+        refused,
+    );
+    refused.refusal()
+}
+
 /// Judges a command line against this checkout's bound task scope, recording
 /// nothing.
 ///

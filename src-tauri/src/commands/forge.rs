@@ -215,11 +215,86 @@ pub async fn cmd_github_pr_action(
         };
         let argv = crate::github::pr_action_argv(&remote, &action, head.as_deref())?;
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        if let crate::github::PrAction::Merge {
+            number,
+            ref head_oid,
+            ..
+        } = action
+        {
+            crate::engine::process::mark_user_action(&repo_path);
+            check_pr_merge_review(
+                &repo_path,
+                &refs,
+                number,
+                head_oid,
+                crate::github::view_pull_request,
+            )?;
+        }
         let policy = guard(&repo_path, &refs)?;
         let output = crate::github::run_pr_action(&repo_path, &argv)?;
         Ok(Guarded { policy, output })
     })
     .await
+}
+
+/// Pre-checks a `gh pr merge` against the repository's agent-output review
+/// gate before the command gate or `gh` runs.
+///
+/// `harness::review::gate` stays offline and Git-only; this seam bridges the
+/// pull request's head branch to [`crate::harness::review::gate_attempt`] when
+/// the gate is enabled and fails closed with `RULE_UNAVAILABLE` if the pull
+/// request cannot be inspected.
+fn check_pr_merge_review(
+    repo_path: &str,
+    argv: &[&str],
+    number: u64,
+    head_oid: &str,
+    fetch_pr: impl FnOnce(&str, u64) -> Result<crate::github::PullRequestDetail, CommandError>,
+) -> Result<(), CommandError> {
+    let target = crate::harness::render_command(argv);
+    let enabled = crate::harness::review::common_dir(std::path::Path::new(repo_path))
+        .and_then(|dir| crate::tool_config::review_gate_enabled(&dir).map_err(CommandError::from));
+    match enabled {
+        Ok(false) => return Ok(()),
+        Ok(true) => {}
+        Err(error) => {
+            let refused = crate::harness::review::refusal(
+                crate::harness::review::RULE_UNAVAILABLE,
+                &target,
+                format!(
+                    "could not read whether the review gate is on before merging pull request #{number}: {}",
+                    error.message()
+                ),
+            );
+            return Err(crate::harness::record_review_refusal(repo_path, argv, &refused).into());
+        }
+    }
+    let detail = match fetch_pr(repo_path, number) {
+        Ok(detail) => detail,
+        Err(error) => {
+            let refused = crate::harness::review::refusal(
+                crate::harness::review::RULE_UNAVAILABLE,
+                &target,
+                format!(
+                    "could not inspect pull request #{number} to check whether it lands an agent attempt: {}",
+                    error.message()
+                ),
+            );
+            return Err(crate::harness::record_review_refusal(repo_path, argv, &refused).into());
+        }
+    };
+    let branch = detail
+        .head_ref
+        .strip_prefix("refs/heads/")
+        .unwrap_or(&detail.head_ref);
+    if !branch.starts_with(crate::harness::review::ATTEMPT_BRANCH_PREFIX) {
+        return Ok(());
+    }
+    if let Err(refused) = crate::harness::review::gate_attempt(repo_path, &target, branch, head_oid)
+    {
+        return Err(crate::harness::record_review_refusal(repo_path, argv, &refused).into());
+    }
+    Ok(())
 }
 
 /// The repository's Actions workflows (`gh workflow list`). A separate,
@@ -493,4 +568,105 @@ pub async fn cmd_ci_local(
         Ok::<_, CommandError>(report)
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::harness::review as gate;
+
+    fn sample_pr_detail(head_ref: &str, head_oid: &str) -> crate::github::PullRequestDetail {
+        crate::github::PullRequestDetail {
+            number: 42,
+            title: "Agent fix".into(),
+            state: "OPEN".into(),
+            url: "https://github.com/owner/repo/pull/42".into(),
+            is_draft: false,
+            author: "tester".into(),
+            head_ref: head_ref.into(),
+            base_ref: "main".into(),
+            head_oid: head_oid.into(),
+            body: String::new(),
+            body_truncated: false,
+            additions: 1,
+            deletions: 0,
+            changed_files: 1,
+            mergeable: "MERGEABLE".into(),
+            merge_state: "CLEAN".into(),
+            review_decision: String::new(),
+            ci_status: String::new(),
+        }
+    }
+
+    #[test]
+    fn pr_merge_precheck_fails_closed_when_pr_lookup_fails_and_skips_when_disabled() {
+        let config_lock = crate::test_support::env::env_serial();
+        let config = tempfile::tempdir().unwrap();
+        let _env = crate::test_support::env::bind_env(&config_lock)
+            .set(
+                crate::tool_config::TOOL_CONFIG_ENV,
+                config.path().join("tools.json"),
+            )
+            .invalidating(crate::tool_config::invalidate_cache);
+        let dir = crate::test_support::git_repo();
+        let profile = dir.path().join("profile.sqlite");
+        let _profile = crate::workbench::review::use_test_profile(&profile);
+        let repo = dir.path().to_str().unwrap();
+        let oid = "0123456789abcdef0123456789abcdef01234567";
+        let argv = [
+            "gh",
+            "pr",
+            "merge",
+            "42",
+            "--merge",
+            "--match-head-commit",
+            oid,
+        ];
+
+        // Gate off: does not invoke fetch_pr at all.
+        crate::tool_config::set_review_gate(
+            Some(&gate::common_dir(dir.path()).unwrap()),
+            Some(false),
+        )
+        .unwrap();
+        let mut called = false;
+        check_pr_merge_review(repo, &argv, 42, oid, |_, _| {
+            called = true;
+            Err("should not be called".into())
+        })
+        .expect("gate disabled must skip PR inspection");
+        assert!(!called, "fetch_pr must not run when the review gate is off");
+
+        // Gate on + lookup error: fails closed with RULE_UNAVAILABLE.
+        crate::tool_config::set_review_gate(
+            Some(&gate::common_dir(dir.path()).unwrap()),
+            Some(true),
+        )
+        .unwrap();
+        let err =
+            check_pr_merge_review(repo, &argv, 42, oid, |_, _| Err("gh api timed out".into()))
+                .expect_err("lookup failure while gate is enabled must fail closed");
+        assert!(
+            err.message().contains(gate::RULE_UNAVAILABLE),
+            "{}",
+            err.message()
+        );
+
+        // Gate on + non-attempt head branch: allowed.
+        check_pr_merge_review(repo, &argv, 42, oid, |_, _| {
+            Ok(sample_pr_detail("feature/normal-pr", oid))
+        })
+        .expect("non-attempt PR branch must pass");
+
+        // Gate on + unreviewed gitpulse/* head branch: refused with RULE_UNREVIEWED.
+        let err = check_pr_merge_review(repo, &argv, 42, oid, |_, _| {
+            Ok(sample_pr_detail("gitpulse/fix-1234abcd", oid))
+        })
+        .expect_err("unreviewed attempt PR must be refused");
+        assert!(
+            err.message().contains(gate::RULE_UNREVIEWED),
+            "{}",
+            err.message()
+        );
+    }
 }

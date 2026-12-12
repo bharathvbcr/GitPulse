@@ -553,4 +553,116 @@ mod tests {
             .unwrap();
         assert!(gate::gate(repo, &["git", "merge", BRANCH]).is_ok());
     }
+
+    /// `gate_attempt` applies the exact same review lifecycle to `gitpulse/*`
+    /// pull request heads as `gate` does to local `git merge`.
+    #[test]
+    fn gate_attempt_enforces_review_decisions_for_pr_heads() {
+        let config_lock = crate::test_support::env::env_serial();
+        let config = tempfile::tempdir().unwrap();
+        let _env = crate::test_support::env::bind_env(&config_lock)
+            .set(
+                crate::tool_config::TOOL_CONFIG_ENV,
+                config.path().join("tools.json"),
+            )
+            .invalidating(crate::tool_config::invalidate_cache);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let profile = dir.path().join("profile.sqlite");
+        let _profile = use_test_profile(&profile);
+        let state = WorkbenchState(Arc::new(super::super::Inner {
+            path: Some(profile.clone()),
+            ..super::super::Inner::default()
+        }));
+        let (run, tip) = ended_attempt(&root, &state);
+        let repo = root.to_str().unwrap();
+        let target = format!("gh pr merge 42 --merge --match-head-commit {tip}");
+        crate::tool_config::set_review_gate(Some(&gate::common_dir(&root).unwrap()), Some(true))
+            .unwrap();
+
+        // Unreviewed PR head is refused.
+        let unreviewed = gate::gate_attempt(repo, &target, BRANCH, &tip)
+            .expect_err("unreviewed PR head must be refused");
+        assert_eq!(unreviewed.rule, gate::RULE_UNREVIEWED);
+
+        // Approved for this exact head OID: allowed.
+        record(
+            &state,
+            &run,
+            &payload(&root, &run, &tip),
+            "approve",
+            Some("ship it"),
+        )
+        .unwrap();
+        gate::gate_attempt(repo, &target, BRANCH, &tip).expect("approved PR head must be allowed");
+
+        // Head moves after approval: stale.
+        git(&root, &["switch", "-q", BRANCH]);
+        let moved = commit(&root, "pr-moved.txt");
+        git(&root, &["switch", "-q", "main"]);
+        let stale = gate::gate_attempt(repo, &target, BRANCH, &moved)
+            .expect_err("moved PR head must be refused as stale");
+        assert_eq!(stale.rule, gate::RULE_STALE);
+
+        // Changes requested on the moved head: refused.
+        record(
+            &state,
+            &run,
+            &payload(&root, &run, &moved),
+            "request_changes",
+            Some("fix edge case"),
+        )
+        .unwrap();
+        let changes_requested = gate::gate_attempt(repo, &target, BRANCH, &moved)
+            .expect_err("changes_requested PR head must be refused");
+        assert_eq!(changes_requested.rule, gate::RULE_REFUSED);
+        assert!(changes_requested.reason.contains("fix edge case"));
+
+        // Denied on a new commit: refused.
+        git(&root, &["switch", "-q", BRANCH]);
+        let denied_tip = commit(&root, "pr-denied.txt");
+        git(&root, &["switch", "-q", "main"]);
+        record(
+            &state,
+            &run,
+            &payload(&root, &run, &denied_tip),
+            "deny",
+            Some("wrong approach"),
+        )
+        .unwrap();
+        let denied = gate::gate_attempt(repo, &target, BRANCH, &denied_tip)
+            .expect_err("denied PR head must be refused");
+        assert_eq!(denied.rule, gate::RULE_REFUSED);
+        assert!(denied.reason.contains("wrong approach"));
+
+        // Explicit merge_unreviewed override on a new commit: allowed.
+        git(&root, &["switch", "-q", BRANCH]);
+        let overridden_tip = commit(&root, "pr-override.txt");
+        git(&root, &["switch", "-q", "main"]);
+        record(
+            &state,
+            &run,
+            &payload(&root, &run, &overridden_tip),
+            "merge_unreviewed",
+            Some("urgent hotfix"),
+        )
+        .unwrap();
+        gate::gate_attempt(repo, &target, BRANCH, &overridden_tip)
+            .expect("overridden PR head must be allowed");
+
+        // Gate disabled: unreviewed new commit is allowed.
+        git(&root, &["switch", "-q", BRANCH]);
+        let unreviewed_tip = commit(&root, "pr-disabled.txt");
+        git(&root, &["switch", "-q", "main"]);
+        assert_eq!(
+            gate::gate_attempt(repo, &target, BRANCH, &unreviewed_tip)
+                .unwrap_err()
+                .rule,
+            gate::RULE_STALE
+        );
+        crate::tool_config::set_review_gate(Some(&gate::common_dir(&root).unwrap()), Some(false))
+            .unwrap();
+        gate::gate_attempt(repo, &target, BRANCH, &unreviewed_tip)
+            .expect("disabled gate must allow PR head");
+    }
 }
