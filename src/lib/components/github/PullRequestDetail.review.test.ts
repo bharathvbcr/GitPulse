@@ -84,4 +84,13 @@ describe("PullRequestDetail & UnifiedPatchView inline review comments", () => {
     expect(prSource).toContain('data-testid="pr-send-review-comments-mavi"');
     expect(prSource).toContain("Send {prComments.length} review comment");
   });
+
+  it("streams PR diffs via manifest + per-file commands with fallback notice and ref cleanup", () => {
+    const prSource = readFileSync(new URL("./PullRequestDetail.svelte", import.meta.url), "utf8");
+    expect(prSource).toContain('"cmd_github_pr_diff_manifest"');
+    expect(prSource).toContain('"cmd_github_pr_diff_file"');
+    expect(prSource).toContain('"cmd_github_pr_diff_cleanup"');
+    expect(prSource).toContain('data-testid="pr-diff-fallback-notice"');
+    expect(prSource).toContain("manifest.fallback_required");
+  });
 });

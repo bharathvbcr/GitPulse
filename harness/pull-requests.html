@@ -67,6 +67,56 @@
           case "cmd_github_checkout_pr":
             sent.push({ kind: "checkout", number: args.number });
             return { policy: null, output: `Switched to pr/${args.number}` };
+          case "cmd_github_pr_diff_manifest":
+            sent.push({ kind: "pr_diff_manifest", number: args.number, baseRef: args.baseRef });
+            if (args.number === 8) {
+              return {
+                number: 8,
+                base_oid: "",
+                head_oid: "",
+                files: [],
+                total_additions: 0,
+                total_deletions: 0,
+                fallback_required: true,
+                fallback_reason: "shallow_clone",
+                fallback_message: "This repository is a shallow clone; falling back to GitHub CLI diff.",
+              };
+            }
+            return {
+              number: args.number,
+              base_oid: "a".repeat(40),
+              head_oid: HEAD,
+              files: [
+                { path: "src/search.ts", status: "added", additions: 8, deletions: 0, binary: false },
+                { path: "src/index.ts", status: "modified", additions: 4, deletions: 3, binary: false },
+                { path: "src/late-file.ts", status: "modified", additions: 2, deletions: 1, binary: false },
+              ],
+              total_additions: 14,
+              total_deletions: 4,
+              fallback_required: false,
+            };
+          case "cmd_github_pr_diff_file":
+            sent.push({ kind: "pr_diff_file", number: args.number, path: args.path });
+            return {
+              number: args.number,
+              path: args.path,
+              patch: `diff --git a/${args.path} b/${args.path}\n--- a/${args.path}\n+++ b/${args.path}\n@@ -1,1 +1,2 @@\n-old line\n+streamed patch for ${args.path}\n+second line\n`,
+              truncated: false,
+              total_bytes: 140,
+              binary: false,
+              fallback_required: false,
+            };
+          case "cmd_github_pr_diff":
+            sent.push({ kind: "pr_diff_fallback", number: args.number });
+            return {
+              number: args.number,
+              patch: "diff --git a/fallback.ts b/fallback.ts\n--- a/fallback.ts\n+++ b/fallback.ts\n@@ -1,1 +1,1 @@\n-before\n+from gh pr diff fallback\n",
+              truncated: false,
+              total_bytes: 110,
+            };
+          case "cmd_github_pr_diff_cleanup":
+            sent.push({ kind: "pr_diff_cleanup", number: args.number });
+            return null;
           default: throw new Error(`Unimplemented fixture: ${cmd}`);
         }
       }, { shouldMockEvents: true });
@@ -220,6 +270,24 @@
             sent.at(-1).kind === "worktree" && sent.at(-1).number === 9 &&
             sent.at(-1).cowCaches === true && sent.at(-1).runHooks === false &&
             sent.filter(action => action.kind === "checkout").length === 1);
+
+          // --- Files tab: streamed per-file diffs & shallow-clone fallback ---
+          button(open, "Files (2)").click();
+          await until(() => open.textContent.includes("streamed patch for src/search.ts"));
+          check("Files tab loads manifest and streams per-file patches", () =>
+            open.textContent.includes("src/search.ts") &&
+            open.textContent.includes("src/late-file.ts") &&
+            open.textContent.includes("streamed patch for src/search.ts") &&
+            sent.some(action => action.kind === "pr_diff_manifest" && action.number === 7) &&
+            sent.some(action => action.kind === "pr_diff_file" && action.path === "src/search.ts"));
+
+          button(pane(8), "Files (2)").click();
+          await until(() => pane(8).textContent.includes("from gh pr diff fallback"));
+          check("shallow-clone fallback displays notice and loads gh pr diff", () =>
+            !!pane(8).querySelector('[data-testid="pr-diff-fallback-notice"]') &&
+            pane(8).textContent.includes("shallow clone") &&
+            pane(8).textContent.includes("from gh pr diff fallback") &&
+            sent.some(action => action.kind === "pr_diff_fallback" && action.number === 8));
 
           check("no unhandled runtime errors", () => errors.length === 0);
           report();

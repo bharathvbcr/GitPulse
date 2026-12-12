@@ -1,10 +1,37 @@
 <script lang="ts">
   import { ChevronDown, ChevronRight, FileDiff, Filter, MessageSquarePlus, Trash2 } from "@lucide/svelte";
-  import { splitUnifiedPatch, type UnifiedFileStatus } from "../diff/unifiedPatch";
+  import { untrack } from "svelte";
+  import {
+    splitUnifiedPatch,
+    type UnifiedDiffHunk,
+    type UnifiedFileStatus,
+    type UnifiedPatchFile,
+  } from "../diff/unifiedPatch";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
 
+  export interface UnifiedManifestFile {
+    path: string;
+    oldPath: string | null;
+    status: UnifiedFileStatus;
+    additions: number;
+    deletions: number;
+    binary: boolean;
+  }
+
+  export interface LazyFilePatchState {
+    loading?: boolean;
+    error?: string | null;
+    patch?: string;
+    truncated?: boolean;
+    totalBytes?: number;
+    binary?: boolean;
+  }
+
   interface Props {
-    patch: string;
+    patch?: string;
+    manifestFiles?: readonly UnifiedManifestFile[];
+    filePatches?: Readonly<Record<string, LazyFilePatchState>>;
+    onRequestFilePatch?: (file: UnifiedManifestFile) => void;
     truncated?: boolean;
     redacted?: boolean;
     totalBytes?: number;
@@ -16,7 +43,10 @@
   }
 
   let {
-    patch,
+    patch = "",
+    manifestFiles,
+    filePatches,
+    onRequestFilePatch,
     truncated = false,
     redacted = false,
     totalBytes,
@@ -60,7 +90,51 @@
     return comments.filter((c) => c.filePath === filePath).length;
   }
 
-  const files = $derived(splitUnifiedPatch(patch));
+  const isLazyMode = $derived(manifestFiles !== undefined);
+  const files = $derived.by<UnifiedPatchFile[]>(() => {
+    if (manifestFiles !== undefined) {
+      return manifestFiles.map((entry) => ({
+        path: entry.path,
+        oldPath: entry.oldPath,
+        status: entry.status,
+        additions: entry.additions,
+        deletions: entry.deletions,
+        binary: entry.binary,
+        hunks: [],
+      }));
+    }
+    return splitUnifiedPatch(patch);
+  });
+
+  const parsedLazyHunks = $derived.by<Record<string, { hunks: UnifiedDiffHunk[]; binary: boolean }>>(() => {
+    if (!isLazyMode || !filePatches) return {};
+    const out: Record<string, { hunks: UnifiedDiffHunk[]; binary: boolean }> = {};
+    for (const [path, state] of Object.entries(filePatches)) {
+      if (state.patch !== undefined) {
+        const parsed = splitUnifiedPatch(state.patch);
+        const first = parsed[0];
+        out[path] = {
+          hunks: first?.hunks ?? [],
+          binary: Boolean(state.binary || first?.binary),
+        };
+      }
+    }
+    return out;
+  });
+
+  function requestPatchIfNeeded(file: UnifiedPatchFile) {
+    if (!isLazyMode || !onRequestFilePatch || file.binary) return;
+    const current = filePatches?.[file.path];
+    if (current?.loading || current?.patch !== undefined) return;
+    onRequestFilePatch({
+      path: file.path,
+      oldPath: file.oldPath,
+      status: file.status,
+      additions: file.additions,
+      deletions: file.deletions,
+      binary: file.binary,
+    });
+  }
   let fileFilter = $state("");
   const indexedFiles = $derived.by(() => {
     const query = fileFilter.trim().toLowerCase();
@@ -101,12 +175,22 @@
   $effect(() => {
     const initial: Record<string, boolean> = {};
     const expandAll = files.length <= defaultExpandLimit;
+    const toRequest: UnifiedPatchFile[] = [];
     for (let i = 0; i < files.length; i += 1) {
-      initial[`${i}:${files[i].path}`] = expandAll || i < 2;
+      const shouldOpen = expandAll || i < 2;
+      initial[`${i}:${files[i].path}`] = shouldOpen;
+      if (shouldOpen) toRequest.push(files[i]);
     }
     expandedMap = initial;
     lineLimits = {};
     fileFilter = "";
+    if (isLazyMode && toRequest.length > 0) {
+      untrack(() => {
+        for (const file of toRequest) {
+          requestPatchIfNeeded(file);
+        }
+      });
+    }
   });
 
   function isExpanded(key: string): boolean {
@@ -116,8 +200,12 @@
     return files.length <= defaultExpandLimit || (index >= 0 && index < 2);
   }
 
-  function toggleFile(key: string) {
-    expandedMap = { ...expandedMap, [key]: !isExpanded(key) };
+  function toggleFile(key: string, file: UnifiedPatchFile) {
+    const nextOpen = !isExpanded(key);
+    expandedMap = { ...expandedMap, [key]: nextOpen };
+    if (nextOpen) {
+      requestPatchIfNeeded(file);
+    }
   }
 
   function setAllExpanded(open: boolean) {
@@ -126,6 +214,11 @@
       next[`${i}:${files[i].path}`] = open;
     }
     expandedMap = next;
+    if (open && isLazyMode) {
+      for (const file of files) {
+        requestPatchIfNeeded(file);
+      }
+    }
   }
 
   function statusTone(status: UnifiedFileStatus): string {
@@ -206,7 +299,7 @@
             type="button"
             class="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 text-left hover:bg-background/80 transition-colors"
             aria-expanded={open}
-            onclick={() => toggleFile(key)}
+            onclick={() => toggleFile(key, file)}
           >
             <span class="flex items-center gap-1.5 min-w-0 font-mono text-micro text-text">
               {#if open}
@@ -239,25 +332,68 @@
           </button>
 
           {#if open}
-            {#if file.binary}
+            {@const lazyState = isLazyMode ? filePatches?.[file.path] : undefined}
+            {@const lazyParsed = isLazyMode ? parsedLazyHunks[file.path] : undefined}
+            {@const effectiveBinary = file.binary || Boolean(lazyParsed?.binary)}
+            {@const effectiveHunks = isLazyMode ? (lazyParsed?.hunks ?? []) : file.hunks}
+            {#if effectiveBinary}
               <div class="px-3 py-2 text-micro font-mono text-textMuted">
                 Binary file differs.
               </div>
-            {:else if file.hunks.length === 0}
+            {:else if isLazyMode && lazyState?.loading}
+              <div class="px-3 py-2 text-micro font-mono text-textMuted" data-testid="unified-file-loading">
+                Loading patch…
+              </div>
+            {:else if isLazyMode && lazyState?.error}
+              <div class="px-3 py-2 flex items-center justify-between gap-2 text-micro text-danger" data-testid="unified-file-error">
+                <span class="min-w-0 flex-1">{lazyState.error}</span>
+                {#if onRequestFilePatch}
+                  <button
+                    type="button"
+                    class="gp-btn shrink-0"
+                    data-size="sm"
+                    onclick={() =>
+                      onRequestFilePatch({
+                        path: file.path,
+                        oldPath: file.oldPath,
+                        status: file.status,
+                        additions: file.additions,
+                        deletions: file.deletions,
+                        binary: file.binary,
+                      })}
+                  >
+                    Try again
+                  </button>
+                {/if}
+              </div>
+            {:else if isLazyMode && lazyState?.patch === undefined}
+              <div class="px-3 py-2 text-micro font-mono text-textMuted" data-testid="unified-file-loading">
+                Loading patch…
+              </div>
+            {:else if effectiveHunks.length === 0}
               <div class="px-3 py-2 text-micro font-mono text-textMuted">
                 No line hunks (mode/rename change only).
               </div>
             {:else}
+              {#if isLazyMode && lazyState?.truncated}
+                <div class="mx-2.5 mt-1.5 rounded border border-warn/35 bg-warn/10 px-2.5 py-1 text-micro text-text" data-testid="unified-file-truncated">
+                  {#if lazyState.totalBytes && lazyState.totalBytes > 0}
+                    File patch truncated at the per-file preview cap (read {formatByteCount(lazyState.totalBytes)}).
+                  {:else}
+                    File patch exceeded the per-file preview cap and was truncated.
+                  {/if}
+                </div>
+              {/if}
               {@const requestedLimit = lineLimits[key] ?? MAX_LINES_PER_FILE}
               {@const limit = Math.min(requestedLimit, MAX_RENDERED_LINES_PER_FILE)}
-              {@const totalLines = file.hunks.reduce((acc, h) => acc + h.lines.length, 0)}
+              {@const totalLines = effectiveHunks.reduce((acc, h) => acc + h.lines.length, 0)}
               {@const shownLines = Math.min(limit, totalLines)}
               {@const remaining = Math.max(0, totalLines - shownLines)}
               {@const canExpandMore = limit < MAX_RENDERED_LINES_PER_FILE}
               {@const nextStep = Math.min(LINE_CHUNK_SIZE, Math.max(0, MAX_RENDERED_LINES_PER_FILE - shownLines), remaining)}
               <div class="overflow-x-auto font-mono text-micro leading-[18px] pb-1">
-                {#each file.hunks as hunk, hunkIdx (hunkIdx)}
-                  {@const priorLines = file.hunks.slice(0, hunkIdx).reduce((acc, h) => acc + h.lines.length, 0)}
+                {#each effectiveHunks as hunk, hunkIdx (hunkIdx)}
+                  {@const priorLines = effectiveHunks.slice(0, hunkIdx).reduce((acc, h) => acc + h.lines.length, 0)}
                   {#if priorLines < limit}
                     <div class="bg-accent/5 text-textMuted px-2.5 py-0.5 select-none">
                       {hunk.header}

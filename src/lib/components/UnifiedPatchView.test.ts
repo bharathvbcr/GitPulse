@@ -24,4 +24,38 @@ describe("UnifiedPatchView", () => {
     expect(body).toContain("Show 400 more");
     expect(body).not.toContain("const line401");
   });
+
+  it("renders full manifest entries with lazy per-file patches, loading, error, and truncation states", () => {
+    const { body } = render(UnifiedPatchView, {
+      props: {
+        manifestFiles: [
+          { path: "src/loaded.ts", oldPath: null, status: "modified", additions: 2, deletions: 1, binary: false },
+          { path: "src/loading.ts", oldPath: null, status: "added", additions: 10, deletions: 0, binary: false },
+          { path: "src/failed.ts", oldPath: null, status: "modified", additions: 1, deletions: 1, binary: false },
+          { path: "assets/logo.png", oldPath: null, status: "binary", additions: 0, deletions: 0, binary: true },
+        ],
+        filePatches: {
+          "src/loaded.ts": {
+            loading: false,
+            patch:
+              "diff --git a/src/loaded.ts b/src/loaded.ts\n--- a/src/loaded.ts\n+++ b/src/loaded.ts\n@@ -1,1 +1,2 @@\n-old\n+new line\n+extra line\n",
+            truncated: true,
+            totalBytes: 600_000,
+          },
+          "src/loading.ts": { loading: true },
+          "src/failed.ts": { loading: false, error: "Could not read file patch" },
+        },
+        onRequestFilePatch: () => {},
+      },
+    });
+
+    expect(body).toContain("4 files");
+    expect(body).toContain("src/loaded.ts");
+    expect(body).toContain("new line");
+    expect(body).toContain('data-testid="unified-file-truncated"');
+    expect(body).toContain('data-testid="unified-file-loading"');
+    expect(body).toContain('data-testid="unified-file-error"');
+    expect(body).toContain("Could not read file patch");
+    expect(body).toContain("Binary file differs.");
+  });
 });

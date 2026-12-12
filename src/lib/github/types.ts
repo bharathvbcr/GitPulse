@@ -235,6 +235,60 @@ export interface PullRequestDiff {
   total_bytes: number;
 }
 
+/** Mirrors `PrDiffFallbackReason` in src-tauri/src/github/pr_diff.rs. */
+export type PrDiffFallbackReason =
+  | "shallow_clone"
+  | "fetch_failed"
+  | "missing_base"
+  | "missing_merge_base"
+  | "no_github_remote";
+
+/** Mirrors `PrDiffFileStatus` in src-tauri/src/github/pr_diff.rs. */
+export type PrDiffFileStatus =
+  | "added"
+  | "modified"
+  | "deleted"
+  | "renamed"
+  | "copied"
+  | "type_changed"
+  | "binary";
+
+/** Mirrors `PullRequestDiffFileEntry` in src-tauri/src/github/pr_diff.rs. */
+export interface PullRequestDiffFileEntry {
+  path: string;
+  old_path?: string;
+  status: PrDiffFileStatus;
+  additions: number;
+  deletions: number;
+  binary: boolean;
+}
+
+/** Mirrors `PullRequestDiffManifest` in src-tauri/src/github/pr_diff.rs. */
+export interface PullRequestDiffManifest {
+  number: number;
+  base_oid: string;
+  head_oid: string;
+  files: PullRequestDiffFileEntry[];
+  total_additions: number;
+  total_deletions: number;
+  fallback_required: boolean;
+  fallback_reason?: PrDiffFallbackReason;
+  fallback_message?: string;
+}
+
+/** Mirrors `PullRequestFileDiff` in src-tauri/src/github/pr_diff.rs. */
+export interface PullRequestFileDiff {
+  number: number;
+  path: string;
+  patch: string;
+  truncated: boolean;
+  total_bytes: number;
+  binary: boolean;
+  fallback_required: boolean;
+  fallback_reason?: PrDiffFallbackReason;
+  fallback_message?: string;
+}
+
 export type PrReviewVerdict = "approve" | "request_changes" | "comment";
 export type PrMergeMethod = "merge" | "squash" | "rebase";
 

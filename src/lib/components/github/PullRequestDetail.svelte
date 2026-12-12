@@ -22,9 +22,21 @@
     openPullRequestWorktree,
     withVerdict,
   } from "../../github/prActions";
-  import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
+  import type {
+    PrDiffFileStatus,
+    PrMergeMethod,
+    PrReviewVerdict,
+    PullRequestDetail,
+    PullRequestDiff,
+    PullRequestDiffManifest,
+    PullRequestFileDiff,
+  } from "../../github/types";
   import { shortHash } from "../../format";
-  import UnifiedPatchView from "../UnifiedPatchView.svelte";
+  import UnifiedPatchView, {
+    type LazyFilePatchState,
+    type UnifiedManifestFile,
+  } from "../UnifiedPatchView.svelte";
+  import type { UnifiedFileStatus } from "../../diff/unifiedPatch";
   import {
     dispatchReviewCommentsToAgent,
     reviewCommentsStore,
@@ -173,11 +185,48 @@
   }
   let activeTab = $state<"overview" | "files">("overview");
   let diff = $state<PullRequestDiff | null>(null);
+  let diffManifest = $state<PullRequestDiffManifest | null>(null);
+  let filePatches = $state<Record<string, LazyFilePatchState>>({});
+  let fallbackNotice = $state<string | null>(null);
   let diffLoading = $state(false);
   let diffError = $state<string | null>(null);
   let diffGuard: AsyncGuard | null = null;
   let loadedDiffKey = "";
+  let hasLocalRefToCleanup = false;
   let sendingComments = $state(false);
+
+  const MAX_CONCURRENT_FILE_DIFFS = 4;
+  let activeFileDiffRequests = 0;
+  let pendingFileDiffQueue: UnifiedManifestFile[] = [];
+
+  function toUnifiedStatus(status: PrDiffFileStatus, binary: boolean): UnifiedFileStatus {
+    if (binary) return "binary";
+    switch (status) {
+      case "added":
+        return "added";
+      case "deleted":
+        return "deleted";
+      case "renamed":
+        return "renamed";
+      case "binary":
+        return "binary";
+      default:
+        return "modified";
+    }
+  }
+
+  const manifestFiles = $derived<UnifiedManifestFile[] | undefined>(
+    diffManifest && !diffManifest.fallback_required
+      ? diffManifest.files.map((entry) => ({
+          path: entry.path,
+          oldPath: entry.old_path ?? null,
+          status: toUnifiedStatus(entry.status, entry.binary),
+          additions: entry.additions,
+          deletions: entry.deletions,
+          binary: entry.binary,
+        }))
+      : undefined,
+  );
 
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
@@ -214,25 +263,148 @@
     }
   }
 
+  function cleanupLocalPrDiffRef(targetRepo: string, targetNumber: number) {
+    if (!hasLocalRefToCleanup) return;
+    hasLocalRefToCleanup = false;
+    void invoke<void>("cmd_github_pr_diff_cleanup", {
+      repoPath: targetRepo,
+      number: targetNumber,
+    }).catch(() => {});
+  }
+
+  async function loadMonolithicFallbackDiff(guard: AsyncGuard, notice: string | null) {
+    fallbackNotice = notice;
+    diffManifest = null;
+    filePatches = {};
+    pendingFileDiffQueue = [];
+    const next = await invoke<PullRequestDiff>("cmd_github_pr_diff", { repoPath, number });
+    if (guard.isLive()) {
+      diff = next;
+      loadedDiffKey = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+    }
+  }
+
   async function loadDiff(force = false) {
     const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
-    if (!force && loadedDiffKey === key && diff !== null) return;
+    if (!force && loadedDiffKey === key && (diffManifest !== null || diff !== null)) return;
     diffGuard?.cancel();
     const guard = createAsyncGuard();
     diffGuard = guard;
     diffLoading = true;
     diffError = null;
+    fallbackNotice = null;
+    pendingFileDiffQueue = [];
+    if (force) {
+      filePatches = {};
+    }
     try {
-      const next = await invoke<PullRequestDiff>("cmd_github_pr_diff", { repoPath, number });
-      if (guard.isLive()) {
-        diff = next;
+      const manifest = await invoke<PullRequestDiffManifest>("cmd_github_pr_diff_manifest", {
+        repoPath,
+        number,
+        baseRef: detail?.base_ref ?? null,
+      });
+      if (!guard.isLive()) return;
+      if (manifest.fallback_required) {
+        await loadMonolithicFallbackDiff(
+          guard,
+          manifest.fallback_message ?? "Local Git ref diff is unavailable; fell back to GitHub CLI diff.",
+        );
+      } else {
+        hasLocalRefToCleanup = true;
+        diffManifest = manifest;
+        diff = null;
+        filePatches = {};
         loadedDiffKey = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
       }
     } catch (error) {
-      if (guard.isLive()) diffError = failure("load", `#${number} files`, error);
+      if (!guard.isLive()) return;
+      try {
+        await loadMonolithicFallbackDiff(
+          guard,
+          "Local Git ref diff failed; fell back to GitHub CLI diff.",
+        );
+      } catch (fallbackError) {
+        if (guard.isLive()) diffError = failure("load", `#${number} files`, fallbackError ?? error);
+      }
     } finally {
       if (guard.isLive()) diffLoading = false;
     }
+  }
+
+  function pumpFileDiffQueue(guard: AsyncGuard) {
+    while (activeFileDiffRequests < MAX_CONCURRENT_FILE_DIFFS && pendingFileDiffQueue.length > 0) {
+      if (!guard.isLive()) {
+        pendingFileDiffQueue = [];
+        return;
+      }
+      const nextFile = pendingFileDiffQueue.shift();
+      if (!nextFile) break;
+      activeFileDiffRequests += 1;
+      void fetchSingleFilePatch(guard, nextFile).finally(() => {
+        activeFileDiffRequests = Math.max(0, activeFileDiffRequests - 1);
+        pumpFileDiffQueue(guard);
+      });
+    }
+  }
+
+  async function fetchSingleFilePatch(guard: AsyncGuard, file: UnifiedManifestFile) {
+    try {
+      const result = await invoke<PullRequestFileDiff>("cmd_github_pr_diff_file", {
+        repoPath,
+        number,
+        path: file.path,
+        oldPath: file.oldPath,
+        baseRef: detail?.base_ref ?? null,
+      });
+      if (!guard.isLive()) return;
+      if (result.fallback_required) {
+        diffLoading = true;
+        try {
+          await loadMonolithicFallbackDiff(
+            guard,
+            result.fallback_message ?? "Local Git ref diff is unavailable; fell back to GitHub CLI diff.",
+          );
+        } catch (fallbackError) {
+          if (guard.isLive()) diffError = failure("load", `#${number} files`, fallbackError);
+        } finally {
+          if (guard.isLive()) diffLoading = false;
+        }
+        return;
+      }
+      filePatches = {
+        ...filePatches,
+        [file.path]: {
+          loading: false,
+          error: null,
+          patch: result.patch,
+          truncated: result.truncated,
+          totalBytes: result.total_bytes,
+          binary: result.binary,
+        },
+      };
+    } catch (error) {
+      if (!guard.isLive()) return;
+      filePatches = {
+        ...filePatches,
+        [file.path]: {
+          loading: false,
+          error: failure("load", file.path, error),
+        },
+      };
+    }
+  }
+
+  function requestFilePatch(file: UnifiedManifestFile) {
+    const guard = diffGuard;
+    if (!guard || !guard.isLive() || file.binary) return;
+    const existing = filePatches[file.path];
+    if (existing?.loading || existing?.patch !== undefined) return;
+    filePatches = {
+      ...filePatches,
+      [file.path]: { loading: true, error: null },
+    };
+    pendingFileDiffQueue.push(file);
+    pumpFileDiffQueue(guard);
   }
 
   function selectTab(tab: "overview" | "files") {
@@ -241,15 +413,22 @@
   }
 
   $effect(() => {
-    void `${repoPath}:${number}`;
+    const currentRepo = repoPath;
+    const currentNumber = number;
     diffGuard?.cancel();
     activeTab = "overview";
     diff = null;
+    diffManifest = null;
+    filePatches = {};
+    fallbackNotice = null;
     diffLoading = false;
     diffError = null;
     loadedDiffKey = "";
+    pendingFileDiffQueue = [];
     return () => {
       diffGuard?.cancel();
+      pendingFileDiffQueue = [];
+      cleanupLocalPrDiffRef(currentRepo, currentNumber);
     };
   });
 
@@ -318,14 +497,19 @@
       </button>
     </div>
     {#if activeTab === "files"}
-      {#if diffLoading && !diff}
+      {#if diffLoading && !diff && !diffManifest}
         <Skeleton variant="text" count={4} />
       {:else if diffError}
         <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert">
           <span>{diffError}</span>
           <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadDiff(true)}>Try again</button>
         </div>
-      {:else if diff}
+      {:else if diffManifest || diff}
+        {#if fallbackNotice}
+          <div class="gp-notice text-micro" data-tone="warn" role="status" data-testid="pr-diff-fallback-notice">
+            <span>{fallbackNotice}</span>
+          </div>
+        {/if}
         {#if prComments.length > 0}
           <div class="flex flex-wrap items-center gap-2 rounded-lg border border-accent/35 bg-accent/10 px-2.5 py-1.5 text-micro" data-testid="pr-review-comments-bar">
             <span class="gp-chip" data-tone="accent" data-testid="pr-review-comments-count">
@@ -363,15 +547,27 @@
             </button>
           </div>
         {/if}
-        <UnifiedPatchView
-          patch={diff.patch}
-          truncated={diff.truncated}
-          totalBytes={diff.total_bytes}
-          emptyMessage="No textual file changes in this pull request."
-          comments={prComments}
-          onAddComment={addPrComment}
-          onRemoveComment={removePrComment}
-        />
+        {#if manifestFiles}
+          <UnifiedPatchView
+            {manifestFiles}
+            {filePatches}
+            onRequestFilePatch={requestFilePatch}
+            emptyMessage="No textual file changes in this pull request."
+            comments={prComments}
+            onAddComment={addPrComment}
+            onRemoveComment={removePrComment}
+          />
+        {:else if diff}
+          <UnifiedPatchView
+            patch={diff.patch}
+            truncated={diff.truncated}
+            totalBytes={diff.total_bytes}
+            emptyMessage="No textual file changes in this pull request."
+            comments={prComments}
+            onAddComment={addPrComment}
+            onRemoveComment={removePrComment}
+          />
+        {/if}
       {/if}
     {:else}
       {#if detail.body.trim()}

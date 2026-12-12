@@ -65,6 +65,8 @@ pub(crate) fn steps(terminals: &TerminalSessions, deadline: Duration, sweep: imp
     // The sidecar is asked to finish (it closes its runs) before the sweep
     // would kill it outright; the call gives up on its own after ~1.2 s.
     crate::harness::sidecar::shutdown();
+    // Sweep temporary `refs/waylode/pr-diff/*` refs created during PR inspection.
+    crate::github::pr_diff::cleanup_all_tracked_pr_diff_refs();
     sweep();
 }
 

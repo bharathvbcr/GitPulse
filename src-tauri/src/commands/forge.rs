@@ -198,6 +198,49 @@ pub async fn cmd_github_pr_diff(
     off_thread(move || crate::github::fetch_pull_request_diff(&repo_path, number)).await
 }
 
+/// Fetches `refs/pull/{number}/head` into `refs/waylode/pr-diff/{number}` and
+/// returns the complete changed-file manifest computed from local Git.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_diff_manifest(
+    repo_path: String,
+    number: u64,
+    base_ref: Option<String>,
+) -> Result<crate::github::pr_diff::PullRequestDiffManifest, IpcError> {
+    off_thread(move || {
+        crate::github::pr_diff::fetch_pr_diff_manifest(&repo_path, number, base_ref.as_deref())
+    })
+    .await
+}
+
+/// Streams a single file's unified patch for a pull request from local fetched
+/// Git refs, bounded on a UTF-8 line boundary.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_diff_file(
+    repo_path: String,
+    number: u64,
+    path: String,
+    old_path: Option<String>,
+    base_ref: Option<String>,
+) -> Result<crate::github::pr_diff::PullRequestFileDiff, IpcError> {
+    off_thread(move || {
+        crate::github::pr_diff::fetch_pr_diff_file(
+            &repo_path,
+            number,
+            &path,
+            old_path.as_deref(),
+            base_ref.as_deref(),
+        )
+    })
+    .await
+}
+
+/// Cleans up temporary `refs/waylode/pr-diff/{number}` refs when a pull request
+/// view closes.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_diff_cleanup(repo_path: String, number: u64) -> Result<(), IpcError> {
+    off_thread(move || crate::github::pr_diff::cleanup_pr_diff_refs(&repo_path, number)).await
+}
+
 /// Creates, reviews or merges a pull request through gh. Each is published
 /// on GitHub, so the frontend confirms first. The argv is built once, judged,
 /// and that same argv is what runs.
