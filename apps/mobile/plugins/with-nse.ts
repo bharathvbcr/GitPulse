@@ -17,7 +17,7 @@ export interface NotificationActionSpec {
   readonly identifier: typeof ACTION_DENY_ID | typeof ACTION_DENY_AND_INTERRUPT_ID;
   readonly buttonTitle: "Deny" | "Deny & Stop";
   readonly options: {
-    readonly opensAppToForeground: false;
+    readonly opensAppToForeground: true;
     readonly isDestructive: true;
     readonly isAuthenticationRequired: true;
   };
@@ -34,7 +34,7 @@ export const APPROVAL_NOTIFICATION_ACTIONS: readonly NotificationActionSpec[] = 
     identifier: ACTION_DENY_ID,
     buttonTitle: "Deny",
     options: Object.freeze({
-      opensAppToForeground: false,
+      opensAppToForeground: true,
       isDestructive: true,
       isAuthenticationRequired: true,
     }),
@@ -43,7 +43,7 @@ export const APPROVAL_NOTIFICATION_ACTIONS: readonly NotificationActionSpec[] = 
     identifier: ACTION_DENY_AND_INTERRUPT_ID,
     buttonTitle: "Deny & Stop",
     options: Object.freeze({
-      opensAppToForeground: false,
+      opensAppToForeground: true,
       isDestructive: true,
       isAuthenticationRequired: true,
     }),
@@ -105,6 +105,7 @@ export function describePushExtensionsPlan(
   options: WithNsePluginOptions = {},
 ): ConfigPluginManifestResult {
   assertNoLockScreenApproveActions(NOTIFICATION_CATEGORIES);
+  const androidPackage = options.androidPackage ?? "com.gitpulse.mobile";
   return {
     iosExtensionName: "WaylodeNotificationService",
     iosBundleIdentifier:
@@ -112,8 +113,8 @@ export function describePushExtensionsPlan(
     iosAppGroup: options.appGroup ?? "group.com.gitpulse.mobile",
     iosUsesHermes: false,
     iosMemoryBudgetMb: 24,
-    androidMessagingServiceClass: "com.gitpulse.mobile.push.WaylodeMessagingService",
-    androidActionReceiverClass: "com.gitpulse.mobile.push.WaylodeNotificationActionReceiver",
+    androidMessagingServiceClass: `${androidPackage}.push.WaylodeMessagingService`,
+    androidActionReceiverClass: `${androidPackage}.push.WaylodeNotificationActionReceiver`,
     androidBudgetSeconds: 10,
     androidAlwaysPostsVisibleNotification: true,
     notificationCategories: NOTIFICATION_CATEGORIES,
@@ -166,40 +167,17 @@ export function withWaylodePushExtensions<T extends ExpoConfig>(
     };
 
     if (configPlugins.withDangerousMod) {
-      // Copy Swift NSE sources + entitlements + Info.plist into ios/WaylodeNotificationService/
-      nextConfig = configPlugins.withDangerousMod(nextConfig, [
-        "ios",
-        async (modConfig) => {
-          const templateDir = path.resolve(__dirname, "templates/ios");
-          const targetDir = path.join(
-            modConfig.modRequest.platformProjectRoot,
-            plan.iosExtensionName,
-          );
-          fs.mkdirSync(targetDir, { recursive: true });
-          for (const filename of [
-            "NotificationService.swift",
-            "Info.plist",
-            "WaylodeNotificationService.entitlements",
-          ]) {
-            const src = path.join(templateDir, filename);
-            if (fs.existsSync(src)) {
-              const content = fs
-                .readFileSync(src, "utf8")
-                .replaceAll("__APP_GROUP__", plan.iosAppGroup)
-                .replaceAll("__NSE_BUNDLE_ID__", plan.iosBundleIdentifier);
-              fs.writeFileSync(path.join(targetDir, filename), content, "utf8");
-            }
-          }
-          return modConfig;
-        },
-      ]);
+      // Metadata-free wake pushes do not wire an iOS Notification Service Extension
+      // Xcode target; skip copying orphan Swift NSE files into ios/.
 
       // Copy Kotlin FirebaseMessagingService + BroadcastReceiver into android/app/src/main/java/...
+      // rewriting the template package declaration to `${androidPackage}.push`.
       nextConfig = configPlugins.withDangerousMod(nextConfig, [
         "android",
         async (modConfig) => {
           const templateDir = path.resolve(__dirname, "templates/android");
-          const pkgPath = (options.androidPackage ?? "com.gitpulse.mobile").replaceAll(".", "/");
+          const androidPackage = options.androidPackage ?? "com.gitpulse.mobile";
+          const pkgPath = androidPackage.replaceAll(".", "/");
           const targetDir = path.join(
             modConfig.modRequest.platformProjectRoot,
             "app/src/main/java",
@@ -213,7 +191,10 @@ export function withWaylodePushExtensions<T extends ExpoConfig>(
           ]) {
             const src = path.join(templateDir, filename);
             if (fs.existsSync(src)) {
-              fs.copyFileSync(src, path.join(targetDir, filename));
+              const content = fs
+                .readFileSync(src, "utf8")
+                .replace(/^package com\.gitpulse\.mobile\.push\b/m, `package ${androidPackage}.push`);
+              fs.writeFileSync(path.join(targetDir, filename), content, "utf8");
             }
           }
           return modConfig;
