@@ -3318,7 +3318,6 @@ fn revoke_at(root: &Path, repo_path: &str) -> Result<(), CommandError> {
         .retain(|key, grant| {
             Some(key.as_path()) != repository.as_deref() && grant.approved.path != repo
         });
-    crate::engine::gix_pool::evict_repository(&repo, repository.as_deref());
     if let Some(repo_common) = repository.as_deref() {
         invalidate_admission_cache_for_repo(repo_common);
     } else {

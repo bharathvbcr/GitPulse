@@ -15,8 +15,6 @@ pub mod folder_browse;
 pub mod git_cli;
 pub mod git_reader;
 pub mod git_writer;
-pub mod gix_pool;
-pub mod gix_refs;
 pub mod gix_status;
 pub mod handoff;
 pub mod investigation;

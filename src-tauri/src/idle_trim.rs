@@ -78,7 +78,6 @@ pub fn run_idle_trim_for_epoch<R: tauri::Runtime>(
     let watchers_retired =
         crate::watcher::lifecycle::retire_hibernated_watchers(max_watcher_epoch).retired;
     let ref_cache_evicted = crate::engine::ref_cache::trim_idle();
-    let _gix_pool_evicted = crate::engine::gix_pool::trim_idle();
     let docs_vault_evicted = crate::docs::trim_idle_cache();
     let coverage_cache_evicted = crate::analyzer::coverage::trim_idle();
     let syntax_set_dropped = crate::syntax::trim_idle();

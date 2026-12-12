@@ -312,57 +312,41 @@ pub fn probe_hidden_history(repo_path: &str) -> Result<HiddenHistory, CommandErr
     }
 
     // Request one name past the cap so hitting the scan ceiling is
-    // detectable. Named refs are excluded on both paths so the cap counts
-    // only refs that could actually hide history.
-    let (mut lines, refs_scan_capped): (Vec<String>, bool) =
-        match crate::engine::gix_refs::for_each_ref_names_capped(&repo, "refs/", usize::MAX)? {
-            crate::engine::gix_refs::GixRead::Ok(names) => {
-                let lines: Vec<String> = names
-                    .into_iter()
-                    .filter(|name| !name.trim().is_empty() && !ref_scope::is_named_ref(name))
-                    .take(HIDDEN_REF_SCAN_CAP + 1)
-                    .collect();
-                let capped = lines.len() > HIDDEN_REF_SCAN_CAP;
-                (lines, capped)
-            }
-            crate::engine::gix_refs::GixRead::Fallback(_) => {
-                let count_arg = format!("--count={}", HIDDEN_REF_SCAN_CAP + 1);
-                let exclude_args: Vec<String> = ref_scope::NAMED_REF_PATTERNS
-                    .iter()
-                    .map(|pattern| format!("--exclude={pattern}"))
-                    .collect();
-                let mut scan_args: Vec<&str> =
-                    vec!["for-each-ref", "--format=%(refname)", count_arg.as_str()];
-                for exclude in &exclude_args {
-                    scan_args.push(exclude.as_str());
-                }
-                scan_args.push("refs/");
+    // detectable. Named refs are excluded so the cap counts only refs that
+    // could actually hide history.
+    let count_arg = format!("--count={}", HIDDEN_REF_SCAN_CAP + 1);
+    let exclude_args: Vec<String> = ref_scope::NAMED_REF_PATTERNS
+        .iter()
+        .map(|pattern| format!("--exclude={pattern}"))
+        .collect();
+    let mut scan_args: Vec<&str> = vec!["for-each-ref", "--format=%(refname)", count_arg.as_str()];
+    for exclude in &exclude_args {
+        scan_args.push(exclude.as_str());
+    }
+    scan_args.push("refs/");
 
-                let listed = match crate::engine::ref_cache::git_text(&repo, all_refs, &scan_args) {
-                    Ok(out) => out,
-                    Err(err) if is_unsupported_exclude_error(err.message()) => {
-                        crate::engine::ref_cache::git_text(
-                            &repo,
-                            all_refs,
-                            &[
-                                "for-each-ref",
-                                "--format=%(refname)",
-                                count_arg.as_str(),
-                                "refs/",
-                            ],
-                        )?
-                    }
-                    Err(err) => return Err(err),
-                };
-                let lines: Vec<String> = listed
-                    .lines()
-                    .filter(|line| !line.trim().is_empty())
-                    .map(str::to_string)
-                    .collect();
-                let capped = lines.len() > HIDDEN_REF_SCAN_CAP;
-                (lines, capped)
-            }
-        };
+    let listed = match crate::engine::ref_cache::git_text(&repo, all_refs, &scan_args) {
+        Ok(out) => out,
+        Err(err) if is_unsupported_exclude_error(err.message()) => {
+            crate::engine::ref_cache::git_text(
+                &repo,
+                all_refs,
+                &[
+                    "for-each-ref",
+                    "--format=%(refname)",
+                    count_arg.as_str(),
+                    "refs/",
+                ],
+            )?
+        }
+        Err(err) => return Err(err),
+    };
+    let mut lines: Vec<String> = listed
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(str::to_string)
+        .collect();
+    let refs_scan_capped = lines.len() > HIDDEN_REF_SCAN_CAP;
     if refs_scan_capped {
         lines.truncate(HIDDEN_REF_SCAN_CAP);
     }
@@ -387,28 +371,17 @@ pub fn list_ref_decorations(repo_path: &str, scope: RefScope) -> Result<RefListi
     // \x01-separated rather than parsed out of whitespace. Sorting by
     // `-creatordate` with `--count=MAX_PARSED_REFS + 1` keeps memory bounded on
     // pathological CI mirrors while retaining the newest refs across all
-    // namespaces. The in-process gix read is name-ordered, so its records are
-    // re-sorted newest-first below before the same parse cap applies.
+    // namespaces.
     let patterns = ref_scope::decoration_patterns(scope);
-    let (raw, needs_recency_sort) = match crate::engine::gix_refs::for_each_ref_decorations(
-        &repo, patterns,
-    )? {
-        crate::engine::gix_refs::GixRead::Ok(text) => (text, true),
-        crate::engine::gix_refs::GixRead::Fallback(_) => {
-            let count_arg = format!("--count={}", MAX_PARSED_REFS + 1);
-            let mut for_each_ref: Vec<&str> = vec![
-                    "for-each-ref",
-                    "--sort=-creatordate",
-                    count_arg.as_str(),
-                    "--format=%(objectname)%00%(refname)%00%(objecttype)%00%(*objectname)%00%(creatordate:unix)%01",
-                ];
-            for_each_ref.extend_from_slice(patterns);
-            (
-                crate::engine::ref_cache::git_text(&repo, patterns, &for_each_ref)?,
-                false,
-            )
-        }
-    };
+    let count_arg = format!("--count={}", MAX_PARSED_REFS + 1);
+    let mut for_each_ref: Vec<&str> = vec![
+        "for-each-ref",
+        "--sort=-creatordate",
+        count_arg.as_str(),
+        "--format=%(objectname)%00%(refname)%00%(objecttype)%00%(*objectname)%00%(creatordate:unix)%01",
+    ];
+    for_each_ref.extend_from_slice(patterns);
+    let raw = crate::engine::ref_cache::git_text(&repo, patterns, &for_each_ref)?;
     let remote_names = crate::engine::git_reader::configured_remote_names(&repo);
 
     // A detached HEAD makes this exit 1, which is an answer: no current
@@ -426,25 +399,11 @@ pub fn list_ref_decorations(repo_path: &str, scope: RefScope) -> Result<RefListi
     let mut entries: Vec<(RefDecoration, i64)> = Vec::new();
     let mut raw_records = 0usize;
     let mut parse_capped = false;
-    let mut records: Vec<&str> = raw
+    let records: Vec<&str> = raw
         .split('\x01')
         .map(|record| record.trim_matches(['\n', '\r']))
         .filter(|record| !record.trim().is_empty())
         .collect();
-    if needs_recency_sort {
-        // Match `--sort=-creatordate`: newest first, refname ascending (the
-        // gix read's order) as the stable tie-break, so the parse cap below
-        // keeps the same refs on either path.
-        records.sort_by_key(|record| {
-            std::cmp::Reverse(
-                record
-                    .split('\x00')
-                    .nth(4)
-                    .and_then(|s| s.trim().parse::<i64>().ok())
-                    .unwrap_or(0),
-            )
-        });
-    }
     for record in records {
         raw_records += 1;
         if raw_records > MAX_PARSED_REFS {
@@ -513,12 +472,9 @@ pub fn list_ref_decorations(repo_path: &str, scope: RefScope) -> Result<RefListi
     let need_head_lookup =
         current_branch.is_empty() || (parse_capped && !entries.iter().any(|(d, _)| d.is_head));
     if need_head_lookup {
-        let head_lookup = match crate::engine::gix_refs::rev_parse_head(&repo) {
-            Ok(crate::engine::gix_refs::GixRead::Ok(head)) => Ok(head),
-            _ => with_spawn_source("graph.refs.detached_head", || {
-                git_text(&repo, &["rev-parse", "HEAD"])
-            }),
-        };
+        let head_lookup = with_spawn_source("graph.refs.detached_head", || {
+            git_text(&repo, &["rev-parse", "HEAD"])
+        });
         if let Ok(head) = head_lookup {
             let head = head.trim().to_string();
             if !head.is_empty() {
