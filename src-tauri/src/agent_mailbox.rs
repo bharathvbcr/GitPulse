@@ -48,6 +48,7 @@ use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -2357,10 +2358,26 @@ impl Mailbox {
                 match active_watcher.rx.recv_timeout(wait_for) {
                     Ok(()) => {
                         while active_watcher.rx.try_recv().is_ok() {}
+                        if active_watcher.failed.load(Ordering::Acquire) {
+                            log::debug!(
+                                target: "mailbox",
+                                "mailbox watcher reported an error for session {key}; falling back to {}s polling",
+                                FALLBACK_POLL.as_secs()
+                            );
+                            watcher = None;
+                        }
                         should_scan = true;
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        if last_scan.elapsed() >= WATCH_SAFETY_RESCAN {
+                        if active_watcher.failed.load(Ordering::Acquire) {
+                            log::debug!(
+                                target: "mailbox",
+                                "mailbox watcher reported an error for session {key}; falling back to {}s polling",
+                                FALLBACK_POLL.as_secs()
+                            );
+                            watcher = None;
+                            should_scan = true;
+                        } else if last_scan.elapsed() >= WATCH_SAFETY_RESCAN {
                             should_scan = true;
                         }
                     }
@@ -2385,12 +2402,32 @@ impl Mailbox {
 struct MailboxWatcher {
     _watcher: RecommendedWatcher,
     rx: std::sync::mpsc::Receiver<()>,
+    failed: Arc<AtomicBool>,
 }
 
 #[cfg(test)]
 std::thread_local! {
     static FORCE_WATCHER_INIT_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static REGULAR_FILES_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn handle_watcher_result(
+    res: Result<Event, notify::Error>,
+    session_key: &str,
+    failed: &AtomicBool,
+    tx: &std::sync::mpsc::SyncSender<()>,
+) {
+    match res {
+        Ok(event) => {
+            if should_wake_for_event(&event, session_key) {
+                let _ = tx.try_send(());
+            }
+        }
+        Err(_) => {
+            failed.store(true, Ordering::Release);
+            let _ = tx.try_send(());
+        }
+    }
 }
 
 fn start_mailbox_watcher(
@@ -2405,23 +2442,18 @@ fn start_mailbox_watcher(
         ));
     }
     let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let failed = Arc::new(AtomicBool::new(false));
+    let failed_cb = Arc::clone(&failed);
     let owned_session_key = session_key.to_owned();
-    let mut watcher =
-        notify::recommended_watcher(move |res: Result<Event, notify::Error>| match res {
-            Ok(event) => {
-                if should_wake_for_event(&event, &owned_session_key) {
-                    let _ = tx.try_send(());
-                }
-            }
-            Err(_) => {
-                let _ = tx.try_send(());
-            }
-        })?;
+    let mut watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
+        handle_watcher_result(res, &owned_session_key, &failed_cb, &tx);
+    })?;
     watcher.watch(session_dir, RecursiveMode::NonRecursive)?;
     watcher.watch(epochs_dir, RecursiveMode::NonRecursive)?;
     Ok(MailboxWatcher {
         _watcher: watcher,
         rx,
+        failed,
     })
 }
 

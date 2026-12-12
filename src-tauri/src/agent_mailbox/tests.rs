@@ -2414,3 +2414,35 @@ fn watcher_init_failure_falls_back_to_timed_polling_and_delivers() {
         "expected delivery within fallback interval, got {delivered_in:?}"
     );
 }
+
+#[test]
+fn watcher_runtime_error_sets_failed_flag_even_when_wake_channel_is_full() {
+    use notify::event::CreateKind;
+
+    let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let failed = AtomicBool::new(false);
+    let pending_path = PathBuf::from("/tmp/mailbox")
+        .join(SESSION)
+        .join("p-1700000000000-req1.msg");
+
+    // Queue a normal wake event so the 1-slot channel is full.
+    handle_watcher_result(
+        Ok(Event::new(EventKind::Create(CreateKind::File)).add_path(pending_path)),
+        SESSION,
+        &failed,
+        &tx,
+    );
+    assert!(!failed.load(Ordering::Acquire));
+
+    // A subsequent watcher error must still mark the watcher failed even though
+    // `try_send` hits `Full`, so the wait loop disables the watcher and falls
+    // back to `FALLBACK_POLL`.
+    handle_watcher_result(
+        Err(notify::Error::generic("simulated runtime watch error")),
+        SESSION,
+        &failed,
+        &tx,
+    );
+    assert!(failed.load(Ordering::Acquire));
+    assert!(rx.try_recv().is_ok());
+}
