@@ -92,6 +92,14 @@ export function repositoryTrustRefused(cause: unknown): boolean {
   return ipcErrorKind(cause) === "repository_trust_required";
 }
 
+/**
+ * True when the backend reported that the selected directory exists on disk
+ * but has not been initialized as a Git repository (`not_a_git_repository`).
+ */
+export function notAGitRepository(cause: unknown): boolean {
+  return ipcErrorKind(cause) === "not_a_git_repository";
+}
+
 export function branchStatsKey(
   name: string,
   isRemote: boolean,

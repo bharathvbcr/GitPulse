@@ -40,6 +40,23 @@ pub async fn cmd_clone_repo(
     .await
 }
 
+/// Best-effort default parent directory for `CloneModal` (`<home>/Projects` when
+/// it exists, otherwise `<home>`).
+#[tauri::command(async)]
+pub async fn cmd_default_clone_dir() -> Result<Option<String>, IpcError> {
+    off_thread(|| Ok(GitWriter::default_clone_dir())).await
+}
+
+/// Previews the exact checkout directory `cmd_clone_repo` will create, along
+/// with existence, existing-repo, and trusted-folder coverage checks.
+#[tauri::command(async)]
+pub async fn cmd_preview_clone_destination(
+    url: String,
+    target_dir: String,
+) -> Result<CloneDestinationPreview, IpcError> {
+    off_thread(move || GitWriter::preview_clone_destination(&url, &target_dir)).await
+}
+
 /// Whether a usable git is installed: missing, older than 2.36, or broken,
 /// each with a message the user can act on. Asked once at startup.
 #[tauri::command(async)]

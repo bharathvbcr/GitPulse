@@ -16,9 +16,9 @@ use crate::engine::git_reader::{
     ResetPreview,
 };
 use crate::engine::git_writer::{
-    reworded_message, validate_oid_or_revision, validate_ref_name, AutoFetchOutcome, CloneOptions,
-    CloneProgress, GitIdentity, IdentityScope, IndexAction, MergeMode, RebaseStep,
-    StashSaveOptions,
+    reworded_message, validate_oid_or_revision, validate_ref_name, AutoFetchOutcome,
+    CloneDestinationPreview, CloneOptions, CloneProgress, GitIdentity, IdentityScope, IndexAction,
+    MergeMode, RebaseStep, StashSaveOptions,
 };
 use crate::engine::process::read_cancel::ReadScope;
 use crate::engine::{

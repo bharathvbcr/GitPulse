@@ -14,7 +14,16 @@
   import { trapFocus } from "../ui/focusTrap";
   import { LAYERS } from "../ui/layers";
   import { reportPanelError } from "../diagnostics/report";
-  import { Download, FolderOpen, Check } from "@lucide/svelte";
+  import {
+    executeCloneAndTrust,
+    findCoveringTrustedFolder,
+    loadLastCloneDir,
+    pickDefaultCloneDir,
+    previewClonePath,
+    type CloneDestinationPreview,
+  } from "../repos/cloneDestination";
+  import type { FolderList, FolderListing } from "../repos/trustedFolders";
+  import { Download, FolderOpen, Check, X, AlertTriangle } from "@lucide/svelte";
 
   let {
     isOpen = false,
@@ -26,6 +35,7 @@
 
   let url = $state("");
   let targetDir = $state("");
+  let trustAfterClone = $state(true);
   let isCloning = $state(false);
   let errorMsg = $state<string | null>(null);
   let showOptions = $state(false);
@@ -33,6 +43,9 @@
   let depthText = $state("");
   let recurseSubmodules = $state(false);
   let progress = $state<{ phase: string; percent: number | null } | null>(null);
+  let trustedFolders = $state<FolderListing[]>([]);
+  let preview = $state<CloneDestinationPreview | null>(null);
+  let previewSeq = 0;
 
   const MAX_CLONE_DEPTH = 1_000_000;
   /** Empty is a full clone; anything else must be a whole number in range. */
@@ -43,11 +56,95 @@
     return Number.isInteger(value) && value >= 1 && value <= MAX_CLONE_DEPTH ? value : "invalid";
   });
 
+  /** Instant local fallback while the debounced backend preview settles. */
+  let localResolvedPath = $derived.by(() => previewClonePath(url, targetDir, true));
+  let resolvedPath = $derived.by(() => preview?.resolved_path || localResolvedPath);
+
+  let coveringTrustedFolder = $derived.by((): string | null => {
+    if (preview?.trusted_folder) return preview.trusted_folder;
+    const pathForCheck = resolvedPath || targetDir.trim();
+    if (!pathForCheck) return null;
+    return findCoveringTrustedFolder(pathForCheck, trustedFolders)?.folder ?? null;
+  });
+
+  let destinationWarning = $derived.by((): string | null => {
+    if (!preview) return null;
+    if (preview.target_is_repo) {
+      return "The destination directory is already a Git repository. Choose a parent folder instead.";
+    }
+    if (preview.is_git_repo) {
+      return `A Git repository already exists at ${preview.resolved_path}.`;
+    }
+    if (preview.exists && url.trim()) {
+      return `A directory or file already exists at ${preview.resolved_path}.`;
+    }
+    return null;
+  });
+
+  let destinationBlocked = $derived(
+    Boolean(preview?.target_is_repo || preview?.is_git_repo),
+  );
+
   interface CloneProgressEvent {
     id: string;
     phase: string;
     percent: number | null;
   }
+
+  $effect(() => {
+    if (!isOpen) return;
+    let cancelled = false;
+    errorMsg = null;
+    const lastUsed = loadLastCloneDir();
+    void Promise.all([
+      invoke<FolderList>("cmd_list_trusted_folders").catch(() => null),
+      invoke<string | null>("cmd_default_clone_dir").catch(() => null),
+    ]).then(([folderList, homeDefault]) => {
+      if (cancelled) return;
+      const liveFolders = folderList?.folders ?? [];
+      trustedFolders = liveFolders;
+      if (!targetDir.trim()) {
+        const prefill = pickDefaultCloneDir({
+          lastUsed,
+          trustedFolders: liveFolders,
+          homeDefault,
+        });
+        if (prefill) targetDir = prefill;
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  $effect(() => {
+    if (!isOpen) {
+      preview = null;
+      return;
+    }
+    const currentUrl = url;
+    const currentTarget = targetDir;
+    if (!currentTarget.trim()) {
+      preview = null;
+      return;
+    }
+    const seq = ++previewSeq;
+    const timer = setTimeout(() => {
+      void invoke<CloneDestinationPreview>("cmd_preview_clone_destination", {
+        url: currentUrl,
+        targetDir: currentTarget,
+      })
+        .then((result) => {
+          if (seq === previewSeq) preview = result;
+        })
+        .catch(() => {
+          if (seq === previewSeq) preview = null;
+        });
+    }, 120);
+    return () => {
+      clearTimeout(timer);
+    };
+  });
 
   async function pickTargetDir() {
     try {
@@ -59,7 +156,7 @@
   }
 
   async function handleClone() {
-    if (!url.trim() || !targetDir.trim() || depth === "invalid") return;
+    if (!url.trim() || !targetDir.trim() || depth === "invalid" || destinationBlocked) return;
     isCloning = true;
     errorMsg = null;
     progress = null;
@@ -76,17 +173,20 @@
       unlisten = null;
     }
     try {
-      const clonedPath = await invoke<string>("cmd_clone_repo", {
-        url: url.trim(),
-        targetDir: targetDir.trim(),
-        options: {
-          branch: branch.trim() || null,
-          depth,
-          recurse_submodules: recurseSubmodules,
-        },
+      await executeCloneAndTrust({
+        url,
+        targetDir,
+        branch: branch.trim() || null,
+        depth,
+        recurseSubmodules,
         progressId,
+        trustAfterClone,
+        coveredByTrustedFolder: Boolean(coveringTrustedFolder),
+        onTrustConfirming: () => {
+          progress = { phase: "Confirming repository trust…", percent: null };
+        },
+        openRepo: (clonedPath) => repoStore.openRepo(clonedPath),
       });
-      await repoStore.openRepo(clonedPath);
       onClose?.();
     } catch (err: unknown) {
       errorMsg = reportPanelError("clone", err);
@@ -120,56 +220,128 @@
       use:trapFocus
       in:scale={cardScale()}
       out:scale={cardScaleOut()}
-      class="w-full max-w-md gp-card shadow-float rounded-2xl overflow-hidden flex flex-col font-sans text-xs gp-gpu"
+      class="w-full max-w-lg gp-card shadow-float rounded-2xl overflow-hidden flex flex-col font-sans text-xs gp-gpu"
     >
-      <div class="p-4 gp-section-edge flex items-center justify-between">
+      <div class="px-5 py-4 gp-section-edge flex items-center justify-between">
         <h2 id="clone-modal-title" class="flex items-center gap-2 text-sm font-semibold text-textPrimary">
           <Download size={16} class="text-accent" />
           <span>Clone Git repository</span>
         </h2>
+        <button
+          type="button"
+          aria-label="Close modal"
+          onclick={requestClose}
+          disabled={isCloning}
+          class="w-7 h-7 rounded-lg flex items-center justify-center text-textMuted hover:text-textPrimary hover:bg-surfaceHover transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+        >
+          <X size={16} />
+        </button>
       </div>
 
-      <div class="p-4 space-y-3">
+      <div class="p-5 space-y-4">
         {#if errorMsg}
-          <div class="p-2 bg-danger/10 border border-danger/35 rounded-xl text-danger text-xs">
+          <div class="p-2.5 bg-danger/10 border border-danger/35 rounded-xl text-danger text-xs">
             {errorMsg}
           </div>
         {/if}
 
         <div>
-          <label for="clone-url" class="block text-textMuted text-meta mb-1.5">Repository URL</label>
+          <label for="clone-url" class="block text-textPrimary text-meta font-medium mb-1.5">Repository URL</label>
           <input
             id="clone-url"
             type="text"
             bind:value={url}
+            disabled={isCloning}
             placeholder="https://github.com/owner/name.git or git@github.com:…"
             class="gp-field w-full font-mono"
           />
         </div>
 
         <div>
-          <label for="clone-dest" class="block text-textMuted text-meta mb-1.5">Destination directory</label>
+          <label for="clone-dest" class="block text-textPrimary text-meta font-medium mb-1.5">Destination directory</label>
           <div class="flex items-center gap-2">
             <input
               id="clone-dest"
               type="text"
               bind:value={targetDir}
+              disabled={isCloning}
               placeholder="/path/to/folder"
               class="gp-field flex-1 min-w-0 font-mono"
             />
             <button
+              type="button"
               onclick={pickTargetDir}
+              disabled={isCloning}
               title="Choose directory"
-              class="gp-btn px-2.5! shrink-0"
+              aria-label="Choose destination directory"
+              class="gp-btn px-2.5! shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
             >
               <FolderOpen size={14} />
             </button>
           </div>
+
+          {#if resolvedPath}
+            <div class="mt-2 px-3 py-2 rounded-xl bg-background/70 border border-edgeSoft flex items-center justify-between gap-3">
+              <div class="flex items-center gap-2 min-w-0">
+                <span class="text-micro font-medium text-textMuted shrink-0">Will clone into</span>
+                <span class="font-mono text-meta text-textPrimary truncate" title={resolvedPath}>
+                  {resolvedPath}
+                </span>
+              </div>
+              {#if preview?.target_is_repo}
+                <span class="text-micro font-medium text-danger shrink-0">Already a Git repository</span>
+              {:else if preview?.is_git_repo}
+                <span class="text-micro font-medium text-warn shrink-0">Repository exists</span>
+              {:else if preview?.exists && url.trim()}
+                <span class="text-micro font-medium text-warn shrink-0">Directory exists</span>
+              {:else}
+                <span class="text-micro font-medium text-ok shrink-0">Directory available</span>
+              {/if}
+            </div>
+          {/if}
+
+          {#if destinationWarning}
+            <div class="mt-2 px-3 py-2 rounded-xl bg-warn/10 border border-warn/35 text-warn text-meta flex items-start gap-2">
+              <AlertTriangle size={14} class="shrink-0 mt-0.5" />
+              <span>{destinationWarning}</span>
+            </div>
+          {/if}
         </div>
 
+        <div class="gp-separator"></div>
+
+        <div class="flex items-start gap-2.5">
+          <div class="pt-0.5">
+            <Checkbox
+              ariaLabel="Trust this repository after cloning"
+              checked={coveringTrustedFolder ? true : trustAfterClone}
+              disabled={isCloning || Boolean(coveringTrustedFolder)}
+              onchange={(next) => (trustAfterClone = next)}
+            />
+          </div>
+          <div class="min-w-0">
+            <div class="text-xs font-medium text-textPrimary">Trust this repository after cloning</div>
+            {#if coveringTrustedFolder}
+              <p class="text-meta text-ok mt-0.5">
+                Covered by trusted folder <span class="font-mono">{coveringTrustedFolder}</span>. Terminals, agents, and Git writes work immediately.
+              </p>
+            {:else if trustAfterClone}
+              <p class="text-meta text-textMuted mt-0.5">
+                Enables terminals, agents, and Git writes after native confirmation.
+              </p>
+            {:else}
+              <p class="text-meta text-textMuted mt-0.5">
+                Opens without full trust. Terminals, agents, and scripts stay blocked until you trust it.
+              </p>
+            {/if}
+          </div>
+        </div>
+
+        <div class="gp-separator"></div>
+
         <details bind:open={showOptions} class="text-meta">
-          <summary class="cursor-pointer text-textMuted select-none">Settings</summary>
-          <div class="mt-2 space-y-2">
+          <summary class="cursor-pointer text-textMuted hover:text-textPrimary transition-colors select-none">Settings</summary>
+          <div class="mt-2.5 space-y-2.5">
             <div>
               <label for="clone-branch" class="block text-textMuted text-meta mb-1">Branch or tag (optional)</label>
               <input id="clone-branch" type="text" bind:value={branch} disabled={isCloning} placeholder="Remote default" class="gp-field w-full font-mono" />
@@ -201,11 +373,12 @@
         {/if}
       </div>
 
-      <div class="p-4 gp-section-edge bg-surfaceHover/30 flex justify-end gap-2">
-        <button onclick={requestClose} disabled={isCloning} class="gp-btn disabled:opacity-40 disabled:cursor-not-allowed">Cancel</button>
+      <div class="px-5 py-3 gp-section-edge bg-surfaceHover/30 flex justify-end gap-2">
+        <button type="button" onclick={requestClose} disabled={isCloning} class="gp-btn disabled:opacity-40 disabled:cursor-not-allowed">Cancel</button>
         <button
+          type="button"
           onclick={handleClone}
-          disabled={!url.trim() || !targetDir.trim() || isCloning || depth === "invalid"}
+          disabled={!url.trim() || !targetDir.trim() || isCloning || depth === "invalid" || destinationBlocked}
           class="gp-btn-primary"
         >
           <Check size={14} />

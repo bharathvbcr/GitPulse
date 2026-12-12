@@ -8,6 +8,7 @@ import { describeError } from "../ui/copy/describeFailure";
 import { sanitizeHistoryList, type HistoryList } from "../views/historyList";
 import { collapsedInactiveGroups, explicitlyExpandedGroups } from "./groupState";
 import {
+  notAGitRepository,
   repositoryTrustRefused,
   type createHydrationController,
 } from "./hydration";
@@ -356,6 +357,8 @@ export function createTabActions(deps: TabActionsDeps) {
       keepEpoch?: boolean;
       skipHydrate?: boolean;
       deferTrust?: boolean;
+      /** When true, offer inline `git init` if the selected folder is not a Git repository yet. */
+      offerInit?: boolean;
       restore?: {
         viewTab?: ViewTab;
         viewSections?: Record<string, string>;
@@ -388,6 +391,40 @@ export function createTabActions(deps: TabActionsDeps) {
         }
       } else if (refused) {
         deferredTrustMessage = message;
+      } else if (notAGitRepository(err) && extras.offerInit && !extras.allowBroken) {
+        const approved = await askConfirmFn({
+          title: "Initialize Git repository?",
+          message: `${rawPath}\n\nThis folder is not a Git repository yet. Initialize Git here and open it in Waylode?`,
+          confirmLabel: "Initialize & Open",
+          cancelLabel: "Cancel",
+        });
+        if (!approved) {
+          deps.setWorkspaceError(null);
+          deps.publish();
+          return false;
+        }
+        try {
+          const initializedPath = await invokeFn<string>("cmd_init_repo", { dirPath: rawPath });
+          try {
+            resolved = await hydration.resolvePath(initializedPath);
+          } catch (resolveErr: unknown) {
+            if (repositoryTrustRefused(resolveErr) && !extras.deferTrust) {
+              const trustedPath = await requestTrustFn(
+                initializedPath,
+                "Trust and Open",
+                invokeFn,
+              );
+              if (!trustedPath) return false;
+              resolved = await hydration.resolvePath(trustedPath);
+            } else {
+              throw resolveErr;
+            }
+          }
+        } catch (initError: unknown) {
+          deps.setWorkspaceError(describeError(initError, "repo"));
+          deps.publish();
+          return false;
+        }
       } else if (!extras.allowBroken) {
         deps.setWorkspaceError(describeError(err, "repo"));
         deps.publish();
@@ -720,7 +757,7 @@ export function createTabActions(deps: TabActionsDeps) {
       try {
         const folder = await invokeFn<string | null>("cmd_pick_folder");
         if (folder) {
-          await openRepo(folder);
+          await openRepo(folder, { offerInit: true });
         }
       } catch (err: unknown) {
         deps.setWorkspaceError(describeError(err, "repo"));

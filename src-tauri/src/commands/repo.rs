@@ -9,6 +9,12 @@ pub async fn cmd_resolve_repo(repo_path: String) -> Result<ResolvedRepo, IpcErro
     off_thread(move || crate::engine::resolve_repo_git_safe(&repo_path)).await
 }
 
+/// Initializes a new Git repository inside a validated non-Git directory.
+#[tauri::command(async)]
+pub async fn cmd_init_repo(dir_path: String) -> Result<String, IpcError> {
+    off_thread(move || GitWriter::init_repo(&dir_path)).await
+}
+
 #[tauri::command(async)]
 pub async fn cmd_repository_trust(
     repo_path: String,
