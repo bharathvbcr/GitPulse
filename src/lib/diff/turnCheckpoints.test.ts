@@ -4,7 +4,12 @@ const { invoke } = vi.hoisted(() => ({
   invoke: vi.fn().mockResolvedValue({}),
 }));
 
-vi.mock("../ipc/invoke", () => ({ invoke }));
+vi.mock("../ipc/invoke", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../ipc/invoke")>();
+  return { ...actual, invoke };
+});
+
+import { IpcError } from "../ipc/invoke";
 
 import {
   diffTurnCheckpoint,
@@ -177,17 +182,26 @@ describe("turnCheckpoints helpers", () => {
     ]);
   });
 
-  it("detects dirty-worktree restore refusal errors accurately", () => {
+  it("detects dirty-worktree restore refusal errors by typed IpcError kind", () => {
     expect(
       isDirtyWorktreeRestoreError(
-        "working tree has uncommitted changes; pass force=true to overwrite them",
+        new IpcError(
+          "dirty_worktree",
+          "working tree has uncommitted changes; pass force=true to overwrite them",
+        ),
       ),
     ).toBe(true);
     expect(
       isDirtyWorktreeRestoreError({
+        kind: "dirty_worktree",
         message: "working tree became dirty before restore; pass force=true to overwrite",
       }),
     ).toBe(true);
+    expect(
+      isDirtyWorktreeRestoreError(
+        new IpcError("unclassified", "working tree has uncommitted changes"),
+      ),
+    ).toBe(false);
     expect(isDirtyWorktreeRestoreError("checkpoint ref not found")).toBe(false);
     expect(isDirtyWorktreeRestoreError(null)).toBe(false);
   });

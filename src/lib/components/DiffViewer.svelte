@@ -466,7 +466,7 @@
   let railTab = $state<RailTab>("files");
   let hasSavedTurnCheckpoints = $state(false);
   const showTurnsTab = $derived(
-    $repoStore.currentPath !== null &&
+    $currentRepoPath !== null &&
       ($turnCheckpointSettings.enabled || hasSavedTurnCheckpoints),
   );
 
@@ -475,7 +475,7 @@
   });
 
   $effect(() => {
-    const path = $repoStore.currentPath;
+    const path = $currentRepoPath;
     const enabled = $turnCheckpointSettings.enabled;
     if (!path) {
       hasSavedTurnCheckpoints = false;
@@ -498,7 +498,7 @@
   });
 
   $effect(() => {
-    if (!showTurnsTab && railTab === "turns") {
+    if (!showTurnsTab && untrack(() => railTab) === "turns") {
       railTab = "files";
     }
   });

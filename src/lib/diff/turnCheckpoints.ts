@@ -2,7 +2,7 @@
  * IPC helpers and pure formatters for `refs/gitpulse/turns/` checkpoint browsing.
  */
 import { writable } from "svelte/store";
-import { invoke } from "../ipc/invoke";
+import { invoke, ipcErrorKind } from "../ipc/invoke";
 
 export interface TurnCheckpointSettings {
   enabled: boolean;
@@ -60,21 +60,7 @@ export function resetTurnCheckpointSettingsCacheForTests(): void {
  * has uncommitted changes and requires an explicit `force: true` confirmation.
  */
 export function isDirtyWorktreeRestoreError(err: unknown): boolean {
-  const raw =
-    typeof err === "string"
-      ? err
-      : err && typeof err === "object"
-        ? [
-            "message" in err ? String((err as { message?: unknown }).message ?? "") : "",
-            "detail" in err ? String((err as { detail?: unknown }).detail ?? "") : "",
-          ].join(" ")
-        : String(err ?? "");
-  const lower = raw.toLowerCase();
-  return (
-    lower.includes("working tree has uncommitted changes") ||
-    lower.includes("working tree became dirty before restore") ||
-    lower.includes("pass force=true to overwrite")
-  );
+  return ipcErrorKind(err) === "dirty_worktree";
 }
 
 /** Mirrors `Omissions` in src-tauri/src/engine/turn_checkpoint.rs: what a checkpoint left out. */
