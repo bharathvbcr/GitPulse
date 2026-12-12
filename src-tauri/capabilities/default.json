@@ -360,6 +360,7 @@
     "allow-cmd-session-alerts-visible",
     "allow-cmd-session-attention-answered",
     "allow-cmd-session-attention-standing",
+    "allow-cmd-session-preflight",
     "allow-cmd-set-exit-guard-ready",
     "allow-cmd-set-git-identity",
     "allow-cmd-set-menu-state",

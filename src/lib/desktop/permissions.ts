@@ -1,5 +1,6 @@
 import { invoke } from "../ipc/invoke";
 import { isTauri } from "../platform";
+import { announceTrustRevoked } from "../repos/trustExtension";
 import { hostPlatformNow } from "../stores/platformStore";
 import { bundleLocationGuidance, signingGuidanceCopy } from "../ui/platformCopy";
 
@@ -267,6 +268,7 @@ export async function revokeTrustedRepository(
     throw new Error("Trusted repositories can only be revoked from the Waylode desktop app.");
   }
   await invokeFn<void>("cmd_revoke_repository_trust", { repoPath: path });
+  announceTrustRevoked(path);
 }
 
 /** Maps a backend `PermissionStatus` value to a display label and semantic tone. */

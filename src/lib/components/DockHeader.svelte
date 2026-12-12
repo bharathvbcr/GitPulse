@@ -69,6 +69,10 @@
     status?: { primary: DockStatus | null; others: readonly DockStatus[] };
     /** Detail for the primary status chip's tooltip (files, error text). */
     statusDetail?: string | null;
+    /** Shared session preflight reports the repository is untrusted for terminals/agents. */
+    preflightUntrusted?: boolean;
+    preflightLabel?: string | null;
+    onTrustRepo?: () => void;
     activeSession?: ActiveSessionSummary | null;
     /** The active session is already a highlighted row in the Agents list, so the return chip would repeat it there. */
     activeSessionListed?: boolean;
@@ -119,6 +123,9 @@
     branch = null,
     status = { primary: null, others: [] },
     statusDetail = null,
+    preflightUntrusted = false,
+    preflightLabel = null,
+    onTrustRepo,
     activeSession = null,
     activeSessionListed = false,
     onReturnToShell,
@@ -307,6 +314,17 @@
       data-testid="terminal-checkout-pill"
       title={contextTitle ?? repoPath ?? "No repository"}
     >{contextParts.join(" · ")}</span>
+
+    {#if preflightUntrusted}
+      <button
+        type="button"
+        class="gp-chip shrink-0 cursor-pointer {FOCUS_RING}"
+        data-tone="warn"
+        data-testid="dock-preflight-trust-pill"
+        title="Repository is untrusted for terminals and agents — click to trust this repository"
+        onclick={() => onTrustRepo?.()}
+      >{preflightLabel ?? "Untrusted"}</button>
+    {/if}
 
     {#if status.primary}
       <span

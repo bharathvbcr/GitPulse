@@ -42,13 +42,13 @@ vi.mock("./client", () => ({
   },
   maviClient: {
     list: vi.fn(async () => host.live),
-    start: vi.fn(async (request: { repoPath?: string; host?: string; dir?: string; mode: string; resume?: string }) => {
+    start: vi.fn(async (request: { repoPath?: string; host?: string; dir?: string; mode: string; resume?: string; backend?: string; launcherId?: string }) => {
       host.started.push(request);
       host.nextId += 1;
       const id = `s${host.nextId}`;
       host.modes.set(id, request.mode);
       const target = request.repoPath ? { kind: "local", root: request.repoPath } : { kind: "ssh", host: request.host, dir: request.dir };
-      return summary(id, { target, mode: request.mode, conversation_id: request.resume ?? null });
+      return summary(id, { target, mode: request.mode, backend: request.backend ?? "claude", conversation_id: request.resume ?? null });
     }),
     events: vi.fn(async (id: string) => ({
       entries: host.replays.get(id)?.entries ?? [],
@@ -874,5 +874,24 @@ describe("maviStore panes and shared context", () => {
       ],
     } as unknown as Parameters<typeof buildClientTranscript>[0];
     expect(buildClientTranscript(tl)).toBe("User: [shared context from “Other”] Carry on");
+  });
+
+  it("forwards backend and launcherId through create and resume", async () => {
+    const store = await freshStore();
+    const key = await store.create({
+      target: local,
+      mode: "ask",
+      backend: "acp",
+      launcherId: "opencode",
+      firstMessage: "inspect preflight",
+    });
+    expect(host.started.at(-1)).toMatchObject({
+      repoPath: "/repo",
+      backend: "acp",
+      launcherId: "opencode",
+    });
+    const rec = store.record(key);
+    expect(rec?.backend).toBe("acp");
+    expect(rec?.launcherId).toBe("opencode");
   });
 });

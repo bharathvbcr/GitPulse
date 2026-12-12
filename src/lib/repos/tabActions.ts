@@ -25,6 +25,7 @@ import {
 } from "./projection";
 import { familyFromCommonDir } from "./repoFamily";
 import { requestRepositoryTrust as defaultRequestTrust, revokeCopy, type TrustPreview } from "./repositoryTrust";
+import { announceTrustRevoked } from "./trustExtension";
 import type { createSessionBook } from "./sessionBook";
 import { expandedStacks, lastUsedCheckouts } from "./stackState";
 import type { createStatusPoller } from "./statusPoller";
@@ -748,7 +749,10 @@ export function createTabActions(deps: TabActionsDeps) {
       });
       if (!approved) return;
       try {
-        if (!copy.alreadyAsking) await invokeFn("cmd_revoke_repository_trust", { repoPath: session.path });
+        if (!copy.alreadyAsking) {
+          await invokeFn("cmd_revoke_repository_trust", { repoPath: session.path });
+          announceTrustRevoked(session.path);
+        }
         await closeTab(id);
       } catch (error: unknown) {
         deps.setError(describeError(error, "repo"));

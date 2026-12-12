@@ -241,6 +241,7 @@
   import ScrollCue from "./ScrollCue.svelte";
   import LauncherIcon from "./LauncherIcon.svelte";
   import RepoLogo from "./RepoLogo.svelte";
+  import { dockPreflightSummary, sessionPreflight } from "../stores/sessionPreflight.svelte";
   import {
     activateTab,
     childTabsForParent,
@@ -623,6 +624,10 @@
   const codeViewClick = $derived(platformChord("⌘/Ctrl+Click", "Ctrl+Click", $hostPlatform.os));
   /** All dock tab kinds selectable in Session Typer, including File Explorer. */
   const dockTabTypes = $derived(dockTabTypesFor($hostPlatform.browser_sessions));
+  const preflightSummary = $derived(dockPreflightSummary(sessionPreflight.read(repoPath).data));
+  $effect(() => {
+    if (repoPath) void sessionPreflight.load(repoPath);
+  });
   /** What the reader chose last; shown as `nextLauncher` once this host is known to offer it. */
   let chosenLauncher = $state<TabKind>(get(interfaceStore).terminalLauncher);
   const nextLauncher = $derived(offeredDockTabKind(chosenLauncher, $hostPlatform.browser_sessions));
@@ -5252,6 +5257,11 @@
     branch={checkoutInfo?.currentBranch ?? null}
     status={dockStatusSummary}
     {statusDetail}
+    preflightUntrusted={Boolean(preflightSummary?.untrusted)}
+    preflightLabel={preflightSummary?.label ?? null}
+    onTrustRepo={() => {
+      if (repoPath) void sessionPreflight.approveTrust(repoPath, "Trust Repository");
+    }}
     activeSession={activeTab && activeDisplay
       ? {
           launcher: activeTab.launcher,

@@ -7,8 +7,14 @@
   import { describeError } from "../ui/copy/describeFailure";
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { LAYERS } from "../ui/layers";
-  import { ChevronDown, ChevronUp, MessagesSquare, Plus, Search, SquareTerminal, X } from "@lucide/svelte";
+  import { ChevronDown, ChevronUp, MessagesSquare, Plus, Search, ShieldAlert, SquareTerminal, X } from "@lucide/svelte";
   import { interfaceStore } from "../stores/interfaceStore";
+  import {
+    dockPreflightSummary,
+    launcherByBackend,
+    preferredLauncher,
+    sessionPreflight,
+  } from "../stores/sessionPreflight.svelte";
   import { onDestroy, tick } from "svelte";
   import { portal } from "../dom/portal";
   import { invoke } from "../ipc/invoke";
@@ -91,9 +97,42 @@
     return sessionFilter;
   });
   let quickLaunchers = $derived(sessionTypesFor($hostPlatform.browser_sessions));
-  let defaultLauncherKind = $derived(
-    offeredSessionKind($interfaceStore.terminalLauncher, $hostPlatform.browser_sessions),
-  );
+  let preflightData = $derived(sessionPreflight.read($repoStore.currentPath).data);
+  let preflightSummary = $derived(dockPreflightSummary(preflightData));
+  let trustingRepo = $state(false);
+  let defaultLauncherKind = $derived.by(() => {
+    const configured = offeredSessionKind($interfaceStore.terminalLauncher, $hostPlatform.browser_sessions);
+    if (preflightData && (configured === "claude" || configured === "codex" || configured === "agy")) {
+      const status = launcherByBackend(preflightData, configured);
+      if (status && !status.installed) {
+        const fallback = preferredLauncher(preflightData);
+        if (fallback && (fallback.backend === "claude" || fallback.backend === "codex" || fallback.backend === "agy")) {
+          return offeredSessionKind(fallback.backend, $hostPlatform.browser_sessions);
+        }
+      }
+    }
+    return configured;
+  });
+
+  function launcherInstalled(kind: SessionKind): boolean | null {
+    if (!preflightData) return null;
+    if (kind !== "claude" && kind !== "codex" && kind !== "agy") return null;
+    return launcherByBackend(preflightData, kind)?.installed ?? null;
+  }
+
+  async function trustCurrentRepo() {
+    const repo = $repoStore.currentPath;
+    if (!repo || trustingRepo) return;
+    trustingRepo = true;
+    launchError = null;
+    try {
+      await sessionPreflight.approveTrust(repo, "Trust Repository");
+    } catch (error) {
+      launchError = describeError(error, "repo");
+    } finally {
+      trustingRepo = false;
+    }
+  }
   let searchResults = $derived(
     searchTerminalPill({
       sessions: terminalPill.sessions,
@@ -763,17 +802,40 @@
       </div>
     {/if}
     <div class="gp-menu-sep" role="separator"></div>
+    {#if preflightSummary?.untrusted}
+      <div
+        class="mx-1 my-1 px-2 py-1.5 rounded-lg bg-surfaceHover border border-edge flex items-center justify-between gap-2"
+        data-testid="terminal-pill-preflight-banner"
+      >
+        <span class="inline-flex items-center gap-1.5 min-w-0 text-micro text-textPrimary truncate">
+          <ShieldAlert size={12} class="text-warn shrink-0" aria-hidden="true" />
+          <span class="truncate">{preflightSummary.label}</span>
+        </span>
+        <button
+          type="button"
+          class="gp-btn h-5! px-2! text-micro! shrink-0"
+          data-size="sm"
+          data-testid="terminal-pill-trust-btn"
+          disabled={trustingRepo}
+          onclick={() => void trustCurrentRepo()}
+        >Trust</button>
+      </div>
+    {/if}
     <div class="px-1 py-1" role="group" aria-label="Quick start session" data-testid="terminal-pill-quick-launchers">
       <div class="flex flex-wrap items-center gap-1">
         {#each quickLaunchers as item (item.kind)}
+          {@const installed = launcherInstalled(item.kind)}
           <button
             type="button"
-            class="gp-btn h-6! gap-1! px-2! text-micro! {item.kind === defaultLauncherKind ? 'border-accent bg-accent/10 text-textPrimary' : ''}"
+            class="gp-btn h-6! gap-1! px-2! text-micro! {item.kind === defaultLauncherKind ? 'border-accent bg-accent/10 text-textPrimary' : ''} {installed === false ? 'opacity-55' : ''}"
             data-size="sm"
             data-testid="terminal-pill-quick-launcher"
             data-launcher={item.kind}
+            data-installed={installed === null ? undefined : installed}
             disabled={launching}
-            title={`Start a new ${item.label} session in this repository`}
+            title={installed === false
+              ? `${item.label} was not found on PATH`
+              : `Start a new ${item.label} session in this repository`}
             onclick={() => void newTerminal($repoStore.currentPath, item.kind)}
           >
             <LauncherIcon kind={item.kind} size={11} />

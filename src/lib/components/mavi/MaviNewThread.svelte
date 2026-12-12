@@ -8,6 +8,7 @@
   import { onMount, tick, untrack } from "svelte";
   import {
     AtSign,
+    Bot,
     Check,
     ChevronDown,
     CircleCheck,
@@ -17,12 +18,22 @@
     RefreshCw,
     RotateCcw,
     Server,
+    ShieldAlert,
     Slash,
     TriangleAlert,
   } from "@lucide/svelte";
   import { MAVI_SSH_MODES, maviClient, type MaviModeId, type Probe } from "../../mavi/client";
   import { maviStore } from "../../mavi/store.svelte";
   import { maviPrefs } from "../../mavi/prefs.svelte";
+  import { readIpcError } from "../../ipc/invoke";
+  import {
+    installedLaunchers,
+    launcherById,
+    maviReadinessHeadline,
+    preferredLauncher,
+    sessionPreflight,
+    type PreflightLauncher,
+  } from "../../stores/sessionPreflight.svelte";
   import {
     MAX_MAVI_ATTACHMENTS,
     attachmentDraftFromInfo,
@@ -33,7 +44,7 @@
     planPathAttachments,
     readBrowserFiles,
   } from "../../mavi/attachments";
-  import type { MaviAttachmentDraft } from "../../mavi/types";
+  import type { MaviAttachmentDraft, MaviBackend } from "../../mavi/types";
   import {
     applyTriggerReplacement,
     buildAgentModelOptions,
@@ -88,7 +99,7 @@
     /** The start of the first message, from a request elsewhere in the app. */
     prefill?: string;
     preferWorktree?: boolean;
-    initialAgent?: "claude" | "agy";
+    initialAgent?: "claude" | "codex" | "agy" | string;
     initialModel?: string;
     initialAttachments?: readonly MaviAttachmentDraft[];
     dropActive?: boolean;
@@ -109,7 +120,8 @@
       return "ask";
     }
   }
-  function seededModelFor(kind: "claude" | "agy"): string {
+  function seededModelFor(kind: string): string {
+    if (kind !== "claude" && kind !== "codex" && kind !== "agy") return "";
     try {
       return modelChoiceOf(agentDefaults().defaults, kind).model ?? "";
     } catch {
@@ -118,19 +130,108 @@
   }
 
   let defaultClaudeModel = $derived(modelChoiceOf($agentDefaultsStore.defaults, "claude").model ?? "");
+  let defaultCodexModel = $derived(modelChoiceOf($agentDefaultsStore.defaults, "codex").model ?? "");
   let defaultAgyModel = $derived(modelChoiceOf($agentDefaultsStore.defaults, "agy").model ?? "");
 
   let agentChosen = false;
-  let agent = $state<"claude" | "agy">(untrack(() => initialAgent ?? maviPrefs.defaultAgent));
+  let agent = $state<string>(untrack(() => initialAgent ?? maviPrefs.defaultAgent));
   $effect(() => {
     const pref = maviPrefs.defaultAgent;
     if (!initialAgent && !agentChosen) {
       agent = pref;
-      if (pref === "agy" && untrack(() => where) === "ssh") where = "local";
+      if (pref !== "claude" && untrack(() => where) === "ssh") where = "local";
     }
   });
 
+  // Load shared local preflight whenever the active repository changes (never for SSH).
+  $effect(() => {
+    const repo = $currentRepoPath;
+    if (where === "local" && repo) {
+      void sessionPreflight.load(repo);
+    }
+  });
+
+  const BUILTIN_AGENT_OPTIONS: readonly PreflightLauncher[] = [
+    { id: "claude", label: "Claude Code", backend: "claude", binary: "claude", installed: true },
+    { id: "codex", label: "Codex", backend: "codex", binary: "codex", installed: true },
+    { id: "agy", label: "Antigravity", backend: "agy", binary: "agy", installed: true },
+  ];
+
   let where = $state<"local" | "ssh">("local");
+  let preflightEntry = $derived(where === "local" ? sessionPreflight.read($currentRepoPath) : null);
+  let preflightData = $derived(preflightEntry?.data ?? null);
+  let preflightLaunchers = $derived<readonly PreflightLauncher[]>(
+    preflightData?.launchers.length ? preflightData.launchers : BUILTIN_AGENT_OPTIONS,
+  );
+  let installedPreflightLaunchers = $derived(installedLaunchers(preflightData));
+  let selectedLauncher = $derived(
+    preflightLaunchers.find((l) => l.id === agent) ??
+      BUILTIN_AGENT_OPTIONS.find((l) => l.id === agent) ??
+      BUILTIN_AGENT_OPTIONS[0],
+  );
+  let selectedBackend = $derived<MaviBackend | "agy">(
+    selectedLauncher.backend === "codex"
+      ? "codex"
+      : selectedLauncher.backend === "acp"
+        ? "acp"
+        : selectedLauncher.backend === "agy"
+          ? "agy"
+          : "claude",
+  );
+  let selectedLauncherId = $derived<string | undefined>(
+    selectedLauncher.backend === "acp" ? (selectedLauncher.launcher_id ?? selectedLauncher.id.replace(/^acp:/, "")) : undefined,
+  );
+  let selectedLauncherInstalled = $derived(
+    preflightData ? (launcherById(preflightData, agent)?.installed ?? true) : true,
+  );
+  let fallbackInstalledLauncher = $derived(
+    installedPreflightLaunchers.find((l) => l.id !== agent) ?? null,
+  );
+
+  // Automatically default to an installed runtime when preflight reports the default CLI is missing.
+  $effect(() => {
+    if (where !== "local" || !preflightData || initialAgent || agentChosen) return;
+    const current = launcherById(preflightData, untrack(() => agent));
+    if (current && !current.installed) {
+      const next = preferredLauncher(preflightData);
+      if (next && next.id !== untrack(() => agent)) {
+        agent = next.id;
+        model = seededModelFor(next.id);
+      }
+    }
+  });
+
+  let trustingRepo = $state(false);
+  let trustNeeded = $state<string | null>(null);
+
+  // Clear reactive trust recovery banner once preflight confirms the repo is now trusted.
+  $effect(() => {
+    if (preflightData?.trusted && untrack(() => trustNeeded)) {
+      trustNeeded = null;
+      error = null;
+    }
+  });
+
+  async function approvePreflightTrust(retryStart = false) {
+    const target = trustNeeded ?? $currentRepoPath;
+    if (!target || trustingRepo) return;
+    trustingRepo = true;
+    error = null;
+    try {
+      const approved = await sessionPreflight.approveTrust(target, "Trust Repository");
+      if (approved) {
+        trustNeeded = null;
+        if (retryStart && ready) {
+          void start();
+        }
+      }
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    } finally {
+      trustingRepo = false;
+    }
+  }
+
   let host = $state("");
   let dir = $state("~/");
   let hosts = $state<string[]>([]);
@@ -239,7 +340,9 @@
   let modelsLoading = $derived(
     claudeCatalogState?.status === "loading" || agyCatalogState?.status === "loading",
   );
-  let activeCatalogState = $derived(agent === "claude" ? claudeCatalogState : agyCatalogState);
+  let activeCatalogState = $derived(
+    agent === "claude" ? claudeCatalogState : agent === "agy" ? agyCatalogState : undefined,
+  );
   let activeCatalogLoading = $derived(activeCatalogState?.status === "loading");
   let activeCatalogError = $derived(
     activeCatalogState?.status === "failed" ? activeCatalogState.message : null,
@@ -333,7 +436,9 @@
     }
   });
 
-  let defaultForAgent = $derived(agent === "claude" ? defaultClaudeModel : defaultAgyModel);
+  let defaultForAgent = $derived(
+    agent === "claude" ? defaultClaudeModel : agent === "codex" ? defaultCodexModel : agent === "agy" ? defaultAgyModel : "",
+  );
   let modelOverridden = $derived(model.trim() !== defaultForAgent);
   let agyModelDiffersFromDefault = $derived(agent === "agy" && model.trim() !== defaultAgyModel);
   let agyHasInMemoryImage = $derived(
@@ -345,7 +450,7 @@
   let probeOk = $derived(probe?.kind === "ok" || probe?.kind === "not_a_repo");
   let ready = $derived(
     (message.trim().length > 0 || attachments.length > 0) &&
-      (agent === "agy"
+      (selectedBackend === "agy"
         ? !!$currentRepoPath
         : (mode !== "bypass" || acknowledged) &&
           (where === "local" ? !!$currentRepoPath : host.trim().length > 0 && dir.trim().length > 0 && probeOk)),
@@ -447,14 +552,14 @@
     promptEl?.focus();
   }
 
-  function switchAgent(nextAgent: "claude" | "agy") {
+  function switchAgent(nextAgent: string) {
     if (agent === nextAgent) return;
     agentChosen = true;
     agent = nextAgent;
-    model = nextAgent === "claude" ? defaultClaudeModel : defaultAgyModel;
-    if (nextAgent === "agy") {
+    model = seededModelFor(nextAgent);
+    if (nextAgent !== "claude") {
       where = "local";
-      acknowledged = false;
+      if (nextAgent === "agy") acknowledged = false;
     }
   }
 
@@ -623,9 +728,10 @@
     if (!ready || starting) return;
     starting = true;
     error = null;
+    trustNeeded = null;
     try {
       const finalMessage = message.trim();
-      if (agent === "agy") {
+      if (selectedBackend === "agy") {
         let repoPath = $currentRepoPath;
         if (!repoPath) return;
         if (agyModelDiffersFromDefault && applyAgyModelAsDefault) {
@@ -661,12 +767,27 @@
         mode,
         acknowledged: mode === "bypass" ? acknowledged : false,
         model: model.trim() || undefined,
+        backend: selectedBackend,
+        launcherId: selectedLauncherId,
         firstMessage: finalMessage,
         attachments: attachments.length > 0 ? [...attachments] : undefined,
       });
       onStarted(key);
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      const refusal = readIpcError(e);
+      if (refusal?.kind === "repository_trust_required") {
+        const detail = refusal.detail;
+        const named =
+          detail && typeof detail === "object" && typeof (detail as { path?: unknown }).path === "string"
+            ? (detail as { path: string }).path
+            : null;
+        trustNeeded = named || $currentRepoPath || null;
+        if (trustNeeded) void sessionPreflight.refresh(trustNeeded);
+        error =
+          "This repository is not trusted for agents. Git and Waylode's read tools work here; starting a Mavi thread needs your approval.";
+      } else {
+        error = e instanceof Error ? e.message : String(e);
+      }
     } finally {
       starting = false;
     }
@@ -770,6 +891,56 @@
     ondragleave={handleDragLeave}
     ondrop={handleDrop}
   >
+    {#if where === "local" && preflightData && (!preflightData.trusted || !selectedLauncherInstalled)}
+      <div
+        class="mavi-preflight-strip flex items-center justify-between gap-3 px-4 py-2.5"
+        class:mavi-preflight-untrusted={!preflightData.trusted}
+        class:mavi-preflight-missing={preflightData.trusted && !selectedLauncherInstalled}
+        role="status"
+        data-testid="mavi-preflight-banner"
+      >
+        <div class="flex items-center gap-2 min-w-0">
+          {#if !preflightData.trusted}
+            <ShieldAlert size={15} class="text-danger shrink-0" aria-hidden="true" />
+            <p class="text-xs text-textPrimary truncate" title={maviReadinessHeadline(preflightData)}>
+              {maviReadinessHeadline(preflightData)}
+            </p>
+          {:else}
+            <TriangleAlert size={15} class="text-warn shrink-0" aria-hidden="true" />
+            <p class="text-xs text-textPrimary truncate" title={selectedLauncher.reason ?? `${selectedLauncher.label} is not installed on PATH.`}>
+              {selectedLauncher.label} is not installed on PATH{#if fallbackInstalledLauncher} · {fallbackInstalledLauncher.label} is ready{/if}
+            </p>
+          {/if}
+        </div>
+        <div class="flex items-center gap-1.5 shrink-0">
+          {#if !preflightData.trusted}
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              data-testid="mavi-preflight-trust-btn"
+              disabled={trustingRepo}
+              onclick={() => void approvePreflightTrust(false)}
+            >
+              {#if trustingRepo}<LoaderCircle size={11} class="animate-spin" aria-hidden="true" />{/if}
+              <span>Trust this repository</span>
+            </button>
+          {:else if fallbackInstalledLauncher}
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              data-testid="mavi-preflight-switch-btn"
+              onclick={() => switchAgent(fallbackInstalledLauncher.id)}
+            >
+              <span>Switch to {fallbackInstalledLauncher.label}</span>
+            </button>
+          {/if}
+        </div>
+      </div>
+    {/if}
+
+    <div class="mavi-hero-body">
     <MaviTriggerMenu
       trigger={activeTrigger}
       placement="below"
@@ -841,8 +1012,12 @@
             data-testid="mavi-start-agent-pill"
             onclick={() => togglePopover("agent")}
           >
-            <LauncherIcon kind={agent} size={13} />
-            <span class="font-medium text-textPrimary">{agent === "agy" ? "Antigravity" : "Claude Code"}</span>
+            {#if selectedBackend === "acp"}
+              <Bot size={13} class="text-accent shrink-0" aria-hidden="true" />
+            {:else}
+              <LauncherIcon kind={selectedBackend} size={13} />
+            {/if}
+            <span class="font-medium text-textPrimary">{selectedLauncher.label}</span>
             <span class="text-textMuted font-mono truncate">{model.trim() || "Default"}</span>
             <ChevronDown size={11} class="text-textMuted" aria-hidden="true" />
           </button>
@@ -860,29 +1035,40 @@
               aria-label="Agent and model"
             >
               <div class="p-2.5 flex flex-col gap-2.5">
-                <div class="gp-segmented w-full" data-size="sm" role="group" aria-label="Agent">
-                  <button
-                    type="button"
-                    class="gp-seg-btn flex-1 inline-flex items-center justify-center gap-1.5"
-                    data-active={agent === "claude"}
-                    aria-pressed={agent === "claude"}
-                    onclick={() => switchAgent("claude")}
-                  >
-                    <LauncherIcon kind="claude" size={12} />
-                    <span>Claude Code</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="gp-seg-btn flex-1 inline-flex items-center justify-center gap-1.5"
-                    data-active={agent === "agy"}
-                    aria-pressed={agent === "agy"}
-                    onclick={() => switchAgent("agy")}
-                  >
-                    <LauncherIcon kind="agy" size={12} />
-                    <span>Antigravity</span>
-                  </button>
+                <div class="flex flex-col gap-0.5" role="group" aria-label="Agent" data-testid="mavi-agent-switcher">
+                  {#each preflightLaunchers as item (item.id)}
+                    <button
+                      type="button"
+                      class="gp-menu-item justify-between gap-2"
+                      class:bg-surfaceHover={agent === item.id}
+                      data-testid={`mavi-agent-option-${item.id}`}
+                      data-installed={item.installed}
+                      aria-pressed={agent === item.id}
+                      title={item.installed ? (item.resolved_path ?? `${item.label} ready`) : (item.reason ?? `${item.label} not found on PATH`)}
+                      onclick={() => switchAgent(item.id)}
+                    >
+                      <span class="inline-flex items-center gap-1.5 min-w-0">
+                        {#if item.backend === "acp"}
+                          <Bot size={12} class="text-accent shrink-0" aria-hidden="true" />
+                        {:else}
+                          <LauncherIcon kind={item.backend === "codex" ? "codex" : item.backend === "agy" ? "agy" : "claude"} size={12} />
+                        {/if}
+                        <span class="text-xs text-textPrimary truncate">{item.label}</span>
+                      </span>
+                      <span class="inline-flex items-center gap-1.5 shrink-0">
+                        {#if preflightData}
+                          <span
+                            class="text-micro font-mono {item.installed ? 'text-ok' : 'text-textMuted'}"
+                            data-testid={`mavi-agent-status-${item.id}`}
+                          >{item.installed ? "Ready" : "Missing"}</span>
+                        {/if}
+                        {#if agent === item.id}<Check size={12} class="text-accent shrink-0" aria-hidden="true" />{/if}
+                      </span>
+                    </button>
+                  {/each}
                 </div>
 
+                {#if selectedBackend === "claude" || selectedBackend === "agy"}
                 <div class="flex items-center justify-between gap-2 px-1">
                   <span class="gp-label">Models</span>
                   <button
@@ -893,12 +1079,13 @@
                     disabled={activeCatalogLoading}
                     aria-label="Refresh models"
                     title="Refresh model list"
-                    onclick={() => void loadAgentModels(agent, true)}
+                    onclick={() => void loadAgentModels(selectedBackend === "agy" ? "agy" : "claude", true)}
                   >
                     <RefreshCw size={11} class={activeCatalogLoading ? "animate-spin" : ""} aria-hidden="true" />
                     <span>Refresh</span>
                   </button>
                 </div>
+                {/if}
 
                 <div class="flex flex-col gap-0.5 max-h-48 overflow-y-auto">
                   <button
@@ -1026,8 +1213,8 @@
                     class="gp-seg-btn flex-1 inline-flex items-center justify-center gap-1.5"
                     data-active={where === "ssh"}
                     aria-pressed={where === "ssh"}
-                    disabled={agent === "agy"}
-                    title={agent === "agy" ? "Antigravity sessions run locally in the terminal dock" : "Run on an SSH host"}
+                    disabled={selectedBackend !== "claude"}
+                    title={selectedBackend !== "claude" ? "SSH is supported only for Claude Code threads" : "Run on an SSH host"}
                     onclick={chooseSsh}
                   >
                     <Server size={12} aria-hidden="true" />
@@ -1060,8 +1247,8 @@
           {/if}
         </div>
 
-        <!-- Mode pill (Claude Code native threads) -->
-        {#if agent === "claude"}
+        <!-- Mode pill (native Mavi threads: Claude, Codex, ACP) -->
+        {#if selectedBackend !== "agy"}
           <MaviModePicker
             {mode}
             place="below"
@@ -1135,10 +1322,26 @@
         <span class="gp-keycap">{sendKeyLabel}</span>
       </div>
     </div>
+    </div>
   </div>
 
   {#if error}
-    <p class="gp-notice gp-notice-error text-meta w-full mx-0" role="alert">{error}</p>
+    <div class="gp-notice gp-notice-error text-meta w-full mx-0 flex items-center justify-between gap-2.5" role="alert" data-testid="mavi-start-error">
+      <span class="min-w-0 flex-1">{error}</span>
+      {#if trustNeeded}
+        <button
+          type="button"
+          class="gp-btn shrink-0"
+          data-size="sm"
+          data-testid="mavi-trust-recovery-btn"
+          disabled={trustingRepo}
+          onclick={() => void approvePreflightTrust(true)}
+        >
+          {#if trustingRepo}<LoaderCircle size={11} class="animate-spin" aria-hidden="true" />{/if}
+          <span>Trust this repository</span>
+        </button>
+      {/if}
+    </div>
   {/if}
 
   {#if where === "ssh" && agent === "claude"}
@@ -1217,7 +1420,7 @@
     </div>
   {/if}
 
-  {#if mode === "bypass" && agent === "claude"}
+  {#if mode === "bypass" && selectedBackend !== "agy"}
     <div class="gp-notice w-full mx-0" data-tone="danger">
       <Checkbox
         label="I understand the agent will run any command and edit any file without asking."
@@ -1227,7 +1430,7 @@
     </div>
   {/if}
 
-  {#if terminalAgentsHere > 0 && !newWorktree && (where === "local" || agent === "agy")}
+  {#if terminalAgentsHere > 0 && !newWorktree && (where === "local" || selectedBackend === "agy")}
     <div class="gp-notice text-meta w-full mx-0" data-tone="warn" role="status">
       {terminalAgentsHere === 1 ? "An agent terminal is" : `${terminalAgentsHere} agent terminals are`} running in this checkout.
       Its edits would show in this thread as other changes; a new worktree keeps them apart.
@@ -1255,8 +1458,17 @@
     max-width: var(--mavi-lane-max, 46rem);
   }
   .mavi-hero {
-    padding: 14px 16px 12px;
+    overflow: hidden;
     transition: border-color var(--gp-dur-fast) var(--gp-ease-effect);
+  }
+  .mavi-hero-body {
+    padding: 14px 16px 12px;
+  }
+  .mavi-preflight-untrusted {
+    background: rgb(var(--c-danger) / 0.08);
+  }
+  .mavi-preflight-missing {
+    background: rgb(var(--c-warn) / 0.08);
   }
   .mavi-hero-drop {
     border-color: rgb(var(--c-accent) / 0.65);

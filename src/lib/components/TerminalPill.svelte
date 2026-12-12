@@ -12,6 +12,7 @@
   import { terminalPillView } from "../terminal/statusPill";
   import { isGenericLauncherTitle } from "../terminal/tabs";
   import { diagnostics } from "../diagnostics/diagnostics";
+  import { dockPreflightSummary, sessionPreflight } from "../stores/sessionPreflight.svelte";
   import LauncherIcon from "./LauncherIcon.svelte";
 
   /**
@@ -94,6 +95,14 @@
     const count = terminalPill.alive > 1 ? `, ${terminalPill.alive} sessions` : "";
     return terminalPill.summary ? `Dock, ${terminalPill.summary}${count}` : `Dock${count}`;
   });
+
+  $effect(() => {
+    const repo = $repoStore.currentPath;
+    if (repo) void sessionPreflight.load(repo);
+  });
+  let preflightSummary = $derived(
+    dockPreflightSummary(sessionPreflight.read($repoStore.currentPath).data),
+  );
 
   /**
    * Keep the hover menu pinned while focus is inside the menu (e.g. typing in
@@ -209,7 +218,7 @@
       onclick={toggleDock}
       onkeydown={onPillKeydown}
       title="Toggle the dock ({shortcutTextLabel('⌃`', $hostPlatform.os)})"
-      class="inline-flex h-6 max-w-[16rem] shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-2 text-meta font-medium leading-none transition-colors {$repoStore.terminalOpen
+      class="inline-flex h-6 max-w-[20rem] shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-2 text-meta font-medium leading-none transition-colors {$repoStore.terminalOpen
         ? 'border-accent bg-accent/10 text-accent'
         : 'border-edge bg-surfaceHover text-textPrimary hover:border-edgeStrong hover:bg-accent/10'}"
     >
@@ -220,6 +229,12 @@
           <LauncherIcon kind={terminalPill.highlightedLauncher} size={11} class="shrink-0" />
         {/if}
         <span class="min-w-0 max-w-[8rem] truncate font-mono opacity-80" data-testid="terminal-pill-summary">{terminalPill.summary}</span>
+      {:else if preflightSummary?.untrusted}
+        <span
+          class="min-w-0 max-w-[11rem] truncate font-mono text-warn"
+          data-testid="terminal-pill-preflight"
+          title="Repository is untrusted for terminals and agents"
+        >{preflightSummary.label}</span>
       {/if}
       {#if terminalPill.alive > 0}
         <span

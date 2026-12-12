@@ -36,3 +36,14 @@ export const trustGranted = writable<{ path: string; count: number } | null>(nul
 export function announceTrustGranted(path: string): void {
   trustGranted.update((last) => ({ path, count: (last?.count ?? 0) + 1 }));
 }
+
+/**
+ * Announced when trust for `path` is revoked so preflight caches and
+ * readiness banners drop stale trusted state immediately.
+ */
+export const trustRevoked = writable<{ path: string; count: number } | null>(null);
+
+/** Call after trust for `path` was revoked. */
+export function announceTrustRevoked(path: string): void {
+  trustRevoked.update((last) => ({ path, count: (last?.count ?? 0) + 1 }));
+}

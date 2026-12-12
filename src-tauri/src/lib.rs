@@ -90,6 +90,7 @@ pub(crate) mod rt;
 pub mod runner;
 pub(crate) mod secitem;
 pub mod secrets;
+pub mod session_preflight;
 pub mod singleflight;
 pub mod stack;
 pub mod storage;
@@ -686,6 +687,7 @@ pub fn run() {
             mavi::cmd_mavi_ssh_probe,
             mavi::cmd_mavi_conversation_check,
             mavi::cmd_mavi_summarize,
+            session_preflight::cmd_session_preflight,
             workbench::cmd_workbench_request,
             workbench::cmd_workbench_register_repository,
             workbench::cmd_workbench_relink_repository,
