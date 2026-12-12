@@ -36,6 +36,10 @@
     cmd_get_commit_graph: () => ({nodes:[],edges:[],total_commits:0,truncated:false}),
     cmd_get_file_blame: a => defer("blame",a),
     cmd_get_file_coverage: () => ({path:"A.md",lines:[],functions:[],branches:[]}),
+    // The branch facet now asks for ref-only totals beside the local page, and
+    // the file viewer's diff drawer reads both sides of the open file.
+    cmd_count_branches: () => ({local_total:0,remote_total:0,remote_totals_by_remote:{}}),
+    cmd_get_file_diff: () => ({text:"",truncated:false,truncation_reason:null}),
     cmd_devmap_repo_map: () => ({available:false,reason:"Harness: map not indexed",map:null,path:null}),
     cmd_devmap_status: () => ({available:true,reason:null,status:null}),
     cmd_external_tools_status: () => ({devmap:{tool:"devmap",installed:false,path:null,lookup:"missing",version:null,reason:"Harness: DevMap missing",source_checkout:null,install_ready:false,install_block:"Harness does not install tools",install_command:""}}),
@@ -88,6 +92,8 @@
       throw new Error(`Unconfigured harness command: ${cmd}`);
     }, transformCallback: cb => cb,
   };
+  // Dropping a listener goes through the event plugin's own global, not invoke.
+  window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
   window.addEventListener("error", e => {
     if (/^ResizeObserver loop (?:limit exceeded|completed with undelivered notifications)\.?$/.test(String(e.message || "").trim())) return;
     crashes.push(e.message);
