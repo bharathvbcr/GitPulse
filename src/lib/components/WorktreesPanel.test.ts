@@ -462,16 +462,16 @@ describe("WorktreesPanel WCAG 2.5.8 target sizing", () => {
     const { body } = render(WorktreesPanel);
     const pruneMatch = body.match(/<button[^>]*aria-label="Prune stale worktree metadata"[^>]*>/);
     const createMatch = body.match(/<button[^>]*aria-label="Create worktree"[^>]*>/);
-    expect(pruneMatch?.[0]).toMatch(/\bmin-w-6\b/);
-    expect(pruneMatch?.[0]).toMatch(/\bmin-h-6\b/);
-    expect(createMatch?.[0]).toMatch(/\bmin-w-6\b/);
-    expect(createMatch?.[0]).toMatch(/\bmin-h-6\b/);
+    expect(pruneMatch?.[0]).toMatch(/\bmin-w-\[24px\](?=\s|")/);
+    expect(pruneMatch?.[0]).toMatch(/\bmin-h-\[24px\](?=\s|")/);
+    expect(createMatch?.[0]).toMatch(/\bmin-w-\[24px\](?=\s|")/);
+    expect(createMatch?.[0]).toMatch(/\bmin-h-\[24px\](?=\s|")/);
   });
 
   it("sizes the uncommitted-changes pill button to at least 24px tall", () => {
     const pillStart = source.indexOf("repoStore.previewUncommitted(wt.path)");
     const snippet = source.slice(pillStart - 300, pillStart + 80);
-    expect(snippet).toContain("min-h-6");
-    expect(snippet).toContain("min-w-6");
+    expect(snippet).toContain("min-h-[24px]");
+    expect(snippet).toContain("min-w-[24px]");
   });
 });

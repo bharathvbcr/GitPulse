@@ -18,9 +18,13 @@
   let range = $state<"53w" | "13w">("53w");
   let hoveredDay = $state<HeatmapDay | null>(null);
 
+  const CELL_PX = 24;
+  const GAP_PX = 4;
+  const PITCH_PX = CELL_PX + GAP_PX;
+
   const weeksCount = $derived(range === "53w" ? 53 : 13);
   const weeks = $derived(computeHeatmap(commits, weeksCount, now, mode));
-  const gridMinWidth = $derived((weeks.length + 1) * 28);
+  const gridMinWidth = $derived(CELL_PX + GAP_PX + weeks.length * PITCH_PX);
   const weekdayLabels = ["Sun", "", "Tue", "", "Thu", "", "Sat"] as const;
 
   // Determine month labels across the top
@@ -67,13 +71,6 @@
     filterStore.setSearch(`date:${day.date}`);
     repoStore.setActiveTab("history");
   }
-
-  function handleDayKey(day: HeatmapDay, event: KeyboardEvent) {
-    if (event.key === "Enter" || event.key === " ") {
-      event.preventDefault();
-      handleDayClick(day);
-    }
-  }
 </script>
 
 <div class="gp-card p-4 flex flex-col gap-3">
@@ -110,15 +107,15 @@
 
   <!-- Heatmap Calendar Grid -->
   <div class="overflow-x-auto pb-1 select-none">
-    <div class="inline-flex flex-col gap-1" style="min-width: {gridMinWidth}px;">
+    <div class="inline-flex flex-col gap-[4px]" style="min-width: {gridMinWidth}px;">
       <!-- Month headers -->
-      <div class="flex text-micro text-textMuted h-4 relative">
-        <div class="w-6 shrink-0"></div>
+      <div class="flex gap-[4px] text-micro text-textMuted h-4 relative">
+        <div class="w-[24px] shrink-0"></div>
         <div class="flex-1 flex relative">
           {#each monthLabels as month}
             <span
               class="absolute truncate"
-              style="left: {month.weekIndex * 28}px;"
+              style="left: {month.weekIndex * PITCH_PX}px;"
             >
               {month.name}
             </span>
@@ -127,34 +124,33 @@
       </div>
 
       <!-- 7 rows x weeksCount columns -->
-      <div class="flex gap-1">
+      <div class="flex gap-[4px]">
         <!-- Day labels column -->
-        <div class="flex flex-col gap-1 text-micro text-textMuted w-6 shrink-0">
+        <div class="flex flex-col gap-[4px] text-micro text-textMuted w-[24px] shrink-0">
           {#each weekdayLabels as label, idx (idx)}
-            <span class="h-6 flex items-center">{label}</span>
+            <span class="h-[24px] flex items-center">{label}</span>
           {/each}
         </div>
 
         <!-- Weeks -->
-        <div class="flex gap-1 flex-1">
+        <div class="flex gap-[4px] flex-1">
           {#each weeks as week (week.weekIndex)}
-            <div class="flex flex-col gap-1">
+            <div class="flex flex-col gap-[4px]">
               {#each week.days as day, dIdx (dIdx)}
                 {#if day}
                   <button
                     type="button"
                     onclick={() => handleDayClick(day)}
-                    onkeydown={(e) => handleDayKey(day, e)}
                     onmouseenter={() => (hoveredDay = day)}
                     onmouseleave={() => (hoveredDay = null)}
                     onfocus={() => (hoveredDay = day)}
                     onblur={() => (hoveredDay = null)}
                     aria-label="{day.date}: {day.count} commit{day.count === 1 ? '' : 's'} (+{day.additions} / -{day.deletions})"
-                    class="w-6 h-6 rounded-xs transition-colors duration-(--gp-dur-instant) ease-(--gp-ease-effect) cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent {cellColor(day.level)}"
+                    class="w-[24px] h-[24px] rounded-xs transition-colors duration-(--gp-dur-instant) ease-(--gp-ease-effect) cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent {cellColor(day.level)}"
                     title="{day.date}: {day.count} commit{day.count === 1 ? '' : 's'} (+{day.additions} / -{day.deletions})"
                   ></button>
                 {:else}
-                  <div class="w-6 h-6" aria-hidden="true"></div>
+                  <div class="w-[24px] h-[24px]" aria-hidden="true"></div>
                 {/if}
               {/each}
             </div>
