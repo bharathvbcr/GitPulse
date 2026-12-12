@@ -162,6 +162,57 @@ export interface BiometricStepUpResult {
   readonly error_message?: string;
 }
 
+/** Matches `src-tauri/crates/waylode-protocol/src/vt100_grid.rs` `TerminalColor`. */
+export type TerminalColor =
+  | { readonly kind: "default" }
+  | { readonly kind: "idx"; readonly idx: number }
+  | { readonly kind: "rgb"; readonly r: number; readonly g: number; readonly b: number };
+
+/** Matches `src-tauri/crates/waylode-protocol/src/vt100_grid.rs` `TerminalSpan`. */
+export interface TerminalSpan {
+  readonly text: string;
+  readonly fg: TerminalColor;
+  readonly bg: TerminalColor;
+  readonly bold?: boolean;
+  readonly italic?: boolean;
+  readonly underline?: boolean;
+  readonly inverse?: boolean;
+  readonly dim?: boolean;
+}
+
+/** Matches `src-tauri/crates/waylode-protocol/src/vt100_grid.rs` `TerminalRow`. */
+export interface TerminalRow {
+  readonly index: number;
+  readonly spans: readonly TerminalSpan[];
+  readonly wrapped?: boolean;
+}
+
+/** Matches `src-tauri/crates/waylode-protocol/src/vt100_grid.rs` `TerminalCursor`. */
+export interface TerminalCursor {
+  readonly row: number;
+  readonly col: number;
+  readonly visible: boolean;
+}
+
+/** Matches `src-tauri/crates/waylode-protocol/src/vt100_grid.rs` `TerminalGridSnapshot`. */
+export interface TerminalGridSnapshot {
+  readonly rows: number;
+  readonly cols: number;
+  readonly alternate_screen: boolean;
+  readonly scrollback_len: number;
+  readonly cursor: TerminalCursor;
+  readonly visible_rows: readonly TerminalRow[];
+}
+
+/** Parameters for a one-time hardware P-256 biometric unlock per Desktop PTY consent grant. */
+export interface PtyUnlockSignRequest {
+  readonly host_id: string;
+  readonly session_key: string;
+  readonly consent_grant_id: string;
+  /** Unix timestamp in seconds matching the Desktop consent grant expiry. */
+  readonly expires_at: number;
+}
+
 export interface NativeWaylodeCryptoBinding {
   ensureDeviceKeys(): Promise<DevicePublicKeys>;
   hashCanonical(toolName: string, toolInputJson: string, cwd: string): Promise<string>;
@@ -195,6 +246,24 @@ export interface NativeWaylodeCryptoBinding {
   signDenyDecision(request: DenyOnlySignRequest): Promise<SignedApprovalDecision>;
   verifyApprovalDecision(params: VerifyApprovalDecisionParams): Promise<ApprovalDecisionKind>;
   authenticateBiometricStepUp(reason: string): Promise<BiometricStepUpResult>;
+  /** Signs a one-time hardware P-256 `SignedApprovalDecision` for `pty_input_unlock`. */
+  signPtyUnlock?(request: PtyUnlockSignRequest): Promise<SignedApprovalDecision>;
+  /** Creates an opaque Rust VT100 terminal grid handle over UniFFI. */
+  vt100CreateSession?(rows: number, cols: number, scrollbackLen?: number): Promise<string>;
+  /** Feeds base64-encoded raw PTY bytes into a Rust VT100 session grid. */
+  vt100FeedBytes?(handleId: string, dataB64: string): Promise<void>;
+  /** Resizes an opaque Rust VT100 session grid. */
+  vt100Resize?(handleId: string, rows: number, cols: number): Promise<void>;
+  /** Returns a JSON-decoded visible viewport snapshot from Rust VT100. */
+  vt100SnapshotVisibleRows?(handleId: string): Promise<TerminalGridSnapshot>;
+  /** Returns a JSON-decoded slice of bounded scrollback rows from Rust VT100. */
+  vt100SnapshotScrollback?(
+    handleId: string,
+    offset: number,
+    limit: number,
+  ): Promise<readonly TerminalRow[]>;
+  /** Releases an opaque Rust VT100 session grid handle. */
+  vt100CloseSession?(handleId: string): Promise<void>;
 }
 
 const FORBIDDEN_KEY_FIELD_PATTERNS = [

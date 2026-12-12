@@ -12,8 +12,11 @@ import {
   type NativeWaylodeCryptoBinding,
   type NativeSteeringSheetOutcome,
   type NativeSteeringSheetRequest,
+  type PtyUnlockSignRequest,
   type RelayAuthHeaders,
   type SignedApprovalDecision,
+  type TerminalGridSnapshot,
+  type TerminalRow,
   type TunnelInitiatorParams,
   type VerifyApprovalDecisionParams,
 } from "./WaylodeCrypto.types";
@@ -256,5 +259,92 @@ export const WaylodeCrypto = {
     const result = await resolveNativeBinding().authenticateBiometricStepUp(reason);
     assertNoRawKeyMaterial(result, "authenticateBiometricStepUp");
     return result;
+  },
+
+  /**
+   * Signs a one-time hardware P-256 `SignedApprovalDecision` for `pty_input_unlock`
+   * bound to `(host_id, session_key, consent_grant_id)`.
+   */
+  async signPtyUnlock(request: PtyUnlockSignRequest): Promise<SignedApprovalDecision> {
+    const binding = resolveNativeBinding();
+    if (typeof binding.signPtyUnlock !== "function") {
+      throw new Error("Native signPtyUnlock unavailable in this build.");
+    }
+    const signed = await binding.signPtyUnlock(request);
+    assertValidSignedApprovalDecision(signed);
+    if (signed.decision !== "allow_once") {
+      throw new Error("PTY unlock step-up decision must be allow_once.");
+    }
+    return signed;
+  },
+
+  /**
+   * Creates an opaque Rust VT100 terminal emulator session handle over UniFFI.
+   */
+  async vt100CreateSession(rows: number, cols: number, scrollbackLen = 1000): Promise<string> {
+    const binding = resolveNativeBinding();
+    if (typeof binding.vt100CreateSession !== "function") {
+      throw new Error("Native vt100CreateSession unavailable in this build.");
+    }
+    return binding.vt100CreateSession(rows, cols, scrollbackLen);
+  },
+
+  /**
+   * Feeds base64-encoded raw PTY output bytes into a Rust VT100 session grid.
+   */
+  async vt100FeedBytes(handleId: string, dataB64: string): Promise<void> {
+    const binding = resolveNativeBinding();
+    if (typeof binding.vt100FeedBytes !== "function") {
+      throw new Error("Native vt100FeedBytes unavailable in this build.");
+    }
+    return binding.vt100FeedBytes(handleId, dataB64);
+  },
+
+  /**
+   * Resizes an opaque Rust VT100 session grid.
+   */
+  async vt100Resize(handleId: string, rows: number, cols: number): Promise<void> {
+    const binding = resolveNativeBinding();
+    if (typeof binding.vt100Resize !== "function") {
+      throw new Error("Native vt100Resize unavailable in this build.");
+    }
+    return binding.vt100Resize(handleId, rows, cols);
+  },
+
+  /**
+   * Returns a styled snapshot of visible rows and cursor state from Rust VT100.
+   */
+  async vt100SnapshotVisibleRows(handleId: string): Promise<TerminalGridSnapshot> {
+    const binding = resolveNativeBinding();
+    if (typeof binding.vt100SnapshotVisibleRows !== "function") {
+      throw new Error("Native vt100SnapshotVisibleRows unavailable in this build.");
+    }
+    return binding.vt100SnapshotVisibleRows(handleId);
+  },
+
+  /**
+   * Returns a bounded slice of scrollback rows from Rust VT100.
+   */
+  async vt100SnapshotScrollback(
+    handleId: string,
+    offset: number,
+    limit: number,
+  ): Promise<readonly TerminalRow[]> {
+    const binding = resolveNativeBinding();
+    if (typeof binding.vt100SnapshotScrollback !== "function") {
+      throw new Error("Native vt100SnapshotScrollback unavailable in this build.");
+    }
+    return binding.vt100SnapshotScrollback(handleId, offset, limit);
+  },
+
+  /**
+   * Releases an opaque Rust VT100 session grid handle.
+   */
+  async vt100CloseSession(handleId: string): Promise<void> {
+    const binding = resolveNativeBinding();
+    if (typeof binding.vt100CloseSession !== "function") {
+      return;
+    }
+    return binding.vt100CloseSession(handleId);
   },
 };

@@ -21,6 +21,7 @@ use crate::canonical::{
 };
 use crate::crypto::{self, NoiseHandshake, RelayAuthHeaders, RevocationPolicy, TunnelSession};
 use crate::error::{ProtocolError, Result};
+use crate::vt100_grid::TerminalGrid;
 use crate::wire::{
     ApprovalDecisionKind, DeviceCertificate, SignedApprovalDecision, SignedRevocationList,
     SignedSteeringConfirm,
@@ -324,6 +325,37 @@ pub fn tunnel_encrypt(session: &mut TunnelSession, plaintext: &[u8]) -> Result<V
 pub fn tunnel_decrypt(session: &mut TunnelSession, ciphertext: &[u8]) -> Result<Vec<u8>> {
     let plain = session.decrypt(ciphertext)?;
     Ok(plain.to_vec())
+}
+
+/// Creates a new opaque VT100 terminal emulator session grid with bounded scrollback.
+pub fn vt100_session_new(rows: u16, cols: u16, scrollback_len: usize) -> TerminalGrid {
+    TerminalGrid::new(rows, cols, scrollback_len)
+}
+
+/// Feeds raw PTY output bytes into an opaque [`TerminalGrid`] session handle.
+pub fn vt100_feed_bytes(grid: &mut TerminalGrid, bytes: &[u8]) {
+    grid.feed_bytes(bytes);
+}
+
+/// Resizes an opaque [`TerminalGrid`] session handle to `(rows, cols)`.
+pub fn vt100_resize(grid: &mut TerminalGrid, rows: u16, cols: u16) {
+    grid.resize(rows, cols);
+}
+
+/// Serializes the active visible viewport rows and cursor state of [`TerminalGrid`] as JSON.
+pub fn vt100_snapshot_visible_rows(grid: &mut TerminalGrid) -> Result<String> {
+    let snapshot = grid.snapshot_visible_rows();
+    serde_json::to_string(&snapshot).map_err(|e| ProtocolError::Json(e.to_string()))
+}
+
+/// Serializes a bounded slice of scrollback rows from [`TerminalGrid`] as a JSON array.
+pub fn vt100_snapshot_scrollback(
+    grid: &mut TerminalGrid,
+    offset: usize,
+    limit: usize,
+) -> Result<String> {
+    let rows = grid.snapshot_scrollback(offset, limit);
+    serde_json::to_string(&rows).map_err(|e| ProtocolError::Json(e.to_string()))
 }
 
 fn slice_to_array32(slice: &[u8], field: &str) -> Result<[u8; 32]> {

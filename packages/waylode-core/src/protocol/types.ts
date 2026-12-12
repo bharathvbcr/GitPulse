@@ -380,6 +380,29 @@ export type ControlPlaneEvent =
       data_b64: string;
     }
   | {
+      type: "pty_attach";
+      session_key: string;
+      rows: number;
+      cols: number;
+      replay_bytes?: number;
+    }
+  | {
+      type: "pty_detach";
+      session_key: string;
+    }
+  | {
+      type: "pty_resize";
+      session_key: string;
+      rows: number;
+      cols: number;
+    }
+  | {
+      type: "pty_input_unlock";
+      session_key: string;
+      consent_grant_id: string;
+      step_up: SignedApprovalDecision;
+    }
+  | {
       type: "revocation_list_update";
       list: SignedRevocationList;
     }

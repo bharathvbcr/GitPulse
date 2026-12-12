@@ -161,6 +161,55 @@ public final class WaylodeCryptoModule: Module {
             WaylodeRustBridge.shared.tunnelClose(sessionId: sessionId)
         }
 
+        AsyncFunction("vt100CreateSession") { (rows: Int, cols: Int, scrollbackLen: Int?) throws -> String in
+            return try WaylodeRustBridge.shared.vt100CreateSession(
+                rows: UInt16(max(1, min(rows, Int(UInt16.max)))),
+                cols: UInt16(max(1, min(cols, Int(UInt16.max)))),
+                scrollbackLen: UInt64(max(0, scrollbackLen ?? 1000))
+            )
+        }
+
+        AsyncFunction("vt100FeedBytes") { (handleId: String, dataB64: String) throws in
+            guard let bytes = Data(base64Encoded: dataB64) else {
+                throw NSError(domain: "WaylodeCrypto", code: 1010, userInfo: [
+                    NSLocalizedDescriptionKey: "Invalid base64 PTY byte payload",
+                ])
+            }
+            try WaylodeRustBridge.shared.vt100FeedBytes(handleId: handleId, bytes: bytes)
+        }
+
+        AsyncFunction("vt100Resize") { (handleId: String, rows: Int, cols: Int) throws in
+            try WaylodeRustBridge.shared.vt100Resize(
+                handleId: handleId,
+                rows: UInt16(max(1, min(rows, Int(UInt16.max)))),
+                cols: UInt16(max(1, min(cols, Int(UInt16.max))))
+            )
+        }
+
+        AsyncFunction("vt100SnapshotVisibleRows") { (handleId: String) throws -> Any in
+            let jsonStr = try WaylodeRustBridge.shared.vt100SnapshotVisibleRows(handleId: handleId)
+            guard let data = jsonStr.data(using: .utf8) else {
+                throw NSError(domain: "WaylodeCrypto", code: 1011)
+            }
+            return try JSONSerialization.jsonObject(with: data)
+        }
+
+        AsyncFunction("vt100SnapshotScrollback") { (handleId: String, offset: Int, limit: Int) throws -> Any in
+            let jsonStr = try WaylodeRustBridge.shared.vt100SnapshotScrollback(
+                handleId: handleId,
+                offset: UInt64(max(0, offset)),
+                limit: UInt64(max(0, limit))
+            )
+            guard let data = jsonStr.data(using: .utf8) else {
+                throw NSError(domain: "WaylodeCrypto", code: 1012)
+            }
+            return try JSONSerialization.jsonObject(with: data)
+        }
+
+        AsyncFunction("vt100CloseSession") { (handleId: String) in
+            WaylodeRustBridge.shared.vt100CloseSession(handleId: handleId)
+        }
+
         AsyncFunction("presentApprovalSheet") { (request: [String: Any], promise: Promise) in
             DispatchQueue.main.async {
                 WaylodeApprovalSheetPresenter.shared.present(

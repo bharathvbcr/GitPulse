@@ -133,6 +133,31 @@ class WaylodeCryptoModule : Module() {
             WaylodeRustBridge.tunnelClose(sessionId)
         }
 
+        AsyncFunction("vt100CreateSession") { rows: Int, cols: Int, scrollbackLen: Int? ->
+            WaylodeRustBridge.vt100CreateSession(rows, cols, scrollbackLen ?: 1000)
+        }
+
+        AsyncFunction("vt100FeedBytes") { handleId: String, dataB64: String ->
+            val bytes = Base64.decode(dataB64, Base64.DEFAULT)
+            WaylodeRustBridge.vt100FeedBytes(handleId, bytes)
+        }
+
+        AsyncFunction("vt100Resize") { handleId: String, rows: Int, cols: Int ->
+            WaylodeRustBridge.vt100Resize(handleId, rows, cols)
+        }
+
+        AsyncFunction("vt100SnapshotVisibleRows") { handleId: String ->
+            WaylodeRustBridge.vt100SnapshotVisibleRows(handleId)
+        }
+
+        AsyncFunction("vt100SnapshotScrollback") { handleId: String, offset: Int, limit: Int ->
+            WaylodeRustBridge.vt100SnapshotScrollback(handleId, offset, limit)
+        }
+
+        AsyncFunction("vt100CloseSession") { handleId: String ->
+            WaylodeRustBridge.vt100CloseSession(handleId)
+        }
+
         AsyncFunction("presentApprovalSheet") { request: Map<String, Any?>, promise: Promise ->
             val activity = appContext.currentActivity as? FragmentActivity
             if (activity == null) {
