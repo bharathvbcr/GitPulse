@@ -170,6 +170,9 @@ pub struct StartRequest {
     /// Custom BYO ACP launcher profile id in `tools.json` when `backend == Acp`.
     #[serde(default)]
     launcher_id: Option<String>,
+    /// Whether automatic resume after usage limits is enabled for this session.
+    #[serde(default)]
+    auto_resume: Option<bool>,
 }
 
 /// The owner key a local agent orchestrates as, from the page's thread key:
@@ -593,6 +596,9 @@ fn start(
             Session::spawn_acp(id.clone(), target, mode, model, cfg, cwd, emit)?
         }
     };
+    if let Some(auto_resume) = request.auto_resume {
+        session.set_auto_resume(auto_resume);
+    }
     let summary = session.summary();
     let mut sessions = state.sessions.lock().unwrap_or_else(|p| p.into_inner());
     sessions.insert(id, session);
@@ -792,6 +798,47 @@ pub async fn cmd_mavi_stop(state: tauri::State<'_, MaviState>, id: String) -> Re
     .await
 }
 
+/// Immediately resumes a rate-limited thread without waiting for its cooldown timer.
+#[tauri::command(async)]
+pub async fn cmd_mavi_resume_cooldown(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+) -> Result<MaviSummary, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || {
+        let session = state.get(&id)?;
+        session.resume_cooldown_now()?;
+        Ok(session.summary())
+    })
+    .await
+}
+
+/// Cancels a thread's active rate-limit cooldown timer and returns it to idle.
+#[tauri::command(async)]
+pub async fn cmd_mavi_cancel_cooldown(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+) -> Result<MaviSummary, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || {
+        let session = state.get(&id)?;
+        session.cancel_cooldown()?;
+        Ok(session.summary())
+    })
+    .await
+}
+
+/// Updates whether automatic resume after usage limits is enabled for a running thread.
+#[tauri::command(async)]
+pub async fn cmd_mavi_set_auto_resume(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+    enabled: bool,
+) -> Result<MaviSummary, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || Ok(state.get(&id)?.set_auto_resume(enabled))).await
+}
+
 /// Every thread this window's host knows, live or ended.
 #[tauri::command(async)]
 pub async fn cmd_mavi_list(
@@ -952,6 +999,7 @@ mod tests {
             thread_key: None,
             backend: MaviBackend::Claude,
             launcher_id: None,
+            auto_resume: None,
         }
     }
 

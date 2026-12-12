@@ -59,6 +59,8 @@ export interface StartRequest {
   resume?: string;
   /** The page's `ThreadRecord.key`: names the thread that owns terminal tabs its agent starts. */
   threadKey?: string;
+  /** Whether to auto-resume after structured rate-limit cooldowns. */
+  autoResume?: boolean;
 }
 
 export type Probe = MaviProbe;
@@ -75,6 +77,9 @@ export const maviClient = {
     invoke<void>("cmd_mavi_answer", { id, requestId, decision, message: message ?? null }),
   setMode: (id: string, mode: MaviModeId, acknowledged = false) =>
     invoke<MaviSummary>("cmd_mavi_set_mode", { id, mode, acknowledged }),
+  resumeCooldown: (id: string) => invoke<MaviSummary>("cmd_mavi_resume_cooldown", { id }),
+  cancelCooldown: (id: string) => invoke<MaviSummary>("cmd_mavi_cancel_cooldown", { id }),
+  setAutoResume: (id: string, enabled: boolean) => invoke<MaviSummary>("cmd_mavi_set_auto_resume", { id, enabled }),
   interrupt: (id: string) => invoke<void>("cmd_mavi_interrupt", { id }),
   stop: (id: string) => invoke<void>("cmd_mavi_stop", { id }),
   list: () => invoke<MaviSummary[]>("cmd_mavi_list"),

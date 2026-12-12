@@ -19,6 +19,7 @@
     type MaviSendKey,
     type MaviTextSize,
   } from "../../mavi/prefs.svelte";
+  import { maviStore } from "../../mavi/store.svelte";
   import Toggle from "../Toggle.svelte";
 
   const uid = $props.id();
@@ -114,7 +115,10 @@
             data-variant="ghost"
             data-size="sm"
             data-testid="mavi-customize-reset"
-            onclick={() => maviPrefs.reset()}
+            onclick={() => {
+              maviPrefs.reset();
+              void maviStore.setAutoResume(maviPrefs.autoResume);
+            }}
             title="Restore all Mavi layout and display defaults"
           >
             <RotateCcw size={11} aria-hidden="true" />
@@ -243,6 +247,11 @@
               label="Auto-open changes on edit"
               checked={maviPrefs.autoOpenChanges}
               onchange={(next) => (maviPrefs.autoOpenChanges = next)}
+            />
+            <Toggle
+              label="Auto-resume after usage limits"
+              checked={maviPrefs.autoResume}
+              onchange={(next) => void maviStore.setAutoResume(next)}
             />
             <Toggle
               label="Show thinking blocks"

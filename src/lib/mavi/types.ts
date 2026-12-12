@@ -12,7 +12,17 @@ export type MaviTarget =
 export type MaviBackend = "claude" | "codex" | "acp";
 
 /** The host's phase for a thread (`Phase` in session.rs). */
-export type MaviPhase = "ready" | "idle" | "working" | "approval" | "ended";
+export type MaviPhase = "ready" | "idle" | "working" | "approval" | "cooldown" | "ended";
+
+/** Host cooldown state when the agent hits a usage/rate limit (`MaviCooldown` in session.rs). */
+export interface MaviCooldown {
+  readonly reset_at_ms: number;
+  readonly attempt: number;
+  readonly max_attempts: number;
+  readonly auto_resume: boolean;
+  readonly exhausted: boolean;
+  readonly estimated?: boolean;
+}
 
 /** `Summary` in session.rs: what the host keeps without a replay. */
 export interface MaviSummary {
@@ -35,6 +45,8 @@ export interface MaviSummary {
   readonly exit_ok: boolean;
   /** How the last turn ended: "ok", "failed" or "interrupted"; null before any. */
   readonly last_turn: string | null;
+  /** Active rate-limit cooldown metadata when `phase === "cooldown"`. */
+  readonly cooldown?: MaviCooldown;
 }
 
 export interface MaviEntry {
@@ -259,6 +271,14 @@ export interface TurnFiles {
   readonly reason: string | null;
 }
 
+export interface ThreadCooldown {
+  readonly resetAtMs: number | null;
+  readonly attempt: number;
+  readonly maxAttempts: number;
+  readonly autoResume: boolean;
+  readonly exhausted: boolean;
+}
+
 export interface ThreadState {
   items: TimelineItem[];
   /** The newest turn number seen. */
@@ -274,6 +294,8 @@ export interface ThreadState {
   costUsd: number;
   /** What Claude Code last listed as running in the background (`background_tasks_changed`). */
   backgroundTasks: BackgroundTask[];
+  /** Active rate-limit cooldown state, cleared once resumed, cancelled, or superseded. */
+  cooldown: ThreadCooldown | null;
   /** The host's receive time of the line being applied; null when unknown. Read while applying only. */
   lineAt: number | null;
   turnFiles: Record<number, TurnFiles>;

@@ -463,3 +463,86 @@ describe("mavi_mode", () => {
     expect(state.items).toHaveLength(countBefore);
   });
 });
+
+describe("cooldown lifecycle", () => {
+  it("stores structured cooldown on non-allowed rate_limit_event and ignores allowed statuses", () => {
+    const state = emptyThread();
+    applyLine(
+      state,
+      JSON.stringify({ type: "rate_limit_event", rate_limit_info: { status: "allowed", resetsAt: 1_900_000_000 } }),
+    );
+    applyLine(
+      state,
+      JSON.stringify({ type: "rate_limit_event", rate_limit_info: { status: "allowed_warning", resetsAt: 1_900_000_000 } }),
+    );
+    expect(state.cooldown).toBeNull();
+    expect(state.items).toHaveLength(0);
+
+    applyLine(
+      state,
+      JSON.stringify({ type: "rate_limit_event", rate_limit_info: { status: "rejected", resetsAt: 1_900_000_000 } }),
+    );
+    expect(state.cooldown).toEqual({
+      resetAtMs: 1_900_000_000_000,
+      attempt: 1,
+      maxAttempts: 3,
+      autoResume: true,
+      exhausted: false,
+    });
+    // Does not emit the old static warning notice.
+    expect(state.items).toHaveLength(0);
+  });
+
+  it("handles mavi_cooldown, mavi_cooldown_resumed without duplicating user bubbles, and cancellation/exhaustion", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "Fix tests", turn: 1 }));
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "mavi_cooldown",
+        reset_at_ms: 1_900_000_500_000,
+        attempt: 1,
+        max_attempts: 3,
+        auto_resume: true,
+        exhausted: false,
+      }),
+    );
+    expect(state.cooldown).toEqual({
+      resetAtMs: 1_900_000_500_000,
+      attempt: 1,
+      maxAttempts: 3,
+      autoResume: true,
+      exhausted: false,
+    });
+
+    // Continuation turn advances turn and emits a notice, NOT a duplicate user bubble.
+    applyLine(state, JSON.stringify({ type: "mavi_cooldown_resumed", turn: 2, manual: false }));
+    expect(state.cooldown).toBeNull();
+    expect(state.turn).toBe(2);
+    expect(state.items.filter((i) => i.kind === "user")).toHaveLength(1);
+    expect(state.items.at(-1)).toMatchObject({
+      kind: "notice",
+      tone: "info",
+      text: "Resumed automatically after usage limit.",
+    });
+
+    // Exhausted cooldown sets exhausted flag and emits warning notice.
+    applyLine(
+      state,
+      JSON.stringify({ type: "mavi_cooldown_exhausted", reset_at_ms: 1_900_001_000_000, attempt: 3, max_attempts: 3 }),
+    );
+    expect(state.cooldown).toMatchObject({ attempt: 3, maxAttempts: 3, exhausted: true, autoResume: false });
+    expect(state.items.at(-1)).toMatchObject({ kind: "notice", tone: "warn" });
+
+    // Cancel clears cooldown.
+    applyLine(state, JSON.stringify({ type: "mavi_cooldown_cancelled" }));
+    expect(state.cooldown).toBeNull();
+    expect(state.items.at(-1)).toMatchObject({ kind: "notice", tone: "info", text: "Auto-resume cancelled." });
+
+    // Manual message or exit clears cooldown.
+    applyLine(state, JSON.stringify({ type: "mavi_rate_limit", reset_at_ms: 1_900_002_000_000 }));
+    expect(state.cooldown).not.toBeNull();
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "Manual follow-up", turn: 3 }));
+    expect(state.cooldown).toBeNull();
+  });
+});
