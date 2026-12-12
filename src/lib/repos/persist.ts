@@ -22,6 +22,28 @@ export const WORKSPACE_VERSION = 1 as const;
 
 import { normalizeGroupName, MAX_COLLAPSED_GROUPS } from "./tabGroups";
 import { normalizeTabColor, type GroupColor, type TabColor } from "./tabColors";
+import type { WindowRect } from "../desktop/windowState";
+import type { PopoutKind } from "../windowing/popout";
+
+/** Upper bound on persisted detached windows so a corrupt blob stays bounded. */
+export const MAX_DETACHED_WINDOWS = 12;
+/** Minimum sane physical dimensions for a persisted detached window rectangle. */
+export const MIN_DETACHED_WINDOW_WIDTH = 320;
+export const MIN_DETACHED_WINDOW_HEIGHT = 240;
+
+export const DETACHED_WINDOW_BOUNDS_EVENT = "waylode:detached-window-bounds";
+export const DETACHED_WINDOW_CLOSED_EVENT = "waylode:detached-window-closed";
+
+const DETACHED_WINDOW_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
+
+export interface PersistedDetachedWindow {
+  /** Stable Tauri window label (e.g. `waylode-popout-diff-...`). */
+  id: string;
+  kind: PopoutKind;
+  repoPath: string | null;
+  /** Last known physical bounds; clamped against live monitors on restore. */
+  bounds?: WindowRect;
+}
 
 export type ViewTab = "work" | "mavi" | "code" | "history" | "insights";
 
@@ -89,6 +111,11 @@ export interface PersistedWorkspace {
    * newer epoch whose list simply does not contain that group.
    */
   groupColors?: GroupColor[];
+  /**
+   * Open detached diff/terminal popout windows to reopen on launch.
+   * Additive on the v1 schema: an older build ignores the field.
+   */
+  detachedWindows?: PersistedDetachedWindow[];
 }
 
 export interface StorageLike {
@@ -424,7 +451,13 @@ export function coalescePersistedWorkspace(
     liveGroups,
   );
 
-  return {
+  const detachedWindows = epochAdvanced
+    ? sanitizeDetachedWindows(incoming.detachedWindows)
+    : shrunkWithoutAuthority
+      ? sanitizeDetachedWindows(existing.detachedWindows)
+      : sanitizeDetachedWindows(incoming.detachedWindows ?? existing.detachedWindows);
+
+  const result: PersistedWorkspace = {
     ...incoming,
     epoch: Math.max(workspaceEpoch(incoming), workspaceEpoch(existing)),
     tabs: merged,
@@ -434,6 +467,12 @@ export function coalescePersistedWorkspace(
     recents: shrunkWithoutAuthority ? existing.recents : incoming.recents,
     lastClosed: shrunkWithoutAuthority ? existing.lastClosed : incoming.lastClosed,
   };
+  if (detachedWindows.length > 0) {
+    result.detachedWindows = detachedWindows;
+  } else {
+    delete result.detachedWindows;
+  }
+  return result;
 }
 
 function readStoredWorkspaceVersion(storage: StorageLike, key: string): number | null {
@@ -553,8 +592,10 @@ export function workspaceToPersisted(
     }
   >,
   epoch = 0,
+  detachedWindows?: readonly PersistedDetachedWindow[],
 ): PersistedWorkspace {
   const active = ws.tabs.find((tab) => tab.id === ws.activeId);
+  const sanitizedDetached = sanitizeDetachedWindows(detachedWindows);
   return {
     version: WORKSPACE_VERSION,
     epoch: workspaceEpoch({ epoch }),
@@ -583,6 +624,7 @@ export function workspaceToPersisted(
       .map((g) => normalizeGroupName(g))
       .filter((g): g is string => g !== null),
     groupColors: retainLiveGroupColors(readGroupColors(ws.groupColors), groupsOnTabs(ws.tabs)),
+    ...(sanitizedDetached.length > 0 ? { detachedWindows: sanitizedDetached } : {}),
   };
 }
 
@@ -625,6 +667,7 @@ function sanitizePersisted(raw: Record<string, unknown>, options: PathIdentityOp
   const lastClosed = sanitizePathList(raw.lastClosed, options, MAX_LAST_CLOSED);
   const activePath = normalizeRepoPath(typeof raw.activePath === "string" ? raw.activePath : "");
   const activeExists = activePath && tabs.some((tab) => identityKey(tab.path, options) === identityKey(activePath, options));
+  const detachedWindows = sanitizeDetachedWindows(raw.detachedWindows);
   return {
     version: WORKSPACE_VERSION,
     epoch: workspaceEpoch(raw),
@@ -634,7 +677,80 @@ function sanitizePersisted(raw: Record<string, unknown>, options: PathIdentityOp
     lastClosed,
     collapsedGroups: sanitizeGroupList(raw.collapsedGroups),
     groupColors: retainLiveGroupColors(readGroupColors(raw.groupColors), groupsOnTabs(tabs)),
+    ...(detachedWindows.length > 0 ? { detachedWindows } : {}),
   };
+}
+
+/**
+ * Validates a detached window's physical bounds, rejecting non-finite
+ * coordinates or undersized rectangles so a corrupted blob cannot spawn an
+ * invisible or degenerate window.
+ */
+export function sanitizeDetachedBounds(raw: unknown): WindowRect | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const candidate = raw as Record<string, unknown>;
+  const { x, y, width, height } = candidate;
+  if (
+    typeof x !== "number" ||
+    !Number.isFinite(x) ||
+    typeof y !== "number" ||
+    !Number.isFinite(y) ||
+    typeof width !== "number" ||
+    !Number.isFinite(width) ||
+    typeof height !== "number" ||
+    !Number.isFinite(height)
+  ) {
+    return undefined;
+  }
+  const roundedWidth = Math.round(width);
+  const roundedHeight = Math.round(height);
+  if (roundedWidth < MIN_DETACHED_WINDOW_WIDTH || roundedHeight < MIN_DETACHED_WINDOW_HEIGHT) {
+    return undefined;
+  }
+  return {
+    x: Math.round(x),
+    y: Math.round(y),
+    width: roundedWidth,
+    height: roundedHeight,
+    maximized: candidate.maximized === true,
+  };
+}
+
+/**
+ * Sanitizes, deduplicates by window id, and caps the detached window manifest.
+ */
+export function sanitizeDetachedWindows(raw: unknown): PersistedDetachedWindow[] {
+  if (!Array.isArray(raw)) return [];
+  const out: PersistedDetachedWindow[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const record = item as Record<string, unknown>;
+    const id = typeof record.id === "string" ? record.id.trim() : "";
+    if (!id || !DETACHED_WINDOW_ID_RE.test(id) || seen.has(id)) continue;
+    const kind = record.kind;
+    if (kind !== "diff" && kind !== "terminal") continue;
+    let repoPath: string | null;
+    if (record.repoPath === null || record.repoPath === undefined || record.repoPath === "") {
+      repoPath = null;
+    } else if (typeof record.repoPath === "string") {
+      const normalized = normalizeRepoPath(record.repoPath);
+      if (!normalized) continue;
+      repoPath = normalized;
+    } else {
+      continue;
+    }
+    const bounds = sanitizeDetachedBounds(record.bounds);
+    seen.add(id);
+    out.push({
+      id,
+      kind,
+      repoPath,
+      ...(bounds ? { bounds } : {}),
+    });
+    if (out.length >= MAX_DETACHED_WINDOWS) break;
+  }
+  return out;
 }
 
 function groupsOnTabs(tabs: readonly { group?: string | null }[]): Set<string> {

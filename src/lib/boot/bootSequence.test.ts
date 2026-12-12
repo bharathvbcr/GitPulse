@@ -245,4 +245,61 @@ describe("runBootSequence", () => {
     expect(h2.log).toContain("unsub-native-shell");
     expect(h2.log).toContain("unlisten-repo-changed");
   });
+
+  it("runs detached-windows-restore right after workspace-restore and before open-pending", async () => {
+    const h = createHarness({
+      takePendingOpen: async () => {
+        h.log.push("take-pending-open");
+        return "/repos/external";
+      },
+      restoreDetachedWindows: async () => {
+        h.log.push("restore-detached-windows");
+      },
+    });
+    await runBootSequence(h.deps, [...RECENTS], {} as never);
+    expect(h.log).toEqual([
+      "subscribe-native-shell",
+      "track",
+      "take-pending-open",
+      "restore-workspace",
+      "restore-detached-windows",
+      "open-repo:/repos/external",
+      "sync-recent-menu:[/repos/alpha|/repos/beta]",
+      "listen-repo-changed",
+      "track",
+    ]);
+    expect(h.errors).toEqual([]);
+  });
+
+  it("skips detached-windows-restore in safe mode", async () => {
+    const h = createHarness({
+      safeMode: async () => true,
+      restoreDetachedWindows: async () => {
+        h.log.push("restore-detached-windows");
+      },
+    });
+    await runBootSequence(h.deps, [...RECENTS], {} as never);
+    expect(h.log).not.toContain("restore-workspace");
+    expect(h.log).not.toContain("restore-detached-windows");
+    expect(h.log).toContain("listen-repo-changed");
+    expect(h.errors).toEqual([]);
+  });
+
+  it("guards detached-windows-restore so a failure reports a warning and never blocks later boot steps", async () => {
+    const boom = new Error("popout spawn failed");
+    const h = createHarness({
+      takePendingOpen: async () => {
+        h.log.push("take-pending-open");
+        return "/repos/external";
+      },
+      restoreDetachedWindows: async () => {
+        h.log.push("restore-detached-windows");
+        throw boom;
+      },
+    });
+    await runBootSequence(h.deps, [...RECENTS], {} as never);
+    expect(h.errors).toEqual([{ step: "detached-windows-restore", err: boom }]);
+    expect(h.log).toContain("open-repo:/repos/external");
+    expect(h.log).toContain("listen-repo-changed");
+  });
 });

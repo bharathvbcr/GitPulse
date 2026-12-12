@@ -3,7 +3,7 @@
   import Logo from "./Logo.svelte";
   import LazyView, { type ViewLoader } from "./LazyView.svelte";
   import { repoStore } from "../stores/repoStore";
-  import { parsePopoutQuery } from "../windowing/popout";
+  import { installPopoutWindowSync, parsePopoutQuery } from "../windowing/popout";
 
   const loadDiffViewer: ViewLoader = () => import("./DiffViewer.svelte");
   const loadTerminalPanel: ViewLoader = () => import("./TerminalPanel.svelte");
@@ -17,6 +17,18 @@
     if (repoPath && $repoStore.currentPath !== repoPath) {
       void repoStore.openRepo(repoPath);
     }
+    let disposed = false;
+    let disposeSync: (() => void) | null = null;
+    if (target) {
+      void installPopoutWindowSync(target).then((dispose) => {
+        if (disposed) dispose();
+        else disposeSync = dispose;
+      });
+    }
+    return () => {
+      disposed = true;
+      disposeSync?.();
+    };
   });
 </script>
 

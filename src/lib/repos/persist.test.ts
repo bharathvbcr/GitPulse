@@ -5,6 +5,7 @@ import {
   STORAGE_KEY_WORKSPACE,
   STORAGE_KEY_WORKSPACE_BACKUP,
   WORKSPACE_VERSION,
+  MAX_DETACHED_WINDOWS,
   loadMigrated,
   coalescePersistedWorkspace,
   loadPersistedWorkspace,
@@ -463,5 +464,149 @@ describe("retired views", () => {
     expect(storage.getItem(STORAGE_KEY_LAST_PATH)).toBe("/r/downgraded");
     expect(JSON.parse(storage.getItem(STORAGE_KEY_RECENT) ?? "[]")).toEqual(["/r/downgraded"]);
     warn.mockRestore();
+  });
+
+  it("round-trips detachedWindows without bumping WORKSPACE_VERSION", () => {
+    const first = openTab(emptyWorkspace(), "/r/a", opts);
+    if (!first.ok) throw new Error("open");
+    const persisted = workspaceToPersisted(first.workspace, {}, 1, [
+      {
+        id: "waylode-popout-diff-1",
+        kind: "diff",
+        repoPath: "/r/a/",
+        bounds: { x: 120.4, y: 80.6, width: 1180, height: 820, maximized: false },
+      },
+      {
+        id: "waylode-popout-terminal-2",
+        kind: "terminal",
+        repoPath: null,
+      },
+    ]);
+    expect(persisted.version).toBe(WORKSPACE_VERSION);
+    expect(WORKSPACE_VERSION).toBe(1);
+
+    const storage = memoryStorage();
+    expect(savePersistedWorkspace(storage, persisted, [], opts)).toBe(true);
+    const loaded = loadPersistedWorkspace(storage, opts);
+    expect(loaded.version).toBe(1);
+    expect(loaded.detachedWindows).toEqual([
+      {
+        id: "waylode-popout-diff-1",
+        kind: "diff",
+        repoPath: "/r/a",
+        bounds: { x: 120, y: 81, width: 1180, height: 820, maximized: false },
+      },
+      {
+        id: "waylode-popout-terminal-2",
+        kind: "terminal",
+        repoPath: null,
+      },
+    ]);
+  });
+
+  it("sanitizes, deduplicates, caps detachedWindows, and rejects non-finite or undersized bounds", () => {
+    const tooMany = Array.from({ length: MAX_DETACHED_WINDOWS + 5 }, (_, idx) => ({
+      id: `waylode-popout-diff-${idx}`,
+      kind: "diff",
+      repoPath: `/r/repo-${idx}`,
+    }));
+    const storage = memoryStorage({
+      [STORAGE_KEY_WORKSPACE]: JSON.stringify({
+        version: 1,
+        tabs: [{ path: "/r/a", pinned: false, viewTab: "work", searchQuery: "", selectedBranch: null }],
+        activePath: "/r/a",
+        recents: [],
+        lastClosed: [],
+        detachedWindows: [
+          null,
+          { id: "", kind: "diff", repoPath: "/r/a" },
+          { id: "bad id with spaces", kind: "diff", repoPath: "/r/a" },
+          { id: "waylode-popout-unknown-1", kind: "browser", repoPath: "/r/a" },
+          { id: "waylode-popout-badpath-1", kind: "diff", repoPath: "\0bad" },
+          {
+            id: "waylode-popout-diff-0",
+            kind: "diff",
+            repoPath: "/r/first",
+            bounds: { x: 10, y: 20, width: 100, height: 80, maximized: false },
+          },
+          {
+            id: "waylode-popout-diff-0",
+            kind: "terminal",
+            repoPath: "/r/duplicate",
+          },
+          {
+            id: "waylode-popout-terminal-nan",
+            kind: "terminal",
+            repoPath: "/r/second",
+            bounds: { x: "NaN", y: 0, width: 960, height: 620, maximized: false },
+          },
+          ...tooMany,
+        ],
+      }),
+    });
+
+    const loaded = loadPersistedWorkspace(storage, opts);
+    expect(loaded.tabs).toHaveLength(1);
+    expect(loaded.detachedWindows).toHaveLength(MAX_DETACHED_WINDOWS);
+    // First valid entry for `waylode-popout-diff-0` wins; undersized bounds were dropped.
+    expect(loaded.detachedWindows?.[0]).toEqual({
+      id: "waylode-popout-diff-0",
+      kind: "diff",
+      repoPath: "/r/first",
+    });
+    // Non-finite bounds were dropped while preserving the window entry.
+    expect(loaded.detachedWindows?.[1]).toEqual({
+      id: "waylode-popout-terminal-nan",
+      kind: "terminal",
+      repoPath: "/r/second",
+    });
+  });
+
+  it("falls back to workspace backup when primary JSON is corrupt while preserving detachedWindows", () => {
+    const storage = memoryStorage({
+      [STORAGE_KEY_WORKSPACE]: "{corrupt-json",
+      [STORAGE_KEY_WORKSPACE_BACKUP]: JSON.stringify({
+        version: 1,
+        tabs: [{ path: "/r/a", pinned: false, viewTab: "work", searchQuery: "", selectedBranch: null }],
+        activePath: "/r/a",
+        recents: ["/r/a"],
+        lastClosed: [],
+        detachedWindows: [
+          {
+            id: "waylode-popout-diff-bak",
+            kind: "diff",
+            repoPath: "/r/a",
+            bounds: { x: 50, y: 60, width: 1180, height: 820, maximized: false },
+          },
+        ],
+      }),
+    });
+    const loaded = loadPersistedWorkspace(storage, opts);
+    expect(loaded.tabs.map((t) => t.path)).toEqual(["/r/a"]);
+    expect(loaded.detachedWindows).toEqual([
+      {
+        id: "waylode-popout-diff-bak",
+        kind: "diff",
+        repoPath: "/r/a",
+        bounds: { x: 50, y: 60, width: 1180, height: 820, maximized: false },
+      },
+    ]);
+  });
+
+  it("preserves detachedWindows on same-epoch snapshot and clears them when epoch advances", () => {
+    const first = openTab(emptyWorkspace(), "/r/a", opts);
+    if (!first.ok) throw new Error("open");
+    const existing = workspaceToPersisted(first.workspace, {}, 3, [
+      { id: "waylode-popout-diff-1", kind: "diff", repoPath: "/r/a" },
+    ]);
+    const sameEpochWithoutDetached = workspaceToPersisted(first.workspace, {}, 3);
+    const preserved = coalescePersistedWorkspace(existing, sameEpochWithoutDetached, opts);
+    expect(preserved.detachedWindows).toEqual([
+      { id: "waylode-popout-diff-1", kind: "diff", repoPath: "/r/a" },
+    ]);
+
+    const nextEpochClosed = workspaceToPersisted(first.workspace, {}, 4, []);
+    const cleared = coalescePersistedWorkspace(existing, nextEpochClosed, opts);
+    expect(cleared.detachedWindows).toBeUndefined();
   });
 });

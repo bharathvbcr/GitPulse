@@ -210,6 +210,14 @@
   import { applyReduceMotion } from "./lib/motion/motionPreference";
   import { installTransparencyPreference } from "./lib/ui/transparencyPreference";
   import { installWindowStatePersistence } from "./lib/desktop/windowState";
+  import {
+    DETACHED_WINDOW_BOUNDS_EVENT,
+    DETACHED_WINDOW_CLOSED_EVENT,
+  } from "./lib/repos/persist";
+  import type {
+    DetachedWindowBoundsEvent,
+    DetachedWindowClosedEvent,
+  } from "./lib/windowing/popout";
   import { askChoice, askConfirm, isPromptOpen } from "./lib/stores/modalStore";
   import { sessionByNativeId, terminalSessions } from "./lib/terminal/sessionRegistry";
   import { focusTerminalSession } from "./lib/terminal/sessionFocus";
@@ -1383,6 +1391,16 @@
         subscribeNativeShell,
         takePendingOpen,
         restoreWorkspace: () => repoStore.restoreWorkspace(),
+        restoreDetachedWindows: isPopoutMode
+          ? async () => {}
+          : async () => {
+              const detached = repoStore.getDetachedWindows();
+              if (detached.length === 0) return;
+              const { restoreDetachedWindows } = await import("./lib/windowing/popout");
+              await restoreDetachedWindows(detached, {
+                onError: (_entry, err) => diagnostics.warn("boot:detached-windows-restore", err),
+              });
+            },
         safeMode: async () => (await crashDeps.safeMode()).active,
         openRepo: openFromExternal,
         syncRecentMenu: () => syncRecentMenu([...get(repoStore).recentRepos]),
@@ -1406,6 +1424,32 @@
       [...$repoStore.recentRepos],
       shellHandlers,
     );
+
+    // Single-writer discipline: detached popout windows emit move, resize, and
+    // close events to the main window, which is the only writer of
+    // `gitpulse_workspace_v1`.
+    if (!isPopoutMode && isTauri()) {
+      void listen<DetachedWindowBoundsEvent>(DETACHED_WINDOW_BOUNDS_EVENT, (event) => {
+        const payload = event.payload;
+        if (!payload?.id || !payload.bounds) return;
+        repoStore.updateDetachedWindowBounds(payload.id, payload.bounds, {
+          kind: payload.kind,
+          repoPath: payload.repoPath ?? null,
+        });
+      }).then(
+        (unlisten) => track(unlisten),
+        (err) => diagnostics.warn("boot:detached-window-bounds", err),
+      );
+
+      void listen<DetachedWindowClosedEvent>(DETACHED_WINDOW_CLOSED_EVENT, (event) => {
+        const id = event.payload?.id;
+        if (!id) return;
+        repoStore.unregisterDetachedWindow(id);
+      }).then(
+        (unlisten) => track(unlisten),
+        (err) => diagnostics.warn("boot:detached-window-closed", err),
+      );
+    }
 
     // Sessions ended together by one external signal: say what ended them and
     // offer to resume their Claude conversations.

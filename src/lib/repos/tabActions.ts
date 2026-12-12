@@ -15,6 +15,7 @@ import { identityKey, sameRepo, type PathIdentityOptions } from "./paths";
 import {
   emptyWorkspace,
   loadPersistedWorkspace,
+  type PersistedDetachedWindow,
   type StorageLike,
   type ViewTab,
 } from "./persist";
@@ -135,7 +136,7 @@ export interface TabActionsDeps {
   commitEdit(closed?: readonly string[]): void;
   flushPersist(force?: boolean): void;
   suspendPersist(): () => void;
-  resetLoadedWorkspace(epoch: number): void;
+  resetLoadedWorkspace(epoch: number, detachedWindows?: readonly PersistedDetachedWindow[]): void;
   getOpenEpoch(): number;
   bumpOpenEpoch(): number;
   setError(error: string | null): void;
@@ -969,7 +970,7 @@ export function createTabActions(deps: TabActionsDeps) {
       const resumePersist = deps.suspendPersist();
       try {
         const persisted = loadPersistedWorkspace(storage, options);
-        deps.resetLoadedWorkspace(persisted.epoch ?? 0);
+        deps.resetLoadedWorkspace(persisted.epoch ?? 0, persisted.detachedWindows ?? []);
         deps.replaceWorkspace({
           ...emptyWorkspace(),
           recents: persisted.recents,

@@ -220,6 +220,11 @@ export async function installWindowStatePersistence(
   try {
     const { getCurrentWindow, availableMonitors } = await import("@tauri-apps/api/window");
     const win = getCurrentWindow();
+    // Only the main window owns `gitpulse_window_state`; detached popouts
+    // persist their own bounds inside `gitpulse_workspace_v1.detachedWindows`.
+    if (typeof win.label === "string" && win.label !== "main") {
+      return () => {};
+    }
 
     const monitors = (await availableMonitors()).map((monitor) => ({
       x: monitor.position.x,

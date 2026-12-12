@@ -12,6 +12,7 @@ export type BootStepName =
   | "native-shell"
   | "pending-open"
   | "workspace-restore"
+  | "detached-windows-restore"
   | "open-pending"
   | "recent-menu"
   | "repo-changed-listen";
@@ -20,6 +21,8 @@ export interface BootStepDeps {
   subscribeNativeShell(handlers: NativeShellHandlers): Promise<() => void>;
   takePendingOpen(): Promise<string | null>;
   restoreWorkspace(): Promise<void>;
+  /** Reopens detached diff/terminal popout windows saved in the workspace manifest. */
+  restoreDetachedWindows?(): Promise<void>;
   /** True when a crash loop put this launch in safe mode: the saved session is left alone. */
   safeMode(): Promise<boolean>;
   /** openFromExternal — applies a pending external open intent. */
@@ -68,12 +71,12 @@ export async function runBootSequence(
   await guarded("pending-open", async () => {
     pending = await deps.takePendingOpen();
   });
+  let safe = false;
   await guarded("workspace-restore", async () => {
     // Safe mode skips the saved tabs and terminals, which are the likeliest
     // thing to crash again. A check that fails is reported, not read as "no
     // safe mode" silently; the person's saved session is then restored, since
     // losing it on a failed check would be the worse mistake.
-    let safe = false;
     try {
       safe = await deps.safeMode();
     } catch (err) {
@@ -81,6 +84,10 @@ export async function runBootSequence(
     }
     if (safe) return;
     await deps.restoreWorkspace();
+  });
+  await guarded("detached-windows-restore", async () => {
+    if (safe) return;
+    await deps.restoreDetachedWindows?.();
   });
   await guarded("open-pending", async () => {
     if (pending) await deps.openRepo(pending);

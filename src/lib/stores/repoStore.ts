@@ -32,10 +32,16 @@ import {
 } from "../repos/paths";
 import {
   browserStorage,
+  MAX_DETACHED_WINDOWS,
+  sanitizeDetachedBounds,
+  sanitizeDetachedWindows,
   savePersistedWorkspace,
   workspaceToPersisted,
+  type PersistedDetachedWindow,
   type ViewTab,
 } from "../repos/persist";
+import type { WindowRect } from "../desktop/windowState";
+import type { PopoutKind } from "../windowing/popout";
 import { emptyWorkspace, MAX_OPEN_TABS, type WorkspaceTabs } from "../repos/tabModel";
 import * as workspaceSync from "../codeintel/workspaceSync";
 import { autoInit } from "../codeintel/autoInit";
@@ -188,9 +194,20 @@ const MENU_RECENT_CAP = 12;
 /** Trailing debounce for localStorage writes and the native-menu rebuild. */
 const PERSIST_DEBOUNCE_MS = 300;
 
+function isPopoutWindowContext(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    typeof window.location?.search === "string" &&
+    /[?&]popout=(diff|terminal)\b/.test(window.location.search)
+  );
+}
+
 export function createRepoStore(deps: RepoStoreDeps = {}) {
   const invokeFn = deps.invoke ?? (invoke as InvokeFn);
-  const storage = deps.storage === undefined ? browserStorage() : deps.storage;
+  // Single-writer discipline: detached popout webviews never write
+  // `gitpulse_workspace_v1`; they emit lifecycle events to the main window.
+  const storage =
+    deps.storage === undefined ? (isPopoutWindowContext() ? null : browserStorage()) : deps.storage;
   const options: PathIdentityOptions = {
     caseInsensitive: deps.caseInsensitive ?? isCaseInsensitiveFs(),
   };
@@ -257,6 +274,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
   let persistTimer: ReturnType<typeof setTimeout> | null = null;
   let workspaceEpoch = 0;
   let droppedPaths: string[] = [];
+  let detachedWindows: PersistedDetachedWindow[] = [];
   let persistSuspended = 0;
 
   let publishHeld = 0;
@@ -349,12 +367,20 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       persistTimer = null;
     }
     if (persistSuspended > 0) return;
-    const data = workspaceToPersisted(internal.workspace, internal.sessions, workspaceEpoch);
+    const data = workspaceToPersisted(
+      internal.workspace,
+      internal.sessions,
+      workspaceEpoch,
+      detachedWindows,
+    );
     const recents = internal.workspace.recents.slice(0, MENU_RECENT_CAP);
     const payload = JSON.stringify({ data, recents, dropped: droppedPaths });
     if (!force && payload === lastPersistedPayload) return;
     const closed = droppedPaths.slice();
-    if (!savePersistedWorkspace(storage, data, closed, options)) {
+    if (!storage) {
+      lastPersistedPayload = payload;
+      droppedPaths = [];
+    } else if (!savePersistedWorkspace(storage, data, closed, options)) {
       lastPersistedPayload = null;
       if (typeof setTimeout !== "undefined" && persistTimer === null) {
         persistTimer = setTimeout(() => flushPersist(), PERSIST_DEBOUNCE_MS);
@@ -366,7 +392,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     const recentsJson = JSON.stringify(recents);
     if (recentsJson !== lastSentRecentsJson) {
       lastSentRecentsJson = recentsJson;
-      void invokeFn("cmd_set_recent_menu", { paths: recents }).catch((error) => {
+      void Promise.resolve(invokeFn("cmd_set_recent_menu", { paths: recents })).catch((error) => {
         if (lastSentRecentsJson === recentsJson) lastSentRecentsJson = null;
         diagnostics.warn("desktop:recent-menu", error);
       });
@@ -654,9 +680,10 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         flushPersist(true);
       };
     },
-    resetLoadedWorkspace: (epoch) => {
+    resetLoadedWorkspace: (epoch, restoredDetachedWindows) => {
       workspaceEpoch = epoch;
       droppedPaths = [];
+      detachedWindows = sanitizeDetachedWindows(restoredDetachedWindows);
     },
     getOpenEpoch: () => openEpoch,
     bumpOpenEpoch: () => ++openEpoch,
@@ -1440,6 +1467,71 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
           }),
         { target: { tabId: session.id, path: session.path } },
       );
+    },
+    getDetachedWindows: (): PersistedDetachedWindow[] =>
+      detachedWindows.map((entry) => ({
+        ...entry,
+        ...(entry.bounds ? { bounds: { ...entry.bounds } } : {}),
+      })),
+    registerDetachedWindow: (entry: PersistedDetachedWindow): void => {
+      const sanitized = sanitizeDetachedWindows([entry])[0];
+      if (!sanitized) return;
+      const idx = detachedWindows.findIndex((item) => item.id === sanitized.id);
+      if (idx >= 0) {
+        detachedWindows = [
+          ...detachedWindows.slice(0, idx),
+          {
+            ...detachedWindows[idx],
+            ...sanitized,
+            bounds: sanitized.bounds ?? detachedWindows[idx].bounds,
+          },
+          ...detachedWindows.slice(idx + 1),
+        ];
+      } else {
+        detachedWindows = [...detachedWindows, sanitized].slice(-MAX_DETACHED_WINDOWS);
+      }
+      commitEdit();
+      flushPersist();
+    },
+    updateDetachedWindowBounds: (
+      id: string,
+      bounds: WindowRect,
+      fallback?: { kind: PopoutKind; repoPath: string | null },
+    ): void => {
+      const sanitizedBounds = sanitizeDetachedBounds(bounds);
+      if (!sanitizedBounds) return;
+      const idx = detachedWindows.findIndex((item) => item.id === id);
+      if (idx >= 0) {
+        const current = detachedWindows[idx];
+        // Preserve the last normal geometry when maximized so un-maximizing
+        // restores the user's preferred window size instead of full-screen.
+        const nextBounds: WindowRect =
+          sanitizedBounds.maximized && current.bounds && !current.bounds.maximized
+            ? { ...current.bounds, maximized: true }
+            : sanitizedBounds;
+        detachedWindows = [
+          ...detachedWindows.slice(0, idx),
+          { ...current, bounds: nextBounds },
+          ...detachedWindows.slice(idx + 1),
+        ];
+      } else if (fallback) {
+        const sanitized = sanitizeDetachedWindows([
+          { id, kind: fallback.kind, repoPath: fallback.repoPath, bounds: sanitizedBounds },
+        ])[0];
+        if (!sanitized) return;
+        detachedWindows = [...detachedWindows, sanitized].slice(-MAX_DETACHED_WINDOWS);
+      } else {
+        return;
+      }
+      commitEdit();
+      persist();
+    },
+    unregisterDetachedWindow: (id: string): void => {
+      const next = detachedWindows.filter((item) => item.id !== id);
+      if (next.length === detachedWindows.length) return;
+      detachedWindows = next;
+      commitEdit();
+      flushPersist();
     },
   };
 
