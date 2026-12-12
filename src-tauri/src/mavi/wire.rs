@@ -1302,6 +1302,9 @@ pub(crate) struct Prepared {
     /// tool runs exactly what the agent asked for, never a page copy with a
     /// `[REDACTED]` marker or a trimmed body in it.
     pub raw: Option<Value>,
+    /// Pre-slimmed, secret-redacted tool outputs extracted before `slim()`
+    /// trims `mavi-event` payloads at 32 KiB, fed into `ExecutionStore`.
+    pub raw_tool_outputs: Vec<super::exec_store::RawToolOutput>,
 }
 
 /// The page copy of a permission request whose input is too large or could
@@ -1333,17 +1336,33 @@ pub(crate) fn prepare(line: String) -> Prepared {
             keep: true,
             value: None,
             raw: None,
+            raw_tool_outputs: Vec::new(),
         };
     };
-    if value.get("type").and_then(Value::as_str) == Some("stream_event") {
+    let line_type = value.get("type").and_then(Value::as_str);
+    if line_type == Some("stream_event") {
         return Prepared {
             signal,
             text: capped(line),
             keep: false,
             value: Some(value),
             raw: None,
+            raw_tool_outputs: Vec::new(),
         };
     }
+    if line_type == Some("mavi_exec_output_delta") {
+        // Command output deltas flow to ExecutionStore and `mavi-exec-stream`
+        // (redacted there); they are live-only and never kept in the replay ring.
+        return Prepared {
+            signal,
+            text: String::new(),
+            keep: false,
+            value: Some(value),
+            raw: None,
+            raw_tool_outputs: Vec::new(),
+        };
+    }
+    let raw_tool_outputs = super::exec_store::extract_raw_tool_outputs(&value);
     let raw = matches!(signal, Signal::PermissionRequest { .. }).then(|| value.clone());
     slim(&mut value);
     let text = value.to_string();
@@ -1356,6 +1375,7 @@ pub(crate) fn prepare(line: String) -> Prepared {
             keep: true,
             value,
             raw,
+            raw_tool_outputs,
         };
     }
     let redacted = dc_redact::redact_secrets(&text);
@@ -1375,6 +1395,7 @@ pub(crate) fn prepare(line: String) -> Prepared {
                     keep: true,
                     value,
                     raw,
+                    raw_tool_outputs,
                 };
             }
             Err(_) => {
@@ -1387,6 +1408,7 @@ pub(crate) fn prepare(line: String) -> Prepared {
                     keep: true,
                     value: parsed,
                     raw: None,
+                    raw_tool_outputs,
                 };
             }
         }
@@ -1397,6 +1419,7 @@ pub(crate) fn prepare(line: String) -> Prepared {
         keep: true,
         value: Some(value),
         raw,
+        raw_tool_outputs,
     }
 }
 

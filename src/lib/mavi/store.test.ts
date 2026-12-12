@@ -36,12 +36,14 @@ vi.mock("./client", () => ({
     host.entries = handler;
     return () => {};
   },
+  onMaviExecStream: async () => () => {},
   onMaviStatus: async (handler: Handler<MaviSummary>) => {
     host.status = handler as (summary: unknown) => void;
     return () => {};
   },
   maviClient: {
     list: vi.fn(async () => host.live),
+    execGraph: vi.fn(async () => null),
     start: vi.fn(async (request: { repoPath?: string; host?: string; dir?: string; mode: string; resume?: string }) => {
       host.started.push(request);
       host.nextId += 1;

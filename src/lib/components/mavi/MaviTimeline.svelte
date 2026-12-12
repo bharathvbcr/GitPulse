@@ -50,7 +50,7 @@
     type ScrollMetrics,
   } from "../../mavi/scrollPin";
   import { LAYERS } from "../../ui/layers";
-  import type { ThreadState, ThreadWorkSummary, TurnEndItem } from "../../mavi/types";
+  import type { ThreadState, ThreadWorkSummary, ToolItem, TurnEndItem } from "../../mavi/types";
 
   let {
     thread,
@@ -68,6 +68,7 @@
     onAnswer,
     onShowTurn,
     onOpenFile,
+    onInspectTool,
     onOpenAttachment,
     onRegenerateSummary,
     onDismissSummary,
@@ -87,6 +88,7 @@
     onAnswer: (requestId: string, decision: "allow" | "deny", message?: string) => Promise<void>;
     onShowTurn: (turn: number) => void;
     onOpenFile: (path: string) => void;
+    onInspectTool?: (tool: ToolItem) => void;
     onOpenAttachment?: (relPath: string) => void;
     onRegenerateSummary?: () => void;
     onDismissSummary?: () => void;
@@ -325,6 +327,7 @@
               activity={row.running ? thread.activity : null}
               defaultExpanded={expandTools}
               {onOpenFile}
+              {onInspectTool}
             />
           </div>
         {:else if row.kind === "approval"}

@@ -22,6 +22,7 @@
     activity = null,
     defaultExpanded = false,
     onOpenFile,
+    onInspectTool,
   }: {
     tools: readonly ToolItem[];
     summary: string;
@@ -32,7 +33,12 @@
     activity?: string | null;
     defaultExpanded?: boolean;
     onOpenFile: (path: string) => void;
+    onInspectTool?: (tool: ToolItem) => void;
   } = $props();
+
+  function isSubagentTool(name: string): boolean {
+    return name === "Task" || name === "Agent";
+  }
 
   let userToggled = false;
   let expanded = $state(untrack(() => defaultExpanded));
@@ -98,8 +104,20 @@
     {/if}
   </button>
   {#if running && !expanded}
-    <div class="mavi-live text-meta text-textMuted truncate">
-      <span class="animate-pulse">{activity ?? `${running.name}: ${describeTool(running, root)}`}</span>
+    <div class="mavi-live flex items-center gap-2 text-meta text-textMuted min-w-0">
+      <span class="animate-pulse truncate">{activity ?? `${running.name}: ${describeTool(running, root)}`}</span>
+      {#if onInspectTool}
+        <button
+          type="button"
+          class="gp-chip shrink-0"
+          data-tone={isSubagentTool(running.name) ? "accent" : "neutral"}
+          data-testid="mavi-inspect-tool-btn"
+          title="Open in Execution Inspector"
+          onclick={() => onInspectTool(running)}
+        >
+          Inspect
+        </button>
+      {/if}
     </div>
   {/if}
   {#if editedFiles.length}
@@ -118,27 +136,42 @@
         {@const path = toolPath(tool)}
         {@const statusText = statusWord(tool)}
         <li>
-          <button
-            class="mavi-call-row rounded flex items-center gap-2 w-full text-left text-meta"
-            aria-expanded={openCall === tool.id}
-            onclick={() => (openCall = openCall === tool.id ? null : tool.id)}
-          >
-            <ChevronRight size={11} class="mavi-chevron shrink-0 text-faint {openCall === tool.id ? 'mavi-chevron-open' : ''}" aria-hidden="true" />
-            <span class="mavi-tool-name font-medium text-textPrimary shrink-0">{tool.name}</span>
-            <span class="truncate font-mono text-textMuted flex-1 min-w-0">{describeTool(tool, root)}</span>
-            {#if statusText}
-              <span
-                class="shrink-0 text-micro inline-flex items-center gap-1"
-                class:text-danger={tool.status === "error"}
-                class:text-warn={tool.status === "denied" || tool.status === "interrupted"}
-                class:text-accent={tool.status === "running"}
-                class:text-textMuted={tool.status === "ok"}
+          <div class="mavi-call-row rounded flex items-center gap-1.5 w-full text-meta">
+            <button
+              type="button"
+              class="flex items-center gap-2 flex-1 min-w-0 text-left"
+              aria-expanded={openCall === tool.id}
+              onclick={() => (openCall = openCall === tool.id ? null : tool.id)}
+            >
+              <ChevronRight size={11} class="mavi-chevron shrink-0 text-faint {openCall === tool.id ? 'mavi-chevron-open' : ''}" aria-hidden="true" />
+              <span class="mavi-tool-name font-medium text-textPrimary shrink-0">{tool.name}</span>
+              <span class="truncate font-mono text-textMuted flex-1 min-w-0">{describeTool(tool, root)}</span>
+              {#if statusText}
+                <span
+                  class="shrink-0 text-micro inline-flex items-center gap-1"
+                  class:text-danger={tool.status === "error"}
+                  class:text-warn={tool.status === "denied" || tool.status === "interrupted"}
+                  class:text-accent={tool.status === "running"}
+                  class:text-textMuted={tool.status === "ok"}
+                >
+                  {#if tool.status === "denied"}<Ban size={10} aria-hidden="true" />{/if}
+                  {statusText}
+                </span>
+              {/if}
+            </button>
+            {#if onInspectTool}
+              <button
+                type="button"
+                class="gp-chip shrink-0"
+                data-tone={isSubagentTool(tool.name) ? "accent" : "neutral"}
+                data-testid="mavi-inspect-tool-btn"
+                title="Open in Execution Inspector"
+                onclick={() => onInspectTool(tool)}
               >
-                {#if tool.status === "denied"}<Ban size={10} aria-hidden="true" />{/if}
-                {statusText}
-              </span>
+                Inspect
+              </button>
             {/if}
-          </button>
+          </div>
           {#if openCall === tool.id}
             <div class="mavi-call-body">
               {#if isEditTool(tool.name) && tool.patch}

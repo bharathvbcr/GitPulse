@@ -124,6 +124,32 @@ pub fn translate_codex_notification(notif: &CodexNotification) -> TranslatedCode
                 );
             }
         }
+        "item/commandExecution/outputDelta"
+        | "commandExecution/outputDelta"
+        | "codex/event/exec_command_output_delta" => {
+            if let Some(delta) = extract_delta_text(params) {
+                let item_id = params
+                    .get("itemId")
+                    .or_else(|| params.get("item_id"))
+                    .or_else(|| params.get("callId"))
+                    .or_else(|| params.get("call_id"))
+                    .or_else(|| params.pointer("/item/id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("cmd");
+                let stream = params
+                    .get("stream")
+                    .and_then(Value::as_str)
+                    .unwrap_or("stdout");
+                out.lines.push(super::wire::synthetic(
+                    "mavi_exec_output_delta",
+                    json!({
+                        "tool_use_id": item_id,
+                        "stream": stream,
+                        "delta": delta,
+                    }),
+                ));
+            }
+        }
         "item/started" | "item/completed" => {
             let item = params.get("item").unwrap_or(params);
             let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
@@ -1023,6 +1049,23 @@ mod tests {
         let prep_done = wire::prepare(completed.lines[0].clone());
         assert_eq!(prep_done.signal, Signal::TurnEnded);
         assert_eq!(prep_done.value.unwrap()["total_cost_usd"], 0.125);
+
+        let output_delta = translate_codex_notification(&CodexNotification {
+            method: "item/commandExecution/outputDelta".into(),
+            params: json!({
+                "itemId": "cmd-42",
+                "stream": "stdout",
+                "delta": "Compiling gitpulse-auth v0.4.2\n"
+            }),
+        });
+        assert_eq!(output_delta.lines.len(), 1);
+        let prep_out = wire::prepare(output_delta.lines[0].clone());
+        assert!(!prep_out.keep);
+        assert!(prep_out.text.is_empty());
+        let val = prep_out.value.unwrap();
+        assert_eq!(val["type"], "mavi_exec_output_delta");
+        assert_eq!(val["tool_use_id"], "cmd-42");
+        assert_eq!(val["delta"], "Compiling gitpulse-auth v0.4.2\n");
     }
 
     #[test]

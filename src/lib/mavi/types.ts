@@ -312,3 +312,108 @@ export interface ThreadWorkSummary {
   readonly truncated?: boolean;
   readonly warnings?: readonly string[];
 }
+
+/** `ExecNodeKind` in src-tauri/src/mavi/exec_store.rs. */
+export type ExecNodeKind = "tool" | "subagent";
+
+/** `ExecNodeStatus` in src-tauri/src/mavi/exec_store.rs. */
+export type ExecNodeStatus = "running" | "ok" | "error" | "denied" | "interrupted";
+
+/** `ExecProseKind` in src-tauri/src/mavi/exec_store.rs. */
+export type ExecProseKind = "text" | "thinking";
+
+/** `ExecContextTelemetry` in src-tauri/src/mavi/exec_store.rs. */
+export interface ExecContextTelemetry {
+  model: string | null;
+  effective_window: number | null;
+  autocompact_threshold: number | null;
+  autocompact_enabled: boolean;
+  context_used_tokens: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_creation_tokens: number;
+  thinking_tokens: number;
+  cache_hit_ratio: number;
+  cost_usd: number;
+}
+
+/** `ExecTurnSnapshot` in src-tauri/src/mavi/exec_store.rs. */
+export interface ExecTurnSnapshot {
+  readonly turn: number;
+  readonly seq: number;
+  readonly input_tokens: number;
+  readonly output_tokens: number;
+  readonly cache_read_tokens: number;
+  readonly cache_creation_tokens: number;
+  readonly thinking_tokens: number;
+  readonly context_used_tokens: number;
+  readonly cost_usd: number;
+}
+
+/** `ExecProseEntry` in src-tauri/src/mavi/exec_store.rs. */
+export interface ExecProseEntry {
+  readonly seq: number;
+  readonly kind: ExecProseKind;
+  readonly text: string;
+  readonly at_ms: number;
+}
+
+/** `ExecNode` in src-tauri/src/mavi/exec_store.rs. */
+export interface ExecNode {
+  readonly id: string;
+  parent_id: string | null;
+  kind: ExecNodeKind;
+  name: string;
+  label: string;
+  status: ExecNodeStatus;
+  readonly turn: number;
+  readonly seq: number;
+  readonly started_at_ms: number;
+  ended_at_ms: number | null;
+  exit_code: number | null;
+  output: string;
+  output_bytes: number;
+  output_evicted: boolean;
+  prose: ExecProseEntry[];
+}
+
+/** `MaviExecGraph` in src-tauri/src/mavi/exec_store.rs (`cmd_mavi_exec_graph`). */
+export interface MaviExecGraph {
+  readonly session_id: string;
+  context: ExecContextTelemetry;
+  turns: ExecTurnSnapshot[];
+  nodes: ExecNode[];
+  total_output_bytes: number;
+  evicted_output_bytes: number;
+  last_seq: number;
+}
+
+/** `ExecStreamUpdate` in src-tauri/src/mavi/exec_store.rs (`mavi-exec-stream`). */
+export type ExecStreamUpdate =
+  | { readonly kind: "context"; readonly context: ExecContextTelemetry }
+  | { readonly kind: "turn_snapshot"; readonly snapshot: ExecTurnSnapshot }
+  | { readonly kind: "node_upsert"; readonly node: ExecNode }
+  | {
+      readonly kind: "output_chunk";
+      readonly node_id: string;
+      readonly seq: number;
+      readonly chunk: string;
+      readonly replace: boolean;
+      readonly output_bytes: number;
+      readonly total_output_bytes: number;
+    }
+  | { readonly kind: "subagent_prose"; readonly node_id: string; readonly entry: ExecProseEntry }
+  | {
+      readonly kind: "output_evicted";
+      readonly node_id: string;
+      readonly evicted_bytes: number;
+      readonly total_output_bytes: number;
+    };
+
+/** The `mavi-exec-stream` event payload. */
+export interface MaviExecStreamPayload {
+  readonly id: string;
+  readonly seq: number;
+  readonly updates: ExecStreamUpdate[];
+}

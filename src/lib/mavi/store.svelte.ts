@@ -8,6 +8,7 @@
  * showing.
  */
 import { applyLine, continueInNewSession, emptyThread } from "./reduce";
+import { applyExecUpdates, emptyExecGraph } from "./execGraph";
 import { fallbackTitleForAttachments, mergeAttachments, toAttachmentInputs } from "./attachments";
 import { changedPaths } from "./files";
 import {
@@ -21,7 +22,7 @@ import {
   type SharedContextKind,
 } from "./sharedContext";
 import { childTabs, closeThreadChildren } from "./childTabs.svelte";
-import { maviClient, onMaviEvents, onMaviStatus, type MaviModeId, type StartRequest } from "./client";
+import { maviClient, onMaviEvents, onMaviExecStream, onMaviStatus, type MaviModeId, type StartRequest } from "./client";
 import {
   readThreadRecords,
   threadStatus,
@@ -31,8 +32,11 @@ import {
   type ThreadStatus,
 } from "./threads";
 import type {
+  ExecStreamUpdate,
   MaviAttachmentDraft,
   MaviEntry,
+  MaviExecGraph,
+  MaviExecStreamPayload,
   MaviSummary,
   MaviSummaryEngine,
   MaviTarget,
@@ -200,6 +204,8 @@ class MaviStore {
   records = $state<ThreadRecord[]>([]);
   summaries = $state<Record<string, MaviSummary>>({});
   timelines = $state<Record<string, ThreadState>>({});
+  /** Per-thread execution inspector graph (context telemetry, tool output buffers, subagent tree). */
+  execGraphs = $state<Record<string, MaviExecGraph>>({});
   /** Messages written while a turn runs, sent in order when it ends. */
   queues = $state<Record<string, string[]>>({});
   /** Attachments queued in strict index lockstep with `queues`. */
@@ -227,6 +233,7 @@ class MaviStore {
   summaryErrors = $state<Record<string, string>>({});
   #started = false;
   #buffer = new Map<string, MaviEntry[]>();
+  #execBuffer = new Map<string, { seq: number; updates: ExecStreamUpdate[] }[]>();
   #loading = new Set<string>();
   #flushing = new Set<string>();
   #loads = new Map<string, Promise<void>>();
@@ -257,6 +264,7 @@ class MaviStore {
         if (known.has(key) && !this.drafts[key]) this.drafts[key] = text;
       }
       await onMaviEvents((id, entries) => this.#onEntries(id, entries));
+      await onMaviExecStream((payload) => this.#onExecStream(payload));
       await onMaviStatus((summary) => this.#onSummary(summary));
       this.#started = true;
     }
@@ -286,6 +294,10 @@ class MaviStore {
 
   summaryOf(record: ThreadRecord): MaviSummary | null {
     return record.sessionId ? (this.summaries[record.sessionId] ?? null) : null;
+  }
+
+  execGraphOf(key: string): MaviExecGraph | null {
+    return this.execGraphs[key] ?? null;
   }
 
   status(record: ThreadRecord): ThreadStatus {
@@ -512,6 +524,19 @@ class MaviStore {
     for (const entry of entries) applyLine(timeline, entry.line, entry.seq, entry.at_ms ?? null);
   }
 
+  #onExecStream(payload: MaviExecStreamPayload): void {
+    const record = this.recordFor(payload.id);
+    if (!record || !payload.updates?.length) return;
+    if (this.#loading.has(record.key)) {
+      const pending = this.#execBuffer.get(record.key) ?? [];
+      pending.push({ seq: payload.seq, updates: payload.updates });
+      this.#execBuffer.set(record.key, pending);
+      return;
+    }
+    const current = this.execGraphs[record.key] ?? emptyExecGraph(payload.id);
+    this.execGraphs[record.key] = applyExecUpdates(current, payload.updates, payload.seq);
+  }
+
   /**
    * Opens a thread in a pane (the focused one unless `paneId` names another),
    * replays what the host kept, then follows it live.
@@ -551,10 +576,18 @@ class MaviStore {
     this.#loading.add(record.key);
     const timeline = this.timelines[record.key] ?? emptyThread();
     try {
-      const replay = await maviClient.events(record.sessionId, timeline.lastSeq);
+      const [replay, execSnapshot] = await Promise.all([
+        maviClient.events(record.sessionId, timeline.lastSeq),
+        maviClient.execGraph(record.sessionId).catch(() => null),
+      ]);
       // Forgotten while the replay was on its way: nothing to fill.
       if (!this.record(record.key)) return;
       this.timelines[record.key] = timeline;
+      if (execSnapshot) {
+        this.execGraphs[record.key] = execSnapshot;
+      } else if (!this.execGraphs[record.key]) {
+        this.execGraphs[record.key] = emptyExecGraph();
+      }
       const live = this.timelines[record.key]!;
       for (const entry of replay.entries) applyLine(live, entry.line, entry.seq, entry.at_ms ?? null);
       this.#onSummary(replay.summary);
@@ -568,6 +601,15 @@ class MaviStore {
       this.#buffer.delete(record.key);
       const live = this.timelines[record.key];
       if (live) for (const entry of buffered) applyLine(live, entry.line, entry.seq, entry.at_ms ?? null);
+      const bufferedExec = this.#execBuffer.get(record.key) ?? [];
+      this.#execBuffer.delete(record.key);
+      if (bufferedExec.length > 0 && this.record(record.key)) {
+        let current = this.execGraphs[record.key] ?? emptyExecGraph(record.sessionId ?? "");
+        for (const batch of bufferedExec) {
+          current = applyExecUpdates(current, batch.updates, batch.seq);
+        }
+        this.execGraphs[record.key] = current;
+      }
     }
   }
 
@@ -602,6 +644,7 @@ class MaviStore {
     this.records = [record, ...this.records];
     this.summaries[summary.id] = summary;
     this.timelines[record.key] = emptyThread();
+    this.execGraphs[record.key] = emptyExecGraph();
     this.#persist();
     this.#place(record.key, paneId);
     // Anything the agent printed before the record existed (a startup hook).
@@ -980,6 +1023,7 @@ class MaviStore {
     }
     this.records = this.records.filter((r) => r.key !== key);
     delete this.timelines[key];
+    delete this.execGraphs[key];
     delete this.queues[key];
     delete this.queuedAttachments[key];
     delete this.drafts[key];
@@ -990,6 +1034,7 @@ class MaviStore {
     delete this.summarizing[key];
     delete this.summaryErrors[key];
     this.#buffer.delete(key);
+    this.#execBuffer.delete(key);
     if (record?.sessionId) delete this.summaries[record.sessionId];
     let emptied = false;
     for (const pane of this.panes) {

@@ -16,9 +16,11 @@
    * in Mavi preferences, and from any file chip or turn footer.
    */
   import { onMount } from "svelte";
+  import { Activity, FileDiff } from "@lucide/svelte";
   import { toastStore } from "../../stores/toastStore";
   import { MAX_MAVI_PANES, maviStore } from "../../mavi/store.svelte";
   import { hasAnyChange } from "../../mavi/changes";
+  import type { ToolItem } from "../../mavi/types";
   import {
     MAVI_CHANGES_WIDTH_BOUNDS,
     MAVI_CHAT_WIDTH_CSS,
@@ -32,11 +34,28 @@
   import MaviRail from "./MaviRail.svelte";
   import MaviPane, { type EndRequest } from "./MaviPane.svelte";
   import MaviChanges from "./MaviChanges.svelte";
+  import MaviExecutionInspector, { type InspectorTab } from "./MaviExecutionInspector.svelte";
   import MaviCustomizePopover from "./MaviCustomizePopover.svelte";
   import MaviEndSessionDialog from "./MaviEndSessionDialog.svelte";
 
   const RAIL_KEY = "gitpulse.mavi.rail";
   const CHANGES_KEY = "gitpulse.mavi.changes";
+  const DOCK_MODE_KEY = "gitpulse.mavi.dockMode";
+
+  function readDockMode(): "changes" | "inspector" {
+    try {
+      return localStorage.getItem(DOCK_MODE_KEY) === "inspector" ? "inspector" : "changes";
+    } catch {
+      return "changes";
+    }
+  }
+  function writeDockMode(mode: "changes" | "inspector") {
+    try {
+      localStorage.setItem(DOCK_MODE_KEY, mode);
+    } catch {
+      /* in memory only */
+    }
+  }
 
   function readFlag(key: string, fallback: boolean): boolean {
     try {
@@ -56,6 +75,9 @@
 
   let railOpen = $state(readFlag(RAIL_KEY, true));
   let changesOpen = $state(readFlag(CHANGES_KEY, true));
+  let dockMode = $state<"changes" | "inspector">(readDockMode());
+  let inspectorTab = $state<InspectorTab>("output");
+  let selectedExecNodeId = $state<string | null>(null);
   let customizeOpen = $state(false);
   let focusPath = $state<string | null>(null);
   let focusTurn = $state<number | null>(null);
@@ -230,6 +252,7 @@
 
   let record = $derived(maviStore.openKey ? maviStore.record(maviStore.openKey) : undefined);
   let thread = $derived(record ? maviStore.timelines[record.key] : undefined);
+  let execGraph = $derived(record ? maviStore.execGraphOf(record.key) : null);
   let root = $derived(record?.target.kind === "local" ? record.target.root : null);
   let hasChanges = $derived(thread ? hasAnyChange(thread) : false);
   let focusedComposing = $derived(!!composingPanes[maviStore.focusedPaneId]);
@@ -257,6 +280,7 @@
     changesFor = key;
     focusPath = null;
     focusTurn = null;
+    selectedExecNodeId = null;
   });
 
   function hideChanges() {
@@ -265,21 +289,48 @@
   }
 
   function toggleChanges() {
-    if (changesOpen) hideChanges();
-    else changesOpen = true;
+    if (changesOpen && dockMode === "changes") hideChanges();
+    else {
+      dockMode = "changes";
+      changesOpen = true;
+    }
+  }
+
+  function toggleInspector() {
+    if (changesOpen && dockMode === "inspector") hideChanges();
+    else {
+      dockMode = "inspector";
+      changesOpen = true;
+    }
+  }
+
+  function inspectContext() {
+    dockMode = "inspector";
+    inspectorTab = "context";
+    changesOpen = true;
+  }
+
+  function inspectTool(tool: ToolItem) {
+    dockMode = "inspector";
+    selectedExecNodeId = tool.id;
+    inspectorTab = tool.name === "Task" || tool.name === "Agent" ? "subagents" : "output";
+    changesOpen = true;
   }
 
   $effect(() => writeFlag(RAIL_KEY, railOpen));
   $effect(() => writeFlag(CHANGES_KEY, changesOpen));
+  $effect(() => writeDockMode(dockMode));
 
   function showFile(path: string) {
     focusPath = path;
+    dockMode = "changes";
     changesOpen = true;
   }
 
   function showTurn(turn: number) {
     focusTurn = turn;
     focusPath = null;
+    dockMode = "changes";
     changesOpen = true;
   }
 
@@ -354,6 +405,7 @@
           showRailToggle={index === 0}
           {railOpen}
           {changesOpen}
+          inspectorOpen={changesOpen && dockMode === "inspector" && pane.id === maviStore.focusedPaneId}
           headerExtra={index === maviStore.panes.length - 1 ? customize : undefined}
           onFocus={() => maviStore.focusPane(pane.id)}
           onToggleRail={() => (railOpen = !railOpen)}
@@ -362,8 +414,14 @@
             void openInSplit(null);
           }}
           onClose={() => closePane(pane.id)}
-          onShowChanges={() => (changesOpen = true)}
+          onShowChanges={() => {
+            dockMode = "changes";
+            changesOpen = true;
+          }}
           onToggleChanges={toggleChanges}
+          onToggleInspector={toggleInspector}
+          onInspectContext={inspectContext}
+          onInspectTool={inspectTool}
           onShowFile={showFile}
           onShowTurn={showTurn}
           onOpenCustomize={() => (customizeOpen = true)}
@@ -384,14 +442,14 @@
   {/snippet}
 
   {#if changesOpen && record && thread && !focusedComposing}
-    <div class="mavi-changes-col relative shrink-0" style:width="{maviPrefs.changesWidth}px">
+    <div class="mavi-changes-col relative shrink-0 flex flex-col" style:width="{maviPrefs.changesWidth}px">
       <!-- Justified: WAI-ARIA window-splitter pattern — a focusable `separator` with aria-valuenow/min/max is interactive by spec, though the linter treats every `separator` as non-interactive. -->
       <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
       <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
       <div
         role="separator"
         aria-orientation="vertical"
-        aria-label="Resize changes panel"
+        aria-label="Resize side dock"
         tabindex="0"
         aria-valuemin={MAVI_CHANGES_WIDTH_BOUNDS.min}
         aria-valuemax={MAVI_CHANGES_WIDTH_BOUNDS.max}
@@ -408,16 +466,55 @@
           if (Date.now() - lastChangesDragEndAt > 250) maviPrefs.setChangesWidth(MAVI_CHANGES_WIDTH_BOUNDS.default);
         }}
       ></div>
-      {#key record.key}
-        <MaviChanges
-          {thread}
-          {root}
-          sessionId={record.sessionId}
-          bind:focus={focusPath}
-          bind:turn={focusTurn}
-          onHide={hideChanges}
-        />
-      {/key}
+      <div class="mavi-dock-switcher flex items-center gap-1 px-2 py-1.5 shrink-0" role="tablist" aria-label="Right dock mode">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={dockMode === "changes"}
+          class="mavi-dock-tab text-meta"
+          class:mavi-dock-tab-active={dockMode === "changes"}
+          data-testid="mavi-dock-changes-tab"
+          onclick={() => (dockMode = "changes")}
+        >
+          <FileDiff size={12} aria-hidden="true" />
+          <span>Changes</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={dockMode === "inspector"}
+          class="mavi-dock-tab text-meta"
+          class:mavi-dock-tab-active={dockMode === "inspector"}
+          data-testid="mavi-dock-inspector-tab"
+          onclick={() => (dockMode = "inspector")}
+        >
+          <Activity size={12} aria-hidden="true" />
+          <span>Inspector</span>
+        </button>
+      </div>
+      <div class="flex-1 min-h-0 flex flex-col">
+        {#key record.key}
+          {#if dockMode === "inspector"}
+            <MaviExecutionInspector
+              graph={execGraph}
+              bind:activeTab={inspectorTab}
+              bind:selectedNodeId={selectedExecNodeId}
+              threadTitle={record.title}
+              sharedDrawer={maviStore.panes.length > 1}
+              onHide={hideChanges}
+            />
+          {:else}
+            <MaviChanges
+              {thread}
+              {root}
+              sessionId={record.sessionId}
+              bind:focus={focusPath}
+              bind:turn={focusTurn}
+              onHide={hideChanges}
+            />
+          {/if}
+        {/key}
+      </div>
     </div>
   {/if}
 
@@ -450,5 +547,27 @@
     max-width: 52cqi;
     min-height: 0;
     border-left: 1px solid var(--gp-edge-soft);
+  }
+  .mavi-dock-switcher {
+    border-bottom: 1px solid var(--gp-edge-soft);
+    background: rgb(var(--c-surface) / 0.35);
+  }
+  .mavi-dock-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 10px;
+    border-radius: var(--gp-r-sm);
+    color: rgb(var(--c-text-muted));
+    transition: color var(--gp-dur-fast) var(--gp-ease-effect), background-color var(--gp-dur-fast) var(--gp-ease-effect);
+  }
+  .mavi-dock-tab:hover {
+    color: rgb(var(--c-text));
+    background: rgb(var(--c-surface-hover) / 0.65);
+  }
+  .mavi-dock-tab-active {
+    color: rgb(var(--c-text));
+    background: rgb(var(--c-surface-hover) / 0.9);
+    font-weight: 500;
   }
 </style>
