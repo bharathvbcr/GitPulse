@@ -149,7 +149,7 @@
       </div>
       <ul class="space-y-1.5">
         {#each previewSlice(offerRows(ledgerOffers), ledgerExpanded, LIST_PREVIEW_ROWS) as { offer, child } (offer.row_id)}
-          {@const resumeSupported = offer.resume_supported ?? (offer.launcher !== "shell" && offer.end_state !== "unreadable")}
+          {@const resumeSupported = offer.resume_supported ?? offer.resumable}
           {@const rowErr = ledgerRowErrors[offer.row_id] ?? offer.last_error ?? (offer.end_state !== "unreadable" && offer.launcher !== "shell" && !offer.resumable ? offer.reason : null)}
           <li class="rounded-xl border border-edge bg-surface px-3 py-2 text-meta" class:ml-4={child} data-child={child ? "true" : undefined} data-testid="health-ledger-row" data-end-state={offer.end_state} data-resume-supported={resumeSupported ? "true" : "false"}>
             <div class="flex items-start justify-between gap-2">

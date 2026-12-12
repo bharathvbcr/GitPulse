@@ -97,6 +97,20 @@ describe("TerminalSession hosted conversation records", () => {
     expect(settleBody).toContain("unindexedExitOffer(");
   });
 
+  it("builds prompt args from effective resumeId so recovery does not resend initialPrompt", () => {
+    const configBody = source.slice(
+      source.indexOf("function launcherConfig("),
+      source.indexOf("function hostedProvider("),
+    );
+    expect(configBody).toContain("effectiveResumeId");
+    expect(configBody).toContain("effectiveResumeId\n      ? resumeArgs(effectiveResumeId, prompt,");
+    const spawnBody = source.slice(
+      source.indexOf("const hadResumeOverride = resumeOverride !== null;"),
+      source.indexOf("const reopenRowId ="),
+    );
+    expect(spawnBody).toContain("const cfg = launcherConfig(launcher, resumeId);");
+  });
+
   it("binds live Antigravity SessionStart metadata and opens active agent plan artifacts beside the terminal", () => {
     expect(source).toContain("agentEvents.subscribeAgentMeta(spawned.id");
     expect(source).toContain("hostedClaude.bindAgentMeta({");

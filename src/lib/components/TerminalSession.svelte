@@ -1871,7 +1871,7 @@
     fits.hold(cause, FIT_FONT_SETTLE_MS);
   }
 
-  function launcherConfig(kind: LauncherKind): { program?: string; args?: string[] } {
+  function launcherConfig(kind: LauncherKind, effectiveResumeId: string | null = null): { program?: string; args?: string[] } {
     // A bare name, resolved backend-side against the same PATH repair every
     // other GitPulse spawn uses — a GUI-launched app's own PATH does not
     // contain the directories these CLIs install into.
@@ -1883,8 +1883,8 @@
     // passes through here, gets the same ones.
     const prompt = takeResumePrompt();
     const provider = hostedProvider(kind);
-    const args = resume
-      ? resumeArgs(resume.sessionId, prompt, provider ?? "claude")
+    const args = effectiveResumeId
+      ? resumeArgs(effectiveResumeId, prompt, provider ?? "claude")
       : agentPromptArgs(kind, initialPrompt) ?? [];
     return kind === "shell" ? {} : { program: kind, args };
   }
@@ -2067,7 +2067,6 @@
             startingAtGrid = true;
             try { fitNow("spawn"); } finally { startingAtGrid = false; }
           }
-          const cfg = launcherConfig(launcher);
           // Once: a later restart of this tab starts a fresh process the
           // ordinary way, because the session it took over has ended.
           const attachTo = attachPending;
@@ -2075,6 +2074,7 @@
           const hadResumeOverride = resumeOverride !== null;
           const resumeId = resumeOverride ?? forkedId ?? resume?.sessionId ?? null;
           resumeOverride = null;
+          const cfg = launcherConfig(launcher, resumeId);
           const reopenRowId = attachTo || hadResumeOverride ? null : takeReopenRowId();
           const fork = Boolean(!hadResumeOverride && !forkedId && !attachTo && resume?.fork && resumeId);
           let spawnResume: TerminalResume | null = null;

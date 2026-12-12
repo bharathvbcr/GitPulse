@@ -196,13 +196,26 @@ pub(crate) fn search_codex_roots(
                     });
                     continue;
                 };
-                let Ok(ft) = entry.file_type() else {
-                    continue;
+                let ft = match entry.file_type() {
+                    Ok(ft) => ft,
+                    Err(err) => {
+                        first_error.get_or_insert_with(|| {
+                            format!("could not inspect entry in {}: {err}", dir.display())
+                        });
+                        continue;
+                    }
                 };
                 let path = entry.path();
                 if ft.is_dir() {
                     if depth < MAX_CODEX_PROBE_DEPTH {
                         stack.push((path, depth + 1));
+                    } else {
+                        first_error.get_or_insert_with(|| {
+                            format!(
+                                "Codex sessions directory exceeded max depth {MAX_CODEX_PROBE_DEPTH} at {}",
+                                path.display()
+                            )
+                        });
                     }
                     continue;
                 }
@@ -213,13 +226,25 @@ pub(crate) fn search_codex_roots(
                     continue;
                 };
                 if name == exact_name || name.ends_with(&suffix_dash) {
-                    let Ok(meta) = entry.metadata() else {
-                        first_error
-                            .get_or_insert_with(|| format!("could not stat {}", path.display()));
-                        continue;
+                    let meta = match entry.metadata() {
+                        Ok(meta) => meta,
+                        Err(err) => {
+                            first_error.get_or_insert_with(|| {
+                                format!("could not stat {}: {err}", path.display())
+                            });
+                            continue;
+                        }
                     };
-                    if meta.len() > 0 && first_line_is_session_meta(&path) {
-                        return Transcript::Found;
+                    if meta.len() > 0 {
+                        match check_first_line_is_session_meta(&path) {
+                            Ok(true) => return Transcript::Found,
+                            Ok(false) => {}
+                            Err(err) => {
+                                first_error.get_or_insert_with(|| {
+                                    format!("could not read {}: {err}", path.display())
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -233,29 +258,34 @@ pub(crate) fn search_codex_roots(
     }
 }
 
-/// Whether the file's first line is a Codex `session_meta` envelope: the one
-/// thing no Claude transcript starts with.
-pub(crate) fn first_line_is_session_meta(path: &Path) -> bool {
+/// Fallible check for whether `path`'s first non-blank line is a Codex
+/// `session_meta` envelope. Distinguishes I/O open/read errors (returned as
+/// `Err`) from readable non-Codex files (returned as `Ok(false)`).
+fn check_first_line_is_session_meta(path: &Path) -> std::io::Result<bool> {
     use std::io::{BufRead, Read};
-    let Ok(file) = std::fs::File::open(path) else {
-        return false;
-    };
+    let file = std::fs::File::open(path)?;
     let mut reader = std::io::BufReader::new(file.take(RESUME_LINE_BYTES));
     let mut line = Vec::new();
     // Blank lines first, as the main reader skips them.
     loop {
         line.clear();
-        match reader.read_until(b'\n', &mut line) {
-            Ok(0) | Err(_) => return false,
-            Ok(_) if line.iter().all(u8::is_ascii_whitespace) => continue,
-            Ok(_) => break,
+        match reader.read_until(b'\n', &mut line)? {
+            0 => return Ok(false),
+            _ if line.iter().all(u8::is_ascii_whitespace) => continue,
+            _ => break,
         }
     }
     let Ok(text) = std::str::from_utf8(&line) else {
-        return false;
+        return Ok(false);
     };
-    serde_json::from_str::<Head<'_>>(text)
-        .is_ok_and(|head| head.kind.as_deref() == Some("session_meta") && head.payload.is_some())
+    Ok(serde_json::from_str::<Head<'_>>(text)
+        .is_ok_and(|head| head.kind.as_deref() == Some("session_meta") && head.payload.is_some()))
+}
+
+/// Whether the file's first line is a Codex `session_meta` envelope: the one
+/// thing no Claude transcript starts with.
+pub(crate) fn first_line_is_session_meta(path: &Path) -> bool {
+    check_first_line_is_session_meta(path).unwrap_or(false)
 }
 
 /// What a rollout's earlier lines said about the ones after them.
@@ -776,5 +806,97 @@ mod tests {
             assert!(parsed.calls.is_empty(), "{bad}");
             assert_eq!(parsed.skipped, 1, "{bad}");
         }
+    }
+
+    #[test]
+    fn search_codex_roots_returns_unknown_when_depth_limit_truncates_search() {
+        use crate::workbench::conversation::Transcript;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sid = "6f0a6d1e-1111-4222-8333-444455556677";
+        // depth 0: root, 1: a, 2: b, 3: c, 4: d, 5: e (truncated at MAX_CODEX_PROBE_DEPTH = 4)
+        let deep = dir.path().join("a").join("b").join("c").join("d").join("e");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join(format!("{sid}.jsonl")), format!("{META}\n")).unwrap();
+
+        let result = search_codex_roots(&[dir.path().to_path_buf()], sid);
+        assert!(
+            matches!(result, Transcript::Unknown(ref msg) if msg.contains("max depth")),
+            "expected Unknown on depth truncation, got {result:?}"
+        );
+
+        // If a valid matching rollout exists within the depth bound, it still returns Found.
+        let shallow = dir.path().join("2026").join("12").join("11");
+        std::fs::create_dir_all(&shallow).unwrap();
+        std::fs::write(
+            shallow.join(format!("rollout-2026-12-11-{sid}.jsonl")),
+            format!("{META}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            search_codex_roots(&[dir.path().to_path_buf()], sid),
+            Transcript::Found
+        );
+    }
+
+    #[test]
+    fn search_codex_roots_treats_readable_non_codex_file_as_absent() {
+        use crate::workbench::conversation::Transcript;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sid = "6f0a6d1e-1111-4222-8333-444455556688";
+        let day = dir.path().join("2026").join("12").join("11");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(day.join(format!("{sid}.jsonl")), r#"{"type":"other"}"#).unwrap();
+
+        assert_eq!(
+            search_codex_roots(&[dir.path().to_path_buf()], sid),
+            Transcript::Absent
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn search_codex_roots_returns_unknown_when_matching_file_is_unreadable() {
+        use crate::workbench::conversation::Transcript;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sid = "6f0a6d1e-1111-4222-8333-444455556699";
+        let day = dir.path().join("2026").join("12").join("11");
+        std::fs::create_dir_all(&day).unwrap();
+        let file = day.join(format!("{sid}.jsonl"));
+        std::fs::write(&file, format!("{META}\n")).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let result = search_codex_roots(&[dir.path().to_path_buf()], sid);
+        // Restore permissions so tempdir cleanup succeeds reliably.
+        let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644));
+
+        // Root user in some containers bypasses 0o000; only assert Unknown when read actually failed.
+        if std::fs::File::open(&file).is_ok() {
+            // If running as non-root, the probe saw EACCES and must fail closed as Unknown.
+            if nix_euid_is_nonzero() {
+                assert!(
+                    matches!(result, Transcript::Unknown(ref msg) if msg.contains("could not read")),
+                    "expected Unknown on unreadable rollout, got {result:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn nix_euid_is_nonzero() -> bool {
+        // Avoid adding a libc/nix dependency: check /proc/self/status Uid line on Linux,
+        // defaulting to true on other Unix platforms.
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| l.starts_with("Uid:"))
+                    .and_then(|l| l.split_whitespace().nth(2))
+                    .map(|euid| euid != "0")
+            })
+            .unwrap_or(true)
     }
 }

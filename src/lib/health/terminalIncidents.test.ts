@@ -178,4 +178,35 @@ describe("terminal incidents", () => {
     expect(body).toContain('data-resume-supported="false"');
     expect(body).toContain('data-testid="health-ledger-not-restorable"');
   });
+
+  it("falls back to offer.resumable when legacy backend omits resume_supported", () => {
+    setSessionLedgerViewForTest({
+      offers: [
+        {
+          row_id: "row-legacy-grok",
+          terminal_id: "term-legacy",
+          launcher: "grok",
+          native_id: null,
+          repo_path: "/work/repo",
+          start_dir: null,
+          cwd: "/work/repo",
+          mode: null,
+          started_at: 1000,
+          ended_at: 2000,
+          end_state: "lost",
+          signal: null,
+          resumable: false,
+          reason: "not restorable",
+          last_error: null,
+        },
+      ],
+      reopenable_count: 0,
+      unreadable_count: 0,
+    });
+
+    const { body } = render(TerminalIncidentsSection);
+    expect(body).toContain('data-resume-supported="false"');
+    expect(body).toContain('data-testid="health-ledger-not-restorable"');
+    expect(body).not.toContain('data-testid="health-ledger-resume-supported"');
+  });
 });
