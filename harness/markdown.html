@@ -85,7 +85,7 @@
 
       // --- syntax is consumed, structure survives ----------------------------
       const text = page().textContent;
-      check("no Markdown syntax leaks into the page", () => !["**", "](", "> [!", "```", "==", "~~", "[[", "[^"].some(token => text.includes(token)));
+      check("no GFM Markdown syntax leaks into the page", () => !["**", "](", "> [!", "```", "~~", "[^"].some(token => text.includes(token)));
       check("frontmatter is a field list, not body text", () => {
         const fields = viewer().querySelector(".gp-md-frontmatter");
         return fields?.textContent.includes("Kitchen sink") && !text.includes("Kitchen sink") && !text.includes("---");
@@ -101,11 +101,16 @@
         const ths = page().querySelectorAll("table th");
         return ths.length === 3 && css(ths[2], "text-align") === "right";
       });
-      check("five callouts, each with its title", () => {
+      check("four standard GFM alerts, each with its title", () => {
         const callouts = [...page().querySelectorAll(".callout")];
-        return callouts.length === 5 && callouts[1].querySelector(".callout-title").textContent.trim() === "Custom title";
+        return callouts.length === 4 &&
+          callouts.map(c => c.querySelector(".callout-title").textContent.trim()).join(",") === "Note,Tip,Important,Caution";
       });
-      check("a highlight wraps the bold inside it", () => page().querySelector("mark > strong")?.textContent === "strong");
+      check("strict GFM keeps Obsidian highlights, tags, and wikilinks literal", () =>
+        !page().querySelector("mark") &&
+        text.includes("==highlighted strong==") &&
+        text.includes("#tag") &&
+        text.includes("[[Wiki Link]]"));
       check("footnotes are listed with their labels", () => page().querySelectorAll(".footnote-definition").length === 2);
       check("a footnote label equal to a heading slug shares no id with it, and its link lands on the footnote", () => {
         const ids = [...page().querySelectorAll("[id]")].map(el => el.id);
@@ -124,10 +129,9 @@
       check("quotes have their rule", () => px(page().querySelector("blockquote"), "border-left-width") >= 2);
       check("code is monospace and blocks scroll sideways", () => /mono|Menlo|Consolas/i.test(css(page().querySelector("pre"), "font-family")) && css(page().querySelector("pre"), "overflow-x") === "auto");
       check("inline code has a chip", () => css(page().querySelector("p code"), "background-color") !== "rgba(0, 0, 0, 0)");
-      check("a highlight is tinted", () => css(page().querySelector("mark"), "background-color") !== "rgba(0, 0, 0, 0)");
       check("callouts are told apart by colour", () => {
-        const [note, warning] = page().querySelectorAll(".callout");
-        return css(note, "border-left-color") !== css(warning, "border-left-color");
+        const [note, tip] = page().querySelectorAll(".callout");
+        return css(note, "border-left-color") !== css(tip, "border-left-color");
       });
       check("heading anchors stay out of the way until hovered", () => css(page().querySelector(".anchor"), "opacity") === "0");
       check("a long line wraps inside the page instead of widening it", () => page().scrollWidth <= page().clientWidth + 1);
