@@ -3696,6 +3696,35 @@ mod cli_tests {
         assert_eq!(input_a.current_poll_interval, Duration::from_millis(20));
         drop(sender_a);
 
+        // After 3 clean timeouts (10ms -> 20ms -> 35ms -> 35ms), the fourth
+        // check retires while holding the configured 35ms cap.
+        let (sender_cap, receiver_cap) = mpsc::sync_channel(2);
+        let checks_cap = Arc::new(AtomicUsize::new(0));
+        let checks_cap_ref = Arc::clone(&checks_cap);
+        let lifecycle_cap = LifecycleGuard::with_backoff(
+            Duration::from_millis(10),
+            Duration::from_millis(35),
+            move || {
+                if checks_cap_ref.fetch_add(1, Ordering::AcqRel) >= 3 {
+                    Some(Stop::ParentGone)
+                } else {
+                    None
+                }
+            },
+        );
+        let mut input_cap = HostInput {
+            receiver: receiver_cap,
+            buffered: io::Cursor::new(Vec::new()),
+            wire: Arc::clone(&wire),
+            current_poll_interval: lifecycle_cap.poll_interval,
+            lifecycle: lifecycle_cap,
+        };
+        let err = input_cap.read(&mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+        assert_eq!(checks_cap.load(Ordering::Acquire), 4);
+        assert_eq!(input_cap.current_poll_interval, Duration::from_millis(35));
+        drop(sender_cap);
+
         // After 3 clean timeouts (10ms -> 20ms -> 35ms -> 35ms), incoming data
         // arrives and resets current_poll_interval back to poll_interval (10ms).
         let (sender_b, receiver_b) = mpsc::sync_channel(2);
@@ -3726,10 +3755,11 @@ mod cli_tests {
         assert_eq!(&buf[..count], b"ping");
         assert_eq!(checks_b.load(Ordering::Acquire), 3);
         assert_eq!(input_b.current_poll_interval, Duration::from_millis(10));
-        // Total idle waits were 10ms + 20ms + 35ms = 65ms (well above fixed 30ms).
+        // Total idle waits were 10ms + 20ms + 35ms = 65ms (strictly above a
+        // 20ms-capped 10ms + 20ms + 20ms = 50ms sequence).
         assert!(
-            elapsed >= Duration::from_millis(50),
-            "expected backed-off idle waits (>=50ms), got {elapsed:?}"
+            elapsed >= Duration::from_millis(60),
+            "expected backed-off idle waits (>=60ms), got {elapsed:?}"
         );
         drop(sender_b);
     }
