@@ -1545,15 +1545,18 @@
     // pacing from inside the session. The answer goes back as the terminal's
     // own reply, not as typing; see diagnostics/frameProbe.ts.
     created.parser.registerOscHandler(FRAME_PROBE_OSC, (payload) => {
+      if (endedHydrator.isReplaying()) return true;
       const reply = handleFrameProbeCommand(frameProbe, payload);
       if (reply) created.input(reply, false);
       return true;
     });
     created.parser.registerOscHandler(7, (payload) => {
+      if (endedHydrator.isReplaying()) return true;
       osc7Tracker.onPayload(payload);
       return true;
     });
     created.parser.registerOscHandler(133, (payload) => {
+      if (endedHydrator.isReplaying()) return true;
       const mark = parseOsc133(payload);
       if (mark) {
         commandBlocks.onMark(mark, () => created.registerMarker(0));
@@ -1680,6 +1683,7 @@
       return true;
     });
     created.parser.registerOscHandler(7501, (payload) => {
+      if (endedHydrator.isReplaying()) return true;
       const parsed = parseOsc7501(payload);
       if (parsed) osc7501Origin.onStatus(parsed.state === "clear" ? null : parsed);
       return true;
@@ -1692,7 +1696,7 @@
     // OSC 0/2: what the running program calls itself. A shell configured to
     // report its directory, or an agent CLI reporting its task, then names its
     // own tab — which is the whole reason a tab strip beats a session counter.
-    created.onTitleChange((nextTitle) => { titleCoalescer.push(nextTitle); });
+    created.onTitleChange((nextTitle) => { if (!endedHydrator.isReplaying()) titleCoalescer.push(nextTitle); });
     // xterm forwards nearly every keystroke to the PTY, so a tab chord typed
     // with the terminal focused — which is where it will always be typed —
     // reaches the shell instead of the strip unless it is intercepted here.
@@ -1711,6 +1715,7 @@
     // launcher's is copied, anything else (a shell that has `ssh`ed away, `cat`
     // of a hostile file) asks once for this tab (spec 004 [T-04]).
     created.parser.registerOscHandler(52, (payload) => {
+      if (endedHydrator.isReplaying()) return true;
       const decoded = parseOsc52(payload);
       if (decoded !== null) void osc52Gate.write(decoded);
       return true;
@@ -3580,12 +3585,12 @@
         // hidden dock was fitted to a sliver would discard the wrapped rows
         // above that sliver, which reflow back onto the last screen.
         if (endedReleased) return;
-        const wasHydrating = endedHydrator.isHydrating();
+        const canCapture = !endedHydrator.isHydrating() && endedHydrator.hasCompleteScrollback();
         endedHydrator.invalidate();
-        // If an async hydration was still in flight when the tab hid again,
-        // xterm only holds the kept viewport; do not overwrite the caches with
-        // partial output so the next return retries host hydration.
-        if (!wasHydrating) {
+        // If hydration or xterm replay is still in flight, or the previous
+        // restore fell back to partial output, skip overwriting the caches so
+        // the next return retries host hydration instead of caching a sliver.
+        if (canCapture) {
           if (serializeAddon) scrollbackSnapshots.capture(id, () => serializeAddon!.serialize());
           const tail = clipEndedTail(retainedOutput());
           if (tail) rememberEndedTail(id, tail);
@@ -3605,19 +3610,17 @@
         return;
       }
       const visual = scrollbackSnapshots.take(id);
-      if (visual) {
-        endedHydrator.invalidate();
-        current.reset();
-        current.write(visual);
-        return;
-      }
       const sessionId = nativeSessionId;
       void endedHydrator.restore({
         tabId: id,
         term: current,
         sessionId,
-        runId: linkedRunId,
+        // Use the run identity recorded for this PTY (`taskRunId`), not
+        // `linkedRunId` (which carries `resume?.runId` for resumed/forked tabs
+        // spawned without a host run id).
+        runId: taskRunId ?? null,
         exitBanner: endedExitBanner,
+        visualSnapshot: visual,
         isActive: () => !disposed && exited && onscreen && term === current && nativeSessionId === sessionId,
       });
     });

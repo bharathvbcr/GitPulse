@@ -27,6 +27,9 @@ const { Terminal } = require("@xterm/xterm") as {
         getLine(i: number): { isWrapped: boolean; translateToString(trimRight?: boolean): string } | undefined;
       };
     };
+    parser: {
+      registerOscHandler(ident: number, callback: (data: string) => boolean): { dispose(): void };
+    };
     loadAddon(addon: unknown): void;
     reset(): void;
     write(data: string, callback?: () => void): void;
@@ -53,7 +56,7 @@ function flushTerm(term: InstanceType<typeof Terminal>): Promise<void> {
   return new Promise((resolve) => term.write("", () => resolve()));
 }
 
-function foundTranscript(text: string): FoundTranscript {
+function foundTranscript(text: string, overrides: Partial<FoundTranscript> = {}): FoundTranscript {
   const bytes = new TextEncoder().encode(text).byteLength;
   return {
     kind: "found",
@@ -70,7 +73,16 @@ function foundTranscript(text: string): FoundTranscript {
     settled: true,
     recordingError: null,
     runId: null,
+    ...overrides,
   };
+}
+
+function createSpyTerm() {
+  return {
+    reset: vi.fn(),
+    write: vi.fn((_data: string, cb?: () => void) => cb?.()),
+    writeln: vi.fn((_data: string, cb?: () => void) => cb?.()),
+  } satisfies HydrationTerminal;
 }
 
 function deferred<T>() {
@@ -222,6 +234,7 @@ describe("endedHydration", () => {
     const hydrator = createEndedHydrator({
       snapshots: createScrollbackSnapshots(),
       readTranscript: async () => outcome,
+      onWarning: vi.fn(),
     });
 
     try {
@@ -249,11 +262,7 @@ describe("endedHydration", () => {
 
       // Case 2: endedTail is absent -> leaves kept viewport untouched without reset/write.
       forgetEndedTail("tab-fallback");
-      const spyTerm: HydrationTerminal = {
-        reset: vi.fn(),
-        write: vi.fn(),
-        writeln: vi.fn(),
-      };
+      const spyTerm = createSpyTerm();
       const withoutTail = await hydrator.restore({
         tabId: "tab-fallback",
         term: spyTerm,
@@ -263,6 +272,7 @@ describe("endedHydration", () => {
         isActive: () => true,
       });
       expect(withoutTail).toEqual({ kind: "kept" });
+      expect(hydrator.hasCompleteScrollback()).toBe(false);
       expect(spyTerm.reset).not.toHaveBeenCalled();
       expect(spyTerm.write).not.toHaveBeenCalled();
       expect(spyTerm.writeln).not.toHaveBeenCalled();
@@ -281,11 +291,7 @@ describe("endedHydration", () => {
       readTranscript: () => queue.shift()!,
     });
 
-    const spyTerm: HydrationTerminal = {
-      reset: vi.fn(),
-      write: vi.fn(),
-      writeln: vi.fn(),
-    };
+    const spyTerm = createSpyTerm();
 
     // 1. User switches away (!onscreen) while read is pending.
     let active = true;
@@ -341,11 +347,7 @@ describe("endedHydration", () => {
       snapshots: createScrollbackSnapshots(),
       readTranscript: () => calls.shift()!,
     });
-    const spyTerm: HydrationTerminal = {
-      reset: vi.fn(),
-      write: vi.fn(),
-      writeln: vi.fn(),
-    };
+    const spyTerm = createSpyTerm();
 
     const r1 = hydrator.restore({
       tabId: "tab-gen",
@@ -371,6 +373,205 @@ describe("endedHydration", () => {
     second.resolve(foundTranscript("fresh-second\r\n"));
     expect(await r2).toEqual({ kind: "transcript" });
     expect(spyTerm.reset).toHaveBeenCalledTimes(1);
-    expect(spyTerm.write).toHaveBeenCalledWith("fresh-second\r\n");
+    expect(spyTerm.write).toHaveBeenCalledWith("fresh-second\r\n", expect.any(Function));
+  });
+
+  it("suppresses side-effecting OSC 52 and OSC 7501 handlers during historical replay while preserving visual formatting", async () => {
+    const term = new Terminal({ cols: 80, rows: 10, scrollback: 200, allowProposedApi: true });
+    const osc52Payloads: string[] = [];
+    const osc7501Payloads: string[] = [];
+    const hydrator = createEndedHydrator({
+      snapshots: createScrollbackSnapshots(),
+      readTranscript: async () =>
+        foundTranscript("\u001b[32mhello\u001b[0m\u001b]52;c;WA==\u0007\u001b]7501;working\u0007\r\n"),
+    });
+
+    term.parser.registerOscHandler(52, (payload) => {
+      if (hydrator.isReplaying()) return true;
+      osc52Payloads.push(payload);
+      return true;
+    });
+    term.parser.registerOscHandler(7501, (payload) => {
+      if (hydrator.isReplaying()) return true;
+      osc7501Payloads.push(payload);
+      return true;
+    });
+
+    try {
+      const result = await hydrator.restore({
+        tabId: "tab-osc",
+        term,
+        sessionId: "term-osc",
+        runId: null,
+        exitBanner: null,
+        isActive: () => true,
+      });
+      expect(result).toEqual({ kind: "transcript" });
+      expect(hydrator.isReplaying()).toBe(false);
+      expect(osc52Payloads).toEqual([]);
+      expect(osc7501Payloads).toEqual([]);
+      expect(retainedOutput(term)).toContain("hello");
+
+      // Outside historical replay, live OSC handlers still run normally.
+      term.write("\u001b]52;c;WA==\u0007\u001b]7501;idle\u0007");
+      await flushTerm(term);
+      expect(osc52Payloads).toEqual(["c;WA=="]);
+      expect(osc7501Payloads).toEqual(["idle"]);
+    } finally {
+      term.dispose();
+    }
+  });
+
+  it("keeps isHydrating and isReplaying active until queued xterm writes finish parsing", async () => {
+    const snapshots = createScrollbackSnapshots();
+    snapshots.capture("tab-write", () => "line-1\r\nline-2\r\n");
+    const hydrator = createEndedHydrator({ snapshots });
+
+    let finishWrite: (() => void) | undefined;
+    const delayedTerm: HydrationTerminal = {
+      reset: vi.fn(),
+      write: vi.fn((_data: string, cb?: () => void) => {
+        finishWrite = cb;
+      }),
+      writeln: vi.fn((_data: string, cb?: () => void) => cb?.()),
+    };
+
+    const pending = hydrator.restore({
+      tabId: "tab-write",
+      term: delayedTerm,
+      sessionId: "term-write",
+      runId: null,
+      exitBanner: null,
+      isActive: () => true,
+    });
+
+    expect(hydrator.isHydrating()).toBe(true);
+    expect(hydrator.isReplaying()).toBe(true);
+    expect(hydrator.hasCompleteScrollback()).toBe(false);
+
+    // If the tab hides mid-parse, invalidate clears isHydrating but keeps
+    // isReplaying true until xterm finishes draining the queued historical bytes.
+    hydrator.invalidate();
+    expect(hydrator.isHydrating()).toBe(false);
+    expect(hydrator.isReplaying()).toBe(true);
+    expect(hydrator.hasCompleteScrollback()).toBe(false);
+
+    finishWrite?.();
+    expect(await pending).toEqual({ kind: "snapshot" });
+    expect(hydrator.isReplaying()).toBe(false);
+    expect(hydrator.hasCompleteScrollback()).toBe(false);
+  });
+
+  it("preserves kept viewport when transcript is unsettled, has recordingError, is live, or belongs to another run", async () => {
+    const warnings: string[] = [];
+    const cases: Array<{ label: string; found: FoundTranscript; runId: string | null; expectsWarning: boolean }> = [
+      { label: "unsettled", found: foundTranscript("partial\r\n", { settled: false }), runId: null, expectsWarning: false },
+      { label: "recordingError", found: foundTranscript("partial\r\n", { recordingError: "disk full" }), runId: null, expectsWarning: true },
+      { label: "live", found: foundTranscript("reused-live\r\n", { live: true }), runId: null, expectsWarning: false },
+      { label: "runId mismatch", found: foundTranscript("other-run\r\n", { runId: "run-other" }), runId: null, expectsWarning: false },
+      { label: "empty text", found: foundTranscript(""), runId: null, expectsWarning: false },
+    ];
+
+    for (const testCase of cases) {
+      warnings.length = 0;
+      const spyTerm = createSpyTerm();
+      const hydrator = createEndedHydrator({
+        snapshots: createScrollbackSnapshots(),
+        readTranscript: async () => testCase.found,
+        onWarning: (msg) => warnings.push(msg),
+      });
+
+      const result = await hydrator.restore({
+        tabId: `tab-${testCase.label}`,
+        term: spyTerm,
+        sessionId: "term-1",
+        runId: testCase.runId,
+        exitBanner: formatSessionClosedBanner("exit 0"),
+        isActive: () => true,
+      });
+
+      expect(result).toEqual({ kind: "kept" });
+      expect(hydrator.hasCompleteScrollback()).toBe(false);
+      expect(spyTerm.reset).not.toHaveBeenCalled();
+      expect(warnings.length > 0).toBe(testCase.expectsWarning);
+    }
+  });
+
+  it("writes truncation notices above restored scrollback when transcript was clipped or rotated", async () => {
+    const term = new Terminal({ cols: 120, rows: 10, scrollback: 200, allowProposedApi: true });
+    const hydrator = createEndedHydrator({
+      snapshots: createScrollbackSnapshots(),
+      readTranscript: async () =>
+        foundTranscript("tail-output\r\n", {
+          truncated: true,
+          rotated: true,
+          clipped: true,
+          bytes: 1024,
+          retained: 4096,
+        }),
+    });
+
+    try {
+      const result = await hydrator.restore({
+        tabId: "tab-trunc",
+        term,
+        sessionId: "term-trunc",
+        runId: null,
+        exitBanner: formatSessionClosedBanner("exit 0"),
+        isActive: () => true,
+      });
+      expect(result).toEqual({ kind: "transcript" });
+      expect(hydrator.hasCompleteScrollback()).toBe(true);
+
+      const output = retainedOutput(term);
+      expect(output).toContain("Earlier output was rotated away");
+      expect(output).toContain("Showing the last 1,024 of 4,096 saved bytes");
+      expect(output).toContain("tail-output");
+    } finally {
+      term.dispose();
+    }
+  });
+
+  it("marks fallback restores incomplete so transient failures do not permanently overwrite snapshots, and logs unexpected failures", async () => {
+    const warnings: string[] = [];
+    const responses: SavedTranscript[] = [
+      { kind: "failed", reason: "host busy" },
+      foundTranscript("full-host-history\r\n"),
+    ];
+    const hydrator = createEndedHydrator({
+      snapshots: createScrollbackSnapshots(),
+      readTranscript: async () => responses.shift()!,
+      onWarning: (msg) => warnings.push(msg),
+    });
+
+    // Initial ended session before first hide has complete scrollback.
+    expect(hydrator.hasCompleteScrollback()).toBe(true);
+
+    // First return hits a transient failure -> falls back and stays incomplete.
+    const spyTerm = createSpyTerm();
+    const first = await hydrator.restore({
+      tabId: "tab-retry",
+      term: spyTerm,
+      sessionId: "term-retry",
+      runId: null,
+      exitBanner: null,
+      isActive: () => true,
+    });
+    expect(first).toEqual({ kind: "kept" });
+    expect(hydrator.hasCompleteScrollback()).toBe(false);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("host busy");
+
+    // Next return retries host hydration and succeeds -> marks complete again.
+    const second = await hydrator.restore({
+      tabId: "tab-retry",
+      term: spyTerm,
+      sessionId: "term-retry",
+      runId: null,
+      exitBanner: null,
+      isActive: () => true,
+    });
+    expect(second).toEqual({ kind: "transcript" });
+    expect(hydrator.hasCompleteScrollback()).toBe(true);
   });
 });

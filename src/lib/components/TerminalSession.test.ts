@@ -151,15 +151,31 @@ describe("TerminalSession PTY contracts", () => {
     const onceGuard = source.indexOf("if (endedReleased) return;");
     expect(onceGuard).toBeGreaterThan(-1);
     expect(onceGuard).toBeLessThan(source.indexOf(releaseCall));
-    // Returning to an ended tab must NOT short-circuit on the kept viewport's
-    // retainedOutput(); it resets xterm and replays the cached visual snapshot
-    // synchronously, or hydrates asynchronously from readSavedTranscript.
-    expect(source).not.toContain("if (retainedOutput().trim()) return;");
-    expect(source).toContain("current.reset();");
-    expect(source).toContain("current.write(visual);");
-    expect(source).toContain("endedHydrator.restore({");
-    expect(source).toContain("runId: linkedRunId");
-    expect(source).toContain("exitBanner: endedExitBanner");
+    // Capture on hide is skipped while hydration/replay is in flight or when
+    // the tab only holds fallback output, so transient failures can retry.
+    const releaseBranch = source.slice(onceGuard, source.indexOf(releaseCall));
+    expect(releaseBranch).toContain("!endedHydrator.isHydrating() && endedHydrator.hasCompleteScrollback()");
+    // Returning to an ended tab must NOT short-circuit on retainedOutput() in
+    // any syntactic form; it routes both snapshots and host transcripts through
+    // endedHydrator.restore(...) with the PTY's own taskRunId.
+    const restoreStart = source.indexOf("if (!endedReleased || endedReplayed) return;");
+    expect(restoreStart).toBeGreaterThan(-1);
+    const restoreEnd = source.indexOf("});\n  });", restoreStart);
+    expect(restoreEnd).toBeGreaterThan(restoreStart);
+    const restoreBranch = source.slice(restoreStart, restoreEnd);
+    expect(restoreBranch).not.toMatch(/\bretainedOutput\b/);
+    expect(restoreBranch).toContain("scrollbackSnapshots.take(id)");
+    expect(restoreBranch).toContain("endedHydrator.restore({");
+    expect(restoreBranch).toContain("runId: taskRunId ?? null");
+    expect(restoreBranch).toContain("exitBanner: endedExitBanner");
+    expect(restoreBranch).toContain("visualSnapshot: visual");
+    // Side-effecting OSC handlers ignore sequences while historical scrollback replays.
+    const osc52Start = source.indexOf("created.parser.registerOscHandler(52,");
+    const osc52Body = source.slice(osc52Start, source.indexOf("});", osc52Start));
+    expect(osc52Body).toContain("if (endedHydrator.isReplaying()) return true;");
+    const osc7501Start = source.indexOf("created.parser.registerOscHandler(7501,");
+    const osc7501Body = source.slice(osc7501Start, source.indexOf("});", osc7501Start));
+    expect(osc7501Body).toContain("if (endedHydrator.isReplaying()) return true;");
     // A restart, resume, or unmount invalidates any in-flight hydration and
     // clears both snapshot and ended-tail caches for the old session.
     expect(source).toContain("endedHydrator.clearForRestart(tabId);");
