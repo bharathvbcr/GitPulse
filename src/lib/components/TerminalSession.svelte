@@ -2115,6 +2115,16 @@
             onOutput,
           }));
         },
+        attach: (sessionId) => {
+          const boxed = hasRenderedBox(container);
+          const { rows, cols } = spawnGridSize(term ? proposeGrid(term) : undefined, boxed);
+          if (boxed) lifecycle?.startedAt(rows, cols);
+          if (term && boxed && (term.cols !== cols || term.rows !== rows)) {
+            startingAtGrid = true;
+            try { fitNow("spawn"); } finally { startingAtGrid = false; }
+          }
+          return withOutput((onOutput) => invoke<TerminalSpawned>("cmd_terminal_attach", { sessionId, rows, cols, onOutput }));
+        },
         write: (sessionId, data, binary) => invoke("cmd_terminal_write", { sessionId, data, binary }),
         resize: (sessionId, rows, cols) => invoke("cmd_terminal_resize", { sessionId, rows, cols }),
         kill: async (sessionId, origin) => settleKill(sessionId, await invoke<KillOutcome>("cmd_terminal_kill", origin ? { sessionId, origin } : { sessionId })),
@@ -2292,6 +2302,15 @@
               resolve();
             });
           });
+        },
+        screenReset() {
+          if (!term || disposed) return;
+          syncFrames.flush();
+          rafWrites.flushSync();
+          syncFrames.reset();
+          syncFrames.push(CAN, () => {});
+          searchAddon?.clearDecorations();
+          searchKey = null;
         },
         warning(message) { warning = message; },
         slow(message) { slowInput = message; },

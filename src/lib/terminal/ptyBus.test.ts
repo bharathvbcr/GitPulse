@@ -133,7 +133,7 @@ describe("ptyBus routing", () => {
       bus.subscribe(`term-${i}`, { onOutput: vi.fn(), onExit: vi.fn() }),
     );
     await settle();
-    expect(transport.attached).toBe(2); // output + exit + loss, once each
+    expect(transport.attached).toBe(3); // exit + loss + reattach, once each
     for (const release of releases) release();
     await settle();
     expect(transport.attached).toBe(0);
@@ -146,7 +146,7 @@ describe("ptyBus routing", () => {
     bus.subscribe("b", { onOutput: vi.fn(), onExit: vi.fn() });
     first();
     await settle();
-    expect(transport.attached).toBe(2);
+    expect(transport.attached).toBe(3);
   });
 
   it("re-attaches after the last tab closes and a new one opens", async () => {
@@ -158,7 +158,7 @@ describe("ptyBus routing", () => {
     const handlers = { onOutput: vi.fn(), onExit: vi.fn() };
     bus.subscribe("b", handlers);
     await settle();
-    expect(transport.attached).toBe(2);
+    expect(transport.attached).toBe(3);
     send(bus, "b", "B");
     expect(handlers.onOutput).toHaveBeenCalledWith(bytes("B"));
   });
@@ -173,7 +173,7 @@ describe("ptyBus routing", () => {
     const handlers = { onOutput: vi.fn(), onExit: vi.fn() };
     bus.subscribe("b", handlers);
     await settle();
-    expect(transport.attached).toBe(2);
+    expect(transport.attached).toBe(3);
     send(bus, "b", "B");
     expect(handlers.onOutput).toHaveBeenCalledTimes(1);
   });
@@ -593,7 +593,7 @@ describe("ptyBus attachment race", () => {
     bus.subscribe("b", handlers);
     transport.flush();
     await settle();
-    expect(transport.attached).toBe(2);
+    expect(transport.attached).toBe(3);
     send(bus, "b", "B");
     expect(handlers.onOutput).toHaveBeenCalledTimes(1);
   });
@@ -613,13 +613,13 @@ describe("ptyBus failure recovery", () => {
     const release = bus.subscribe("a", { onOutput: vi.fn(), onExit: vi.fn(), onError });
     await settle();
     expect(onError).toHaveBeenCalledWith(expect.stringContaining("transport unavailable"));
-    // The sibling that did attach (loss) is released.
-    expect(unlisten).toHaveBeenCalledTimes(1);
+    // The siblings that did attach (loss + reattach) are released.
+    expect(unlisten).toHaveBeenCalledTimes(2);
     release();
     failed = false;
     const releaseReady = await bus.prepare();
     releaseReady();
-    expect(unlisten).toHaveBeenCalledTimes(3);
+    expect(unlisten).toHaveBeenCalledTimes(5);
   });
 
   it("listens before the very first spawn, preserving its early output and exit", async () => {
@@ -680,16 +680,17 @@ it("refuses unknown reaping evidence and preserves a reported wait failure", () 
 
 it("bounds listener setup time and releases listeners that arrive after timeout", async () => {
   vi.useFakeTimers();
-  let finish: ((release: () => void) => void) | undefined;
+  const finishes: Array<(release: () => void) => void> = [];
   const release = vi.fn();
-  const listen: EventListen = (event) => event === "terminal-loss" ? Promise.resolve(release) : new Promise((resolve) => { finish = resolve; });
+  const listen: EventListen = (event) => event === "terminal-loss" ? Promise.resolve(release) : new Promise((resolve) => { finishes.push(resolve); });
   const bus = testBus(listen);
   const ready = bus.prepare();
   const rejected = expect(ready).rejects.toThrow("Timed out listening");
   await vi.advanceTimersByTimeAsync(5000); await rejected;
   expect(release).toHaveBeenCalledTimes(1);
-  finish?.(release); await vi.advanceTimersByTimeAsync(0);
-  expect(release).toHaveBeenCalledTimes(2);
+  for (const finish of finishes) finish(release);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(release).toHaveBeenCalledTimes(1 + finishes.length);
   vi.useRealTimers();
 });
 
@@ -727,6 +728,49 @@ describe("ptyBus skipped-output notices", () => {
     }
     expect(a.onNotice).toHaveBeenCalledTimes(1);
     expect(a.onError).toHaveBeenCalledWith("Invalid terminal loss event");
+    release();
+  });
+});
+
+describe("ptyBus reattach signals", () => {
+  it("routes terminal-reattach only to the matching subscribed session", async () => {
+    const transport = fakeTransport();
+    const bus = testBus(transport.listen);
+    const a = { onOutput: vi.fn(), onExit: vi.fn(), onError: vi.fn(), onReattach: vi.fn() };
+    const b = { onOutput: vi.fn(), onExit: vi.fn(), onError: vi.fn(), onReattach: vi.fn() };
+    const releaseA = bus.subscribe("a", a);
+    const releaseB = bus.subscribe("b", b);
+    await settle();
+
+    transport.emit("terminal-reattach", { id: "a" });
+    expect(a.onReattach).toHaveBeenCalledTimes(1);
+    expect(b.onReattach).not.toHaveBeenCalled();
+    expect(a.onError).not.toHaveBeenCalled();
+
+    releaseA();
+    releaseB();
+  });
+
+  it("ignores terminal-reattach for unsubscribed or parked tabs without buffering, and rejects malformed payloads", async () => {
+    const transport = fakeTransport();
+    const bus = testBus(transport.listen);
+    const a = { onOutput: vi.fn(), onExit: vi.fn(), onError: vi.fn(), onReattach: vi.fn() };
+    const release = bus.subscribe("a", a);
+    await settle();
+
+    transport.emit("terminal-reattach", { id: "parked-tab" });
+    expect(bus.pendingCount("parked-tab")).toBe(0);
+    const parked = { onOutput: vi.fn(), onExit: vi.fn(), onReattach: vi.fn() };
+    const releaseParked = bus.subscribe("parked-tab", parked);
+    expect(parked.onReattach).not.toHaveBeenCalled();
+
+    for (const bad of [null, {}, { id: "" }, { id: "   " }, { id: 42 }]) {
+      transport.emit("terminal-reattach", bad);
+    }
+    expect(a.onReattach).not.toHaveBeenCalled();
+    expect(a.onError).toHaveBeenCalledWith("Invalid terminal reattach event");
+
+    releaseParked();
     release();
   });
 });

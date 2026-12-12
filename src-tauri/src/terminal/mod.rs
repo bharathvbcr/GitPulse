@@ -270,6 +270,15 @@ pub struct TerminalLossPayload {
     pub message: String,
 }
 
+/// A live session's view was detached when the host connection dropped and the
+/// host has reconnected with the session still running. Emitted as
+/// `terminal-reattach` so the frontend lifecycle can reattach at its live
+/// viewport size with bounded retries and explicit recovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalReattachPayload {
+    pub id: String,
+}
+
 /// What a view is told when it fell behind and output was dropped for it.
 pub const SHED_NOTICE: &str = "Terminal output was skipped while this window was not keeping up \
      (hidden, minimized, or busy). The session kept running; the screen was redrawn when it caught up.";
