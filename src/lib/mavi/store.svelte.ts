@@ -151,17 +151,22 @@ function newPaneId(): string {
   return `pane-${paneSerial}`;
 }
 
-/** The pane layout kept across a restart: which thread each column showed, and the focused one. */
-function readPanes(store: Storage | null, known: ReadonlySet<string>): { keys: (string | null)[]; focused: number } | null {
+/** The pane layout kept across a restart: which thread each column showed, the focused one, and any per-pane new-thread draft text. */
+function readPanes(
+  store: Storage | null,
+  known: ReadonlySet<string>,
+): { keys: (string | null)[]; focused: number; drafts: string[] } | null {
   try {
     const raw = store?.getItem(PANES_KEY);
     const value: unknown = raw ? JSON.parse(raw) : null;
     if (!value || typeof value !== "object") return null;
-    const { keys, focused } = value as { keys?: unknown; focused?: unknown };
+    const { keys, focused, drafts } = value as { keys?: unknown; focused?: unknown; drafts?: unknown };
     if (!Array.isArray(keys) || keys.length === 0) return null;
     const seen = new Set<string>();
     const out: (string | null)[] = [];
-    for (const key of keys.slice(0, MAX_MAVI_PANES)) {
+    const outDrafts: string[] = [];
+    const rawDrafts = Array.isArray(drafts) ? drafts : [];
+    for (const [i, key] of keys.slice(0, MAX_MAVI_PANES).entries()) {
       // A thread forgotten since, or shown twice, comes back as an empty column.
       if (typeof key === "string" && known.has(key) && !seen.has(key)) {
         seen.add(key);
@@ -169,9 +174,11 @@ function readPanes(store: Storage | null, known: ReadonlySet<string>): { keys: (
       } else {
         out.push(null);
       }
+      const rawDraft = rawDrafts[i];
+      outDrafts.push(typeof rawDraft === "string" && rawDraft.trim() ? rawDraft.slice(0, 100_000) : "");
     }
     const index = typeof focused === "number" && Number.isInteger(focused) && focused >= 0 && focused < out.length ? focused : 0;
-    return { keys: out, focused: index };
+    return { keys: out, focused: index, drafts: outDrafts };
   } catch {
     return null;
   }
@@ -208,6 +215,10 @@ class MaviStore {
   drafts = $state<Record<string, string>>({});
   /** Unsent composer attachments per thread. */
   draftAttachments = $state<Record<string, MaviAttachmentDraft[]>>({});
+  /** Unsent new-thread text per pane, isolated across split panes and persisted by pane index. */
+  newThreadDrafts = $state<Record<string, string>>({});
+  /** Unsent new-thread attachments per pane (in memory only, never persisted to localStorage). */
+  newThreadDraftAttachments = $state<Record<string, MaviAttachmentDraft[]>>({});
   /** Conversation columns, left to right. Never empty; a thread is shown in at most one. */
   panes = $state<MaviPane[]>([{ id: newPaneId(), key: null }]);
   /** The column the reader last worked in: the rail, the changes column and compose requests act on it. */
@@ -252,6 +263,12 @@ class MaviStore {
       if (layout) {
         this.panes = layout.keys.map((key) => ({ id: newPaneId(), key }));
         this.focusedPaneId = this.panes[layout.focused]!.id;
+        const restoredDrafts: Record<string, string> = {};
+        for (let i = 0; i < this.panes.length; i++) {
+          const text = layout.drafts[i];
+          if (text) restoredDrafts[this.panes[i]!.id] = text;
+        }
+        this.newThreadDrafts = restoredDrafts;
       }
       for (const [key, text] of Object.entries(readUnsent(storage()))) {
         if (known.has(key) && !this.drafts[key]) this.drafts[key] = text;
@@ -317,8 +334,13 @@ class MaviStore {
   #persistPanes(): void {
     const keys = this.panes.map((p) => p.key);
     const focused = Math.max(0, this.panes.findIndex((p) => p.id === this.focusedPaneId));
+    const drafts = this.panes.map((p) => {
+      const text = this.newThreadDrafts[p.id];
+      return text && text.trim().length > 0 ? text.slice(0, 100_000) : "";
+    });
+    const payload = drafts.some((d) => d.length > 0) ? { keys, focused, drafts } : { keys, focused };
     try {
-      storage()?.setItem(PANES_KEY, JSON.stringify({ keys, focused }));
+      storage()?.setItem(PANES_KEY, JSON.stringify(payload));
     } catch {
       /* storage full or blocked: in memory only */
     }
@@ -368,6 +390,8 @@ class MaviStore {
   closePane(paneId: string): void {
     const index = this.panes.findIndex((p) => p.id === paneId);
     if (index < 0) return;
+    delete this.newThreadDrafts[paneId];
+    delete this.newThreadDraftAttachments[paneId];
     if (this.panes.length === 1) {
       this.panes[0]!.key = null;
       this.#persistPanes();
@@ -421,6 +445,29 @@ class MaviStore {
   setDraftAttachments(key: string, attachments: readonly MaviAttachmentDraft[]): void {
     if (attachments.length > 0) this.draftAttachments[key] = [...attachments];
     else delete this.draftAttachments[key];
+  }
+
+  /** The new-thread composer's text for a pane changed. */
+  setNewThreadDraft(paneId: string, text: string): void {
+    const prev = this.newThreadDrafts[paneId] ?? "";
+    if (prev === text) return;
+    if (text) this.newThreadDrafts[paneId] = text;
+    else delete this.newThreadDrafts[paneId];
+    this.#persistPanes();
+  }
+
+  /** The new-thread composer's attachments for a pane changed (in memory only). */
+  setNewThreadDraftAttachments(paneId: string, attachments: readonly MaviAttachmentDraft[]): void {
+    if (attachments.length > 0) this.newThreadDraftAttachments[paneId] = [...attachments];
+    else delete this.newThreadDraftAttachments[paneId];
+  }
+
+  /** Clears both text and attachments for a pane's new-thread draft slot. */
+  clearNewThreadDraft(paneId: string): void {
+    const hadText = paneId in this.newThreadDrafts;
+    delete this.newThreadDrafts[paneId];
+    delete this.newThreadDraftAttachments[paneId];
+    if (hadText) this.#persistPanes();
   }
 
   #onSummary(summary: MaviSummary): void {
@@ -603,6 +650,8 @@ class MaviStore {
     this.summaries[summary.id] = summary;
     this.timelines[record.key] = emptyThread();
     this.#persist();
+    delete this.newThreadDrafts[paneId];
+    delete this.newThreadDraftAttachments[paneId];
     this.#place(record.key, paneId);
     // Anything the agent printed before the record existed (a startup hook).
     await this.#load(record);

@@ -23,6 +23,7 @@
   import { MAVI_SSH_MODES, maviClient, type MaviModeId, type Probe } from "../../mavi/client";
   import { maviStore } from "../../mavi/store.svelte";
   import { maviPrefs } from "../../mavi/prefs.svelte";
+  import { autosize } from "../../mavi/autosize";
   import {
     MAX_MAVI_ATTACHMENTS,
     attachmentDraftFromInfo,
@@ -72,6 +73,7 @@
   import MaviTriggerMenu from "./MaviTriggerMenu.svelte";
 
   let {
+    paneId,
     onStarted,
     onCancel,
     onOpenCustomize,
@@ -82,6 +84,8 @@
     initialAttachments,
     dropActive = false,
   }: {
+    /** The pane owning this new-thread form; drafts and attachments are isolated per pane. */
+    paneId?: string;
     onStarted: (key: string) => void;
     onCancel?: () => void;
     onOpenCustomize?: () => void;
@@ -154,9 +158,63 @@
     untrack(() => initialModel ?? seededModelFor(initialAgent ?? maviPrefs.defaultAgent)),
   );
   let applyAgyModelAsDefault = $state(true);
-  let message = $state(untrack(() => prefill));
-  let attachments = $state<MaviAttachmentDraft[]>(untrack(() => [...(initialAttachments ?? [])]));
-  let caret = $state(untrack(() => prefill.length));
+  let message = $state(
+    untrack(() => prefill || (paneId ? (maviStore.newThreadDrafts[paneId] ?? "") : "")),
+  );
+  let attachments = $state<MaviAttachmentDraft[]>(
+    untrack(() =>
+      initialAttachments?.length
+        ? [...initialAttachments]
+        : paneId
+          ? [...(maviStore.newThreadDraftAttachments[paneId] ?? [])]
+          : [],
+    ),
+  );
+  let caret = $state(untrack(() => message.length));
+  let lastStoreDraft = untrack(() => (paneId ? (maviStore.newThreadDrafts[paneId] ?? "") : ""));
+  let lastStoreAttachments = untrack(() => (paneId ? maviStore.newThreadDraftAttachments[paneId] : undefined));
+
+  function persistDraftText(next: string) {
+    if (!paneId) return;
+    lastStoreDraft = next;
+    maviStore.setNewThreadDraft(paneId, next);
+  }
+
+  function persistDraftAttachments(next: readonly MaviAttachmentDraft[]) {
+    if (!paneId) return;
+    maviStore.setNewThreadDraftAttachments(paneId, next);
+    lastStoreAttachments = maviStore.newThreadDraftAttachments[paneId];
+  }
+
+  function clearPaneDraft() {
+    if (!paneId) return;
+    lastStoreDraft = "";
+    lastStoreAttachments = undefined;
+    maviStore.clearNewThreadDraft(paneId);
+  }
+
+  $effect(() => {
+    if (!paneId) return;
+    const stored = maviStore.newThreadDrafts[paneId] ?? "";
+    if (stored !== lastStoreDraft) {
+      lastStoreDraft = stored;
+      if (message !== stored) {
+        message = stored;
+        caret = stored.length;
+      }
+    }
+  });
+
+  $effect(() => {
+    if (!paneId) return;
+    const stored = maviStore.newThreadDraftAttachments[paneId];
+    if (stored !== lastStoreAttachments) {
+      lastStoreAttachments = stored;
+      attachments = stored ? [...stored] : [];
+    }
+  });
+
+  let textClass = $derived(maviPrefs.textSize === "sm" ? "text-xs" : maviPrefs.textSize === "lg" ? "text-base" : "text-sm");
   let promptEl: HTMLTextAreaElement | undefined = $state();
   let fileInputEl: HTMLInputElement | undefined = $state();
   let dragDepth = 0;
@@ -315,19 +373,16 @@
   let starting = $state(false);
   let error = $state<string | null>(null);
 
-  function fit() {
-    if (!promptEl) return;
-    promptEl.style.height = "auto";
-    promptEl.style.height = `${Math.max(112, Math.min(promptEl.scrollHeight, 240))}px`;
-  }
-
   function syncCaret() {
     caret = promptEl?.selectionStart ?? message.length;
   }
 
   onMount(() => {
     void maviClient.sshHosts().then((list) => (hosts = list)).catch(() => (hosts = []));
-    if (message) fit();
+    if (paneId) {
+      if (prefill) persistDraftText(message);
+      if (initialAttachments?.length) persistDraftAttachments(attachments);
+    }
     if (typeof document !== "undefined" && !document.querySelector("[data-dialog-scrim]")) {
       promptEl?.focus();
     }
@@ -365,8 +420,8 @@
     caret = next.caret;
     triggerSuppressed = false;
     selectedIndex = 0;
+    persistDraftText(message);
     await tick();
-    fit();
     promptEl?.focus();
     promptEl?.setSelectionRange(next.caret, next.caret);
   }
@@ -374,10 +429,11 @@
   async function selectCommand(cmd: SlashCommandItem) {
     if (cmd.id === "clear") {
       message = "";
+      attachments = [];
       caret = 0;
       triggerSuppressed = false;
+      clearPaneDraft();
       await tick();
-      fit();
       promptEl?.focus();
       return;
     }
@@ -433,8 +489,8 @@
     caret = nextCaret;
     triggerSuppressed = false;
     selectedIndex = 0;
+    persistDraftText(message);
     await tick();
-    fit();
     promptEl?.focus();
     promptEl?.setSelectionRange(nextCaret, nextCaret);
   }
@@ -442,8 +498,8 @@
   async function pickQuickPrompt(prompt: string) {
     message = prompt;
     caret = prompt.length;
+    persistDraftText(message);
     await tick();
-    fit();
     promptEl?.focus();
   }
 
@@ -497,6 +553,7 @@
     }
     const { items, dropped } = mergeAttachments(attachments, incoming);
     attachments = items;
+    persistDraftAttachments(attachments);
     const totalSkipped = preSkipped + dropped;
     if (totalSkipped > 0) {
       toastStore.warning(`Attached up to ${MAX_MAVI_ATTACHMENTS} files (${totalSkipped} skipped).`);
@@ -556,6 +613,7 @@
 
   function removeAttachment(id: string) {
     attachments = attachments.filter((a) => a.id !== id);
+    persistDraftAttachments(attachments);
   }
 
   function hasAcceptedDrag(event: DragEvent): boolean {
@@ -644,6 +702,7 @@
         message = "";
         attachments = [];
         caret = 0;
+        clearPaneDraft();
         onCancel?.();
         return;
       }
@@ -663,7 +722,12 @@
         model: model.trim() || undefined,
         firstMessage: finalMessage,
         attachments: attachments.length > 0 ? [...attachments] : undefined,
+        paneId,
       });
+      message = "";
+      attachments = [];
+      caret = 0;
+      clearPaneDraft();
       onStarted(key);
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
@@ -811,13 +875,14 @@
     <textarea
       bind:this={promptEl}
       bind:value={message}
+      use:autosize={{ value: message, minHeight: 112, maxHeight: 240, trigger: maviPrefs.textSize }}
       rows="4"
-      class="mavi-hero-input text-sm text-textPrimary leading-relaxed"
+      class="mavi-hero-input {textClass} text-textPrimary leading-relaxed"
       placeholder="Ask for a change…  / commands · @ files · & agents"
       aria-label="First message"
       oninput={() => {
-        fit();
         syncCaret();
+        persistDraftText(message);
       }}
       onclick={syncCaret}
       onkeyup={syncCaret}

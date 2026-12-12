@@ -10,7 +10,7 @@
    * The text is the thread's draft, held by the store, so switching threads
    * neither carries it to another thread nor loses it.
    */
-  import { tick } from "svelte";
+  import { tick, untrack } from "svelte";
   import { ArrowUp, Paperclip, Square, X, ShieldAlert } from "@lucide/svelte";
   import { hostPlatform } from "../../stores/platformStore";
   import { isTauri } from "../../platform";
@@ -19,6 +19,7 @@
   import { agentModelCatalogs, loadAgentModels } from "../../terminal/agentModelCatalog";
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { extractClipboardImageFiles } from "../../mavi/attachments";
+  import { autosize } from "../../mavi/autosize";
   import type { MaviModeId } from "../../mavi/client";
   import type { MaviAttachmentDraft } from "../../mavi/types";
   import {
@@ -102,11 +103,22 @@
     onDismissHandoff?: () => void;
   } = $props();
 
-  // Justified: the draft is read once; this composer is keyed by thread, so a
-  // new thread mounts a new composer with its own draft.
-  // svelte-ignore state_referenced_locally
-  let text = $state(draft);
-  let caret = $state(0);
+  let text = $state(untrack(() => draft));
+  let lastDraft = untrack(() => draft);
+  let caret = $state(untrack(() => draft.length));
+
+  // Stay synchronized with external draft updates (e.g. MaviStore.create()
+  // fallback writes on a failed first send, or returned queued messages)
+  // without disturbing the user's cursor when typing echoes back via onDraft.
+  $effect(() => {
+    if (draft !== lastDraft) {
+      lastDraft = draft;
+      if (text !== draft) {
+        text = draft;
+        caret = draft.length;
+      }
+    }
+  });
   let dismissedKey = $state<string | null>(null);
   let selectedIndex = $state(0);
   let error = $state<string | null>(null);
@@ -227,13 +239,6 @@
     caret = field.selectionStart ?? text.length;
   }
 
-  /** Grows the box with its text, up to a limit, then it scrolls. */
-  function fit() {
-    if (!field) return;
-    field.style.height = "auto";
-    field.style.height = `${Math.min(field.scrollHeight, 240)}px`;
-  }
-
   async function applyReplacement(replacement: string) {
     if (!activeTrigger) return;
     const res = applyTriggerReplacement(text, activeTrigger, replacement);
@@ -246,7 +251,6 @@
       field.focus();
       field.setSelectionRange(res.caret, res.caret);
     }
-    fit();
   }
 
   function handleSelectCommand(cmd: SlashCommandItem) {
@@ -258,7 +262,6 @@
         onDraft?.("");
         void tick().then(() => {
           field?.focus();
-          fit();
         });
         return;
       }
@@ -318,7 +321,6 @@
       field.focus();
       field.setSelectionRange(nextCaret, nextCaret);
     }
-    fit();
   }
 
   async function triggerAttach() {
@@ -424,7 +426,6 @@
         const sentIds = new Set(sentAttachments.map((a) => a.id));
         onAttachmentsChange?.(attachments.filter((a) => !sentIds.has(a.id)));
       }
-      queueMicrotask(fit);
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
     } finally {
@@ -621,6 +622,7 @@
         <textarea
           bind:this={field}
           bind:value={text}
+          use:autosize={{ value: text, maxHeight: 240, trigger: textSize }}
           rows="1"
           class="mavi-input {textClass} text-textPrimary"
           {placeholder}
@@ -636,7 +638,6 @@
           }}
           oninput={() => {
             syncCaret();
-            fit();
             onDraft?.(text);
           }}
         ></textarea>

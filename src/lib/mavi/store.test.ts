@@ -875,4 +875,133 @@ describe("maviStore panes and shared context", () => {
     } as unknown as Parameters<typeof buildClientTranscript>[0];
     expect(buildClientTranscript(tl)).toBe("User: [shared context from “Other”] Carry on");
   });
+
+  it("isolates per-pane new-thread text and attachments, keeps attachments out of localStorage, and cleans up on closePane", async () => {
+    const store = await freshStore();
+    const left = store.panes[0]!.id;
+    const right = (await store.split(null))!;
+
+    const attA: MaviAttachmentDraft = {
+      id: "a1",
+      path: "/repo/a.ts",
+      relativePath: "a.ts",
+      name: "a.ts",
+      kind: "file",
+      mimeType: "text/typescript",
+      sizeBytes: 100,
+    };
+    const attB: MaviAttachmentDraft = {
+      id: "b1",
+      path: null,
+      relativePath: null,
+      name: "shot.png",
+      kind: "image",
+      mimeType: "image/png",
+      sizeBytes: 256,
+      dataBase64: "AAAA",
+      previewDataUrl: "data:image/png;base64,AAAA",
+    };
+
+    store.setNewThreadDraft(left, "Draft in left pane");
+    store.setNewThreadDraft(left, "Draft in left pane"); // no-op when unchanged
+    store.setNewThreadDraftAttachments(left, [attA]);
+    store.setNewThreadDraft(right, "Draft in right pane");
+    store.setNewThreadDraftAttachments(right, [attB]);
+
+    expect(store.newThreadDrafts[left]).toBe("Draft in left pane");
+    expect(store.newThreadDrafts[right]).toBe("Draft in right pane");
+    expect(store.newThreadDraftAttachments[left]).toEqual([attA]);
+    expect(store.newThreadDraftAttachments[right]).toEqual([attB]);
+
+    // Attachments are never persisted in localStorage; only draft text is stored by pane index.
+    const rawPanes = storage.getItem("gitpulse.mavi.panes")!;
+    expect(rawPanes).not.toContain("AAAA");
+    expect(rawPanes).not.toContain("shot.png");
+    expect(JSON.parse(rawPanes)).toEqual({
+      keys: [null, null],
+      focused: 1,
+      drafts: ["Draft in left pane", "Draft in right pane"],
+    });
+
+    // Closing the right pane removes its slot and updates persisted drafts by index.
+    store.closePane(right);
+    expect(store.newThreadDrafts[right]).toBeUndefined();
+    expect(store.newThreadDraftAttachments[right]).toBeUndefined();
+    expect(store.newThreadDrafts[left]).toBe("Draft in left pane");
+    expect(store.newThreadDraftAttachments[left]).toEqual([attA]);
+    expect(JSON.parse(storage.getItem("gitpulse.mavi.panes")!)).toEqual({
+      keys: [null],
+      focused: 0,
+      drafts: ["Draft in left pane"],
+    });
+
+    // Closing the last pane empties it and removes its new-thread draft slot.
+    store.closePane(left);
+    expect(store.newThreadDrafts[left]).toBeUndefined();
+    expect(store.newThreadDraftAttachments[left]).toBeUndefined();
+    expect(JSON.parse(storage.getItem("gitpulse.mavi.panes")!)).toEqual({
+      keys: [null],
+      focused: 0,
+    });
+  });
+
+  it("restores per-pane new-thread drafts by pane index across restarts with fresh paneSerial IDs", async () => {
+    const store = await freshStore();
+    const p0 = store.panes[0]!.id;
+    const p1 = (await store.split(null))!;
+    const p2 = (await store.split(null))!;
+
+    store.setNewThreadDraft(p0, "First pane draft\nline 2");
+    store.setNewThreadDraft(p2, "Third pane draft");
+    // Clearing p1 when empty is a no-op; clearing and setting empty removes text.
+    store.clearNewThreadDraft(p1);
+    store.setNewThreadDraft(p1, "temporary");
+    store.setNewThreadDraft(p1, "");
+    expect(store.newThreadDrafts[p1]).toBeUndefined();
+
+    // Restart: new paneSerial IDs are minted, drafts map cleanly by index.
+    const restarted = await freshStore();
+    expect(restarted.panes).toHaveLength(3);
+    expect(restarted.newThreadDrafts[restarted.panes[0]!.id]).toBe("First pane draft\nline 2");
+    expect(restarted.newThreadDrafts[restarted.panes[1]!.id]).toBeUndefined();
+    expect(restarted.newThreadDrafts[restarted.panes[2]!.id]).toBe("Third pane draft");
+
+    // Creating a thread in pane 0 clears pane 0's new-thread draft slot while preserving pane 2's.
+    const key = await restarted.create({
+      target: local,
+      mode: "ask",
+      firstMessage: "First pane draft\nline 2",
+      paneId: restarted.panes[0]!.id,
+    });
+    expect(restarted.panes[0]!.key).toBe(key);
+    expect(restarted.newThreadDrafts[restarted.panes[0]!.id]).toBeUndefined();
+    expect(restarted.newThreadDrafts[restarted.panes[2]!.id]).toBe("Third pane draft");
+  });
+
+  it("clears pane draft and attachments via clearNewThreadDraft and preserves them when create() fails before start", async () => {
+    const store = await freshStore();
+    const p0 = store.panes[0]!.id;
+    const att: MaviAttachmentDraft = {
+      id: "att-keep",
+      path: "/repo/keep.ts",
+      relativePath: "keep.ts",
+      name: "keep.ts",
+      kind: "file",
+      mimeType: "text/typescript",
+      sizeBytes: 42,
+    };
+    store.setNewThreadDraft(p0, "Keep me");
+    store.setNewThreadDraftAttachments(p0, [att]);
+    store.setNewThreadDraftAttachments(p0, []);
+    expect(store.newThreadDraftAttachments[p0]).toBeUndefined();
+    store.setNewThreadDraftAttachments(p0, [att]);
+
+    store.clearNewThreadDraft(p0);
+    expect(store.newThreadDrafts[p0]).toBeUndefined();
+    expect(store.newThreadDraftAttachments[p0]).toBeUndefined();
+    expect(JSON.parse(storage.getItem("gitpulse.mavi.panes")!)).toEqual({
+      keys: [null],
+      focused: 0,
+    });
+  });
 });

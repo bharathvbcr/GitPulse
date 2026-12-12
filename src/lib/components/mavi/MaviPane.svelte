@@ -724,6 +724,7 @@
           {#key composeId}
             <MaviNewThread
               bind:this={newThreadRef}
+              {paneId}
               {prefill}
               {preferWorktree}
               {initialAgent}
