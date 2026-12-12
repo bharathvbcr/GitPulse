@@ -77,10 +77,10 @@ describe("light-theme contrast contract", () => {
     expect(offenders).toEqual([]);
   });
 
-  it("forbids scoped CSS opacity dimming on non-disabled text spans", () => {
-    // Dimming text via CSS `opacity` multiplies against the background and drops
-    // contrast below 4.5:1 (and degrades Windows Forced Colors mode). Use opaque
-    // `rgb(var(--c-text-faint))` instead.
+  it("forbids scoped CSS opacity dimming on non-disabled text spans and muted template text", () => {
+    // Dimming text via CSS `opacity` or Tailwind `opacity-*` multiplies against
+    // the background and drops contrast below 4.5:1 (and degrades Windows Forced
+    // Colors mode). Use opaque `rgb(var(--c-text-faint))` / `text-faint` instead.
     const offenders: string[] = [];
     const walk = (dir: URL) => {
       for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -100,6 +100,17 @@ describe("light-theme contrast contract", () => {
               if (/(?:^|[\s>+~])span(?=$|[\s.:#[>+~,])|\.(?:chip-count|inspector-key)\b/.test(selector)) {
                 offenders.push(`${entry.name}: ${selector}`);
               }
+            }
+          }
+          for (const classMatch of text.matchAll(/class="([^"]*)"/g)) {
+            const staticClasses = classMatch[1].replace(/\{[^}]*\}/g, " ");
+            if (
+              /\btext-(?:textMuted|faint)\b/.test(staticClasses) &&
+              /(?<![:\w-])opacity-(?:[1-8]\d|90|5|10|15|20|25|30|35|40|45|50|55|60|65|70|75|80|85|95)\b/.test(
+                staticClasses,
+              )
+            ) {
+              offenders.push(`${entry.name}: ${staticClasses.replace(/\s+/g, " ").trim()}`);
             }
           }
         }
@@ -253,11 +264,13 @@ describe("foundation color roles meet the contrast guard in both themes", () => 
           }
         }
         const diffViewer = readFileSync(new URL("../components/DiffViewer.svelte", import.meta.url), "utf8");
-        expect(diffViewer).not.toContain("bg-ok/35");
-        expect(diffViewer).not.toContain("bg-danger/35");
-        expect(diffViewer).toContain("bg-ok/25");
-        expect(diffViewer).toContain("bg-danger/25");
-        expect(diffViewer).toContain("text-textPrimary");
+        const spanBlock = diffViewer.match(/\{#each rowSpans\(line, index\) as span\}[\s\S]*?\{\/each\}/)?.[0] ?? "";
+        expect(spanBlock).not.toBe("");
+        expect(spanBlock).not.toContain("bg-ok/35");
+        expect(spanBlock).not.toContain("bg-danger/35");
+        expect(spanBlock).toContain("bg-ok/25");
+        expect(spanBlock).toContain("bg-danger/25");
+        expect(spanBlock).toMatch(/span\.changed\s*\?\s*['"]text-textPrimary['"]/);
       });
 
       function syntaxColour(name: string): Rgb {

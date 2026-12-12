@@ -230,11 +230,11 @@
                           · outside this repository</span
                         >
                       {/if}
-                      <span class="text-textMuted block font-mono break-all opacity-70"
+                      <span class="text-faint block font-mono break-all"
                         >{entry.path}</span
                       >
                       {#if entry.note}
-                        <span class="text-textMuted block leading-snug opacity-80">{entry.note}</span
+                        <span class="text-faint block leading-snug">{entry.note}</span
                         >
                       {/if}
                     </li>

@@ -114,6 +114,9 @@ export const SHIPPED_SYNTAX: Readonly<Record<Appearance, Readonly<Record<SyntaxK
 /** Alpha of the diff row tints and the selected-line tint that code is read over. */
 export const CODE_TINT_ALPHA = 0.15;
 
+/** Alpha of the changed-word diff highlight laid over the diff row tint. */
+export const WORD_DIFF_TINT_ALPHA = 0.25;
+
 /** The syntax floor: 4.5:1 plus headroom for the rounding to whole `rgb()` channels. */
 export const SYNTAX_MIN = TEXT_MIN + 0.05;
 
@@ -354,18 +357,30 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
     against: readonly Rgb[],
     minimum: number,
   ): Rgb => {
-    const result = ensureContrast(requested, worstSurface(requested, against), minimum);
-    if (!result.ok) {
+    const initial = ensureContrast(requested, worstSurface(requested, against), minimum);
+    if (!initial.ok) {
       failures.push({
         key,
         message: `cannot reach ${minimum}:1 against its surface`,
-        ratio: result.ratio,
+        ratio: initial.ratio,
         minimum,
       });
       return requested;
     }
-    // Moving away from the worst surface must not strand it on another one.
-    const weakest = Math.min(...against.map((surfaceRgb) => contrastRatio(result.color, surfaceRgb)));
+    let color: Rgb = initial.color;
+    let adjusted = initial.adjusted;
+    // Moving away from the worst surface can land closer to a brighter or darker
+    // surface in `against` (e.g. at low contrast where requested starts between
+    // untinted surfaces and tinted word-diff fills); allow follow-up passes
+    // against the new weakest surface.
+    let weakest = Math.min(...against.map((surfaceRgb) => contrastRatio(color, surfaceRgb)));
+    for (let pass = 0; pass < 3 && weakest < minimum; pass += 1) {
+      const retry = ensureContrast(color, worstSurface(color, against), minimum);
+      if (!retry.ok) break;
+      color = retry.color;
+      adjusted = true;
+      weakest = Math.min(...against.map((surfaceRgb) => contrastRatio(color, surfaceRgb)));
+    }
     if (weakest < minimum) {
       failures.push({
         key,
@@ -374,12 +389,13 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
         minimum,
       });
     }
-    report.push({ key, requested, minimum, ratio: weakest, adjusted: result.adjusted });
-    resolved.set(key, result.color);
-    return result.color;
+    report.push({ key, requested, minimum, ratio: weakest, adjusted });
+    resolved.set(key, color);
+    return color;
   };
 
-  // Ink.
+  // Ink. `--c-text` is guarded below once `--c-ok` and `--c-danger` are
+  // resolved so it also clears the stacked word-diff highlight backgrounds.
   const mutedPlaced = placeAt(anchor, offsets.textMuted, scale);
   const faintPlaced: Oklch =
     appearance === "dark"
@@ -388,7 +404,6 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
           l: Math.min(1, Math.max(0, mutedPlaced.l - FAINT_LIGHTNESS_STEP * scale)),
         }
       : mutedPlaced;
-  guard("--c-text", overrides.text ?? oklchToRgb(placeAt(anchor, offsets.text, scale)), surfaces, TEXT_MIN);
   guard("--c-text-muted", overrides.textMuted ?? oklchToRgb(mutedPlaced), surfaces, TEXT_MIN);
   guard("--c-text-faint", oklchToRgb(faintPlaced), surfaces, TEXT_MIN);
 
@@ -427,6 +442,39 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
     TEXT_MIN,
   );
   inkOn("--c-on-unknown", unknown);
+
+  // Primary text is also used for changed word-diff spans (bg-ok/25 and
+  // bg-danger/25 stacked on top of the 15% row tint), so guard `--c-text`
+  // against both the three untinted surfaces and those stacked word fills.
+  const okFill = resolved.get("--c-ok");
+  const dangerFill = resolved.get("--c-danger");
+  const primaryBackgrounds: Rgb[] = [...surfaces];
+  if (okFill && dangerFill) {
+    for (const surfaceRgb of surfaces) {
+      for (const fill of [okFill, dangerFill]) {
+        const rowBg: Rgb = [
+          fill[0] * CODE_TINT_ALPHA + surfaceRgb[0] * (1 - CODE_TINT_ALPHA),
+          fill[1] * CODE_TINT_ALPHA + surfaceRgb[1] * (1 - CODE_TINT_ALPHA),
+          fill[2] * CODE_TINT_ALPHA + surfaceRgb[2] * (1 - CODE_TINT_ALPHA),
+        ];
+        primaryBackgrounds.push([
+          fill[0] * WORD_DIFF_TINT_ALPHA + rowBg[0] * (1 - WORD_DIFF_TINT_ALPHA),
+          fill[1] * WORD_DIFF_TINT_ALPHA + rowBg[1] * (1 - WORD_DIFF_TINT_ALPHA),
+          fill[2] * WORD_DIFF_TINT_ALPHA + rowBg[2] * (1 - WORD_DIFF_TINT_ALPHA),
+        ]);
+      }
+    }
+  }
+  const requestedText = overrides.text ?? oklchToRgb(placeAt(anchor, offsets.text, scale));
+  const surfaceText = ensureContrast(requestedText, worstSurface(requestedText, surfaces), TEXT_MIN);
+  const textSeed = surfaceText.ok ? surfaceText.color : requestedText;
+  guard("--c-text", textSeed, primaryBackgrounds, TEXT_MIN);
+  if (surfaceText.ok && surfaceText.adjusted) {
+    const entry = report.at(-1);
+    if (entry && entry.key === "--c-text") {
+      report[report.length - 1] = { ...entry, requested: requestedText, adjusted: true };
+    }
+  }
 
   // Code. It is read over the three surfaces and over the paints the viewers
   // lay on them: the added and removed row tints and the selected-line tint.

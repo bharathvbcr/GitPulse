@@ -529,7 +529,7 @@
                         {#if req.version}<span class="text-textMuted">· {req.version}</span>{/if}
                       </div>
                       {#if req.path}
-                        <div class="font-mono text-micro text-textMuted break-all opacity-80">{req.path}</div>
+                        <div class="font-mono text-micro text-faint break-all">{req.path}</div>
                       {/if}
                       {#if req.note}
                         <div class="text-textMuted leading-snug">{req.note}</div>

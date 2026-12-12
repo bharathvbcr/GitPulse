@@ -819,7 +819,7 @@
   .group-pages { display: flex; flex: none; align-items: center; gap: 4px; padding: 0 12px 12px 0; font-size: var(--text-micro); color: var(--map-muted); }
   .map-communities { display: flex; flex: 1; min-width: 0; gap: 5px; overflow-x: auto; padding: 0 20px 12px; scrollbar-width: thin; }
   .community-dot { width: 6px; height: 6px; border-radius: 50%; flex: none; display: inline-block; }
-  .chip-count { color: rgb(var(--c-text-faint)); font-variant-numeric: tabular-nums; }
+  .chip-count { color: rgb(var(--c-text-muted)); font-variant-numeric: tabular-nums; }
   .map-neighbors { position: absolute; right: 16px; top: 8px; width: 304px; max-height: calc(100% - 76px); overflow: auto; padding: 10px; border: 1px solid var(--map-border); border-radius: var(--gp-r-md); background: var(--map-panel); box-shadow: var(--shadow-pop); }
   .neighbor-heading, .trace-controls, .map-pagination { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .neighbor-heading { font-size: var(--text-meta); margin-bottom: 9px; }

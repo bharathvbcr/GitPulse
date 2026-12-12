@@ -143,7 +143,7 @@
               {/if}
               <span class="text-textPrimary text-meta font-medium">{action.title}</span>
             </span>
-            <span class="text-textMuted block font-mono break-all opacity-80">{action.target}</span>
+            <span class="text-faint block font-mono break-all">{action.target}</span>
             <span class="text-textMuted block">{action.detail}</span>
             {#if action.commands.length > 0}
               <!-- Lines for the user to run; Connect never runs them. -->

@@ -101,12 +101,13 @@
 
 <span
   use:whenSeen
-  class="repo-logo relative inline-grid shrink-0 place-items-center {muted ? 'opacity-60' : ''} {className}"
+  class="repo-logo relative inline-grid shrink-0 place-items-center {className}"
   style:width="{size}px"
   style:height="{size}px"
   aria-hidden="true"
   data-repo-logo
   data-logo-state={showImage ? "image" : "initials"}
+  data-logo-muted={muted ? "true" : undefined}
   data-logo-key={subject.target.key}
 >
   {#if stacked}
@@ -130,7 +131,7 @@
     {initials}
     {#if showImage && url}
       <img
-        class="repo-logo-img absolute inset-0 h-full w-full object-contain"
+        class="repo-logo-img absolute inset-0 h-full w-full object-contain {muted ? 'opacity-60' : ''}"
         src={url}
         alt=""
         decoding="async"

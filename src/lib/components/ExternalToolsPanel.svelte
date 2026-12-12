@@ -198,7 +198,7 @@
           </div>
         </div>
         {#if !compact}
-          <p class="text-textMuted text-micro font-mono break-all leading-snug opacity-80">
+          <p class="text-faint text-micro font-mono break-all leading-snug">
             {row.install_command}
           </p>
         {/if}

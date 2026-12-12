@@ -251,6 +251,43 @@ describe("derive: accent and overrides", () => {
     const base = rgbToOklch(parseHex("#1a0f14") as Rgb);
     expect(Math.abs(rgbToOklch(triplet(tokens["--c-surface"])).h - base.h)).toBeLessThan(15);
   });
+
+  it("guards --c-text against stacked word-diff highlights on custom palettes", () => {
+    const composite = (fg: Rgb, bg: Rgb, alpha: number): Rgb => [
+      fg[0] * alpha + bg[0] * (1 - alpha),
+      fg[1] * alpha + bg[1] * (1 - alpha),
+      fg[2] * alpha + bg[2] * (1 - alpha),
+    ];
+
+    // A dark custom theme with a very bright ok override (#ffffff) makes the
+    // stacked 15%+25% word-diff background too light for light text; deriveTokens
+    // must either keep --c-text >= 4.5:1 on every stacked fill or reject the palette.
+    const brightStatus = deriveTokens(inputsFor("dark", { ok: "#ffffff" }), "dark");
+    if (brightStatus.ok) {
+      const primary = triplet(brightStatus.tokens["--c-text"]);
+      const okFill = triplet(brightStatus.tokens["--c-ok"]);
+      for (const surfaceKey of ["--c-bg", "--c-surface", "--c-surface-hover"] as const) {
+        const surface = triplet(brightStatus.tokens[surfaceKey]);
+        const wordBg = composite(okFill, composite(okFill, surface, 0.15), 0.25);
+        expect(contrastRatio(primary, wordBg)).toBeGreaterThanOrEqual(TEXT_MIN);
+      }
+    } else {
+      expect(brightStatus.failures.some((f) => f.key === "--c-text")).toBe(true);
+    }
+
+    // A low-luminance primary text override that passes on untinted dark surfaces
+    // but would drop below 4.5:1 on stacked word-diff fills is adjusted upward.
+    const dimText = derive("dark", { text: "#9aa4b8" });
+    const primary = triplet(dimText.tokens["--c-text"]);
+    for (const statusKey of ["--c-ok", "--c-danger"] as const) {
+      const fill = triplet(dimText.tokens[statusKey]);
+      for (const surfaceKey of ["--c-bg", "--c-surface", "--c-surface-hover"] as const) {
+        const surface = triplet(dimText.tokens[surfaceKey]);
+        const wordBg = composite(fill, composite(fill, surface, 0.15), 0.25);
+        expect(contrastRatio(primary, wordBg)).toBeGreaterThanOrEqual(TEXT_MIN);
+      }
+    }
+  });
 });
 
 describe("derive: adversarial inputs", () => {

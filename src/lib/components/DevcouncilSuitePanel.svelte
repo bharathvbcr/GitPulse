@@ -139,11 +139,11 @@
               </div>
               <p class="text-textMuted text-micro leading-snug">{component.purpose}</p>
               {#if component.installed}
-                <p class="text-textMuted text-micro font-mono break-all leading-snug opacity-80">
+                <p class="text-faint text-micro font-mono break-all leading-snug">
                   {versionText(component.version)}
                 </p>
                 {#if component.path}
-                  <p class="text-textMuted text-micro font-mono break-all leading-snug opacity-60">
+                  <p class="text-faint text-micro font-mono break-all leading-snug">
                     {component.path}
                   </p>
                 {/if}
