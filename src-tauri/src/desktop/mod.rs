@@ -2727,6 +2727,11 @@ mod tests {
             .hibernation
             .set_lifecycle(hibernate::MainWindowLifecycle::Visible);
         desktop.hibernation.set_main_ready(true);
+        {
+            let mut menu_state = crate::supervisor::lock_or_recover(&desktop.menu_state);
+            menu_state.enabled.push(actions::FOCUS_FILTER.to_string());
+            menu_state.enabled.push(actions::REFRESH.to_string());
+        }
 
         let main_events = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
         let popout_events = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
@@ -2743,7 +2748,7 @@ mod tests {
         });
 
         // Focus the detached diff window.
-        handle_window_event(popout.as_ref().window(), &WindowEvent::Focused(true));
+        handle_window_event(&popout.as_ref().window(), &WindowEvent::Focused(true));
         assert_eq!(
             desktop.focused_window_label().as_deref(),
             Some("waylode-popout-diff-1")
@@ -2763,7 +2768,7 @@ mod tests {
         assert_eq!(main_events.lock().unwrap().len(), 1);
 
         // Destroying the popout clears focus so subsequent local actions route to main.
-        handle_window_event(popout.as_ref().window(), &WindowEvent::Destroyed);
+        handle_window_event(&popout.as_ref().window(), &WindowEvent::Destroyed);
         assert_eq!(desktop.focused_window_label(), None);
         handle_menu_event(app.handle(), actions::REFRESH);
         assert_eq!(main_events.lock().unwrap().len(), 2);
