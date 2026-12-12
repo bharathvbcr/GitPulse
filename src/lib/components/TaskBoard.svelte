@@ -20,7 +20,7 @@
   import { MAX_COLUMN_PAGES, fillColumns, readOn, readToEnd, reloadPaged, reloadSize, samePage, sameRecords } from "../workbench/boardPaging";
   import { createLiveLoader, createLiveReturn, liveOnScreen, LIVE_MIN_GAP_MS, LIVE_RETRY_MAX_MS } from "../workbench/liveLoader";
   import { createBusyGrace } from "../workbench/busyGrace";
-  import { cardFace, dragExceeded, grabPoint, type GrabPoint, insertIndexFromY, insertionNeighbors, insertionPosition, neighborStatus, parseColumnStatus, shouldCommitMove } from "../workbench/boardDrag";
+  import { cardFace, dragExceeded, grabPoint, type GrabPoint, insertIndexFromY, insertionNeighbors, insertionPosition, insertionSlot, type InsertionSlot, neighborStatus, parseColumnStatus, shouldCommitMove } from "../workbench/boardDrag";
   import {
     explainError, getTask, getTaskBrief, getWorkspace, listAttention, listRepositories, listTasks, listWorkspaces, newID, organizeTasks, putTask, registerRepository, restoreDeletedTask, suggestTasks, WorkbenchError,
     NAVIGATOR_PAGE_SIZE, STATUSES, subscribeWorkbenchChanges, STATUS_LABELS, TASK_PAGE_SIZE, taskDraft, taskWrite,
@@ -1892,8 +1892,10 @@
       if (!dragExceeded(e.clientX - press.x, e.clientY - press.y)) return;
       menu = null;
       drag = { card: press.card, over: press.card.status, insertIndex: 0, lane: "", local: 0, x: e.clientX, y: e.clientY };
+    } else {
+      drag.x = e.clientX;
+      drag.y = e.clientY;
     }
-    drag = { ...drag, x: e.clientX, y: e.clientY };
     dropMeasure = { x: e.clientX, y: e.clientY, id: drag.card.id };
     // The move that starts the drag is measured at once, against the layout the
     // press was made on; every later one waits for its frame.
@@ -1906,7 +1908,12 @@
     dropMeasure = null;
     if (!at || !drag || drag.card.id !== at.id) return;
     const target = dropAtPoint(at.x, at.y, at.id);
-    drag = { card: drag.card, over: target.over, insertIndex: target.index, lane: target.lane, local: target.local, x: at.x, y: at.y };
+    drag.over = target.over;
+    drag.insertIndex = target.index;
+    drag.lane = target.lane;
+    drag.local = target.local;
+    drag.x = at.x;
+    drag.y = at.y;
   }
   function onCardPointerUp(e: PointerEvent) {
     if (!ownsPointer(e)) return;
@@ -2679,16 +2686,11 @@
         break;
     }
   }
-  /** Whether the insertion line goes before `cardId` in the cell drawing `drawn`. */
-  function insertBefore(status: TaskStatus, lane: string, drawn: readonly TaskCard[], cardId: string): boolean {
-    if (!drag || drag.over !== status || drag.lane !== lane || drag.card.id === cardId) return false;
-    const draggedId = drag.card.id;
-    return drawn.filter((item) => item.id !== draggedId).findIndex((item) => item.id === cardId) === drag.local;
-  }
-  function insertAtEnd(status: TaskStatus, lane: string, drawn: readonly TaskCard[]): boolean {
-    if (!drag || drag.over !== status || drag.lane !== lane) return false;
-    const draggedId = drag.card.id;
-    return drag.local >= drawn.filter((item) => item.id !== draggedId).length;
+  const NO_INSERTION: InsertionSlot = { beforeId: null, atEnd: false };
+  /** Where the insertion line goes in the cell drawing `drawn`. */
+  function insertionTarget(status: TaskStatus, lane: string, drawn: readonly TaskCard[]): InsertionSlot {
+    if (!drag || drag.over !== status || drag.lane !== lane) return NO_INSERTION;
+    return insertionSlot(drawn, drag.card.id, drag.local);
   }
   function dueLabel(state: ReturnType<typeof cardChrome>["due"]): string | null {
     if (state === "overdue") return "Overdue";
@@ -3439,6 +3441,7 @@
             <div class="lane-cells" style={laneGrid}>
               {#each shown as status (status)}
                 {@const drawn = group.cards.filter((card) => card.status === status)}
+                {@const indicator = insertionTarget(status, group.key, drawn)}
                 <section
                   class="column lane-cell"
                   class:drop-target={drag !== null && drag.over === status && drag.lane === group.key}
@@ -3449,10 +3452,10 @@
                 >
                   <div class="cards">
                     {#each drawn as card (card.id)}
-                      {#if insertBefore(status, group.key, drawn, card.id)}<div class="insert" aria-hidden="true"></div>{/if}
+                      {#if indicator.beforeId === card.id}<div class="insert" aria-hidden="true"></div>{/if}
                       {@render boardCard(card, status)}
                     {/each}
-                    {#if insertAtEnd(status, group.key, drawn)}<div class="insert" aria-hidden="true"></div>{/if}
+                    {#if indicator.atEnd}<div class="insert" aria-hidden="true"></div>{/if}
                   </div>
                 </section>
               {/each}
@@ -3473,6 +3476,7 @@
       <div class="columns" aria-busy={blank || moving} data-testid="task-columns">
         {#each shown as status (status)}
           {@const drawn = visibleIn(status)}
+          {@const indicator = insertionTarget(status, "", drawn)}
           <section
             class="column"
             class:drop-target={drag !== null && drag.over === status}
@@ -3491,10 +3495,10 @@
             {:else}
               <div class="cards">
                 {#each drawn as card (card.id)}
-                  {#if insertBefore(status, "", drawn, card.id)}<div class="insert" aria-hidden="true"></div>{/if}
+                  {#if indicator.beforeId === card.id}<div class="insert" aria-hidden="true"></div>{/if}
                   {@render boardCard(card, status)}
                 {/each}
-                {#if insertAtEnd(status, "", drawn)}<div class="insert" aria-hidden="true"></div>{/if}
+                {#if indicator.atEnd}<div class="insert" aria-hidden="true"></div>{/if}
               </div>
             {/if}
             {@render columnPaging(status)}
