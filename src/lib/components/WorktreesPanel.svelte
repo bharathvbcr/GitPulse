@@ -42,7 +42,9 @@
     ChevronLeft,
     ChevronRight,
     Layers,
+    PictureInPicture2,
   } from "@lucide/svelte";
+  import { openPopoutWindow } from "../windowing/popout";
   import {
     buildBatchMergeLanes,
     dirtyReviewQueue,
@@ -1011,6 +1013,17 @@
         class="p-0.5 rounded-full hover:bg-surfaceHover hover:text-accent transition-colors"
       >
         <Plus size={12} />
+      </button>
+      <button
+        type="button"
+        class="gp-icon-btn text-textMuted"
+        data-size="sm"
+        data-testid="worktrees-popout-btn"
+        title="Pop out Worktrees into a separate window"
+        aria-label="Pop out Worktrees"
+        onclick={() => void openPopoutWindow("worktrees", $currentRepoPath)}
+      >
+        <PictureInPicture2 size={13} />
       </button>
     </div>
   </div>

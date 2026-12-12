@@ -16,7 +16,9 @@
    * in Mavi preferences, and from any file chip or turn footer.
    */
   import { onMount } from "svelte";
+  import { currentRepoPath } from "../../stores/repoStore";
   import { toastStore } from "../../stores/toastStore";
+  import { openPopoutWindow } from "../../windowing/popout";
   import { MAX_MAVI_PANES, maviStore } from "../../mavi/store.svelte";
   import { hasAnyChange } from "../../mavi/changes";
   import {
@@ -37,6 +39,8 @@
 
   const RAIL_KEY = "gitpulse.mavi.rail";
   const CHANGES_KEY = "gitpulse.mavi.changes";
+
+  let { initialThreadKey = null }: { initialThreadKey?: string | null } = $props();
 
   function readFlag(key: string, fallback: boolean): boolean {
     try {
@@ -165,7 +169,14 @@
   }
 
   onMount(() => {
-    maviStore.init().catch((e) => (initError = e instanceof Error ? e.message : String(e)));
+    void maviStore
+      .init()
+      .then(() => {
+        if (initialThreadKey) {
+          void open(initialThreadKey);
+        }
+      })
+      .catch((e) => (initError = e instanceof Error ? e.message : String(e)));
     // The threads in the panes count as seen only while this view is on
     // screen: the window visible, and not covered by an expanded terminal
     // dock (which keeps the view mounted but inert underneath it).
@@ -361,6 +372,7 @@
             maviStore.focusPane(pane.id);
             void openInSplit(null);
           }}
+          onPopout={(key) => void openPopoutWindow("mavi", $currentRepoPath, { threadKey: key })}
           onClose={() => closePane(pane.id)}
           onShowChanges={() => (changesOpen = true)}
           onToggleChanges={toggleChanges}

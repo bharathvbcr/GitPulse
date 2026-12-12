@@ -883,7 +883,7 @@ pub fn finalize_hibernate_destroy<R: Runtime>(
         }
     }
     #[cfg(target_os = "macos")]
-    match crate::browser::close_all() {
+    match crate::browser::close_for_window(main.label()) {
         Ok(0) => {}
         Ok(closed) => {
             log::info!(

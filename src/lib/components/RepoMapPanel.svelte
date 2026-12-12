@@ -73,7 +73,8 @@
   import { deferredStripText, isStatusDeferred } from "../codeintel/indexDeferral";
   import { bindHorizontalWheel, scrollChildIntoHorizontalView } from "../dom/overflowHint";
   import { focusTabAt, handleTablistKeydown, panelId, tabId, tabProps } from "../dom/tablist";
-  import { Loader2, Network } from "@lucide/svelte";
+  import { Loader2, Network, PictureInPicture2 } from "@lucide/svelte";
+  import { openPopoutWindow } from "../windowing/popout";
   import EmptyState from "./EmptyState.svelte";
   import { isMacOS } from "../platform";
   import { liquidSelection } from "../ui/transitions";
@@ -1076,6 +1077,17 @@
         {:else}
           Build index
         {/if}
+      </button>
+      <button
+        type="button"
+        class="gp-icon-btn text-textMuted"
+        data-size="sm"
+        data-testid="repo-map-popout-btn"
+        title="Pop out Code Map into a separate window"
+        aria-label="Pop out Code Map"
+        onclick={() => void openPopoutWindow("repo-map", currentRepo)}
+      >
+        <PictureInPicture2 size={13} />
       </button>
     </span>
   </div>
