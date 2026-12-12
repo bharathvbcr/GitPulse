@@ -21,8 +21,8 @@ use crate::terminal::{
     TranscriptRead,
 };
 use serde::Serialize;
-use std::collections::HashMap;
-use std::io::BufReader;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{BufReader, Write};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -47,9 +47,17 @@ const HANDOFF_GRACE: Duration = Duration::from_millis(250);
 /// The default for how long a host with no app and no sessions waits before it
 /// exits.
 pub const DEFAULT_IDLE_EXIT: Duration = Duration::from_secs(30);
-/// Socket send buffer asked for: a few output messages, so a burst does not
-/// make the reader wait on the app's read loop for each one.
-const SEND_BUFFER_BYTES: libc::c_int = 1024 * 1024;
+/// Socket send buffer asked for: capped at 256 KiB (four writer batches) so
+/// high-priority control replies preempt output bursts before a 1 MiB kernel
+/// buffer fills ahead of them.
+const SEND_BUFFER_BYTES: libc::c_int = 256 * 1024;
+/// Maximum bytes gathered into a single `write_all` batch by
+/// `terminal-host-writer`, keeping socket writes small enough for control
+/// replies to preempt visible output bursts promptly.
+const WRITER_BATCH_BYTES: usize = 64 * 1024;
+/// Per-visit deficit round-robin quantum for visible (and background) session
+/// queues in [`WriterQueue`].
+const VISIBLE_DRR_QUANTUM: usize = 16 * 1024;
 
 /// How `serve` was started.
 #[derive(Debug, Clone)]
@@ -114,9 +122,308 @@ pub mod exit_code {
     pub const OCCUPIED: i32 = 3;
 }
 
+struct QueuedFrame {
+    seq: u64,
+    bytes: Vec<u8>,
+}
+
+struct ControlFrame {
+    bytes: Vec<u8>,
+    /// When set, every frame queued for this session with `seq < barrier_seq`
+    /// is drained ahead of this control frame (used for `Attach` /
+    /// `AttachTracked` replay ordering and per-session `Exit` ordering).
+    barrier: Option<(String, u64)>,
+}
+
+#[derive(Default)]
+struct SessionQueue {
+    frames: VecDeque<QueuedFrame>,
+    deficit: usize,
+    credited: bool,
+}
+
+/// Three-tier priority queue for host-to-app socket writes:
+/// 1. `control`: replies, notices, scan drops, and session exits.
+/// 2. `visible`: per-session queues for visible output and ordered session
+///    events (`End`, `Loss`), scheduled with deficit round-robin.
+/// 3. `low`: per-session queues for backgrounded tabs, drained only when both
+///    higher tiers are empty.
+#[derive(Default)]
+struct WriterQueue {
+    next_seq: u64,
+    control: VecDeque<ControlFrame>,
+    visible: HashMap<String, SessionQueue>,
+    visible_order: VecDeque<String>,
+    low: HashMap<String, SessionQueue>,
+    low_order: VecDeque<String>,
+    background: HashSet<String>,
+}
+
+impl WriterQueue {
+    fn is_empty(&self) -> bool {
+        self.control.is_empty() && self.visible.is_empty() && self.low.is_empty()
+    }
+
+    fn alloc_seq(&mut self) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        seq
+    }
+
+    fn push_control(&mut self, bytes: Vec<u8>, barrier_session: Option<String>) {
+        let seq = self.alloc_seq();
+        let barrier = barrier_session.map(|session| (session, seq));
+        self.control.push_back(ControlFrame { bytes, barrier });
+    }
+
+    fn push_session(&mut self, session: &str, bytes: Vec<u8>) {
+        let seq = self.alloc_seq();
+        let frame = QueuedFrame { seq, bytes };
+        if self.background.contains(session) {
+            if !self.low.contains_key(session) {
+                self.low_order.push_back(session.to_owned());
+            }
+            self.low
+                .entry(session.to_owned())
+                .or_default()
+                .frames
+                .push_back(frame);
+        } else {
+            if !self.visible.contains_key(session) {
+                self.visible_order.push_back(session.to_owned());
+            }
+            self.visible
+                .entry(session.to_owned())
+                .or_default()
+                .frames
+                .push_back(frame);
+        }
+    }
+
+    fn push_frame(&mut self, header: &HostFrame, bytes: Vec<u8>, barrier_session: Option<String>) {
+        match header {
+            HostFrame::Reply { .. } => self.push_control(bytes, barrier_session),
+            HostFrame::Notice { .. } | HostFrame::ScanDrops { .. } => {
+                self.push_control(bytes, None);
+            }
+            HostFrame::Exit { ended } => {
+                self.push_control(bytes, Some(ended.payload.id.clone()));
+            }
+            HostFrame::Output { session } | HostFrame::End { session } => {
+                self.push_session(session, bytes);
+            }
+            HostFrame::Loss { loss } => {
+                self.push_session(&loss.id, bytes);
+            }
+        }
+    }
+
+    /// Updates which sessions belong in the `low` tier, migrating any already
+    /// queued frames between `visible` and `low` while preserving per-session
+    /// FIFO order.
+    fn set_background(&mut self, sessions: &[String]) {
+        let next_bg: HashSet<String> = sessions.iter().cloned().collect();
+        let to_low: Vec<String> = self
+            .visible
+            .keys()
+            .filter(|id| next_bg.contains(*id))
+            .cloned()
+            .collect();
+        for id in to_low {
+            if let Some(mut queue) = self.visible.remove(&id) {
+                self.visible_order.retain(|s| s != &id);
+                queue.deficit = 0;
+                queue.credited = false;
+                if !queue.frames.is_empty() {
+                    if !self.low.contains_key(&id) {
+                        self.low_order.push_back(id.clone());
+                    }
+                    self.low.entry(id).or_default().frames.extend(queue.frames);
+                }
+            }
+        }
+        let to_visible: Vec<String> = self
+            .low
+            .keys()
+            .filter(|id| !next_bg.contains(*id))
+            .cloned()
+            .collect();
+        for id in to_visible {
+            if let Some(mut queue) = self.low.remove(&id) {
+                self.low_order.retain(|s| s != &id);
+                queue.deficit = 0;
+                queue.credited = false;
+                if !queue.frames.is_empty() {
+                    if !self.visible.contains_key(&id) {
+                        self.visible_order.push_back(id.clone());
+                    }
+                    self.visible
+                        .entry(id)
+                        .or_default()
+                        .frames
+                        .extend(queue.frames);
+                }
+            }
+        }
+        self.background = next_bg;
+    }
+
+    /// Drains frames for `session` with `seq < barrier_seq` into `batch` up to
+    /// [`WRITER_BATCH_BYTES`]. Returns `true` when no frames older than
+    /// `barrier_seq` remain for `session`.
+    fn drain_session_before(
+        &mut self,
+        session: &str,
+        barrier_seq: u64,
+        batch: &mut Vec<Vec<u8>>,
+        batch_bytes: &mut usize,
+    ) -> bool {
+        let in_visible = self.visible.contains_key(session);
+        let (queues, order) = if in_visible {
+            (&mut self.visible, &mut self.visible_order)
+        } else if self.low.contains_key(session) {
+            (&mut self.low, &mut self.low_order)
+        } else {
+            return true;
+        };
+        let Some(queue) = queues.get_mut(session) else {
+            return true;
+        };
+        while let Some(front) = queue.frames.front() {
+            if front.seq >= barrier_seq {
+                break;
+            }
+            let frame_len = front.bytes.len();
+            if *batch_bytes > 0 && *batch_bytes + frame_len > WRITER_BATCH_BYTES {
+                return false;
+            }
+            let frame = queue.frames.pop_front().unwrap();
+            *batch_bytes += frame_len;
+            batch.push(frame.bytes);
+        }
+        let drained = queue
+            .frames
+            .front()
+            .is_none_or(|front| front.seq >= barrier_seq);
+        if queue.frames.is_empty() {
+            queues.remove(session);
+            order.retain(|s| s != session);
+        }
+        drained
+    }
+
+    fn pop_drr_tier(
+        queues: &mut HashMap<String, SessionQueue>,
+        order: &mut VecDeque<String>,
+        batch: &mut Vec<Vec<u8>>,
+        batch_bytes: &mut usize,
+    ) {
+        while *batch_bytes < WRITER_BATCH_BYTES {
+            let Some(session_id) = order.pop_front() else {
+                break;
+            };
+            let Some(queue) = queues.get_mut(&session_id) else {
+                continue;
+            };
+            if queue.frames.is_empty() {
+                queues.remove(&session_id);
+                continue;
+            }
+            if !queue.credited {
+                queue.deficit = queue.deficit.saturating_add(VISIBLE_DRR_QUANTUM);
+                queue.credited = true;
+            }
+            let mut hit_batch_cap = false;
+            while let Some(front) = queue.frames.front() {
+                let frame_len = front.bytes.len();
+                if frame_len > queue.deficit {
+                    break;
+                }
+                if *batch_bytes > 0 && *batch_bytes + frame_len > WRITER_BATCH_BYTES {
+                    hit_batch_cap = true;
+                    break;
+                }
+                let frame = queue.frames.pop_front().unwrap();
+                queue.deficit -= frame_len;
+                *batch_bytes += frame_len;
+                batch.push(frame.bytes);
+            }
+            if queue.frames.is_empty() {
+                queues.remove(&session_id);
+            } else if hit_batch_cap {
+                order.push_front(session_id);
+                break;
+            } else {
+                queue.credited = false;
+                order.push_back(session_id);
+            }
+        }
+    }
+
+    /// Pops the next write batch up to [`WRITER_BATCH_BYTES`], strictly
+    /// draining `control` first, then `visible` via per-session deficit
+    /// round-robin, and `low` only when both higher tiers are empty.
+    fn pop_writer_batch(&mut self) -> Vec<Vec<u8>> {
+        let mut batch = Vec::new();
+        let mut batch_bytes = 0usize;
+        if !self.control.is_empty() {
+            while let Some(front) = self.control.front() {
+                let barrier = front.barrier.clone();
+                if let Some((session, barrier_seq)) = barrier {
+                    if !self.drain_session_before(
+                        &session,
+                        barrier_seq,
+                        &mut batch,
+                        &mut batch_bytes,
+                    ) {
+                        break;
+                    }
+                }
+                let Some(front) = self.control.front() else {
+                    break;
+                };
+                let frame_len = front.bytes.len();
+                if batch_bytes > 0 && batch_bytes + frame_len > WRITER_BATCH_BYTES {
+                    break;
+                }
+                let frame = self.control.pop_front().unwrap();
+                batch_bytes += frame_len;
+                batch.push(frame.bytes);
+            }
+            return batch;
+        }
+        if !self.visible_order.is_empty() {
+            Self::pop_drr_tier(
+                &mut self.visible,
+                &mut self.visible_order,
+                &mut batch,
+                &mut batch_bytes,
+            );
+            return batch;
+        }
+        if !self.low_order.is_empty() {
+            Self::pop_drr_tier(
+                &mut self.low,
+                &mut self.low_order,
+                &mut batch,
+                &mut batch_bytes,
+            );
+        }
+        batch
+    }
+}
+
+#[derive(Default)]
+struct WriterState {
+    queue: WriterQueue,
+    writing: bool,
+    closed: bool,
+}
+
 /// The one app connection.
 struct Conn {
-    writer: Mutex<UnixStream>,
+    writer_state: Mutex<WriterState>,
+    writer_wake: Condvar,
     /// Kept to shut the connection down from any thread, which ends its read
     /// loop as well.
     control: UnixStream,
@@ -124,27 +431,103 @@ struct Conn {
 }
 
 impl Conn {
-    fn new(stream: &UnixStream) -> std::io::Result<Self> {
-        Ok(Self {
-            writer: Mutex::new(stream.try_clone()?),
+    fn new(stream: &UnixStream) -> std::io::Result<Arc<Self>> {
+        let mut writer_stream = stream.try_clone()?;
+        let conn = Arc::new(Self {
+            writer_state: Mutex::default(),
+            writer_wake: Condvar::new(),
             control: stream.try_clone()?,
             closed: AtomicBool::new(false),
-        })
+        });
+        let writer_conn = conn.clone();
+        crate::supervisor::spawn_one_of_many(
+            "terminal-host-writer",
+            "terminal host writer",
+            move || {
+                let mut buf = Vec::with_capacity(WRITER_BATCH_BYTES);
+                loop {
+                    let batch = {
+                        let mut state = writer_conn
+                            .writer_state
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        loop {
+                            if state.closed {
+                                state.writing = false;
+                                writer_conn.writer_wake.notify_all();
+                                return;
+                            }
+                            if !state.queue.is_empty() {
+                                state.writing = true;
+                                break state.queue.pop_writer_batch();
+                            }
+                            state.writing = false;
+                            writer_conn.writer_wake.notify_all();
+                            state = writer_conn
+                                .writer_wake
+                                .wait(state)
+                                .unwrap_or_else(PoisonError::into_inner);
+                        }
+                    };
+                    if batch.is_empty() {
+                        continue;
+                    }
+                    buf.clear();
+                    for frame in &batch {
+                        buf.extend_from_slice(frame);
+                    }
+                    if let Err(error) = writer_stream.write_all(&buf) {
+                        log::debug!(
+                            target: "terminal_host",
+                            "the app's connection failed while writing: {error}"
+                        );
+                        writer_conn.close();
+                        return;
+                    }
+                }
+            },
+        )
+        .map_err(std::io::Error::other)?;
+        Ok(conn)
     }
 
     fn send(&self, header: &HostFrame, payload: &[u8]) -> Result<(), String> {
+        self.enqueue(header, payload, None)
+    }
+
+    fn enqueue(
+        &self,
+        header: &HostFrame,
+        payload: &[u8],
+        barrier_session: Option<String>,
+    ) -> Result<(), String> {
         if self.closed.load(Ordering::Acquire) {
             return Err("the app's connection is closed".into());
         }
-        let mut writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
-        proto::write_frame(&mut *writer, header, payload).map_err(|error| {
-            drop(writer);
-            self.close();
-            format!("the app's connection failed: {error}")
-        })
+        let bytes = proto::encode_frame(header, payload)
+            .map_err(|error| format!("the app's frame could not be encoded: {error}"))?;
+        let mut state = self
+            .writer_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if state.closed {
+            return Err("the app's connection is closed".into());
+        }
+        state.queue.push_frame(header, bytes, barrier_session);
+        self.writer_wake.notify_one();
+        Ok(())
     }
 
     fn reply(&self, id: u64, result: Result<serde_json::Value, String>) {
+        self.reply_after_session(id, result, None);
+    }
+
+    fn reply_after_session(
+        &self,
+        id: u64,
+        result: Result<serde_json::Value, String>,
+        barrier_session: Option<String>,
+    ) {
         let frame = match result {
             Ok(ok) => HostFrame::Reply {
                 id,
@@ -157,13 +540,51 @@ impl Conn {
                 error: Some(error),
             },
         };
-        if let Err(error) = self.send(&frame, &[]) {
+        if let Err(error) = self.enqueue(&frame, &[], barrier_session) {
             log::debug!(target: "terminal_host", "a reply was not delivered: {error}");
+        }
+    }
+
+    fn set_background_sessions(&self, sessions: &[String]) {
+        let mut state = self
+            .writer_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.queue.set_background(sessions);
+    }
+
+    /// Waits (bounded by [`WRITE_DEADLINE`]) for queued frames to be written to
+    /// the socket before an intentional shutdown (such as a rejected `Hello` or
+    /// `Retire` reply).
+    fn flush(&self) {
+        let deadline = Instant::now() + WRITE_DEADLINE;
+        let mut state = self
+            .writer_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        while !state.closed && (!state.queue.is_empty() || state.writing) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            state = self
+                .writer_wake
+                .wait_timeout(state, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
         }
     }
 
     fn close(&self) {
         if !self.closed.swap(true, Ordering::AcqRel) {
+            {
+                let mut state = self
+                    .writer_state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                state.closed = true;
+                self.writer_wake.notify_all();
+            }
             let _ = self.control.shutdown(std::net::Shutdown::Both);
         }
     }
@@ -579,6 +1000,7 @@ impl Host {
             }
             Request::Background { sessions } => {
                 engine::set_background_sessions(&self.engine, &sessions);
+                conn.set_background_sessions(&sessions);
                 conn.reply(id, json(()));
             }
             Request::Limit { limit } => {
@@ -626,11 +1048,28 @@ impl Host {
             }
             request => {
                 let operation = operation_label(&request);
+                let attach_session = match &request {
+                    Request::Attach { session, .. } => Some(session.clone()),
+                    _ => None,
+                };
+                let is_attach_tracked = matches!(&request, Request::AttachTracked { .. });
                 let (host, reply_to) = (self.clone(), conn.clone());
                 let queued = self.engine.control.spawn(operation, move || {
                     let result = host.control(request);
                     let outcome = result.as_ref().map(|_| ()).map_err(Clone::clone);
-                    reply_to.reply(id, result);
+                    let barrier = attach_session.or_else(|| {
+                        if is_attach_tracked {
+                            result
+                                .as_ref()
+                                .ok()
+                                .and_then(|v| v.get("id"))
+                                .and_then(|v| v.as_str())
+                                .map(str::to_owned)
+                        } else {
+                            None
+                        }
+                    });
+                    reply_to.reply_after_session(id, result, barrier);
                     outcome
                 });
                 if let Err(error) = queued {
@@ -713,7 +1152,7 @@ fn serve_connection(host: Arc<Host>, stream: UnixStream, introducing: Introducin
         return;
     }
     let conn = match Conn::new(&stream) {
-        Ok(conn) => Arc::new(conn),
+        Ok(conn) => conn,
         Err(error) => {
             log::warn!(target: "terminal_host", "a connection could not be set up: {error}");
             return;
@@ -723,6 +1162,7 @@ fn serve_connection(host: Arc<Host>, stream: UnixStream, introducing: Introducin
     let introduced = introduce(&host, &conn, &mut reader);
     drop(introducing);
     if !introduced {
+        conn.flush();
         conn.close();
         return;
     }
@@ -1496,5 +1936,280 @@ mod tests {
         payload.error = Some("PTY reader failed: x".into());
         mark_signalled(&mut payload, true);
         assert_eq!(payload.error.as_deref(), Some("PTY reader failed: x"));
+    }
+
+    fn decode_wire_frame(bytes: &[u8]) -> (super::HostFrame, Vec<u8>) {
+        let mut cursor = std::io::Cursor::new(bytes);
+        let (header, payload) = super::proto::read_frame(&mut cursor)
+            .expect("read_frame")
+            .expect("frame present");
+        let frame = super::proto::decode::<super::HostFrame>(&header).expect("decode HostFrame");
+        (frame, payload)
+    }
+
+    fn push_test_frame(
+        queue: &mut super::WriterQueue,
+        frame: &super::HostFrame,
+        payload: &[u8],
+        barrier: Option<&str>,
+    ) {
+        let bytes = super::proto::encode_frame(frame, payload).expect("encode_frame");
+        queue.push_frame(frame, bytes, barrier.map(str::to_owned));
+    }
+
+    /// `HostFrame::Reply` enqueued behind 1 MiB of visible `HostFrame::Output`
+    /// is popped first by `pop_writer_batch`, except when pinned behind an
+    /// `Attach` barrier for the same session (which drains only that session's
+    /// preceding frames, never unrelated sessions' output).
+    #[test]
+    fn writer_queue_pops_reply_ahead_of_visible_output_unless_pinned_by_session_barrier() {
+        let mut queue = super::WriterQueue::default();
+        let chunk_16k = vec![b'x'; 16 * 1024];
+        for _ in 0..64 {
+            push_test_frame(
+                &mut queue,
+                &super::HostFrame::Output {
+                    session: "s-flood".into(),
+                },
+                &chunk_16k,
+                None,
+            );
+        }
+        // Enqueue a normal (barrier-free) Reply behind 1 MiB of visible output.
+        push_test_frame(
+            &mut queue,
+            &super::HostFrame::Reply {
+                id: 1,
+                ok: Some(serde_json::json!(true)),
+                error: None,
+            },
+            &[],
+            None,
+        );
+        let first_batch = queue.pop_writer_batch();
+        assert_eq!(first_batch.len(), 1);
+        let (first_frame, _) = decode_wire_frame(&first_batch[0]);
+        assert_eq!(
+            first_frame,
+            super::HostFrame::Reply {
+                id: 1,
+                ok: Some(serde_json::json!(true)),
+                error: None,
+            },
+            "barrier-free Reply must preempt 1 MiB of visible Output"
+        );
+
+        // Now enqueue two replay chunks for `s-attach`, then an Attach-barrier
+        // Reply for `s-attach`, then a live chunk for `s-attach` after the reply.
+        push_test_frame(
+            &mut queue,
+            &super::HostFrame::Output {
+                session: "s-attach".into(),
+            },
+            b"replay-1",
+            None,
+        );
+        push_test_frame(
+            &mut queue,
+            &super::HostFrame::Output {
+                session: "s-attach".into(),
+            },
+            b"replay-2",
+            None,
+        );
+        push_test_frame(
+            &mut queue,
+            &super::HostFrame::Reply {
+                id: 2,
+                ok: Some(serde_json::json!(true)),
+                error: None,
+            },
+            &[],
+            Some("s-attach"),
+        );
+        push_test_frame(
+            &mut queue,
+            &super::HostFrame::Output {
+                session: "s-attach".into(),
+            },
+            b"live-after-attach",
+            None,
+        );
+
+        let barrier_batch = queue.pop_writer_batch();
+        let decoded: Vec<(super::HostFrame, Vec<u8>)> = barrier_batch
+            .iter()
+            .map(|raw| decode_wire_frame(raw))
+            .collect();
+        assert_eq!(
+            decoded,
+            vec![
+                (
+                    super::HostFrame::Output {
+                        session: "s-attach".into()
+                    },
+                    b"replay-1".to_vec()
+                ),
+                (
+                    super::HostFrame::Output {
+                        session: "s-attach".into()
+                    },
+                    b"replay-2".to_vec()
+                ),
+                (
+                    super::HostFrame::Reply {
+                        id: 2,
+                        ok: Some(serde_json::json!(true)),
+                        error: None,
+                    },
+                    Vec::new()
+                ),
+            ],
+            "Attach barrier must drain only s-attach's preceding frames ahead of Reply, leaving s-flood and post-barrier output queued"
+        );
+    }
+
+    /// Two visible sessions enqueueing unequal output volumes alternate fairly
+    /// in `pop_writer_batch` via deficit round-robin.
+    #[test]
+    fn writer_queue_alternates_fairly_between_unequal_visible_sessions() {
+        let mut queue = super::WriterQueue::default();
+        let heavy_chunk = vec![b'H'; 16 * 1024];
+        let small_chunk = vec![b'r'; 512];
+        for _ in 0..32 {
+            push_test_frame(
+                &mut queue,
+                &super::HostFrame::Output {
+                    session: "s-heavy".into(),
+                },
+                &heavy_chunk,
+                None,
+            );
+        }
+        for _ in 0..64 {
+            push_test_frame(
+                &mut queue,
+                &super::HostFrame::Output {
+                    session: "s-repl".into(),
+                },
+                &small_chunk,
+                None,
+            );
+        }
+
+        let first_batch = queue.pop_writer_batch();
+        let mut heavy_seen = 0usize;
+        let mut repl_seen = 0usize;
+        for raw in &first_batch {
+            match decode_wire_frame(raw).0 {
+                super::HostFrame::Output { session } if session == "s-heavy" => heavy_seen += 1,
+                super::HostFrame::Output { session } if session == "s-repl" => repl_seen += 1,
+                other => panic!("unexpected frame in visible batch: {other:?}"),
+            }
+        }
+        assert!(
+            heavy_seen > 0 && repl_seen > 0,
+            "both sessions must share the first visible batch (heavy={heavy_seen}, repl={repl_seen})"
+        );
+        let total_bytes: usize = first_batch.iter().map(Vec::len).sum();
+        assert!(
+            total_bytes <= super::WRITER_BATCH_BYTES,
+            "batch exceeded WRITER_BATCH_BYTES: {total_bytes}"
+        );
+    }
+
+    /// Background (`low`) sessions drain only after `control` and `visible` are
+    /// empty, and `Exit` drains its own session's preceding `Output` and `End`
+    /// frames first.
+    #[test]
+    fn writer_queue_drains_low_tier_last_and_preserves_exit_ordering() {
+        let mut queue = super::WriterQueue::default();
+        queue.set_background(&["s-bg".into()]);
+        push_test_frame(
+            &mut queue,
+            &super::HostFrame::Output {
+                session: "s-bg".into(),
+            },
+            b"bg-1",
+            None,
+        );
+        push_test_frame(
+            &mut queue,
+            &super::HostFrame::Output {
+                session: "s-vis".into(),
+            },
+            b"vis-1",
+            None,
+        );
+        let vis_batch = queue.pop_writer_batch();
+        assert_eq!(
+            decode_wire_frame(&vis_batch[0]),
+            (
+                super::HostFrame::Output {
+                    session: "s-vis".into()
+                },
+                b"vis-1".to_vec()
+            )
+        );
+        let bg_batch = queue.pop_writer_batch();
+        assert_eq!(
+            decode_wire_frame(&bg_batch[0]),
+            (
+                super::HostFrame::Output {
+                    session: "s-bg".into()
+                },
+                b"bg-1".to_vec()
+            )
+        );
+
+        // Per-session Output -> End -> Exit ordering even when Exit is in control.
+        push_test_frame(
+            &mut queue,
+            &super::HostFrame::Output {
+                session: "s-exit".into(),
+            },
+            b"bye",
+            None,
+        );
+        push_test_frame(
+            &mut queue,
+            &super::HostFrame::End {
+                session: "s-exit".into(),
+            },
+            &[],
+            None,
+        );
+        push_test_frame(
+            &mut queue,
+            &super::HostFrame::Exit {
+                ended: super::WireEnded {
+                    payload: stopped_by_host_with_id("s-exit"),
+                    ended_by_gitpulse: false,
+                    program: "sh".into(),
+                    cwd: "/".into(),
+                    run_id: None,
+                },
+            },
+            &[],
+            None,
+        );
+        let exit_batch = queue.pop_writer_batch();
+        let kinds: Vec<&str> = exit_batch
+            .iter()
+            .map(|raw| match decode_wire_frame(raw).0 {
+                super::HostFrame::Output { .. } => "output",
+                super::HostFrame::End { .. } => "end",
+                super::HostFrame::Exit { .. } => "exit",
+                other => panic!("unexpected frame: {other:?}"),
+            })
+            .collect();
+        assert_eq!(kinds, vec!["output", "end", "exit"]);
+    }
+
+    fn stopped_by_host_with_id(id: &str) -> TerminalExitPayload {
+        TerminalExitPayload {
+            id: id.into(),
+            ..stopped_by_host()
+        }
     }
 }
