@@ -27,6 +27,16 @@ fn mock_app() -> tauri::App<tauri::test::MockRuntime> {
         .expect("mock app builds")
 }
 
+fn main_window(
+    app: &tauri::App<tauri::test::MockRuntime>,
+) -> tauri::WebviewWindow<tauri::test::MockRuntime> {
+    app.get_webview_window("main").unwrap_or_else(|| {
+        tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App("index.html".into()))
+            .build()
+            .expect("main window builds")
+    })
+}
+
 #[test]
 fn added_menu_commands_emit_the_exact_frontend_payload_once() {
     use std::sync::{Arc, Mutex};
@@ -127,10 +137,11 @@ fn a_delivered_open_event_leaves_nothing_queued_behind() {
     let dir = TempDir::new().expect("tempdir");
     init_repo(dir.path());
     let app = mock_app();
+    let main = main_window(&app);
 
     queue_and_emit_open(app.handle(), dir.path());
     assert!(
-        cmd_take_pending_open(app.state::<DesktopState>()).is_none(),
+        cmd_take_pending_open(main, app.state::<DesktopState>()).is_none(),
         "a delivered open must not also sit in the fallback slot"
     );
 }
@@ -140,17 +151,19 @@ fn the_fallback_slot_hands_a_repository_over_exactly_once() {
     // The undelivered path: whatever put a repository in the slot, taking it
     // must yield it once and then nothing, or a remount would reopen it.
     let app = mock_app();
+    let main = main_window(&app);
     let state = app.state::<DesktopState>();
-    assert!(cmd_take_pending_open(state).is_none(), "starts empty");
+    assert!(cmd_take_pending_open(main, state).is_none(), "starts empty");
 }
 
 #[test]
 fn opening_a_path_that_is_not_a_repository_queues_nothing() {
     let plain = TempDir::new().expect("tempdir");
     let app = mock_app();
+    let main = main_window(&app);
     queue_and_emit_open(app.handle(), plain.path());
     assert!(
-        cmd_take_pending_open(app.state::<DesktopState>()).is_none(),
+        cmd_take_pending_open(main, app.state::<DesktopState>()).is_none(),
         "a non-repository must not be queued as one"
     );
 }

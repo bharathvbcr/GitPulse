@@ -5735,3 +5735,50 @@ describe("a push the secret scan refused", () => {
     expect(offer).toContain('{ label: "Push anyway", onClick: async () => (await again()).ok }');
   });
 });
+
+describe("popout window isolation", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it("does not overwrite saved workspace, sync code-intel tabs, or update recent menu in popouts", async () => {
+    vi.stubGlobal("window", {
+      location: { search: "?popout=diff&repo=%2Fr%2Fpopout" },
+    });
+    const syncSpy = vi.spyOn(workspaceSync, "scheduleWorkspaceSync");
+    const recentCalls: unknown[] = [];
+    const storage = memoryStorage();
+    const savedBefore = JSON.stringify({
+      version: 2,
+      tabs: [{ id: "tab-1", path: "/r/main-a" }, { id: "tab-2", path: "/r/main-b" }],
+      activeId: "tab-1",
+      recents: ["/r/main-a", "/r/main-b"],
+      epoch: 5,
+    });
+    storage.setItem(STORAGE_KEY_WORKSPACE, savedBefore);
+
+    const baseInvoke = makeInvoke();
+    const invoke: InvokeFn = async (command, args) => {
+      if (command === "cmd_set_recent_menu") {
+        recentCalls.push(args);
+        return null as never;
+      }
+      return baseInvoke(command, args);
+    };
+    const store = createRepoStore({
+      invoke,
+      storage,
+      caseInsensitive: true,
+      graph: makeGraph().api,
+      filter: makeFilter(),
+    });
+
+    await store.openRepo("/r/popout");
+    store.flushPersistedWorkspace();
+
+    expect(storage.getItem(STORAGE_KEY_WORKSPACE)).toBe(savedBefore);
+    expect(recentCalls).toEqual([]);
+    expect(syncSpy).not.toHaveBeenCalled();
+  });
+});

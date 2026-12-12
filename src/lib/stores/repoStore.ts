@@ -24,6 +24,7 @@ import { filterStore } from "./filterStore";
 import { graphStore, type InvokeFn } from "./graphStore";
 import { sessionsByRepo, terminalSessions } from "../terminal/sessionRegistry";
 import { requestRepositoryTrust } from "../repos/repositoryTrust";
+import { parsePopoutQuery } from "../windowing/popout";
 import {
   displayName,
   isCaseInsensitiveFs,
@@ -307,7 +308,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     );
     const visible = !readBackgroundDocument();
     const syncKey = JSON.stringify([trusted.activeKey, trusted.retainedKeys]);
-    if (syncKey !== lastWorkspaceSyncKey) {
+    if (!isPopoutWindow() && syncKey !== lastWorkspaceSyncKey) {
       lastWorkspaceSyncKey = syncKey;
       workspaceSync.scheduleWorkspaceSync(trusted.activeKey, trusted.retainedKeys);
       autoInit.setScope({
@@ -337,8 +338,15 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     }
   }
 
+  function isPopoutWindow(): boolean {
+    return (
+      typeof window !== "undefined" &&
+      parsePopoutQuery(window.location?.search ?? "") !== null
+    );
+  }
+
   function persist() {
-    if (persistSuspended > 0) return;
+    if (persistSuspended > 0 || isPopoutWindow()) return;
     if (persistTimer !== null || typeof setTimeout === "undefined") return;
     persistTimer = setTimeout(() => flushPersist(), PERSIST_DEBOUNCE_MS);
   }
@@ -348,7 +356,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       clearTimeout(persistTimer);
       persistTimer = null;
     }
-    if (persistSuspended > 0) return;
+    if (persistSuspended > 0 || isPopoutWindow()) return;
     const data = workspaceToPersisted(internal.workspace, internal.sessions, workspaceEpoch);
     const recents = internal.workspace.recents.slice(0, MENU_RECENT_CAP);
     const payload = JSON.stringify({ data, recents, dropped: droppedPaths });

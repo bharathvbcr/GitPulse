@@ -162,7 +162,7 @@ export default defineConfig({
     target: ["safari16.4", "chrome111", "edge111"],
     sourcemap: "hidden",
     rollupOptions: {
-      input: { main: "index.html", status: "status.html" },
+      input: { main: "index.html", status: "status.html", popout: "popout.html" },
       output: {
         manualChunks: gitpulseManualChunk,
       },

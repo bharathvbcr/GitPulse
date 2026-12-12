@@ -308,7 +308,8 @@ mod child {
     fn arm(app: &AppHandle<Wry>) {
         let handle = app.clone();
         on_main(app, move || {
-            cmd_set_exit_guard_ready(handle.state::<DesktopState>())
+            let main = handle.get_webview_window("main").expect("main window");
+            cmd_set_exit_guard_ready(main, handle.state::<DesktopState>())
         });
     }
 
