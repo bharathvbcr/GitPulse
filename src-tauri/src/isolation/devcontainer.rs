@@ -255,6 +255,19 @@ fn has_path_traversal(source: &str) -> bool {
         .any(|segment| segment.trim() == "..")
 }
 
+fn extract_volume_shorthand_source(s: &str) -> Option<String> {
+    if !s.contains(':') {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let split_idx = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        s[2..].find(':').map(|idx| idx + 2)
+    } else {
+        s.find(':')
+    };
+    split_idx.map(|idx| s[..idx].trim().to_owned())
+}
+
 fn extract_mount_source(mount: &MountSpec) -> Option<(String, Option<String>)> {
     match mount {
         MountSpec::Str(s) => {
@@ -271,17 +284,8 @@ fn extract_mount_source(mount: &MountSpec) -> Option<(String, Option<String>)> {
                     }
                 }
             }
-            if source.is_none() && s.contains(':') {
-                let bytes = s.as_bytes();
-                let split_idx =
-                    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-                        s[2..].find(':').map(|idx| idx + 2)
-                    } else {
-                        s.find(':')
-                    };
-                if let Some(idx) = split_idx {
-                    source = Some(s[..idx].trim().to_owned());
-                }
+            if source.is_none() {
+                source = extract_volume_shorthand_source(s);
             }
             source.map(|src| (src, mtype))
         }
@@ -311,10 +315,9 @@ const SENSITIVE_HOST_MOUNT_PREFIXES: &[&str] = &[
     "/dev",
 ];
 
-fn normalize_posix_mount_path(path: &str) -> String {
-    let replaced = path.replace('\\', "/");
-    let is_abs = replaced.starts_with('/');
-    let segments: Vec<&str> = replaced
+fn normalize_posix_slashes_only(path: &str) -> String {
+    let is_abs = path.starts_with('/');
+    let segments: Vec<&str> = path
         .split('/')
         .filter(|seg| !seg.is_empty() && *seg != ".")
         .collect();
@@ -327,6 +330,11 @@ fn normalize_posix_mount_path(path: &str) -> String {
     } else {
         segments.join("/")
     }
+}
+
+fn normalize_posix_mount_path(path: &str) -> String {
+    let replaced = path.replace('\\', "/");
+    normalize_posix_slashes_only(&replaced)
 }
 
 fn is_sensitive_host_mount_path(normalized: &str) -> bool {
@@ -374,7 +382,9 @@ fn classify_mount_source(
     let normalized = normalize_posix_mount_path(&lower);
     for rel in default_protected_home_rel_paths() {
         let rel_l = rel.to_ascii_lowercase();
-        if normalized.contains(&format!("/{rel_l}"))
+        if normalized == rel_l
+            || normalized.starts_with(&format!("{rel_l}/"))
+            || normalized.contains(&format!("/{rel_l}"))
             || normalized.contains(&format!("~/{rel_l}"))
             || normalized.contains(&format!("}}{rel_l}"))
             || normalized.ends_with(&rel_l)
@@ -394,10 +404,11 @@ fn classify_mount_source(
     if mount_type == Some("volume") {
         return None;
     }
-    let is_workspace_var = normalized == "${localworkspacefolder}"
-        || normalized.starts_with("${localworkspacefolder}/")
-        || normalized == "${containerworkspacefolder}"
-        || normalized.starts_with("${containerworkspacefolder}/");
+    let workspace_normalized = normalize_posix_slashes_only(&lower);
+    let is_workspace_var = workspace_normalized == "${localworkspacefolder}"
+        || workspace_normalized.starts_with("${localworkspacefolder}/")
+        || workspace_normalized == "${containerworkspacefolder}"
+        || workspace_normalized.starts_with("${containerworkspacefolder}/");
     if !is_workspace_var {
         let sev = if strict {
             FindingSeverity::Block
@@ -552,10 +563,21 @@ fn audit_container_flags(
             } else {
                 None
             };
-        if let Some(vol_val) =
-            flag_val(&["-v", "--volume", "--mount"], i, &mut consumed_next).or(attached_short_vol)
+        let parsed_mount = if let Some(vol_val) =
+            flag_val(&["-v", "--volume"], i, &mut consumed_next).or(attached_short_vol)
         {
-            if let Some((source, mtype)) = extract_mount_source(&MountSpec::Str(vol_val.clone())) {
+            Some((
+                vol_val.clone(),
+                extract_volume_shorthand_source(&vol_val).map(|src| (src, None)),
+            ))
+        } else {
+            flag_val(&["--mount"], i, &mut consumed_next).map(|mount_val| {
+                let extracted = extract_mount_source(&MountSpec::Str(mount_val.clone()));
+                (mount_val, extracted)
+            })
+        };
+        if let Some((vol_val, extracted)) = parsed_mount {
+            if let Some((source, mtype)) = extracted {
                 if let Some((sev, reason)) =
                     classify_mount_source(&source, mtype.as_deref(), strict)
                 {
@@ -1090,6 +1112,54 @@ mod tests {
             .findings
             .iter()
             .any(|f| f.field == "runArgs" && f.severity == FindingSeverity::Block));
+
+        // Commas inside `-v` destination must not spoof `--mount` CSV keys (`source=...,type=volume`).
+        let comma_vol_spec = parse_devcontainer_jsonc(
+            r#"{ "image": "ubuntu:24.04", "runArgs": ["-v/etc:/host,source=cache,type=volume"] }"#,
+        )
+        .unwrap();
+        let comma_vol_audit = evaluate_devcontainer(&comma_vol_spec, false);
+        assert!(
+            !comma_vol_audit.admitted,
+            "attached -v with comma-separated destination must still block /etc: {:?}",
+            comma_vol_audit.findings
+        );
+        assert!(comma_vol_audit
+            .findings
+            .iter()
+            .any(|f| f.field == "runArgs" && f.severity == FindingSeverity::Block));
+
+        // Dot-prefixed relative credential mounts must still hard-block after `.` normalization.
+        let rel_cred_spec = parse_devcontainer_jsonc(
+            r#"{ "image": "ubuntu:24.04", "mounts": ["source=./.ssh/id_rsa,target=/tmp/key,type=bind"] }"#,
+        )
+        .unwrap();
+        let rel_cred_audit = evaluate_devcontainer(&rel_cred_spec, false);
+        assert!(
+            !rel_cred_audit.admitted,
+            "dot-prefixed relative credential mount must hard-block when strict = false: {:?}",
+            rel_cred_audit.findings
+        );
+        assert!(rel_cred_audit
+            .findings
+            .iter()
+            .any(|f| f.field == "mounts" && f.severity == FindingSeverity::Block));
+
+        // Backslash after `${localWorkspaceFolder}` is a sibling on POSIX, not a workspace descendant.
+        let backslash_sibling_spec = parse_devcontainer_jsonc(
+            r#"{ "image": "ubuntu:24.04", "mounts": ["source=${localWorkspaceFolder}\\secrets,target=/secrets,type=bind"] }"#,
+        )
+        .unwrap();
+        let backslash_sibling_audit = evaluate_devcontainer(&backslash_sibling_spec, true);
+        assert!(
+            !backslash_sibling_audit.admitted,
+            "POSIX backslash sibling of localWorkspaceFolder must be blocked in strict mode: {:?}",
+            backslash_sibling_audit.findings
+        );
+        assert!(backslash_sibling_audit
+            .findings
+            .iter()
+            .any(|f| f.field == "mounts" && f.severity == FindingSeverity::Block));
     }
 
     #[test]
