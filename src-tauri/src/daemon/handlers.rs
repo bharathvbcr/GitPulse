@@ -273,13 +273,10 @@ fn handle_codeintel_impact(
 
 #[cfg(unix)]
 fn handle_ptyd_list_sessions(config: &DaemonConfig, timeout: Duration) -> Result<Value, RpcError> {
-    use crate::remote::ptyd_handoff::connect_and_hello_once;
+    use crate::remote::ptyd_handoff::list_sessions_as_observer;
     use crate::terminal::host::legacy::{discover_with_legacy, LegacyStatus};
-    use crate::terminal::host::proto::{self, Envelope, HostFrame, Request, PROTOCOL};
+    use crate::terminal::host::proto::PROTOCOL;
     use crate::terminal::host::{default_dir, legacy_dir, socket_name};
-    use crate::terminal::TerminalListing;
-    use std::io::BufReader;
-    use std::net::Shutdown;
 
     let Some(host_dir) = config.ptyd_dir.clone().or_else(default_dir) else {
         let reply = PtydSessionsResult {
@@ -326,70 +323,8 @@ fn handle_ptyd_list_sessions(config: &DaemonConfig, timeout: Duration) -> Result
     }
 
     let io_timeout = timeout.min(Duration::from_secs(3));
-    let (mut stream, _hello) =
-        match connect_and_hello_once(&sock_path, env!("CARGO_PKG_VERSION"), io_timeout) {
-            Ok(pair) => pair,
-            Err(err) => {
-                let lower = err.to_ascii_lowercase();
-                let occupied = lower.contains("another waylode window is connected")
-                    || lower.contains("another gitpulse window is connected")
-                    || lower.contains("already connected");
-                let reply = PtydSessionsResult {
-                    available: true,
-                    occupied,
-                    socket_path: Some(sock_path.to_string_lossy().into_owned()),
-                    sessions: Vec::new(),
-                    legacy_hosts,
-                    note: Some(err),
-                };
-                return serde_json::to_value(reply).map_err(|e| RpcError::internal(e.to_string()));
-            }
-        };
-
-    let _ = stream.set_read_timeout(Some(io_timeout));
-    let _ = stream.set_write_timeout(Some(io_timeout));
-    let req_id = 2u64;
-    let write_res = proto::write_frame(
-        &mut stream,
-        &Envelope {
-            id: req_id,
-            request: Request::List,
-        },
-        &[],
-    );
-    if let Err(err) = write_res {
-        let _ = stream.shutdown(Shutdown::Both);
-        return Err(RpcError::internal(format!(
-            "failed to query waylode-ptyd sessions: {err}"
-        )));
-    }
-
-    let mut reader = BufReader::new(
-        stream
-            .try_clone()
-            .map_err(|e| RpcError::internal(format!("clone ptyd stream: {e}")))?,
-    );
-    let read_res = proto::read_frame(&mut reader);
-    let _ = stream.shutdown(Shutdown::Both);
-
-    let Some((header, _payload)) =
-        read_res.map_err(|e| RpcError::internal(format!("read ptyd list reply: {e}")))?
-    else {
-        return Err(RpcError::internal(
-            "unexpected EOF reading waylode-ptyd session list",
-        ));
-    };
-
-    let frame: HostFrame = proto::decode(&header)
-        .map_err(|e| RpcError::internal(format!("decode ptyd reply: {e}")))?;
-    match frame {
-        HostFrame::Reply {
-            id,
-            ok: Some(val),
-            error: None,
-        } if id == req_id => {
-            let sessions: Vec<TerminalListing> = serde_json::from_value(val)
-                .map_err(|e| RpcError::internal(format!("parse ptyd session list: {e}")))?;
+    match list_sessions_as_observer(&sock_path, env!("CARGO_PKG_VERSION"), io_timeout) {
+        Ok(sessions) => {
             let reply = PtydSessionsResult {
                 available: true,
                 occupied: false,
@@ -400,15 +335,17 @@ fn handle_ptyd_list_sessions(config: &DaemonConfig, timeout: Duration) -> Result
             };
             serde_json::to_value(reply).map_err(|e| RpcError::internal(e.to_string()))
         }
-        HostFrame::Reply {
-            error: Some(reason),
-            ..
-        } => Err(RpcError::internal(format!(
-            "waylode-ptyd refused List: {reason}"
-        ))),
-        other => Err(RpcError::internal(format!(
-            "unexpected waylode-ptyd reply frame: {other:?}"
-        ))),
+        Err(err) => {
+            let reply = PtydSessionsResult {
+                available: true,
+                occupied: false,
+                socket_path: Some(sock_path.to_string_lossy().into_owned()),
+                sessions: Vec::new(),
+                legacy_hosts,
+                note: Some(err),
+            };
+            serde_json::to_value(reply).map_err(|e| RpcError::internal(e.to_string()))
+        }
     }
 }
 

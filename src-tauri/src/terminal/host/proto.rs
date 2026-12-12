@@ -25,7 +25,9 @@ use std::io::{self, Read, Write};
 /// so its sessions cannot say "waiting on you": it is another protocol's host.
 /// 6 added `SpawnRequest.isolation` (`Option<IsolationSpawnSpec>`) for runtime
 /// isolation postures (`Native` / `Contained` / `Container`).
-pub const PROTOCOL: u32 = 6;
+/// 7 added multi-client peer roles (`ClientRole`, `Request::HelloPeer`,
+/// `Request::SetRole`) and host-side redacted observer output (`HostFrame::Output.redacted`).
+pub const PROTOCOL: u32 = 7;
 
 /// Longest JSON header accepted. A spawn request (argv and environment are
 /// bounded at 128 KiB each by `validate_pty_options`) is the largest a caller
@@ -35,6 +37,21 @@ pub const MAX_HEADER_BYTES: usize = 512 * 1024;
 /// Longest payload: one output message (`OUTPUT_CHUNK_BYTES`), one write's
 /// worth of keystrokes (`MAX_PTY_INPUT_BYTES`), whichever is larger.
 pub const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
+
+/// Connection role in multi-client `waylode-ptyd`.
+///
+/// - [`ClientRole::Controller`]: interactive desktop or primary controller; may
+///   resize PTYs, spawn/kill sessions, acknowledge output flow, and type into them.
+/// - [`ClientRole::Observer`]: concurrent read-only observer (e.g. `wayloded --relay`
+///   or a CLI watcher); receives ring snapshots and live PTY output without
+///   resizing PTYs, detaching controller views, or mutating flow control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientRole {
+    #[default]
+    Controller,
+    Observer,
+}
 
 /// App → host. Every request gets exactly one reply.
 ///
@@ -46,10 +63,24 @@ pub const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
 #[serde(tag = "op", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)]
 pub enum Request {
-    /// Frozen. Answered with [`Hello`].
+    /// Frozen. Answered with [`Hello`]. Introduces a [`ClientRole::Controller`] peer.
     Hello {
         protocol: u32,
         build: String,
+    },
+    /// Multi-client peer handshake with an explicit [`ClientRole`] and optional
+    /// host-side secret redaction for observer streams. Answered with [`Hello`].
+    HelloPeer {
+        protocol: u32,
+        build: String,
+        #[serde(default)]
+        role: ClientRole,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        redact: bool,
+    },
+    /// Switches the current connection's role (`Controller` <-> `Observer`).
+    SetRole {
+        role: ClientRole,
     },
     /// Frozen. A host with no sessions exits; one with sessions stays and
     /// says how many. Answered with [`Retired`].
@@ -179,9 +210,13 @@ pub enum HostFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
-    /// The payload is output for `session`'s current view.
+    /// The payload is output for `session`'s current view or subscribed observer.
+    /// When `redacted` is true, `waylode-ptyd` ran host-side secret redaction
+    /// on the payload before writing it to the socket.
     Output {
         session: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        redacted: bool,
     },
     /// `session` will send nothing more; its exit follows.
     End {
@@ -520,7 +555,7 @@ mod tests {
     /// named for the protocol.
     #[test]
     fn the_transcript_request_has_a_pinned_shape_and_lives_on_protocol_three() {
-        assert_eq!(PROTOCOL, 6);
+        assert_eq!(PROTOCOL, 7);
         assert_ne!(
             crate::terminal::host::socket_name(PROTOCOL),
             crate::terminal::host::socket_name(3)
@@ -798,5 +833,94 @@ mod tests {
         .unwrap();
         let back_iso: Envelope = serde_json::from_str(&wire_iso).unwrap();
         assert_eq!(back_iso.request, Request::Spawn { request: req_iso });
+    }
+
+    #[test]
+    fn protocol_seven_hello_peer_set_role_and_redacted_output_round_trip() {
+        assert_eq!(PROTOCOL, 7);
+
+        let peer = Envelope {
+            id: 1,
+            request: Request::HelloPeer {
+                protocol: PROTOCOL,
+                build: "1.0.0".into(),
+                role: ClientRole::Observer,
+                redact: true,
+            },
+        };
+        let wire = serde_json::to_value(&peer).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "id": 1,
+                "op": "hello_peer",
+                "protocol": 7,
+                "build": "1.0.0",
+                "role": "observer",
+                "redact": true
+            })
+        );
+        assert_eq!(serde_json::from_value::<Envelope>(wire).unwrap(), peer);
+
+        // `redact` defaults to false and is omitted when false.
+        let unredacted = Envelope {
+            id: 2,
+            request: Request::HelloPeer {
+                protocol: PROTOCOL,
+                build: "1.0.0".into(),
+                role: ClientRole::Controller,
+                redact: false,
+            },
+        };
+        let wire_unredacted = serde_json::to_value(&unredacted).unwrap();
+        assert!(wire_unredacted.get("redact").is_none());
+        assert_eq!(
+            serde_json::from_value::<Envelope>(wire_unredacted).unwrap(),
+            unredacted
+        );
+
+        let set_role = Envelope {
+            id: 3,
+            request: Request::SetRole {
+                role: ClientRole::Observer,
+            },
+        };
+        let wire_role = serde_json::to_value(&set_role).unwrap();
+        assert_eq!(
+            wire_role,
+            serde_json::json!({"id": 3, "op": "set_role", "role": "observer"})
+        );
+        assert_eq!(
+            serde_json::from_value::<Envelope>(wire_role).unwrap(),
+            set_role
+        );
+
+        let out_raw = HostFrame::Output {
+            session: "term-1".into(),
+            redacted: false,
+        };
+        let wire_raw = serde_json::to_value(&out_raw).unwrap();
+        assert_eq!(
+            wire_raw,
+            serde_json::json!({"kind": "output", "session": "term-1"})
+        );
+        assert_eq!(
+            serde_json::from_value::<HostFrame>(wire_raw).unwrap(),
+            out_raw
+        );
+
+        let out_redacted = HostFrame::Output {
+            session: "term-1".into(),
+            redacted: true,
+        };
+        let wire_redacted = serde_json::to_value(&out_redacted).unwrap();
+        assert_eq!(
+            wire_redacted,
+            serde_json::json!({"kind": "output", "session": "term-1", "redacted": true})
+        );
+        assert_eq!(
+            serde_json::from_value::<HostFrame>(wire_redacted).unwrap(),
+            out_redacted
+        );
     }
 }

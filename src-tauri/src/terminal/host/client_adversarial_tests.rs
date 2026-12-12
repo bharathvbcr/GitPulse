@@ -201,6 +201,7 @@ impl Drop for FakeHost {
 fn flood(shared: &Shared, session: &str, frames: usize) {
     let frame = HostFrame::Output {
         session: session.to_owned(),
+        redacted: false,
     };
     for _ in 0..frames {
         for writer in shared.writers.lock().unwrap().iter() {

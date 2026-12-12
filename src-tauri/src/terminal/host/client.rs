@@ -2190,7 +2190,7 @@ impl Inner {
     /// One frame a session sent, on the delivery thread, in the order sent.
     fn deliver(self: &Arc<Self>, conn: &Connection, frame: HostFrame, payload: &[u8]) {
         match frame {
-            HostFrame::Output { session } => self.output(conn, &session, payload),
+            HostFrame::Output { session, .. } => self.output(conn, &session, payload),
             HostFrame::End { session } => self.end(&session),
             HostFrame::Loss { loss } => {
                 if let Some(events) = self.events() {
