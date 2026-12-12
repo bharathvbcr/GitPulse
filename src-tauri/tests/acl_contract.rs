@@ -672,3 +672,38 @@ fn no_capability_grants_a_command_that_is_not_registered_twice_or_unscoped() {
         );
     }
 }
+
+/// Commands that manage the `"main"` window's own lifecycle and must not be
+/// granted to detached popout windows.
+const MAIN_ONLY_COMMANDS: &[&str] = &["cmd_main_hibernate", "cmd_main_ready"];
+
+/// Detached popout windows (`waylode-popout-*`) render full DiffViewer and
+/// TerminalPanel surfaces, so their `allow-cmd-*` grants must stay in parity
+/// with `default.json` minus the explicit main-only exclusions above.
+#[test]
+fn popout_windows_stay_in_parity_with_main_commands_minus_main_only_exclusions() {
+    let main_granted = app_commands_granted_by("default.json");
+    let popout_granted = app_commands_granted_by("popout.json");
+    let excluded: BTreeSet<String> = MAIN_ONLY_COMMANDS.iter().map(|c| c.to_string()).collect();
+
+    let stale_exclusions: Vec<_> = excluded.difference(&main_granted).collect();
+    assert!(
+        stale_exclusions.is_empty(),
+        "MAIN_ONLY_COMMANDS lists commands not granted to default.json: {stale_exclusions:?}"
+    );
+
+    let expected: BTreeSet<String> = main_granted.difference(&excluded).cloned().collect();
+    let missing: Vec<_> = expected.difference(&popout_granted).collect();
+    assert!(
+        missing.is_empty(),
+        "popout.json is missing active commands granted to default.json (add them to popout.json \
+         or document them in MAIN_ONLY_COMMANDS): {missing:?}"
+    );
+
+    let surplus: Vec<_> = popout_granted.difference(&expected).collect();
+    assert!(
+        surplus.is_empty(),
+        "popout.json grants commands not allowed for popouts (either main-only or not in \
+         default.json): {surplus:?}"
+    );
+}

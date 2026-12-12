@@ -2,11 +2,13 @@
   import { onMount } from "svelte";
   import Logo from "./Logo.svelte";
   import LazyView, { type ViewLoader } from "./LazyView.svelte";
+  import { isMacOS } from "../platform";
   import { repoStore } from "../stores/repoStore";
   import { parsePopoutQuery } from "../windowing/popout";
 
   const loadDiffViewer: ViewLoader = () => import("./DiffViewer.svelte");
   const loadTerminalPanel: ViewLoader = () => import("./TerminalPanel.svelte");
+  const macos = isMacOS();
 
   const target = $derived(
     typeof window !== "undefined" ? parsePopoutQuery(window.location.search) : null,
@@ -23,11 +25,14 @@
 {#if target}
   <div
     role="banner"
-    class="h-9 shrink-0 px-3 flex items-center justify-between bg-surface select-none"
+    class="h-9 shrink-0 flex items-center bg-surface select-none {macos ? 'pr-3' : 'px-3'}"
     data-tauri-drag-region
     data-testid="popout-header"
   >
-    <div class="flex items-center gap-2 min-w-0">
+    {#if macos}
+      <div class="gp-traffic-inset h-full shrink-0" data-tauri-drag-region></div>
+    {/if}
+    <div class="flex items-center gap-2 min-w-0" data-tauri-drag-region>
       <Logo size={16} variant="badge" />
       <span class="text-xs font-semibold text-textPrimary">
         {target.kind === "diff" ? "Detached Diff" : "Detached Terminal"}

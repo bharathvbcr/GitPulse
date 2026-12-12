@@ -124,8 +124,8 @@ use desktop::shell::{cmd_open_worktree_path, cmd_reveal_worktree_path};
 #[cfg(feature = "gui")]
 use desktop::{
     cmd_exit_app, cmd_exit_request_answer, cmd_idle_memory_status, cmd_main_hibernate,
-    cmd_main_ready, cmd_resolve_git_root, cmd_set_exit_guard_ready, cmd_set_recent_menu,
-    cmd_take_pending_open, cmd_webview_idle_hint,
+    cmd_main_ready, cmd_open_popout_window, cmd_resolve_git_root, cmd_set_exit_guard_ready,
+    cmd_set_recent_menu, cmd_take_pending_open, cmd_webview_idle_hint,
 };
 #[cfg(feature = "gui")]
 use logging::crash::{
@@ -957,6 +957,7 @@ pub fn run() {
             cmd_set_exit_guard_ready,
             cmd_exit_app,
             cmd_exit_request_answer,
+            cmd_open_popout_window,
             cmd_webview_idle_hint,
             cmd_main_hibernate,
             cmd_main_ready,
