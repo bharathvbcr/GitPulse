@@ -184,6 +184,10 @@ struct Core {
     finishing: bool,
     /// Transient SSH transport reconnect is in progress (phase stays non-Ended).
     reconnecting: bool,
+    /// Backed by a remote `manvi serve --listen` daemon whose session survives
+    /// SSH transport drops: `Msg::Reconnecting` keeps active turns and pending
+    /// approvals intact until `serve.status` confirms the remote job exited.
+    daemon_backed: bool,
     last_turn: Option<String>,
     /// Every `result` this process has sent, including turns Claude Code
     /// started itself (a background task reporting back), which never pass
@@ -206,12 +210,23 @@ pub(crate) struct ReconnectPolicy {
     pub factory: ReconnectFactory,
 }
 
+/// Custom worktree fingerprint provider (used by remote daemon sessions to
+/// query `work.mavi.fingerprint` over the daemon NDJSON socket instead of
+/// spawning standalone SSH processes).
+pub(crate) type FingerprintFn = Arc<dyn Fn() -> Result<Option<Fingerprint>, String> + Send + Sync>;
+
 pub(crate) struct Session {
     pub id: String,
     pub backend: MaviBackend,
     pub target: MaviTarget,
     pub model: Option<String>,
     pub started_at_ms: u64,
+    /// Whether this session delivers turns/answers/interrupts via `backend_ctrl`
+    /// rather than raw `stdin` (true for local Codex/ACP and remote daemon
+    /// sessions of any backend).
+    uses_backend_ctrl: bool,
+    /// Optional worktree fingerprint override (remote daemon socket RPC).
+    fingerprint_fn: Option<FingerprintFn>,
     /// The agent while it is unreaped. The waiter takes it out when it reaps
     /// it; until then a stop or a kill reaches it through `registration`,
     /// never through a pid that could already name another process.
@@ -251,6 +266,12 @@ pub(crate) enum Msg {
     /// A transient SSH transport drop recovered with a new child process.
     Reconnected {
         attempt: usize,
+    },
+    /// Confirmed by `serve.status` after reconnecting to a remote daemon: the
+    /// remote job exited while disconnected, so any active turn is marked
+    /// `interrupted`.
+    RemoteJobExited {
+        reason: String,
     },
     /// Answered on its sender once the processor has taken everything sent
     /// before it.
@@ -321,6 +342,8 @@ impl Session {
             target,
             model,
             started_at_ms: now,
+            uses_backend_ctrl: false,
+            fingerprint_fn: None,
             child: Arc::new(Mutex::new(None)),
             registration: Arc::new(Mutex::new(Some(Arc::clone(&reg_arc)))),
             stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -354,6 +377,7 @@ impl Session {
                 interrupting: false,
                 finishing: false,
                 reconnecting: false,
+                daemon_backed: false,
                 last_turn: None,
                 turn_ends: 0,
             }),
@@ -413,6 +437,8 @@ impl Session {
             emit,
             resumed.clone(),
             ctrl_tx,
+            false,
+            None,
         )?;
         super::codex::spawn_codex_driver(config, model, resumed, msg_tx, ctrl_rx)?;
         Ok(session)
@@ -439,8 +465,82 @@ impl Session {
             emit,
             None,
             ctrl_tx,
+            false,
+            None,
         )?;
         super::codex::spawn_acp_driver(config, cwd, model, msg_tx, ctrl_rx)?;
+        Ok(session)
+    }
+
+    /// Starts a remote Mavi session backed by `manvi serve --listen` over SSH.
+    pub(crate) fn spawn_remote_daemon(
+        id: String,
+        target: MaviTarget,
+        launch: super::remote_daemon::RemoteDaemonLaunch,
+        emit: Emit,
+        resumed: Option<String>,
+    ) -> Result<Arc<Session>, String> {
+        let host = launch.host.clone();
+        let remote_sock = launch.remote_sock.clone();
+        let connector: super::remote_daemon::TransportConnector =
+            Arc::new(move || super::remote_daemon::connect_ssh_daemon(&host, &remote_sock));
+        Self::spawn_remote_daemon_with(
+            id,
+            target,
+            launch,
+            connector,
+            super::ssh::SSH_RECONNECT_DELAYS.to_vec(),
+            emit,
+            resumed,
+        )
+    }
+
+    /// Starts a remote daemon session with an injectable transport connector
+    /// and reconnect delays (used by tests with a local Unix-socket mock daemon).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_remote_daemon_with(
+        id: String,
+        target: MaviTarget,
+        launch: super::remote_daemon::RemoteDaemonLaunch,
+        connector: super::remote_daemon::TransportConnector,
+        reconnect_delays: Vec<Duration>,
+        emit: Emit,
+        resumed: Option<String>,
+    ) -> Result<Arc<Session>, String> {
+        let (ctrl_tx, ctrl_rx) =
+            tokio::sync::mpsc::unbounded_channel::<super::codex::BackendControl>();
+        let fp_tx = ctrl_tx.clone();
+        let fingerprint_fn: FingerprintFn = Arc::new(move || {
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            fp_tx
+                .send(super::codex::BackendControl::Fingerprint { reply: reply_tx })
+                .map_err(|_| "Remote manvi daemon is no longer running.".to_string())?;
+            reply_rx
+                .recv_timeout(Duration::from_secs(20))
+                .map_err(|_| {
+                    "Timed out reading worktree fingerprint from remote daemon.".to_string()
+                })?
+        });
+        let (session, msg_tx) = Self::new_backend_session(
+            id,
+            launch.backend,
+            target,
+            launch.mode.clone(),
+            launch.model.clone(),
+            emit,
+            resumed,
+            ctrl_tx,
+            true,
+            Some(fingerprint_fn),
+        )?;
+        super::remote_daemon::spawn_remote_daemon_driver(
+            launch,
+            connector,
+            reconnect_delays,
+            Arc::clone(&session.stopped),
+            msg_tx,
+            ctrl_rx,
+        )?;
         Ok(session)
     }
 
@@ -454,6 +554,8 @@ impl Session {
         emit: Emit,
         resumed: Option<String>,
         ctrl_tx: tokio::sync::mpsc::UnboundedSender<super::codex::BackendControl>,
+        daemon_backed: bool,
+        fingerprint_fn: Option<FingerprintFn>,
     ) -> Result<(Arc<Session>, mpsc::Sender<Msg>), String> {
         let now = now_ms();
         let session = Arc::new(Session {
@@ -462,6 +564,8 @@ impl Session {
             target,
             model,
             started_at_ms: now,
+            uses_backend_ctrl: true,
+            fingerprint_fn,
             child: Arc::new(Mutex::new(None)),
             registration: Arc::new(Mutex::new(None)),
             stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -495,6 +599,7 @@ impl Session {
                 interrupting: false,
                 finishing: false,
                 reconnecting: false,
+                daemon_backed,
                 last_turn: None,
                 turn_ends: 0,
             }),
@@ -835,7 +940,15 @@ impl Session {
     }
 
     fn has_backend_ctrl(&self) -> bool {
-        self.backend != MaviBackend::Claude
+        self.uses_backend_ctrl
+    }
+
+    fn take_session_fingerprint(&self) -> Result<Option<Fingerprint>, String> {
+        if let Some(f) = &self.fingerprint_fn {
+            f()
+        } else {
+            take_fingerprint(&self.target)
+        }
     }
 
     fn send_backend(&self, cmd: super::codex::BackendControl) -> Result<(), String> {
@@ -899,7 +1012,7 @@ impl Session {
             drop(core);
             std::thread::sleep(Duration::from_millis(50));
         }
-        let (baseline, baseline_note) = turn_baseline(take_fingerprint(&self.target));
+        let (baseline, baseline_note) = turn_baseline(self.take_session_fingerprint());
         let turn = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
             if matches!(
@@ -1245,15 +1358,23 @@ impl Session {
                     let unfinished = {
                         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
                         core.reconnecting = true;
-                        core.pending.clear();
-                        if matches!(core.phase, MaviPhase::Working | MaviPhase::Approval) {
-                            let baseline = core.baseline.take();
-                            core.finishing = baseline.is_some();
-                            core.last_turn = Some("interrupted".to_owned());
-                            core.phase = MaviPhase::Idle;
-                            Some((baseline, core.turns))
-                        } else {
+                        if core.daemon_backed {
+                            // Daemon-backed sessions keep active turns and pending
+                            // approvals intact across transient SSH drops; a turn is
+                            // only marked interrupted if `serve.status` confirms the
+                            // remote job exited (`Msg::RemoteJobExited`).
                             None
+                        } else {
+                            core.pending.clear();
+                            if matches!(core.phase, MaviPhase::Working | MaviPhase::Approval) {
+                                let baseline = core.baseline.take();
+                                core.finishing = baseline.is_some();
+                                core.last_turn = Some("interrupted".to_owned());
+                                core.phase = MaviPhase::Idle;
+                                Some((baseline, core.turns))
+                            } else {
+                                None
+                            }
                         }
                     };
                     self.flush(&mut batch, &mut status_dirty);
@@ -1284,6 +1405,39 @@ impl Session {
                         Self::push(
                             &mut core,
                             wire::synthetic("mavi_reconnected", json!({"attempt": attempt})),
+                            true,
+                        )
+                    };
+                    batch.push(entry);
+                    status_dirty = true;
+                    self.flush(&mut batch, &mut status_dirty);
+                    window_opened = None;
+                    continue;
+                }
+                Some(Msg::RemoteJobExited { reason }) => {
+                    let unfinished = {
+                        let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+                        core.reconnecting = false;
+                        core.pending.clear();
+                        if matches!(core.phase, MaviPhase::Working | MaviPhase::Approval) {
+                            let baseline = core.baseline.take();
+                            core.finishing = baseline.is_some();
+                            core.last_turn = Some("interrupted".to_owned());
+                            core.phase = MaviPhase::Idle;
+                            Some((baseline, core.turns))
+                        } else {
+                            None
+                        }
+                    };
+                    self.flush(&mut batch, &mut status_dirty);
+                    if let Some((baseline, turn)) = unfinished {
+                        self.finish_turn(baseline, turn);
+                    }
+                    let entry = {
+                        let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+                        Self::push(
+                            &mut core,
+                            wire::synthetic("mavi_stderr", json!({"text": reason})),
                             true,
                         )
                     };
@@ -1666,10 +1820,9 @@ impl Session {
             }
             return;
         };
-        let target = self.target.clone();
         let me = Arc::clone(self);
         let _ = crate::supervisor::spawn_one_of_many("mavi-turn", SUBSYSTEM, move || {
-            match take_fingerprint(&target).and_then(|print| {
+            match me.take_session_fingerprint().and_then(|print| {
                 print.ok_or_else(|| "The directory is no longer in a Git repository.".to_string())
             }) {
                 Ok(after) => {

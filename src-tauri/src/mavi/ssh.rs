@@ -60,6 +60,36 @@ pub(crate) const SSH_OPTIONS: [&str; 19] = [
     "ConnectTimeout=10",
 ];
 
+/// Options for a dedicated Unix-socket forward (`ssh -N -L local:remote`).
+///
+/// Carries the same security posture as [`SSH_OPTIONS`] (`BatchMode=yes`,
+/// `StrictHostKeyChecking=yes`, `ForwardAgent=no`, `ForwardX11=no`,
+/// `PermitLocalCommand=no`) plus `ExitOnForwardFailure=yes` and `-N`.
+/// `ClearAllForwardings=yes` is omitted because OpenSSH applies it to
+/// command-line `-L` as well; only our explicit Unix-socket `-L` is added.
+pub(crate) const SSH_TUNNEL_OPTIONS: [&str; 20] = [
+    "-N",
+    "-T",
+    "-o",
+    "ExitOnForwardFailure=yes",
+    "-o",
+    "ForwardAgent=no",
+    "-o",
+    "ForwardX11=no",
+    "-o",
+    "PermitLocalCommand=no",
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "StrictHostKeyChecking=yes",
+    "-o",
+    "ServerAliveInterval=15",
+    "-o",
+    "ServerAliveCountMax=4",
+    "-o",
+    "ConnectTimeout=10",
+];
+
 /// Bounded exponential backoff delays before auto-reconnecting a Mavi SSH
 /// transport after a transient network or VPN flap (~17.5s total).
 pub(crate) const SSH_RECONNECT_DELAYS: [Duration; 4] = [
@@ -346,6 +376,19 @@ pub(crate) fn parse_remote_fingerprint_answer(
     }))
 }
 
+/// Whether `path` is a safe absolute Unix-domain socket path (no NUL, newline,
+/// `..` traversal, or `:` that OpenSSH `-L` could interpret as a TCP port).
+pub(crate) fn valid_unix_socket_path(path: &str) -> bool {
+    use std::path::Component;
+    !path.is_empty()
+        && path.len() <= 4096
+        && path.starts_with('/')
+        && !path.bytes().any(|b| matches!(b, 0 | b'\n' | b'\r' | b':'))
+        && Path::new(path)
+            .components()
+            .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
+}
+
 /// The full ssh argument list for running `remote` on `host`.
 pub(crate) fn ssh_args(host: &str, remote: &str) -> Vec<String> {
     let mut args: Vec<String> = SSH_OPTIONS.iter().map(|s| (*s).to_owned()).collect();
@@ -353,6 +396,63 @@ pub(crate) fn ssh_args(host: &str, remote: &str) -> Vec<String> {
     args.push(host.to_owned());
     args.push(remote.to_owned());
     args
+}
+
+/// The full ssh argument list for a Unix-socket-only forward from `local_sock`
+/// to `remote_sock` on `host` (no TCP ports).
+pub(crate) fn ssh_tunnel_args(
+    host: &str,
+    local_sock: &str,
+    remote_sock: &str,
+) -> Result<Vec<String>, String> {
+    if !valid_host(host) {
+        return Err("That is not a host name ssh accepts here.".into());
+    }
+    if !valid_unix_socket_path(local_sock) || !valid_unix_socket_path(remote_sock) {
+        return Err(
+            "Unix socket paths must be absolute and contain no colons or traversal.".into(),
+        );
+    }
+    let mut args: Vec<String> = SSH_TUNNEL_OPTIONS.iter().map(|s| (*s).to_owned()).collect();
+    args.push("-L".into());
+    args.push(format!("{local_sock}:{remote_sock}"));
+    args.push("--".into());
+    args.push(host.to_owned());
+    Ok(args)
+}
+
+/// The full ssh argument list for attaching to a remote `manvi serve` Unix
+/// socket over stdio (`manvi serve --attach <socket>`), used when OpenSSH
+/// stream-local forwarding is disabled on the remote host.
+pub(crate) fn ssh_attach_args(host: &str, remote_sock: &str) -> Result<Vec<String>, String> {
+    if !valid_host(host) {
+        return Err("That is not a host name ssh accepts here.".into());
+    }
+    if !valid_unix_socket_path(remote_sock) {
+        return Err("Remote Unix socket path must be absolute and safe.".into());
+    }
+    let script = format!(
+        "{REMOTE_PATH_PREFIX}; exec manvi serve --attach {}",
+        quote(remote_sock)
+    );
+    Ok(ssh_args(host, &in_sh(&script)))
+}
+
+/// Prefix printed by [`remote_daemon_bootstrap_script`] with the resolved remote
+/// Unix socket path.
+pub(crate) const DAEMON_SOCK_PREFIX: &str = "MAVI_DAEMON_SOCK=";
+
+/// Exit code returned by [`remote_daemon_bootstrap_script`] when `manvi` is not
+/// installed on the remote host.
+pub(crate) const DAEMON_MISSING_EXIT: i32 = 94;
+
+/// The POSIX command (wrapped in [`in_sh`]) that ensures `manvi serve --listen`
+/// is running in a private `0700` directory on the remote host and prints
+/// `MAVI_DAEMON_SOCK=<abs-socket-path>`. Exits 94 when `manvi` is not found.
+pub(crate) fn remote_daemon_bootstrap_script() -> String {
+    in_sh(&format!(
+        r#"cd "$HOME" 2>/dev/null || exit 97; {REMOTE_PATH_PREFIX}; command -v manvi >/dev/null 2>&1 || exit {DAEMON_MISSING_EXIT}; base="${{XDG_RUNTIME_DIR:-$HOME/.cache}}"; dir="$base/manvi-serve"; mkdir -p "$dir" && chmod 0700 "$dir" || exit 98; sock="$dir/serve.sock"; if [ -S "$sock" ] && printf '{{"id":"probe","op":"serve.status"}}\n' | manvi serve --attach "$sock" >/dev/null 2>&1; then printf '{DAEMON_SOCK_PREFIX}%s\n' "$sock"; exit 0; fi; nohup manvi serve --listen "$sock" --idle-exit 15m >/dev/null 2>&1 </dev/null & i=0; while [ "$i" -lt 50 ]; do if [ -S "$sock" ]; then printf '{DAEMON_SOCK_PREFIX}%s\n' "$sock"; exit 0; fi; sleep 0.1; i=$((i+1)); done; exit 95"#
+    ))
 }
 
 /// The concrete `Host` aliases in an ssh config text. Patterns (`*`, `?`,
@@ -430,19 +530,29 @@ pub struct MaviProbe {
     /// The repository root on the host, when the directory is in one.
     pub root: Option<String>,
     pub millis: u64,
+    /// Whether `manvi` is installed on the remote host for daemon-backed
+    /// reconnectable sessions and remote Codex/ACP support.
+    pub manvi_available: bool,
 }
 
 const PROBE_SCRIPT_MARK_DIR: &str = "MAVI_NO_DIR";
 const PROBE_SCRIPT_MARK_AGENT: &str = "MAVI_AGENT_OK";
+const PROBE_SCRIPT_MARK_MANVI: &str = "MAVI_MANVI_OK";
 const PROBE_SCRIPT_MARK_REPO: &str = "MAVI_NOT_REPO";
 
 fn probe_script(dir: &str) -> String {
     in_sh(&format!(
         "cd {} 2>/dev/null || {{ echo {PROBE_SCRIPT_MARK_DIR}; exit 0; }}; {REMOTE_PATH_PREFIX}; \
          command -v claude >/dev/null 2>&1 && echo {PROBE_SCRIPT_MARK_AGENT}; \
+         command -v manvi >/dev/null 2>&1 && echo {PROBE_SCRIPT_MARK_MANVI}; \
          git rev-parse --show-toplevel 2>/dev/null || echo {PROBE_SCRIPT_MARK_REPO}",
         quoted_dir(dir)
     ))
+}
+
+/// Whether the probe stdout reported `manvi` on the remote host.
+pub(crate) fn probe_has_manvi(stdout: &str) -> bool {
+    stdout.contains(PROBE_SCRIPT_MARK_MANVI)
 }
 
 /// Turns what ssh printed into a typed answer. Pure, so every branch is tested.
@@ -503,42 +613,52 @@ pub(crate) fn classify_probe(
             None,
         );
     }
-    if !stdout.contains(PROBE_SCRIPT_MARK_AGENT) {
+    let has_claude = stdout.contains(PROBE_SCRIPT_MARK_AGENT);
+    let has_manvi = probe_has_manvi(stdout);
+    if !has_claude && !has_manvi {
         return (
             MaviProbeKind::AgentMissing,
-            "Claude Code is not installed on the host, or not on its PATH.".into(),
+            "Neither Claude Code nor manvi is installed on the host, or not on its PATH.".into(),
             None,
         );
     }
     if stdout.contains(PROBE_SCRIPT_MARK_REPO) {
-        return (
-            MaviProbeKind::NotARepo,
-            "The directory is not in a Git repository. Mavi can still run there, without change tracking.".into(),
-            None,
-        );
+        let msg = if has_manvi {
+            "The directory is not in a Git repository. Mavi can still run there, without change tracking."
+        } else {
+            "The directory is not in a Git repository. Mavi can still run there in direct SSH fallback mode (install manvi on the host for daemon reconnect and remote Codex/ACP)."
+        };
+        return (MaviProbeKind::NotARepo, msg.into(), None);
     }
     let root = stdout
         .lines()
         .map(str::trim)
         .find(|l| l.starts_with('/'))
         .map(str::to_owned);
-    (MaviProbeKind::Ok, "Ready.".into(), root)
+    let msg = if has_manvi {
+        "Ready."
+    } else {
+        "Ready (direct SSH fallback; install manvi on the host for reconnect-safe daemon sessions and remote Codex/ACP)."
+    };
+    (MaviProbeKind::Ok, msg.into(), root)
 }
 
 /// Asks the host whether Mavi can run in `dir`, within [`PROBE_DEADLINE`].
 pub(crate) fn probe(host: &str, dir: &str) -> MaviProbe {
     let started = Instant::now();
-    let done = |kind, message: String, root| MaviProbe {
+    let done = |kind, message: String, root, manvi_available| MaviProbe {
         kind,
         message,
         root,
         millis: started.elapsed().as_millis() as u64,
+        manvi_available,
     };
     if !valid_host(host) {
         return done(
             MaviProbeKind::Failed,
             "That is not a host name ssh accepts here.".into(),
             None,
+            false,
         );
     }
     if !valid_remote_dir(dir) {
@@ -546,6 +666,7 @@ pub(crate) fn probe(host: &str, dir: &str) -> MaviProbe {
             MaviProbeKind::Failed,
             "Give the directory as an absolute or ~/ path.".into(),
             None,
+            false,
         );
     }
     use crate::engine::process::{self, Incomplete};
@@ -554,6 +675,7 @@ pub(crate) fn probe(host: &str, dir: &str) -> MaviProbe {
             MaviProbeKind::SshMissing,
             "ssh is not installed on this computer.".into(),
             None,
+            false,
         );
     };
     // Through the process seam: its deadline stops ssh (and anything it
@@ -579,6 +701,7 @@ pub(crate) fn probe(host: &str, dir: &str) -> MaviProbe {
                 MaviProbeKind::Failed,
                 format!("Could not start ssh: {}", e.message()),
                 None,
+                false,
             )
         }
     };
@@ -587,13 +710,15 @@ pub(crate) fn probe(host: &str, dir: &str) -> MaviProbe {
             MaviProbeKind::Timeout,
             "The host took too long to answer.".into(),
             None,
+            false,
         );
     }
     let stdout = String::from_utf8_lossy(&run.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&run.stderr).into_owned();
     let code = (run.signal.is_none() && run.status_code >= 0).then_some(run.status_code);
     let (kind, message, root) = classify_probe(code, &stdout, &stderr);
-    done(kind, message, root)
+    let manvi_available = code != Some(255) && probe_has_manvi(&stdout);
+    done(kind, message, root, manvi_available)
 }
 
 /// The environment names an ssh child keeps; every other one is cleared
@@ -1400,5 +1525,94 @@ exec /usr/bin/stat -f "$fmt" -- "$@""#,
             resume.err().as_deref(),
             Some("Claude Code saved no conversation with this id on the host.")
         );
+    }
+
+    #[test]
+    fn tunnel_and_attach_args_enforce_security_invariants() {
+        let tunnel = ssh_tunnel_args(
+            "devbox",
+            "/tmp/local/m.sock",
+            "/run/user/1000/manvi/serve.sock",
+        )
+        .expect("valid tunnel args");
+        for required in [
+            "-N",
+            "-T",
+            "ExitOnForwardFailure=yes",
+            "ForwardAgent=no",
+            "ForwardX11=no",
+            "PermitLocalCommand=no",
+            "BatchMode=yes",
+            "StrictHostKeyChecking=yes",
+        ] {
+            assert!(
+                tunnel.iter().any(|a| a == required),
+                "tunnel args missing {required}: {tunnel:?}"
+            );
+        }
+        let l_idx = tunnel.iter().position(|a| a == "-L").expect("-L flag");
+        assert_eq!(
+            tunnel[l_idx + 1],
+            "/tmp/local/m.sock:/run/user/1000/manvi/serve.sock"
+        );
+        let dash_idx = tunnel.iter().position(|a| a == "--").expect("-- separator");
+        assert_eq!(tunnel[dash_idx + 1], "devbox");
+        // Rejects TCP-style forwards (colons) and bad hosts.
+        assert!(ssh_tunnel_args("-oProxyCommand=x", "/tmp/a.sock", "/tmp/b.sock").is_err());
+        assert!(ssh_tunnel_args("devbox", "127.0.0.1:8080", "/tmp/b.sock").is_err());
+        assert!(ssh_tunnel_args("devbox", "/tmp/a.sock", "localhost:8080").is_err());
+        assert!(ssh_tunnel_args("devbox", "/tmp/../a.sock", "/tmp/b.sock").is_err());
+
+        let attach = ssh_attach_args("devbox", "/run/user/1000/manvi/serve.sock")
+            .expect("valid attach args");
+        for required in [
+            "ClearAllForwardings=yes",
+            "ForwardAgent=no",
+            "ForwardX11=no",
+            "PermitLocalCommand=no",
+            "BatchMode=yes",
+            "StrictHostKeyChecking=yes",
+        ] {
+            assert!(
+                attach.iter().any(|a| a == required),
+                "attach args missing {required}: {attach:?}"
+            );
+        }
+        let dash_idx = attach.iter().position(|a| a == "--").expect("-- separator");
+        assert_eq!(attach[dash_idx + 1], "devbox");
+        assert!(attach[dash_idx + 2].starts_with("exec sh -c '"));
+        assert!(attach[dash_idx + 2].contains("manvi serve --attach"));
+        assert!(ssh_attach_args("-oProxyCommand=x", "/tmp/b.sock").is_err());
+        assert!(ssh_attach_args("devbox", "relative.sock").is_err());
+    }
+
+    #[test]
+    fn probe_reports_manvi_availability_and_fallback_guidance() {
+        let (kind, msg, root) =
+            classify_probe(Some(0), "MAVI_AGENT_OK\nMAVI_MANVI_OK\n/srv/app\n", "");
+        assert_eq!(kind, MaviProbeKind::Ok);
+        assert_eq!(msg, "Ready.");
+        assert_eq!(root.as_deref(), Some("/srv/app"));
+        assert!(probe_has_manvi("MAVI_AGENT_OK\nMAVI_MANVI_OK\n/srv/app\n"));
+
+        // When manvi is present even without claude, probe succeeds for daemon-backed Codex/ACP.
+        let (kind, msg, _) = classify_probe(Some(0), "MAVI_MANVI_OK\n/srv/app\n", "");
+        assert_eq!(kind, MaviProbeKind::Ok);
+        assert_eq!(msg, "Ready.");
+
+        // When claude is present without manvi, probe succeeds with clear fallback guidance.
+        let (kind, msg, _) = classify_probe(Some(0), "MAVI_AGENT_OK\n/srv/app\n", "");
+        assert_eq!(kind, MaviProbeKind::Ok);
+        assert!(msg.contains("manvi"), "{msg}");
+        assert!(!probe_has_manvi("MAVI_AGENT_OK\n/srv/app\n"));
+    }
+
+    #[test]
+    fn daemon_bootstrap_script_uses_private_dir_and_in_sh() {
+        let script = remote_daemon_bootstrap_script();
+        assert!(script.starts_with("exec sh -c '"), "{script}");
+        assert!(script.contains("chmod 0700"), "{script}");
+        assert!(script.contains("manvi serve --listen"), "{script}");
+        assert!(script.contains("exit 94"), "{script}");
     }
 }
