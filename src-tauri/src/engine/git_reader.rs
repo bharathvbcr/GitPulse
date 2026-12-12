@@ -694,31 +694,209 @@ fn blame_ownership_file(
     }
 }
 
+/// Compact per-file ownership summary folded from a file's `Vec<BlameLine>`
+/// immediately on the worker thread so parsed blame lines (including per-line
+/// strings) are released as soon as each file finishes rather than retained
+/// across the entire sample.
+struct FileOwnershipSummary {
+    scanned_lines: usize,
+    author_lines: HashMap<(String, String), usize>,
+    age_dist: CodeAgeDistribution,
+    line_ages_days: Vec<u32>,
+    orphaned: Option<OrphanedFile>,
+    cut_short: bool,
+    failed: bool,
+}
+
+/// Folds one file's [`BlameFileOutcome`] into a compact [`FileOwnershipSummary`],
+/// releasing `Vec<BlameLine>` before returning.
+fn summarize_blame_outcome(
+    file_path: &str,
+    outcome: BlameFileOutcome,
+    now_secs: i64,
+) -> FileOwnershipSummary {
+    let (lines, cut_short) = match outcome {
+        BlameFileOutcome::Lines { lines, cut_short } => (lines, cut_short),
+        BlameFileOutcome::Failed { cut_short } => {
+            return FileOwnershipSummary {
+                scanned_lines: 0,
+                author_lines: HashMap::new(),
+                age_dist: CodeAgeDistribution::default(),
+                line_ages_days: Vec::new(),
+                orphaned: None,
+                cut_short,
+                failed: true,
+            };
+        }
+    };
+
+    if lines.is_empty() {
+        return FileOwnershipSummary {
+            scanned_lines: 0,
+            author_lines: HashMap::new(),
+            age_dist: CodeAgeDistribution::default(),
+            line_ages_days: Vec::new(),
+            orphaned: None,
+            cut_short,
+            failed: false,
+        };
+    }
+
+    let scanned_lines = lines.len();
+    let mut file_author_lines: HashMap<(String, String), usize> = HashMap::new();
+    let mut file_latest_ts = 0i64;
+    let mut line_ages_days = Vec::with_capacity(scanned_lines);
+    let mut age_dist = CodeAgeDistribution::default();
+
+    for line in lines {
+        *file_author_lines
+            .entry((line.author_name, line.author_email))
+            .or_insert(0) += 1;
+
+        if line.timestamp > file_latest_ts {
+            file_latest_ts = line.timestamp;
+        }
+
+        let age_days = ((now_secs.saturating_sub(line.timestamp)).max(0) / 86400) as u32;
+        line_ages_days.push(age_days);
+
+        age_dist.total_lines += 1;
+        if age_days < 30 {
+            age_dist.fresh_lines += 1;
+        } else if age_days < 90 {
+            age_dist.recent_lines += 1;
+        } else if age_days < 365 {
+            age_dist.maturing_lines += 1;
+        } else if age_days < 730 {
+            age_dist.legacy_lines += 1;
+        } else {
+            age_dist.ancient_lines += 1;
+        }
+    }
+
+    let orphaned =
+        file_author_lines
+            .iter()
+            .max_by_key(|(_, c)| *c)
+            .and_then(|((p_name, p_email), &count)| {
+                let days_since_commit = (now_secs.saturating_sub(file_latest_ts)) / 86400;
+                if days_since_commit >= 180 {
+                    Some(OrphanedFile {
+                        path: file_path.to_string(),
+                        primary_author: p_name.clone(),
+                        author_email: p_email.clone(),
+                        lines_count: count,
+                        last_commit_timestamp: file_latest_ts,
+                    })
+                } else {
+                    None
+                }
+            });
+
+    FileOwnershipSummary {
+        scanned_lines,
+        author_lines: file_author_lines,
+        age_dist,
+        line_ages_days,
+        orphaned,
+        cut_short,
+        failed: false,
+    }
+}
+
+/// Shared accumulator updated as each worker finishes summarizing a file.
+#[derive(Default)]
+struct OwnershipAccumulator {
+    author_lines: HashMap<(String, String), usize>,
+    line_ages_days: Vec<u32>,
+    age_dist: CodeAgeDistribution,
+    orphaned_files: Vec<(usize, OrphanedFile)>,
+    scanned_files: usize,
+    scanned_lines: usize,
+    blame_cut_short: bool,
+    blame_failed: bool,
+}
+
+impl OwnershipAccumulator {
+    fn fold(&mut self, index: usize, summary: FileOwnershipSummary) {
+        self.blame_cut_short |= summary.cut_short;
+        if summary.failed {
+            self.blame_failed = true;
+            return;
+        }
+        if summary.scanned_lines == 0 {
+            return;
+        }
+        self.scanned_files += 1;
+        self.scanned_lines += summary.scanned_lines;
+        for (author_key, count) in summary.author_lines {
+            *self.author_lines.entry(author_key).or_insert(0) += count;
+        }
+        self.line_ages_days.extend(summary.line_ages_days);
+        self.age_dist.total_lines += summary.age_dist.total_lines;
+        self.age_dist.fresh_lines += summary.age_dist.fresh_lines;
+        self.age_dist.recent_lines += summary.age_dist.recent_lines;
+        self.age_dist.maturing_lines += summary.age_dist.maturing_lines;
+        self.age_dist.legacy_lines += summary.age_dist.legacy_lines;
+        self.age_dist.ancient_lines += summary.age_dist.ancient_lines;
+        if let Some(orphaned) = summary.orphaned {
+            self.orphaned_files.push((index, orphaned));
+        }
+    }
+}
+
+/// Termination flags reported by [`run_ownership_blames`].
+struct OwnershipBlameRun {
+    deadline_hit: bool,
+    cancelled: bool,
+}
+
 /// Runs `blame_one` across `selected_files` using up to `max_workers` scoped
-/// worker threads, carrying the calling thread's process-gate admission class.
+/// worker threads, carrying the calling thread's admission class, cancellation
+/// flag, and reuse consent via [`crate::engine::process::read_cancel::CallerScope`].
 ///
-/// Returns per-file outcomes aligned by original `selected_files` index
-/// (`None` for files not started because `deadline` expired) and whether the
-/// deadline cut the scan short.
-fn run_ownership_blames<F>(
+/// Streams each completed `(index, BlameFileOutcome)` immediately into
+/// `on_outcome` so callers can fold and drop per-file blame lines without
+/// retaining the whole sample in memory.
+fn run_ownership_blames<F, D, G>(
     selected_files: &[String],
-    deadline: Instant,
     max_workers: usize,
+    past_deadline: D,
     blame_one: F,
-) -> (Vec<Option<BlameFileOutcome>>, bool)
+    on_outcome: G,
+) -> OwnershipBlameRun
 where
     F: Fn(&str) -> BlameFileOutcome + Sync,
+    D: Fn() -> bool + Sync,
+    G: Fn(usize, BlameFileOutcome) + Sync,
 {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    if selected_files.is_empty() {
-        return (Vec::new(), false);
+    let caller = crate::engine::process::read_cancel::CallerScope::capture();
+    let cancel = crate::engine::process::read_cancel::current();
+    let is_cancelled = || {
+        cancel
+            .as_ref()
+            .is_some_and(crate::engine::process::read_cancel::ReadCancel::is_cancelled)
+    };
+
+    if is_cancelled() {
+        return OwnershipBlameRun {
+            deadline_hit: false,
+            cancelled: true,
+        };
     }
-    if Instant::now() > deadline {
-        let outcomes = std::iter::repeat_with(|| None)
-            .take(selected_files.len())
-            .collect();
-        return (outcomes, true);
+    if selected_files.is_empty() {
+        return OwnershipBlameRun {
+            deadline_hit: false,
+            cancelled: false,
+        };
+    }
+    if past_deadline() {
+        return OwnershipBlameRun {
+            deadline_hit: true,
+            cancelled: false,
+        };
     }
 
     let workers = max_workers
@@ -727,57 +905,59 @@ where
     let next = AtomicUsize::new(0);
     let deadline_hit = AtomicBool::new(false);
 
-    let work = || {
-        let mut done = Vec::new();
-        loop {
-            let index = next.fetch_add(1, Ordering::Relaxed);
-            let Some(file_path) = selected_files.get(index) else {
-                break;
-            };
-            if deadline_hit.load(Ordering::Relaxed) || Instant::now() > deadline {
-                deadline_hit.store(true, Ordering::Relaxed);
-                break;
-            }
-            done.push((index, blame_one(file_path.as_str())));
+    let work = || loop {
+        if is_cancelled() {
+            break;
         }
-        done
+        let index = next.fetch_add(1, Ordering::Relaxed);
+        let Some(file_path) = selected_files.get(index) else {
+            break;
+        };
+        if is_cancelled() {
+            break;
+        }
+        if deadline_hit.load(Ordering::Relaxed) || past_deadline() {
+            deadline_hit.store(true, Ordering::Relaxed);
+            break;
+        }
+        let outcome = blame_one(file_path.as_str());
+        if is_cancelled() {
+            break;
+        }
+        on_outcome(index, outcome);
     };
 
-    let batches: Vec<Vec<(usize, BlameFileOutcome)>> = if workers <= 1 {
-        vec![work()]
+    if workers <= 1 {
+        work();
     } else {
         std::thread::scope(|scope| {
             // The caller is one of the workers. Each helper inherits the
-            // caller's process-gate admission class via `carry_admission`.
-            // A helper the host refuses to start only means fewer workers:
-            // the shared counter hands its share to the threads that started.
+            // caller's admission class, cancellation flag, and reuse consent
+            // via `CallerScope`. A helper the host refuses to start only means
+            // fewer workers: the shared counter hands its share to the threads
+            // that started.
             let helpers: Vec<_> = (1..workers)
                 .filter_map(|_| {
+                    let worker_scope = caller.clone();
                     std::thread::Builder::new()
                         .name("gitpulse-ownership-blame".into())
-                        .spawn_scoped(scope, crate::engine::process::carry_admission(&work))
+                        .spawn_scoped(scope, move || worker_scope.run(work))
                         .ok()
                 })
                 .collect();
-            let mut batches = vec![work()];
+            work();
             for helper in helpers {
-                batches.push(
-                    helper
-                        .join()
-                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-                );
+                helper
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
             }
-            batches
-        })
-    };
-
-    let mut outcomes: Vec<Option<BlameFileOutcome>> = std::iter::repeat_with(|| None)
-        .take(selected_files.len())
-        .collect();
-    for (index, outcome) in batches.into_iter().flatten() {
-        outcomes[index] = Some(outcome);
+        });
     }
-    (outcomes, deadline_hit.load(Ordering::Relaxed))
+
+    OwnershipBlameRun {
+        deadline_hit: deadline_hit.load(Ordering::Relaxed),
+        cancelled: is_cancelled(),
+    }
 }
 
 fn ownership_deadline() -> Duration {
@@ -2757,18 +2937,21 @@ impl GitReader {
             max_files,
             blame_cap,
             OWNERSHIP_BLAME_WORKERS,
+            |deadline| Instant::now() > deadline,
             blame_ownership_file,
         )
     }
 
-    fn knowledge_report_inner<F>(
+    fn knowledge_report_inner<D, F>(
         repo_path: &str,
         max_files: Option<usize>,
         blame_cap: usize,
         max_workers: usize,
+        past_deadline: D,
         blame_one: F,
     ) -> Result<KnowledgeReport, CommandError>
     where
+        D: Fn(Instant) -> bool + Sync,
         F: Fn(&Path, &str, &str, usize) -> BlameFileOutcome + Sync,
     {
         let started = Instant::now();
@@ -2824,6 +3007,7 @@ impl GitReader {
                 blame_cap,
                 started,
                 max_workers,
+                &past_deadline,
                 &blame_one,
             )?;
             let text = serde_json::to_string(&report)
@@ -2852,23 +3036,27 @@ impl GitReader {
             blame_cap,
             started,
             OWNERSHIP_BLAME_WORKERS,
+            |deadline| Instant::now() > deadline,
             blame_ownership_file,
         )
     }
 
     /// Blames the sample of `head`'s files using up to `max_workers` bounded
-    /// scoped worker threads and folds per-file outcomes in original index
-    /// order on the calling thread.
-    fn measure_ownership_with<F>(
+    /// scoped worker threads, folding and releasing each file's parsed blame
+    /// lines as soon as it completes.
+    #[allow(clippy::too_many_arguments)]
+    fn measure_ownership_with<D, F>(
         repo: &Path,
         head: &str,
         cap: usize,
         blame_cap: usize,
         started: Instant,
         max_workers: usize,
+        past_deadline: D,
         blame_one: F,
     ) -> Result<(KnowledgeReport, bool), CommandError>
     where
+        D: Fn(Instant) -> bool + Sync,
         F: Fn(&Path, &str, &str, usize) -> BlameFileOutcome + Sync,
     {
         let stdout = git_text(repo, &["ls-tree", "-r", "-z", head])?;
@@ -2927,95 +3115,37 @@ impl GitReader {
 
         let deadline = started + ownership_deadline();
         let workers = ownership_blame_workers(selected_files.len()).min(max_workers);
-        let (outcomes, deadline_hit) =
-            run_ownership_blames(&selected_files, deadline, workers, |file_path| {
-                blame_one(repo, head, file_path, blame_cap)
-            });
-
-        let mut author_lines: HashMap<(String, String), usize> = HashMap::new();
-        let mut author_last_seen: HashMap<String, i64> = HashMap::new();
-        let mut line_ages_days: Vec<u32> = Vec::new();
-        let mut age_dist = CodeAgeDistribution::default();
-        let mut orphaned_files: Vec<OrphanedFile> = Vec::new();
-        let mut scanned_files = 0;
-        // A blame cut off at its byte cap or its deadline is a prefix of the
-        // file, so every count built from it is a lower bound.
-        let mut blame_cut_short = false;
-        let mut scanned_lines = 0;
-        let mut blame_failed = false;
-
-        for (file_path, outcome) in selected_files.into_iter().zip(outcomes) {
-            let Some(outcome) = outcome else {
-                continue;
-            };
-            let lines = match outcome {
-                BlameFileOutcome::Lines { lines, cut_short } => {
-                    blame_cut_short |= cut_short;
-                    lines
-                }
-                BlameFileOutcome::Failed { cut_short } => {
-                    blame_cut_short |= cut_short;
-                    blame_failed = true;
-                    continue;
-                }
-            };
-            if lines.is_empty() {
-                continue;
-            }
-
-            scanned_files += 1;
-            scanned_lines += lines.len();
-
-            let mut file_author_lines: HashMap<(String, String), usize> = HashMap::new();
-            let mut file_latest_ts = 0i64;
-
-            for line in lines {
-                let author_key = (line.author_name.clone(), line.author_email.clone());
-                *author_lines.entry(author_key.clone()).or_insert(0) += 1;
-                *file_author_lines.entry(author_key).or_insert(0) += 1;
-
-                let last = author_last_seen
-                    .entry(line.author_email.clone())
-                    .or_insert(0);
-                if line.timestamp > *last {
-                    *last = line.timestamp;
-                }
-                if line.timestamp > file_latest_ts {
-                    file_latest_ts = line.timestamp;
-                }
-
-                let age_days = ((now_secs.saturating_sub(line.timestamp)).max(0) / 86400) as u32;
-                line_ages_days.push(age_days);
-
-                age_dist.total_lines += 1;
-                if age_days < 30 {
-                    age_dist.fresh_lines += 1;
-                } else if age_days < 90 {
-                    age_dist.recent_lines += 1;
-                } else if age_days < 365 {
-                    age_dist.maturing_lines += 1;
-                } else if age_days < 730 {
-                    age_dist.legacy_lines += 1;
-                } else {
-                    age_dist.ancient_lines += 1;
-                }
-            }
-
-            if let Some(((p_name, p_email), count)) =
-                file_author_lines.into_iter().max_by_key(|(_, c)| *c)
-            {
-                let days_since_commit = (now_secs.saturating_sub(file_latest_ts)) / 86400;
-                if days_since_commit >= 180 {
-                    orphaned_files.push(OrphanedFile {
-                        path: file_path,
-                        primary_author: p_name,
-                        author_email: p_email,
-                        lines_count: count,
-                        last_commit_timestamp: file_latest_ts,
-                    });
-                }
-            }
+        let acc = std::sync::Mutex::new(OwnershipAccumulator::default());
+        let run = run_ownership_blames(
+            &selected_files,
+            workers,
+            || past_deadline(deadline),
+            |file_path| blame_one(repo, head, file_path, blame_cap),
+            |index, outcome| {
+                // Summarize and drop `Vec<BlameLine>` outside the lock so
+                // peak memory stays bounded by `workers` in-flight files.
+                let summary = summarize_blame_outcome(&selected_files[index], outcome, now_secs);
+                let mut guard = acc
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.fold(index, summary);
+            },
+        );
+        if run.cancelled {
+            return Err(crate::engine::process::read_cancel::cancelled());
         }
+        let deadline_hit = run.deadline_hit;
+        let acc = acc
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let author_lines = acc.author_lines;
+        let mut line_ages_days = acc.line_ages_days;
+        let age_dist = acc.age_dist;
+        let mut orphaned_entries = acc.orphaned_files;
+        let scanned_files = acc.scanned_files;
+        let blame_cut_short = acc.blame_cut_short;
+        let scanned_lines = acc.scanned_lines;
+        let blame_failed = acc.blame_failed;
 
         let mut primary_authors: Vec<AuthorOwnership> = author_lines
             .into_iter()
@@ -3057,8 +3187,10 @@ impl GitReader {
             0
         };
 
-        orphaned_files.sort_by_key(|a| std::cmp::Reverse(a.lines_count));
-        orphaned_files.truncate(50);
+        orphaned_entries.sort_by_key(|(idx, f)| (std::cmp::Reverse(f.lines_count), *idx));
+        orphaned_entries.truncate(50);
+        let orphaned_files: Vec<OrphanedFile> =
+            orphaned_entries.into_iter().map(|(_, f)| f).collect();
 
         // A report ranked by a walk that failed is not what the next call
         // would measure, so it is answered but not kept.
@@ -18946,6 +19078,7 @@ diff --git \"a/\\\"lead.txt\" \"b/\\\"lead.txt\"\nnew file mode 100644\nindex 0.
                     budget::MAX_BLAME_BYTES,
                     Instant::now(),
                     1,
+                    |deadline| Instant::now() > deadline,
                     blame_ownership_file,
                 )
                 .expect("sequential");
@@ -18972,7 +19105,7 @@ diff --git \"a/\\\"lead.txt\" \"b/\\\"lead.txt\"\nnew file mode 100644\nindex 0.
 
         /// Scoped ownership blame workers must actually overlap in parallel
         /// (`peak_active >= 2`) and inherit the calling thread's admission
-        /// class via `carry_admission`. Fails if reverted to sequential blame.
+        /// class via `CallerScope`. Fails if reverted to sequential blame.
         #[test]
         fn ownership_blame_workers_overlap_in_parallel_and_carry_admission() {
             use std::sync::atomic::{AtomicUsize, Ordering};
@@ -18981,12 +19114,13 @@ diff --git \"a/\\\"lead.txt\" \"b/\\\"lead.txt\"\nnew file mode 100644\nindex 0.
             let active = AtomicUsize::new(0);
             let peak_active = AtomicUsize::new(0);
             let saw_interactive = AtomicUsize::new(0);
+            let folded = AtomicUsize::new(0);
 
-            let (outcomes, deadline_hit) = crate::engine::process::run_as_user_action(|| {
+            let run = crate::engine::process::run_as_user_action(|| {
                 run_ownership_blames(
                     &files,
-                    Instant::now() + Duration::from_secs(30),
                     4,
+                    || false,
                     |_path| {
                         if crate::engine::process::current_admission_name() == "interactive" {
                             saw_interactive.fetch_add(1, Ordering::Relaxed);
@@ -19004,14 +19138,18 @@ diff --git \"a/\\\"lead.txt\" \"b/\\\"lead.txt\"\nnew file mode 100644\nindex 0.
                             cut_short: false,
                         }
                     },
+                    |_index, _outcome| {
+                        folded.fetch_add(1, Ordering::Relaxed);
+                    },
                 )
             });
 
-            assert!(!deadline_hit, "workers should finish well before deadline");
-            assert_eq!(outcomes.len(), files.len());
-            assert!(
-                outcomes.iter().all(Option::is_some),
-                "every file should have an outcome"
+            assert!(!run.deadline_hit, "workers should finish before deadline");
+            assert!(!run.cancelled, "workers should not be cancelled");
+            assert_eq!(
+                folded.load(Ordering::Relaxed),
+                files.len(),
+                "every file outcome should be folded"
             );
             assert!(
                 peak_active.load(Ordering::Acquire) >= 2,
@@ -19027,9 +19165,12 @@ diff --git \"a/\\\"lead.txt\" \"b/\\\"lead.txt\"\nnew file mode 100644\nindex 0.
 
         /// A mid-scan deadline cutoff stops workers from claiming remaining
         /// files, marks the report partial, and skips `ref_cache` so the next
-        /// call measures the full sample and caches it.
+        /// call measures the full sample and caches it. Uses a deterministic
+        /// deadline predicate so preflight speed never flakes the test.
         #[test]
         fn mid_scan_deadline_cutoff_is_partial_and_skips_ref_cache() {
+            use std::sync::atomic::{AtomicBool, Ordering};
+
             let _kept = ref_cache::retention();
             eager_unhurried(|| {
                 let dir = init_repo_with_remotes(&[], "main");
@@ -19040,23 +19181,22 @@ diff --git \"a/\\\"lead.txt\" \"b/\\\"lead.txt\"\nnew file mode 100644\nindex 0.
                 let root = dir.path().canonicalize().unwrap();
                 let path = root.to_str().unwrap();
 
-                let partial = with_deadline(Bound::Ownership, Duration::from_millis(250), || {
-                    GitReader::knowledge_report_inner(
-                        path,
-                        None,
-                        budget::MAX_BLAME_BYTES,
-                        2,
-                        |repo, head, file_path, blame_cap| {
-                            // First wave of files finishes, but takes longer
-                            // than the 250ms ownership deadline so workers stop
-                            // claiming remaining files mid-scan.
-                            let outcome = blame_ownership_file(repo, head, file_path, blame_cap);
-                            std::thread::sleep(Duration::from_millis(350));
-                            outcome
-                        },
-                    )
-                    .expect("partial")
-                });
+                let expired = AtomicBool::new(false);
+                let partial = GitReader::knowledge_report_inner(
+                    path,
+                    None,
+                    budget::MAX_BLAME_BYTES,
+                    2,
+                    |_deadline| expired.load(Ordering::Acquire),
+                    |repo, head, file_path, blame_cap| {
+                        let outcome = blame_ownership_file(repo, head, file_path, blame_cap);
+                        // Flip the deadline after the first blame completes so
+                        // workers stop claiming remaining files deterministically.
+                        expired.store(true, Ordering::Release);
+                        outcome
+                    },
+                )
+                .expect("partial");
                 assert!(
                     partial.truncated,
                     "mid-scan cutoff must be truncated: {partial:?}"
@@ -19083,6 +19223,71 @@ diff --git \"a/\\\"lead.txt\" \"b/\\\"lead.txt\"\nnew file mode 100644\nindex 0.
                     after_full,
                     "the complete report after a partial cutoff must be kept in ref_cache"
                 );
+            });
+        }
+
+        /// Cancelling a `ReadScope` mid-scan must propagate to helper workers
+        /// via `CallerScope`, stop workers from claiming remaining files,
+        /// return `ReadCancelled`, and leave `ref_cache` unpopulated.
+        #[test]
+        fn cancelled_ownership_blame_stops_workers_and_returns_cancelled() {
+            use crate::engine::process::read_cancel::{self, ReadScope};
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            let _kept = ref_cache::retention();
+            eager_unhurried(|| {
+                let dir = init_repo_with_remotes(&[], "main");
+                for n in 0..16 {
+                    write(dir.path(), &format!("src/f{n:02}.rs"), "fn f() {}\n");
+                }
+                commit_as(dir.path(), "feat: seed", "A <a@example.com>");
+                let root = dir.path().canonicalize().unwrap();
+                let path = root.to_str().unwrap();
+
+                let id = "rc-ownership-parallel-cancel";
+                let started = AtomicUsize::new(0);
+                let saw_cancel_scope = AtomicUsize::new(0);
+
+                let err = {
+                    let scope = ReadScope::open(Some(id));
+                    let _guard = scope.enter();
+                    GitReader::knowledge_report_inner(
+                        path,
+                        None,
+                        budget::MAX_BLAME_BYTES,
+                        4,
+                        |deadline| Instant::now() > deadline,
+                        |repo, head, file_path, blame_cap| {
+                            if read_cancel::current().is_some() {
+                                saw_cancel_scope.fetch_add(1, Ordering::Relaxed);
+                            }
+                            started.fetch_add(1, Ordering::Relaxed);
+                            read_cancel::cancel(id);
+                            blame_ownership_file(repo, head, file_path, blame_cap)
+                        },
+                    )
+                    .expect_err("cancelled ownership scan must return ReadCancelled")
+                };
+
+                assert!(
+                    read_cancel::is_cancelled_error(&err),
+                    "expected ReadCancelled error, got {err:?}"
+                );
+                let started_count = started.load(Ordering::Relaxed);
+                assert!(
+                    started_count > 0 && started_count < 16,
+                    "expected cancellation to stop remaining files (1..16), got {started_count}"
+                );
+                assert_eq!(
+                    saw_cancel_scope.load(Ordering::Relaxed),
+                    started_count,
+                    "every worker must inherit the caller's ReadCancel scope"
+                );
+
+                // Nothing from the cancelled scan was cached.
+                let full = GitReader::knowledge_report(path, None).expect("full after cancel");
+                assert_eq!(full.scanned_files, 16, "{full:?}");
+                assert!(!full.truncated, "{full:?}");
             });
         }
 
