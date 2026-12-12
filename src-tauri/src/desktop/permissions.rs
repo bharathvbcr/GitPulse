@@ -10,6 +10,10 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::launch_agent::{self, Registration};
+use crate::host_capabilities::{
+    self, BundleTrustProbe, HostCapabilityCheck, NativeNotificationProbe,
+    HOST_CAPABILITIES_SCHEMA_VERSION,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -83,7 +87,10 @@ pub struct NeverRequestedPermission {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SystemPermissionsSnapshot {
+    pub schema_version: u32,
     pub os: String,
+    pub os_label: String,
+    pub capabilities: Vec<HostCapabilityCheck>,
     pub bundle: AppBundleTrustInfo,
     pub permissions: Vec<SystemPermissionEntry>,
     pub never_requested: Vec<NeverRequestedPermission>,
@@ -636,6 +643,7 @@ fn never_requested_entries() -> Vec<NeverRequestedPermission> {
 }
 
 /// Validates and maps a settings pane key to its macOS System Settings deep-link URI.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn system_settings_uri(pane: &str) -> Result<&'static str, String> {
     match pane {
         "privacy" => Ok("x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension"),
@@ -654,12 +662,59 @@ pub(crate) fn system_settings_uri(pane: &str) -> Result<&'static str, String> {
     }
 }
 
+fn build_host_capability_checks<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    bundle: &AppBundleTrustInfo,
+) -> Vec<HostCapabilityCheck> {
+    let host = host_capabilities::current();
+    let home = host_capabilities::current_home_dir();
+
+    let (notif_status, notif_detail) = probe_notifications(app);
+    let notif_auth = match notif_status {
+        PermissionStatus::Granted => "authorized",
+        PermissionStatus::Provisional => "provisional",
+        PermissionStatus::NotDetermined => "not_determined",
+        PermissionStatus::Denied => "denied",
+        PermissionStatus::Unavailable => "unavailable",
+        _ => "unknown",
+    };
+    let notif_probe = NativeNotificationProbe {
+        available: notif_status != PermissionStatus::Unavailable,
+        authorization: notif_auth,
+        error: notif_detail.as_deref(),
+    };
+
+    let signing_label = match bundle.signing_kind {
+        SigningKind::DeveloperId => "Developer ID",
+        SigningKind::AppleDevelopment => "Apple Development",
+        SigningKind::Adhoc => "Ad-hoc signed",
+        SigningKind::Unsigned => "Unsigned",
+        SigningKind::Unknown => "Unknown signature",
+    };
+    let bundle_probe = BundleTrustProbe {
+        is_bundled: bundle.is_bundled,
+        in_applications: bundle.in_applications,
+        translocated: bundle.translocated,
+        signing_kind_label: signing_label,
+        signing_detail: &bundle.signing_detail,
+        is_weak_signing: matches!(bundle.signing_kind, SigningKind::Adhoc | SigningKind::Unsigned),
+    };
+
+    host.collect_capability_checks(home.as_deref(), Some(notif_probe), Some(bundle_probe))
+}
+
 pub(crate) fn system_permissions_status<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
 ) -> SystemPermissionsSnapshot {
+    let host = host_capabilities::current();
+    let bundle = probe_bundle(app);
+    let capabilities = build_host_capability_checks(app, &bundle);
     SystemPermissionsSnapshot {
-        os: std::env::consts::OS.to_string(),
-        bundle: probe_bundle(app),
+        schema_version: HOST_CAPABILITIES_SCHEMA_VERSION,
+        os: host.os_id().to_string(),
+        os_label: host.os_label().to_string(),
+        capabilities,
+        bundle,
         permissions: build_permissions_entries(app),
         never_requested: never_requested_entries(),
     }
@@ -674,36 +729,43 @@ pub fn cmd_system_permissions_status<R: tauri::Runtime>(
 
 #[tauri::command(async)]
 pub fn cmd_open_system_settings_pane(pane: String) -> Result<(), String> {
-    let uri = system_settings_uri(&pane)?;
-    #[cfg(target_os = "macos")]
-    {
-        let output = crate::engine::process::capture_command(
-            "/usr/bin/open",
-            &[uri],
-            None,
-            std::time::Duration::from_secs(5),
-            &[],
-        )
-        .map_err(|e| e.message().to_string())?;
-        if output.success {
-            Ok(())
-        } else {
-            let err = output.stderr_text();
-            let detail = err.trim();
-            if detail.is_empty() {
-                Err(format!("Could not open System Settings pane ({pane})."))
-            } else {
-                Err(format!(
-                    "Could not open System Settings pane ({pane}): {detail}"
-                ))
+    host_capabilities::current().open_system_settings(&pane)
+}
+
+#[tauri::command(async)]
+pub fn cmd_run_host_capability_action<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    action_id: String,
+) -> Result<SystemPermissionsSnapshot, String> {
+    let host = host_capabilities::current();
+    if let Some(pane) = action_id.strip_prefix("open_system_settings:") {
+        host.open_system_settings(pane)?;
+    } else {
+        match action_id.as_str() {
+            "add_to_user_path" => {
+                let home = host_capabilities::current_home_dir()
+                    .ok_or_else(|| "Could not resolve user home directory.".to_string())?;
+                let bin_dir = host.cli_bin_dir(&home);
+                host.register_cli_bin_on_user_path(&bin_dir)?;
+            }
+            "remove_from_user_path" => {
+                let home = host_capabilities::current_home_dir()
+                    .ok_or_else(|| "Could not resolve user home directory.".to_string())?;
+                let bin_dir = host.cli_bin_dir(&home);
+                host.unregister_cli_bin_from_user_path(&bin_dir)?;
+            }
+            "install_cli_links" => {
+                let outcome = crate::agent_connect::apply_for_this_app();
+                if let Some(failed) = outcome.results.iter().find(|r| !r.ok) {
+                    return Err(failed.message.clone());
+                }
+            }
+            other => {
+                return Err(format!("Unsupported host capability action: {other}"));
             }
         }
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = uri;
-        Err("System Settings deep links are only available on macOS.".into())
-    }
+    Ok(system_permissions_status(&app))
 }
 
 #[cfg(test)]

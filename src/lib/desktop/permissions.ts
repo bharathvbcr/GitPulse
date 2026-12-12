@@ -75,9 +75,27 @@ export interface NeverRequestedPermission {
   readonly reason: string;
 }
 
+/** Declarative readiness status for a single row in the Step 7 Host Capabilities checklist. */
+export type CapabilityStatus = "ready" | "action_needed" | "optional";
+
+/** One platform-applicable capability check returned by the unified host capability service. */
+export interface HostCapabilityCheck {
+  readonly id: string;
+  readonly title: string;
+  readonly status: CapabilityStatus;
+  readonly summary: string;
+  readonly code_snippet: string | null;
+  readonly action_id: string | null;
+  readonly action_label: string | null;
+  readonly detail: string | null;
+}
+
 /** Full privacy and permissions snapshot returned by `cmd_system_permissions_status`. */
 export interface SystemPermissionsSnapshot {
+  readonly schema_version: number;
   readonly os: string;
+  readonly os_label: string;
+  readonly capabilities: HostCapabilityCheck[];
   readonly bundle: AppBundleTrustInfo;
   readonly permissions: SystemPermissionEntry[];
   readonly never_requested: NeverRequestedPermission[];
@@ -143,10 +161,147 @@ export const DEFAULT_NEVER_REQUESTED_PERMISSIONS: readonly NeverRequestedPermiss
   },
 ];
 
+function browserPreviewCapabilities(os: string): HostCapabilityCheck[] {
+  if (os === "windows") {
+    return [
+      {
+        id: "inert_admission",
+        title: "Inert repository admission",
+        status: "ready",
+        summary: "NTFS owner SID and DACL verification is active for repository trust checks.",
+        code_snippet: null,
+        action_id: null,
+        action_label: null,
+        detail: null,
+      },
+      {
+        id: "agent_cli_path",
+        title: "Agent CLI PATH",
+        status: "action_needed",
+        summary: "Not on user PATH yet.",
+        code_snippet: "%LOCALAPPDATA%\\Waylode\\bin",
+        action_id: "add_to_user_path",
+        action_label: "Add to user PATH",
+        detail: "Opt-in and reversible via HKCU\\Environment without administrator privileges.",
+      },
+      {
+        id: "credential_store",
+        title: "Windows Credential Manager",
+        status: "ready",
+        summary: "GitHub tokens are read non-interactively via Win32 CredReadW.",
+        code_snippet: null,
+        action_id: null,
+        action_label: null,
+        detail: null,
+      },
+      {
+        id: "notifications",
+        title: "Desktop notifications",
+        status: "optional",
+        summary: "Managed in Windows Settings → System → Notifications.",
+        code_snippet: null,
+        action_id: "open_system_settings:notifications",
+        action_label: "Open Windows Settings",
+        detail: null,
+      },
+    ];
+  }
+  if (os === "linux") {
+    return [
+      {
+        id: "inert_admission",
+        title: "Inert repository admission",
+        status: "ready",
+        summary: "POSIX ownership and non-world-writable checks are active for repository admission.",
+        code_snippet: null,
+        action_id: null,
+        action_label: null,
+        detail: null,
+      },
+      {
+        id: "agent_cli_path",
+        title: "Agent CLI PATH",
+        status: "action_needed",
+        summary: "Not on user PATH yet.",
+        code_snippet: "~/.local/bin",
+        action_id: "install_cli_links",
+        action_label: "Install CLI links",
+        detail: null,
+      },
+      {
+        id: "credential_store",
+        title: "Secret Service (libsecret)",
+        status: "ready",
+        summary: "GitHub tokens are read non-interactively via secret-tool when unlocked.",
+        code_snippet: null,
+        action_id: null,
+        action_label: null,
+        detail: null,
+      },
+      {
+        id: "notifications",
+        title: "Desktop notifications",
+        status: "optional",
+        summary: "Browser preview — org.freedesktop.Notifications status is probed inside the desktop app.",
+        code_snippet: null,
+        action_id: "open_system_settings:notifications",
+        action_label: "Open Notification Settings",
+        detail: null,
+      },
+    ];
+  }
+  return [
+    {
+      id: "inert_admission",
+      title: "Inert repository admission",
+      status: "ready",
+      summary: "POSIX ownership and non-world-writable checks are active for repository admission.",
+      code_snippet: null,
+      action_id: null,
+      action_label: null,
+      detail: null,
+    },
+    {
+      id: "agent_cli_path",
+      title: "Agent CLI PATH",
+      status: "action_needed",
+      summary: "Install or verify CLI links in your user bin directory.",
+      code_snippet: "~/.local/bin",
+      action_id: "install_cli_links",
+      action_label: "Install CLI links",
+      detail: null,
+    },
+    {
+      id: "credential_store",
+      title: "macOS Keychain",
+      status: "ready",
+      summary: "GitHub tokens are read non-interactively from the unlocked login keychain.",
+      code_snippet: null,
+      action_id: null,
+      action_label: null,
+      detail: null,
+    },
+    {
+      id: "notifications",
+      title: "Desktop notifications",
+      status: "optional",
+      summary: "Browser preview — desktop alert status is read inside the Waylode desktop app.",
+      code_snippet: null,
+      action_id: "open_system_settings:notifications",
+      action_label: "Open System Settings",
+      detail: null,
+    },
+  ];
+}
+
 function browserPreviewPermissionsSnapshot(): SystemPermissionsSnapshot {
   const host = hostPlatformNow();
+  const osLabel = host.os === "windows" ? "Windows" : host.os === "linux" ? "Linux" : "macOS";
   return {
+    schema_version: 1,
     os: host.os,
+    os_label: osLabel,
+    capabilities: browserPreviewCapabilities(host.os),
     bundle: {
       is_bundled: false,
       bundle_id: null,
@@ -246,6 +401,30 @@ export async function openSystemSettingsPane(
     throw new Error("System Settings panes can only be opened from the Waylode desktop app.");
   }
   await invokeFn<void>("cmd_open_system_settings_pane", { pane });
+}
+
+/** Runs an inline remediation action from a `HostCapabilityCheck` row and returns the refreshed snapshot. */
+export async function runHostCapabilityAction(
+  actionId: string,
+  invokeFn: PermissionsInvoke = invoke,
+): Promise<SystemPermissionsSnapshot> {
+  if (invokeFn === invoke && !isTauri()) {
+    throw new Error("Host capability actions can only be run from the Waylode desktop app.");
+  }
+  return invokeFn<SystemPermissionsSnapshot>("cmd_run_host_capability_action", { actionId });
+}
+
+/** Maps a declarative `CapabilityStatus` value to a display label and semantic tone. */
+export function capabilityBadge(status: CapabilityStatus): PermissionBadge {
+  switch (status) {
+    case "ready":
+      return { label: "Ready", tone: "ok" };
+    case "action_needed":
+      return { label: "Action needed", tone: "warn" };
+    case "optional":
+    default:
+      return { label: "Optional", tone: "muted" };
+  }
 }
 
 /** Lists repositories the user has explicitly trusted in Waylode. */

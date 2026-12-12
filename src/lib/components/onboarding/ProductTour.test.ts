@@ -45,4 +45,11 @@ describe("ProductTour scroll edge", () => {
     expect(source).toContain("runInstallStack");
     expect(source).toContain("Install DevCouncil &amp; Manvi");
   });
+
+  it("renders Step 7 as a declarative host capability checklist with inline remediation", () => {
+    expect(source).toContain('data-testid="tour-live-permissions"');
+    expect(source).toContain("capabilityBadge");
+    expect(source).toContain("runHostCapabilityAction");
+    expect(source).toContain("data-capability-id={check.id}");
+  });
 });

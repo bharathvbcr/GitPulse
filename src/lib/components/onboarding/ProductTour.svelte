@@ -3,7 +3,6 @@
   import {
     X,
     ArrowRight,
-    Bell,
     Download,
     FolderOpen,
     Compass,
@@ -30,7 +29,6 @@
   import {
     AGENT_TOOL_HIGHLIGHTS,
     powerTips,
-    privacyLayers,
     READY_REPLAY_PATH,
     TASKS_BOARD_COLUMNS,
     TASKS_QUICK_ADD_SAMPLE,
@@ -40,7 +38,7 @@
   } from "../../tools/productTourContent";
   import { observeTourTarget, type TourRect } from "../../tools/productTourTarget";
   import { hostPlatform } from "../../stores/platformStore";
-  import { repositoryAccessGuidance, shortcutTextLabel } from "../../ui/platformCopy";
+  import { shortcutTextLabel } from "../../ui/platformCopy";
   import { fade } from "svelte/transition";
   import { backdropFadeOut } from "../../ui/transitions";
   import { trapFocus } from "../../ui/focusTrap";
@@ -51,11 +49,10 @@
   import { enabledSectionIds, enabledViews } from "../../features/clamp";
   import type { ViewTab } from "../../repos/persist";
   import { isImeComposition } from "../../keyboard/imeGuard";
-  import type {
-    PermissionBadge,
-    SigningGuidance,
-    SystemPermissionsSnapshot,
-    SystemSettingsPane,
+  import {
+    capabilityBadge,
+    type SystemPermissionsSnapshot,
+    type SystemSettingsPane,
   } from "../../desktop/permissions";
   import Logo from "../Logo.svelte";
   import BrandMark from "../BrandMark.svelte";
@@ -120,9 +117,7 @@
   let permissionsLoading = $state(false);
   let permissionsLoaded = $state(false);
   let permissionsError = $state<string | null>(null);
-  let requestingNotifications = $state(false);
-  let signingSummary = $state<SigningGuidance | null>(null);
-  let notificationBadge = $state<PermissionBadge | null>(null);
+  let runningCapabilityAction = $state<string | null>(null);
   let wasSettingsOpen = false;
   let wasWizardOpen = false;
   let toolsLoaded = $state(false);
@@ -190,24 +185,12 @@
     return (activeViewMeta.sections ?? []).filter((section) => on.has(section.id));
   });
   const surfaces = $derived(workspaceSurfaces($hostPlatform.os));
-  const privacyCards = $derived(privacyLayers($hostPlatform.os));
   const tipCards = $derived(powerTips($hostPlatform.os));
-  const notifEntry = $derived(
-    permissionsSnapshot?.permissions.find((entry) => entry.id === "notifications") ?? null,
+  const capabilityOsLabel = $derived(
+    permissionsSnapshot?.os_label ??
+      ($hostPlatform.os === "windows" ? "Windows" : $hostPlatform.os === "linux" ? "Linux" : "macOS"),
   );
-  const isTranslocated = $derived(permissionsSnapshot?.bundle.translocated === true);
-  const showAllowNotifications = $derived(
-    $hostPlatform.os === "macos" && isTauri() && notifEntry?.can_request_in_app === true,
-  );
-  const showOpenSystemSettings = $derived(
-    $hostPlatform.os === "macos" &&
-      isTauri() &&
-      notifEntry !== null &&
-      (notifEntry.status === "denied" ||
-        notifEntry.status === "stale" ||
-        notifEntry.status === "not_granted"),
-  );
-  const targetSystemPane = $derived<SystemSettingsPane>("notifications");
+  const capabilityChecks = $derived(permissionsSnapshot?.capabilities ?? []);
   const checklist = $derived([
     { id: "repository", label: "Repository", done: !!repositoryPath },
     { id: "views", label: "Views", done: viewsVisited || (!!repositoryPath && repositoryVisible && step === "views") },
@@ -262,43 +245,37 @@
     permissionsError = null;
     try {
       const mod = await import("../../desktop/permissions");
-      const snapshot = await mod.readSystemPermissions();
-      permissionsSnapshot = snapshot;
-      signingSummary = mod.signingGuidance(snapshot.bundle);
-      const notif = snapshot.permissions.find((entry) => entry.id === "notifications");
-      notificationBadge = notif ? mod.permissionBadge(notif.status, notif.required) : null;
+      permissionsSnapshot = await mod.readSystemPermissions();
       permissionsLoaded = true;
     } catch {
-      permissionsError = "Couldn't read live system permission status.";
+      permissionsError = "Couldn't read live host capability status.";
     } finally {
       permissionsLoading = false;
     }
   }
 
-  async function allowNotificationsAction() {
-    if (requestingNotifications) return;
-    requestingNotifications = true;
+  async function runCapabilityAction(actionId: string) {
+    if (runningCapabilityAction) return;
+    runningCapabilityAction = actionId;
     actionError = null;
     try {
-      const { nativeNotificationStatus } = await import("../../workbench/client");
-      await nativeNotificationStatus(true);
-      await loadPermissionsSnapshot(true);
+      if (actionId === "request_notifications") {
+        const { nativeNotificationStatus } = await import("../../workbench/client");
+        await nativeNotificationStatus(true);
+        await loadPermissionsSnapshot(true);
+      } else if (actionId.startsWith("open_system_settings:")) {
+        const pane = actionId.slice("open_system_settings:".length) as SystemSettingsPane;
+        const mod = await import("../../desktop/permissions");
+        await mod.openSystemSettingsPane(pane);
+      } else {
+        const mod = await import("../../desktop/permissions");
+        permissionsSnapshot = await mod.runHostCapabilityAction(actionId);
+      }
     } catch (error) {
       actionError =
-        error instanceof Error ? error.message : "Couldn't request notification access.";
+        error instanceof Error ? error.message : "Couldn't complete host capability action.";
     } finally {
-      requestingNotifications = false;
-    }
-  }
-
-  async function openSystemSettingsAction() {
-    actionError = null;
-    try {
-      const mod = await import("../../desktop/permissions");
-      await mod.openSystemSettingsPane(targetSystemPane);
-    } catch (error) {
-      actionError =
-        error instanceof Error ? error.message : "Couldn't open System Settings.";
+      runningCapabilityAction = null;
     }
   }
 
@@ -465,13 +442,18 @@
       </nav>
 
       <div class="space-y-3 text-sm text-textMuted leading-relaxed min-h-0 overflow-y-auto scroll-py-8" data-dialog-body use:scrollEdgeFade>
-        <div class="flex items-center gap-2.5">
-          {#if step === "welcome"}
-            <Logo size={28} variant="badge" />
+        <div class="flex items-center justify-between gap-2.5">
+          <div class="flex items-center gap-2.5">
+            {#if step === "welcome"}
+              <Logo size={28} variant="badge" />
+            {/if}
+            <h1 id="product-tour-title" bind:this={heading} tabindex="-1" class="text-lg font-semibold text-textPrimary outline-none">
+              {chapter.title}
+            </h1>
+          </div>
+          {#if step === "permissions"}
+            <span class="gp-chip" data-testid="tour-capability-os">{capabilityOsLabel}</span>
           {/if}
-          <h1 id="product-tour-title" bind:this={heading} tabindex="-1" class="text-lg font-semibold text-textPrimary outline-none">
-            {chapter.title}
-          </h1>
         </div>
 
         {#if step === "welcome"}
@@ -734,75 +716,70 @@
             </button>
           </div>
         {:else if step === "permissions"}
-          <p>{repositoryAccessGuidance($hostPlatform.os)}</p>
-          <div class="tour-tile space-y-2" data-testid="tour-live-permissions">
+          <p>
+            Review your local {capabilityOsLabel} environment and resolve any optional setup items inline.
+          </p>
+          <div class="tour-checklist" data-testid="tour-live-permissions">
             {#if permissionsLoading && !permissionsSnapshot}
-              <p class="text-xs text-textMuted">Checking live bundle signing and notification status…</p>
-            {:else if permissionsSnapshot}
-              <div class="flex items-center justify-between gap-2">
-                <span class="text-xs font-semibold text-textPrimary">App signing &amp; location</span>
-                {#if signingSummary}
-                  <span class="gp-chip" data-tone={isTranslocated ? "warn" : signingSummary.tone === "muted" ? undefined : signingSummary.tone}>
-                    {isTranslocated ? "Translocated" : signingSummary.label}
-                  </span>
-                {/if}
+              <div class="tour-check-row">
+                <p class="text-xs text-textMuted">Checking local {capabilityOsLabel} host capabilities…</p>
               </div>
-              {#if isTranslocated}
-                <p class="text-xs text-warn leading-snug">
-                  Running from a translocated DMG path — move Waylode.app to /Applications so system permissions persist.
-                </p>
-              {:else if permissionsSnapshot.bundle.signing_kind === "adhoc" || permissionsSnapshot.bundle.signing_kind === "unsigned"}
-                <p class="text-xs text-textMuted leading-snug">{signingSummary?.persistenceNote}</p>
-              {:else if permissionsSnapshot.bundle.is_bundled}
-                <p class="text-xs text-textMuted leading-snug">{signingSummary?.locationNote}</p>
-              {:else}
-                <p class="text-xs text-textMuted leading-snug">{permissionsSnapshot.bundle.signing_detail}</p>
-              {/if}
-              {#if notifEntry}
-                <div class="flex items-center justify-between gap-2 pt-1">
-                  <span class="text-xs font-semibold text-textPrimary">Notifications</span>
-                  {#if notificationBadge}
-                    <span class="gp-chip" data-tone={notificationBadge.tone === "muted" ? undefined : notificationBadge.tone}>
-                      {notificationBadge.label}
-                    </span>
-                  {/if}
+            {:else if capabilityChecks.length > 0}
+              {#each capabilityChecks as check (check.id)}
+                {@const badge = capabilityBadge(check.status)}
+                <div class="tour-check-row" data-capability-id={check.id} data-capability-status={check.status}>
+                  <div class="flex items-start justify-between gap-3">
+                    <div class="min-w-0 space-y-1">
+                      <div class="flex flex-wrap items-center gap-2">
+                        <span class="text-xs font-semibold text-textPrimary">{check.title}</span>
+                        <span
+                          class="gp-chip text-micro"
+                          data-tone={badge.tone === "muted" ? undefined : badge.tone}
+                        >
+                          {badge.label}
+                        </span>
+                      </div>
+                      <p class="text-xs text-textMuted leading-snug">
+                        {check.summary}
+                      </p>
+                      {#if check.code_snippet}
+                        <div class="pt-0.5">
+                          <code class="gp-chip font-mono text-meta">{check.code_snippet}</code>
+                        </div>
+                      {/if}
+                      {#if check.detail}
+                        <p class="text-meta text-textMuted leading-snug">{check.detail}</p>
+                      {/if}
+                    </div>
+                    {#if check.action_id && check.action_label}
+                      <button
+                        type="button"
+                        class="gp-btn shrink-0"
+                        data-size="sm"
+                        disabled={runningCapabilityAction !== null || (!isTauri() && check.action_id !== "request_notifications")}
+                        onclick={() => void runCapabilityAction(check.action_id!)}
+                      >
+                        {runningCapabilityAction === check.action_id
+                          ? "Working…"
+                          : check.action_label || "Open System Settings"}
+                      </button>
+                    {/if}
+                  </div>
                 </div>
-                <p class="text-xs text-textMuted leading-snug">{notifEntry.summary}</p>
-              {/if}
+              {/each}
             {:else if permissionsError}
-              <p class="text-xs text-textMuted">{permissionsError}</p>
+              <div class="tour-check-row">
+                <p class="text-xs text-textMuted">{permissionsError}</p>
+              </div>
             {/if}
           </div>
-          <div class="space-y-2">
-            {#each privacyCards as layer (layer.id)}
-              <div class="tour-tile">
-                <div class="text-xs font-semibold text-textPrimary">{layer.title}</div>
-                <p class="text-xs text-textMuted mt-0.5 leading-snug">{layer.summary}</p>
-              </div>
-            {/each}
-          </div>
-          <p class="text-xs">
-            Repository trust is a separate Waylode decision; it does not override denied folder access. Opening Waylode at login is optional in Settings.
-          </p>
           <div class="flex flex-wrap gap-2">
             <button type="button" class="gp-btn" onclick={onSettings}>Open Settings</button>
             <button type="button" class="gp-btn" onclick={openPermissionsPanel}>Open Privacy &amp; Permissions</button>
-            {#if showAllowNotifications}
-              <button type="button" class="gp-btn" disabled={requestingNotifications} onclick={() => void allowNotificationsAction()}>
-                <Bell size={14} /> {requestingNotifications ? "Requesting…" : "Allow Notifications"}
-              </button>
-            {/if}
-            {#if showOpenSystemSettings}
-              <button type="button" class="gp-btn" onclick={() => void openSystemSettingsAction()}>Open System Settings</button>
-            {/if}
           </div>
           {#if settingsVisited}
             <p role="status" class="tour-success">
               <Check size={15} /> Settings opened. No permission grant is required to finish.
-            </p>
-          {:else}
-            <p class="text-xs">
-              Explore Settings, then close it to return to this step. The tour does not change permissions or credentials.
             </p>
           {/if}
         {:else if step === "tips"}
@@ -906,6 +883,9 @@
   .tour-coach { position: absolute; width: min(400px, calc(100vw - 32px)); padding: 20px; }
   .tour-spotlight { position: fixed; border: 2px solid var(--color-accent); border-radius: var(--gp-r-md); box-shadow: 0 0 0 4px color-mix(in srgb, var(--color-accent) 15%, transparent); pointer-events: none; }
   .tour-tile { border: 1px solid var(--color-edge); background: color-mix(in srgb, var(--color-surfaceHover) 45%, transparent); border-radius: var(--gp-r-md); padding: 10px 12px; }
+  .tour-checklist { border: 1px solid var(--color-edge); background: color-mix(in srgb, var(--color-surfaceHover) 38%, transparent); border-radius: var(--gp-r-md); overflow: hidden; }
+  .tour-check-row { padding: 12px 14px; }
+  .tour-check-row + .tour-check-row { border-top: 1px solid var(--color-edge); }
   .tour-success { display: flex; align-items: flex-start; gap: 8px; color: var(--color-textPrimary); }
   .tour-success :global(svg) { flex-shrink: 0; margin-top: 3px; color: var(--color-accent); }
   .tour-focus { font-size: var(--text-xs); color: var(--color-accent); text-decoration: underline; text-underline-offset: 3px; }

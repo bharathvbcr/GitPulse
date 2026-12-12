@@ -44,19 +44,15 @@
 //! a configuration that names no program. A process of the same user could
 //! already write the trust store, so this is not a boundary against it.
 
-#[cfg(unix)]
 use std::fs;
 use std::path::Path;
 
-#[cfg(unix)]
 /// Largest config file this reads. A larger one is not inert: it is either
 /// something other than a Git config or something this will not parse.
 pub(crate) const MAX_CONFIG_BYTES: u64 = 128 * 1024;
-#[cfg(unix)]
 /// How many `<common>/worktrees/*` entries are examined for a `config.worktree`.
 /// More than this fails closed rather than answering about a sample.
 const MAX_WORKTREE_ENTRIES: usize = 4096;
-#[cfg(unix)]
 /// How many `<common>/hooks` entries are examined.
 const MAX_HOOK_ENTRIES: usize = 512;
 
@@ -76,13 +72,12 @@ fn no<T>(reason: impl Into<String>) -> Result<T, NotInert> {
 
 /// Whether the repository whose common Git directory is `common` runs nothing
 /// of its own, and if not, why not.
-#[cfg(unix)]
 pub(crate) fn assess(common: &Path) -> Result<(), NotInert> {
-    assess_with(
-        common,
-        unsafe_effective_uid(),
-        &crate::fs_entry::user_private_group,
-    )
+    assess_with_verifier(common, &|path, what| {
+        crate::host_capabilities::current()
+            .verify_private_ownership(path, what)
+            .map_err(NotInert)
+    })
 }
 
 /// [`assess`] for the repository that `checkout` (with its own Git directory
@@ -95,7 +90,6 @@ pub(crate) fn assess(common: &Path) -> Result<(), NotInert> {
 /// Fails closed: an index that cannot be read, is too large, is split or sparse
 /// (so a gitlink could be out of sight), or holds a gitlink at all, is not
 /// inert. A repository whose submodules matter takes a person's approval.
-#[cfg(unix)]
 pub(crate) fn assess_repository(
     common: &Path,
     git_dir: &Path,
@@ -105,16 +99,6 @@ pub(crate) fn assess_repository(
     embedded(common, git_dir, checkout)
 }
 
-#[cfg(not(unix))]
-pub(crate) fn assess_repository(
-    common: &Path,
-    _git_dir: &Path,
-    _checkout: &Path,
-) -> Result<(), NotInert> {
-    assess(common)
-}
-
-#[cfg(unix)]
 fn embedded(common: &Path, git_dir: &Path, checkout: &Path) -> Result<(), NotInert> {
     // No early return for `checkout == common`: a real bare repository has no
     // index (which `index_shape_supported` answers true for) and no
@@ -136,33 +120,35 @@ fn embedded(common: &Path, git_dir: &Path, checkout: &Path) -> Result<(), NotIne
 /// refusal below is testable on a host whose users and groups cannot be
 /// arranged (and as root, where ownership is not what a test means it to be).
 #[cfg(unix)]
+#[cfg(test)]
 pub(crate) fn assess_with(
     common: &Path,
     euid: u32,
     group_holds_only_this_user: &dyn Fn(u32) -> bool,
 ) -> Result<(), NotInert> {
-    use std::os::unix::fs::MetadataExt;
-    let owned_and_private = |meta: &fs::Metadata, what: &str| -> Result<(), NotInert> {
-        if meta.uid() != euid {
-            return no(format!("{what} is not owned by this user"));
-        }
-        if meta.mode() & 0o002 != 0 {
-            return no(format!("{what} is writable by every user"));
-        }
-        if !crate::fs_entry::writable_by_this_user_only_with(meta, group_holds_only_this_user) {
-            return no(format!(
-                "{what} is writable by a group other users can be in"
-            ));
-        }
-        Ok(())
-    };
+    assess_with_verifier(common, &|path, what| {
+        let meta = fs::symlink_metadata(path)
+            .map_err(|error| NotInert(format!("cannot inspect {what}: {error}")))?;
+        crate::host_capabilities::unix_common::verify_metadata_private_posix(
+            &meta,
+            euid,
+            group_holds_only_this_user,
+            what,
+        )
+        .map_err(NotInert)
+    })
+}
 
-    let meta = match fs::symlink_metadata(common) {
-        Ok(meta) if meta.is_dir() => meta,
+fn assess_with_verifier(
+    common: &Path,
+    owned_and_private: &dyn Fn(&Path, &str) -> Result<(), NotInert>,
+) -> Result<(), NotInert> {
+    match fs::symlink_metadata(common) {
+        Ok(meta) if meta.is_dir() => {}
         Ok(_) => return no("the Git directory is not a directory"),
         Err(error) => return no(format!("cannot inspect the Git directory: {error}")),
     };
-    owned_and_private(&meta, "the Git directory")?;
+    owned_and_private(common, "the Git directory")?;
 
     // `config.worktree` anywhere, then the registry of linked worktrees.
     if exists(&common.join("config.worktree"))? {
@@ -170,7 +156,7 @@ pub(crate) fn assess_with(
     }
     let registry = common.join("worktrees");
     match fs::symlink_metadata(&registry) {
-        Ok(meta) if meta.is_dir() => owned_and_private(&meta, "the worktrees directory")?,
+        Ok(meta) if meta.is_dir() => owned_and_private(&registry, "the worktrees directory")?,
         Ok(_) => return no("worktrees is not a plain directory"),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return no(format!("cannot inspect worktrees: {error}")),
@@ -182,13 +168,14 @@ pub(crate) fn assess_with(
                     return no("the repository has too many worktree entries to examine");
                 }
                 let entry = entry.map_err(|e| NotInert(format!("cannot list worktrees: {e}")))?;
-                let entry_meta = fs::symlink_metadata(entry.path())
+                let entry_path = entry.path();
+                let entry_meta = fs::symlink_metadata(&entry_path)
                     .map_err(|e| NotInert(format!("cannot inspect a worktree entry: {e}")))?;
                 if !entry_meta.is_dir() {
                     return no("a worktree registry entry is not a plain directory");
                 }
-                owned_and_private(&entry_meta, "a worktree registry entry")?;
-                if exists(&entry.path().join("config.worktree"))? {
+                owned_and_private(&entry_path, "a worktree registry entry")?;
+                if exists(&entry_path.join("config.worktree"))? {
                     return no("a linked worktree has a config.worktree file");
                 }
             }
@@ -201,7 +188,7 @@ pub(crate) fn assess_with(
         return no("the repository has submodules (a modules directory)");
     }
 
-    hooks(common, &owned_and_private)?;
+    hooks(common, owned_and_private)?;
 
     // The config last: it is the one that needs reading.
     let path = common.join("config");
@@ -209,7 +196,7 @@ pub(crate) fn assess_with(
         Ok(meta) if meta.file_type().is_symlink() => return no("config is a symlink"),
         Ok(meta) if !meta.is_file() => return no("config is not a regular file"),
         Ok(meta) => {
-            owned_and_private(&meta, "config")?;
+            owned_and_private(&path, "config")?;
             if meta.len() > MAX_CONFIG_BYTES {
                 return no(format!("config is larger than {MAX_CONFIG_BYTES} bytes"));
             }
@@ -223,21 +210,7 @@ pub(crate) fn assess_with(
     assess_config(&text)
 }
 
-#[cfg(not(unix))]
-pub(crate) fn assess(_common: &Path) -> Result<(), NotInert> {
-    // Ownership and mode are what make a config this user's own, and this build
-    // has no way to read them, so nothing here is inert.
-    no("inert admission is not available on this platform")
-}
-
-#[cfg(unix)]
-fn unsafe_effective_uid() -> u32 {
-    // SAFETY: `geteuid` takes no arguments and cannot fail.
-    unsafe { libc::geteuid() }
-}
-
 /// Whether `path` exists at all, a symlink (even a dangling one) included.
-#[cfg(unix)]
 fn exists(path: &Path) -> Result<bool, NotInert> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
@@ -246,14 +219,13 @@ fn exists(path: &Path) -> Result<bool, NotInert> {
     }
 }
 
-#[cfg(unix)]
 fn hooks(
     common: &Path,
-    owned_and_private: &dyn Fn(&fs::Metadata, &str) -> Result<(), NotInert>,
+    owned_and_private: &dyn Fn(&Path, &str) -> Result<(), NotInert>,
 ) -> Result<(), NotInert> {
     let dir = common.join("hooks");
     match fs::symlink_metadata(&dir) {
-        Ok(meta) if meta.is_dir() => owned_and_private(&meta, "the hooks directory")?,
+        Ok(meta) if meta.is_dir() => owned_and_private(&dir, "the hooks directory")?,
         Ok(_) => return no("hooks is not a plain directory"),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return no(format!("cannot inspect hooks: {error}")),
@@ -275,7 +247,6 @@ fn hooks(
     Ok(())
 }
 
-#[cfg(unix)]
 /// One `key = value` the config sets, as this module read it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Setting {
@@ -288,7 +259,6 @@ pub(crate) struct Setting {
     pub(crate) value: Option<String>,
 }
 
-#[cfg(unix)]
 /// The config text of one repository, judged by [`allowed`]. Split from
 /// [`assess`] so every adversarial spelling is testable without a filesystem.
 /// Every occurrence of every key is judged, not the last one: Git sees them all.
@@ -304,7 +274,6 @@ pub(crate) fn assess_config(text: &str) -> Result<(), NotInert> {
     Ok(())
 }
 
-#[cfg(unix)]
 /// Every setting in `text`, in file order, with no include followed (an
 /// `include` section is refused outright: nothing here reads another file).
 pub(crate) fn settings(text: &str) -> Result<Vec<Setting>, NotInert> {
@@ -425,7 +394,6 @@ pub(crate) fn settings(text: &str) -> Result<Vec<Setting>, NotInert> {
 /// work tree and so what it answers for bare-ness. Every occurrence of the key is read and the last wins, as in
 /// Git; a bare `bare` key is true. An absent key is `Some(false)`: a repository
 /// whose config does not say it is bare is not.
-#[cfg(unix)]
 pub(crate) fn core_bare(text: &str) -> Option<bool> {
     let settings = settings(text).ok()?;
     let own = |setting: &&Setting, section: &str, key: &str| {
@@ -449,7 +417,6 @@ pub(crate) fn core_bare(text: &str) -> Option<bool> {
 /// A config boolean as Git reads one: `true`/`yes`/`on`, `false`/`no`/`off` and
 /// the empty string, or an integer (zero is false). Anything else is `None`
 /// rather than a guess, so the caller falls back to Git.
-#[cfg(unix)]
 fn git_bool(value: &str) -> Option<bool> {
     let value = value.trim();
     match value.to_ascii_lowercase().as_str() {
@@ -459,7 +426,6 @@ fn git_bool(value: &str) -> Option<bool> {
     }
 }
 
-#[cfg(unix)]
 /// One `key = value` line as the events delivered it.
 struct Pending {
     key: String,
@@ -469,7 +435,6 @@ struct Pending {
     raw: String,
 }
 
-#[cfg(unix)]
 /// A config value as Git reads it: quotes grouping, the five escapes, and a
 /// comment starting outside a quote ending the value. `None` for anything else
 /// (an unknown escape, an unclosed quote), which makes the key not inert.
@@ -564,7 +529,6 @@ pub(crate) fn url_shape(raw: &str) -> UrlShape {
 }
 
 /// A remote's name as Git means a name: no scheme, no `::`, no option shape.
-#[cfg(unix)]
 pub(crate) fn plain_nick(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with('-')
@@ -574,7 +538,6 @@ pub(crate) fn plain_nick(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | '@' | '+'))
 }
 
-#[cfg(unix)]
 /// The allowlist: whether `section.[subsection.]key = value` names no program.
 /// `value` is `None` for a bare `key` (boolean true). Section and key compare
 /// case-insensitively; a subsection is case-sensitive and, where one is
@@ -1078,7 +1041,8 @@ mod tests {
         assess(&repo.common).expect("no file, no keys");
     }
     fn me() -> u32 {
-        unsafe_effective_uid()
+        // SAFETY: geteuid() has no preconditions and cannot fail.
+        unsafe { libc::geteuid() }
     }
 
     fn chmod(path: &Path, mode: u32) {

@@ -46,6 +46,7 @@ pub mod grants;
 pub mod graph;
 pub mod harness;
 pub mod hooks;
+pub mod host_capabilities;
 #[cfg(feature = "gui")]
 pub mod host_platform;
 // Both builds: `ledger::transcript_fts` checkpoints its WAL through
@@ -946,6 +947,7 @@ pub fn run() {
             desktop::accessibility::cmd_get_accessibility_display,
             desktop::permissions::cmd_system_permissions_status,
             desktop::permissions::cmd_open_system_settings_pane,
+            desktop::permissions::cmd_run_host_capability_action,
             desktop::popover::cmd_get_status_state,
             desktop::popover::cmd_status_action,
             desktop::popover::cmd_resize_status,

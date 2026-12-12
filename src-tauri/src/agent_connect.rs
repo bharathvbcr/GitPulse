@@ -309,12 +309,6 @@ fn cap(text: &str) -> String {
     cut
 }
 
-/// Why a link can be in place and still not be found. The app cannot read the
-/// PATH of the shell an agent starts from (a GUI app's own PATH differs), so
-/// it says what depends on it instead of guessing.
-const PATH_NOTE: &str = "The MCP registration uses the full path and works either way; \
-     Claude Code hooks call waylode-hook by name, so ~/.local/bin must be on your shell's PATH.";
-
 /// Whether `path` lies inside an ephemeral OS mount (macOS App Translocation or
 /// Linux AppImage `/tmp/.mount_*` FUSE mount).
 fn is_ephemeral_mount(path: &Path) -> bool {
@@ -329,127 +323,29 @@ fn link_dest_name(name: &str) -> String {
     }
 }
 
-fn link_path(home: &Path, name: &str) -> PathBuf {
-    home.join(".local").join("bin").join(link_dest_name(name))
-}
-
 fn same_file(a: &Path, b: &Path) -> bool {
-    a == b
-        || matches!(
-            (std::fs::canonicalize(a), std::fs::canonicalize(b)),
-            (Ok(x), Ok(y)) if x == y
-        )
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a == b,
+    }
 }
 
-/// What a link at `dest` to `source` is now, without touching anything, plus
-/// the line that would repoint a link Connect leaves alone.
+fn link_path(home: &Path, name: &str) -> PathBuf {
+    crate::host_capabilities::current()
+        .cli_bin_dir(home)
+        .join(link_dest_name(name))
+}
+
+/// What a link or managed binary at `dest` to `source` is now, without touching
+/// anything, plus any manual remediation command if Connect leaves it alone.
 fn inspect_link(dest: &Path, source: &Path) -> (ConnectActionState, String, Vec<String>) {
-    let (state, detail) = inspect_link_state(dest, source);
-    let repoint = state == ConnectActionState::Blocked
-        && std::fs::symlink_metadata(dest).is_ok_and(|m| m.file_type().is_symlink());
-    let commands = if repoint {
-        vec![format!(
-            "ln -sfn {} {}",
-            shell_quote(&source.to_string_lossy()),
-            shell_quote(&dest.to_string_lossy())
-        )]
-    } else {
-        Vec::new()
+    let inspection = crate::host_capabilities::current().inspect_cli_binary(dest, source);
+    let state = match inspection.state {
+        crate::host_capabilities::CliBinaryState::Done => ConnectActionState::Done,
+        crate::host_capabilities::CliBinaryState::Todo => ConnectActionState::Todo,
+        crate::host_capabilities::CliBinaryState::Blocked => ConnectActionState::Blocked,
     };
-    (state, detail, commands)
-}
-
-fn is_repointable_symlink(target: &Path) -> bool {
-    let target_name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if matches!(
-        target_name.as_str(),
-        "waylode-mcp"
-            | "waylode-mcp.exe"
-            | "waylode-hook"
-            | "waylode-hook.exe"
-            | "gitpulse-mcp"
-            | "gitpulse-mcp.exe"
-            | "gitpulse-hook"
-            | "gitpulse-hook.exe"
-    ) {
-        return true;
-    }
-    target.components().any(|c| {
-        c.as_os_str().to_str().is_some_and(|seg| {
-            matches!(
-                seg.to_ascii_lowercase().as_str(),
-                "waylode.app" | "gitpulse.app" | "waylode" | "gitpulse"
-            )
-        })
-    })
-}
-
-fn inspect_link_state(dest: &Path, source: &Path) -> (ConnectActionState, String) {
-    if let Some(dir) = dest.parent() {
-        if dir.exists() && !dir.is_dir() {
-            return (
-                ConnectActionState::Blocked,
-                format!("{} exists and is not a directory", dir.display()),
-            );
-        }
-    }
-    match std::fs::symlink_metadata(dest) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
-            ConnectActionState::Todo,
-            format!("Creates a link to {}. {PATH_NOTE}", source.display()),
-        ),
-        Err(e) => (
-            ConnectActionState::Blocked,
-            format!("could not inspect {}: {e}", dest.display()),
-        ),
-        Ok(meta) if meta.file_type().is_symlink() => match std::fs::read_link(dest) {
-            Ok(target) if same_file(&target, source) => (
-                ConnectActionState::Done,
-                format!("Already linked to this app. {PATH_NOTE}"),
-            ),
-            Ok(target) if is_repointable_symlink(&target) => (
-                ConnectActionState::Todo,
-                format!(
-                    "Updates stale link from {} to {}. {PATH_NOTE}",
-                    target.display(),
-                    source.display()
-                ),
-            ),
-            Ok(target) => (
-                ConnectActionState::Blocked,
-                format!(
-                    "Left alone: it is a link to {}, not to this app.",
-                    target.display()
-                ),
-            ),
-            Err(e) => (
-                ConnectActionState::Blocked,
-                format!("could not read the link {}: {e}", dest.display()),
-            ),
-        },
-        Ok(_meta) => {
-            #[cfg(windows)]
-            if _meta.is_file()
-                && std::fs::read(dest)
-                    .ok()
-                    .zip(std::fs::read(source).ok())
-                    .is_some_and(|(a, b)| a == b)
-            {
-                return (
-                    ConnectActionState::Done,
-                    format!("Already installed for this app. {PATH_NOTE}"),
-                );
-            }
-            (
-                ConnectActionState::Blocked,
-                "Left alone: a file you put there is not a link.".into(),
-            )
-        }
-    }
+    (state, inspection.detail, inspection.commands)
 }
 
 enum Registration {
@@ -2337,60 +2233,7 @@ pub(crate) fn hard_link_or_copy(source: &Path, dest: &Path) -> Result<(), String
 }
 
 fn apply_link(dest: &Path, source: &Path) -> Result<(), String> {
-    if let Some(dir) = dest.parent() {
-        std::fs::create_dir_all(dir)
-            .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
-    }
-    #[cfg(unix)]
-    {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static LINK_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-        match std::fs::symlink_metadata(dest) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                std::os::unix::fs::symlink(source, dest)
-                    .map_err(|e| format!("could not link {}: {e}", dest.display()))
-            }
-            Ok(meta) if meta.file_type().is_symlink() => {
-                let target = std::fs::read_link(dest)
-                    .map_err(|e| format!("could not read existing link {}: {e}", dest.display()))?;
-                if !same_file(&target, source) && !is_repointable_symlink(&target) {
-                    return Err(format!(
-                        "refusing to overwrite foreign symlink {} pointing to {}",
-                        dest.display(),
-                        target.display()
-                    ));
-                }
-                let parent = dest.parent().unwrap_or_else(|| Path::new("."));
-                let name = dest
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("waylode-link");
-                let seq = LINK_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-                let tmp = parent.join(format!(".{name}.waylode-link-{}-{seq}", std::process::id()));
-                std::os::unix::fs::symlink(source, &tmp)
-                    .map_err(|e| format!("could not stage link {}: {e}", tmp.display()))?;
-                std::fs::rename(&tmp, dest).map_err(|e| {
-                    let _ = std::fs::remove_file(&tmp);
-                    format!("could not replace link {}: {e}", dest.display())
-                })
-            }
-            Ok(_) => Err(format!(
-                "refusing to overwrite non-symlink at {}",
-                dest.display()
-            )),
-            Err(e) => Err(format!("could not inspect {}: {e}", dest.display())),
-        }
-    }
-    #[cfg(windows)]
-    {
-        hard_link_or_copy(source, dest)
-    }
-    #[cfg(all(not(unix), not(windows)))]
-    {
-        let _ = (dest, source);
-        Err("links are not created on this platform".into())
-    }
+    crate::host_capabilities::current().install_cli_binary(dest, source)
 }
 
 /// Applies the plan the machine would produce right now. The plan is rebuilt

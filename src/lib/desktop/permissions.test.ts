@@ -1,13 +1,16 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  capabilityBadge,
   DEFAULT_NEVER_REQUESTED_PERMISSIONS,
   listTrustedRepositories,
   openSystemSettingsPane,
   permissionBadge,
   readSystemPermissions,
   revokeTrustedRepository,
+  runHostCapabilityAction,
   signingGuidance,
   type AppBundleTrustInfo,
+  type CapabilityStatus,
   type PermissionStatus,
   type SystemPermissionsSnapshot,
   type TrustedRepositoryEntry,
@@ -21,20 +24,38 @@ afterEach(() => {
 describe("permissions IPC helpers", () => {
   it("returns an honest browser-preview snapshot when outside Tauri", async () => {
     const snapshot = await readSystemPermissions();
+    expect(snapshot.schema_version).toBe(1);
+    expect(snapshot.os_label.length).toBeGreaterThan(0);
+    expect(snapshot.capabilities.length).toBeGreaterThanOrEqual(4);
     expect(snapshot.bundle.is_bundled).toBe(false);
     expect(snapshot.permissions.length).toBeGreaterThanOrEqual(4);
     expect(snapshot.never_requested).toEqual(DEFAULT_NEVER_REQUESTED_PERMISSIONS);
     expect(await listTrustedRepositories()).toEqual([]);
   });
 
-  it("refuses System Settings and trust revocation outside Tauri when no invoke is injected", async () => {
+  it("refuses System Settings, capability actions, and trust revocation outside Tauri when no invoke is injected", async () => {
     await expect(openSystemSettingsPane("notifications")).rejects.toThrow(/desktop app/i);
+    await expect(runHostCapabilityAction("add_to_user_path")).rejects.toThrow(/desktop app/i);
     await expect(revokeTrustedRepository("/tmp/repo")).rejects.toThrow(/desktop app/i);
   });
 
   it("forwards IPC commands with exact backend names and arguments", async () => {
     const fakeSnapshot: SystemPermissionsSnapshot = {
+      schema_version: 1,
       os: "macos",
+      os_label: "macOS",
+      capabilities: [
+        {
+          id: "inert_admission",
+          title: "Inert repository admission",
+          status: "ready",
+          summary: "POSIX ownership checks are active.",
+          code_snippet: null,
+          action_id: null,
+          action_label: null,
+          detail: null,
+        },
+      ],
       bundle: {
         is_bundled: true,
         bundle_id: "dev.waylode.app",
@@ -58,12 +79,18 @@ describe("permissions IPC helpers", () => {
     ];
     const invokeMock = vi.fn(async (cmd: string) => {
       if (cmd === "cmd_system_permissions_status") return fakeSnapshot;
+      if (cmd === "cmd_run_host_capability_action") return fakeSnapshot;
       if (cmd === "cmd_list_trusted_repositories") return fakeTrusted;
       return undefined;
     }) as unknown as <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
 
     await expect(readSystemPermissions(invokeMock)).resolves.toEqual(fakeSnapshot);
     expect(invokeMock).toHaveBeenCalledWith("cmd_system_permissions_status");
+
+    await expect(runHostCapabilityAction("add_to_user_path", invokeMock)).resolves.toEqual(fakeSnapshot);
+    expect(invokeMock).toHaveBeenCalledWith("cmd_run_host_capability_action", {
+      actionId: "add_to_user_path",
+    });
 
     await openSystemSettingsPane("files_and_folders", invokeMock);
     expect(invokeMock).toHaveBeenCalledWith("cmd_open_system_settings_pane", {
@@ -102,6 +129,18 @@ describe("permissionBadge", () => {
   it("keeps optional not_granted permissions calm (muted) instead of warning", () => {
     expect(permissionBadge("not_granted", false)).toEqual({ label: "Not granted", tone: "muted" });
     expect(permissionBadge("not_granted", true)).toEqual({ label: "Not granted", tone: "warn" });
+  });
+});
+
+describe("capabilityBadge", () => {
+  const cases: readonly [CapabilityStatus, string, string][] = [
+    ["ready", "Ready", "ok"],
+    ["action_needed", "Action needed", "warn"],
+    ["optional", "Optional", "muted"],
+  ];
+
+  it.each(cases)("maps %s to %s (%s)", (status, label, tone) => {
+    expect(capabilityBadge(status)).toEqual({ label, tone });
   });
 });
 
