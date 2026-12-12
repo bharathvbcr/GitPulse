@@ -108,6 +108,101 @@ pub async fn cmd_restack(
     .await
 }
 
+/// Transactionally restacks a branch and optionally its entire descendant stack
+/// DAG under a single repository mutation lock and undo snapshot, or resumes /
+/// aborts a staged conflict restack.
+#[tauri::command(async)]
+pub async fn cmd_restack_stack(
+    repo_path: String,
+    branch: Option<String>,
+    onto: Option<String>,
+    fork_point: Option<String>,
+    cascade: Option<bool>,
+    on_conflict: Option<crate::engine::RestackConflictPolicy>,
+    action: Option<String>,
+) -> Result<Guarded<crate::engine::StackRestackResult>, IpcError> {
+    off_thread(move || {
+        let repo = validate_repo(&repo_path)?;
+        let repo_lock = crate::engine::git_writer::repo_mutation_lock(&repo);
+        let _lock_guard = repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        match action.as_deref().unwrap_or("restack") {
+            "restack" => {
+                let branch = branch
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| CommandError::from("branch is required for stack restack"))?;
+                let onto = onto
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| CommandError::from("onto is required for stack restack"))?;
+                validate_ref_name(branch)?;
+                validate_ref_name(onto)?;
+
+                let plan = GitWriter::plan_stack_restack(
+                    &repo,
+                    branch,
+                    onto,
+                    fork_point.as_deref(),
+                    cascade.unwrap_or(true),
+                )?;
+                let fold = VerdictFold::default();
+                for step in &plan.steps {
+                    let planned = [
+                        "git",
+                        "rebase",
+                        "--onto",
+                        step.onto.as_str(),
+                        step.old_base.as_str(),
+                        step.branch.as_str(),
+                    ];
+                    fold.record(guard(&repo_path, &planned)?);
+                }
+                let output =
+                    GitWriter::execute_stack_restack(&repo, &plan, on_conflict.unwrap_or_default())?;
+                Ok(Guarded {
+                    policy: fold.finish().unwrap_or_else(no_git_verdict),
+                    output,
+                })
+            }
+            "resume" => {
+                let fold = VerdictFold::default();
+                fold.record(guard(&repo_path, &["git", "rebase", "--continue"])?);
+                if let Some(state) = GitWriter::read_staged_restack_state(&repo)? {
+                    for step in state.plan.steps.iter().skip(state.active_step_index + 1) {
+                        let planned = [
+                            "git",
+                            "rebase",
+                            "--onto",
+                            step.onto.as_str(),
+                            step.old_base.as_str(),
+                            step.branch.as_str(),
+                        ];
+                        fold.record(guard(&repo_path, &planned)?);
+                    }
+                }
+                let output = GitWriter::resume_stack_restack(&repo)?;
+                Ok(Guarded {
+                    policy: fold.finish().unwrap_or_else(no_git_verdict),
+                    output,
+                })
+            }
+            "abort" => {
+                let policy = guard(&repo_path, &["git", "rebase", "--abort"])?;
+                let output = GitWriter::abort_stack_restack(&repo)?;
+                Ok(Guarded { policy, output })
+            }
+            other => Err(CommandError::from(format!(
+                "Unsupported stack restack action '{other}'; expected 'restack', 'resume', or 'abort'"
+            ))
+            .into()),
+        }
+    })
+    .await
+}
+
 #[tauri::command(async)]
 pub async fn cmd_stash_save(
     repo_path: String,

@@ -38,3 +38,22 @@ export interface StackHierarchyPayload {
   /** True when the pass was cut short by its commit cap or deadline. */
   walk_incomplete: boolean;
 }
+
+/** Conflict handling policy for transactional stack DAG restacks. */
+export type RestackConflictPolicy = "abort" | "stage";
+
+/** Outcome status of a transactional stack restack operation. */
+export type StackRestackStatus = "applied" | "staged_conflict" | "aborted";
+
+/** Structured result returned by `cmd_restack_stack`. */
+export interface StackRestackResult {
+  status: StackRestackStatus;
+  message: string;
+  op_snapshot_ref?: string | null;
+  restacked_branches: string[];
+  worktree_path?: string | null;
+  conflicted_branch?: string | null;
+  conflicted_files: string[];
+  state_file?: string | null;
+  remaining_branches: string[];
+}

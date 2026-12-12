@@ -806,6 +806,7 @@ pub fn run() {
             cmd_push,
             cmd_merge_branch,
             cmd_restack,
+            cmd_restack_stack,
             cmd_stash_save,
             cmd_repo_operation,
             cmd_note_tab_activated,

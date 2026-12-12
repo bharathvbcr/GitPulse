@@ -2343,15 +2343,37 @@ tool_args! {
     }
 }
 
+const RESTACK_CONFLICT_POLICIES: &[&str] = &["abort", "stage"];
+const RESTACK_ACTIONS: &[&str] = &["restack", "resume", "abort"];
+
 tool_args! {
     struct StackRestackArgs {
         repo_path: String = repo_spec(),
-        branch: String = Spec::bytes("Local branch name to restack onto its parent", 1, 256),
-        onto: String = Spec::bytes("Target base branch or commit OID to restack onto", 1, 256),
+        branch: Option<String> = Spec::bytes(
+            "Local branch name to restack onto its parent (required when action is 'restack' or omitted)",
+            1,
+            256,
+        ),
+        onto: Option<String> = Spec::bytes(
+            "Target base branch or commit OID to restack onto (required when action is 'restack' or omitted)",
+            1,
+            256,
+        ),
         fork_point: Option<String> = Spec::bytes(
             "Optional explicit upstream fork-point commit OID",
             1,
             256,
+        ),
+        cascade: Option<bool> = Spec::flag(
+            "Restack the entire descendant stack DAG (including sibling child branches) atomically under one undo snapshot (default false)",
+        ),
+        on_conflict: Option<String> = Spec::one_of(
+            "Conflict handling mode: 'abort' rolls back atomically (default), 'stage' parks the conflicting branch in an isolated scratch worktree for resume/abort",
+            RESTACK_CONFLICT_POLICIES,
+        ),
+        action: Option<String> = Spec::one_of(
+            "Optional staged-conflict lifecycle action: 'restack' (default), 'resume', or 'abort'",
+            RESTACK_ACTIONS,
         ),
     }
 }
@@ -4927,8 +4949,8 @@ fn build_tools() -> Vec<Value> {
         ),
         mutating_tool(
             "waylode_stack_restack",
-            "Restack a stacked branch onto its updated parent",
-            "Policy-gated branch restack under the repository mutation lock: computes the fork point (or uses explicit fork_point), checks harness::guard_command, and replays the branch onto `onto` via GitWriter::execute_restack",
+            "Restack a stacked branch or full descendant stack DAG onto its updated parent",
+            "Policy-gated branch or full descendant stack DAG restack under the repository mutation lock: supports atomic cascade across sibling branches under one undo snapshot, ephemeral detached worktrees for non-linear subgraphs, and optional conflict staging with resume/abort",
             StackRestackArgs::properties(),
             &StackRestackArgs::required(),
             json!({
@@ -4939,7 +4961,15 @@ fn build_tools() -> Vec<Value> {
                     "branch": { "type": "string" },
                     "onto": { "type": "string" },
                     "upstream": { "type": "string" },
-                    "output": { "type": "string" }
+                    "output": { "type": "string" },
+                    "status": { "type": "string" },
+                    "op_snapshot_ref": { "type": ["string", "null"] },
+                    "restacked_branches": { "type": "array", "items": { "type": "string" } },
+                    "worktree_path": { "type": ["string", "null"] },
+                    "conflicted_branch": { "type": ["string", "null"] },
+                    "conflicted_files": { "type": "array", "items": { "type": "string" } },
+                    "state_file": { "type": ["string", "null"] },
+                    "remaining_branches": { "type": "array", "items": { "type": "string" } }
                 },
                 "required": ["ok", "repo_path", "branch", "onto", "upstream", "output"]
             }),
@@ -8454,40 +8484,190 @@ fn handle_stack_restack(a: StackRestackArgs) -> Result<Value, String> {
         .map_err(CommandError::into_message)?;
     let repo =
         crate::engine::git_cli::validate_repo(&a.repo_path).map_err(CommandError::into_message)?;
-    crate::engine::git_writer::validate_ref_name(&a.branch).map_err(CommandError::into_message)?;
-    crate::engine::git_writer::validate_ref_name(&a.onto).map_err(CommandError::into_message)?;
 
     let repo_lock = crate::engine::git_writer::repo_mutation_lock(&repo);
     let _guard = repo_lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-    let upstream = crate::engine::GitWriter::prepare_restack(
+    let action = a.action.as_deref().unwrap_or("restack");
+    match action {
+        "resume" => {
+            let staged = crate::engine::GitWriter::read_staged_restack_state(&repo)
+                .map_err(CommandError::into_message)?;
+            crate::harness::guard_command(&a.repo_path, &["git", "rebase", "--continue"])?;
+            if let Some(ref state) = staged {
+                for step in state.plan.steps.iter().skip(state.active_step_index + 1) {
+                    let planned = [
+                        "git",
+                        "rebase",
+                        "--onto",
+                        step.onto.as_str(),
+                        step.old_base.as_str(),
+                        step.branch.as_str(),
+                    ];
+                    crate::harness::guard_command(&a.repo_path, &planned)?;
+                }
+            }
+            let res = crate::engine::GitWriter::resume_stack_restack(&repo)
+                .map_err(CommandError::into_message)?;
+            let branch = staged
+                .as_ref()
+                .map(|s| s.plan.root_branch.clone())
+                .unwrap_or_default();
+            let onto = staged
+                .as_ref()
+                .map(|s| s.plan.root_onto.clone())
+                .unwrap_or_default();
+            let upstream = staged
+                .as_ref()
+                .and_then(|s| s.plan.steps.first().map(|st| st.old_base.clone()))
+                .unwrap_or_default();
+            return Ok(json!({
+                "ok": true,
+                "repo_path": a.repo_path,
+                "branch": branch,
+                "onto": onto,
+                "upstream": upstream,
+                "output": res.message,
+                "status": res.status,
+                "op_snapshot_ref": res.op_snapshot_ref,
+                "restacked_branches": res.restacked_branches,
+                "worktree_path": res.worktree_path,
+                "conflicted_branch": res.conflicted_branch,
+                "conflicted_files": res.conflicted_files,
+                "state_file": res.state_file,
+                "remaining_branches": res.remaining_branches,
+            }));
+        }
+        "abort" => {
+            let staged = crate::engine::GitWriter::read_staged_restack_state(&repo)
+                .map_err(CommandError::into_message)?;
+            crate::harness::guard_command(&a.repo_path, &["git", "rebase", "--abort"])?;
+            let res = crate::engine::GitWriter::abort_stack_restack(&repo)
+                .map_err(CommandError::into_message)?;
+            let branch = staged
+                .as_ref()
+                .map(|s| s.plan.root_branch.clone())
+                .unwrap_or_default();
+            let onto = staged
+                .as_ref()
+                .map(|s| s.plan.root_onto.clone())
+                .unwrap_or_default();
+            let upstream = staged
+                .as_ref()
+                .and_then(|s| s.plan.steps.first().map(|st| st.old_base.clone()))
+                .unwrap_or_default();
+            return Ok(json!({
+                "ok": true,
+                "repo_path": a.repo_path,
+                "branch": branch,
+                "onto": onto,
+                "upstream": upstream,
+                "output": res.message,
+                "status": res.status,
+                "op_snapshot_ref": res.op_snapshot_ref,
+                "restacked_branches": res.restacked_branches,
+                "worktree_path": res.worktree_path,
+                "conflicted_branch": res.conflicted_branch,
+                "conflicted_files": res.conflicted_files,
+                "state_file": res.state_file,
+                "remaining_branches": res.remaining_branches,
+            }));
+        }
+        "restack" => {}
+        other => {
+            return Err(format!(
+                "Unsupported action '{other}': expected 'restack', 'resume', or 'abort'"
+            ));
+        }
+    }
+
+    let branch = a
+        .branch
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "branch is required when action is 'restack' or omitted".to_string())?;
+    let onto = a
+        .onto
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "onto is required when action is 'restack' or omitted".to_string())?;
+    crate::engine::git_writer::validate_ref_name(branch).map_err(CommandError::into_message)?;
+    crate::engine::git_writer::validate_ref_name(onto).map_err(CommandError::into_message)?;
+
+    let cascade = a.cascade.unwrap_or(false);
+    let on_conflict = match a.on_conflict.as_deref().unwrap_or("abort") {
+        "abort" => crate::engine::RestackConflictPolicy::Abort,
+        "stage" => crate::engine::RestackConflictPolicy::Stage,
+        other => {
+            return Err(format!(
+                "Unsupported on_conflict policy '{other}': expected 'abort' or 'stage'"
+            ));
+        }
+    };
+
+    if !cascade && on_conflict == crate::engine::RestackConflictPolicy::Abort {
+        let upstream =
+            crate::engine::GitWriter::prepare_restack(&repo, branch, onto, a.fork_point.as_deref())
+                .map_err(CommandError::into_message)?;
+        let planned = ["git", "rebase", "--onto", onto, upstream.as_str(), branch];
+        crate::harness::guard_command(&a.repo_path, &planned)?;
+        let output = crate::engine::GitWriter::execute_restack(&repo, branch, onto, &upstream)
+            .map_err(CommandError::into_message)?;
+
+        return Ok(json!({
+            "ok": true,
+            "repo_path": a.repo_path,
+            "branch": branch,
+            "onto": onto,
+            "upstream": upstream,
+            "output": output,
+        }));
+    }
+
+    let plan = crate::engine::GitWriter::plan_stack_restack(
         &repo,
-        &a.branch,
-        &a.onto,
+        branch,
+        onto,
         a.fork_point.as_deref(),
+        cascade,
     )
     .map_err(CommandError::into_message)?;
-    let planned = [
-        "git",
-        "rebase",
-        "--onto",
-        a.onto.as_str(),
-        upstream.as_str(),
-        a.branch.as_str(),
-    ];
-    crate::harness::guard_command(&a.repo_path, &planned)?;
-    let output = crate::engine::GitWriter::execute_restack(&repo, &a.branch, &a.onto, &upstream)
+    for step in &plan.steps {
+        let planned = [
+            "git",
+            "rebase",
+            "--onto",
+            step.onto.as_str(),
+            step.old_base.as_str(),
+            step.branch.as_str(),
+        ];
+        crate::harness::guard_command(&a.repo_path, &planned)?;
+    }
+    let res = crate::engine::GitWriter::execute_stack_restack(&repo, &plan, on_conflict)
         .map_err(CommandError::into_message)?;
+    let upstream = plan
+        .steps
+        .first()
+        .map(|s| s.old_base.clone())
+        .unwrap_or_default();
 
     Ok(json!({
         "ok": true,
         "repo_path": a.repo_path,
-        "branch": a.branch,
-        "onto": a.onto,
+        "branch": branch,
+        "onto": onto,
         "upstream": upstream,
-        "output": output,
+        "output": res.message,
+        "status": res.status,
+        "op_snapshot_ref": res.op_snapshot_ref,
+        "restacked_branches": res.restacked_branches,
+        "worktree_path": res.worktree_path,
+        "conflicted_branch": res.conflicted_branch,
+        "conflicted_files": res.conflicted_files,
+        "state_file": res.state_file,
+        "remaining_branches": res.remaining_branches,
     }))
 }
 

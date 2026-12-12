@@ -3979,6 +3979,1234 @@ Unset the local override with `git config --local --unset-all user.name` and \
         Self::execute_restack(&repo, branch, onto, &upstream)
     }
 
+    const RESTACK_STATE_FILE_NAME: &'static str = "restack-state.json";
+    const RESTACK_STATE_SCHEMA_VERSION: u32 = 1;
+    const RESTACK_STATE_FILE_CAP: usize = 4 * 1024 * 1024;
+    const RESTACK_STAGE_REF_PREFIX: &'static str = "refs/gitpulse/restack-stage/";
+
+    fn restack_state_path(repo: &Path) -> Result<PathBuf, CommandError> {
+        let common = resolve_git_common_dir(repo)?;
+        Ok(common.join("gitpulse").join(Self::RESTACK_STATE_FILE_NAME))
+    }
+
+    /// Reads the persisted staged conflict restack state from
+    /// `<common_git_dir>/gitpulse/restack-state.json`, if present.
+    pub fn read_staged_restack_state(
+        repo: &Path,
+    ) -> Result<Option<StagedRestackState>, CommandError> {
+        use crate::fs_entry::{read_bounded_nofollow, BoundedRead};
+        let path = Self::restack_state_path(repo)?;
+        if let Some(dir) = path.parent() {
+            match std::fs::symlink_metadata(dir) {
+                Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                    return Err(format!(
+                        "Refusing restack state directory {} that is not a real directory",
+                        dir.display()
+                    )
+                    .into());
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => {
+                    return Err(format!(
+                        "Failed to stat restack state directory {}: {err}",
+                        dir.display()
+                    )
+                    .into());
+                }
+            }
+        }
+        let buf = match read_bounded_nofollow(&path, Self::RESTACK_STATE_FILE_CAP) {
+            Ok(buf) => buf,
+            Err(BoundedRead::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(BoundedRead::NotRegular) => {
+                return Err(
+                    format!("Refusing non-regular restack state file {}", path.display()).into(),
+                );
+            }
+            Err(BoundedRead::TooLarge | BoundedRead::Grew) => {
+                return Err(format!(
+                    "Restack state file {} exceeds {} byte cap",
+                    path.display(),
+                    Self::RESTACK_STATE_FILE_CAP
+                )
+                .into());
+            }
+            Err(BoundedRead::Io(err)) => {
+                #[cfg(unix)]
+                if err.raw_os_error() == Some(libc::ELOOP) {
+                    return Err(format!(
+                        "Refusing non-regular restack state file {}",
+                        path.display()
+                    )
+                    .into());
+                }
+                return Err(
+                    format!("Failed to read restack state {}: {err}", path.display()).into(),
+                );
+            }
+        };
+        let parsed: StagedRestackState = serde_json::from_slice(&buf).map_err(|e| {
+            CommandError::from(format!(
+                "Failed to parse restack state {}: {e}",
+                path.display()
+            ))
+        })?;
+        if parsed.version == 0 || parsed.version > Self::RESTACK_STATE_SCHEMA_VERSION {
+            return Err(format!(
+                "Restack state {} uses unsupported schema version {}",
+                path.display(),
+                parsed.version
+            )
+            .into());
+        }
+        Ok(Some(parsed))
+    }
+
+    fn write_staged_restack_state(
+        repo: &Path,
+        state: &StagedRestackState,
+    ) -> Result<PathBuf, CommandError> {
+        use std::io::Write;
+        static NEXT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let path = Self::restack_state_path(repo)?;
+        let bytes = serde_json::to_vec_pretty(state)
+            .map_err(|e| CommandError::from(format!("Failed to serialize restack state: {e}")))?;
+        if bytes.len() > Self::RESTACK_STATE_FILE_CAP {
+            return Err(format!(
+                "Restack state exceeds {} byte cap",
+                Self::RESTACK_STATE_FILE_CAP
+            )
+            .into());
+        }
+        let Some(parent) = path.parent() else {
+            return Err("Restack state path has no parent".into());
+        };
+        std::fs::create_dir_all(parent).map_err(|e| {
+            CommandError::from(format!(
+                "Failed to create restack state dir {}: {e}",
+                parent.display()
+            ))
+        })?;
+        if let Ok(meta) = std::fs::symlink_metadata(parent) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(
+                    format!("Refusing symlinked restack state dir {}", parent.display()).into(),
+                );
+            }
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            if meta.file_type().is_symlink() {
+                return Err(
+                    format!("Refusing symlinked restack state file {}", path.display()).into(),
+                );
+            }
+        }
+        let seq = NEXT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_path = parent.join(format!("restack-state.{}.{seq}.tmp", std::process::id()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = options.open(&tmp_path)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp_path, &path)?;
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("Failed to write restack state {}: {err}", path.display()).into());
+        }
+        Ok(path)
+    }
+
+    fn remove_staged_restack_state(repo: &Path) -> Result<(), CommandError> {
+        let path = Self::restack_state_path(repo)?;
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => {
+                Err(format!("Failed to remove restack state {}: {err}", path.display()).into())
+            }
+        }
+    }
+
+    fn create_restack_scratch_worktree(
+        repo_canon: &Path,
+        commit_oid: &str,
+    ) -> Result<PathBuf, CommandError> {
+        static SCRATCH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let scratch = std::env::temp_dir().join(format!(
+            "gitpulse-restack-{}-{}",
+            std::process::id(),
+            SCRATCH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        if scratch.exists() {
+            return Err(format!(
+                "Scratch restack worktree {} already exists",
+                scratch.display()
+            )
+            .into());
+        }
+        let path_str = scratch
+            .to_str()
+            .ok_or_else(|| CommandError::from("Scratch restack worktree path is not UTF-8"))?;
+        git_text(
+            repo_canon,
+            &["worktree", "add", "--detach", path_str, commit_oid],
+        )?;
+        Ok(scratch)
+    }
+
+    fn remove_restack_scratch_worktree(repo_canon: &Path, scratch: &Path) {
+        if let Some(path_str) = scratch.to_str() {
+            let _ = git_text(repo_canon, &["worktree", "remove", "--force", path_str]);
+        }
+        if scratch.exists() {
+            let _ = std::fs::remove_dir_all(scratch);
+        }
+        let _ = git_text(repo_canon, &["worktree", "prune"]);
+    }
+
+    fn cleanup_restack_staging_refs(repo_canon: &Path, staging_refs: &[String]) {
+        if staging_refs.is_empty() {
+            return;
+        }
+        let mut stdin = String::new();
+        for r in staging_refs {
+            if r.starts_with(Self::RESTACK_STAGE_REF_PREFIX) {
+                stdin.push_str(&format!("delete {r}\n"));
+            }
+        }
+        if !stdin.is_empty() {
+            let _ =
+                git_captured_with_stdin(repo_canon, &["update-ref", "--stdin"], stdin.as_bytes());
+        }
+    }
+
+    fn pin_restack_staging_ref(
+        repo_canon: &Path,
+        run_id: &str,
+        step_idx: usize,
+        oid: &str,
+        staging_refs: &mut Vec<String>,
+    ) -> Result<(), CommandError> {
+        let refname = format!("{}{run_id}/step-{step_idx}", Self::RESTACK_STAGE_REF_PREFIX);
+        let run = git_captured(repo_canon, &["update-ref", &refname, oid])?
+            .require_complete("git update-ref")?;
+        if !run.success {
+            return Err(format!(
+                "Failed to write temporary restack staging ref '{refname}': {}",
+                summarize_git_failure(&String::from_utf8_lossy(&run.stderr))
+            )
+            .into());
+        }
+        if !staging_refs.contains(&refname) {
+            staging_refs.push(refname);
+        }
+        Ok(())
+    }
+
+    /// Plans a single-branch or full descendant stack DAG restack in deterministic
+    /// topological order.
+    ///
+    /// When `cascade` is `true`, traverses `read_stack_metadata` starting at `branch`
+    /// to collect every descendant branch (including sibling child branches) with
+    /// frozen fork points so parents are always replayed before their children.
+    pub fn plan_stack_restack(
+        repo_canon: &Path,
+        branch: &str,
+        onto: &str,
+        fork_point: Option<&str>,
+        cascade: bool,
+    ) -> Result<StackRestackPlan, CommandError> {
+        validate_short_ref_name(branch)?;
+        validate_short_ref_name(onto)?;
+
+        let root_onto_oid = Self::rev_parse_commit_oid(repo_canon, &format!("refs/heads/{onto}"))
+            .or_else(|_| Self::rev_parse_commit_oid(repo_canon, onto))?;
+        let root_old_tip = Self::rev_parse_commit_oid(repo_canon, &format!("refs/heads/{branch}"))?;
+        let root_upstream = Self::prepare_restack(repo_canon, branch, onto, fork_point)?;
+        let root_old_base = if root_upstream == onto {
+            root_onto_oid.clone()
+        } else {
+            Self::rev_parse_commit_oid(repo_canon, &root_upstream)?
+        };
+
+        let mut steps = vec![StackRestackStep {
+            branch: branch.to_string(),
+            onto: onto.to_string(),
+            old_base: root_old_base,
+            old_tip: root_old_tip.clone(),
+            onto_is_in_plan: false,
+        }];
+
+        if !cascade {
+            return Ok(StackRestackPlan {
+                root_branch: branch.to_string(),
+                root_onto: onto.to_string(),
+                root_onto_oid,
+                steps,
+            });
+        }
+
+        let all_meta = Self::read_stack_metadata(repo_canon)?;
+        let mut children_by_parent: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for (child_branch, meta) in &all_meta {
+            if Self::rev_parse_commit_oid(repo_canon, &format!("refs/heads/{child_branch}")).is_ok()
+            {
+                children_by_parent
+                    .entry(meta.parent_branch.clone())
+                    .or_default()
+                    .push(child_branch.clone());
+            }
+        }
+        for kids in children_by_parent.values_mut() {
+            kids.sort();
+            kids.dedup();
+        }
+
+        let mut visited: HashSet<String> = HashSet::new();
+        visited.insert(branch.to_string());
+        let mut tip_by_branch: HashMap<String, String> = HashMap::new();
+        tip_by_branch.insert(branch.to_string(), root_old_tip);
+
+        let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+        queue.push_back(branch.to_string());
+
+        while let Some(parent) = queue.pop_front() {
+            let Some(parent_old_tip) = tip_by_branch.get(&parent).cloned() else {
+                continue;
+            };
+            let Some(kids) = children_by_parent.get(&parent) else {
+                continue;
+            };
+            for child in kids {
+                if !visited.insert(child.clone()) {
+                    continue;
+                }
+                let child_ref = format!("refs/heads/{child}");
+                let child_old_tip = Self::rev_parse_commit_oid(repo_canon, &child_ref)?;
+                let persisted_base = all_meta
+                    .get(child)
+                    .and_then(|m| m.base_oid.as_deref())
+                    .filter(|oid| {
+                        validate_oid(oid).is_ok()
+                            && git_captured(
+                                repo_canon,
+                                &["merge-base", "--is-ancestor", oid, &child_ref],
+                            )
+                            .is_ok_and(|run| run.success)
+                    })
+                    .map(str::to_string);
+
+                let child_old_base = if let Some(base) = persisted_base {
+                    base
+                } else if git_captured(
+                    repo_canon,
+                    &["merge-base", "--is-ancestor", &parent_old_tip, &child_ref],
+                )
+                .is_ok_and(|run| run.success)
+                {
+                    parent_old_tip.clone()
+                } else {
+                    let computed = [
+                        vec!["merge-base", "--fork-point", &parent_old_tip, &child_ref],
+                        vec!["merge-base", &parent_old_tip, &child_ref],
+                    ]
+                    .into_iter()
+                    .find_map(|argv| {
+                        git_text(repo_canon, &argv)
+                            .ok()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| is_full_oid(s))
+                    });
+                    computed.unwrap_or_else(|| parent_old_tip.clone())
+                };
+
+                tip_by_branch.insert(child.clone(), child_old_tip.clone());
+                steps.push(StackRestackStep {
+                    branch: child.clone(),
+                    onto: parent.clone(),
+                    old_base: child_old_base,
+                    old_tip: child_old_tip,
+                    onto_is_in_plan: true,
+                });
+                queue.push_back(child.clone());
+            }
+        }
+
+        Ok(StackRestackPlan {
+            root_branch: branch.to_string(),
+            root_onto: onto.to_string(),
+            root_onto_oid,
+            steps,
+        })
+    }
+
+    /// Executes a planned stack DAG restack atomically under a single held
+    /// `repo_mutation_lock`.
+    ///
+    /// Linear chains are replayed in the object database via `git replay
+    /// --ref-action=print --contained`, non-linear subgraphs (e.g. merge commits)
+    /// are replayed in ephemeral detached worktrees, all checked-out holders are
+    /// validated via `refuse_unsafe_restack_holders`, one `refs/gitpulse/ops/<n>`
+    /// snapshot is recorded via `record_op_snapshot_locked`, all ref updates are
+    /// committed in one `git update-ref --stdin` transaction, holders are advanced
+    /// with full rollback on failure, and `waylodeBaseOid` metadata is updated.
+    pub fn execute_stack_restack(
+        repo_canon: &Path,
+        plan: &StackRestackPlan,
+        on_conflict: RestackConflictPolicy,
+    ) -> Result<StackRestackResult, CommandError> {
+        if plan.steps.is_empty() {
+            return Err("Stack restack plan has no steps".into());
+        }
+        if let Some(existing) = Self::read_staged_restack_state(repo_canon)? {
+            return Err(format!(
+                "A staged stack restack is already in progress for '{}' (worktree: {}); \
+                 resume or abort it before starting a new restack",
+                existing.plan.root_branch, existing.worktree_path
+            )
+            .into());
+        }
+        if let Some(parked) = crate::engine::repo_op::detect(repo_canon)? {
+            return Err(format!(
+                "A {} is already in progress in this repository; \
+                 finish or abort it before restacking",
+                parked.kind.label()
+            )
+            .into());
+        }
+        Self::refuse_fixture_identity(repo_canon, false)?;
+        let _ = crate::engine::git_reader::head_branch(repo_canon)?;
+
+        let run_id = format!(
+            "{}-{}",
+            std::process::id(),
+            crate::ledger::ids::now_millis()
+        );
+        let mut updates: Vec<ReplayRefUpdate> = Vec::new();
+        let mut resolved_new_oids: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
+        let mut staging_refs: Vec<String> = Vec::new();
+
+        Self::run_stack_restack_from_step(
+            repo_canon,
+            plan,
+            0,
+            on_conflict,
+            &run_id,
+            &mut updates,
+            &mut resolved_new_oids,
+            &mut staging_refs,
+            false,
+        )
+    }
+
+    /// Resumes a staged stack restack after the user has resolved conflicts in
+    /// the isolated scratch worktree recorded in `<common_git_dir>/gitpulse/restack-state.json`.
+    pub fn resume_stack_restack(repo_canon: &Path) -> Result<StackRestackResult, CommandError> {
+        let Some(mut state) = Self::read_staged_restack_state(repo_canon)? else {
+            return Err("No staged stack restack is in progress to resume".into());
+        };
+        Self::refuse_fixture_identity(repo_canon, false)?;
+
+        let wt_path = PathBuf::from(&state.worktree_path);
+        if !wt_path.is_dir() {
+            return Err(format!(
+                "Staged restack worktree '{}' no longer exists; abort the staged restack to clean up",
+                state.worktree_path
+            )
+            .into());
+        }
+
+        let (unmerged, total_unmerged) = crate::engine::repo_op::conflicted_paths(&wt_path)?;
+        if total_unmerged > 0 {
+            state.conflicted_files = unmerged.clone();
+            let state_path = Self::write_staged_restack_state(repo_canon, &state)?;
+            let step = &state.plan.steps[state.active_step_index];
+            let remaining: Vec<String> = state.plan.steps[state.active_step_index + 1..]
+                .iter()
+                .map(|s| s.branch.clone())
+                .collect();
+            return Ok(StackRestackResult {
+                status: StackRestackStatus::StagedConflict,
+                message: format!(
+                    "Branch '{}' still has {} unresolved conflicted file(s) in '{}'. \
+                     Resolve and stage them, then resume or abort.",
+                    step.branch, total_unmerged, state.worktree_path
+                ),
+                op_snapshot_ref: None,
+                restacked_branches: state
+                    .completed_updates
+                    .iter()
+                    .map(|u| u.short_name.clone())
+                    .collect(),
+                worktree_path: Some(state.worktree_path),
+                conflicted_branch: Some(step.branch.clone()),
+                conflicted_files: unmerged,
+                state_file: Some(state_path.to_string_lossy().into_owned()),
+                remaining_branches: remaining,
+            });
+        }
+
+        if crate::engine::repo_op::detect(&wt_path)?.is_some() {
+            let cont = git_captured(
+                &wt_path,
+                &["-c", "core.editor=true", "rebase", "--continue"],
+            )?
+            .require_complete("git rebase --continue")?;
+            if !cont.success {
+                let (still_conflicted, total) = crate::engine::repo_op::conflicted_paths(&wt_path)?;
+                if total > 0 || crate::engine::repo_op::detect(&wt_path)?.is_some() {
+                    state.conflicted_files = still_conflicted.clone();
+                    let state_path = Self::write_staged_restack_state(repo_canon, &state)?;
+                    let step = &state.plan.steps[state.active_step_index];
+                    let remaining: Vec<String> = state.plan.steps[state.active_step_index + 1..]
+                        .iter()
+                        .map(|s| s.branch.clone())
+                        .collect();
+                    return Ok(StackRestackResult {
+                        status: StackRestackStatus::StagedConflict,
+                        message: format!(
+                            "Continuing rebase of '{}' hit another conflict in '{}'. \
+                             Resolve and stage the conflicted files, then resume or abort.",
+                            step.branch, state.worktree_path
+                        ),
+                        op_snapshot_ref: None,
+                        restacked_branches: state
+                            .completed_updates
+                            .iter()
+                            .map(|u| u.short_name.clone())
+                            .collect(),
+                        worktree_path: Some(state.worktree_path),
+                        conflicted_branch: Some(step.branch.clone()),
+                        conflicted_files: still_conflicted,
+                        state_file: Some(state_path.to_string_lossy().into_owned()),
+                        remaining_branches: remaining,
+                    });
+                }
+                let stderr = String::from_utf8_lossy(&cont.stderr).trim().to_string();
+                return Err(format!(
+                    "Failed to continue staged rebase in '{}': {}",
+                    state.worktree_path,
+                    summarize_git_failure(&stderr)
+                )
+                .into());
+            }
+        }
+
+        let active_step = state.plan.steps[state.active_step_index].clone();
+        let new_oid = Self::rev_parse_commit_oid(&wt_path, "HEAD")?;
+        Self::pin_restack_staging_ref(
+            repo_canon,
+            &state.run_id,
+            state.active_step_index,
+            &new_oid,
+            &mut state.staging_refs,
+        )?;
+        Self::remove_restack_scratch_worktree(repo_canon, &wt_path);
+
+        Self::record_replay_update(
+            &mut state.completed_updates,
+            ReplayRefUpdate {
+                refname: format!("refs/heads/{}", active_step.branch),
+                short_name: active_step.branch.clone(),
+                new_oid: new_oid.clone(),
+                old_oid: active_step.old_tip.clone(),
+            },
+        );
+        state
+            .resolved_new_oids
+            .insert(active_step.branch.clone(), new_oid);
+
+        Self::run_stack_restack_from_step(
+            repo_canon,
+            &state.plan,
+            state.active_step_index + 1,
+            RestackConflictPolicy::Stage,
+            &state.run_id,
+            &mut state.completed_updates,
+            &mut state.resolved_new_oids,
+            &mut state.staging_refs,
+            true,
+        )
+    }
+
+    /// Aborts a staged stack restack, removing the isolated scratch worktree,
+    /// temporary staging refs, and state file while leaving all original refs and
+    /// worktrees untouched.
+    pub fn abort_stack_restack(repo_canon: &Path) -> Result<StackRestackResult, CommandError> {
+        let Some(state) = Self::read_staged_restack_state(repo_canon)? else {
+            return Err("No staged stack restack is in progress to abort".into());
+        };
+        let wt_path = PathBuf::from(&state.worktree_path);
+        Self::remove_restack_scratch_worktree(repo_canon, &wt_path);
+        Self::cleanup_restack_staging_refs(repo_canon, &state.staging_refs);
+        Self::remove_staged_restack_state(repo_canon)?;
+
+        Ok(StackRestackResult {
+            status: StackRestackStatus::Aborted,
+            message: format!(
+                "Aborted staged stack restack of '{}'; cleaned up scratch worktree and left all original branches untouched.",
+                state.plan.root_branch
+            ),
+            op_snapshot_ref: None,
+            restacked_branches: Vec::new(),
+            worktree_path: None,
+            conflicted_branch: None,
+            conflicted_files: Vec::new(),
+            state_file: None,
+            remaining_branches: Vec::new(),
+        })
+    }
+
+    fn record_replay_update(updates: &mut Vec<ReplayRefUpdate>, incoming: ReplayRefUpdate) {
+        if let Some(existing) = updates.iter_mut().find(|u| u.refname == incoming.refname) {
+            existing.new_oid = incoming.new_oid;
+        } else {
+            updates.push(incoming);
+        }
+    }
+
+    fn resolve_step_onto_oid(
+        plan: &StackRestackPlan,
+        step: &StackRestackStep,
+        resolved_new_oids: &std::collections::BTreeMap<String, String>,
+    ) -> Result<String, CommandError> {
+        if step.onto_is_in_plan {
+            resolved_new_oids.get(&step.onto).cloned().ok_or_else(|| {
+                CommandError::from(format!(
+                    "Internal error: parent branch '{}' has no resolved OID for '{}'",
+                    step.onto, step.branch
+                ))
+            })
+        } else {
+            Ok(plan.root_onto_oid.clone())
+        }
+    }
+
+    fn range_has_merge_commits(repo_canon: &Path, old_base: &str, old_tip: &str) -> bool {
+        let range = format!("{old_base}..{old_tip}");
+        git_text(repo_canon, &["rev-list", "--merges", "--count", &range])
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .is_some_and(|count| count > 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_step_conflict(
+        repo_canon: &Path,
+        plan: &StackRestackPlan,
+        step_idx: usize,
+        scratch: PathBuf,
+        run_id: &str,
+        updates: &[ReplayRefUpdate],
+        resolved_new_oids: &std::collections::BTreeMap<String, String>,
+        staging_refs: &mut Vec<String>,
+    ) -> Result<StackRestackResult, CommandError> {
+        for (i, update) in updates.iter().enumerate() {
+            Self::pin_restack_staging_ref(repo_canon, run_id, i, &update.new_oid, staging_refs)?;
+        }
+        let (conflicted_files, _) = crate::engine::repo_op::conflicted_paths(&scratch)?;
+        let wt_str = scratch.to_string_lossy().into_owned();
+        let state = StagedRestackState {
+            version: Self::RESTACK_STATE_SCHEMA_VERSION,
+            run_id: run_id.to_string(),
+            plan: plan.clone(),
+            active_step_index: step_idx,
+            worktree_path: wt_str.clone(),
+            conflicted_files: conflicted_files.clone(),
+            completed_updates: updates.to_vec(),
+            resolved_new_oids: resolved_new_oids.clone(),
+            staging_refs: staging_refs.clone(),
+            created_at_ms: crate::ledger::ids::now_millis(),
+        };
+        let state_path = Self::write_staged_restack_state(repo_canon, &state)?;
+        let step = &plan.steps[step_idx];
+        let remaining: Vec<String> = plan.steps[step_idx + 1..]
+            .iter()
+            .map(|s| s.branch.clone())
+            .collect();
+        Ok(StackRestackResult {
+            status: StackRestackStatus::StagedConflict,
+            message: format!(
+                "Conflict restacking '{}' onto '{}' staged in isolated worktree '{}'. \
+                 Resolve conflicts there, then resume or abort.",
+                step.branch, step.onto, wt_str
+            ),
+            op_snapshot_ref: None,
+            restacked_branches: updates.iter().map(|u| u.short_name.clone()).collect(),
+            worktree_path: Some(wt_str),
+            conflicted_branch: Some(step.branch.clone()),
+            conflicted_files,
+            state_file: Some(state_path.to_string_lossy().into_owned()),
+            remaining_branches: remaining,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn replay_single_step_in_scratch_worktree(
+        repo_canon: &Path,
+        plan: &StackRestackPlan,
+        step_idx: usize,
+        on_conflict: RestackConflictPolicy,
+        run_id: &str,
+        updates: &mut Vec<ReplayRefUpdate>,
+        resolved_new_oids: &mut std::collections::BTreeMap<String, String>,
+        staging_refs: &mut Vec<String>,
+    ) -> Result<Option<StackRestackResult>, CommandError> {
+        let step = &plan.steps[step_idx];
+        let onto_oid = Self::resolve_step_onto_oid(plan, step, resolved_new_oids)?;
+
+        if step.old_base == step.old_tip {
+            if step.old_tip != onto_oid {
+                Self::record_replay_update(
+                    updates,
+                    ReplayRefUpdate {
+                        refname: format!("refs/heads/{}", step.branch),
+                        short_name: step.branch.clone(),
+                        new_oid: onto_oid.clone(),
+                        old_oid: step.old_tip.clone(),
+                    },
+                );
+            }
+            resolved_new_oids.insert(step.branch.clone(), onto_oid);
+            return Ok(None);
+        }
+
+        let scratch = Self::create_restack_scratch_worktree(repo_canon, &step.old_tip)?;
+        let use_rebase_merges =
+            Self::range_has_merge_commits(repo_canon, &step.old_base, &step.old_tip);
+        let run = if use_rebase_merges {
+            git_captured(
+                &scratch,
+                &[
+                    "-c",
+                    "core.editor=true",
+                    "rebase",
+                    "--rebase-merges",
+                    "--onto",
+                    &onto_oid,
+                    &step.old_base,
+                ],
+            )
+        } else {
+            git_captured(
+                &scratch,
+                &[
+                    "-c",
+                    "core.editor=true",
+                    "rebase",
+                    "--onto",
+                    &onto_oid,
+                    &step.old_base,
+                ],
+            )
+        };
+        let run = match run.and_then(|r| r.require_complete("git rebase")) {
+            Ok(r) => r,
+            Err(err) => {
+                Self::remove_restack_scratch_worktree(repo_canon, &scratch);
+                Self::cleanup_restack_staging_refs(repo_canon, staging_refs);
+                return Err(err);
+            }
+        };
+
+        if run.success {
+            let new_oid = match Self::rev_parse_commit_oid(&scratch, "HEAD") {
+                Ok(oid) => oid,
+                Err(err) => {
+                    Self::remove_restack_scratch_worktree(repo_canon, &scratch);
+                    Self::cleanup_restack_staging_refs(repo_canon, staging_refs);
+                    return Err(err);
+                }
+            };
+            let pin_res =
+                Self::pin_restack_staging_ref(repo_canon, run_id, step_idx, &new_oid, staging_refs);
+            Self::remove_restack_scratch_worktree(repo_canon, &scratch);
+            if let Err(err) = pin_res {
+                Self::cleanup_restack_staging_refs(repo_canon, staging_refs);
+                return Err(err);
+            }
+            if new_oid != step.old_tip {
+                Self::record_replay_update(
+                    updates,
+                    ReplayRefUpdate {
+                        refname: format!("refs/heads/{}", step.branch),
+                        short_name: step.branch.clone(),
+                        new_oid: new_oid.clone(),
+                        old_oid: step.old_tip.clone(),
+                    },
+                );
+            }
+            resolved_new_oids.insert(step.branch.clone(), new_oid);
+            return Ok(None);
+        }
+
+        match on_conflict {
+            RestackConflictPolicy::Stage => {
+                let staged = Self::stage_step_conflict(
+                    repo_canon,
+                    plan,
+                    step_idx,
+                    scratch,
+                    run_id,
+                    updates,
+                    resolved_new_oids,
+                    staging_refs,
+                )?;
+                Ok(Some(staged))
+            }
+            RestackConflictPolicy::Abort => {
+                let stderr = String::from_utf8_lossy(&run.stderr).trim().to_string();
+                Self::remove_restack_scratch_worktree(repo_canon, &scratch);
+                Self::cleanup_restack_staging_refs(repo_canon, staging_refs);
+                Err(format!(
+                    "Restack of '{}' onto '{}' failed and was rolled back (no branches were modified): {}",
+                    step.branch,
+                    step.onto,
+                    summarize_git_failure(&stderr)
+                )
+                .into())
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_stack_restack_from_step(
+        repo_canon: &Path,
+        plan: &StackRestackPlan,
+        start_step: usize,
+        on_conflict: RestackConflictPolicy,
+        run_id: &str,
+        updates: &mut Vec<ReplayRefUpdate>,
+        resolved_new_oids: &mut std::collections::BTreeMap<String, String>,
+        staging_refs: &mut Vec<String>,
+        resuming: bool,
+    ) -> Result<StackRestackResult, CommandError> {
+        // Decompose remaining steps [start_step..] into maximal linear chains so each
+        // linear chain replays via `git replay --ref-action=print --contained`.
+        let mut children_in_rem: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (idx, step) in plan.steps.iter().enumerate().skip(start_step) {
+            if step.onto_is_in_plan {
+                children_in_rem
+                    .entry(step.onto.as_str())
+                    .or_default()
+                    .push(idx);
+            }
+        }
+
+        let mut assigned = vec![false; plan.steps.len()];
+        let mut chains: Vec<Vec<usize>> = Vec::new();
+        for idx in start_step..plan.steps.len() {
+            if assigned[idx] {
+                continue;
+            }
+            let mut chain = vec![idx];
+            assigned[idx] = true;
+            let mut cur = idx;
+            loop {
+                let cur_step = &plan.steps[cur];
+                if cur_step.old_base == cur_step.old_tip {
+                    break;
+                }
+                let Some(kids) = children_in_rem.get(cur_step.branch.as_str()) else {
+                    break;
+                };
+                if kids.len() != 1 {
+                    break;
+                }
+                let next_idx = kids[0];
+                if assigned[next_idx] {
+                    break;
+                }
+                let next_step = &plan.steps[next_idx];
+                if next_step.old_base != cur_step.old_tip || next_step.old_base == next_step.old_tip
+                {
+                    break;
+                }
+                assigned[next_idx] = true;
+                chain.push(next_idx);
+                cur = next_idx;
+            }
+            chains.push(chain);
+        }
+
+        for chain in chains {
+            let first_idx = chain[0];
+            let last_idx = *chain.last().expect("chain is non-empty");
+            let first_step = &plan.steps[first_idx];
+            let last_step = &plan.steps[last_idx];
+            let onto_oid = Self::resolve_step_onto_oid(plan, first_step, resolved_new_oids)?;
+
+            if chain.len() == 1 && first_step.old_base == first_step.old_tip {
+                if first_step.old_tip != onto_oid {
+                    Self::record_replay_update(
+                        updates,
+                        ReplayRefUpdate {
+                            refname: format!("refs/heads/{}", first_step.branch),
+                            short_name: first_step.branch.clone(),
+                            new_oid: onto_oid.clone(),
+                            old_oid: first_step.old_tip.clone(),
+                        },
+                    );
+                }
+                resolved_new_oids.insert(first_step.branch.clone(), onto_oid);
+                continue;
+            }
+
+            let range = format!("{}..refs/heads/{}", first_step.old_base, last_step.branch);
+            let run = git_captured(
+                repo_canon,
+                &[
+                    "replay",
+                    "--ref-action=print",
+                    "--contained",
+                    "--onto",
+                    &onto_oid,
+                    &range,
+                ],
+            )?
+            .require_complete("git replay")?;
+
+            match run.status_code {
+                0 => {
+                    let parsed = parse_replay_updates(&run.stdout)?;
+                    let mut chain_resolved = true;
+                    for &step_idx in &chain {
+                        let s = &plan.steps[step_idx];
+                        if let Some(u) = parsed.iter().find(|u| u.short_name == s.branch) {
+                            resolved_new_oids.insert(s.branch.clone(), u.new_oid.clone());
+                        } else if s.old_base == onto_oid {
+                            resolved_new_oids.insert(s.branch.clone(), s.old_tip.clone());
+                        } else {
+                            chain_resolved = false;
+                            break;
+                        }
+                    }
+                    if chain_resolved {
+                        for u in parsed {
+                            if u.new_oid != u.old_oid {
+                                Self::record_replay_update(updates, u);
+                            }
+                        }
+                        continue;
+                    }
+                    // Fall through to ephemeral detached worktree per step in chain.
+                    for &step_idx in &chain {
+                        if let Some(staged) = Self::replay_single_step_in_scratch_worktree(
+                            repo_canon,
+                            plan,
+                            step_idx,
+                            on_conflict,
+                            run_id,
+                            updates,
+                            resolved_new_oids,
+                            staging_refs,
+                        )? {
+                            return Ok(staged);
+                        }
+                    }
+                }
+                1 => {
+                    // Conflict during ODB replay.
+                    match on_conflict {
+                        RestackConflictPolicy::Abort => {
+                            Self::cleanup_restack_staging_refs(repo_canon, staging_refs);
+                            return Err(format!(
+                                "Restack of '{}' onto '{}' conflicted and was rolled back (no branches were modified)",
+                                first_step.branch, first_step.onto
+                            )
+                            .into());
+                        }
+                        RestackConflictPolicy::Stage => {
+                            // Narrow down to the exact conflicting step in the chain.
+                            for &step_idx in &chain {
+                                let s = &plan.steps[step_idx];
+                                let s_onto =
+                                    Self::resolve_step_onto_oid(plan, s, resolved_new_oids)?;
+                                let s_range = format!("{}..refs/heads/{}", s.old_base, s.branch);
+                                let single_run = git_captured(
+                                    repo_canon,
+                                    &["replay", "--ref-action=print", "--onto", &s_onto, &s_range],
+                                )?
+                                .require_complete("git replay")?;
+                                if single_run.status_code == 0 {
+                                    let parsed = parse_replay_updates(&single_run.stdout)?;
+                                    if let Some(u) =
+                                        parsed.iter().find(|u| u.short_name == s.branch)
+                                    {
+                                        resolved_new_oids
+                                            .insert(s.branch.clone(), u.new_oid.clone());
+                                        if u.new_oid != u.old_oid {
+                                            Self::record_replay_update(updates, u.clone());
+                                        }
+                                        continue;
+                                    }
+                                }
+                                // Replay this step in a scratch worktree to stage the conflict cleanly.
+                                if let Some(staged) = Self::replay_single_step_in_scratch_worktree(
+                                    repo_canon,
+                                    plan,
+                                    step_idx,
+                                    RestackConflictPolicy::Stage,
+                                    run_id,
+                                    updates,
+                                    resolved_new_oids,
+                                    staging_refs,
+                                )? {
+                                    return Ok(staged);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    // Non-linear subgraph (e.g. merge commits, rc=128) or unsupported git replay
+                    // (rc=129): replay each step in an ephemeral detached worktree.
+                    for &step_idx in &chain {
+                        if let Some(staged) = Self::replay_single_step_in_scratch_worktree(
+                            repo_canon,
+                            plan,
+                            step_idx,
+                            on_conflict,
+                            run_id,
+                            updates,
+                            resolved_new_oids,
+                            staging_refs,
+                        )? {
+                            return Ok(staged);
+                        }
+                    }
+                }
+            }
+        }
+
+        let result = Self::commit_stack_restack_updates(
+            repo_canon,
+            plan,
+            updates,
+            resolved_new_oids,
+            staging_refs,
+            resuming,
+        );
+        if result.is_err() {
+            Self::cleanup_restack_staging_refs(repo_canon, staging_refs);
+        }
+        result
+    }
+
+    fn commit_stack_restack_updates(
+        repo_canon: &Path,
+        plan: &StackRestackPlan,
+        updates: &[ReplayRefUpdate],
+        resolved_new_oids: &std::collections::BTreeMap<String, String>,
+        staging_refs: &[String],
+        resuming: bool,
+    ) -> Result<StackRestackResult, CommandError> {
+        if updates.is_empty() {
+            Self::update_stack_restack_metadata(repo_canon, plan, updates, resolved_new_oids)?;
+            Self::cleanup_restack_staging_refs(repo_canon, staging_refs);
+            if resuming {
+                Self::remove_staged_restack_state(repo_canon)?;
+            }
+            return Ok(StackRestackResult {
+                status: StackRestackStatus::Applied,
+                message: format!(
+                    "Stack starting at '{}' is already up to date with '{}'.",
+                    plan.root_branch, plan.root_onto
+                ),
+                op_snapshot_ref: None,
+                restacked_branches: Vec::new(),
+                worktree_path: None,
+                conflicted_branch: None,
+                conflicted_files: Vec::new(),
+                state_file: None,
+                remaining_branches: Vec::new(),
+            });
+        }
+
+        // Validate every checked-out holder across the entire DAG before mutating any ref.
+        let entries = crate::engine::worktree::read_worktree_entries(repo_canon)?;
+        let mut branch_plans: Vec<RestackBranchPlan> = Vec::with_capacity(updates.len());
+        for update in updates {
+            let old_tree = restack_tree_of(repo_canon, &update.old_oid)?;
+            let new_tree = restack_tree_of(repo_canon, &update.new_oid)?;
+            let holders: Vec<RestackHolder> = entries
+                .iter()
+                .filter(|entry| entry.branch.as_deref() == Some(update.short_name.as_str()))
+                .map(|entry| RestackHolder {
+                    path: PathBuf::from(&entry.path),
+                    is_prunable: entry.is_prunable,
+                })
+                .collect();
+            if let Err(reason) = refuse_unsafe_restack_holders(
+                repo_canon,
+                &update.short_name,
+                &old_tree,
+                &new_tree,
+                &holders,
+            ) {
+                return Err(
+                    format!("Cannot restack stack '{}': {reason}", plan.root_branch).into(),
+                );
+            }
+            let mut pre_digests = Vec::with_capacity(holders.len());
+            for holder in &holders {
+                pre_digests.push(restack_cached_index_digest(&holder.path, &old_tree)?);
+            }
+            branch_plans.push(RestackBranchPlan {
+                update: update.clone(),
+                old_tree,
+                new_tree,
+                holders,
+                pre_digests,
+            });
+        }
+
+        // Record ONE pre-operation snapshot before mutating any ref in the plan.
+        let snapshot_cmd = format!(
+            "stack restack {} onto {} ({} branch(es))",
+            plan.root_branch,
+            plan.root_onto,
+            branch_plans.len()
+        );
+        let snapshot = Self::record_op_snapshot_locked(repo_canon, &snapshot_cmd)?;
+
+        // Commit all branch ref updates in a single atomic transaction.
+        let mut stdin = String::new();
+        for bp in &branch_plans {
+            stdin.push_str(&format!(
+                "update {} {} {}\n",
+                bp.update.refname, bp.update.new_oid, bp.update.old_oid
+            ));
+        }
+        let ref_tx =
+            git_captured_with_stdin(repo_canon, &["update-ref", "--stdin"], stdin.as_bytes())?
+                .require_complete("git update-ref --stdin")?;
+        if !ref_tx.success {
+            let stderr = String::from_utf8_lossy(&ref_tx.stderr).trim().to_string();
+            return Err(format!(
+                "Atomic ref update failed during stack restack of '{}' onto '{}': {}",
+                plan.root_branch,
+                plan.root_onto,
+                summarize_git_failure(&stderr)
+            )
+            .into());
+        }
+
+        // Advance all checked-out holders across the DAG, with full rollback on failure.
+        let mut advanced: Vec<(&PathBuf, &str, &str, [u8; 32])> = Vec::new();
+        for bp in &branch_plans {
+            for (holder, &pre_digest) in bp.holders.iter().zip(bp.pre_digests.iter()) {
+                if let Err(err) = advance_restack_checkout(&holder.path, &bp.old_tree, &bp.new_tree)
+                {
+                    let rollback_msg = restore_after_failed_restack_advance(
+                        repo_canon,
+                        &branch_plans,
+                        &holder.path,
+                        &bp.old_tree,
+                        pre_digest,
+                        &advanced,
+                        &err,
+                    );
+                    return Err(rollback_msg.into());
+                }
+                advanced.push((&holder.path, &bp.old_tree, &bp.new_tree, pre_digest));
+            }
+        }
+
+        Self::update_stack_restack_metadata(repo_canon, plan, updates, resolved_new_oids)?;
+        Self::cleanup_restack_staging_refs(repo_canon, staging_refs);
+        if resuming {
+            Self::remove_staged_restack_state(repo_canon)?;
+        }
+
+        let restacked_branches: Vec<String> =
+            updates.iter().map(|u| u.short_name.clone()).collect();
+        Ok(StackRestackResult {
+            status: StackRestackStatus::Applied,
+            message: format!(
+                "Restacked [{}] onto '{}' atomically (undo snapshot: {})",
+                restacked_branches.join(", "),
+                plan.root_onto,
+                snapshot.op_ref
+            ),
+            op_snapshot_ref: Some(snapshot.op_ref),
+            restacked_branches,
+            worktree_path: None,
+            conflicted_branch: None,
+            conflicted_files: Vec::new(),
+            state_file: None,
+            remaining_branches: Vec::new(),
+        })
+    }
+
+    fn update_stack_restack_metadata(
+        repo: &Path,
+        plan: &StackRestackPlan,
+        updates: &[ReplayRefUpdate],
+        resolved_new_oids: &std::collections::BTreeMap<String, String>,
+    ) -> Result<(), CommandError> {
+        let all_meta = Self::read_stack_metadata(repo)?;
+        let mut handled: HashSet<String> = HashSet::new();
+
+        for step in &plan.steps {
+            let new_parent_oid = if step.onto_is_in_plan {
+                resolved_new_oids
+                    .get(&step.onto)
+                    .map(String::as_str)
+                    .unwrap_or(&step.old_base)
+            } else {
+                plan.root_onto_oid.as_str()
+            };
+            if all_meta.contains_key(&step.branch) || step.onto_is_in_plan {
+                Self::set_stack_parent(repo, &step.branch, &step.onto, Some(new_parent_oid))?;
+                handled.insert(step.branch.clone());
+            }
+        }
+
+        let new_tips: HashMap<&str, &str> = updates
+            .iter()
+            .map(|u| (u.short_name.as_str(), u.new_oid.as_str()))
+            .collect();
+        for update in updates {
+            if handled.contains(&update.short_name) {
+                continue;
+            }
+            let Some(meta) = all_meta.get(&update.short_name) else {
+                continue;
+            };
+            if meta.parent_branch == plan.root_onto {
+                Self::set_stack_parent(
+                    repo,
+                    &update.short_name,
+                    &plan.root_onto,
+                    Some(&plan.root_onto_oid),
+                )?;
+            } else if let Some(&new_parent_oid) = new_tips.get(meta.parent_branch.as_str()) {
+                Self::set_stack_parent(
+                    repo,
+                    &update.short_name,
+                    &meta.parent_branch,
+                    Some(new_parent_oid),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn create_tag(
         repo_path: &str,
         tag_name: &str,
@@ -5615,8 +6843,80 @@ pub(crate) enum OdbRestackOutcome {
     Fallback { reason: String },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ReplayRefUpdate {
+/// Controls how [`GitWriter::execute_stack_restack`] behaves when a branch hits
+/// a merge conflict during replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestackConflictPolicy {
+    /// Roll back cleanly without mutating any branch ref or leaving a worktree.
+    #[default]
+    Abort,
+    /// Park the conflicting branch in an isolated scratch worktree and persist
+    /// `<common_git_dir>/gitpulse/restack-state.json` for explicit resume or abort.
+    Stage,
+}
+
+/// Outcome status of a transactional stack restack operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StackRestackStatus {
+    Applied,
+    StagedConflict,
+    Aborted,
+}
+
+/// One branch step in a topologically ordered stack restack plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackRestackStep {
+    pub branch: String,
+    pub onto: String,
+    pub old_base: String,
+    pub old_tip: String,
+    pub onto_is_in_plan: bool,
+}
+
+/// Full descendant DAG restack plan computed before any ref is mutated.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackRestackPlan {
+    pub root_branch: String,
+    pub root_onto: String,
+    pub root_onto_oid: String,
+    pub steps: Vec<StackRestackStep>,
+}
+
+/// Persisted local state under `<common_git_dir>/gitpulse/restack-state.json`
+/// for a conflict parked in an isolated scratch worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StagedRestackState {
+    pub version: u32,
+    pub run_id: String,
+    pub plan: StackRestackPlan,
+    pub active_step_index: usize,
+    pub worktree_path: String,
+    pub conflicted_files: Vec<String>,
+    pub completed_updates: Vec<ReplayRefUpdate>,
+    pub resolved_new_oids: std::collections::BTreeMap<String, String>,
+    pub staging_refs: Vec<String>,
+    pub created_at_ms: u64,
+}
+
+/// Structured result returned by [`GitWriter::execute_stack_restack`],
+/// [`GitWriter::resume_stack_restack`], and [`GitWriter::abort_stack_restack`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackRestackResult {
+    pub status: StackRestackStatus,
+    pub message: String,
+    pub op_snapshot_ref: Option<String>,
+    pub restacked_branches: Vec<String>,
+    pub worktree_path: Option<String>,
+    pub conflicted_branch: Option<String>,
+    pub conflicted_files: Vec<String>,
+    pub state_file: Option<String>,
+    pub remaining_branches: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplayRefUpdate {
     refname: String,
     short_name: String,
     new_oid: String,
@@ -6227,6 +7527,26 @@ impl GitWriter {
     /// whose state was captured in time is a valid pre-op snapshot even if its
     /// write finishes a moment past the deadline, and is kept as a normal one;
     /// there are no late-marked refs.
+    /// Records a pre-operation snapshot under `refs/gitpulse/ops/<n>` while the
+    /// caller already holds [`repo_mutation_lock`] for `repo_canon`.
+    pub(crate) fn record_op_snapshot_locked(
+        repo_canon: &Path,
+        command: &str,
+    ) -> Result<OpSnapshotSummary, CommandError> {
+        let repo_path = repo_canon.to_string_lossy();
+        Self::record_op_snapshot_with_limits_locked(
+            repo_canon,
+            &repo_path,
+            command,
+            None,
+            None,
+            crate::ledger::ids::now_millis(),
+            MAX_OPS,
+            OP_EXPIRY_SECS,
+            &OpAsk::default(),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_op_snapshot_with_limits_asked(
         repo_path: &str,
@@ -6258,22 +7578,51 @@ impl GitWriter {
         if deadline_passed() {
             return Err(OP_DEADLINE_PASSED.into());
         }
+        Self::record_op_snapshot_with_limits_locked(
+            &repo,
+            repo_path,
+            command,
+            session_id,
+            task_id,
+            now_ms,
+            max_ops,
+            expiry_secs,
+            ask,
+        )
+    }
 
-        let head_ref = read_head_symbolic_ref(&repo)?;
-        let head_oid = read_head_oid(&repo)?;
-        let live_refs = read_heads_and_tags(&repo)?;
-        let stash_oid = crate::engine::stash::stash_create_in(&repo)?;
-        let tree_oid = resolve_snapshot_tree_oid(&repo, head_oid.as_deref())?;
-        let absent_oid = repo_absent_oid(&repo, head_oid.as_deref(), &live_refs)?;
+    #[allow(clippy::too_many_arguments)]
+    fn record_op_snapshot_with_limits_locked(
+        repo: &Path,
+        repo_path: &str,
+        command: &str,
+        session_id: Option<&str>,
+        task_id: Option<&str>,
+        now_ms: u64,
+        max_ops: usize,
+        expiry_secs: u64,
+        ask: &OpAsk<'_>,
+    ) -> Result<OpSnapshotSummary, CommandError> {
+        let deadline_passed = || ask.deadline.is_some_and(|deadline| deadline.has_passed());
+        if command.trim().is_empty() {
+            return Err("Operation command must not be empty".into());
+        }
 
-        let existing_tips = list_op_ref_tips(&repo)?;
+        let head_ref = read_head_symbolic_ref(repo)?;
+        let head_oid = read_head_oid(repo)?;
+        let live_refs = read_heads_and_tags(repo)?;
+        let stash_oid = crate::engine::stash::stash_create_in(repo)?;
+        let tree_oid = resolve_snapshot_tree_oid(repo, head_oid.as_deref())?;
+        let absent_oid = repo_absent_oid(repo, head_oid.as_deref(), &live_refs)?;
+
+        let existing_tips = list_op_ref_tips(repo)?;
         let mut next_seq = existing_tips
             .last()
             .map(|(seq, _, _)| seq.saturating_add(1))
             .unwrap_or(1);
         #[cfg(test)]
         if let Some(oid) = head_oid.as_deref() {
-            plant_racing_op_refs(&repo, oid);
+            plant_racing_op_refs(repo, oid);
         }
         let created_at = i64::try_from(now_ms / 1000).unwrap_or(i64::MAX);
         let redacted_command = crate::ledger::redact::text(command);
@@ -6319,7 +7668,7 @@ impl GitWriter {
                 pin_args.push("-F".into());
                 pin_args.push("-".into());
                 let pin_arg_refs: Vec<&str> = pin_args.iter().map(String::as_str).collect();
-                let pin_run = git_captured_with_stdin(&repo, &pin_arg_refs, PIN_COMMIT_MESSAGE)?;
+                let pin_run = git_captured_with_stdin(repo, &pin_arg_refs, PIN_COMMIT_MESSAGE)?;
                 if !pin_run.success {
                     return Err(format!(
                         "Failed to write op snapshot gc-pin commit object: {}",
@@ -6368,7 +7717,7 @@ impl GitWriter {
             args.push("-F".into());
             args.push("-".into());
             let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            let commit_run = git_captured_with_stdin(&repo, &arg_refs, &payload_bytes)?;
+            let commit_run = git_captured_with_stdin(repo, &arg_refs, &payload_bytes)?;
             if !commit_run.success {
                 return Err(format!(
                     "Failed to write op snapshot commit object: {}",
@@ -6392,7 +7741,7 @@ impl GitWriter {
             // overwrites a ref that appeared after the tips were listed (another
             // process, or a ref the listing could not see). On that collision the
             // next id is tried, bounded, with the payload rebuilt for the new seq.
-            let ref_run = git_captured(&repo, &["update-ref", &op_ref, &snapshot_oid, absent_oid])?;
+            let ref_run = git_captured(repo, &["update-ref", &op_ref, &snapshot_oid, absent_oid])?;
             if ref_run.success {
                 break (op_ref, snapshot_oid);
             }
@@ -6401,7 +7750,7 @@ impl GitWriter {
                 return Err(format!("Failed to record snapshot ref {op_ref}: {stderr}").into());
             }
             log::warn!("op snapshot ref {op_ref} already exists; retrying with the next id");
-            let listed_next = list_op_ref_tips(&repo)?
+            let listed_next = list_op_ref_tips(repo)?
                 .last()
                 .map(|(seq, _, _)| seq.saturating_add(1))
                 .unwrap_or(1);
@@ -6414,7 +7763,7 @@ impl GitWriter {
         // does next: a failed prune is reported on the snapshot's own ledger
         // row, never as a failed snapshot.
         let prune_error =
-            match prune_op_snapshots_locked(&repo, created_at, max_ops, expiry_secs, keep) {
+            match prune_op_snapshots_locked(repo, created_at, max_ops, expiry_secs, keep) {
                 Ok(_) => None,
                 Err(err) => {
                     log::warn!(
@@ -12895,6 +14244,202 @@ mod bound_to_checked_state {
             .trim()
             .is_empty());
         assert!(crate::engine::repo_op::detect(&canon2).unwrap().is_none());
+    }
+
+    #[test]
+    fn branching_stack_dag_restacks_atomically_across_sibling_linked_worktrees_with_one_op_snapshot(
+    ) {
+        let dir = repo_on("main");
+        let canon = dir.path().canonicalize().unwrap();
+        let path_str = canon.to_str().unwrap();
+        crate::test_support::trust_repo(&canon);
+        let c0 = commit_file(&canon, "base.txt");
+
+        GitWriter::create_branch(path_str, "parent", None).expect("parent");
+        git_in(&canon, &["checkout", "-q", "parent"]);
+        commit_file(&canon, "parent.txt");
+
+        GitWriter::create_branch(path_str, "child-a", None).expect("child-a");
+        git_in(&canon, &["checkout", "-q", "child-a"]);
+        commit_file(&canon, "child-a.txt");
+
+        git_in(&canon, &["checkout", "-q", "parent"]);
+        GitWriter::create_branch(path_str, "child-b", None).expect("child-b");
+        git_in(&canon, &["checkout", "-q", "child-b"]);
+        commit_file(&canon, "child-b.txt");
+
+        git_in(&canon, &["checkout", "-q", "main"]);
+        let new_main = commit_file(&canon, "main_advance.txt");
+
+        let wt_root = tempfile::tempdir().unwrap();
+        let wt_a = wt_root.path().join("wt-a");
+        let wt_b = wt_root.path().join("wt-b");
+        git_in(
+            &canon,
+            &["worktree", "add", wt_a.to_str().unwrap(), "child-a"],
+        );
+        git_in(
+            &canon,
+            &["worktree", "add", wt_b.to_str().unwrap(), "child-b"],
+        );
+        std::fs::write(wt_a.join("disjoint_a.txt"), "keep a\n").unwrap();
+
+        let plan = GitWriter::plan_stack_restack(&canon, "parent", "main", None, true)
+            .expect("plan branching stack");
+        let planned_branches: Vec<&str> = plan.steps.iter().map(|s| s.branch.as_str()).collect();
+        assert_eq!(planned_branches, vec!["parent", "child-a", "child-b"]);
+
+        let res = GitWriter::execute_stack_restack(&canon, &plan, RestackConflictPolicy::Abort)
+            .expect("execute branching stack");
+        assert_eq!(res.status, StackRestackStatus::Applied);
+        assert!(res
+            .op_snapshot_ref
+            .as_deref()
+            .is_some_and(|r| r.starts_with("refs/gitpulse/ops/")));
+
+        let op_refs = git_text(
+            &canon,
+            &["for-each-ref", "--format=%(refname)", "refs/gitpulse/ops/"],
+        )
+        .unwrap();
+        assert_eq!(op_refs.lines().filter(|l| !l.trim().is_empty()).count(), 1);
+
+        let new_parent = rev(&canon, "refs/heads/parent");
+        let new_a = rev(&canon, "refs/heads/child-a");
+        let new_b = rev(&canon, "refs/heads/child-b");
+        assert_eq!(rev(&canon, "refs/heads/parent^"), new_main);
+        assert_eq!(rev(&canon, "refs/heads/child-a^"), new_parent);
+        assert_eq!(rev(&canon, "refs/heads/child-b^"), new_parent);
+        assert_eq!(rev(&wt_a, "HEAD"), new_a);
+        assert_eq!(rev(&wt_b, "HEAD"), new_b);
+        assert!(wt_a.join("main_advance.txt").exists());
+        assert!(wt_b.join("main_advance.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(wt_a.join("disjoint_a.txt")).unwrap(),
+            "keep a\n"
+        );
+        assert_eq!(
+            git_text(&wt_a, &["status", "--porcelain"]).unwrap().trim(),
+            "?? disjoint_a.txt"
+        );
+        assert!(git_text(&wt_b, &["status", "--porcelain"])
+            .unwrap()
+            .trim()
+            .is_empty());
+
+        let meta = GitWriter::read_stack_metadata(&canon).unwrap();
+        assert_eq!(meta["parent"].base_oid.as_deref(), Some(new_main.as_str()));
+        assert_eq!(
+            meta["child-a"].base_oid.as_deref(),
+            Some(new_parent.as_str())
+        );
+        assert_eq!(
+            meta["child-b"].base_oid.as_deref(),
+            Some(new_parent.as_str())
+        );
+        assert_ne!(new_parent, c0);
+    }
+
+    #[test]
+    fn stack_dag_restack_conflict_stage_resume_and_abort() {
+        // Part 1: stage -> resolve -> resume finishes remaining DAG branches and cleans up.
+        let dir = repo_on("main");
+        let canon = dir.path().canonicalize().unwrap();
+        let path_str = canon.to_str().unwrap();
+        crate::test_support::trust_repo(&canon);
+        std::fs::write(canon.join("shared.txt"), "base\n").unwrap();
+        git_in(&canon, &["add", "shared.txt"]);
+        git_in(&canon, &["commit", "-q", "-m", "base shared"]);
+
+        GitWriter::create_branch(path_str, "b1", None).expect("b1");
+        git_in(&canon, &["checkout", "-q", "b1"]);
+        let b1_old = commit_file(&canon, "b1.txt");
+
+        GitWriter::create_branch(path_str, "b2", None).expect("b2");
+        git_in(&canon, &["checkout", "-q", "b2"]);
+        std::fs::write(canon.join("shared.txt"), "b2 change\n").unwrap();
+        git_in(&canon, &["add", "shared.txt"]);
+        git_in(&canon, &["commit", "-q", "-m", "b2 shared"]);
+        let b2_old = rev(&canon, "HEAD");
+
+        GitWriter::create_branch(path_str, "b3", None).expect("b3");
+        git_in(&canon, &["checkout", "-q", "b3"]);
+        commit_file(&canon, "b3.txt");
+
+        git_in(&canon, &["checkout", "-q", "main"]);
+        std::fs::write(canon.join("shared.txt"), "main change\n").unwrap();
+        git_in(&canon, &["add", "shared.txt"]);
+        git_in(&canon, &["commit", "-q", "-m", "main shared"]);
+        let new_main = rev(&canon, "HEAD");
+
+        let plan = GitWriter::plan_stack_restack(&canon, "b1", "main", None, true).expect("plan");
+        let staged = GitWriter::execute_stack_restack(&canon, &plan, RestackConflictPolicy::Stage)
+            .expect("stage conflict");
+        assert_eq!(staged.status, StackRestackStatus::StagedConflict);
+        assert_eq!(staged.conflicted_branch.as_deref(), Some("b2"));
+        assert_eq!(staged.conflicted_files, vec!["shared.txt"]);
+        assert_eq!(staged.remaining_branches, vec!["b3"]);
+        let wt_path = PathBuf::from(staged.worktree_path.as_deref().expect("worktree path"));
+        assert!(wt_path.is_dir());
+        assert!(GitWriter::read_staged_restack_state(&canon)
+            .unwrap()
+            .is_some());
+        // Original refs untouched while staged.
+        assert_eq!(rev(&canon, "refs/heads/b1"), b1_old);
+        assert_eq!(rev(&canon, "refs/heads/b2"), b2_old);
+
+        std::fs::write(wt_path.join("shared.txt"), "resolved\n").unwrap();
+        git_in(&wt_path, &["add", "shared.txt"]);
+
+        let resumed = GitWriter::resume_stack_restack(&canon).expect("resume");
+        assert_eq!(resumed.status, StackRestackStatus::Applied);
+        assert!(!wt_path.exists());
+        assert!(GitWriter::read_staged_restack_state(&canon)
+            .unwrap()
+            .is_none());
+        let b1_new = rev(&canon, "refs/heads/b1");
+        let b2_new = rev(&canon, "refs/heads/b2");
+        assert_eq!(rev(&canon, "refs/heads/b1^"), new_main);
+        assert_eq!(rev(&canon, "refs/heads/b2^"), b1_new);
+        assert_eq!(rev(&canon, "refs/heads/b3^"), b2_new);
+
+        // Part 2: stage -> abort cleans up worktree & state file and leaves refs untouched.
+        let dir2 = repo_on("main");
+        let canon2 = dir2.path().canonicalize().unwrap();
+        let path_str2 = canon2.to_str().unwrap();
+        crate::test_support::trust_repo(&canon2);
+        std::fs::write(canon2.join("shared.txt"), "base\n").unwrap();
+        git_in(&canon2, &["add", "shared.txt"]);
+        git_in(&canon2, &["commit", "-q", "-m", "base shared"]);
+
+        GitWriter::create_branch(path_str2, "b1", None).expect("b1");
+        git_in(&canon2, &["checkout", "-q", "b1"]);
+        std::fs::write(canon2.join("shared.txt"), "b1 change\n").unwrap();
+        git_in(&canon2, &["add", "shared.txt"]);
+        git_in(&canon2, &["commit", "-q", "-m", "b1 shared"]);
+        let b1_orig = rev(&canon2, "HEAD");
+
+        git_in(&canon2, &["checkout", "-q", "main"]);
+        std::fs::write(canon2.join("shared.txt"), "main change\n").unwrap();
+        git_in(&canon2, &["add", "shared.txt"]);
+        git_in(&canon2, &["commit", "-q", "-m", "main shared"]);
+
+        let plan2 =
+            GitWriter::plan_stack_restack(&canon2, "b1", "main", None, true).expect("plan2");
+        let staged2 =
+            GitWriter::execute_stack_restack(&canon2, &plan2, RestackConflictPolicy::Stage)
+                .expect("stage2");
+        assert_eq!(staged2.status, StackRestackStatus::StagedConflict);
+        let wt2 = PathBuf::from(staged2.worktree_path.as_deref().expect("wt2"));
+        assert!(wt2.is_dir());
+
+        let aborted = GitWriter::abort_stack_restack(&canon2).expect("abort");
+        assert_eq!(aborted.status, StackRestackStatus::Aborted);
+        assert!(!wt2.exists());
+        assert!(GitWriter::read_staged_restack_state(&canon2)
+            .unwrap()
+            .is_none());
+        assert_eq!(rev(&canon2, "refs/heads/b1"), b1_orig);
     }
 }
 

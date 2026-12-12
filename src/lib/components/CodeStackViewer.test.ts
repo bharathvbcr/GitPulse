@@ -179,32 +179,32 @@ describe("CodeStackViewer cascade contracts", () => {
     expect(fn.indexOf("askConfirm(")).toBeLessThan(fn.indexOf("runStep("));
   });
 
-  it("reports what moved when a cascade stops part-way", () => {
-    // Two of four branches rebased and then a failure leaves a repository the
-    // reader has to know about; the error alone describes it as if nothing
-    // had happened.
-    expect(source).toContain("Rebased: ${done.join(\", \")}");
-    expect(source).toContain("Still on their old base:");
+  it("executes multi-branch cascades atomically via cmd_restack_stack with abort on conflict", () => {
+    // Multi-branch stack updates go through one transactional backend command
+    // so a mid-stack conflict rolls back cleanly without leaving a partial cascade.
+    expect(source).toContain('await invoke("cmd_restack_stack"');
+    expect(source).toContain("cascade: true");
+    expect(source).toContain('onConflict: "abort"');
     expect(source).toContain("No branch was rebased.");
   });
 
-  it("does not erase the partial-cascade report with the reload it triggers", () => {
-    // Caught in the real UI: the failure path sets the banner and then calls
-    // loadStack, which cleared it — so a half-rebased repository showed a
-    // screen saying nothing had happened. Clearing belongs to the next
-    // attempt, which does it before its first await; a watcher tick is not
-    // an attempt.
+  it("does not erase the restack error banner with the reload it triggers", () => {
     const load = source.slice(source.indexOf("async function loadStack"), source.indexOf("async function restack"));
     expect(load).not.toContain("restackError = null");
-    const attempt = source.slice(source.indexOf("async function restack"), source.indexOf("async function runStep"));
+    const attempt = source.slice(source.indexOf("async function restack"), source.indexOf("async function runStackCascade"));
     expect(attempt.indexOf("restackError = null;")).toBeLessThan(attempt.indexOf("await runStep("));
+    expect(attempt.indexOf("restackError = null;")).toBeLessThan(attempt.indexOf("await runStackCascade("));
   });
 
-  it("reloads the tree once any branch has moved", () => {
-    // A stale tree is what a second click would plan its fork points from.
-    const fn = source.slice(source.indexOf("async function restack"), source.indexOf("async function runStep"));
-    const caught = fn.indexOf("} catch");
-    expect(fn.indexOf("if (done.length > 0)", caught)).toBeGreaterThan(caught);
+  it("journals the settled multi-branch cascade before returning stale UI work", () => {
+    const body = source.slice(source.indexOf("async function runStackCascade"), source.indexOf("async function runStep"));
+    expect(body).not.toContain("guard.isLive()");
+    const settled = body.indexOf('await invoke("cmd_restack_stack"');
+    const successJournal = body.indexOf("harnessStore.recordAction", settled);
+    expect(successJournal).toBeGreaterThan(settled);
+    const caught = body.indexOf("} catch", successJournal);
+    const failureJournal = body.indexOf("harnessStore.recordAction", caught);
+    expect(failureJournal).toBeGreaterThan(caught);
   });
 
   it("draws the hierarchy as a tree rather than a flat list of parent names", () => {

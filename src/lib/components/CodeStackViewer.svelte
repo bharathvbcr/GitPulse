@@ -10,6 +10,7 @@
 <script lang="ts">
   import type {
     StackHierarchyPayload,
+    StackRestackResult,
     StackedBranchNode,
   } from "../stack/types";
   import {
@@ -312,41 +313,68 @@
     // The red banner from the previous attempt must not imply this attempt
     // already failed; clear before the await, not only on success.
     restackError = null;
-    const done: string[] = [];
     try {
-      for (const [index, step] of steps.entries()) {
-        restackProgress = `${index + 1} of ${steps.length}: ${step.branch} onto ${step.onto}`;
+      if (steps.length === 1) {
+        const step = steps[0];
+        restackProgress = `1 of 1: ${step.branch} onto ${step.onto}`;
         await runStep(repoPath, step);
-        done.push(step.branch);
-        if (!guard.isLive() || $repoStore.currentPath !== repoPath) return;
+      } else {
+        restackProgress = `Restacking ${steps.length} branches atomically…`;
+        await runStackCascade(repoPath, steps);
       }
+      if (!guard.isLive() || $repoStore.currentPath !== repoPath) return;
       await repoStore.refresh();
       if (!guard.isLive() || $repoStore.currentPath !== repoPath) return;
       await loadStack(repoPath);
     } catch (err) {
       if (!guard.isLive() || $repoStore.currentPath !== repoPath) return;
       const reported = reportPanelError("stack", err);
-      // What moved and what did not. A cascade that rewrote two of four
-      // branches and then stopped leaves a repository in a state the reader
-      // has to know about — reporting only the error would describe it as if
-      // nothing had happened.
-      const remaining = steps.slice(done.length + 1).map((s) => s.branch);
-      restackError = [
-        reported,
-        done.length > 0 ? `Rebased: ${done.join(", ")}.` : "No branch was rebased.",
-        remaining.length > 0 ? `Still on their old base: ${remaining.join(", ")}.` : "",
-      ]
-        .filter(Boolean)
-        .join(" ");
-      // The tree on screen no longer matches the repository once any branch
-      // has moved, and a stale tree is what a second click would plan from.
-      if (done.length > 0) {
-        await repoStore.refresh();
-        if (guard.isLive() && $repoStore.currentPath === repoPath) await loadStack(repoPath);
-      }
+      restackError = `${reported} No branch was rebased.`;
     } finally {
       restackingKey = null;
       restackProgress = null;
+    }
+  }
+
+  /** Atomic multi-branch DAG restack via `cmd_restack_stack`, journalled on both outcomes. */
+  async function runStackCascade(
+    repoPath: string,
+    steps: readonly RestackStep[],
+  ): Promise<StackRestackResult> {
+    const root = steps[0];
+    const actionLabel = `Restack stack from ${root.branch} onto ${root.onto} (${steps.length} branches)`;
+    let completed = false;
+    try {
+      const result: Guarded<StackRestackResult> = await invoke("cmd_restack_stack", {
+        repoPath,
+        branch: root.branch,
+        onto: root.onto,
+        forkPoint: root.forkPoint,
+        cascade: true,
+        onConflict: "abort",
+        action: "restack",
+      });
+      completed = true;
+      harnessStore.recordVerdict(result.policy, repoPath);
+      harnessStore.recordAction({
+        repoPath,
+        kind: "restack",
+        label: actionLabel,
+        ok: true,
+        verdict: result.policy,
+      });
+      return result.output;
+    } catch (err) {
+      if (!completed) {
+        harnessStore.recordAction({
+          repoPath,
+          kind: "restack",
+          label: actionLabel,
+          ok: false,
+          verdict: null,
+        });
+      }
+      throw err;
     }
   }
 

@@ -2894,11 +2894,25 @@
   "waylode_stack_restack": {
     "additionalProperties": false,
     "properties": {
+      "action": {
+        "description": "Optional staged-conflict lifecycle action: 'restack' (default), 'resume', or 'abort'",
+        "enum": [
+          "restack",
+          "resume",
+          "abort"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
       "branch": {
-        "description": "Local branch name to restack onto its parent (at most 256 bytes, UTF-8)",
+        "description": "Local branch name to restack onto its parent (required when action is 'restack' or omitted) (at most 256 bytes, UTF-8)",
         "maxLength": 256,
         "minLength": 1,
         "type": "string"
+      },
+      "cascade": {
+        "description": "Restack the entire descendant stack DAG (including sibling child branches) atomically under one undo snapshot (default false)",
+        "type": "boolean"
       },
       "fork_point": {
         "description": "Optional explicit upstream fork-point commit OID (at most 256 bytes, UTF-8)",
@@ -2906,8 +2920,17 @@
         "minLength": 1,
         "type": "string"
       },
+      "on_conflict": {
+        "description": "Conflict handling mode: 'abort' rolls back atomically (default), 'stage' parks the conflicting branch in an isolated scratch worktree for resume/abort",
+        "enum": [
+          "abort",
+          "stage"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
       "onto": {
-        "description": "Target base branch or commit OID to restack onto (at most 256 bytes, UTF-8)",
+        "description": "Target base branch or commit OID to restack onto (required when action is 'restack' or omitted) (at most 256 bytes, UTF-8)",
         "maxLength": 256,
         "minLength": 1,
         "type": "string"
@@ -2920,9 +2943,7 @@
       }
     },
     "required": [
-      "repo_path",
-      "branch",
-      "onto"
+      "repo_path"
     ],
     "type": "object"
   },
