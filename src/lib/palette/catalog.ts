@@ -345,6 +345,10 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
         // The palette captured `state` when it was built; refuse rather than
         // start a shell in whichever repository is in front NOW.
         checkOrigin();
+        if (launcher.kind === "browser") {
+          const browserOff = featureReasonForItem("terminal-new-browser", disabledFeatures());
+          if (browserOff) throw Error(browserOff);
+        }
         const path = get(repoStore).currentPath;
         if (!path) throw Error("Open a repository first.");
         // Request first, then show the dock: the request is a bounded handoff

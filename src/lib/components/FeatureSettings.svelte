@@ -123,4 +123,9 @@
   <p class="text-textMuted text-micro">
     {PINNED_SURFACES.join(", ")} can never be turned off.
   </p>
+{:else if group === "surfaces"}
+  <p class="text-textMuted text-micro leading-relaxed pt-1">
+    Unified control: turning off Embedded browser also pauses agent MCP browser tools while keeping
+    tools.json mcp.browser overrides intact.
+  </p>
 {/if}

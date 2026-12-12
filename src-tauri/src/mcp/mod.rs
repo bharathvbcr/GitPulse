@@ -3027,9 +3027,26 @@ fn build_tools() -> Vec<Value> {
                             "unreadable": { "type": "boolean" }
                         },
                         "required": ["disabled", "unreadable"]
+                    },
+                    "browser": {
+                        "type": "object",
+                        "properties": {
+                            "enabled": { "type": "boolean" },
+                            "surface_enabled": { "type": "boolean" },
+                            "mcp_enabled": { "type": "boolean" },
+                            "disabled_by": {
+                                "type": "string",
+                                "enum": [
+                                    "surface:browser",
+                                    "mcp.browser",
+                                    "surface:browser+mcp.browser"
+                                ]
+                            }
+                        },
+                        "required": ["enabled", "surface_enabled", "mcp_enabled"]
                     }
                 },
-                "required": ["repo_path", "ledger", "codeintel", "worktrees", "features"]
+                "required": ["repo_path", "ledger", "codeintel", "worktrees", "features", "browser"]
             }),
         ),
         tool(
@@ -12066,6 +12083,44 @@ mod tests {
         assert_eq!(
             crate::tool_config::mcp_tool_refusal("waylode_awake_status"),
             None
+        );
+    }
+
+    #[test]
+    fn browser_tools_respect_both_surface_browser_and_mcp_browser_gates() {
+        let serial = crate::test_support::env::env_serial();
+        let config_dir = tempfile::TempDir::new().unwrap();
+        let tools_json = config_dir.path().join("tools.json");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &tools_json)
+            .invalidating(crate::tool_config::invalidate_cache);
+
+        let args = json!({
+            "repo_path": "/nonexistent/repo",
+            "url": "http://127.0.0.1:5173/"
+        });
+
+        // surface:browser disabled -> refused upfront before trust/repo checks, pointing to Settings -> Features.
+        std::fs::write(
+            &tools_json,
+            r#"{"version":1,"features":{"disabled":["surface:browser"]}}"#,
+        )
+        .expect("write tools.json");
+        crate::tool_config::invalidate_cache();
+        let err = handle_tool_call("waylode_browser_open", &args).unwrap_err();
+        assert!(
+            err.contains("Settings -> Features") && err.contains("surface:browser"),
+            "{err}"
+        );
+
+        // surface:browser enabled, mcp.browser: false -> refused upfront by tools.json mcp.browser override.
+        std::fs::write(&tools_json, r#"{"version":1,"mcp":{"browser":false}}"#)
+            .expect("write tools.json");
+        crate::tool_config::invalidate_cache();
+        let err = handle_tool_call("waylode_browser_open", &args).unwrap_err();
+        assert!(
+            err.contains("\"browser\": false") && err.contains("tools.json"),
+            "{err}"
         );
     }
 

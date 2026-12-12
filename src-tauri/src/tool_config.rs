@@ -1481,10 +1481,18 @@ where
 /// Mirrored by the frontend's background catalog (a parity test pins both).
 pub const KNOWN_BACKGROUND_FEATURES: &[&str] = &["bg:ci-watch", "bg:devmap-live-refresh"];
 
+/// Feature id for the embedded browser surface (desktop dock panes + MCP `waylode_browser_*` tools).
+pub const SURFACE_BROWSER_FEATURE: &str = "surface:browser";
+
 /// Whole surfaces the person can turn off (`surface:<name>`): the planes
 /// beside the repository views. Mirrored by the frontend's catalog (a parity
 /// test pins both).
-pub const KNOWN_SURFACE_FEATURES: &[&str] = &["surface:fleet", "surface:tasks", "surface:agents"];
+pub const KNOWN_SURFACE_FEATURES: &[&str] = &[
+    "surface:fleet",
+    "surface:tasks",
+    "surface:agents",
+    "surface:browser",
+];
 
 /// Interface elements the person can hide (`hide:<name>`). These only change
 /// what is drawn: no protection, policy or background work is switched off by
@@ -3293,10 +3301,58 @@ impl McpFamily {
         }
     }
 
+    /// Whether `self` is allowed under the full config. For [`Self::Browser`],
+    /// both `mcp.browser` and the desktop `surface:browser` feature must be on.
+    fn allowed_in(self, cfg: &ToolConfig) -> bool {
+        match self {
+            Self::Browser => cfg.mcp.browser && feature_enabled_in(cfg, SURFACE_BROWSER_FEATURE),
+            _ => self.allowed(&cfg.mcp),
+        }
+    }
+
     /// Whether the family is on when the `mcp` block does not name it.
     fn on_by_default(self) -> bool {
         self.allowed(&McpFamilySettings::default())
     }
+}
+
+/// Effective embedded-browser capability status reported by `waylode_status`.
+///
+/// Agents can see whether `waylode_browser_*` tools are enabled, and when off,
+/// whether they were disabled by the unified `Settings -> Features` surface
+/// toggle (`surface:browser`), by `mcp.browser: false` in `tools.json`, or both.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct BrowserCapabilityStatus {
+    pub enabled: bool,
+    pub surface_enabled: bool,
+    pub mcp_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disabled_by: Option<&'static str>,
+}
+
+/// Evaluates [`BrowserCapabilityStatus`] against a loaded [`ToolConfig`].
+pub fn browser_mcp_status_for(cfg: &ToolConfig) -> BrowserCapabilityStatus {
+    let surface_enabled = feature_enabled_in(cfg, SURFACE_BROWSER_FEATURE);
+    let mcp_enabled = cfg.mcp.browser;
+    let enabled = surface_enabled && mcp_enabled;
+    let disabled_by = match (surface_enabled, mcp_enabled) {
+        (true, true) => None,
+        (false, true) => Some(SURFACE_BROWSER_FEATURE),
+        (true, false) => Some("mcp.browser"),
+        (false, false) => Some("surface:browser+mcp.browser"),
+    };
+    BrowserCapabilityStatus {
+        enabled,
+        surface_enabled,
+        mcp_enabled,
+        disabled_by,
+    }
+}
+
+/// Current [`BrowserCapabilityStatus`] from `tools.json` (fail-open on an
+/// unreadable `features` block while keeping `mcp.browser` deterministic).
+pub fn browser_mcp_status() -> BrowserCapabilityStatus {
+    browser_mcp_status_for(&load_or_default())
 }
 
 /// How a tool or resource facet answers to the `mcp` block.
@@ -3481,6 +3537,14 @@ fn mcp_gate_refusal(gate: McpGate, mcp: &McpFamilySettings) -> Option<McpFamily>
     }
 }
 
+/// The family that refuses `gate` under `cfg` (combining `mcp` and desktop `features`), if any.
+fn mcp_gate_refusal_for_config(gate: McpGate, cfg: &ToolConfig) -> Option<McpFamily> {
+    match gate {
+        McpGate::Families(families) => families.iter().copied().find(|f| !f.allowed_in(cfg)),
+        McpGate::Ungated(_) => None,
+    }
+}
+
 fn refusal_message(what: &str, name: &str, family: McpFamily) -> String {
     let key = family.key();
     if family.on_by_default() {
@@ -3494,14 +3558,30 @@ fn refusal_message(what: &str, name: &str, family: McpFamily) -> String {
     }
 }
 
+fn refusal_message_for_config(
+    what: &str,
+    name: &str,
+    family: McpFamily,
+    cfg: &ToolConfig,
+) -> String {
+    if family == McpFamily::Browser && !feature_enabled_in(cfg, SURFACE_BROWSER_FEATURE) {
+        return format!(
+            "MCP {what} '{name}' is turned off: Embedded browser ('{SURFACE_BROWSER_FEATURE}') is disabled in Settings -> Features. Enable Embedded browser in Settings -> Features to allow it."
+        );
+    }
+    refusal_message(what, name, family)
+}
+
 /// Why an MCP tool call is refused because a family it needs is turned off in
-/// the `mcp` block of `tools.json`, or `None` when the call may proceed. A
-/// config that cannot be read counts as the defaults: the families that start
-/// on stay on, and one that starts off (`awake`) stays refused.
+/// `tools.json` (or `surface:browser` is off in Settings -> Features), or `None`
+/// when the call may proceed. A config that cannot be read counts as the
+/// defaults: the families that start on stay on, and one that starts off
+/// (`awake`) stays refused.
 pub fn mcp_tool_refusal(tool_name: &str) -> Option<String> {
     let gate = mcp_tool_gate(tool_name)?;
-    let family = mcp_gate_refusal(gate, &load_or_default().mcp)?;
-    Some(refusal_message("tool", tool_name, family))
+    let cfg = load_or_default();
+    let family = mcp_gate_refusal_for_config(gate, &cfg)?;
+    Some(refusal_message_for_config("tool", tool_name, family, &cfg))
 }
 
 /// Whether completion may list the repository's worktree paths: that listing is
@@ -4060,13 +4140,15 @@ pub fn features_view() -> FeaturesView {
     }
 }
 
+fn feature_enabled_in(cfg: &ToolConfig, id: &str) -> bool {
+    cfg.features.unreadable || !cfg.features.disabled.iter().any(|off| off == id)
+}
+
 /// Whether the feature `id` is enabled. Fails open: an unreadable block or
 /// file enables everything, because turning a feature off is an opt-in that an
 /// unreadable setting must not impose.
 pub fn feature_enabled(id: &str) -> bool {
-    load().map_or(true, |cfg| {
-        cfg.features.unreadable || !cfg.features.disabled.iter().any(|off| off == id)
-    })
+    load().map_or(true, |cfg| feature_enabled_in(&cfg, id))
 }
 
 /// Replaces the disabled list. Refused while the block is unreadable and when
@@ -5099,6 +5181,97 @@ mod tests {
         );
         let message = refusal_message("tool", "devmap_search", McpFamily::Devmap);
         assert!(message.contains("\"devmap\": false"), "{message}");
+    }
+
+    #[test]
+    fn surface_browser_unifies_desktop_and_mcp_browser_gating_while_preserving_mcp_override() {
+        with_temp_config(|path| {
+            // Default: both desktop surface and MCP browser tools are enabled.
+            assert!(feature_enabled(SURFACE_BROWSER_FEATURE));
+            assert_eq!(mcp_tool_refusal("waylode_browser_open"), None);
+            assert_eq!(
+                browser_mcp_status(),
+                BrowserCapabilityStatus {
+                    enabled: true,
+                    surface_enabled: true,
+                    mcp_enabled: true,
+                    disabled_by: None,
+                }
+            );
+
+            // Disabling surface:browser writes features.disabled without mutating mcp.browser.
+            set_features(vec![SURFACE_BROWSER_FEATURE.into()]).unwrap();
+            assert!(!feature_enabled(SURFACE_BROWSER_FEATURE));
+            assert!(load().unwrap().mcp.browser);
+            let refusal = mcp_tool_refusal("waylode_browser_open").expect("refused");
+            assert!(
+                refusal.contains("Settings -> Features") && refusal.contains("surface:browser"),
+                "{refusal}"
+            );
+            assert_eq!(
+                browser_mcp_status(),
+                BrowserCapabilityStatus {
+                    enabled: false,
+                    surface_enabled: false,
+                    mcp_enabled: true,
+                    disabled_by: Some("surface:browser"),
+                }
+            );
+
+            // Power-user override: surface:browser enabled + mcp.browser: false keeps desktop on
+            // while refusing waylode_browser_* MCP tools.
+            write_raw(path, r#"{"version":1,"mcp":{"browser":false}}"#);
+            assert!(feature_enabled(SURFACE_BROWSER_FEATURE));
+            let refusal = mcp_tool_refusal("waylode_browser_open").expect("refused");
+            assert!(
+                refusal.contains("\"browser\": false") && refusal.contains("tools.json"),
+                "{refusal}"
+            );
+            assert_eq!(
+                browser_mcp_status(),
+                BrowserCapabilityStatus {
+                    enabled: false,
+                    surface_enabled: true,
+                    mcp_enabled: false,
+                    disabled_by: Some("mcp.browser"),
+                }
+            );
+
+            // Both off: refusal points to Settings -> Features and status names both causes.
+            write_raw(
+                path,
+                r#"{"version":1,"features":{"disabled":["surface:browser"]},"mcp":{"browser":false}}"#,
+            );
+            let refusal = mcp_tool_refusal("waylode_browser_open").expect("refused");
+            assert!(refusal.contains("Settings -> Features"), "{refusal}");
+            assert_eq!(
+                browser_mcp_status(),
+                BrowserCapabilityStatus {
+                    enabled: false,
+                    surface_enabled: false,
+                    mcp_enabled: false,
+                    disabled_by: Some("surface:browser+mcp.browser"),
+                }
+            );
+
+            // Unreadable features block fails open for surface:browser while mcp.browser stays deterministic.
+            write_raw(
+                path,
+                r#"{"version":1,"features":{"disabled":3},"mcp":{"browser":false}}"#,
+            );
+            assert!(feature_enabled(SURFACE_BROWSER_FEATURE));
+            let refusal = mcp_tool_refusal("waylode_browser_open").expect("refused");
+            assert!(refusal.contains("\"browser\": false"), "{refusal}");
+            assert_eq!(
+                browser_mcp_status(),
+                BrowserCapabilityStatus {
+                    enabled: false,
+                    surface_enabled: true,
+                    mcp_enabled: false,
+                    disabled_by: Some("mcp.browser"),
+                }
+            );
+        });
     }
 
     #[test]

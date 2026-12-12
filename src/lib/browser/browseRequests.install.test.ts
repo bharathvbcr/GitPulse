@@ -13,6 +13,7 @@ const h = vi.hoisted(() => ({
   calls: [] as string[],
   errors: [] as string[],
   busy: false,
+  disabled: [] as string[],
 }));
 
 vi.mock("@tauri-apps/api/event", () => ({
@@ -45,6 +46,11 @@ vi.mock("../terminal/launchRequests", () => ({
   },
 }));
 
+vi.mock("../features/featureStore", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../features/featureStore")>()),
+  disabledFeatures: () => h.disabled,
+}));
+
 const { installBrowseRequests } = await import("./browseRequests");
 
 function emit(payload: unknown): void {
@@ -58,6 +64,7 @@ beforeEach(() => {
   h.calls.length = 0;
   h.errors.length = 0;
   h.busy = false;
+  h.disabled = [];
   h.openRepo = async () => true;
 });
 
@@ -117,5 +124,14 @@ describe("installing agents' browser requests at boot", () => {
     expect(h.calls.some((call) => call.startsWith("browser"))).toBe(false);
     h.busy = false;
     await vi.waitFor(() => expect(h.calls.at(-1)).toBe("browser /r http://localhost:2/"));
+  });
+
+  it("refuses and does not open the repo or dock when surface:browser is disabled", async () => {
+    h.disabled = ["surface:browser"];
+    await installBrowseRequests();
+    emit({ repo: "/r", url: "http://localhost:5173/" });
+    await vi.waitFor(() => expect(h.errors).toHaveLength(1));
+    expect(h.errors[0]).toContain("Settings → Features");
+    expect(h.calls).toEqual([]);
   });
 });

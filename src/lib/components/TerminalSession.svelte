@@ -313,6 +313,8 @@
   import { listen } from "@tauri-apps/api/event";
   import { isTauri } from "../platform";
   import { hostPlatform } from "../stores/platformStore";
+  import { disabledFeatures, featureStore } from "../features/featureStore";
+  import { surfaceDisabled } from "../features/clamp";
   import { invoke } from "../ipc/invoke";
   import { Terminal as XTerm } from "@xterm/xterm";
   import { SearchAddon } from "@xterm/addon-search";
@@ -1328,7 +1330,11 @@
 
   /** Whether a clicked link goes to a browser session rather than the system browser. */
   function opensInBrowserSession(url: string): boolean {
-    return get(hostPlatform).browser_sessions && isLoopbackUrl(url);
+    return (
+      get(hostPlatform).browser_sessions &&
+      !surfaceDisabled("browser", disabledFeatures()) &&
+      isLoopbackUrl(url)
+    );
   }
 
   /** Hover text for a link, so the target is readable before it is clicked. */
@@ -3485,7 +3491,8 @@
       !devServerUrl &&
       Boolean(startedIn) &&
       Boolean(nativeSessionId) &&
-      $hostPlatform.browser_sessions;
+      $hostPlatform.browser_sessions &&
+      !surfaceDisabled("browser", $featureStore.disabled);
     if (!canProbe) return;
     const sessionId = nativeSessionId;
     return untrack(() => {
@@ -3523,7 +3530,14 @@
    */
   function askDevServerRadar(options: { commandEnded?: boolean } = {}) {
     const sessionId = nativeSessionId;
-    if (!sessionId || devServerAskInFlight || disposed || exited || !$hostPlatform.browser_sessions) return;
+    if (
+      !sessionId ||
+      devServerAskInFlight ||
+      disposed ||
+      exited ||
+      !$hostPlatform.browser_sessions ||
+      surfaceDisabled("browser", disabledFeatures())
+    ) return;
     devServerAskInFlight = true;
     void invoke<number[]>("cmd_terminal_listening_ports", { sessionId })
       .then((ports) => {
@@ -3538,7 +3552,14 @@
 
   /** While the chip is up, undismissed and on screen, its server is checked on a slow cadence of its own. */
   $effect(() => {
-    if (!devServerUrl || devServerUrl === dismissedDevServerUrl || !onscreen || !nativeSessionId || !$hostPlatform.browser_sessions) return;
+    if (
+      !devServerUrl ||
+      devServerUrl === dismissedDevServerUrl ||
+      !onscreen ||
+      !nativeSessionId ||
+      !$hostPlatform.browser_sessions ||
+      surfaceDisabled("browser", $featureStore.disabled)
+    ) return;
     return untrack(() => createAdaptiveTimer(() => askDevServerRadar(), DEV_SERVER_RECHECK_MS));
   });
 
@@ -4121,7 +4142,7 @@
         {#if lastExitCode !== null && lastExitCode !== 0}
           <span class="text-micro font-mono text-danger shrink-0" title="Last command exit status">exit {lastExitCode}</span>
         {/if}
-        {#if devServerUrl && devServerUrl !== dismissedDevServerUrl && $hostPlatform.browser_sessions}
+        {#if devServerUrl && devServerUrl !== dismissedDevServerUrl && $hostPlatform.browser_sessions && !surfaceDisabled("browser", $featureStore.disabled)}
           {@const previewPort = (() => { try { return new URL(devServerUrl).port; } catch { return ""; } })()}
           <span class="inline-flex items-center gap-0.5 shrink-0">
             <button

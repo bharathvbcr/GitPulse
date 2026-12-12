@@ -607,13 +607,36 @@ pub async fn cmd_features() -> Result<crate::tool_config::FeaturesView, IpcError
 /// unreadable, and for an id that fails the shape or bounds.
 #[tauri::command(async)]
 pub async fn cmd_features_save(
+    app: tauri::AppHandle,
     disabled: Vec<String>,
 ) -> Result<crate::tool_config::FeaturesView, IpcError> {
-    off_thread(move || {
+    let view = off_thread(move || {
         crate::tool_config::set_features(disabled).map_err(CommandError::from)?;
         Ok(crate::tool_config::features_view())
     })
-    .await
+    .await?;
+    #[cfg(target_os = "macos")]
+    if !crate::tool_config::feature_enabled(crate::tool_config::SURFACE_BROWSER_FEATURE) {
+        if let Err(error) = app.run_on_main_thread(|| match crate::browser::close_all() {
+            Ok(0) => {}
+            Ok(closed) => log::info!(
+                target: "browser",
+                "surface:browser disabled; {closed} browser session(s) closed"
+            ),
+            Err(error) => log::warn!(
+                target: "browser",
+                "surface:browser disabled; browser sessions were not closed: {error}"
+            ),
+        }) {
+            log::warn!(
+                target: "browser",
+                "surface:browser disabled; closing browser sessions was not scheduled: {error}"
+            );
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = &app;
+    Ok(view)
 }
 
 /// Reports which terminal sessions the user can actually see.

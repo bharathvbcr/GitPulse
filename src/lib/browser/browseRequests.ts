@@ -48,6 +48,8 @@ export interface BrowseDeps {
   launch(repo: string, url: string): Promise<void>;
   /** Says what did not happen. */
   fail(message: string): void;
+  /** Whether the embedded browser surface (`surface:browser`) is enabled. */
+  enabled?(): boolean;
   sleep?(ms: number): Promise<void>;
 }
 
@@ -57,6 +59,9 @@ export function createBrowseQueue(deps: BrowseDeps) {
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
 
   async function handle(request: BrowseRequest): Promise<void> {
+    if (deps.enabled && !deps.enabled()) {
+      throw new Error("Embedded browser is turned off in Settings → Features.");
+    }
     const repo = await deps.open(request.repo);
     if (!repo) throw new Error(`Couldn't open ${request.repo}.`);
     deps.showDock();
@@ -103,12 +108,16 @@ export function createBrowseQueue(deps: BrowseDeps) {
 
 /** Listens for agents' browser session requests for the life of the window. */
 export async function installBrowseRequests(): Promise<UnlistenFn> {
-  const [{ repoStore }, { toastStore }, { terminalLaunchRequests }] = await Promise.all([
-    import("../stores/repoStore"),
-    import("../stores/toastStore"),
-    import("../terminal/launchRequests"),
-  ]);
+  const [{ repoStore }, { toastStore }, { terminalLaunchRequests }, { disabledFeatures }, { surfaceDisabled }] =
+    await Promise.all([
+      import("../stores/repoStore"),
+      import("../stores/toastStore"),
+      import("../terminal/launchRequests"),
+      import("../features/featureStore"),
+      import("../features/clamp"),
+    ]);
   const queue = createBrowseQueue({
+    enabled: () => !surfaceDisabled("browser", disabledFeatures()),
     async open(repo) {
       let canonical: string | null = null;
       const opened = await repoStore.openRepo(repo, { activate: true, onReady: (path) => (canonical = path) });

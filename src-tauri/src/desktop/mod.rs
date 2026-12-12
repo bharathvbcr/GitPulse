@@ -548,6 +548,14 @@ pub fn answer_forwarded(app: &AppHandle, request: instance::Request) {
         // and its dock's browser tab (`browseRequests.ts`); the request was
         // validated (absolute repository, loopback URL) before it got here.
         instance::Request::Browse { repo, url } => {
+            if !crate::tool_config::feature_enabled(crate::tool_config::SURFACE_BROWSER_FEATURE) {
+                log::info!(
+                    target: "browser",
+                    "ignoring forwarded browser request because {} is disabled",
+                    crate::tool_config::SURFACE_BROWSER_FEATURE
+                );
+                return;
+            }
             if should_queue_for_main(&handle) {
                 handle
                     .state::<DesktopState>()

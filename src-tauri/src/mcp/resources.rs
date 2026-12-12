@@ -698,6 +698,7 @@ pub fn status_document(repo: &str) -> Result<Value, String> {
         "codeintel": codeintel_status,
         "worktrees": worktrees,
         "features": features_facet(),
+        "browser": crate::tool_config::browser_mcp_status(),
     }))
 }
 
@@ -1234,6 +1235,43 @@ mod tests {
         assert_eq!(
             status["features"],
             json!({"disabled": [], "unreadable": true}),
+            "{status}"
+        );
+        assert_eq!(
+            status["browser"],
+            json!({"enabled": true, "surface_enabled": true, "mcp_enabled": true}),
+            "{status}"
+        );
+
+        std::fs::write(
+            &config,
+            r#"{"version":1,"features":{"disabled":["surface:browser"]}}"#,
+        )
+        .unwrap();
+        crate::tool_config::invalidate_cache();
+        let status = status_document(&repo).expect("status");
+        assert_eq!(
+            status["browser"],
+            json!({
+                "enabled": false,
+                "surface_enabled": false,
+                "mcp_enabled": true,
+                "disabled_by": "surface:browser"
+            }),
+            "{status}"
+        );
+
+        std::fs::write(&config, r#"{"version":1,"mcp":{"browser":false}}"#).unwrap();
+        crate::tool_config::invalidate_cache();
+        let status = status_document(&repo).expect("status");
+        assert_eq!(
+            status["browser"],
+            json!({
+                "enabled": false,
+                "surface_enabled": true,
+                "mcp_enabled": false,
+                "disabled_by": "mcp.browser"
+            }),
             "{status}"
         );
     }

@@ -7,6 +7,7 @@ import {
   viewFeatureId,
   type GlobalSurfaceName,
   type HideName,
+  type SurfaceFeatureName,
 } from "./catalog";
 import type { ViewTab } from "../repos/persist";
 import {
@@ -42,8 +43,8 @@ export function isFeatureDisabled(id: string, disabled: readonly string[]): bool
   return !isPinned(id) && disabled.includes(id);
 }
 
-/** True when a global surface (Fleet, Tasks, Agents) is turned off. */
-export function surfaceDisabled(name: GlobalSurfaceName, disabled: readonly string[]): boolean {
+/** True when a surface feature (Fleet, Tasks, Agents, Embedded browser) is turned off. */
+export function surfaceDisabled(name: SurfaceFeatureName, disabled: readonly string[]): boolean {
   return isFeatureDisabled(surfaceFeatureId(name), disabled);
 }
 
@@ -167,6 +168,9 @@ export function featureReasonForItem(
   if (disabled.length === 0) return undefined;
   const surface = SURFACE_ITEMS[itemId];
   if (surface !== undefined) return surfaceDisabled(surface, disabled) ? DISABLED_REASON : undefined;
+  if (itemId === "terminal-new-browser") {
+    return surfaceDisabled("browser", disabled) ? DISABLED_REASON : undefined;
+  }
   if (itemId === "terminal-dock") return elementHidden("terminal", disabled) ? HIDDEN_REASON : undefined;
   const [head, next] = itemId.split(":");
   const view = REGISTERED_VIEWS.find((entry) => entry.id === head);

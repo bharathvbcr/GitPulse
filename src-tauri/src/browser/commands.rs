@@ -20,6 +20,19 @@ pub enum BrowserGo {
     Reload,
 }
 
+/// Refusal returned when the embedded browser surface is turned off in Settings -> Features.
+const BROWSER_DISABLED: &str =
+    "Embedded browser is turned off in Settings -> Features (surface:browser).";
+
+/// Refuses browser IPC commands when `surface:browser` is disabled in `tools.json`.
+fn require_browser_enabled() -> Result<(), String> {
+    if crate::tool_config::feature_enabled(crate::tool_config::SURFACE_BROWSER_FEATURE) {
+        Ok(())
+    } else {
+        Err(BROWSER_DISABLED.into())
+    }
+}
+
 /// The URL as the pane may load it, or why not, worded for the address bar.
 fn loadable(url: &str) -> Result<String, String> {
     policy::check_loopback(url.trim())
@@ -35,6 +48,7 @@ pub async fn cmd_browser_open(
     url: String,
     bounds: Bounds,
 ) -> Result<(), String> {
+    require_browser_enabled()?;
     validate_id(&id)?;
     bounds.validate()?;
     let url = loadable(&url)?;
@@ -60,6 +74,7 @@ pub async fn cmd_browser_set_bounds(
     id: String,
     bounds: Bounds,
 ) -> Result<(), String> {
+    require_browser_enabled()?;
     validate_id(&id)?;
     bounds.validate()?;
     imp::set_bounds(app, id, bounds).await
@@ -72,6 +87,7 @@ pub async fn cmd_browser_set_visible(
     id: String,
     visible: bool,
 ) -> Result<(), String> {
+    require_browser_enabled()?;
     validate_id(&id)?;
     imp::set_visible(app, id, visible).await
 }
@@ -80,6 +96,7 @@ pub async fn cmd_browser_set_visible(
 /// since the pane's own navigation handler cancels without a word.
 #[tauri::command]
 pub async fn cmd_browser_navigate(app: AppHandle, id: String, url: String) -> Result<(), String> {
+    require_browser_enabled()?;
     validate_id(&id)?;
     let url = loadable(&url)?;
     // wry reports no failed navigation, so whether anything answers there is
@@ -100,6 +117,7 @@ pub async fn cmd_browser_navigate(app: AppHandle, id: String, url: String) -> Re
 /// Back, forward or reload in session `id`.
 #[tauri::command]
 pub async fn cmd_browser_go(app: AppHandle, id: String, to: BrowserGo) -> Result<(), String> {
+    require_browser_enabled()?;
     validate_id(&id)?;
     imp::go(app, id, to).await
 }
@@ -116,6 +134,7 @@ pub async fn cmd_browser_close(app: AppHandle, id: String) -> Result<(), String>
 /// an owner-only `0600` scratch file so local coding agents can inspect `@path`.
 #[tauri::command]
 pub async fn cmd_browser_snapshot(app: AppHandle, id: String) -> Result<String, String> {
+    require_browser_enabled()?;
     validate_id(&id)?;
     imp::snapshot(app, id).await
 }
@@ -128,6 +147,7 @@ pub async fn cmd_browser_snapshot_preview(
     app: AppHandle,
     id: String,
 ) -> Result<BrowserSnapshotPreview, String> {
+    require_browser_enabled()?;
     validate_id(&id)?;
     imp::snapshot_preview(app, id).await
 }
@@ -151,6 +171,7 @@ pub async fn cmd_browser_inspect_point(
     frame_url: Option<String>,
     shadow_host: Option<String>,
 ) -> Result<BrowserElementPick, String> {
+    require_browser_enabled()?;
     validate_id(&id)?;
     let (norm_x, norm_y) = validate_inspect_point(x, y, viewport_width, viewport_height)?;
     let options = InspectPointOptions {
@@ -170,6 +191,7 @@ pub async fn cmd_browser_inspect_point(
 pub async fn cmd_browser_discover_local_servers(
     repo_path: Option<String>,
 ) -> Result<super::local_servers::LocalServerDiscovery, String> {
+    require_browser_enabled()?;
     crate::commands::off_thread(move || {
         let repo_dir = match repo_path
             .as_deref()
@@ -495,5 +517,31 @@ mod tests {
         assert_eq!(go, BrowserGo::Back);
         assert!(serde_json::from_str::<BrowserGo>("\"Back\"").is_err());
         assert!(serde_json::from_str::<BrowserGo>("\"home\"").is_err());
+    }
+
+    #[test]
+    fn browser_commands_gate_on_surface_browser_except_idempotent_close() {
+        for command in [
+            "cmd_browser_open",
+            "cmd_browser_set_bounds",
+            "cmd_browser_set_visible",
+            "cmd_browser_navigate",
+            "cmd_browser_go",
+            "cmd_browser_snapshot",
+            "cmd_browser_snapshot_preview",
+            "cmd_browser_inspect_point",
+            "cmd_browser_discover_local_servers",
+        ] {
+            let body = body_of("", &format!("pub async fn {command}("), "");
+            assert!(
+                body.contains("require_browser_enabled()?;"),
+                "{command} must gate on surface:browser"
+            );
+        }
+        let close_body = body_of("", "pub async fn cmd_browser_close(", "");
+        assert!(
+            !close_body.contains("require_browser_enabled"),
+            "cmd_browser_close must stay idempotent when surface:browser is disabled"
+        );
     }
 }
