@@ -1154,7 +1154,7 @@ mod tests {
 
     #[test]
     fn token_redaction_scrubs_both_active_token_and_github_pat_patterns() {
-        let token = "ghp_1234567890abcdefghijklmnopqrstuvwxyzABCD";
+        let token = concat!("ghp_", "0123456789abcdefghijklmnopqrstuvwxyz");
         let raw = format!("request failed with Authorization: Bearer {token}");
         let scrubbed = redact_token(&raw, Some(token));
         assert!(!scrubbed.contains(token));

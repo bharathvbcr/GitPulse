@@ -382,7 +382,7 @@ fn rate_governor_header_driven_backoff_handles_429_zero_remaining_and_secondary_
 
 #[test]
 fn token_redaction_prevents_secret_leakage() {
-    let secret = "ghp_secretTokenValue1234567890abcdefABCD";
+    let secret = concat!("ghp_", "0123456789abcdefghijklmnopqrstuvwxyz");
     let err_msg = format!("HTTP error for Authorization: Bearer {secret} on api.github.com");
     let redacted = redact_token(&err_msg, Some(secret));
     assert!(!redacted.contains(secret));

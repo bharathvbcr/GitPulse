@@ -76,7 +76,13 @@ fn attach_cache_metadata(
 }
 
 fn is_cacheable_context(ctx: &GitHubContext) -> bool {
-    ctx.available && ctx.error.is_none()
+    ctx.available
+        && ctx.error.is_none()
+        && ctx.prs_error.is_none()
+        && ctx.issues_error.is_none()
+        && ctx.runs_error.is_none()
+        && ctx.releases_error.is_none()
+        && ctx.warnings.is_empty()
 }
 
 /// Attempts conditional HTTP refresh of the four sections of [`GitHubContext`].
@@ -298,7 +304,9 @@ fn refresh_context_conditional_http(
     }
 
     next.cached_at_ms = Some(ts);
-    let _ = cache.put_repo_context(remote, &next, first_etag.as_deref(), None, ts);
+    if is_cacheable_context(&next) {
+        let _ = cache.put_repo_context(remote, &next, first_etag.as_deref(), None, ts);
+    }
     Ok(Some(next))
 }
 
@@ -448,6 +456,16 @@ fn spawn_context_revalidation(
             }
             Err(HttpFetchError::RequestFailed(err)) => {
                 log::debug!("GitHub background context revalidation failed: {err}");
+                if let (Some(mut base), Some(cb)) = (baseline, on_update) {
+                    let cached_at = cache
+                        .get_repo_context(&remote)
+                        .ok()
+                        .flatten()
+                        .map_or_else(now_ms, |c| c.fetched_at_ms);
+                    base.stale = Some(true);
+                    base.cached_at_ms = Some(cached_at);
+                    cb(base);
+                }
             }
         }
     });

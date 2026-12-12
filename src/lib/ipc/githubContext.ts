@@ -100,6 +100,8 @@ function ensureBackendUpdateListener(): void {
   eventListening = true;
   void listen<{ repo_path: string; context: unknown }>("github-context-updated", (event) => {
     applyGitHubContextUpdate(event.payload.repo_path, event.payload.context);
+  }).catch(() => {
+    eventListening = false;
   });
 }
 
