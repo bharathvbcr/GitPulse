@@ -226,6 +226,13 @@ export const VIEW_REGISTRY: Readonly<Record<ViewTab, ViewRegistration>> = {
         summary: "Where disk went: git objects, worktrees, and ignored build artifacts.",
         paletteCommand: "Scan repository disk usage",
       },
+      {
+        id: "provenance",
+        label: "Provenance",
+        summary:
+          "Cross-session FTS5 transcript search and live MCP call inspection: latencies, payload sizes, and truncation flags.",
+        paletteCommand: "Open Provenance — transcript search and MCP inspector",
+      },
     ],
   },
 };

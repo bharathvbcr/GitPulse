@@ -125,7 +125,7 @@
     {:else if hasSearched && hits.length === 0}
       <p class="text-meta text-textMuted" data-testid="fts-empty">No matching transcripts, ledger events, or turn checkpoints.</p>
     {:else if hits.length > 0}
-      <ul class="flex flex-col gap-2 max-h-80 overflow-y-auto" data-testid="fts-results">
+      <ul class="flex flex-col gap-2" data-testid="fts-results">
         {#each hits as hit (`${hit.doc_id}:${hit.session_id}`)}
           <li class="gp-card p-2.5 bg-background/40 flex flex-col gap-1" data-testid="fts-hit-row">
             <div class="flex items-center justify-between gap-2 text-micro">
@@ -191,7 +191,7 @@
     {:else if snapshot && snapshot.entries.length === 0}
       <p class="text-meta text-textMuted">No MCP tool calls recorded in the ring buffer yet.</p>
     {:else if snapshot}
-      <div class="overflow-x-auto max-h-80 overflow-y-auto">
+      <div class="overflow-x-auto">
         <table class="w-full text-meta border-collapse" data-testid="mcp-inspector-table">
           <thead>
             <tr class="text-left text-micro text-textMuted">
