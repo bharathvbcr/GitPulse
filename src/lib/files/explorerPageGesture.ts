@@ -57,6 +57,7 @@ export const EXPLORER_PAGE_GESTURE_EXCLUDED = [
   '[role="searchbox"]',
   '[role="combobox"]',
   '[role="dialog"]',
+  "dialog",
 ].join(",");
 
 interface ClosestCapable {

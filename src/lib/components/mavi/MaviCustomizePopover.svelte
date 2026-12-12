@@ -4,7 +4,6 @@
    * Mounts in the header on both the start page and active threads.
    */
   import { RotateCcw, SlidersHorizontal } from "@lucide/svelte";
-  import { portal } from "../../dom/portal";
   import { LAYERS } from "../../ui/layers";
   import { popupEnter } from "../../ui/headerMotion";
   import { popover, popoverExit, restoreFocusTo, type PopoverOptions } from "../../ui/popover";
@@ -94,7 +93,7 @@
 
   {#if open}
     <div
-      use:portal={"body"}
+      popover="auto"
       use:popover={dismissal}
       in:popupEnter
       out:popoverExit

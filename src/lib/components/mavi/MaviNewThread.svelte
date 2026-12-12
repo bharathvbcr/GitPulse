@@ -59,7 +59,6 @@
   import { toastStore } from "../../stores/toastStore";
   import { runningAgents, terminalSessions } from "../../terminal/sessionRegistry";
   import { displayName, isCaseInsensitiveFs, sameRepo } from "../../repos/paths";
-  import { portal } from "../../dom/portal";
   import { LAYERS } from "../../ui/layers";
   import { popupEnter } from "../../ui/headerMotion";
   import { popover, popoverExit, restoreFocusTo, type PopoverOptions } from "../../ui/popover";
@@ -849,7 +848,7 @@
 
           {#if openPopover === "agent"}
             <div
-              use:portal={"body"}
+              popover="auto"
               use:popover={popoverConfig("agent", agentTriggerEl)}
               in:popupEnter
               out:popoverExit
@@ -999,7 +998,7 @@
 
           {#if openPopover === "target"}
             <div
-              use:portal={"body"}
+              popover="auto"
               use:popover={popoverConfig("target", targetTriggerEl)}
               in:popupEnter
               out:popoverExit

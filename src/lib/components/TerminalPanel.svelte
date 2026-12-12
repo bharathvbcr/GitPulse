@@ -639,7 +639,10 @@
     estimate: { width: 272, height: 220 },
     inset: 8,
     dismiss: { inside: "[data-terminal-recipes-menu], [data-terminal-recipes-btn]", pointer: "pointerdown" as const, escape: "capture" as const },
-    onDismiss: () => (recipesMenuOpen = false),
+    onDismiss: (reason: string) => {
+      recipesMenuOpen = false;
+      if (reason === "escape") restoreFocusTo(recipesAnchorEl);
+    },
   });
   let draggedTabId = $state<string | null>(null);
   let draggedGroupId = $state<string | null>(null);
@@ -6300,7 +6303,7 @@
       {@const presetAgentKind = preferredPresetAgent()}
       <div
         id="terminal-launcher-menu"
-        use:portal={"body"}
+        popover="auto"
         use:popover={launcherMenuDismissal} out:popoverExit
         data-terminal-launcher-popup
         class="fixed w-60 max-w-[calc(100vw-16px)] max-h-[min(23rem,calc(100vh-24px))] overflow-y-auto gp-menu gp-pop p-1.5 text-meta text-textPrimary"
@@ -8375,7 +8378,7 @@
 
     {#if recipesMenuOpen && mode === "shell"}
       <div
-        use:portal={"body"}
+        popover="auto"
         use:popover={recipesDismissal} out:popoverExit
         data-terminal-recipes-menu
         data-testid="terminal-recipes-menu"

@@ -643,7 +643,7 @@
           await settle();
           for (let i = 0; i < 40 && !$("[data-browse-grid]"); i += 1) await wait(20);
           check("Browse closes the menu and opens a dialog named for the repository", () => {
-            const dialog = browser()?.closest('[role="dialog"]');
+            const dialog = browser()?.closest('dialog, [role="dialog"]');
             return !repoMenu() && !!dialog && /Choose a logo for/.test(dialog.textContent ?? "");
           });
           check("…with the filter focused", () => document.activeElement === $("[data-browse-filter]"));
@@ -664,7 +664,7 @@
             const fake = tile("data-browse-file", "art/brand/fake.png");
             fake?.click();
             return fake?.dataset.browseThumb === "unusable" && fake.getAttribute("aria-pressed") === "false" &&
-              $("[data-browse-use]", browser()?.closest('[role="dialog"]'))?.disabled === true;
+              $("[data-browse-use]", browser()?.closest('dialog, [role="dialog"]'))?.disabled === true;
           });
           const filter = $("[data-browse-filter]");
           filter.focus();
@@ -682,7 +682,7 @@
           await settle(); await settleThumbs();
           tile("data-browse-file", "art/brand/mark.png").click();
           await settle();
-          const useButton = $("[data-browse-use]", browser()?.closest('[role="dialog"]'));
+          const useButton = $("[data-browse-use]", browser()?.closest('dialog, [role="dialog"]'));
           check("selecting a usable image enables Use as logo", () =>
             useButton?.disabled === false && tile("data-browse-file", "art/brand/mark.png")?.getAttribute("aria-pressed") === "true");
           useButton?.click();
@@ -714,7 +714,7 @@
           $("[data-logo-choice='browse']", m)?.click();
           await settle();
           for (let i = 0; i < 40 && !browser(); i += 1) await wait(20);
-          key(browser().closest('[role="dialog"]'), { key: "Escape" });
+          key(browser().closest('dialog, [role="dialog"]'), { key: "Escape" });
           await settle();
           for (let i = 0; i < 40 && browser(); i += 1) await wait(20);
           check("Escape closes the browser and changes nothing", () => !browser() && imgOf(WT_B) === autoLogo);

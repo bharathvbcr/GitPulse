@@ -26,8 +26,7 @@
   import { summarizeRun, type BulkRunReport } from "../repos/workspaceOps";
   import { describeWorkspace, wipDestination } from "../repos/wipSummary";
   import { describeDestination } from "../views/viewRegistry";
-  import { popover, popoverExit } from "../ui/popover";
-  import { portal } from "../dom/portal";
+  import { popover, popoverExit, restoreFocusTo } from "../ui/popover";
   import { LAYERS } from "../ui/layers";
   import { markEnter, markExit } from "../ui/headerMotion";
   import { CloudDownload, AlertTriangle, CircleCheck, X } from "@lucide/svelte";
@@ -38,6 +37,7 @@
   /** The last sweep's one-line outcome. It names failures and skips, never just "done". */
   let sweepLine = $state<string | null>(null);
   let detailsOpen = $state(false);
+  let triggerEl: HTMLButtonElement | undefined = $state();
   /** Cooperative cancellation handed to the run. */
   let cancelToken = $state<{ aborted: boolean } | null>(null);
 
@@ -119,7 +119,10 @@
       inside: "[data-workspace-wip], [data-workspace-wip-trigger]",
       escape: "bubble" as const,
     },
-    onDismiss: () => { detailsOpen = false; },
+    onDismiss: (reason: string) => {
+      detailsOpen = false;
+      if (reason === "escape") restoreFocusTo(triggerEl);
+    },
   };
 
   async function run(kind: "fetch" | "pull") {
@@ -215,6 +218,7 @@
 
     <button
       type="button"
+      bind:this={triggerEl}
       data-workspace-wip-trigger
       class="gp-chip min-h-6 shrink-0 cursor-pointer"
       data-tone={wip.allClear ? "ok" : "warn"}
@@ -235,7 +239,7 @@
 
     {#if detailsOpen}
       <div
-        use:portal
+        popover="auto"
         use:popover={dismissal} out:popoverExit
         data-workspace-wip
         class="fixed right-3 top-20 w-80 gp-menu gp-pop shadow-float text-meta"

@@ -5,9 +5,8 @@
   import { interfaceStore } from "../stores/interfaceStore";
   import { repoScope } from "../repos/repoScope.svelte";
   import LanguageLogo from "./LanguageLogo.svelte";
-  import { portal } from "../dom/portal";
   import { LAYERS } from "../ui/layers";
-  import { popover, popoverExit } from "../ui/popover";
+  import { popover, popoverExit, restoreFocusTo } from "../ui/popover";
   import { locMetric } from "../metrics/repoMetrics";
   import type { MetricSnapshot } from "../metrics/freshness";
   import {
@@ -153,7 +152,10 @@
       resize: true,
       escape: "bubble" as const,
     },
-    onDismiss: close,
+    onDismiss: (reason: string) => {
+      close();
+      if (reason === "escape") restoreFocusTo(triggerEl);
+    },
   });
 </script>
 
@@ -204,7 +206,7 @@
 
 {#if open}
   <div
-    use:portal={"body"}
+    popover="auto"
     use:popover={dismissal} out:popoverExit
     data-language-panel
     role="dialog"

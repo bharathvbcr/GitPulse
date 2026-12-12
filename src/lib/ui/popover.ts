@@ -35,6 +35,7 @@
 
 import type { TransitionConfig } from "svelte/transition";
 import { clampMenuPosition } from "../branches/menuPosition";
+import { isDialogEscape } from "../keyboard/dialogEscape";
 import { shouldDismissOverlay } from "./dismiss";
 import { headerTransition } from "./headerMotion";
 
@@ -199,8 +200,12 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
 
   let config = options;
   const active = new Map<ListenerKind, () => void>();
+  let dismissed = false;
 
-  const fire = (reason: DismissReason) => config.onDismiss?.(reason);
+  const fire = (reason: DismissReason) => {
+    dismissed = true;
+    config.onDismiss?.(reason);
+  };
 
   /**
    * A text field inside the panel has focus. Scroll and resize are passive:
@@ -254,7 +259,7 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
   };
 
   const onKey = (event: KeyboardEvent) => {
-    if (event.key !== "Escape") return;
+    if (!isDialogEscape(event)) return;
     event.preventDefault();
     if (config.dismiss?.escape === "capture") event.stopPropagation();
     fire("escape");
@@ -354,6 +359,81 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
     }
   };
 
+  type NativePopoverNode = HTMLElement & {
+    hasAttribute?: (name: string) => boolean;
+    showPopover?: () => void;
+    hidePopover?: () => void;
+    matches?: (selector: string) => boolean;
+    addEventListener?: (type: string, listener: EventListener) => void;
+    removeEventListener?: (type: string, listener: EventListener) => void;
+  };
+  const popoverNode = node as NativePopoverNode;
+  const isNativePopover =
+    typeof popoverNode.hasAttribute === "function" &&
+    popoverNode.hasAttribute("popover") &&
+    typeof popoverNode.showPopover === "function" &&
+    typeof popoverNode.hidePopover === "function";
+
+  let nativeOpened = false;
+  let pointerDownOnTrigger = false;
+  let pointerUpOnTrigger = false;
+
+  const isPopoverOpen = (): boolean => {
+    if (!isNativePopover) return false;
+    try {
+      return typeof popoverNode.matches === "function"
+        ? popoverNode.matches(":popover-open")
+        : nativeOpened;
+    } catch {
+      return nativeOpened;
+    }
+  };
+
+  const onNativePointerDown = (event: Event) => {
+    pointerDownOnTrigger =
+      isInside(event.target) && !(isNodeLike(event.target) && node.contains(event.target));
+    pointerUpOnTrigger = false;
+  };
+
+  const onNativePointerUp = (event: Event) => {
+    pointerUpOnTrigger =
+      pointerDownOnTrigger &&
+      isInside(event.target) &&
+      !(isNodeLike(event.target) && node.contains(event.target));
+    pointerDownOnTrigger = false;
+  };
+
+  const onToggle = (event: Event) => {
+    const nextState = (event as { newState?: string }).newState;
+    if (nextState === "open") {
+      nativeOpened = true;
+      dismissed = false;
+      return;
+    }
+    if (nextState !== "closed") return;
+    nativeOpened = false;
+    if (dismissed) return;
+    if (pointerUpOnTrigger) {
+      pointerUpOnTrigger = false;
+      return;
+    }
+    fire("pointer");
+  };
+
+  if (isNativePopover) {
+    popoverNode.addEventListener?.("toggle", onToggle);
+    window.addEventListener("pointerdown", onNativePointerDown, true);
+    window.addEventListener("pointerup", onNativePointerUp, true);
+    if (!isPopoverOpen()) {
+      try {
+        popoverNode.showPopover!();
+        nativeOpened = true;
+      } catch {
+        // Node may be disconnected in synthetic test environments.
+      }
+    }
+  }
+
   syncListeners();
   place();
 
@@ -400,6 +480,19 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
       resizeObserver = null;
       for (const remove of active.values()) remove();
       active.clear();
+      if (isNativePopover) {
+        popoverNode.removeEventListener?.("toggle", onToggle);
+        window.removeEventListener("pointerdown", onNativePointerDown, true);
+        window.removeEventListener("pointerup", onNativePointerUp, true);
+        if (nativeOpened || isPopoverOpen()) {
+          try {
+            popoverNode.hidePopover!();
+          } catch {
+            // Ignore if already closed or disconnected.
+          }
+          nativeOpened = false;
+        }
+      }
     },
   };
 }
