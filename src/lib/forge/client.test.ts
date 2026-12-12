@@ -7,17 +7,23 @@ vi.mock("../ipc/invoke", () => ({
 
 import {
   buildWorkbenchTaskFromImport,
+  collectForgeWarnings,
   discoverForgeRemote,
   forgeKindLabel,
   forgePrNoun,
+  formatForgeCount,
+  formatForgeTruncationNotice,
   importJiraIssues,
   importLinearIssues,
   importTasksToWorkbench,
   loadForgeContext,
+  loadForgePage,
+  mergeForgePageIntoContext,
   postForgeNote,
   type ForgeRepoRef,
   type WorkbenchImportedTask,
 } from "./client";
+import type { GitHubContext } from "../github/types";
 
 describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
   beforeEach(() => {
@@ -113,5 +119,94 @@ describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
     const res = await importTasksToWorkbench([imported], "repo-1", putTaskFn, () => "req-1");
     expect(res.imported).toHaveLength(1);
     expect(res.failed).toEqual([]);
+  });
+
+  it("invokes cmd_forge_load_page with exact Rust arg names", async () => {
+    const repo: ForgeRepoRef = {
+      kind: "git_lab",
+      host: "gitlab.com",
+      owner: "acme/core",
+      name: "app",
+      full_path: "acme/core/app",
+    };
+
+    invokeMock.mockResolvedValueOnce({
+      section: "pull_requests",
+      pull_requests: [],
+      total_count: 142,
+      next_cursor: "3",
+      truncated: true,
+    });
+    const page = await loadForgePage(repo, "pull_requests", " 2 ", 30);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_load_page", {
+      repo,
+      section: "pull_requests",
+      cursor: "2",
+      perPage: 30,
+    });
+    expect(page.total_count).toBe(142);
+    expect(page.next_cursor).toBe("3");
+  });
+
+  it("formats loaded vs total counts, truncation notices, warnings, and page merges", () => {
+    expect(formatForgeCount(30, 142, true)).toBe("30 of 142");
+    expect(formatForgeCount(30, undefined, true)).toBe("30+");
+    expect(formatForgeCount(12, 12, false)).toBe("12");
+    expect(formatForgeCount(0, undefined, false)).toBe("0");
+
+    const baseCtx: GitHubContext = {
+      available: true,
+      cli_present: true,
+      host: "gitlab.com",
+      owner: "acme/platform",
+      repo: "core",
+      html_url: "https://gitlab.com/acme/platform/core",
+      pull_requests: [
+        {
+          number: 42,
+          title: "feat: stacked merge requests",
+          state: "OPEN",
+          head_ref: "feat/stack",
+          base_ref: "main",
+          url: "https://gitlab.com/acme/platform/core/-/merge_requests/42",
+          is_draft: false,
+          ci_status: "passed",
+          created_at: "2026-01-01T00:00:00Z",
+          updated_at: "2026-01-02T00:00:00Z",
+          review_decision: "",
+          first_review_at: "",
+        },
+      ],
+      prs_truncated: true,
+      prs_total: 2,
+      prs_next_cursor: "2",
+      issues: [],
+      issues_truncated: true,
+      issues_error: "Issues disabled",
+      workflow_runs: [],
+      runs_truncated: false,
+      releases: [],
+      warnings: ["GitLab issues: Issues disabled"],
+    };
+
+    expect(formatForgeTruncationNotice(baseCtx, "git_lab")).toBe(
+      "Showing first 1 of 2 open merge requests and 0+ issues. Load more to inspect older items.",
+    );
+    expect(collectForgeWarnings(baseCtx)).toEqual(["GitLab issues: Issues disabled"]);
+
+    const merged = mergeForgePageIntoContext(baseCtx, {
+      section: "pull_requests",
+      pull_requests: [
+        { ...baseCtx.pull_requests[0] },
+        { ...baseCtx.pull_requests[0], number: 41, title: "fix: paginate gitlab headers" },
+      ],
+      total_count: 2,
+      next_cursor: undefined,
+      truncated: false,
+    });
+    expect(merged.pull_requests.map((pr) => pr.number)).toEqual([42, 41]);
+    expect(merged.prs_next_cursor).toBeUndefined();
+    expect(merged.prs_truncated).toBe(false);
+    expect(merged.prs_total).toBe(2);
   });
 });

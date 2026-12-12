@@ -1088,6 +1088,7 @@ pub fn run() {
             // Wave-2 Primary endpoints activated in Wave-3 (22)
             cmd_forge_discover,
             cmd_forge_load_context,
+            cmd_forge_load_page,
             cmd_forge_post_note,
             cmd_tracker_import_linear,
             cmd_tracker_import_jira,

@@ -5,7 +5,8 @@
 
 use super::{
     forge_http_request, lookup_forge_token, validate_https_api_base, ForgeIssue, ForgeKind,
-    ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgeRepoRef,
+    ForgeNoteReceipt, ForgePage, ForgePageRequest, ForgePipelineRun, ForgeProvider,
+    ForgePullRequest, ForgeRepoRef,
 };
 use crate::ipc_error::CommandError;
 use base64::Engine;
@@ -54,8 +55,7 @@ impl BitbucketProvider {
         }
     }
 
-    fn get_json(&self, repo: &ForgeRepoRef, suffix: &str) -> Result<Vec<u8>, CommandError> {
-        let url = Self::repo_endpoint(repo, suffix)?;
+    fn get_json_url(&self, repo: &ForgeRepoRef, url: Url) -> Result<Vec<u8>, CommandError> {
         let auth = Self::auth_header_value(&repo.host);
         let mut headers = Vec::new();
         if let Some(ref value) = auth {
@@ -79,15 +79,61 @@ impl BitbucketProvider {
         Ok(resp.body)
     }
 
+    fn resolve_page_url(
+        repo: &ForgeRepoRef,
+        base_suffix: &str,
+        page: &ForgePageRequest,
+        default_pagelen: u32,
+    ) -> Result<Url, CommandError> {
+        if let Some(ref raw_cursor) = page.cursor {
+            let trimmed = raw_cursor.trim();
+            if !trimmed.is_empty() {
+                return validate_bitbucket_next_url(trimmed);
+            }
+        }
+        let pagelen = page.per_page.unwrap_or(default_pagelen).clamp(1, 100);
+        let sep = if base_suffix.contains('?') { '&' } else { '?' };
+        let suffix = format!("{base_suffix}{sep}pagelen={pagelen}");
+        Self::repo_endpoint(repo, &suffix)
+    }
+
     /// Fetches per-file diffstat for a Bitbucket pull request.
     pub fn fetch_pr_diffstat(
         &self,
         repo: &ForgeRepoRef,
         pr_id: u64,
-    ) -> Result<Vec<BitbucketDiffStatEntry>, CommandError> {
-        let body = self.get_json(repo, &format!("pullrequests/{pr_id}/diffstat?pagelen=100"))?;
+        page: &ForgePageRequest,
+    ) -> Result<ForgePage<BitbucketDiffStatEntry>, CommandError> {
+        let url =
+            Self::resolve_page_url(repo, &format!("pullrequests/{pr_id}/diffstat"), page, 100)?;
+        let body = self.get_json_url(repo, url)?;
         parse_bitbucket_diffstat(&body)
     }
+}
+
+/// Validates a Bitbucket `next` pagination URL against SSRF rules and ensures it stays on
+/// `https://api.bitbucket.org/2.0/...`.
+pub fn validate_bitbucket_next_url(raw: &str) -> Result<Url, CommandError> {
+    let parsed = validate_https_api_base(raw)?;
+    let host_ok = parsed
+        .host_str()
+        .is_some_and(|h| h.eq_ignore_ascii_case("api.bitbucket.org"));
+    if !host_ok {
+        return Err(CommandError::from(
+            "Bitbucket pagination cursor must target api.bitbucket.org",
+        ));
+    }
+    if parsed.port().is_some() {
+        return Err(CommandError::from(
+            "Bitbucket pagination cursor must not specify a custom port",
+        ));
+    }
+    if !parsed.path().starts_with("/2.0/") {
+        return Err(CommandError::from(
+            "Bitbucket pagination cursor must target the /2.0/ REST API",
+        ));
+    }
+    Ok(parsed)
 }
 
 impl ForgeProvider for BitbucketProvider {
@@ -98,18 +144,30 @@ impl ForgeProvider for BitbucketProvider {
     fn list_pull_requests(
         &self,
         repo: &ForgeRepoRef,
-    ) -> Result<Vec<ForgePullRequest>, CommandError> {
-        let body = self.get_json(repo, "pullrequests?state=OPEN&pagelen=30")?;
+        page: &ForgePageRequest,
+    ) -> Result<ForgePage<ForgePullRequest>, CommandError> {
+        let url = Self::resolve_page_url(repo, "pullrequests?state=OPEN", page, 30)?;
+        let body = self.get_json_url(repo, url)?;
         parse_bitbucket_prs(&body)
     }
 
-    fn list_pipelines(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgePipelineRun>, CommandError> {
-        let body = self.get_json(repo, "pipelines/?pagelen=20&sort=-created_on")?;
+    fn list_pipelines(
+        &self,
+        repo: &ForgeRepoRef,
+        page: &ForgePageRequest,
+    ) -> Result<ForgePage<ForgePipelineRun>, CommandError> {
+        let url = Self::resolve_page_url(repo, "pipelines/?sort=-created_on", page, 20)?;
+        let body = self.get_json_url(repo, url)?;
         parse_bitbucket_pipelines(&body)
     }
 
-    fn list_issues(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgeIssue>, CommandError> {
-        let body = self.get_json(repo, "issues?pagelen=30")?;
+    fn list_issues(
+        &self,
+        repo: &ForgeRepoRef,
+        page: &ForgePageRequest,
+    ) -> Result<ForgePage<ForgeIssue>, CommandError> {
+        let url = Self::resolve_page_url(repo, "issues", page, 30)?;
+        let body = self.get_json_url(repo, url)?;
         parse_bitbucket_issues(&body)
     }
 
@@ -146,6 +204,27 @@ impl ForgeProvider for BitbucketProvider {
 struct BbPage<T> {
     #[serde(default = "Vec::new")]
     values: Vec<T>,
+    #[serde(default)]
+    size: Option<u64>,
+    #[serde(default)]
+    next: Option<String>,
+}
+
+fn finish_bb_page<T, U>(page: BbPage<T>, map_item: impl FnMut(T) -> U) -> ForgePage<U> {
+    let items: Vec<U> = page.values.into_iter().map(map_item).collect();
+    let total_count = page.size;
+    let next_cursor = page
+        .next
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let truncated =
+        next_cursor.is_some() || total_count.is_some_and(|total| total > items.len() as u64);
+    ForgePage {
+        items,
+        total_count,
+        next_cursor,
+        truncated,
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -297,163 +376,151 @@ struct BbCommentRaw {
     links: Option<BbLinks>,
 }
 
-pub fn parse_bitbucket_prs(bytes: &[u8]) -> Result<Vec<ForgePullRequest>, CommandError> {
+pub fn parse_bitbucket_prs(bytes: &[u8]) -> Result<ForgePage<ForgePullRequest>, CommandError> {
     let page: BbPage<BbPrRaw> = serde_json::from_slice(bytes)
         .map_err(|e| CommandError::from(format!("Invalid Bitbucket PR JSON: {e}")))?;
-    Ok(page
-        .values
-        .into_iter()
-        .map(|pr| {
-            let author = pr
-                .author
-                .map(|a| {
-                    if !a.nickname.is_empty() {
-                        a.nickname
-                    } else {
-                        a.display_name
-                    }
-                })
-                .unwrap_or_default();
-            ForgePullRequest {
-                number: pr.id,
-                title: pr.title,
-                state: pr.state.to_ascii_uppercase(),
-                head_ref: pr
-                    .source
-                    .and_then(|s| s.branch)
-                    .map(|b| b.name)
-                    .unwrap_or_default(),
-                base_ref: pr
-                    .destination
-                    .and_then(|d| d.branch)
-                    .map(|b| b.name)
-                    .unwrap_or_default(),
-                url: pr
-                    .links
-                    .and_then(|l| l.html)
-                    .map(|h| h.href)
-                    .unwrap_or_default(),
-                is_draft: false,
-                ci_status: String::new(),
-                created_at: pr.created_on,
-                updated_at: pr.updated_on,
-                author,
-            }
-        })
-        .collect())
+    Ok(finish_bb_page(page, |pr| {
+        let author = pr
+            .author
+            .map(|a| {
+                if !a.nickname.is_empty() {
+                    a.nickname
+                } else {
+                    a.display_name
+                }
+            })
+            .unwrap_or_default();
+        ForgePullRequest {
+            number: pr.id,
+            title: pr.title,
+            state: pr.state.to_ascii_uppercase(),
+            head_ref: pr
+                .source
+                .and_then(|s| s.branch)
+                .map(|b| b.name)
+                .unwrap_or_default(),
+            base_ref: pr
+                .destination
+                .and_then(|d| d.branch)
+                .map(|b| b.name)
+                .unwrap_or_default(),
+            url: pr
+                .links
+                .and_then(|l| l.html)
+                .map(|h| h.href)
+                .unwrap_or_default(),
+            is_draft: false,
+            ci_status: String::new(),
+            created_at: pr.created_on,
+            updated_at: pr.updated_on,
+            author,
+        }
+    }))
 }
 
-pub fn parse_bitbucket_diffstat(bytes: &[u8]) -> Result<Vec<BitbucketDiffStatEntry>, CommandError> {
+pub fn parse_bitbucket_diffstat(
+    bytes: &[u8],
+) -> Result<ForgePage<BitbucketDiffStatEntry>, CommandError> {
     let page: BbPage<BbDiffStatRaw> = serde_json::from_slice(bytes)
         .map_err(|e| CommandError::from(format!("Invalid Bitbucket diffstat JSON: {e}")))?;
-    Ok(page
-        .values
-        .into_iter()
-        .map(|entry| {
-            let path = entry
-                .new
-                .map(|p| p.path)
-                .filter(|p| !p.is_empty())
-                .or_else(|| entry.old.map(|p| p.path))
-                .unwrap_or_default();
-            BitbucketDiffStatEntry {
-                path,
-                status: entry.status,
-                lines_added: entry.lines_added,
-                lines_removed: entry.lines_removed,
-            }
-        })
-        .collect())
+    Ok(finish_bb_page(page, |entry| {
+        let path = entry
+            .new
+            .map(|p| p.path)
+            .filter(|p| !p.is_empty())
+            .or_else(|| entry.old.map(|p| p.path))
+            .unwrap_or_default();
+        BitbucketDiffStatEntry {
+            path,
+            status: entry.status,
+            lines_added: entry.lines_added,
+            lines_removed: entry.lines_removed,
+        }
+    }))
 }
 
-pub fn parse_bitbucket_issues(bytes: &[u8]) -> Result<Vec<ForgeIssue>, CommandError> {
+pub fn parse_bitbucket_issues(bytes: &[u8]) -> Result<ForgePage<ForgeIssue>, CommandError> {
     let page: BbPage<BbIssueRaw> = serde_json::from_slice(bytes)
         .map_err(|e| CommandError::from(format!("Invalid Bitbucket issues JSON: {e}")))?;
-    Ok(page
-        .values
-        .into_iter()
-        .map(|issue| {
-            let mut labels = Vec::new();
-            if !issue.kind.is_empty() {
-                labels.push(issue.kind);
-            }
-            if !issue.priority.is_empty() {
-                labels.push(issue.priority);
-            }
-            let author = issue
-                .reporter
-                .map(|r| {
-                    if !r.nickname.is_empty() {
-                        r.nickname
-                    } else {
-                        r.display_name
-                    }
-                })
-                .unwrap_or_default();
-            ForgeIssue {
-                number: issue.id,
-                title: issue.title,
-                state: issue.state.to_ascii_uppercase(),
-                url: issue
-                    .links
-                    .and_then(|l| l.html)
-                    .map(|h| h.href)
-                    .unwrap_or_default(),
-                labels,
-                updated_at: issue.updated_on,
-                author,
-            }
-        })
-        .collect())
+    Ok(finish_bb_page(page, |issue| {
+        let mut labels = Vec::new();
+        if !issue.kind.is_empty() {
+            labels.push(issue.kind);
+        }
+        if !issue.priority.is_empty() {
+            labels.push(issue.priority);
+        }
+        let author = issue
+            .reporter
+            .map(|r| {
+                if !r.nickname.is_empty() {
+                    r.nickname
+                } else {
+                    r.display_name
+                }
+            })
+            .unwrap_or_default();
+        ForgeIssue {
+            number: issue.id,
+            title: issue.title,
+            state: issue.state.to_ascii_uppercase(),
+            url: issue
+                .links
+                .and_then(|l| l.html)
+                .map(|h| h.href)
+                .unwrap_or_default(),
+            labels,
+            updated_at: issue.updated_on,
+            author,
+        }
+    }))
 }
 
-pub fn parse_bitbucket_pipelines(bytes: &[u8]) -> Result<Vec<ForgePipelineRun>, CommandError> {
+pub fn parse_bitbucket_pipelines(
+    bytes: &[u8],
+) -> Result<ForgePage<ForgePipelineRun>, CommandError> {
     let page: BbPage<BbPipelineRaw> = serde_json::from_slice(bytes)
         .map_err(|e| CommandError::from(format!("Invalid Bitbucket pipelines JSON: {e}")))?;
-    Ok(page
-        .values
-        .into_iter()
-        .map(|p| {
-            let state_name = p
-                .state
+    Ok(finish_bb_page(page, |p| {
+        let state_name = p
+            .state
+            .as_ref()
+            .map(|s| s.name.as_str())
+            .unwrap_or("UNKNOWN");
+        let result_name = p
+            .state
+            .as_ref()
+            .and_then(|s| s.result.as_ref())
+            .map(|r| r.name.as_str())
+            .unwrap_or("");
+        let (status, conclusion) = match (state_name, result_name) {
+            ("COMPLETED", "SUCCESSFUL") => ("completed", "success"),
+            ("COMPLETED", "FAILED" | "ERROR") => ("completed", "failure"),
+            ("COMPLETED", "STOPPED") => ("completed", "cancelled"),
+            ("IN_PROGRESS", _) => ("in_progress", ""),
+            ("PENDING", _) => ("queued", ""),
+            _ => ("completed", "neutral"),
+        };
+        ForgePipelineRun {
+            id: p.build_number,
+            name: format!("Build #{}", p.build_number),
+            status: status.to_string(),
+            conclusion: conclusion.to_string(),
+            branch: p
+                .target
                 .as_ref()
-                .map(|s| s.name.as_str())
-                .unwrap_or("UNKNOWN");
-            let result_name = p
-                .state
-                .as_ref()
-                .and_then(|s| s.result.as_ref())
-                .map(|r| r.name.as_str())
-                .unwrap_or("");
-            let (status, conclusion) = match (state_name, result_name) {
-                ("COMPLETED", "SUCCESSFUL") => ("completed", "success"),
-                ("COMPLETED", "FAILED" | "ERROR") => ("completed", "failure"),
-                ("COMPLETED", "STOPPED") => ("completed", "cancelled"),
-                ("IN_PROGRESS", _) => ("in_progress", ""),
-                ("PENDING", _) => ("queued", ""),
-                _ => ("completed", "neutral"),
-            };
-            ForgePipelineRun {
-                id: p.build_number,
-                name: format!("Build #{}", p.build_number),
-                status: status.to_string(),
-                conclusion: conclusion.to_string(),
-                branch: p
-                    .target
-                    .as_ref()
-                    .map(|t| t.ref_name.clone())
-                    .unwrap_or_default(),
-                sha: p
-                    .target
-                    .and_then(|t| t.commit)
-                    .map(|c| c.hash)
-                    .unwrap_or_default(),
-                url: String::new(),
-                created_at: p.created_on.clone(),
-                updated_at: p.completed_on.unwrap_or(p.created_on),
-            }
-        })
-        .collect())
+                .map(|t| t.ref_name.clone())
+                .unwrap_or_default(),
+            sha: p
+                .target
+                .and_then(|t| t.commit)
+                .map(|c| c.hash)
+                .unwrap_or_default(),
+            url: String::new(),
+            created_at: p.created_on.clone(),
+            updated_at: p.completed_on.unwrap_or(p.created_on),
+        }
+    }))
 }
 
 pub fn parse_bitbucket_comment(bytes: &[u8]) -> Result<ForgeNoteReceipt, CommandError> {
@@ -472,8 +539,8 @@ mod tests {
 
     #[test]
     fn parses_bitbucket_prs_diffstat_issues_and_comments() {
-        let prs = parse_bitbucket_prs(
-            br#"{"values":[{
+        let prs_page = parse_bitbucket_prs(
+            br#"{"size": 48, "next": "https://api.bitbucket.org/2.0/repositories/acme/app/pullrequests?state=OPEN&page=2", "values":[{
                 "id": 12,
                 "title": "Add Bitbucket provider",
                 "state": "OPEN",
@@ -486,26 +553,37 @@ mod tests {
             }]}"#,
         )
         .unwrap();
-        assert_eq!(prs.len(), 1);
-        assert_eq!(prs[0].number, 12);
-        assert_eq!(prs[0].head_ref, "feat/bb");
-        assert_eq!(prs[0].base_ref, "main");
-        assert_eq!(prs[0].author, "linus");
+        assert_eq!(prs_page.items.len(), 1);
+        assert_eq!(prs_page.items[0].number, 12);
+        assert_eq!(prs_page.items[0].head_ref, "feat/bb");
+        assert_eq!(prs_page.items[0].base_ref, "main");
+        assert_eq!(prs_page.items[0].author, "linus");
+        assert_eq!(prs_page.total_count, Some(48));
+        assert_eq!(
+            prs_page.next_cursor.as_deref(),
+            Some("https://api.bitbucket.org/2.0/repositories/acme/app/pullrequests?state=OPEN&page=2")
+        );
+        assert!(prs_page.truncated);
 
-        let diffstat = parse_bitbucket_diffstat(
-            br#"{"values":[{"status":"modified","lines_added":14,"lines_removed":3,"new":{"path":"src/lib.rs"}}]}"#,
+        let diffstat_page = parse_bitbucket_diffstat(
+            br#"{"size": 1, "values":[{"status":"modified","lines_added":14,"lines_removed":3,"new":{"path":"src/lib.rs"}}]}"#,
         )
         .unwrap();
-        assert_eq!(diffstat.len(), 1);
-        assert_eq!(diffstat[0].path, "src/lib.rs");
-        assert_eq!(diffstat[0].lines_added, 14);
+        assert_eq!(diffstat_page.items.len(), 1);
+        assert_eq!(diffstat_page.items[0].path, "src/lib.rs");
+        assert_eq!(diffstat_page.items[0].lines_added, 14);
+        assert_eq!(diffstat_page.total_count, Some(1));
+        assert_eq!(diffstat_page.next_cursor, None);
+        assert!(!diffstat_page.truncated);
 
-        let issues = parse_bitbucket_issues(
+        let issues_page = parse_bitbucket_issues(
             br#"{"values":[{"id":5,"title":"Memory leak","state":"new","kind":"bug","priority":"major","updated_on":"2026-02-02T00:00:00Z","reporter":{"nickname":"ada"}}]}"#,
         )
         .unwrap();
-        assert_eq!(issues[0].number, 5);
-        assert_eq!(issues[0].labels, vec!["bug", "major"]);
+        assert_eq!(issues_page.items[0].number, 5);
+        assert_eq!(issues_page.items[0].labels, vec!["bug", "major"]);
+        assert_eq!(issues_page.total_count, None);
+        assert!(!issues_page.truncated);
 
         let comment = parse_bitbucket_comment(
             br#"{"id":77,"content":{"raw":"Looks solid"},"links":{"html":{"href":"https://bitbucket.org/acme/app/pull-requests/12#comment-77"}}}"#,
@@ -513,5 +591,33 @@ mod tests {
         .unwrap();
         assert_eq!(comment.id, "77");
         assert_eq!(comment.body, "Looks solid");
+    }
+
+    #[test]
+    fn bitbucket_next_url_validator_accepts_only_https_api_bitbucket_org() {
+        assert!(validate_bitbucket_next_url(
+            "https://api.bitbucket.org/2.0/repositories/acme/app/pullrequests?page=2"
+        )
+        .is_ok());
+        assert!(validate_bitbucket_next_url(
+            "http://api.bitbucket.org/2.0/repositories/acme/app/pullrequests?page=2"
+        )
+        .is_err());
+        assert!(validate_bitbucket_next_url(
+            "https://evil.example/2.0/repositories/acme/app/pullrequests?page=2"
+        )
+        .is_err());
+        assert!(validate_bitbucket_next_url(
+            "https://api.bitbucket.org.evil.example/2.0/repositories/acme/app/pullrequests?page=2"
+        )
+        .is_err());
+        assert!(
+            validate_bitbucket_next_url("https://127.0.0.1/2.0/repositories/acme/app").is_err()
+        );
+        assert!(validate_bitbucket_next_url(
+            "https://user:pass@api.bitbucket.org/2.0/repositories/acme/app/pullrequests?page=2"
+        )
+        .is_err());
+        assert!(validate_bitbucket_next_url("https://api.bitbucket.org/internal/admin").is_err());
     }
 }

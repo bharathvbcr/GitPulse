@@ -1,14 +1,19 @@
 <script lang="ts">
   import { fade, scale } from "svelte/transition";
-  import { Check, ExternalLink, GitPullRequest, Import, LoaderCircle, MessageSquarePlus, RefreshCw, X } from "@lucide/svelte";
+  import { AlertTriangle, Check, ExternalLink, GitPullRequest, Import, LoaderCircle, MessageSquarePlus, RefreshCw, X } from "@lucide/svelte";
   import {
+    collectForgeWarnings,
     discoverForgeRemote,
     forgeKindLabel,
     forgePrNoun,
+    formatForgeCount,
+    formatForgeTruncationNotice,
     importJiraIssues,
     importLinearIssues,
     importTasksToWorkbench,
     loadForgeContext,
+    loadForgePage,
+    mergeForgePageIntoContext,
     postForgeNote,
     type ForgeKind,
     type ForgeNoteReceipt,
@@ -20,21 +25,25 @@
   import { currentRepoPath } from "../../stores/repoStore";
   import { LAYERS } from "../../ui/layers";
   import { trapFocus } from "../../ui/focusTrap";
+  import { LIST_PREVIEW_ROWS, previewSlice } from "../../ui/previewList";
   import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../../ui/transitions";
   import { formatError } from "../../ui/formatError";
   import { openExternal } from "../../desktop/openExternal";
   import Checkbox from "../Checkbox.svelte";
+  import ListPreviewToggle from "../ListPreviewToggle.svelte";
 
   let {
     isOpen = false,
     initialTab = "forge",
     repositoryId = null,
+    initialForgeContext = null,
     onClose,
     onImported,
   }: {
     isOpen?: boolean;
     initialTab?: "forge" | "trackers";
     repositoryId?: string | null;
+    initialForgeContext?: GitHubContext | null;
     onClose?: () => void;
     onImported?: (tasks: Task[]) => void;
   } = $props();
@@ -50,10 +59,42 @@
   let manualKind = $state<ForgeKind>("git_lab");
   let manualHost = $state("gitlab.com");
   let manualFullPath = $state("");
-  let forgeContext = $state<GitHubContext | null>(null);
+  let loadedForgeContext = $state<GitHubContext | null>(null);
+  const forgeContext = $derived(loadedForgeContext ?? initialForgeContext);
   let selectedPrNumber = $state<number | null>(null);
+  const activeSelectedPrNumber = $derived(selectedPrNumber ?? forgeContext?.pull_requests[0]?.number ?? null);
+  let prsExpanded = $state(false);
+  let loadingMorePrs = $state(false);
   let noteBody = $state("");
   let lastReceipt = $state<ForgeNoteReceipt | null>(null);
+
+  const visiblePrs = $derived(
+    forgeContext ? previewSlice(forgeContext.pull_requests, prsExpanded, LIST_PREVIEW_ROWS) : [],
+  );
+  const truncationNotice = $derived(
+    forgeContext ? formatForgeTruncationNotice(forgeContext, manualKind) : null,
+  );
+  const forgeWarnings = $derived(forgeContext ? collectForgeWarnings(forgeContext) : []);
+  const remainingPrCount = $derived(
+    forgeContext &&
+      typeof forgeContext.prs_total === "number" &&
+      forgeContext.prs_total > forgeContext.pull_requests.length
+      ? forgeContext.prs_total - forgeContext.pull_requests.length
+      : null,
+  );
+  const prSummaryShortNoun = $derived(manualKind === "git_lab" ? "MRs" : "PRs");
+  const prToggleNoun = $derived(manualKind === "git_lab" ? "merge requests" : "pull requests");
+  const prShowingLabel = $derived.by(() => {
+    if (!forgeContext || forgeContext.pull_requests.length === 0) return null;
+    const loaded = forgeContext.pull_requests.length;
+    const total = forgeContext.prs_total;
+    if (loaded <= visiblePrs.length && !forgeContext.prs_truncated && typeof total !== "number") {
+      return null;
+    }
+    const loadedSuffix = forgeContext.prs_truncated && typeof total !== "number" ? "+" : "";
+    const totalPart = typeof total === "number" ? ` (${total.toLocaleString()} total)` : "";
+    return `Showing ${visiblePrs.length} of ${loaded.toLocaleString()}${loadedSuffix} loaded${totalPart}`;
+  });
 
   // Trackers state
   let trackerKind = $state<"linear" | "jira">("linear");
@@ -103,8 +144,10 @@
         manualHost = found.host;
         manualFullPath = found.full_path;
         if (found.kind !== "git_hub") {
-          forgeContext = await loadForgeContext(found);
-          selectedPrNumber = forgeContext.pull_requests[0]?.number ?? null;
+          const ctx = await loadForgeContext(found);
+          loadedForgeContext = ctx;
+          prsExpanded = false;
+          selectedPrNumber = ctx.pull_requests[0]?.number ?? null;
         }
       }
     } catch (err) {
@@ -124,9 +167,13 @@
     error = null;
     notice = null;
     try {
-      forgeContext = await loadForgeContext(ref);
-      selectedPrNumber = forgeContext.pull_requests[0]?.number ?? null;
-      notice = `Loaded ${forgeContext.pull_requests.length} ${forgePrNoun(ref.kind)}(s) and ${forgeContext.workflow_runs.length} pipeline(s) from ${forgeKindLabel(ref.kind)}.`;
+      const ctx = await loadForgeContext(ref);
+      loadedForgeContext = ctx;
+      prsExpanded = false;
+      selectedPrNumber = ctx.pull_requests[0]?.number ?? null;
+      const prCountText = formatForgeCount(ctx.pull_requests.length, ctx.prs_total, ctx.prs_truncated);
+      const runCountText = formatForgeCount(ctx.workflow_runs.length, ctx.runs_total, ctx.runs_truncated);
+      notice = `Loaded ${prCountText} ${forgePrNoun(ref.kind)}(s) and ${runCountText} pipeline(s) from ${forgeKindLabel(ref.kind)}.`;
     } catch (err) {
       error = formatError(err);
     } finally {
@@ -134,18 +181,42 @@
     }
   }
 
+  async function handleLoadMorePrs() {
+    const ctx = forgeContext;
+    const cursor = ctx?.prs_next_cursor;
+    if (!ctx || !cursor || loadingMorePrs) return;
+    const ref: ForgeRepoRef = currentForgeRef() ?? {
+      kind: manualKind,
+      host: ctx.host || manualHost,
+      owner: ctx.owner,
+      name: ctx.repo,
+      full_path: `${ctx.owner}/${ctx.repo}`,
+    };
+    loadingMorePrs = true;
+    error = null;
+    try {
+      const page = await loadForgePage(ref, "pull_requests", cursor);
+      loadedForgeContext = mergeForgePageIntoContext(ctx, page);
+    } catch (err) {
+      error = formatError(err);
+    } finally {
+      loadingMorePrs = false;
+    }
+  }
+
   async function handlePostNote(event: SubmitEvent) {
     event.preventDefault();
     const ref = currentForgeRef();
-    if (!ref || selectedPrNumber === null || !noteBody.trim()) return;
+    const targetPr = activeSelectedPrNumber;
+    if (!ref || targetPr === null || !noteBody.trim()) return;
     busy = true;
     error = null;
     notice = null;
     try {
-      const receipt = await postForgeNote(ref, selectedPrNumber, noteBody.trim());
+      const receipt = await postForgeNote(ref, targetPr, noteBody.trim());
       lastReceipt = receipt;
       noteBody = "";
-      notice = `Posted note #${receipt.id} on ${forgePrNoun(ref.kind)} !${selectedPrNumber}.`;
+      notice = `Posted note #${receipt.id} on ${forgePrNoun(ref.kind)} !${targetPr}.`;
     } catch (err) {
       error = formatError(err);
     } finally {
@@ -313,14 +384,46 @@
 
           {#if forgeContext}
             <div class="flex flex-col gap-3" data-testid="forge-context-view">
-              <div class="text-meta text-textMuted">
-                {forgeContext.owner}/{forgeContext.repo} · {forgeContext.pull_requests.length} open · {forgeContext.issues.length} issue(s) · {forgeContext.workflow_runs.length} pipeline(s)
+              {#if truncationNotice}
+                <div class="gp-notice text-meta" data-tone="warn" role="status" data-testid="forge-truncation-notice">
+                  <AlertTriangle size={14} class="shrink-0 mt-0.5" style="color: var(--gp-notice-ink)" />
+                  <span>{truncationNotice}</span>
+                </div>
+              {/if}
+
+              {#if forgeWarnings.length > 0}
+                <div class="gp-notice text-meta flex-col! gap-1!" data-tone="warn" role="status" data-testid="forge-warnings-notice">
+                  {#each forgeWarnings as warning (warning)}
+                    <div class="flex items-start gap-2">
+                      <AlertTriangle size={13} class="shrink-0 mt-0.5" style="color: var(--gp-notice-ink)" />
+                      <span>{warning}</span>
+                    </div>
+                  {/each}
+                </div>
+              {/if}
+
+              <div class="flex items-center justify-between gap-2 flex-wrap text-meta text-textMuted tabular-nums" data-testid="forge-summary-row">
+                <div>
+                  <span class="font-mono text-textPrimary">{forgeContext.owner}/{forgeContext.repo}</span>
+                  <span> · {formatForgeCount(forgeContext.pull_requests.length, forgeContext.prs_total, forgeContext.prs_truncated)} {prSummaryShortNoun}</span>
+                  <span> · {formatForgeCount(forgeContext.issues.length, forgeContext.issues_total, forgeContext.issues_truncated)} issues</span>
+                  <span> · {formatForgeCount(forgeContext.workflow_runs.length, forgeContext.runs_total, forgeContext.runs_truncated)} pipelines</span>
+                </div>
+                {#if prShowingLabel}
+                  <span class="text-micro text-textMuted" data-testid="forge-pr-showing-count">
+                    {prShowingLabel}
+                  </span>
+                {/if}
               </div>
 
-              {#if forgeContext.pull_requests.length > 0}
-                <ul class="flex flex-col gap-1.5">
-                  {#each forgeContext.pull_requests as pr (pr.number)}
-                    <li class="gp-card p-2.5 flex items-center justify-between gap-2 bg-background/40">
+              {#if visiblePrs.length > 0}
+                <ul class="flex flex-col gap-1.5" data-testid="forge-pr-list">
+                  {#each visiblePrs as pr (pr.number)}
+                    {@const isSelected = activeSelectedPrNumber === pr.number}
+                    <li
+                      class="gp-card p-2.5 flex items-center justify-between gap-2 transition-colors {isSelected ? 'bg-surfaceElevated/60 border-accent/65' : 'bg-background/40'}"
+                      data-selected={isSelected ? "true" : undefined}
+                    >
                       <button
                         type="button"
                         class="text-left min-w-0 flex-1"
@@ -343,8 +446,41 @@
                 </ul>
               {/if}
 
+              {#if forgeContext.pull_requests.length > LIST_PREVIEW_ROWS || forgeContext.prs_next_cursor}
+                <div class="flex items-center gap-2" data-testid="forge-pr-pagination-bar">
+                  {#if forgeContext.pull_requests.length > LIST_PREVIEW_ROWS}
+                    <div class="flex-1 min-w-0">
+                      <ListPreviewToggle
+                        total={forgeContext.pull_requests.length}
+                        noun={prToggleNoun}
+                        bind:expanded={prsExpanded}
+                      />
+                    </div>
+                  {/if}
+                  {#if forgeContext.prs_next_cursor}
+                    <button
+                      type="button"
+                      class="gp-btn shrink-0 tabular-nums"
+                      data-size="sm"
+                      disabled={busy || loadingMorePrs}
+                      onclick={() => void handleLoadMorePrs()}
+                      data-testid="forge-load-more-prs-btn"
+                    >
+                      {#if loadingMorePrs}
+                        <LoaderCircle size={11} class="animate-spin" />
+                        <span>Loading…</span>
+                      {:else if remainingPrCount !== null}
+                        <span>Load more ({remainingPrCount.toLocaleString()} remaining)</span>
+                      {:else}
+                        <span>Load more</span>
+                      {/if}
+                    </button>
+                  {/if}
+                </div>
+              {/if}
+
               <form class="gp-card p-3 bg-background/60 flex flex-col gap-2" onsubmit={handlePostNote}>
-                <div class="gp-label">Post review note on {forgePrNoun(manualKind)} {selectedPrNumber !== null ? `!${selectedPrNumber}` : "(select one above)"}</div>
+                <div class="gp-label">Post review note on {forgePrNoun(manualKind)} {activeSelectedPrNumber !== null ? `!${activeSelectedPrNumber}` : "(select one above)"}</div>
                 <textarea
                   class="gp-field-multi min-h-20"
                   placeholder="Write a review note…"
@@ -362,7 +498,7 @@
                     class="gp-btn"
                     data-variant="primary"
                     data-size="sm"
-                    disabled={busy || selectedPrNumber === null || !noteBody.trim()}
+                    disabled={busy || activeSelectedPrNumber === null || !noteBody.trim()}
                     data-testid="forge-post-note-btn"
                   >
                     <MessageSquarePlus size={11} />

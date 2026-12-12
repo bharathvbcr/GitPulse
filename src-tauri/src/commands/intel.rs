@@ -571,6 +571,24 @@ pub async fn cmd_forge_load_context(
     off_thread(move || Ok(crate::github::forge::load_non_github_forge_context(&repo))).await
 }
 
+/// Load a single subsequent page of pull/merge requests, issues, or pipelines from GitLab or Bitbucket.
+#[tauri::command(async)]
+pub async fn cmd_forge_load_page(
+    repo: crate::github::forge::ForgeRepoRef,
+    section: crate::github::forge::ForgePageSection,
+    cursor: Option<String>,
+    per_page: Option<u32>,
+) -> Result<crate::github::forge::ForgeSectionPage, IpcError> {
+    off_thread(move || {
+        crate::github::forge::load_non_github_forge_page(
+            &repo,
+            section,
+            &crate::github::forge::ForgePageRequest { cursor, per_page },
+        )
+    })
+    .await
+}
+
 /// Post a note/comment on a GitLab MR or Bitbucket PR.
 #[tauri::command(async)]
 pub async fn cmd_forge_post_note(

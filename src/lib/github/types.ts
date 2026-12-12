@@ -256,10 +256,22 @@ export interface GitHubContext extends GitHubContextBase {
   pull_requests: PullRequestInfo[];
   /** True when more open PRs exist than the display cap kept. */
   prs_truncated?: boolean;
+  /** Upstream total count of open PRs/MRs when reported by the forge. */
+  prs_total?: number;
+  /** Opaque pagination cursor for loading the next page of PRs/MRs. */
+  prs_next_cursor?: string;
   /** Set when the pull-request listing could not run or be parsed. */
   prs_error?: string | null;
   issues: IssueInfo[];
   /** True when more open issues exist than the display cap kept. */
   issues_truncated: boolean;
+  /** Upstream total count of open issues when reported by the forge. */
+  issues_total?: number;
+  /** Opaque pagination cursor for loading the next page of issues. */
+  issues_next_cursor?: string;
   issues_error?: string | null;
+  /** Upstream total count of workflow runs / pipelines when reported by the forge. */
+  runs_total?: number;
+  /** Opaque pagination cursor for loading the next page of workflow runs / pipelines. */
+  runs_next_cursor?: string;
 }
