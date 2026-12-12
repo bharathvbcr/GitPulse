@@ -526,7 +526,7 @@ export function createSessionLifecycle(options: {
       if (disposed || id !== target || closing) return "failed";
       input?.dispose();
       input = null;
-      state("error", `Could not reconnect to the terminal after the host restarted. ${describeError(lastError, "terminal")}`);
+      state("error", `Couldn't reconnect to the terminal after the host restarted. ${describeError(lastError, "terminal")}`);
       lastLaunch = "failed";
       return "failed";
     })().finally(() => { reattaching = null; });

@@ -999,7 +999,7 @@ describe("frontend-coordinated session reattach", () => {
 
       expect(attach).toHaveBeenCalledTimes(3); // 1 initial + 2 retries
       expect(f.hooks.warning).not.toHaveBeenCalled();
-      expect(f.hooks.state).toHaveBeenLastCalledWith("error", expect.stringContaining("Could not reconnect"));
+      expect(f.hooks.state).toHaveBeenLastCalledWith("error", expect.stringContaining("Couldn't reconnect"));
       expect(f.owner.write("blocked\n")).toBe(false);
       expect(get(f.registry)).toHaveLength(1);
 
