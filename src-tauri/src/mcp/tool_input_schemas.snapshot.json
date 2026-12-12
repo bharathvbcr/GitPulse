@@ -4125,5 +4125,75 @@
       "branch"
     ],
     "type": "object"
+  },
+  "waylode_pr_cluster": {
+    "additionalProperties": false,
+    "properties": {
+      "base": {
+        "description": "Optional target base branch or ref (defaults to the repository default base) (at most 256 bytes)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
+      "prs": {
+        "description": "Optional PR numbers to inspect (e.g. [\"42\", \"43\"]); omit to cluster all locally fetched PR refs (at most 256 items, each at most 20 bytes)",
+        "items": {
+          "maxLength": 20,
+          "type": "string"
+        },
+        "maxItems": 256,
+        "type": "array"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
+  "waylode_pr_plan": {
+    "additionalProperties": false,
+    "properties": {
+      "base": {
+        "description": "Optional target base branch or ref (defaults to the repository default base) (at most 256 bytes)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
+      "method": {
+        "description": "Merge method used in planned gh commands ('merge', 'squash', or 'rebase'; defaults to 'squash')",
+        "enum": [
+          "merge",
+          "squash",
+          "rebase"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
+      "prs": {
+        "description": "Optional PR numbers to include in the dry-run plan; omit to plan all locally fetched PR refs (at most 256 items, each at most 20 bytes)",
+        "items": {
+          "maxLength": 20,
+          "type": "string"
+        },
+        "maxItems": 256,
+        "type": "array"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
   }
 }

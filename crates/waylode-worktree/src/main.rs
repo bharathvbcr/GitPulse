@@ -203,6 +203,15 @@ SUBCOMMANDS:
 
     ref-inventory        Read-only inventory of non-standard ref namespaces (refs/backup, refs/gitpulse, etc.)
       --repo <path>      Repository checkout path (required)
+
+    pr                   Local-first PR ref sync, canonical patch-ID clustering, and quarantined dry-run planner
+      sync | cluster | dry-run  Action (positional, required)
+      --repo <path>      Repository checkout path (required)
+      --remote <name>    Remote name for pr sync / cluster --sync (default: origin)
+      --base <ref>       Target base branch/ref (defaults to repo default base)
+      --prs <n1,n2>      Comma-separated PR numbers to filter (or repeatable --pr <n>)
+      --sync             Fetch PR head refs before clustering (pr cluster only)
+      --method <m>       Merge method for dry-run gh commands: merge, squash, or rebase (default: squash)
 ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -371,6 +380,15 @@ enum Subcommand {
     },
     RefInventory {
         repo: String,
+    },
+    Pr {
+        repo: String,
+        action: String,
+        remote: Option<String>,
+        base: Option<String>,
+        prs: Vec<u64>,
+        sync: bool,
+        method: Option<String>,
     },
 }
 
@@ -1183,6 +1201,87 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
             }
             Subcommand::RefInventory {
                 repo: require_flag(repo, "--repo", "ref-inventory").map_err(map_err)?,
+            }
+        }
+        "pr" => {
+            let mut repo = None;
+            let mut action: Option<String> = None;
+            let mut remote = None;
+            let mut base = None;
+            let mut prs: Vec<u64> = Vec::new();
+            let mut sync = false;
+            let mut method = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "sync" | "cluster" | "dry-run" if action.is_none() => {
+                        action = Some(rest[i].clone());
+                    }
+                    "--action" => {
+                        action = Some(take_val(rest, &mut i, "--action").map_err(map_err)?);
+                    }
+                    "--repo" => repo = Some(take_val(rest, &mut i, "--repo").map_err(map_err)?),
+                    "--remote" => {
+                        remote = Some(take_val(rest, &mut i, "--remote").map_err(map_err)?)
+                    }
+                    "--base" => base = Some(take_val(rest, &mut i, "--base").map_err(map_err)?),
+                    "--method" => {
+                        method = Some(take_val(rest, &mut i, "--method").map_err(map_err)?)
+                    }
+                    "--sync" => sync = true,
+                    "--pr" => {
+                        let raw = take_val(rest, &mut i, "--pr").map_err(map_err)?;
+                        let parsed = raw
+                            .trim()
+                            .trim_start_matches('#')
+                            .parse::<u64>()
+                            .map_err(|_| (json_mode, format!("invalid PR number {raw:?}")))?;
+                        if parsed == 0 {
+                            return Err((json_mode, "PR number must be >= 1".to_string()));
+                        }
+                        prs.push(parsed);
+                    }
+                    "--prs" => {
+                        let raw = take_val(rest, &mut i, "--prs").map_err(map_err)?;
+                        let mut parts = Vec::new();
+                        split_csv_into(&raw, &mut parts).map_err(map_err)?;
+                        for item in parts {
+                            let parsed =
+                                item.trim().trim_start_matches('#').parse::<u64>().map_err(
+                                    |_| (json_mode, format!("invalid PR number {item:?}")),
+                                )?;
+                            if parsed == 0 {
+                                return Err((json_mode, "PR number must be >= 1".to_string()));
+                            }
+                            prs.push(parsed);
+                        }
+                    }
+                    other => {
+                        return Err((json_mode, format!("unknown flag or action for pr: {other}")))
+                    }
+                }
+                i += 1;
+            }
+            let action = action.ok_or_else(|| {
+                (
+                    json_mode,
+                    "pr requires an action: sync, cluster, or dry-run".to_string(),
+                )
+            })?;
+            if !matches!(action.as_str(), "sync" | "cluster" | "dry-run") {
+                return Err((
+                    json_mode,
+                    format!("invalid pr action {action:?} (expected sync, cluster, or dry-run)"),
+                ));
+            }
+            Subcommand::Pr {
+                repo: require_flag(repo, "--repo", "pr").map_err(map_err)?,
+                action,
+                remote,
+                base,
+                prs,
+                sync,
+                method,
             }
         }
         other => {
@@ -2517,6 +2616,62 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 "inventory": inventory,
             }))
         }
+        Subcommand::Pr {
+            repo,
+            action,
+            remote,
+            base,
+            prs,
+            sync,
+            method,
+        } => {
+            let pr_filter = if prs.is_empty() {
+                None
+            } else {
+                Some(prs.as_slice())
+            };
+            match action.as_str() {
+                "sync" => {
+                    let report = waylode_lib::engine::pr_planner::sync_pr_refs(
+                        &repo,
+                        remote.as_deref(),
+                        pr_filter,
+                        base.as_deref(),
+                    )
+                    .map_err(CommandError::into_message)?;
+                    serde_json::to_value(report).map_err(|e| e.to_string())
+                }
+                "cluster" => {
+                    if sync {
+                        let _ = waylode_lib::engine::pr_planner::sync_pr_refs(
+                            &repo,
+                            remote.as_deref(),
+                            pr_filter,
+                            base.as_deref(),
+                        )
+                        .map_err(CommandError::into_message)?;
+                    }
+                    let report = waylode_lib::engine::pr_planner::cluster_prs(
+                        &repo,
+                        base.as_deref(),
+                        pr_filter,
+                    )
+                    .map_err(CommandError::into_message)?;
+                    serde_json::to_value(report).map_err(|e| e.to_string())
+                }
+                "dry-run" => {
+                    let report = waylode_lib::engine::pr_planner::plan_prs(
+                        &repo,
+                        base.as_deref(),
+                        pr_filter,
+                        method.as_deref(),
+                    )
+                    .map_err(CommandError::into_message)?;
+                    serde_json::to_value(report).map_err(|e| e.to_string())
+                }
+                other => Err(format!("invalid pr action {other:?}")),
+            }
+        }
     }
 }
 
@@ -3332,5 +3487,148 @@ mod tests {
         assert_eq!(batch["outcomes"][2]["ok"], json!(true));
         assert_eq!(run_git(repo, &["show", "main:one.txt"]), "one");
         assert_eq!(run_git(repo, &["show", "main:two.txt"]), "two");
+    }
+
+    #[test]
+    fn parse_cli_pr_subcommands() {
+        let args = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        assert_eq!(
+            parse_cli(&args(&[
+                "pr", "sync", "--repo", "/tmp/r", "--remote", "upstream", "--prs", "10,12",
+                "--json"
+            ])),
+            Ok(Invocation::Command {
+                json: true,
+                cmd: Subcommand::Pr {
+                    repo: "/tmp/r".to_string(),
+                    action: "sync".to_string(),
+                    remote: Some("upstream".to_string()),
+                    base: None,
+                    prs: vec![10, 12],
+                    sync: false,
+                    method: None,
+                },
+            })
+        );
+
+        assert_eq!(
+            parse_cli(&args(&[
+                "pr", "cluster", "--repo", "/tmp/r", "--base", "main", "--sync", "--json"
+            ])),
+            Ok(Invocation::Command {
+                json: true,
+                cmd: Subcommand::Pr {
+                    repo: "/tmp/r".to_string(),
+                    action: "cluster".to_string(),
+                    remote: None,
+                    base: Some("main".to_string()),
+                    prs: vec![],
+                    sync: true,
+                    method: None,
+                },
+            })
+        );
+
+        assert_eq!(
+            parse_cli(&args(&[
+                "pr", "dry-run", "--repo", "/tmp/r", "--method", "rebase", "--pr", "#42", "--json"
+            ])),
+            Ok(Invocation::Command {
+                json: true,
+                cmd: Subcommand::Pr {
+                    repo: "/tmp/r".to_string(),
+                    action: "dry-run".to_string(),
+                    remote: None,
+                    base: None,
+                    prs: vec![42],
+                    sync: false,
+                    method: Some("rebase".to_string()),
+                },
+            })
+        );
+
+        assert!(parse_cli(&args(&["pr", "--repo", "/tmp/r"])).is_err());
+        assert!(parse_cli(&args(&["pr", "merge", "--repo", "/tmp/r"])).is_err());
+    }
+
+    #[test]
+    fn execute_pr_sync_cluster_and_dry_run_end_to_end() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("remote.git");
+        let work = tmp.path().join("repo");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        run_git(&bare, &["init", "--bare", "-b", "main"]);
+        run_git(&work, &["init", "-b", "main"]);
+        run_git(&work, &["config", "user.name", "Test"]);
+        run_git(&work, &["config", "user.email", "test@example.com"]);
+        run_git(&work, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        std::fs::write(work.join("base.txt"), "base\n").unwrap();
+        run_git(&work, &["add", "base.txt"]);
+        run_git(&work, &["commit", "-q", "-m", "initial"]);
+        run_git(&work, &["push", "-q", "-u", "origin", "main"]);
+
+        // PR #1 and duplicate PR #2
+        for (pr, msg) in [(1u64, "feat one"), (2u64, "feat one dup")] {
+            run_git(&work, &["checkout", "-q", "--detach", "main"]);
+            std::fs::write(work.join("feat.txt"), "hello\n").unwrap();
+            run_git(&work, &["add", "feat.txt"]);
+            run_git(&work, &["commit", "-q", "-m", msg]);
+            let oid = run_git(&work, &["rev-parse", "HEAD"]);
+            run_git(
+                &work,
+                &[
+                    "push",
+                    "-q",
+                    bare.to_str().unwrap(),
+                    &format!("{oid}:refs/pull/{pr}/head"),
+                ],
+            );
+            run_git(&work, &["checkout", "-q", "main"]);
+        }
+
+        let repo_str = work.to_string_lossy().to_string();
+
+        let synced = execute_subcommand(Subcommand::Pr {
+            repo: repo_str.clone(),
+            action: "sync".to_string(),
+            remote: Some("origin".to_string()),
+            base: Some("main".to_string()),
+            prs: vec![],
+            sync: false,
+            method: None,
+        })
+        .expect("pr sync");
+        assert_eq!(synced["ok"], json!(true));
+        assert_eq!(synced["synced"].as_array().unwrap().len(), 2);
+
+        let clustered = execute_subcommand(Subcommand::Pr {
+            repo: repo_str.clone(),
+            action: "cluster".to_string(),
+            remote: None,
+            base: Some("main".to_string()),
+            prs: vec![],
+            sync: false,
+            method: None,
+        })
+        .expect("pr cluster");
+        assert_eq!(clustered["ok"], json!(true));
+        assert_eq!(clustered["unique_clusters"], json!(1));
+        assert_eq!(clustered["duplicate_count"], json!(1));
+
+        let planned = execute_subcommand(Subcommand::Pr {
+            repo: repo_str,
+            action: "dry-run".to_string(),
+            remote: None,
+            base: Some("main".to_string()),
+            prs: vec![],
+            sync: false,
+            method: Some("squash".to_string()),
+        })
+        .expect("pr dry-run");
+        assert_eq!(planned["ok"], json!(true));
+        assert_eq!(planned["ready_count"], json!(1));
+        assert_eq!(planned["duplicate_count"], json!(1));
     }
 }
