@@ -671,15 +671,25 @@ struct SessionEntry {
     last_output_ms: Arc<AtomicU64>,
 }
 
-struct ProxyThreadGuard(Mutex<Option<std::sync::mpsc::Sender<()>>>);
+struct ProxyThreadGuard(
+    Mutex<
+        Option<(
+            std::sync::mpsc::Sender<()>,
+            Option<crate::isolation::ephemeral_ca::EphemeralCaCertFile>,
+        )>,
+    >,
+);
 
 impl ProxyThreadGuard {
-    fn new(tx: std::sync::mpsc::Sender<()>) -> Self {
-        Self(Mutex::new(Some(tx)))
+    fn new(
+        tx: std::sync::mpsc::Sender<()>,
+        ca_cert_file: Option<crate::isolation::ephemeral_ca::EphemeralCaCertFile>,
+    ) -> Self {
+        Self(Mutex::new(Some((tx, ca_cert_file))))
     }
 
     fn stop(&self) {
-        if let Some(tx) = self
+        if let Some((tx, _ca_cert_file)) = self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -702,6 +712,7 @@ struct ContainerLaneState {
     isolated_git: crate::isolation::git_boundary::IsolatedGitLane,
     lane_root: std::path::PathBuf,
     proxy_shutdown: Option<std::sync::mpsc::Sender<()>>,
+    _ca_cert_file: Option<crate::isolation::ephemeral_ca::EphemeralCaCertFile>,
     preserve_on_drop: bool,
 }
 
@@ -807,14 +818,17 @@ impl Drop for ContainerLaneGuard {
 struct EgressProxyThread {
     addr: String,
     shutdown: std::sync::mpsc::Sender<()>,
+    ca_cert_file: Option<crate::isolation::ephemeral_ca::EphemeralCaCertFile>,
 }
 
 fn spawn_egress_proxy_thread(
     policy: crate::isolation::policy::EgressPolicy,
     secrets: crate::isolation::egress_proxy::ProxySecretStore,
     auth_token: String,
+    session_tag: &str,
 ) -> Result<EgressProxyThread, String> {
-    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<String, String>>();
+    let (ready_tx, ready_rx) =
+        std::sync::mpsc::channel::<Result<(String, Option<String>), String>>();
     let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
     // One proxy thread per isolated session, supervised so a panic is
     // recorded in Diagnostics; the proxy's accept loop runs on this thread's
@@ -845,7 +859,8 @@ fn spawn_egress_proxy_thread(
                 {
                     Ok((handle, server)) => {
                         let addr = handle.addr.to_string();
-                        let _ = ready_tx.send(Ok(addr));
+                        let ca_cert_pem = handle.ca_cert_pem.clone();
+                        let _ = ready_tx.send(Ok((addr, ca_cert_pem)));
                         let stop = tokio::task::spawn_blocking(move || {
                             let _ = stop_rx.recv();
                         });
@@ -865,12 +880,25 @@ fn spawn_egress_proxy_thread(
         },
     )
     .map_err(|e| format!("failed to spawn egress proxy thread: {e}"))?;
-    let addr = ready_rx
+    let (addr, ca_cert_pem) = ready_rx
         .recv()
         .map_err(|_| "egress proxy thread exited before reporting listen address".to_owned())??;
+    let ca_cert_file = match ca_cert_pem {
+        Some(pem) => {
+            match crate::isolation::ephemeral_ca::EphemeralCaCertFile::create(session_tag, &pem) {
+                Ok(file) => Some(file),
+                Err(err) => {
+                    let _ = stop_tx.send(());
+                    return Err(err);
+                }
+            }
+        }
+        None => None,
+    };
     Ok(EgressProxyThread {
         addr,
         shutdown: stop_tx,
+        ca_cert_file,
     })
 }
 
@@ -5196,12 +5224,24 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                     effective_spec.egress.clone(),
                     secrets,
                     proxy_auth_token.clone(),
+                    &session_id,
                 )
                 .map_err(CommandError::plain)?;
                 proxy_url_override =
                     Some(format!("http://waylode:{proxy_auth_token}@{}", proxy.addr));
                 effective_spec.egress_proxy_addr = Some(proxy.addr);
-                os_sandbox_proxy = Some(Arc::new(ProxyThreadGuard::new(proxy.shutdown)));
+                effective_spec.egress_ca_cert_path = proxy
+                    .ca_cert_file
+                    .as_ref()
+                    .map(|f| f.path.to_string_lossy().into_owned());
+                os_sandbox_proxy = Some(Arc::new(ProxyThreadGuard::new(
+                    proxy.shutdown,
+                    proxy.ca_cert_file,
+                )));
+            }
+            if effective_spec.owner == crate::isolation::policy::SandboxOwner::WaylodeBwrap {
+                effective_spec.linux_net_helper_verified =
+                    crate::isolation::os_sandbox::has_linux_net_helper();
             }
             effective_isolation = Some(effective_spec.effective());
             prepare_os_sandbox_pty_command(
@@ -5281,6 +5321,9 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 });
 
             let mut proxy_shutdown: Option<std::sync::mpsc::Sender<()>> = None;
+            let mut ca_cert_file: Option<crate::isolation::ephemeral_ca::EphemeralCaCertFile> =
+                None;
+            let mut extra_ro_mounts: Vec<String> = Vec::new();
             let mut egress_proxy_addr = spec.egress_proxy_addr.clone();
             let mut container_env: HashMap<String, String> = HashMap::new();
             if spec.starts_egress_proxy() {
@@ -5293,6 +5336,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                     spec.egress.clone(),
                     secrets,
                     proxy_auth_token.clone(),
+                    &lane_id,
                 ) {
                     Ok(proxy) => proxy,
                     Err(err) => {
@@ -5310,8 +5354,23 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                     &spec.egress,
                     &gateway_url,
                 );
+                container_env.insert("WAYLODE_SANDBOX_PROXY".to_owned(), gateway_url);
+                if let Some(ref cert_file) = proxy.ca_cert_file {
+                    extra_ro_mounts.push(format!(
+                        "{}:{}:ro",
+                        cert_file.path.display(),
+                        crate::isolation::os_sandbox::SANDBOX_CA_CERT_PATH
+                    ));
+                    for var in ["SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE"] {
+                        container_env.insert(
+                            var.to_owned(),
+                            crate::isolation::os_sandbox::SANDBOX_CA_CERT_PATH.to_owned(),
+                        );
+                    }
+                }
                 egress_proxy_addr = Some(proxy.addr);
                 proxy_shutdown = Some(proxy.shutdown);
+                ca_cert_file = proxy.ca_cert_file;
             }
 
             if let Err(err) =
@@ -5324,10 +5383,10 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                     git_common_dir,
                     limits,
                     egress: spec.egress.clone(),
-                    egress_proxy_addr,
+                    egress_proxy_addr: egress_proxy_addr.clone(),
                     env: container_env,
                     command: vec!["sleep".to_owned(), "infinity".to_owned()],
-                    extra_ro_mounts: Vec::new(),
+                    extra_ro_mounts,
                     use_linux_named_caches: true,
                 })
             {
@@ -5337,12 +5396,26 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 let _ = std::fs::remove_dir_all(&lane_root);
                 return Err(CommandError::plain(err));
             }
+            {
+                let mut effective_spec = spec.clone();
+                effective_spec.egress_proxy_addr = egress_proxy_addr;
+                effective_spec.egress_ca_cert_path = ca_cert_file
+                    .as_ref()
+                    .map(|f| f.path.to_string_lossy().into_owned());
+                if effective_spec.owner == crate::isolation::policy::SandboxOwner::OciContainer
+                    && effective_spec.egress.mode == crate::isolation::policy::EgressMode::Allowlist
+                {
+                    effective_spec.oci_internal_network_verified = true;
+                }
+                effective_isolation = Some(effective_spec.effective());
+            }
             container_lane = Some(Arc::new(ContainerLaneGuard::new(ContainerLaneState {
                 runtime: backend.kind(),
                 lane_id: lane_id.clone(),
                 isolated_git,
                 lane_root,
                 proxy_shutdown,
+                _ca_cert_file: ca_cert_file,
                 preserve_on_drop: false,
             })));
             let cli = backend.kind().cli_binary().unwrap_or("docker");
@@ -9039,6 +9112,9 @@ mod tests {
             lane_id: None,
             provider: None,
             egress_proxy_addr: None,
+            egress_ca_cert_path: None,
+            linux_net_helper_verified: false,
+            oci_internal_network_verified: false,
             degraded_reason: None,
         }
     }
@@ -14819,6 +14895,9 @@ mod tests {
                 lane_id: None,
                 provider: Some("grok".into()),
                 egress_proxy_addr: (mode == EgressMode::Allowlist).then(|| "127.0.0.1:4555".into()),
+                egress_ca_cert_path: None,
+                linux_net_helper_verified: false,
+                oci_internal_network_verified: false,
                 degraded_reason: None,
             };
 
@@ -14938,6 +15017,9 @@ mod tests {
             lane_id: None,
             provider: Some("grok".into()),
             egress_proxy_addr: Some("127.0.0.1:4555".into()),
+            egress_ca_cert_path: None,
+            linux_net_helper_verified: false,
+            oci_internal_network_verified: false,
             degraded_reason: None,
         };
         let cmd = super::prepare_os_sandbox_pty_command(
@@ -15072,6 +15154,7 @@ mod tests {
             isolated_git: dirty_git,
             lane_root: dirty_lane_root.clone(),
             proxy_shutdown: None,
+            _ca_cert_file: None,
             preserve_on_drop: false,
         };
         super::finalize_container_lane_git(&mut dirty_state);
@@ -15095,6 +15178,7 @@ mod tests {
             isolated_git: clean_git,
             lane_root: clean_lane_root.clone(),
             proxy_shutdown: None,
+            _ca_cert_file: None,
             preserve_on_drop: false,
         };
         super::finalize_container_lane_git(&mut clean_state);

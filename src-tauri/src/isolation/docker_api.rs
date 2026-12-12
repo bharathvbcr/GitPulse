@@ -41,12 +41,55 @@ impl OciCliBackend {
         }
     }
 
-    /// Returns a truthful degradation notice when `Allowlist` is requested on a default
-    /// bridge network (since `HTTP_PROXY` env vars alone do not block `curl --noproxy '*'`).
+    /// Deterministic per-lane `--internal` OCI bridge network name used under `EgressMode::Allowlist`.
+    pub fn internal_network_name_for_lane(lane_id: &str) -> String {
+        let clean: String = lane_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .take(40)
+            .collect();
+        if clean.is_empty() {
+            "waylode-internal-default".to_owned()
+        } else {
+            format!("waylode-internal-{clean}")
+        }
+    }
+
+    /// Builds `network create --driver bridge --internal` arguments for an allowlist container lane.
+    pub fn build_internal_network_create_args(lane_id: &str) -> Vec<String> {
+        vec![
+            "network".to_owned(),
+            "create".to_owned(),
+            "--driver".to_owned(),
+            "bridge".to_owned(),
+            "--internal".to_owned(),
+            "--label".to_owned(),
+            "waylode.managed=true".to_owned(),
+            "--label".to_owned(),
+            format!("waylode.lane_id={lane_id}"),
+            Self::internal_network_name_for_lane(lane_id),
+        ]
+    }
+
+    /// Returns a degradation notice only when `Allowlist` lacks a valid egress proxy port;
+    /// when a proxy port is present, the lane attaches to an `--internal` OCI bridge network
+    /// with no external gateway.
     pub fn egress_degraded_reason(cfg: &ContainerLaunchConfig) -> Option<String> {
-        if cfg.egress.mode == EgressMode::Allowlist {
+        if cfg.egress.mode == EgressMode::Allowlist
+            && cfg
+                .egress_proxy_addr
+                .as_deref()
+                .and_then(crate::isolation::policy::proxy_port)
+                .is_none()
+        {
             Some(
-                "oci_bridge_proxy_advisory: default OCI bridge relies on HTTP_PROXY and does not block direct IP egress if a child ignores proxy env"
+                "oci_internal_network_missing_proxy: allowlist container requires an egress proxy port"
                     .to_owned(),
             )
         } else {
@@ -105,6 +148,31 @@ impl OciCliBackend {
 
         if cfg.egress.mode == EgressMode::DenyAll {
             args.push("--network=none".to_owned());
+        } else if cfg.egress.mode == EgressMode::Allowlist {
+            let _port = cfg
+                .egress_proxy_addr
+                .as_deref()
+                .and_then(crate::isolation::policy::proxy_port)
+                .ok_or_else(|| {
+                    "Fail-closed: an Allowlist OCI container requires an egress proxy address with a port"
+                        .to_owned()
+                })?;
+            args.push(format!(
+                "--network={}",
+                Self::internal_network_name_for_lane(&cfg.lane_id)
+            ));
+            if cfg!(target_os = "linux")
+                && matches!(
+                    self.kind,
+                    ContainerRuntimeKind::Docker
+                        | ContainerRuntimeKind::Podman
+                        | ContainerRuntimeKind::Orbstack
+                        | ContainerRuntimeKind::Colima
+                        | ContainerRuntimeKind::Rancher
+                )
+            {
+                args.push("--add-host=host.docker.internal:host-gateway".to_owned());
+            }
         } else if cfg.egress_proxy_addr.is_some()
             && cfg!(target_os = "linux")
             && matches!(
@@ -301,6 +369,20 @@ impl ContainerBackend for OciCliBackend {
         if let Some(note) = Self::egress_degraded_reason(cfg) {
             log::warn!(target: "isolation", "{note}");
         }
+        if cfg.egress.mode == EgressMode::Allowlist {
+            let net_args = Self::build_internal_network_create_args(&cfg.lane_id);
+            let out = run_command_with_timeout(&self.binary, &net_args, CONTAINER_OP_TIMEOUT)?;
+            if !out.success {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                if !stderr.to_ascii_lowercase().contains("already exists") {
+                    return Err(format!(
+                        "Fail-closed: failed to create --internal OCI network for lane '{}': {}",
+                        cfg.lane_id,
+                        stderr.trim()
+                    ));
+                }
+            }
+        }
         let (args, _env_file) = self.prepare_run_invocation(cfg)?;
         self.run_cli(&args, CONTAINER_OP_TIMEOUT)
     }
@@ -308,6 +390,12 @@ impl ContainerBackend for OciCliBackend {
     fn stop_lane(&self, lane_id: &str) -> Result<(), String> {
         let name = container_name_for_lane(lane_id);
         let _ = self.run_cli(&["rm".into(), "-f".into(), name], CONTAINER_OP_TIMEOUT)?;
+        let net_name = Self::internal_network_name_for_lane(lane_id);
+        let _ = run_command_with_timeout(
+            &self.binary,
+            &["network".into(), "rm".into(), net_name],
+            PROBE_COMMAND_TIMEOUT,
+        );
         Ok(())
     }
 
@@ -527,5 +615,36 @@ mod tests {
         cfg.workspace_host_path = PathBuf::from("/tmp/host-repo/.git");
         let err = backend.build_run_args(&cfg).unwrap_err();
         assert!(err.contains("git-common-dir") || err.contains("git admin"));
+    }
+
+    #[test]
+    fn allowlist_attaches_to_internal_oci_network_and_fails_closed_without_proxy_port() {
+        let backend = OciCliBackend::new(ContainerRuntimeKind::Docker);
+        let mut cfg = ContainerLaunchConfig {
+            lane_id: "lane-allow".into(),
+            boot_id: "boot-1".into(),
+            repo_hash: "abcdef".into(),
+            image: "ubuntu:24.04".into(),
+            workspace_host_path: PathBuf::from("/tmp/isolated-lane"),
+            git_common_dir: None,
+            limits: ResourceLimits::default(),
+            egress: EgressPolicy::default_agent_allowlist(),
+            egress_proxy_addr: None,
+            env: HashMap::new(),
+            command: vec![],
+            extra_ro_mounts: vec![],
+            use_linux_named_caches: false,
+        };
+        let err = backend.build_run_args(&cfg).unwrap_err();
+        assert!(err.contains("Fail-closed"), "{err}");
+
+        cfg.egress_proxy_addr = Some("127.0.0.1:49999".into());
+        assert_eq!(OciCliBackend::egress_degraded_reason(&cfg), None);
+        let args = backend.build_run_args(&cfg).unwrap();
+        assert!(args.contains(&"--network=waylode-internal-lane-allow".to_owned()));
+
+        let create_args = OciCliBackend::build_internal_network_create_args("lane-allow");
+        assert!(create_args.contains(&"--internal".to_owned()));
+        assert!(create_args.contains(&"waylode-internal-lane-allow".to_owned()));
     }
 }

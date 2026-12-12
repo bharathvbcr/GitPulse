@@ -786,6 +786,9 @@ mod tests {
                 lane_id: Some("lane-1".into()),
                 provider: Some("grok".into()),
                 egress_proxy_addr: Some("127.0.0.1:4444".into()),
+                egress_ca_cert_path: None,
+                linux_net_helper_verified: false,
+                oci_internal_network_verified: false,
                 degraded_reason: None,
             }),
         };
