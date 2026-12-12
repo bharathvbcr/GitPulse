@@ -1800,7 +1800,7 @@ html:not([data-backdrop-motion]) .gp-wallpaper-motion {
 /* The movement itself exists only where motion is welcome; under Reduce Motion
    (system or app) every layer holds its first frame, which is the still. */
 @media (prefers-reduced-motion: no-preference) {
-  html:not([data-motion="reduced"]) .gp-wallpaper-motion > * {
+  html[data-backdrop-motion]:not([data-motion="reduced"]) .gp-wallpaper-motion > * {
     will-change: transform, opacity;
   }
 

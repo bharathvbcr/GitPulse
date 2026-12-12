@@ -56,7 +56,13 @@ const statusWith = (p: ResourceProfile): HostLoadStatus =>
     previous_boot: null,
   }) satisfies HostLoadStatus;
 
-const ROOMY = { gpu_contexts: 8, gpu_hide_grace_ms: 300_000, graph_cache_repositories: 6 };
+const ROOMY = {
+  gpu_contexts: 8,
+  gpu_hide_grace_ms: 300_000,
+  graph_cache_repositories: 6,
+  float_blur_max_px: 34,
+  wallpaper_motion_max_layers: 5,
+};
 
 beforeEach(() => {
   vi.mocked(invoke).mockReset();

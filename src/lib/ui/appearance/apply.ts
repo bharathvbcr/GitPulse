@@ -19,6 +19,8 @@
  *   one it refuses is replaced by the nearest preset and reported.
  */
 import { derived, writable, type Readable } from "svelte/store";
+import { COMPACT_BUDGETS } from "../../resourceBudgets";
+import type { HostLoadPulse, ResourceProfile } from "../../stores/hostLoadStore";
 import { isDensity, type Density } from "./density";
 import {
   ACCENTS,
@@ -122,6 +124,8 @@ export interface AppearancePrefs {
 }
 
 export const FLOAT_BLUR_SHIPPED = 34;
+/** Consecutive nominal AC pulses before float blur restores after live pressure throttling. */
+export const FLOAT_BLUR_QUIET_PULSES = 3;
 /** The wallpaper intensity slider's range. Never above 1: intensity only fades. */
 export const WALLPAPER_INTENSITY_RANGE = { min: 0.1, max: 1 } as const;
 export const FLOAT_BLUR_MAX = 40;
@@ -373,6 +377,57 @@ export type CustomBackdrop =
   | { readonly status: "ready"; readonly url: string }
   | { readonly status: "loading" | "none" | "unavailable" };
 
+export type FloatBlurThrottleReason = "pressure" | "thermal" | "battery";
+
+export interface FloatBlurThrottleState {
+  readonly throttled: boolean;
+  readonly reason: FloatBlurThrottleReason | null;
+  readonly quietPulses: number;
+}
+
+export const FLOAT_BLUR_THROTTLE_IDLE: FloatBlurThrottleState = {
+  throttled: false,
+  reason: null,
+  quietPulses: 0,
+};
+
+/**
+ * Hysteresis gate for floating `backdrop-filter` blur.
+ *
+ * Drops float blur immediately on memory pressure (`warn`/`critical`), thermal
+ * stress (`serious`/`critical`), or battery power, and restores the tier-capped
+ * blur only after {@link FLOAT_BLUR_QUIET_PULSES} consecutive nominal AC pulses.
+ * Fails open to the tier cap when `pulse` is null, disabled, or unavailable.
+ */
+export function stepFloatBlurThrottle(
+  prev: FloatBlurThrottleState,
+  pulse: HostLoadPulse | null,
+): FloatBlurThrottleState {
+  if (pulse === null || !pulse.enabled) return FLOAT_BLUR_THROTTLE_IDLE;
+  if (pulse.pressure === "warn" || pulse.pressure === "critical") {
+    return { throttled: true, reason: "pressure", quietPulses: 0 };
+  }
+  if (pulse.thermal === "serious" || pulse.thermal === "critical") {
+    return { throttled: true, reason: "thermal", quietPulses: 0 };
+  }
+  if (pulse.power === "battery") {
+    return { throttled: true, reason: "battery", quietPulses: 0 };
+  }
+  if (pulse.pressure === "unavailable") {
+    return FLOAT_BLUR_THROTTLE_IDLE;
+  }
+  if (!prev.throttled) return FLOAT_BLUR_THROTTLE_IDLE;
+  const nominalThermal =
+    pulse.thermal === "nominal" || pulse.thermal === "fair" || pulse.thermal == null;
+  const nominalPower = pulse.power === "ac" || (pulse.power == null && prev.reason !== "battery");
+  if (pulse.pressure === "normal" && nominalThermal && nominalPower) {
+    const quietPulses = prev.quietPulses + 1;
+    if (quietPulses >= FLOAT_BLUR_QUIET_PULSES) return FLOAT_BLUR_THROTTLE_IDLE;
+    return { throttled: true, reason: prev.reason, quietPulses };
+  }
+  return { throttled: true, reason: prev.reason, quietPulses: 0 };
+}
+
 export interface AppearanceContext {
   readonly theme: Appearance;
   /** `HostProfile.native_material`: whether the glass tokens mean anything here. */
@@ -381,6 +436,10 @@ export interface AppearanceContext {
   readonly customBackdrop?: CustomBackdrop;
   /** Ordered theme layers from enabled Tier 1+ Mods (lowest to highest priority). */
   readonly modThemes?: readonly GitPulseTheme[];
+  /** Hardware tier blur cap from `ResourceBudgets.float_blur_max_px`; uncapped when omitted. */
+  readonly floatBlurMaxPx?: number;
+  /** Active host-load reason throttling float blur to 0px, or null/undefined when unthrottled. */
+  readonly floatBlurThrottle?: FloatBlurThrottleReason | null;
 }
 
 function ansiVarName(key: AnsiColorKey): string {
@@ -596,9 +655,32 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
       });
     }
 
-    const blur = Math.round(clamp(prefs.floatBlur, 0, FLOAT_BLUR_MAX));
+    const wantedBlur = Math.round(clamp(prefs.floatBlur, 0, FLOAT_BLUR_MAX));
+    const tierCap =
+      context.floatBlurMaxPx !== undefined && Number.isFinite(context.floatBlurMaxPx)
+        ? Math.round(clamp(context.floatBlurMaxPx, 0, FLOAT_BLUR_MAX))
+        : FLOAT_BLUR_MAX;
+    const throttleReason = context.floatBlurThrottle ?? null;
+    const blur = throttleReason !== null ? 0 : Math.min(wantedBlur, tierCap);
     if (blur === 0) attributes["data-float-blur"] = "off";
     else if (blur !== FLOAT_BLUR_SHIPPED) vars["--gp-float-blur"] = `${blur}px`;
+    if (blur < wantedBlur) {
+      const text =
+        throttleReason === "pressure"
+          ? "Float blur is paused while memory is under pressure."
+          : throttleReason === "thermal"
+            ? "Float blur is paused while the Mac is running hot."
+            : throttleReason === "battery"
+              ? "Float blur is paused while running on battery."
+              : blur === 0
+                ? "Float blur is off on this hardware tier to save GPU memory."
+                : `Float blur is capped at ${blur}px on this hardware tier.`;
+      notes.push({
+        id: "float-blur-budget",
+        tone: "info",
+        text,
+      });
+    }
 
     if (share !== 1) vars["--mac-hue-gain"] = String(Number((shipped.gain * share).toFixed(3)));
     if (fieldTheme || prefs.fieldHue !== 0) {
@@ -720,6 +802,10 @@ export interface AppearanceSources {
   readonly platform: Readable<{ readonly native_material: boolean }>;
   /** The reader's own wallpaper image; omitted where there is none to read. */
   readonly customBackdrop?: Readable<CustomBackdrop>;
+  /** Hardware resource profile for tier blur caps; omitted when callers do not model tiers. */
+  readonly resourceProfile?: Readable<Pick<ResourceProfile, "budgets"> | null>;
+  /** Live host-load pulse for pressure/thermal/battery float-blur throttling. */
+  readonly hostLoadPulse?: Readable<HostLoadPulse | null>;
   readonly target?: AppearanceTarget | null;
 }
 
@@ -731,25 +817,64 @@ export interface AppearanceSources {
 export function installAppearance(sources: AppearanceSources): () => void {
   const target = sources.target ?? (typeof document === "undefined" ? null : document.documentElement);
   if (!target) return () => {};
+
+  const blurCapStore = writable<number | undefined>(undefined);
+  const stopProfile = sources.resourceProfile
+    ? sources.resourceProfile.subscribe((profile) => {
+        blurCapStore.set(profile?.budgets.float_blur_max_px ?? COMPACT_BUDGETS.float_blur_max_px);
+      })
+    : () => {};
+
+  let throttleState: FloatBlurThrottleState = FLOAT_BLUR_THROTTLE_IDLE;
+  const throttleStore = writable<FloatBlurThrottleReason | null>(null);
+  const stopPulse = sources.hostLoadPulse
+    ? sources.hostLoadPulse.subscribe((pulse) => {
+        throttleState = stepFloatBlurThrottle(throttleState, pulse);
+        throttleStore.set(throttleState.throttled ? throttleState.reason : null);
+      })
+    : () => {};
+
   const combined = derived(
-    [sources.prefs, sources.theme, sources.platform, sources.customBackdrop ?? NO_CUSTOM_BACKDROP],
-    ([prefs, theme, platform, customBackdrop]) => ({
+    [
+      sources.prefs,
+      sources.theme,
+      sources.platform,
+      sources.customBackdrop ?? NO_CUSTOM_BACKDROP,
+      blurCapStore,
+      throttleStore,
+    ],
+    ([prefs, theme, platform, customBackdrop, floatBlurMaxPx, floatBlurThrottle]) => ({
       prefs,
       theme,
       nativeMaterial: platform.native_material,
       customBackdrop,
+      floatBlurMaxPx,
+      floatBlurThrottle,
     }),
   );
-  return combined.subscribe(({ prefs, theme, nativeMaterial, customBackdrop }) => {
-    const plan = planAppearance(prefs, { theme, nativeMaterial, customBackdrop });
-    floorStore.set(plan.materialFloor);
-    // Order matters: the override first, so the `applyAccent` below (and the one
-    // App.svelte runs on every accent change) writes the same value.
-    setAccentOverride(plan.accentOverride);
-    writeAppearance(plan, target);
-    applyAccent(prefs.accent, theme, target);
-    setUserTransparencyReduced(plan.transparencyReduced);
-    noteStore.set(plan.notes);
-  });
+  const stopCombined = combined.subscribe(
+    ({ prefs, theme, nativeMaterial, customBackdrop, floatBlurMaxPx, floatBlurThrottle }) => {
+      const plan = planAppearance(prefs, {
+        theme,
+        nativeMaterial,
+        customBackdrop,
+        floatBlurMaxPx,
+        floatBlurThrottle,
+      });
+      floorStore.set(plan.materialFloor);
+      // Order matters: the override first, so the `applyAccent` below (and the one
+      // App.svelte runs on every accent change) writes the same value.
+      setAccentOverride(plan.accentOverride);
+      writeAppearance(plan, target);
+      applyAccent(prefs.accent, theme, target);
+      setUserTransparencyReduced(plan.transparencyReduced);
+      noteStore.set(plan.notes);
+    },
+  );
+  return () => {
+    stopCombined();
+    stopPulse();
+    stopProfile();
+  };
 }
 

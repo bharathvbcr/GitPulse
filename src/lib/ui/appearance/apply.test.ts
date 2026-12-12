@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   APPEARANCE_DEFAULTS,
   FLOAT_BLUR_MAX,
+  FLOAT_BLUR_QUIET_PULSES,
   MANAGED_ATTRIBUTES,
   MANAGED_VARS,
   MATERIAL_FLOOR,
@@ -20,6 +21,7 @@ import {
   type AppearancePrefs,
   type AppearanceTarget,
 } from "./apply";
+import type { HostLoadPulse, ResourceProfile } from "../../stores/hostLoadStore";
 import { setAccentOverride } from "../accents";
 import { contrastRatio, parseHex } from "../color/oklch";
 import { SHIPPED_LADDER, SYNTAX_KEYS } from "../color/derive";
@@ -42,14 +44,23 @@ function prefs(changes: Partial<AppearancePrefs> = {}): AppearancePrefs {
 class FakeRoot implements AppearanceTarget {
   readonly values = new Map<string, string>();
   readonly attributes = new Map<string, string>();
+  writes = 0;
   readonly style = {
-    setProperty: (name: string, value: string) => void this.values.set(name, value),
-    removeProperty: (name: string) => void this.values.delete(name),
+    setProperty: (name: string, value: string) => {
+      this.writes += 1;
+      this.values.set(name, value);
+    },
+    removeProperty: (name: string) => {
+      this.writes += 1;
+      this.values.delete(name);
+    },
   };
   setAttribute(name: string, value: string) {
+    this.writes += 1;
     this.attributes.set(name, value);
   }
   removeAttribute(name: string) {
+    this.writes += 1;
     this.attributes.delete(name);
   }
 }
@@ -93,6 +104,49 @@ describe("planAppearance: float blur", () => {
   it("clamps into 0..40", () => {
     expect(planAppearance(prefs({ floatBlur: 400 }), mac).vars["--gp-float-blur"]).toBe("40px");
     expect(planAppearance(prefs({ floatBlur: -5 }), mac).attributes["data-float-blur"]).toBe("off");
+  });
+
+  it("enforces tier blur caps and emits an AppearanceNote only when the cap lowers blur", () => {
+    const compact = planAppearance(prefs({ floatBlur: 34 }), { ...mac, floatBlurMaxPx: 0 });
+    expect(compact.attributes["data-float-blur"]).toBe("off");
+    expect(compact.vars["--gp-float-blur"]).toBeUndefined();
+    expect(compact.notes.some((n) => n.id === "float-blur-budget")).toBe(true);
+
+    const standard = planAppearance(prefs({ floatBlur: 34 }), { ...mac, floatBlurMaxPx: 18 });
+    expect(standard.attributes["data-float-blur"]).toBeNull();
+    expect(standard.vars["--gp-float-blur"]).toBe("18px");
+    expect(standard.notes.some((n) => n.id === "float-blur-budget")).toBe(true);
+
+    const underCap = planAppearance(prefs({ floatBlur: 12 }), { ...mac, floatBlurMaxPx: 18 });
+    expect(underCap.vars["--gp-float-blur"]).toBe("12px");
+    expect(underCap.notes.some((n) => n.id === "float-blur-budget")).toBe(false);
+
+    const roomy = planAppearance(prefs({ floatBlur: 34 }), { ...mac, floatBlurMaxPx: 34 });
+    expect(roomy.attributes["data-float-blur"]).toBeNull();
+    expect(roomy.vars["--gp-float-blur"]).toBeUndefined();
+    expect(roomy.notes.some((n) => n.id === "float-blur-budget")).toBe(false);
+  });
+
+  it("drops float blur to off under pressure, thermal, or battery throttling and notes why", () => {
+    for (const reason of ["pressure", "thermal", "battery"] as const) {
+      const plan = planAppearance(prefs({ floatBlur: 34 }), {
+        ...mac,
+        floatBlurMaxPx: 18,
+        floatBlurThrottle: reason,
+      });
+      expect(plan.attributes["data-float-blur"], reason).toBe("off");
+      expect(plan.vars["--gp-float-blur"], reason).toBeUndefined();
+      expect(plan.notes.some((n) => n.id === "float-blur-budget"), reason).toBe(true);
+    }
+
+    // If the user already disabled float blur, throttling does not add a redundant note.
+    const alreadyOff = planAppearance(prefs({ floatBlur: 0 }), {
+      ...mac,
+      floatBlurMaxPx: 18,
+      floatBlurThrottle: "battery",
+    });
+    expect(alreadyOff.attributes["data-float-blur"]).toBe("off");
+    expect(alreadyOff.notes.some((n) => n.id === "float-blur-budget")).toBe(false);
   });
 });
 
@@ -425,6 +479,107 @@ describe("installAppearance", () => {
     store.set(prefs({ density: "compact" }));
     expect(root.attributes.get("data-density")).toBe("comfortable");
   });
+
+  it("enforces tier caps, throttles blur under pressure/thermal/battery with 3-pulse hysteresis, and skips unchanged ticks", () => {
+    const root = new FakeRoot();
+    const store = writable<AppearancePrefs>(prefs({ floatBlur: 34 }));
+    const theme = writable<"dark" | "light">("dark");
+    const platform = writable({ native_material: true });
+    const standardProfile: Pick<ResourceProfile, "budgets"> = {
+      budgets: {
+        gpu_contexts: 4,
+        gpu_hide_grace_ms: 60_000,
+        graph_cache_repositories: 4,
+        float_blur_max_px: 18,
+        wallpaper_motion_max_layers: 2,
+      },
+    };
+    const profile = writable<Pick<ResourceProfile, "budgets"> | null>(standardProfile);
+    const nominalPulse = (over: Partial<HostLoadPulse> = {}): HostLoadPulse =>
+      ({
+        state: "fresh",
+        pressure: "normal",
+        level: "normal",
+        age_ms: 100,
+        enabled: true,
+        compressor_thrash: false,
+        role: "writer",
+        governor: {
+          admit: true,
+          shed_background: false,
+          shed_reactive: false,
+          binding: null,
+          refusing_for_s: null,
+          notice: false,
+          overridden: false,
+          largest_foreign: null,
+        },
+        power: "ac",
+        thermal: "nominal",
+        load_per_core: 0.2,
+        ...over,
+      }) as HostLoadPulse;
+    const pulse = writable<HostLoadPulse | null>(null);
+
+    const stop = installAppearance({
+      prefs: store,
+      theme,
+      platform,
+      resourceProfile: profile,
+      hostLoadPulse: pulse,
+      target: root,
+    });
+
+    // Null pulse fails open to the standard tier cap (18px).
+    expect(root.values.get("--gp-float-blur")).toBe("18px");
+    expect(root.attributes.has("data-float-blur")).toBe(false);
+    expect(get(appearanceNotes).some((n) => n.id === "float-blur-budget")).toBe(true);
+
+    // Repeated nominal pulses must not trigger redundant DOM writes.
+    const writesBeforeNominal = root.writes;
+    pulse.set(nominalPulse());
+    pulse.set(nominalPulse());
+    pulse.set(nominalPulse());
+    expect(root.writes).toBe(writesBeforeNominal);
+
+    // Battery drops blur immediately to off without mutating saved prefs.
+    pulse.set(nominalPulse({ power: "battery" }));
+    expect(root.attributes.get("data-float-blur")).toBe("off");
+    expect(root.values.has("--gp-float-blur")).toBe(false);
+    expect(get(store).floatBlur).toBe(34);
+
+    // Unchanged adverse pulses skip DOM writes.
+    const writesDuringBattery = root.writes;
+    pulse.set(nominalPulse({ power: "battery" }));
+    expect(root.writes).toBe(writesDuringBattery);
+
+    // 2 nominal AC pulses are not enough (and skip DOM writes); 3rd restores 18px.
+    for (let i = 1; i < FLOAT_BLUR_QUIET_PULSES; i += 1) {
+      pulse.set(nominalPulse());
+      expect(root.attributes.get("data-float-blur")).toBe("off");
+      expect(root.writes).toBe(writesDuringBattery);
+    }
+    pulse.set(nominalPulse());
+    expect(root.attributes.has("data-float-blur")).toBe(false);
+    expect(root.values.get("--gp-float-blur")).toBe("18px");
+
+    // Memory pressure warn and thermal serious/critical throttle immediately.
+    pulse.set(nominalPulse({ pressure: "warn" }));
+    expect(root.attributes.get("data-float-blur")).toBe("off");
+    // Unavailable sensing fails open to tier cap.
+    pulse.set(nominalPulse({ pressure: "unavailable" }));
+    expect(root.attributes.has("data-float-blur")).toBe(false);
+    expect(root.values.get("--gp-float-blur")).toBe("18px");
+
+    pulse.set(nominalPulse({ thermal: "serious" }));
+    expect(root.attributes.get("data-float-blur")).toBe("off");
+    // Disabled sensing fails open to tier cap.
+    pulse.set(nominalPulse({ enabled: false, thermal: "serious" }));
+    expect(root.attributes.has("data-float-blur")).toBe(false);
+    expect(root.values.get("--gp-float-blur")).toBe("18px");
+
+    stop();
+  });
 });
 
 describe("the wallpaper", () => {
@@ -553,7 +708,10 @@ describe("the wallpaper", () => {
       const properties = [...body.matchAll(/^\s*([a-z-]+):/gm)].map((match) => match[1]);
       expect(properties.every((property) => property === "transform" || property === "opacity"), name).toBe(true);
     }
-    // Movement is declared only where motion is welcome.
+    // Movement is declared only where motion is welcome, and will-change is scoped to active motion.
+    expect(css).toMatch(
+      /html\[data-backdrop-motion\]:not\(\[data-motion="reduced"\]\) \.gp-wallpaper-motion > \* \{\s*will-change: transform, opacity;/,
+    );
     const motionBlock = css.indexOf("html:not([data-motion=\"reduced\"]) .gp-wallpaper-motion > .gp-wp-drift");
     expect(css.lastIndexOf("@media (prefers-reduced-motion: no-preference) {", motionBlock)).toBeGreaterThan(-1);
     expect(css).not.toMatch(/\.gp-wallpaper-motion[^{]*\{[^}]*\bfilter:/);

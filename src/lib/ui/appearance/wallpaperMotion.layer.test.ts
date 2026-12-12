@@ -1,6 +1,7 @@
 import { get, writable } from "svelte/store";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { HostLoadPulse } from "../../stores/hostLoadStore";
+import { resetForegroundFocus } from "../../runtime/foreground";
+import type { HostLoadPulse, ResourceProfile } from "../../stores/hostLoadStore";
 import { BACKDROP_MOTION } from "./backdrops";
 import {
   MOTION_ATTRIBUTE,
@@ -116,10 +117,27 @@ class FakeDocument {
   documentElement = new FakeElement("html");
   body: FakeElement | null = new FakeElement("body");
   visibilityState = "visible";
+  focused = true;
   listeners = new Map<string, Set<() => void>>();
+  windowListeners = new Map<string, Set<() => void>>();
   media = { motion: new FakeMedia(), transparency: new FakeMedia() };
+  hasFocus() {
+    return this.focused;
+  }
   defaultView = {
     matchMedia: (query: string) => (query.includes("motion") ? this.media.motion : this.media.transparency),
+    addEventListener: (type: string, fn: () => void) => {
+      if (!this.windowListeners.has(type)) this.windowListeners.set(type, new Set());
+      this.windowListeners.get(type)?.add(fn);
+    },
+    removeEventListener: (type: string, fn: () => void) => {
+      this.windowListeners.get(type)?.delete(fn);
+    },
+    fire: (type: string) => {
+      if (type === "blur") this.focused = false;
+      else if (type === "focus") this.focused = true;
+      for (const fn of this.windowListeners.get(type) ?? []) fn();
+    },
   };
   createElement(tag: string) {
     return new FakeElement(tag);
@@ -271,22 +289,35 @@ describe("installWallpaperMotion", () => {
   const pulse = (over: Partial<HostLoadPulse> = {}) =>
     ({ enabled: true, state: "fresh", power: "ac", thermal: "nominal", pressure: "normal", compressor_thrash: false, load_per_core: 0.1, ...over }) as unknown as HostLoadPulse;
 
-  function setup(over: { backdrop?: string; custom?: WallpaperState } = {}) {
+  function setup(over: { backdrop?: string; custom?: WallpaperState; profile?: Pick<ResourceProfile, "budgets"> | null } = {}) {
     const doc = new FakeDocument();
     doc.documentElement.classes.add("macos");
     const prefs = writable({ backdrop: over.backdrop ?? "neural", wallpaperMotion: true, reduceMotion: false });
     const platform = writable({ native_material: true });
     const custom = writable<WallpaperState>(over.custom ?? NONE);
     const pulses = writable<HostLoadPulse | null>(null);
+    const resourceProfile = over.profile !== undefined ? writable<Pick<ResourceProfile, "budgets"> | null>(over.profile) : undefined;
     let time = 1_000;
     const startPulse = vi.fn();
-    const sources = { prefs, platform, custom, pulse: pulses, startPulse, doc: asDoc(doc), now: () => time } as unknown as MotionSources;
+    const sources = {
+      prefs,
+      platform,
+      custom,
+      pulse: pulses,
+      ...(resourceProfile ? { resourceProfile } : {}),
+      startPulse,
+      doc: asDoc(doc),
+      now: () => time,
+    } as unknown as MotionSources;
     const stop = installWallpaperMotion(sources);
-    return { doc, prefs, platform, custom, pulses, startPulse, stop, advance: (ms: number) => { time += ms; } };
+    return { doc, prefs, platform, custom, pulses, resourceProfile, startPulse, stop, advance: (ms: number) => { time += ms; } };
   }
 
   beforeEach(() => vi.useFakeTimers());
-  afterEach(() => vi.useRealTimers());
+  afterEach(() => {
+    resetForegroundFocus();
+    vi.useRealTimers();
+  });
 
   it("does nothing without a document", () => {
     const stop = installWallpaperMotion({ doc: null } as unknown as MotionSources);
@@ -424,6 +455,70 @@ describe("installWallpaperMotion", () => {
     const count = seen.length;
     t.prefs.update((p) => ({ ...p, wallpaperMotion: false }));
     expect(seen).toHaveLength(count);
+    t.stop();
+  });
+
+  it("caps mounted layers by resourceProfile tier and disables motion on compact tier", () => {
+    const standard = {
+      budgets: {
+        gpu_contexts: 4,
+        gpu_hide_grace_ms: 60_000,
+        graph_cache_repositories: 4,
+        float_blur_max_px: 18,
+        wallpaper_motion_max_layers: 2,
+      },
+    };
+    const compact = {
+      budgets: {
+        gpu_contexts: 2,
+        gpu_hide_grace_ms: 15_000,
+        graph_cache_repositories: 2,
+        float_blur_max_px: 0,
+        wallpaper_motion_max_layers: 0,
+      },
+    };
+    const roomy = {
+      budgets: {
+        gpu_contexts: 8,
+        gpu_hide_grace_ms: 300_000,
+        graph_cache_repositories: 6,
+        float_blur_max_px: 34,
+        wallpaper_motion_max_layers: 5,
+      },
+    };
+
+    const t = setup({ backdrop: "neural", profile: standard });
+    for (let i = 0; i < QUIET_PULSES; i += 1) t.pulses.set(pulse());
+    expect(get(wallpaperMotionState).play).toBe(true);
+    expect(t.doc.layer()?.children).toHaveLength(2);
+    expect(t.doc.layer()?.children[0]?.className).toBe("gp-wp-drift");
+
+    // Switching to roomy rebuilds the layer with all 5 layers.
+    t.resourceProfile?.set(roomy);
+    expect(t.doc.layer()?.children).toHaveLength(BACKDROP_MOTION.neural.length);
+
+    // Switching to compact removes the layer completely.
+    t.resourceProfile?.set(compact);
+    expect(get(wallpaperMotionState).play).toBe(false);
+    expect(t.doc.layer()).toBeNull();
+    t.stop();
+  });
+
+  it("pauses immediately on window blur and resumes on focus", () => {
+    const t = setup({ backdrop: "warp" });
+    for (let i = 0; i < QUIET_PULSES; i += 1) t.pulses.set(pulse());
+    expect(get(wallpaperMotionState).play).toBe(true);
+    expect(t.doc.layer()).not.toBeNull();
+    expect(t.doc.layer()?.children[0]?.className).toBe("gp-wp-drift");
+
+    t.doc.defaultView.fire("blur");
+    expect(get(wallpaperMotionState)).toMatchObject({ play: false, reason: "hidden" });
+    expect(t.doc.layer()).toBeNull();
+    expect(t.doc.documentElement.getAttribute(MOTION_ATTRIBUTE)).toBeNull();
+
+    t.doc.defaultView.fire("focus");
+    expect(get(wallpaperMotionState)).toMatchObject({ play: true, reason: "playing" });
+    expect(t.doc.layer()).not.toBeNull();
     t.stop();
   });
 });

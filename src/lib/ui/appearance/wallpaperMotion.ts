@@ -26,9 +26,10 @@
  * video is paused and its decoder released, and the layer is removed.
  */
 import { get, type Readable } from "svelte/store";
+import { COMPACT_BUDGETS } from "../../resourceBudgets";
 import { browserAdaptiveHost, createAdaptiveTimer, type AdaptiveHost } from "../../runtime/adaptiveTimer";
-import { readHiddenDocument } from "../../runtime/foreground";
-import type { HostLoadPulse } from "../../stores/hostLoadStore";
+import { bindForegroundChanges, isBackgroundDocument, readBackgroundDocument } from "../../runtime/foreground";
+import type { HostLoadPulse, ResourceProfile } from "../../stores/hostLoadStore";
 import { BACKDROP_MOTION, builtinBackdropUrl, isBuiltinBackdrop, motionTextureUrl, type BackdropId, type MotionKind } from "./backdrops";
 import type { WallpaperState } from "./wallpaperStore";
 
@@ -46,13 +47,12 @@ export const EXPIRY_CHECK_MS = 2_500;
 export const EXPIRY_CHECK_MAX_MS = 5_000;
 
 /**
- * The re-check's host: the shared adaptive timer, background only while the
- * window is HIDDEN. Unfocused but visible still paints the layer, so readings
- * must keep expiring then; hidden draws nothing (the gate removes the layer).
+ * The re-check's host: the shared adaptive timer, background whenever the
+ * window is hidden or unfocused so animation and expiry timers pause on blur.
  */
 function expiryHost(): AdaptiveHost | null {
   const base = browserAdaptiveHost();
-  return base && { ...base, isHidden: () => readHiddenDocument() };
+  return base && { ...base, isHidden: () => readBackgroundDocument() };
 }
 
 export type MotionReason =
@@ -199,12 +199,31 @@ export interface MotionLayerPlan {
 }
 
 /** What the layer draws for a wallpaper choice, or null when it has no motion. */
-export function motionPlan(backdrop: BackdropId, custom: WallpaperState): MotionPlan | null {
+export function motionPlan(
+  backdrop: BackdropId,
+  custom: WallpaperState,
+  profile?: Pick<ResourceProfile, "budgets"> | null,
+): MotionPlan | null {
+  const rawMax =
+    profile === undefined
+      ? Number.POSITIVE_INFINITY
+      : (profile?.budgets.wallpaper_motion_max_layers ?? COMPACT_BUDGETS.wallpaper_motion_max_layers);
+  const maxLayers =
+    rawMax === Number.POSITIVE_INFINITY
+      ? Number.POSITIVE_INFINITY
+      : Number.isFinite(rawMax)
+        ? Math.max(0, Math.floor(rawMax))
+        : 0;
+  if (maxLayers === 0) return null;
   if (isBuiltinBackdrop(backdrop)) {
+    const layers = Number.isFinite(maxLayers)
+      ? BACKDROP_MOTION[backdrop].slice(0, maxLayers)
+      : BACKDROP_MOTION[backdrop];
+    if (layers.length === 0) return null;
     return {
       kind: "builtin",
       key: backdrop,
-      layers: BACKDROP_MOTION[backdrop].map((layer) => ({
+      layers: layers.map((layer) => ({
         kind: layer.kind,
         url: layer.texture === "base" ? builtinBackdropUrl(backdrop) : motionTextureUrl(layer.texture),
         seconds: layer.seconds,
@@ -287,7 +306,12 @@ export function renderMotion(
   }
   const key = plan.kind === "video" ? "video" : plan.key;
   let layer = existing as HTMLElement | null;
-  if (layer && (layer.dataset.wallpaperMotion !== key || (plan.kind === "video" && layer.querySelector("video")?.getAttribute("src") !== plan.src))) {
+  if (
+    layer &&
+    (layer.dataset.wallpaperMotion !== key ||
+      (plan.kind === "builtin" && layer.children.length !== plan.layers.length) ||
+      (plan.kind === "video" && layer.querySelector("video")?.getAttribute("src") !== plan.src))
+  ) {
     releaseVideo(layer);
     layer.remove();
     layer = null;
@@ -323,6 +347,8 @@ export interface MotionSources {
   readonly platform: Readable<{ readonly native_material: boolean }>;
   readonly custom: Readable<WallpaperState>;
   readonly pulse: Readable<HostLoadPulse | null>;
+  /** Hardware resource profile for layer caps; omitted when callers do not model tiers. */
+  readonly resourceProfile?: Readable<Pick<ResourceProfile, "budgets"> | null>;
   /** Starts the sampler's pulse; called once movement is wanted. Idempotent. */
   readonly startPulse: () => void;
   readonly doc?: Document | null;
@@ -371,7 +397,8 @@ export function installWallpaperMotion(sources: MotionSources): () => void {
   const evaluate = () => {
     const prefs = get(sources.prefs);
     const custom = get(sources.custom);
-    const plan = motionPlan(prefs.backdrop, custom);
+    const profile = sources.resourceProfile ? get(sources.resourceProfile) : undefined;
+    const plan = motionPlan(prefs.backdrop, custom, profile);
     const wanted = prefs.wallpaperMotion && prefs.backdrop !== "none";
     // Only a window that draws the wallpaper moves it: the main window carries
     // `html.macos` (main.ts); the menu-bar popover loads these stores but never
@@ -386,7 +413,7 @@ export function installWallpaperMotion(sources: MotionSources): () => void {
         prefs.reduceMotion || root.getAttribute("data-motion") === "reduced" || systemReduceMotion?.matches === true,
       reduceTransparency:
         root.getAttribute("data-transparency") === "reduced" || systemReduceTransparency?.matches === true,
-      visible: doc.visibilityState !== "hidden",
+      visible: !isBackgroundDocument(doc),
       refused: plan?.kind === "video" && plan.src === refusedSrc,
       pulse: get(sources.pulse),
       pulseAgeMs: pulseAt === null ? null : Math.max(0, now() - pulseAt),
@@ -410,6 +437,9 @@ export function installWallpaperMotion(sources: MotionSources): () => void {
   stops.push(sources.prefs.subscribe(() => evaluate()));
   stops.push(sources.platform.subscribe(() => evaluate()));
   stops.push(sources.custom.subscribe(() => evaluate()));
+  if (sources.resourceProfile) {
+    stops.push(sources.resourceProfile.subscribe(() => evaluate()));
+  }
   stops.push(
     sources.pulse.subscribe((pulse) => {
       if (pulse !== null) {
@@ -420,8 +450,11 @@ export function installWallpaperMotion(sources: MotionSources): () => void {
     }),
   );
   const onChange = () => evaluate();
-  doc.addEventListener("visibilitychange", onChange);
-  stops.push(() => doc.removeEventListener("visibilitychange", onChange));
+  const frame =
+    view && typeof view.addEventListener === "function" && typeof view.removeEventListener === "function"
+      ? view
+      : null;
+  stops.push(bindForegroundChanges(doc, frame, onChange));
   for (const query of [systemReduceMotion, systemReduceTransparency]) {
     if (!query) continue;
     query.addEventListener("change", onChange);

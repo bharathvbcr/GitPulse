@@ -7,7 +7,13 @@ const profile = (over: Partial<ResourceProfile> = {}): ResourceProfile => ({
   basis: "memory",
   memory_bytes: 8 * 2 ** 30,
   logical_cores: 8,
-  budgets: { gpu_contexts: 2, gpu_hide_grace_ms: 15_000, graph_cache_repositories: 2 },
+  budgets: {
+    gpu_contexts: 2,
+    gpu_hide_grace_ms: 15_000,
+    graph_cache_repositories: 2,
+    float_blur_max_px: 0,
+    wallpaper_motion_max_layers: 0,
+  },
   ...over,
 });
 

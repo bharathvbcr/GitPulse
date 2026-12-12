@@ -15,6 +15,8 @@ import { MAX_VISIBLE_SESSIONS } from "./terminal/attendance";
 import { GPU_HIDE_GRACE_MS, gpuPolicy, gpuSlots } from "./terminal/gpuRenderer";
 import { GRAPH_CACHE_LIMIT } from "./stores/graphLimits";
 import { graphStore } from "./stores/graphStore";
+import { FLOAT_BLUR_SHIPPED } from "./ui/appearance/apply";
+import { BACKDROP_MOTION } from "./ui/appearance/backdrops";
 
 function targets() {
   const calls = { cap: [] as number[], grace: [] as number[], limit: [] as number[] };
@@ -36,11 +38,23 @@ function targets() {
   return { t, calls, policy };
 }
 
-const roomy: ResourceBudgets = { gpu_contexts: 8, gpu_hide_grace_ms: 300_000, graph_cache_repositories: 6 };
+const roomy: ResourceBudgets = {
+  gpu_contexts: 8,
+  gpu_hide_grace_ms: 300_000,
+  graph_cache_repositories: 6,
+  float_blur_max_px: 34,
+  wallpaper_motion_max_layers: 5,
+};
 
 describe("the singletons start at the compact budgets", () => {
   it("never allocate roomy-sized pools before a profile arrives", () => {
-    expect(COMPACT_BUDGETS).toEqual({ gpu_contexts: 2, gpu_hide_grace_ms: 15_000, graph_cache_repositories: 2 });
+    expect(COMPACT_BUDGETS).toEqual({
+      gpu_contexts: 2,
+      gpu_hide_grace_ms: 15_000,
+      graph_cache_repositories: 2,
+      float_blur_max_px: 0,
+      wallpaper_motion_max_layers: 0,
+    });
     expect(gpuSlots.cap()).toBe(COMPACT_BUDGETS.gpu_contexts);
     expect(gpuPolicy.hideGraceMs).toBe(COMPACT_BUDGETS.gpu_hide_grace_ms);
     expect(graphStore.cacheLimit()).toBe(COMPACT_BUDGETS.graph_cache_repositories);
@@ -57,7 +71,13 @@ describe("applyResourceBudgets", () => {
   it("ignores a field that is not a usable number and applies the rest", () => {
     const { t, calls } = targets();
     applyResourceBudgets(
-      { gpu_contexts: Number.NaN, gpu_hide_grace_ms: Number.POSITIVE_INFINITY, graph_cache_repositories: 3 },
+      {
+        gpu_contexts: Number.NaN,
+        gpu_hide_grace_ms: Number.POSITIVE_INFINITY,
+        graph_cache_repositories: 3,
+        float_blur_max_px: 18,
+        wallpaper_motion_max_layers: 2,
+      },
       t,
     );
     expect(calls).toEqual({ cap: [], grace: [], limit: [3] });
@@ -65,13 +85,31 @@ describe("applyResourceBudgets", () => {
 
   it("floors fractions and never goes below one context or one repository", () => {
     const { t, calls } = targets();
-    applyResourceBudgets({ gpu_contexts: 0, gpu_hide_grace_ms: -5, graph_cache_repositories: 2.9 }, t);
+    applyResourceBudgets(
+      {
+        gpu_contexts: 0,
+        gpu_hide_grace_ms: -5,
+        graph_cache_repositories: 2.9,
+        float_blur_max_px: 0,
+        wallpaper_motion_max_layers: 0,
+      },
+      t,
+    );
     expect(calls).toEqual({ cap: [1], grace: [0], limit: [2] });
   });
 
   it("takes an absurdly large budget at face value without overflowing", () => {
     const { t, calls } = targets();
-    applyResourceBudgets({ gpu_contexts: 1e9, gpu_hide_grace_ms: 1e12, graph_cache_repositories: 1e9 }, t);
+    applyResourceBudgets(
+      {
+        gpu_contexts: 1e9,
+        gpu_hide_grace_ms: 1e12,
+        graph_cache_repositories: 1e9,
+        float_blur_max_px: 1e9,
+        wallpaper_motion_max_layers: 1e9,
+      },
+      t,
+    );
     expect(calls).toEqual({ cap: [1e9], grace: [1e12], limit: [1e9] });
   });
 });
@@ -103,12 +141,14 @@ describe("bindResourceBudgets", () => {
 });
 
 describe("roomy is what shipped before there was a profile", () => {
-  it("equals the three constants the budgets replaced", () => {
+  it("equals the shipped defaults the budgets replaced", () => {
     expect(roomy.gpu_contexts).toBe(MAX_VISIBLE_SESSIONS);
     expect(roomy.gpu_hide_grace_ms).toBe(GPU_HIDE_GRACE_MS);
     expect(roomy.graph_cache_repositories).toBe(GRAPH_CACHE_LIMIT);
+    expect(roomy.float_blur_max_px).toBe(FLOAT_BLUR_SHIPPED);
+    const maxMotionLayers = Math.max(...Object.values(BACKDROP_MOTION).map((layers) => layers.length));
+    expect(roomy.wallpaper_motion_max_layers).toBe(maxMotionLayers);
   });
-
 });
 
 /**
@@ -135,6 +175,8 @@ describe("the budgets the page carries are the Rust table's rows", () => {
       gpu_contexts: number("gpu_contexts"),
       gpu_hide_grace_ms: number("gpu_hide_grace_ms"),
       graph_cache_repositories: number("graph_cache_repositories"),
+      float_blur_max_px: number("float_blur_max_px"),
+      wallpaper_motion_max_layers: number("wallpaper_motion_max_layers"),
     };
   };
 
@@ -142,13 +184,29 @@ describe("the budgets the page carries are the Rust table's rows", () => {
     expect(COMPACT_BUDGETS).toEqual(row("Compact"));
   });
 
-  it("the roomy row is the three constants the budgets replaced", () => {
+  it("the standard row matches the expected mid-tier caps", () => {
+    expect(row("Standard")).toEqual({
+      gpu_contexts: 4,
+      gpu_hide_grace_ms: 60_000,
+      graph_cache_repositories: 4,
+      float_blur_max_px: 18,
+      wallpaper_motion_max_layers: 2,
+    });
+  });
+
+  it("the roomy row is the shipped defaults the budgets replaced", () => {
     expect(row("Roomy")).toEqual(roomy);
   });
 
   it("the three rows ascend, so a smaller machine never holds more", () => {
     const [c, s, r] = [row("Compact"), row("Standard"), row("Roomy")];
-    for (const field of ["gpu_contexts", "gpu_hide_grace_ms", "graph_cache_repositories"] as const) {
+    for (const field of [
+      "gpu_contexts",
+      "gpu_hide_grace_ms",
+      "graph_cache_repositories",
+      "float_blur_max_px",
+      "wallpaper_motion_max_layers",
+    ] as const) {
       expect(c[field], field).toBeLessThan(s[field]);
       expect(s[field], field).toBeLessThan(r[field]);
     }

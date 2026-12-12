@@ -95,7 +95,13 @@ function status(over: Partial<HostLoadStatus> = {}): HostLoadStatus {
       basis: "memory",
       memory_bytes: 32 * 2 ** 30,
       logical_cores: 10,
-      budgets: { gpu_contexts: 8, gpu_hide_grace_ms: 300_000, graph_cache_repositories: 6 },
+      budgets: {
+        gpu_contexts: 8,
+        gpu_hide_grace_ms: 300_000,
+        graph_cache_repositories: 6,
+        float_blur_max_px: 34,
+        wallpaper_motion_max_layers: 5,
+      },
     },
     snapshot_path: "/x/host-load.v1",
     writer: { pid: 1, start_us: 2, version: "1.5.0", path: "/a/gitpulse" },
@@ -289,7 +295,13 @@ describe("hostLoadStore", () => {
       basis: "memory",
       memory_bytes: 8 * 2 ** 30,
       logical_cores: 8,
-      budgets: { gpu_contexts: 2, gpu_hide_grace_ms: 15_000, graph_cache_repositories: 2 },
+      budgets: {
+        gpu_contexts: 2,
+        gpu_hide_grace_ms: 15_000,
+        graph_cache_repositories: 2,
+        float_blur_max_px: 0,
+        wallpaper_motion_max_layers: 0,
+      },
     };
     vi.mocked(invoke).mockResolvedValue(status({ profile: derived }));
     await refreshHostLoad();
@@ -302,7 +314,13 @@ describe("hostLoadStore", () => {
       basis: "override",
       memory_bytes: 8 * 2 ** 30,
       logical_cores: 8,
-      budgets: { gpu_contexts: 8, gpu_hide_grace_ms: 300_000, graph_cache_repositories: 6 },
+      budgets: {
+        gpu_contexts: 8,
+        gpu_hide_grace_ms: 300_000,
+        graph_cache_repositories: 6,
+        float_blur_max_px: 34,
+        wallpaper_motion_max_layers: 5,
+      },
     };
     vi.mocked(invoke).mockImplementation(async (cmd: string) =>
       cmd === "cmd_host_load_settings_save"
@@ -807,7 +825,13 @@ describe("hostLoadStore", () => {
           basis: "memory_unreadable",
           memory_bytes: null,
           logical_cores: 10,
-          budgets: { gpu_contexts: 4, gpu_hide_grace_ms: 60_000, graph_cache_repositories: 4 },
+          budgets: {
+            gpu_contexts: 4,
+            gpu_hide_grace_ms: 60_000,
+            graph_cache_repositories: 4,
+            float_blur_max_px: 18,
+            wallpaper_motion_max_layers: 2,
+          },
         },
       });
 

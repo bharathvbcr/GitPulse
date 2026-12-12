@@ -158,6 +158,8 @@ describe("idleShedderWiring", () => {
         gpu_contexts: 6,
         gpu_hide_grace_ms: 120_000,
         graph_cache_repositories: 4,
+        float_blur_max_px: 18,
+        wallpaper_motion_max_layers: 2,
       },
     });
     const stages: IdleStage[] = [];

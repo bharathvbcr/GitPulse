@@ -213,4 +213,75 @@ describe("motionPlan", () => {
     expect(motionPlan("none", { status: "none" })).toBeNull();
     expect(motionPlan("custom", { status: "loading" })).toBeNull();
   });
+
+  it("slices built-in layers to wallpaper_motion_max_layers and disables motion at 0 (including custom video)", () => {
+    const readyVideo = {
+      status: "ready" as const,
+      url: "blob:still",
+      name: "loop.mp4",
+      width: 10,
+      height: 10,
+      videoUrl: "blob:video",
+    };
+    const compact = {
+      budgets: {
+        gpu_contexts: 2,
+        gpu_hide_grace_ms: 15_000,
+        graph_cache_repositories: 2,
+        float_blur_max_px: 0,
+        wallpaper_motion_max_layers: 0,
+      },
+    };
+    const standard = {
+      budgets: {
+        gpu_contexts: 4,
+        gpu_hide_grace_ms: 60_000,
+        graph_cache_repositories: 4,
+        float_blur_max_px: 18,
+        wallpaper_motion_max_layers: 2,
+      },
+    };
+    const roomy = {
+      budgets: {
+        gpu_contexts: 8,
+        gpu_hide_grace_ms: 300_000,
+        graph_cache_repositories: 6,
+        float_blur_max_px: 34,
+        wallpaper_motion_max_layers: 5,
+      },
+    };
+
+    expect(motionPlan("neural", { status: "none" }, compact)).toBeNull();
+    expect(motionPlan("custom", readyVideo, compact)).toBeNull();
+    expect(motionPlan("neural", { status: "none" }, null)).toBeNull();
+    expect(motionPlan("custom", readyVideo, null)).toBeNull();
+
+    const stdNeural = motionPlan("neural", { status: "none" }, standard);
+    expect(stdNeural?.kind).toBe("builtin");
+    if (stdNeural?.kind === "builtin") {
+      expect(stdNeural.layers).toHaveLength(2);
+      expect(stdNeural.layers[0].url).toBe(builtinBackdropUrl("neural"));
+    }
+
+    const stdWarp = motionPlan("warp", { status: "none" }, standard);
+    expect(stdWarp?.kind).toBe("builtin");
+    if (stdWarp?.kind === "builtin") {
+      expect(stdWarp.layers).toHaveLength(2);
+      expect(stdWarp.layers[0].url).toBe(builtinBackdropUrl("warp"));
+    }
+
+    const roomyWarp = motionPlan("warp", { status: "none" }, roomy);
+    expect(roomyWarp?.kind).toBe("builtin");
+    if (roomyWarp?.kind === "builtin") {
+      expect(roomyWarp.layers).toHaveLength(BACKDROP_MOTION.warp.length);
+      expect(roomyWarp.layers[0].url).toBe(builtinBackdropUrl("warp"));
+    }
+
+    expect(motionPlan("custom", readyVideo, standard)).toEqual({
+      kind: "video",
+      key: "blob:video",
+      src: "blob:video",
+      poster: "blob:still",
+    });
+  });
 });

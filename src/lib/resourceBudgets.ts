@@ -22,6 +22,10 @@ export interface ResourceBudgets {
   gpu_hide_grace_ms: number;
   /** Repositories whose commit-graph rows stay in memory. */
   graph_cache_repositories: number;
+  /** Maximum floating `backdrop-filter` blur radius in pixels (`0` disables float blur). */
+  float_blur_max_px: number;
+  /** Maximum animated wallpaper layers (`0` disables wallpaper motion, including custom video). */
+  wallpaper_motion_max_layers: number;
 }
 
 /**
@@ -39,6 +43,8 @@ export const COMPACT_BUDGETS: ResourceBudgets = {
   gpu_contexts: 2,
   gpu_hide_grace_ms: 15_000,
   graph_cache_repositories: 2,
+  float_blur_max_px: 0,
+  wallpaper_motion_max_layers: 0,
 };
 
 /**

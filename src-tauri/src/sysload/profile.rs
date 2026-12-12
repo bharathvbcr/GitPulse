@@ -90,6 +90,10 @@ pub struct ResourceBudgets {
     pub gpu_hide_grace_ms: u64,
     /// Repositories whose commit-graph rows stay in memory.
     pub graph_cache_repositories: u32,
+    /// Maximum floating `backdrop-filter` blur radius in pixels (`0` disables float blur).
+    pub float_blur_max_px: u32,
+    /// Maximum animated wallpaper layers (`0` disables wallpaper motion, including custom video).
+    pub wallpaper_motion_max_layers: u32,
 }
 
 impl ProfileTier {
@@ -99,17 +103,23 @@ impl ProfileTier {
                 gpu_contexts: 2,
                 gpu_hide_grace_ms: 15_000,
                 graph_cache_repositories: 2,
+                float_blur_max_px: 0,
+                wallpaper_motion_max_layers: 0,
             },
             Self::Standard => ResourceBudgets {
                 gpu_contexts: 4,
                 gpu_hide_grace_ms: 60_000,
                 graph_cache_repositories: 4,
+                float_blur_max_px: 18,
+                wallpaper_motion_max_layers: 2,
             },
             // What GitPulse did before it had a profile.
             Self::Roomy => ResourceBudgets {
                 gpu_contexts: 8,
                 gpu_hide_grace_ms: 5 * 60_000,
                 graph_cache_repositories: 6,
+                float_blur_max_px: 34,
+                wallpaper_motion_max_layers: 5,
             },
         }
     }
@@ -290,6 +300,8 @@ mod tests {
         assert_eq!(roomy.gpu_contexts, 8);
         assert_eq!(roomy.gpu_hide_grace_ms, 300_000);
         assert_eq!(roomy.graph_cache_repositories, 6);
+        assert_eq!(roomy.float_blur_max_px, 34);
+        assert_eq!(roomy.wallpaper_motion_max_layers, 5);
     }
 
     #[test]
@@ -306,6 +318,13 @@ mod tests {
         assert!(
             c.graph_cache_repositories < s.graph_cache_repositories
                 && s.graph_cache_repositories < r.graph_cache_repositories
+        );
+        assert!(
+            c.float_blur_max_px < s.float_blur_max_px && s.float_blur_max_px < r.float_blur_max_px
+        );
+        assert!(
+            c.wallpaper_motion_max_layers < s.wallpaper_motion_max_layers
+                && s.wallpaper_motion_max_layers < r.wallpaper_motion_max_layers
         );
     }
 
@@ -330,5 +349,7 @@ mod tests {
         assert_eq!(json["budgets"]["gpu_contexts"], 2);
         assert_eq!(json["budgets"]["gpu_hide_grace_ms"], 15_000);
         assert_eq!(json["budgets"]["graph_cache_repositories"], 2);
+        assert_eq!(json["budgets"]["float_blur_max_px"], 0);
+        assert_eq!(json["budgets"]["wallpaper_motion_max_layers"], 0);
     }
 }

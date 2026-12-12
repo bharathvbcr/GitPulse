@@ -95,8 +95,9 @@ const STATIC_FORBIDDEN = [/<script/i, /<animate/i, /<set\b/i, /<image/i, /<forei
 describe.each(BUILTIN_BACKDROP_IDS.map((id) => [id] as const))("motion for built-in wallpaper %s", (id) => {
   const layers = BACKDROP_MOTION[id];
 
-  it("has a plan with at least one accent", () => {
+  it("has a plan starting with the base layer and at least one accent", () => {
     expect(layers.length).toBeGreaterThanOrEqual(2);
+    expect(layers[0]?.texture).toBe("base");
     expect(layers.some((layer) => layer.texture !== "base")).toBe(true);
   });
 
