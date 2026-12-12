@@ -1137,23 +1137,26 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     --c-syntax-variable: oklch(0.8 0.1 280);
     --c-syntax-punctuation: oklch(0.76 0.03 265);
 
-    /* Terminal ANSI defaults (overridden by `.waylode-theme.json` / mod themes). */
-    --gp-ansi-black: rgb(var(--c-surface));
-    --gp-ansi-red: rgb(var(--c-danger));
-    --gp-ansi-green: rgb(var(--c-ok));
-    --gp-ansi-yellow: rgb(var(--c-warn));
-    --gp-ansi-blue: rgb(var(--c-info));
-    --gp-ansi-magenta: var(--c-syntax-keyword);
-    --gp-ansi-cyan: var(--c-syntax-type);
-    --gp-ansi-white: rgb(var(--c-text));
-    --gp-ansi-bright-black: rgb(var(--c-text-muted));
-    --gp-ansi-bright-red: rgb(var(--c-danger));
-    --gp-ansi-bright-green: rgb(var(--c-ok));
-    --gp-ansi-bright-yellow: rgb(var(--c-warn));
-    --gp-ansi-bright-blue: rgb(var(--c-info));
-    --gp-ansi-bright-magenta: var(--c-syntax-keyword);
-    --gp-ansi-bright-cyan: var(--c-syntax-type);
-    --gp-ansi-bright-white: rgb(var(--c-text));
+    /* Terminal ANSI and search defaults: deriveTokens() for the shipped dark
+       base (overridden by `.waylode-theme.json` / mod themes). */
+    --gp-ansi-black: #818693;
+    --gp-ansi-red: #ff9495;
+    --gp-ansi-green: #67d283;
+    --gp-ansi-yellow: #efa831;
+    --gp-ansi-blue: #64c1ff;
+    --gp-ansi-magenta: #d0a9fe;
+    --gp-ansi-cyan: #56d2df;
+    --gp-ansi-white: #d3d7e2;
+    --gp-ansi-bright-black: #9da4b8;
+    --gp-ansi-bright-red: #ffb9b8;
+    --gp-ansi-bright-green: #66ee8d;
+    --gp-ansi-bright-yellow: #ffc268;
+    --gp-ansi-bright-blue: #9bd5ff;
+    --gp-ansi-bright-magenta: #e0c8ff;
+    --gp-ansi-bright-cyan: #38eeff;
+    --gp-ansi-bright-white: #f0f2f6;
+    --gp-term-search-match: #d49838;
+    --gp-term-search-active: #809eff;
 
     /* Elevation. Soft, layered, low-contrast — bubbles, not boxes. */
     /* The drop alone, for a surface whose top edge joins another (the view
@@ -1226,23 +1229,26 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     --c-syntax-variable: oklch(0.475 0.15 280);
     --c-syntax-punctuation: oklch(0.45 0.03 265);
 
-    /* Terminal ANSI defaults (overridden by `.waylode-theme.json` / mod themes). */
-    --gp-ansi-black: rgb(var(--c-surface));
-    --gp-ansi-red: rgb(var(--c-danger));
-    --gp-ansi-green: rgb(var(--c-ok));
-    --gp-ansi-yellow: rgb(var(--c-warn));
-    --gp-ansi-blue: rgb(var(--c-info));
-    --gp-ansi-magenta: var(--c-syntax-keyword);
-    --gp-ansi-cyan: var(--c-syntax-type);
-    --gp-ansi-white: rgb(var(--c-text));
-    --gp-ansi-bright-black: rgb(var(--c-text-muted));
-    --gp-ansi-bright-red: rgb(var(--c-danger));
-    --gp-ansi-bright-green: rgb(var(--c-ok));
-    --gp-ansi-bright-yellow: rgb(var(--c-warn));
-    --gp-ansi-bright-blue: rgb(var(--c-info));
-    --gp-ansi-bright-magenta: var(--c-syntax-keyword);
-    --gp-ansi-bright-cyan: var(--c-syntax-type);
-    --gp-ansi-bright-white: rgb(var(--c-text));
+    /* Terminal ANSI and search defaults: deriveTokens() for the shipped light
+       base (overridden by `.waylode-theme.json` / mod themes). */
+    --gp-ansi-black: #22232e;
+    --gp-ansi-red: #9d343b;
+    --gp-ansi-green: #007131;
+    --gp-ansi-yellow: #7e5400;
+    --gp-ansi-blue: #006495;
+    --gp-ansi-magenta: #7241a0;
+    --gp-ansi-cyan: #0a626a;
+    --gp-ansi-white: #666875;
+    --gp-ansi-bright-black: #515466;
+    --gp-ansi-bright-red: #930022;
+    --gp-ansi-bright-green: #005d27;
+    --gp-ansi-bright-yellow: #694500;
+    --gp-ansi-bright-blue: #00527c;
+    --gp-ansi-bright-magenta: #652299;
+    --gp-ansi-bright-cyan: #005057;
+    --gp-ansi-bright-white: #3a3c4a;
+    --gp-term-search-match: #986600;
+    --gp-term-search-active: #3040af;
 
     --shadow-card-drop: 0 1px 2px rgb(38 46 76 / 0.06), 0 12px 32px -20px rgb(38 46 76 / 0.25);
     --shadow-card: inset 0 1px 0 rgb(255 255 255 / 0.8), var(--shadow-card-drop);

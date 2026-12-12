@@ -14,14 +14,16 @@
  * through `ensureContrast` against the worst surface. A colour the guard
  * refuses is reported by key; it is never returned as if it had passed.
  */
-import { TEXT_MIN, ensureContrast } from "./guard";
+import { NON_TEXT_MIN, TEXT_MIN, ensureContrast } from "./guard";
 import {
   clampToGamut,
   contrastRatio,
+  formatHex,
   formatTriplet,
   normalizeHue,
   oklchToRgb,
   parseHex,
+  relativeLuminance,
   rgbToOklch,
   type Oklch,
   type Rgb,
@@ -75,6 +77,36 @@ export const SYNTAX_KEYS = [
 ] as const;
 
 export type SyntaxKey = (typeof SYNTAX_KEYS)[number];
+
+/** The 16 terminal ANSI foreground colour tokens (`--gp-ansi-*`), emitted as `#rrggbb`. */
+export const ANSI_KEYS = [
+  "--gp-ansi-black",
+  "--gp-ansi-red",
+  "--gp-ansi-green",
+  "--gp-ansi-yellow",
+  "--gp-ansi-blue",
+  "--gp-ansi-magenta",
+  "--gp-ansi-cyan",
+  "--gp-ansi-white",
+  "--gp-ansi-bright-black",
+  "--gp-ansi-bright-red",
+  "--gp-ansi-bright-green",
+  "--gp-ansi-bright-yellow",
+  "--gp-ansi-bright-blue",
+  "--gp-ansi-bright-magenta",
+  "--gp-ansi-bright-cyan",
+  "--gp-ansi-bright-white",
+] as const;
+
+export type AnsiKey = (typeof ANSI_KEYS)[number];
+
+/** Terminal search highlight border / overview-ruler tokens, emitted as `#rrggbb`. */
+export const TERM_SEARCH_KEYS = [
+  "--gp-term-search-match",
+  "--gp-term-search-active",
+] as const;
+
+export type TermSearchKey = (typeof TERM_SEARCH_KEYS)[number];
 
 /**
  * The syntax colours app.css ships, per appearance, as the OKLCH it declares.
@@ -244,7 +276,7 @@ export function ladderOffsets(appearance: Appearance): Readonly<Record<LadderRol
 }
 
 export interface GuardReportEntry {
-  readonly key: TokenKey | SyntaxKey;
+  readonly key: TokenKey | SyntaxKey | AnsiKey | TermSearchKey;
   /** The colour before the guard, as `#rrggbb`. */
   readonly requested: Rgb;
   readonly minimum: number;
@@ -268,6 +300,10 @@ export type DeriveResult =
       readonly tokens: Readonly<Record<TokenKey, string>>;
       /** `rgb()` colours for the code roles, each held to 4.5:1 on the derived code background. */
       readonly syntax: Readonly<Record<SyntaxKey, string>>;
+      /** `#rrggbb` terminal ANSI 0-15 foreground colours, each held to 4.5:1 on `--c-surface`. */
+      readonly ansi: Readonly<Record<AnsiKey, string>>;
+      /** `#rrggbb` terminal search decoration colours, each held to 3.0:1 on `--c-surface`. */
+      readonly termSearch: Readonly<Record<TermSearchKey, string>>;
       /** One entry per guarded token: what the guard measured and whether it moved. */
       readonly report: readonly GuardReportEntry[];
     }
@@ -339,7 +375,7 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
   const border = oklchToRgb(placeAt(anchor, offsets.border, scale));
   const surfaces: readonly Rgb[] = [bg, surface, surfaceHover];
 
-  const resolved = new Map<TokenKey | SyntaxKey, Rgb>([
+  const resolved = new Map<TokenKey | SyntaxKey | AnsiKey | TermSearchKey, Rgb>([
     ["--c-bg", bg],
     ["--c-surface", surface],
     ["--c-surface-hover", surfaceHover],
@@ -349,7 +385,7 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
 
   /** Runs `requested` through the guard against the worst of `against`. */
   const guard = (
-    key: TokenKey | SyntaxKey,
+    key: TokenKey | SyntaxKey | AnsiKey | TermSearchKey,
     requested: Rgb,
     against: readonly Rgb[],
     minimum: number,
@@ -448,6 +484,82 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
     }
   }
 
+  // Terminal ANSI 0-15 and search decoration colours, guarded against the
+  // terminal background (`--c-surface`). Polarity follows the actual surface
+  // luminance so inverted custom themes (light base in dark mode or vice versa)
+  // still seed foregrounds on the legible side of `--c-surface`.
+  if (failures.length === 0) {
+    const darkSurface = relativeLuminance(surface) < 0.18;
+    const termSurface: readonly Rgb[] = [surface];
+    const hue = anchor.h;
+
+    const shiftBright = (normal: Rgb): Rgb => {
+      const lch = rgbToOklch(normal);
+      const l = darkSurface ? Math.min(0.94, lch.l + 0.07) : Math.max(0.22, lch.l - 0.06);
+      const c = Math.min(0.28, lch.c + 0.03);
+      return oklchToRgb(clampToGamut({ l, c, h: lch.h }));
+    };
+
+    const ensureDistinct = (key: AnsiKey, normal: Rgb, candidate: Rgb): Rgb => {
+      const guarded = guard(key, candidate, termSurface, TEXT_MIN);
+      if (formatHex(guarded) !== formatHex(normal)) return guarded;
+      // If gamut clamping or lightness bounds collapsed bright onto normal,
+      // step lightness further away (or slightly back toward middle) while
+      // staying >= TEXT_MIN so bright ANSI 8-15 remain distinct from 0-7.
+      const lch = rgbToOklch(guarded);
+      for (const dl of darkSurface ? [0.06, -0.06, 0.1, -0.1] : [-0.06, 0.06, -0.1, 0.1]) {
+        const alt = oklchToRgb(clampToGamut({ l: Math.min(0.97, Math.max(0.12, lch.l + dl)), c: lch.c, h: lch.h }));
+        if (formatHex(alt) !== formatHex(normal) && contrastRatio(alt, surface) >= TEXT_MIN) {
+          resolved.set(key, alt);
+          return alt;
+        }
+      }
+      return guarded;
+    };
+
+    const ansiBlack = guard(
+      "--gp-ansi-black",
+      oklchToRgb(clampToGamut(darkSurface ? { l: 0.62, c: 0.02, h: hue } : { l: 0.26, c: 0.02, h: hue })),
+      termSurface,
+      TEXT_MIN,
+    );
+    const ansiRed = guard("--gp-ansi-red", resolved.get("--c-danger")!, termSurface, TEXT_MIN);
+    const ansiGreen = guard("--gp-ansi-green", resolved.get("--c-ok")!, termSurface, TEXT_MIN);
+    const ansiYellow = guard("--gp-ansi-yellow", resolved.get("--c-warn")!, termSurface, TEXT_MIN);
+    const ansiBlue = guard("--gp-ansi-blue", resolved.get("--c-info")!, termSurface, TEXT_MIN);
+    const ansiMagenta = guard("--gp-ansi-magenta", resolved.get("--c-syntax-keyword")!, termSurface, TEXT_MIN);
+    const ansiCyan = guard("--gp-ansi-cyan", resolved.get("--c-syntax-type")!, termSurface, TEXT_MIN);
+    const ansiWhite = guard(
+      "--gp-ansi-white",
+      oklchToRgb(clampToGamut(darkSurface ? { l: 0.88, c: 0.015, h: hue } : { l: 0.52, c: 0.02, h: hue })),
+      termSurface,
+      TEXT_MIN,
+    );
+
+    ensureDistinct(
+      "--gp-ansi-bright-black",
+      ansiBlack,
+      oklchToRgb(clampToGamut(darkSurface ? { l: 0.72, c: 0.03, h: hue } : { l: 0.45, c: 0.03, h: hue })),
+    );
+    ensureDistinct("--gp-ansi-bright-red", ansiRed, shiftBright(ansiRed));
+    ensureDistinct("--gp-ansi-bright-green", ansiGreen, shiftBright(ansiGreen));
+    ensureDistinct("--gp-ansi-bright-yellow", ansiYellow, shiftBright(ansiYellow));
+    ensureDistinct("--gp-ansi-bright-blue", ansiBlue, shiftBright(ansiBlue));
+    ensureDistinct("--gp-ansi-bright-magenta", ansiMagenta, shiftBright(ansiMagenta));
+    ensureDistinct("--gp-ansi-bright-cyan", ansiCyan, shiftBright(ansiCyan));
+    ensureDistinct(
+      "--gp-ansi-bright-white",
+      ansiWhite,
+      oklchToRgb(clampToGamut(darkSurface ? { l: 0.96, c: 0.006, h: hue } : { l: 0.36, c: 0.025, h: hue })),
+    );
+
+    const searchMatchSeed = oklchToRgb(
+      clampToGamut({ l: darkSurface ? 0.72 : 0.55, c: 0.13, h: STATUS_HUES.warn }),
+    );
+    guard("--gp-term-search-match", searchMatchSeed, termSurface, NON_TEXT_MIN);
+    guard("--gp-term-search-active", accentColor, termSurface, NON_TEXT_MIN);
+  }
+
   if (failures.length > 0) return { ok: false, failures };
 
   // Every key is set above; a missing one is a bug in this function, not input.
@@ -495,5 +607,32 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
     "--c-syntax-variable": pickSyntax("--c-syntax-variable"),
     "--c-syntax-punctuation": pickSyntax("--c-syntax-punctuation"),
   };
-  return { ok: true, tokens, syntax, report };
+  const pickHex = (key: AnsiKey | TermSearchKey): string => {
+    const rgb = resolved.get(key);
+    if (!rgb) throw new Error(`deriveTokens did not produce ${key}`);
+    return formatHex(rgb);
+  };
+  const ansi: Record<AnsiKey, string> = {
+    "--gp-ansi-black": pickHex("--gp-ansi-black"),
+    "--gp-ansi-red": pickHex("--gp-ansi-red"),
+    "--gp-ansi-green": pickHex("--gp-ansi-green"),
+    "--gp-ansi-yellow": pickHex("--gp-ansi-yellow"),
+    "--gp-ansi-blue": pickHex("--gp-ansi-blue"),
+    "--gp-ansi-magenta": pickHex("--gp-ansi-magenta"),
+    "--gp-ansi-cyan": pickHex("--gp-ansi-cyan"),
+    "--gp-ansi-white": pickHex("--gp-ansi-white"),
+    "--gp-ansi-bright-black": pickHex("--gp-ansi-bright-black"),
+    "--gp-ansi-bright-red": pickHex("--gp-ansi-bright-red"),
+    "--gp-ansi-bright-green": pickHex("--gp-ansi-bright-green"),
+    "--gp-ansi-bright-yellow": pickHex("--gp-ansi-bright-yellow"),
+    "--gp-ansi-bright-blue": pickHex("--gp-ansi-bright-blue"),
+    "--gp-ansi-bright-magenta": pickHex("--gp-ansi-bright-magenta"),
+    "--gp-ansi-bright-cyan": pickHex("--gp-ansi-bright-cyan"),
+    "--gp-ansi-bright-white": pickHex("--gp-ansi-bright-white"),
+  };
+  const termSearch: Record<TermSearchKey, string> = {
+    "--gp-term-search-match": pickHex("--gp-term-search-match"),
+    "--gp-term-search-active": pickHex("--gp-term-search-active"),
+  };
+  return { ok: true, tokens, syntax, ansi, termSearch, report };
 }

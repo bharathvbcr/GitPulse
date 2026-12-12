@@ -5,10 +5,13 @@ import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import TerminalSession, {
   MAX_CROSS_REPO_PROBES,
+  buildTermSearchDecorations,
+  buildTermTheme,
   formatTerminalLinkTitle,
   hexColor,
   isTranslucentHexColor,
   probeTerminalLinkTarget,
+  shouldAllowTransparency,
   shouldRefit,
 } from "./TerminalSession.svelte";
 import type { ResolvedPathTarget } from "../files/explorerFolder";
@@ -321,13 +324,69 @@ describe("TerminalSession surface colour", () => {
     expect(hexColor("rgb(20, 26)")).toBe("rgb(20, 26)");
   });
 
-  it("reads the terminal's own token, and enables allowTransparency only when the surface is translucent", () => {
+  it("converts oklch(...) strings (with optional alpha) to sRGB hex for xterm", () => {
+    expect(hexColor("oklch(0.8 0.125 305)")).toMatch(/^#[0-9a-f]{6}$/);
+    expect(hexColor("oklch(80% 0.125 305deg)")).toBe(hexColor("oklch(0.8 0.125 305)"));
+    expect(hexColor("oklch(0.8 0.125 305 / 0.5)")).toBe(`${hexColor("oklch(0.8 0.125 305)")}80`);
+    expect(hexColor("oklch(0.8 0.125 305 / 50%)")).toBe(`${hexColor("oklch(0.8 0.125 305)")}80`);
+    expect(hexColor("oklch(0.8 0.125 305 / 1)")).toBe(hexColor("oklch(0.8 0.125 305)"));
+    expect(hexColor("oklch(0.8 0.125)")).toBe("oklch(0.8 0.125)");
+  });
+
+  it("outputs valid #rrggbb or #rrggbbaa for every field in buildTermTheme including oklch tokens", () => {
+    const theme = buildTermTheme((name, fallback) => {
+      const map: Record<string, string> = {
+        "--bg-terminal": "transparent",
+        "--bg-surface": "rgb(20, 26, 41)",
+        "--text-primary": "rgb(233, 237, 248)",
+        "--accent-color": "rgb(128, 158, 255)",
+        "--gp-ansi-magenta": "oklch(0.8 0.125 305)",
+        "--gp-ansi-cyan": "oklch(0.8 0.11 205)",
+        "--gp-ansi-bright-magenta": "oklch(0.87 0.14 305)",
+        "--gp-ansi-bright-cyan": "oklch(0.87 0.13 205)",
+      };
+      return map[name] ?? fallback;
+    });
+    for (const [key, value] of Object.entries(theme)) {
+      expect(value, key).toMatch(/^#[0-9a-f]{6}(?:[0-9a-f]{2})?$/i);
+    }
+    expect(theme.background).toBe("#00000000");
+    expect(theme.magenta).not.toContain("oklch");
+    expect(theme.cyan).not.toContain("oklch");
+    expect(theme.brightMagenta).not.toContain("oklch");
+    expect(theme.brightCyan).not.toContain("oklch");
+  });
+
+  it("resolves search highlight decorations from CSS tokens instead of hardcoded literals", () => {
+    const dec = buildTermSearchDecorations((name, fallback) => {
+      if (name === "--gp-term-search-match") return "oklch(0.55 0.13 75)";
+      if (name === "--gp-term-search-active") return "rgb(48, 64, 175)";
+      return fallback;
+    });
+    expect(dec.matchBorder).toMatch(/^#[0-9a-f]{6}$/);
+    expect(dec.matchOverviewRuler).toBe(dec.matchBorder);
+    expect(dec.activeMatchBorder).toBe("#3040af");
+    expect(dec.activeMatchColorOverviewRuler).toBe("#3040af");
+    const runFindBody = source.slice(source.indexOf("function runFind("), source.indexOf("function clearMatchFromFindBar("));
+    expect(runFindBody).toContain("termSearchDecorations()");
+    expect(runFindBody).not.toContain("#b79538");
+    expect(runFindBody).not.toContain("#809eff");
+    const applyThemeBody = source.slice(source.indexOf("function applyTheme()"), source.indexOf("function linkBuffer("));
+    expect(applyThemeBody).toContain("searchAddon.clearDecorations();");
+    expect(applyThemeBody).toContain("runFind(false, true);");
+  });
+
+  it("enables allowTransparency on glass-capable hosts and observes live transparency switches", () => {
     // `--bg-surface` has a second runtime reader — the graph's node stroke —
     // and a stroke is not a fill. `allowTransparency` must be set before
-    // `open()`, so it belongs in the constructor options, keeping the opaque
-    // WebGL fast-path when alpha is 1.0.
+    // `open()`, so glass-capable hosts (`html.macos`) enable it up front so
+    // live glass <-> Reduce Transparency switches never need to recreate XTerm.
     expect(source).toContain('hexColor(v("--bg-terminal"');
-    expect(source).toContain("allowTransparency: isTranslucentHexColor(termTheme().background)");
+    expect(source).toContain("allowTransparency: shouldAllowTransparency(termTheme().background, isGlassCapableHost())");
+    expect(shouldAllowTransparency("#141a29", true)).toBe(true);
+    expect(shouldAllowTransparency("#00000000", true)).toBe(true);
+    expect(shouldAllowTransparency("#141a29", false)).toBe(false);
+    expect(shouldAllowTransparency("#00000000", false)).toBe(true);
     expect(isTranslucentHexColor("#141a29")).toBe(false);
     expect(isTranslucentHexColor("#141a29ff")).toBe(false);
     expect(isTranslucentHexColor("#123f")).toBe(false);
@@ -335,7 +394,12 @@ describe("TerminalSession surface colour", () => {
     expect(isTranslucentHexColor("#00000000")).toBe(true);
     expect(isTranslucentHexColor("#1238")).toBe(true);
     // The block cursor's glyph colour is a foreground and stays opaque.
-    expect(source).toContain('cursorAccent: v("--bg-surface"');
+    expect(source).toContain('cursorAccent: hexColor(v("--bg-surface"');
+    // Live Reduce Transparency observation (attribute + media query + cleanup).
+    expect(source).toContain('attributeFilter: ["class", "style", "data-transparency"]');
+    expect(source).toContain('window.matchMedia("(prefers-reduced-transparency: reduce)")');
+    expect(source).toContain('reducedTransparencyQuery?.addEventListener("change", applyTheme)');
+    expect(source).toContain('reducedTransparencyQuery?.removeEventListener("change", applyTheme)');
   });
 
   it("opens split file links in hosted worktrees with subdir fallbackPath, passes hintArtifactDir, and clears OSC 7501 badges on clear", () => {

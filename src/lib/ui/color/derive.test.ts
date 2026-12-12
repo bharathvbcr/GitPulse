@@ -2,15 +2,19 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { ACCENTS } from "../accents";
 import {
+  ANSI_KEYS,
   SHIPPED_BASE_HEX,
   SHIPPED_CONTRAST,
   SHIPPED_LADDER,
   STATUS_HUES,
+  TERM_SEARCH_KEYS,
   TOKEN_KEYS,
   deriveTokens,
   ladderOffsets,
+  type AnsiKey,
   type Appearance,
   type DeriveInputs,
+  type TermSearchKey,
   type TokenKey,
 } from "./derive";
 import { NON_TEXT_MIN, TEXT_MIN } from "./guard";
@@ -205,6 +209,43 @@ describe.each(["dark", "light"] as const)("derive: guarded roles (%s)", (appeara
     const ratio = (key: TokenKey): number => contrastRatio(triplet(tokens[key]), triplet(tokens["--c-surface-hover"]));
     expect(ratio("--c-text")).toBeGreaterThan(ratio("--c-text-muted"));
     expect(ratio("--c-text-muted")).toBeGreaterThanOrEqual(ratio("--c-text-faint"));
+  });
+
+  it("derives contrast-guarded ANSI 0-15 (>= 4.5:1) with distinct bright variants and >= 3.0:1 search tokens", () => {
+    const { tokens, ansi, termSearch } = derive(appearance);
+    const surface = triplet(tokens["--c-surface"]);
+    expect(Object.keys(ansi).sort()).toEqual([...ANSI_KEYS].sort());
+    for (const key of ANSI_KEYS) {
+      expect(ansi[key], key).toMatch(/^#[0-9a-f]{6}$/);
+      expect(contrastRatio(parseHex(ansi[key])!, surface), key).toBeGreaterThanOrEqual(TEXT_MIN);
+    }
+    const pairs: ReadonlyArray<readonly [AnsiKey, AnsiKey]> = [
+      ["--gp-ansi-black", "--gp-ansi-bright-black"],
+      ["--gp-ansi-red", "--gp-ansi-bright-red"],
+      ["--gp-ansi-green", "--gp-ansi-bright-green"],
+      ["--gp-ansi-yellow", "--gp-ansi-bright-yellow"],
+      ["--gp-ansi-blue", "--gp-ansi-bright-blue"],
+      ["--gp-ansi-magenta", "--gp-ansi-bright-magenta"],
+      ["--gp-ansi-cyan", "--gp-ansi-bright-cyan"],
+      ["--gp-ansi-white", "--gp-ansi-bright-white"],
+    ];
+    for (const [normal, bright] of pairs) {
+      expect(ansi[bright], `${bright} must differ from ${normal}`).not.toBe(ansi[normal]);
+    }
+    expect(Object.keys(termSearch).sort()).toEqual([...TERM_SEARCH_KEYS].sort());
+    for (const key of TERM_SEARCH_KEYS) {
+      expect(termSearch[key], key).toMatch(/^#[0-9a-f]{6}$/);
+      expect(contrastRatio(parseHex(termSearch[key])!, surface), key).toBeGreaterThanOrEqual(NON_TEXT_MIN);
+    }
+    // Single-source-of-truth check against shipped app.css declarations.
+    const block = themeBlock(SELECTOR[appearance]);
+    const cssHex = (name: AnsiKey | TermSearchKey): string => {
+      const match = block.match(new RegExp(`${name}:\\s*(#[0-9a-fA-F]{6})`));
+      if (!match) throw new Error(`missing ${name} hex in ${SELECTOR[appearance]}`);
+      return match[1].toLowerCase();
+    };
+    for (const key of ANSI_KEYS) expect(cssHex(key), key).toBe(ansi[key]);
+    for (const key of TERM_SEARCH_KEYS) expect(cssHex(key), key).toBe(termSearch[key]);
   });
 });
 

@@ -2,9 +2,18 @@ import { readFileSync, readdirSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { tokenClass } from "../files/syntaxHighlight";
 import { ACCENTS } from "./accents";
-import { TEXT_MIN } from "./color/guard";
-import { SHIPPED_BASE_HEX, SHIPPED_CONTRAST, deriveTokens, type TokenKey } from "./color/derive";
-import { contrastRatio, formatHex, inSrgbGamut, oklchToRgb, type Rgb } from "./color/oklch";
+import { NON_TEXT_MIN, TEXT_MIN } from "./color/guard";
+import {
+  ANSI_KEYS,
+  SHIPPED_BASE_HEX,
+  SHIPPED_CONTRAST,
+  TERM_SEARCH_KEYS,
+  deriveTokens,
+  type AnsiKey,
+  type TermSearchKey,
+  type TokenKey,
+} from "./color/derive";
+import { contrastRatio, formatHex, inSrgbGamut, oklchToRgb, parseHex, type Rgb } from "./color/oklch";
 
 const css = readFileSync(new URL("../../app.css", import.meta.url), "utf8");
 const lightCss = css.match(/html\.light\s*\{([\s\S]*?)\n\}/)?.[1] ?? "";
@@ -237,6 +246,54 @@ describe("foundation color roles meet the contrast guard in both themes", () => 
         // The key is built from a name this test wrote, so a typo fails as undefined.
         expect(triplet(theme, name).join(" "), `--${name}`).toBe(result.tokens[`--${name}` as TokenKey]);
       }
+      for (const key of ANSI_KEYS) {
+        const match = blocks[theme].match(new RegExp(`${key}:\\s*(#[0-9a-fA-F]{6})`));
+        expect(match, `${key} in ${theme}`).toBeTruthy();
+        expect(match![1].toLowerCase(), key).toBe(result.ansi[key]);
+      }
+      for (const key of TERM_SEARCH_KEYS) {
+        const match = blocks[theme].match(new RegExp(`${key}:\\s*(#[0-9a-fA-F]{6})`));
+        expect(match, `${key} in ${theme}`).toBeTruthy();
+        expect(match![1].toLowerCase(), key).toBe(result.termSearch[key]);
+      }
+    });
+
+    describe("terminal ANSI and search tokens", () => {
+      const termBg = triplet(theme, "c-surface");
+      const cssHex = (name: AnsiKey | TermSearchKey): string => {
+        const match = blocks[theme].match(new RegExp(`${name}:\\s*(#[0-9a-fA-F]{6})`));
+        if (!match) throw new Error(`missing ${name} hex in the ${theme} theme`);
+        return match[1].toLowerCase();
+      };
+
+      it("does not map --gp-ansi-black to rgb(var(--c-surface))", () => {
+        expect(blocks[theme]).not.toMatch(/--gp-ansi-black:\s*rgb\(var\(--c-surface\)\)/);
+        expect(cssHex("--gp-ansi-black")).not.toBe(formatHex(termBg));
+      });
+
+      it.each(ANSI_KEYS)("keeps %s at 4.5:1 against --bg-terminal (--c-surface)", (key) => {
+        expect(contrastRatio(parseHex(cssHex(key))!, termBg), `${key} (${theme})`).toBeGreaterThanOrEqual(TEXT_MIN);
+      });
+
+      it("gives bright ANSI 8-15 distinct sRGB hex values from normal ANSI 0-7", () => {
+        const pairs: ReadonlyArray<readonly [AnsiKey, AnsiKey]> = [
+          ["--gp-ansi-black", "--gp-ansi-bright-black"],
+          ["--gp-ansi-red", "--gp-ansi-bright-red"],
+          ["--gp-ansi-green", "--gp-ansi-bright-green"],
+          ["--gp-ansi-yellow", "--gp-ansi-bright-yellow"],
+          ["--gp-ansi-blue", "--gp-ansi-bright-blue"],
+          ["--gp-ansi-magenta", "--gp-ansi-bright-magenta"],
+          ["--gp-ansi-cyan", "--gp-ansi-bright-cyan"],
+          ["--gp-ansi-white", "--gp-ansi-bright-white"],
+        ];
+        for (const [normal, bright] of pairs) {
+          expect(cssHex(bright), `${bright} vs ${normal} (${theme})`).not.toBe(cssHex(normal));
+        }
+      });
+
+      it.each(TERM_SEARCH_KEYS)("keeps %s at 3.0:1 non-text contrast against --bg-terminal", (key) => {
+        expect(contrastRatio(parseHex(cssHex(key))!, termBg), `${key} (${theme})`).toBeGreaterThanOrEqual(NON_TEXT_MIN);
+      });
     });
   });
 });

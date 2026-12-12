@@ -22,7 +22,7 @@ import {
 } from "./apply";
 import { setAccentOverride } from "../accents";
 import { contrastRatio, parseHex } from "../color/oklch";
-import { SHIPPED_LADDER, SYNTAX_KEYS } from "../color/derive";
+import { ANSI_KEYS, SHIPPED_LADDER, SYNTAX_KEYS, TERM_SEARCH_KEYS } from "../color/derive";
 import { TEXT_MIN } from "../color/guard";
 import { TRANSPARENCY_ATTRIBUTE, applyTransparency, setUserTransparencyReduced } from "../transparencyPreference";
 import { exportTheme } from "./themeSchema";
@@ -273,6 +273,28 @@ describe("imported theme", () => {
     }
     const off = planAppearance(prefs(), mac);
     for (const key of SYNTAX_KEYS) expect(off.vars[key], key).toBeUndefined();
+  });
+
+  it("writes derived ANSI and search tokens for custom themes, honours explicit ansi overrides, and clears them on reset", () => {
+    const on = planAppearance(prefs({ customTheme: theme }), mac);
+    for (const key of [...ANSI_KEYS, ...TERM_SEARCH_KEYS]) {
+      expect(on.vars[key], key).toMatch(/^#[0-9a-f]{6}$/);
+      expect(MANAGED_VARS).toContain(key);
+    }
+    const withOverride = exportTheme({
+      name: "Dusk Custom ANSI",
+      appearance: "dark",
+      colors: { base: "#14101f", accent: "#c08cff", contrast: 0.5 },
+      ansi: { red: "#ff3366", brightCyan: "#55ffee" },
+    });
+    if (!withOverride.ok) throw new Error("fixture theme invalid");
+    const overridden = planAppearance(prefs({ customTheme: withOverride.theme }), mac);
+    expect(overridden.vars["--gp-ansi-red"]).toBe("#ff3366");
+    expect(overridden.vars["--gp-ansi-bright-cyan"]).toBe("#55ffee");
+    // Unspecified ANSI slots still get derived values.
+    expect(overridden.vars["--gp-ansi-black"]).toMatch(/^#[0-9a-f]{6}$/);
+    const off = planAppearance(prefs(), mac);
+    for (const key of [...ANSI_KEYS, ...TERM_SEARCH_KEYS]) expect(off.vars[key], key).toBeUndefined();
   });
 
   it("hands the accent to applyAccent, the one writer of --c-accent", () => {

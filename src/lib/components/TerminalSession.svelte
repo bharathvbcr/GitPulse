@@ -6,6 +6,7 @@
   import { displayName, sameRepo, type PathIdentityOptions } from "../repos/paths";
   import type { LinkAction } from "../terminal/links";
   import type { ResolvedPathTarget } from "../files/explorerFolder";
+  import { formatHex, oklchToRgb } from "../ui/color/oklch";
 
   interface TermDims {
     cols: number;
@@ -62,17 +63,58 @@
    * Anything already hex, or any form this cannot read, is passed through
    * untouched: xterm's own parser is a better judge of it than a guess is.
    */
+  function parseOklchAngle(raw: string): number {
+    const token = raw.trim().toLowerCase();
+    if (token === "none") return 0;
+    if (token.endsWith("deg")) return Number.parseFloat(token.slice(0, -3));
+    if (token.endsWith("grad")) return Number.parseFloat(token.slice(0, -4)) * 0.9;
+    if (token.endsWith("rad")) return (Number.parseFloat(token.slice(0, -3)) * 180) / Math.PI;
+    if (token.endsWith("turn")) return Number.parseFloat(token.slice(0, -4)) * 360;
+    return Number(token);
+  }
+
+  function parseOklchAlpha(raw: string): number {
+    const token = raw.trim();
+    if (token.endsWith("%")) return Number.parseFloat(token.slice(0, -1)) / 100;
+    return Number(token);
+  }
+
   export function hexColor(value: string): string {
+    const trimmed = value.trim();
     // `transparent` is a keyword, not a function, and it takes the canvas path
     // too -- where it samples alpha 0 and throws just as `rgba(…, 0.5)` does.
-    if (value === "transparent") return "#00000000";
-    const channels = value.match(/^rgba?\(([^)]+)\)$/i);
+    if (trimmed === "transparent") return "#00000000";
+    const byte = (n: number) =>
+      Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, "0");
+
+    const oklchMatch = trimmed.match(/^oklch\(\s*([^)]+)\s*\)$/i);
+    if (oklchMatch) {
+      const slashParts = oklchMatch[1].split("/");
+      if (slashParts.length > 2) return value;
+      const lchTokens = slashParts[0].trim().split(/\s+/).filter(Boolean);
+      if (lchTokens.length !== 3) return value;
+      const lRaw = lchTokens[0];
+      const cRaw = lchTokens[1];
+      const l = lRaw.endsWith("%") ? Number.parseFloat(lRaw.slice(0, -1)) / 100 : Number(lRaw);
+      const c = cRaw.endsWith("%") ? (Number.parseFloat(cRaw.slice(0, -1)) * 0.4) / 100 : Number(cRaw);
+      const h = parseOklchAngle(lchTokens[2]);
+      if (!Number.isFinite(l) || !Number.isFinite(c) || !Number.isFinite(h)) return value;
+      let alpha = 1;
+      if (slashParts.length === 2) {
+        alpha = parseOklchAlpha(slashParts[1]);
+        if (!Number.isFinite(alpha)) return value;
+        alpha = Math.max(0, Math.min(1, alpha));
+      }
+      const hex = formatHex(oklchToRgb({ l, c, h }));
+      const opacity = alpha >= 1 ? "" : byte(alpha * 255);
+      return `${hex}${opacity}`;
+    }
+
+    const channels = trimmed.match(/^rgba?\(([^)]+)\)$/i);
     if (!channels) return value;
     const parts = channels[1].split(/[\s,/]+/).filter(Boolean).map(Number);
     if (parts.length < 3 || parts.slice(0, 3).some((n) => !Number.isFinite(n))) return value;
     const alpha = parts.length > 3 && Number.isFinite(parts[3]) ? parts[3] : 1;
-    const byte = (n: number) =>
-      Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, "0");
     const opacity = alpha >= 1 ? "" : byte(alpha * 255);
     return `#${parts.slice(0, 3).map(byte).join("")}${opacity}`;
   }
@@ -96,46 +138,67 @@
   /**
    * The palette xterm is given, from a reader of CSS tokens.
    *
-   * Every value that can be translucent is spelled in a form xterm parses on
-   * its own (`hexColor`). Derives selectionBackground from `--accent-color`
+   * Every value is resolved through `hexColor` so xterm `ITheme` receives only
+   * sRGB `#rrggbb` or `#rrggbbaa` values (including for `oklch(...)` and
+   * translucent tokens). Derives selectionBackground from `--accent-color`
    * and populates all 16 ANSI colors from derived theme tokens (or optional
    * `--gp-ansi-*` overrides).
    */
   export function buildTermTheme(v: (name: string, fallback: string) => string): Record<string, string> {
-    const accent = v("--accent-color", "#809eff");
-    const fg = v("--text-primary", "#e9edf8");
+    const accent = hexColor(v("--accent-color", "#809eff"));
+    const fg = hexColor(v("--text-primary", "#e9edf8"));
     const bg = hexColor(v("--bg-terminal", "#141a29"));
-    const muted = v("--text-muted", "#8b949e");
-    const red = v("--gp-ansi-red", v("--color-danger", "#f87171"));
-    const green = v("--gp-ansi-green", v("--color-ok", "#34d399"));
-    const yellow = v("--gp-ansi-yellow", v("--color-warn", "#fbbf24"));
-    const blue = v("--gp-ansi-blue", v("--color-info", "#60a5fa"));
-    const magenta = v("--gp-ansi-magenta", v("--c-syntax-keyword", "#c084fc"));
-    const cyan = v("--gp-ansi-cyan", v("--c-syntax-type", "#22d3ee"));
+    const muted = hexColor(v("--text-muted", "#8b949e"));
+    const red = hexColor(v("--gp-ansi-red", v("--color-danger", "#f87171")));
+    const green = hexColor(v("--gp-ansi-green", v("--color-ok", "#34d399")));
+    const yellow = hexColor(v("--gp-ansi-yellow", v("--color-warn", "#fbbf24")));
+    const blue = hexColor(v("--gp-ansi-blue", v("--color-info", "#60a5fa")));
+    const magenta = hexColor(v("--gp-ansi-magenta", v("--c-syntax-keyword", "#c084fc")));
+    const cyan = hexColor(v("--gp-ansi-cyan", v("--c-syntax-type", "#22d3ee")));
     return {
       background: bg,
       foreground: fg,
       cursor: accent,
       // The glyph drawn INSIDE a block cursor, so it is a foreground and stays
       // opaque even when the surface behind it does not.
-      cursorAccent: v("--bg-surface", "#141a29"),
+      cursorAccent: hexColor(v("--bg-surface", "#141a29")),
       selectionBackground: hexWithAlpha(accent, 0.32),
-      black: v("--gp-ansi-black", v("--bg-surface", "#1e293b")),
+      black: hexColor(v("--gp-ansi-black", "#818693")),
       red,
       green,
       yellow,
       blue,
       magenta,
       cyan,
-      white: v("--gp-ansi-white", fg),
-      brightBlack: v("--gp-ansi-bright-black", muted),
-      brightRed: v("--gp-ansi-bright-red", red),
-      brightGreen: v("--gp-ansi-bright-green", green),
-      brightYellow: v("--gp-ansi-bright-yellow", yellow),
-      brightBlue: v("--gp-ansi-bright-blue", blue),
-      brightMagenta: v("--gp-ansi-bright-magenta", magenta),
-      brightCyan: v("--gp-ansi-bright-cyan", cyan),
-      brightWhite: v("--gp-ansi-bright-white", fg),
+      white: hexColor(v("--gp-ansi-white", fg)),
+      brightBlack: hexColor(v("--gp-ansi-bright-black", muted)),
+      brightRed: hexColor(v("--gp-ansi-bright-red", red)),
+      brightGreen: hexColor(v("--gp-ansi-bright-green", green)),
+      brightYellow: hexColor(v("--gp-ansi-bright-yellow", yellow)),
+      brightBlue: hexColor(v("--gp-ansi-bright-blue", blue)),
+      brightMagenta: hexColor(v("--gp-ansi-bright-magenta", magenta)),
+      brightCyan: hexColor(v("--gp-ansi-bright-cyan", cyan)),
+      brightWhite: hexColor(v("--gp-ansi-bright-white", fg)),
+    };
+  }
+
+  /**
+   * Search highlight decoration colours for `@xterm/addon-search`, resolved from
+   * contrast-guarded CSS tokens through `hexColor`.
+   */
+  export function buildTermSearchDecorations(v: (name: string, fallback: string) => string): {
+    matchBorder: string;
+    matchOverviewRuler: string;
+    activeMatchBorder: string;
+    activeMatchColorOverviewRuler: string;
+  } {
+    const match = hexColor(v("--gp-term-search-match", "#d49838"));
+    const active = hexColor(v("--gp-term-search-active", "#809eff"));
+    return {
+      matchBorder: match,
+      matchOverviewRuler: match,
+      activeMatchBorder: active,
+      activeMatchColorOverviewRuler: active,
     };
   }
 
@@ -160,6 +223,19 @@
     if (/^#[0-9a-f]{4}$/i.test(value)) return value[4].toLowerCase() !== "f";
     if (/^#[0-9a-f]{8}$/i.test(value)) return value.slice(7, 9).toLowerCase() !== "ff";
     return false;
+  }
+
+  /**
+   * Whether `XTerm` should be created with `allowTransparency: true`.
+   *
+   * On glass-capable hosts (`html.macos`), xterm must enable transparency at
+   * construction time so `applyTheme` can toggle live between translucent glass
+   * (`#00000000` over the CSS surface plate) and solid Reduced Transparency
+   * (`#rrggbb`) without recreating `XTerm` or dropping PTY state. Non-glass
+   * hosts only enable it when the initial background is itself translucent.
+   */
+  export function shouldAllowTransparency(background: string | undefined, glassCapableHost: boolean): boolean {
+    return glassCapableHost || isTranslucentHexColor(background);
   }
 
   export const MAX_CROSS_REPO_PROBES = 12;
@@ -863,8 +939,18 @@
     return buildTermTheme((name, fallback) => css.getPropertyValue(name).trim() || fallback);
   }
 
+  function termSearchDecorations() {
+    const css = getComputedStyle(document.documentElement);
+    return buildTermSearchDecorations((name, fallback) => css.getPropertyValue(name).trim() || fallback);
+  }
+
+  function isGlassCapableHost(): boolean {
+    return typeof document !== "undefined" && document.documentElement.classList.contains("macos");
+  }
+
   /** The palette on the terminal now, so an unchanged one is not set again. */
   let appliedTheme: Record<string, string> | null = null;
+  let appliedSearchDecorations: Record<string, string> | null = null;
 
   /**
    * The one place a palette reaches xterm. Called from the store effect and
@@ -896,13 +982,26 @@
       term.options.fontFamily = nextFont;
     }
     const next = termTheme();
-    if (sameTheme(appliedTheme, next)) {
+    const nextSearch = termSearchDecorations();
+    const themeChanged = !sameTheme(appliedTheme, next);
+    const searchChanged = !sameTheme(appliedSearchDecorations, nextSearch);
+    if (!themeChanged) {
       if (fontChanged) gpu?.clearAtlas();
+      if (searchChanged && findOpen && query && searchAddon) {
+        appliedSearchDecorations = nextSearch;
+        searchAddon.clearDecorations();
+        runFind(false, true);
+      }
       return;
     }
     appliedTheme = next;
+    appliedSearchDecorations = nextSearch;
     term.options.theme = next;
     gpu?.clearAtlas();
+    if (findOpen && query && searchAddon) {
+      searchAddon.clearDecorations();
+      runFind(false, true);
+    }
   }
 
   /**
@@ -1443,11 +1542,11 @@
       convertEol: false,
       theme: termTheme(),
       // Required before `open()` for a non-opaque background, and not
-      // changeable afterwards. Its documented cost falls on the texture-atlas
-      // renderer, which an on-screen session now uses (`gpuRenderer.ts`); the
-      // DOM renderer a hidden or lost session falls back to draws the
-      // background as a plain CSS colour.
-      allowTransparency: isTranslucentHexColor(termTheme().background),
+      // changeable afterwards. Enable up front on glass-capable hosts
+      // (`html.macos`) so live glass / Reduce Transparency toggles can switch
+      // `term.options.theme.background` between `#00000000` and opaque
+      // `#rrggbb` + `gpu?.clearAtlas()` without recreating `XTerm`.
+      allowTransparency: shouldAllowTransparency(termTheme().background, isGlassCapableHost()),
       scrollback: sessionScrollback(),
       // Wheel feel: see `terminal/scrollFeel.ts` and docs/PERFORMANCE.md (2026-11-06).
       ...scrollFeelOptions(get(interfaceStore).terminalSmoothWheel),
@@ -2812,12 +2911,12 @@
     // down for the find, which would otherwise be repinned away from its match, and restored if the view did not move.
     const resumePin = revealPin.suspend();
     const viewportBefore = term?.buffer.active.viewportY;
+    const decorations = termSearchDecorations();
+    appliedSearchDecorations = decorations;
     const options = {
-      caseSensitive, incremental,
-      decorations: {
-        matchBorder: "#b79538", matchOverviewRuler: "#b79538",
-        activeMatchBorder: "#809eff", activeMatchColorOverviewRuler: "#809eff",
-      },
+      caseSensitive,
+      incremental,
+      decorations,
     };
     let found = false;
     suppressSelectToCopy = true;
@@ -3246,9 +3345,18 @@
       refitIfResized("spawn");
     }
     // themeStore publishes before a View Transition applies its CSS. Observe
-    // the actual class/style commit too, including accent and glass changes.
+    // the actual class/style/data-transparency commit too, including accent,
+    // glass, and Reduce Transparency changes.
     themeObserver = new MutationObserver(applyTheme);
-    themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["class", "style"] });
+    themeObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["class", "style", "data-transparency"],
+    });
+    const reducedTransparencyQuery =
+      typeof window.matchMedia === "function"
+        ? window.matchMedia("(prefers-reduced-transparency: reduce)")
+        : null;
+    reducedTransparencyQuery?.addEventListener("change", applyTheme);
     lifecycle = createLifecycle();
     let unlistenPeerInbox: (() => void) | null = null;
     if (isTauri()) {
@@ -3345,6 +3453,7 @@
       stopResize = null;
       themeObserver?.disconnect();
       themeObserver = null;
+      reducedTransparencyQuery?.removeEventListener("change", applyTheme);
       scrollFeel?.detach();
       scrollFeel = null;
       // Before the terminal: the addon gives its slot back to the shared pool.
