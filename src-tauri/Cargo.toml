@@ -116,6 +116,7 @@ tokio = { version = "=1.53.3", features = ["rt-multi-thread", "sync", "time", "n
 # store; `rustls` and `rustls-native-certs` are direct so `remote::tunnel::relay_tls_client_config`
 # can pin the provider explicitly instead of relying on a process-default install.
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
 futures-util = "0.3"

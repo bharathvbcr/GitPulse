@@ -494,6 +494,7 @@ pub fn resolve_contained_strategy(
                     lane_id: None,
                     provider: Some(norm),
                     egress_proxy_addr: None,
+                    egress_proxy_socket: None,
                     degraded_reason: degraded,
                 },
             })
@@ -535,6 +536,7 @@ pub fn resolve_contained_strategy(
                     lane_id: None,
                     provider: Some(norm),
                     egress_proxy_addr: None,
+                    egress_proxy_socket: None,
                     degraded_reason: degraded,
                 },
             })
@@ -576,6 +578,43 @@ pub fn resolve_contained_strategy(
                     lane_id: None,
                     provider: Some(norm),
                     egress_proxy_addr: None,
+                    egress_proxy_socket: None,
+                    degraded_reason: None,
+                },
+            })
+        }
+        // `manvi` runs inside Waylode's OS sandbox so Linux sessions inherit
+        // the `--unshare-net` network namespace + Unix-socket host broker.
+        "manvi" | "manvi.exe" => {
+            let deny_read = collect_deny_read(policy, home_dir);
+            let deny_write = collect_deny_write(repo_root, git_common_dir, policy);
+            let allow_write = collect_allow_write(repo_root, policy);
+            let os_owner = platform_os_sandbox_owner()?;
+            Ok(ContainedStrategy {
+                owner: os_owner,
+                extra_args: Vec::new(),
+                claude_settings_json: None,
+                claude_sandbox_value: None,
+                claude_permissions_value: None,
+                needs_os_sandbox: true,
+                degraded_reason: None,
+                spawn_spec: IsolationSpawnSpec {
+                    posture: IsolationPosture::Contained,
+                    owner: os_owner,
+                    runtime: policy.runtime,
+                    egress: policy.egress.clone(),
+                    limits: policy.limits.clone(),
+                    repo_root: Some(repo_str),
+                    git_common_dir: common_str,
+                    deny_read,
+                    deny_write,
+                    allow_write,
+                    claude_settings_json: None,
+                    devcontainer_path: None,
+                    lane_id: None,
+                    provider: Some(norm),
+                    egress_proxy_addr: None,
+                    egress_proxy_socket: None,
                     degraded_reason: None,
                 },
             })
@@ -610,6 +649,7 @@ pub fn resolve_contained_strategy(
                     lane_id: None,
                     provider: Some(norm),
                     egress_proxy_addr: None,
+                    egress_proxy_socket: None,
                     degraded_reason: None,
                 },
             })
@@ -1246,5 +1286,33 @@ mod tests {
             );
         }
         assert!(reject_bypass_args(&["--permission-mode".into(), "acceptEdits".into()]).is_ok());
+    }
+
+    #[test]
+    fn manvi_uses_explicit_contained_strategy_and_inherits_allowlist_egress() {
+        let mut policy = IsolationPolicy {
+            posture: IsolationPosture::Contained,
+            ..Default::default()
+        };
+        policy.egress = EgressPolicy::default_agent_allowlist();
+
+        let strategy = resolve_contained_strategy(
+            Some("/usr/local/bin/manvi"),
+            None,
+            Path::new("/tmp/repo"),
+            None,
+            &policy,
+            None,
+        )
+        .unwrap();
+
+        assert!(strategy.needs_os_sandbox);
+        assert_eq!(strategy.degraded_reason, None);
+        assert_eq!(strategy.spawn_spec.provider.as_deref(), Some("manvi"));
+        assert_eq!(strategy.spawn_spec.egress.mode, EgressMode::Allowlist);
+        #[cfg(target_os = "linux")]
+        assert_eq!(strategy.owner, SandboxOwner::WaylodeBwrap);
+        #[cfg(target_os = "macos")]
+        assert_eq!(strategy.owner, SandboxOwner::WaylodeSeatbelt);
     }
 }

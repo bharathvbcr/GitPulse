@@ -9,6 +9,7 @@ pub mod docker_api;
 pub mod effective;
 pub mod egress_proxy;
 pub mod git_boundary;
+pub mod netns_bridge;
 pub mod os_sandbox;
 pub mod policy;
 pub mod provider_sandbox;
@@ -35,9 +36,9 @@ pub use policy::{
     can_execute_host_mutation, can_spawn_child, default_protected_home_rel_paths,
     enforce_posture_floor, expand_protected_git_paths, expand_protected_home_paths, load_policy,
     protected_git_admin_rel_paths, recommend_container_limits, resolve_core_hooks_path,
-    resolve_git_toplevel, save_policy, ContainerRuntimeKind, CredentialBinding, EffectiveIsolation,
-    EgressMode, EgressPolicy, EnterprisePostureFloor, FloorViolation, IsolationPolicy,
-    IsolationPosture, IsolationSpawnSpec, ResourceLimits, SandboxOwner,
+    resolve_git_toplevel, save_policy, AwsSigV4Binding, ContainerRuntimeKind, CredentialBinding,
+    EffectiveIsolation, EgressMode, EgressPolicy, EnterprisePostureFloor, FloorViolation,
+    IsolationPolicy, IsolationPosture, IsolationSpawnSpec, ResourceLimits, SandboxOwner,
     SignedEnterpriseFloorBundle,
 };
 pub use provider_sandbox::{

@@ -304,6 +304,7 @@ mod tests {
                 ..Default::default()
             },
             egress_proxy_addr: None,
+            egress_proxy_socket: None,
             env,
             command: vec![],
             extra_ro_mounts: vec![],

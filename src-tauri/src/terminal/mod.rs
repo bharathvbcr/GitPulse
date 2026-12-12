@@ -806,7 +806,74 @@ impl Drop for ContainerLaneGuard {
 
 struct EgressProxyThread {
     addr: String,
+    socket_path: Option<std::path::PathBuf>,
     shutdown: std::sync::mpsc::Sender<()>,
+}
+
+#[cfg(unix)]
+fn spawn_unix_egress_proxy_thread(
+    session_hint: String,
+    policy: crate::isolation::policy::EgressPolicy,
+    secrets: crate::isolation::egress_proxy::ProxySecretStore,
+    auth_token: String,
+    container_accessible: bool,
+) -> Result<EgressProxyThread, String> {
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<std::path::PathBuf, String>>();
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    crate::supervisor::spawn_one_of_many(
+        "isolation-egress-proxy-unix",
+        "isolation egress unix proxy",
+        move || {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(format!("failed to build proxy runtime: {e}")));
+                    return;
+                }
+            };
+            rt.block_on(async move {
+                let audit = crate::isolation::effective::global_egress_audit_log().clone();
+                match crate::isolation::egress_proxy::start_unix_egress_proxy_with_audit(
+                    &session_hint,
+                    policy,
+                    secrets,
+                    audit,
+                    Some(auth_token),
+                    container_accessible,
+                )
+                .await
+                {
+                    Ok((handle, server)) => {
+                        let sock = handle.socket_path.clone().unwrap_or_default();
+                        let _ = ready_tx.send(Ok(sock));
+                        let stop = tokio::task::spawn_blocking(move || {
+                            let _ = stop_rx.recv();
+                        });
+                        tokio::select! {
+                            () = server.serve() => {}
+                            _ = stop => {}
+                        }
+                        handle.shutdown();
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                    }
+                }
+            });
+        },
+    )
+    .map_err(|e| format!("failed to spawn unix egress proxy thread: {e}"))?;
+    let socket_path = ready_rx
+        .recv()
+        .map_err(|_| "unix egress proxy thread exited before reporting socket path".to_owned())??;
+    Ok(EgressProxyThread {
+        addr: String::new(),
+        socket_path: Some(socket_path),
+        shutdown: stop_tx,
+    })
 }
 
 fn spawn_egress_proxy_thread(
@@ -870,6 +937,7 @@ fn spawn_egress_proxy_thread(
         .map_err(|_| "egress proxy thread exited before reporting listen address".to_owned())??;
     Ok(EgressProxyThread {
         addr,
+        socket_path: None,
         shutdown: stop_tx,
     })
 }
@@ -912,6 +980,26 @@ fn collect_proxy_secrets(
         {
             if !val.is_empty() {
                 secrets.secrets_by_env.insert(binding.env_var.clone(), val);
+            }
+        }
+    }
+    for sigv4 in &egress.aws_sigv4_bindings {
+        for var in [
+            Some(sigv4.access_key_env.as_str()),
+            Some(sigv4.secret_key_env.as_str()),
+            sigv4.session_token_env.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(val) = env
+                .and_then(|m| m.get(var))
+                .cloned()
+                .or_else(|| std::env::var(var).ok())
+            {
+                if !val.is_empty() {
+                    secrets.secrets_by_env.insert(var.to_owned(), val);
+                }
             }
         }
     }
@@ -5192,16 +5280,44 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             if effective_spec.starts_egress_proxy() {
                 let secrets = collect_proxy_secrets(&effective_spec.egress, env.as_ref());
                 let proxy_auth_token = crate::terminal::orchestrate::mint_session_token()?;
-                let proxy = spawn_egress_proxy_thread(
-                    effective_spec.egress.clone(),
-                    secrets,
-                    proxy_auth_token.clone(),
-                )
-                .map_err(CommandError::plain)?;
-                proxy_url_override =
-                    Some(format!("http://waylode:{proxy_auth_token}@{}", proxy.addr));
-                effective_spec.egress_proxy_addr = Some(proxy.addr);
-                os_sandbox_proxy = Some(Arc::new(ProxyThreadGuard::new(proxy.shutdown)));
+                #[cfg(target_os = "linux")]
+                if effective_spec.owner == crate::isolation::policy::SandboxOwner::WaylodeBwrap {
+                    let proxy = spawn_unix_egress_proxy_thread(
+                        session_id.clone(),
+                        effective_spec.egress.clone(),
+                        secrets,
+                        proxy_auth_token,
+                        false,
+                    )
+                    .map_err(CommandError::plain)?;
+                    effective_spec.egress_proxy_socket =
+                        proxy.socket_path.map(|p| p.to_string_lossy().into_owned());
+                    os_sandbox_proxy = Some(Arc::new(ProxyThreadGuard::new(proxy.shutdown)));
+                } else {
+                    let proxy = spawn_egress_proxy_thread(
+                        effective_spec.egress.clone(),
+                        secrets,
+                        proxy_auth_token.clone(),
+                    )
+                    .map_err(CommandError::plain)?;
+                    proxy_url_override =
+                        Some(format!("http://waylode:{proxy_auth_token}@{}", proxy.addr));
+                    effective_spec.egress_proxy_addr = Some(proxy.addr);
+                    os_sandbox_proxy = Some(Arc::new(ProxyThreadGuard::new(proxy.shutdown)));
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let proxy = spawn_egress_proxy_thread(
+                        effective_spec.egress.clone(),
+                        secrets,
+                        proxy_auth_token.clone(),
+                    )
+                    .map_err(CommandError::plain)?;
+                    proxy_url_override =
+                        Some(format!("http://waylode:{proxy_auth_token}@{}", proxy.addr));
+                    effective_spec.egress_proxy_addr = Some(proxy.addr);
+                    os_sandbox_proxy = Some(Arc::new(ProxyThreadGuard::new(proxy.shutdown)));
+                }
             }
             effective_isolation = Some(effective_spec.effective());
             prepare_os_sandbox_pty_command(
@@ -5281,38 +5397,72 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 });
 
             let mut proxy_shutdown: Option<std::sync::mpsc::Sender<()>> = None;
+            #[cfg_attr(target_os = "linux", allow(unused_mut))]
             let mut egress_proxy_addr = spec.egress_proxy_addr.clone();
+            let mut egress_proxy_socket: Option<std::path::PathBuf> = spec
+                .egress_proxy_socket
+                .as_deref()
+                .map(std::path::PathBuf::from);
             let mut container_env: HashMap<String, String> = HashMap::new();
+            let mut effective_container_spec = spec.clone();
             if spec.starts_egress_proxy() {
                 let secrets = collect_proxy_secrets(&spec.egress, env.as_ref());
                 let proxy_auth_token = crate::terminal::orchestrate::mint_session_token()
                     .inspect_err(|_| {
                         let _ = std::fs::remove_dir_all(&lane_root);
                     })?;
-                let proxy = match spawn_egress_proxy_thread(
-                    spec.egress.clone(),
-                    secrets,
-                    proxy_auth_token.clone(),
-                ) {
-                    Ok(proxy) => proxy,
-                    Err(err) => {
-                        let _ = std::fs::remove_dir_all(&lane_root);
-                        return Err(CommandError::plain(err));
-                    }
-                };
-                let gateway_url = format!(
-                    "http://waylode:{}@{}",
-                    proxy_auth_token,
-                    proxy.addr.replace("127.0.0.1", "host.docker.internal")
-                );
-                container_env = crate::isolation::egress_proxy::sanitized_child_env(
-                    &[],
-                    &spec.egress,
-                    &gateway_url,
-                );
-                egress_proxy_addr = Some(proxy.addr);
-                proxy_shutdown = Some(proxy.shutdown);
+                #[cfg(target_os = "linux")]
+                {
+                    let proxy = match spawn_unix_egress_proxy_thread(
+                        lane_id.clone(),
+                        spec.egress.clone(),
+                        secrets,
+                        proxy_auth_token,
+                        true,
+                    ) {
+                        Ok(proxy) => proxy,
+                        Err(err) => {
+                            let _ = std::fs::remove_dir_all(&lane_root);
+                            return Err(CommandError::plain(err));
+                        }
+                    };
+                    container_env =
+                        crate::isolation::egress_proxy::sanitized_child_env(&[], &spec.egress, "");
+                    effective_container_spec.egress_proxy_socket = proxy
+                        .socket_path
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().into_owned());
+                    egress_proxy_socket = proxy.socket_path;
+                    proxy_shutdown = Some(proxy.shutdown);
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let proxy = match spawn_egress_proxy_thread(
+                        spec.egress.clone(),
+                        secrets,
+                        proxy_auth_token.clone(),
+                    ) {
+                        Ok(proxy) => proxy,
+                        Err(err) => {
+                            let _ = std::fs::remove_dir_all(&lane_root);
+                            return Err(CommandError::plain(err));
+                        }
+                    };
+                    let gateway_url = format!(
+                        "http://waylode:{}@{}",
+                        proxy_auth_token,
+                        proxy.addr.replace("127.0.0.1", "host.docker.internal")
+                    );
+                    container_env = crate::isolation::egress_proxy::sanitized_child_env(
+                        &[],
+                        &spec.egress,
+                        &gateway_url,
+                    );
+                    egress_proxy_addr = Some(proxy.addr);
+                    proxy_shutdown = Some(proxy.shutdown);
+                }
             }
+            effective_isolation = Some(effective_container_spec.effective());
 
             if let Err(err) =
                 backend.start_lane(&crate::isolation::backend::ContainerLaunchConfig {
@@ -5325,6 +5475,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                     limits,
                     egress: spec.egress.clone(),
                     egress_proxy_addr,
+                    egress_proxy_socket,
                     env: container_env,
                     command: vec!["sleep".to_owned(), "infinity".to_owned()],
                     extra_ro_mounts: Vec::new(),
@@ -9039,6 +9190,7 @@ mod tests {
             lane_id: None,
             provider: None,
             egress_proxy_addr: None,
+            egress_proxy_socket: None,
             degraded_reason: None,
         }
     }
@@ -14819,6 +14971,8 @@ mod tests {
                 lane_id: None,
                 provider: Some("grok".into()),
                 egress_proxy_addr: (mode == EgressMode::Allowlist).then(|| "127.0.0.1:4555".into()),
+                egress_proxy_socket: (cfg!(target_os = "linux") && mode == EgressMode::Allowlist)
+                    .then(|| "/tmp/waylode-test/proxy.sock".into()),
                 degraded_reason: None,
             };
 
@@ -14938,6 +15092,8 @@ mod tests {
             lane_id: None,
             provider: Some("grok".into()),
             egress_proxy_addr: Some("127.0.0.1:4555".into()),
+            egress_proxy_socket: cfg!(target_os = "linux")
+                .then(|| "/tmp/waylode-test/proxy.sock".into()),
             degraded_reason: None,
         };
         let cmd = super::prepare_os_sandbox_pty_command(
