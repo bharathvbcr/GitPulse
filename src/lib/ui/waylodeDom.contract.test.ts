@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { relative, resolve, sep } from "node:path";
 import { describe, expect, it } from "vitest";
 import { svelteFiles } from "../stores/sourceScan";
+import { VALID_SLOTS } from "./slotRegistry";
 
 const ROOT = resolve(import.meta.dirname, "../../..");
 
@@ -147,6 +148,55 @@ describe("the Mods consent card", () => {
   });
   it("tells the person when the saved approvals could not be read", () => {
     expect(pane).toContain("$modStore.stateError");
+  });
+  it("labels slot contributions as UI slots so sidebar:footer is covered", () => {
+    expect(pane).toContain(">UI slots</span>");
+    expect(pane).not.toContain("Status-bar and title-bar slots");
+  });
+});
+
+describe("UI extension slot mounts and Rust allowlist parity", () => {
+  it("mounts every slot in VALID_SLOTS through loadSlotHost", () => {
+    const mountedSlots = new Set<string>();
+    for (const file of svelteFiles(resolve(ROOT, "src"))) {
+      const src = readFileSync(file, "utf8");
+      if (!src.includes("loadSlotHost")) continue;
+      // Direct mounts: <LazyMount load={loadSlotHost} ... props={{ slot: "..." }} />
+      for (const match of src.matchAll(
+        /<LazyMount[^>]*load=\{loadSlotHost\}[^>]*props=\{\{\s*slot:\s*["']([^"']+)["']\s*\}\}/g,
+      )) {
+        mountedSlots.add(match[1]);
+      }
+      // Snippet wrappers around loadSlotHost (e.g. {#snippet modSlot(slot...)} ... {@render modSlot("...")})
+      for (const snippet of src.matchAll(
+        /\{#snippet\s+(\w+)\s*\([^)]*\)\}[\s\S]*?load=\{loadSlotHost\}[\s\S]*?\{\/snippet\}/g,
+      )) {
+        const name = snippet[1];
+        for (const call of src.matchAll(new RegExp(`\\{@render\\s+${name}\\(["']([^"']+)["']\\)\\}`, "g"))) {
+          mountedSlots.add(call[1]);
+        }
+      }
+    }
+    const missing = [...VALID_SLOTS].filter((slot) => !mountedSlots.has(slot));
+    expect(missing, "every slot in VALID_SLOTS must have a loadSlotHost mount").toEqual([]);
+  });
+
+  it("mounts sidebar:footer only in the expanded sidebar, never in the 44 px collapsed rail", () => {
+    const sidebar = read("src/lib/components/Sidebar.svelte");
+    const expanded = sidebar.slice(sidebar.indexOf("{#snippet expanded()}"), sidebar.indexOf("{#snippet rail()}"));
+    const rail = sidebar.slice(sidebar.indexOf("{#snippet rail()}"), sidebar.indexOf("{#snippet resizer()}"));
+    expect(expanded).toContain('data-waylode-slot="sidebar:footer"');
+    expect(expanded).toContain('props={{ slot: "sidebar:footer" }}');
+    expect(expanded).toContain("empty:hidden");
+    expect(rail).not.toContain("sidebar:footer");
+    expect(rail).not.toContain("loadSlotHost");
+  });
+
+  it("keeps Rust ALLOWED_SLOTS in schema.rs aligned with VALID_SLOTS in slotRegistry.ts", () => {
+    const schema = read("src-tauri/src/mods/schema.rs");
+    const block = schema.slice(schema.indexOf("pub const ALLOWED_SLOTS"), schema.indexOf("];", schema.indexOf("pub const ALLOWED_SLOTS")));
+    const rustSlots = [...block.matchAll(/"([^"]+)"/g)].map((m) => m[1]).sort();
+    expect(rustSlots).toEqual([...VALID_SLOTS].sort());
   });
 });
 

@@ -4,6 +4,9 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import Sidebar, { workingTreeSegments } from "./Sidebar.svelte";
+import { preloadMountForTests } from "./LazyMount.svelte";
+import { loadSlotHost } from "./lazyLoaders";
+import { slotRegistry } from "../ui/slotRegistry";
 import { summarizeStatuses, type StatusLike } from "../files/fileStatus";
 
 const source = readFileSync(
@@ -468,5 +471,37 @@ describe("Sidebar change lists", () => {
     expect(explorerPaneSource).toContain('data-testid="sidebar-explorer-open-page"');
     expect(explorerPaneSource).toContain('aria-label="Open the Explorer page"');
     expect(explorerPaneSource).toContain("onclick={openExplorerPage}");
+  });
+});
+
+describe("Sidebar footer slot", () => {
+  it("renders active sidebar:footer mod items and collapses cleanly when empty or cleared", async () => {
+    await preloadMountForTests(loadSlotHost);
+    try {
+      slotRegistry.clear();
+      const emptyHtml = render(Sidebar).body;
+      expect(emptyHtml).toContain('data-waylode-slot="sidebar:footer"');
+      expect(emptyHtml).not.toContain('data-waylode-slot-host="sidebar:footer"');
+
+      slotRegistry.replaceAll([
+        {
+          id: "demo:badge",
+          modId: "demo",
+          slot: "sidebar:footer",
+          node: { kind: "badge", text: "Sidebar Mod", tone: "accent" },
+        },
+      ]);
+      const activeHtml = render(Sidebar).body;
+      expect(activeHtml).toContain('data-waylode-slot-host="sidebar:footer"');
+      expect(activeHtml).toContain("Sidebar Mod");
+
+      // Safe Mode clears slotRegistry, which must collapse the slot host again.
+      slotRegistry.clear();
+      const safeModeHtml = render(Sidebar).body;
+      expect(safeModeHtml).not.toContain('data-waylode-slot-host="sidebar:footer"');
+      expect(safeModeHtml).not.toContain("Sidebar Mod");
+    } finally {
+      slotRegistry.clear();
+    }
   });
 });

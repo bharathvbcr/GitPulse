@@ -33,7 +33,7 @@ export interface SlotContribution {
   readonly node: SlotContributionNode;
 }
 
-const VALID_SLOTS: ReadonlySet<string> = new Set([
+export const VALID_SLOTS: ReadonlySet<UIExtensionSlotId> = new Set([
   "statusbar:left",
   "statusbar:center",
   "statusbar:right",
@@ -42,7 +42,7 @@ const VALID_SLOTS: ReadonlySet<string> = new Set([
 ]);
 
 export function isSlotId(value: unknown): value is UIExtensionSlotId {
-  return typeof value === "string" && VALID_SLOTS.has(value);
+  return typeof value === "string" && VALID_SLOTS.has(value as UIExtensionSlotId);
 }
 
 function createSlotRegistry() {

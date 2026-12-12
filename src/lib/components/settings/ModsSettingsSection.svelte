@@ -237,7 +237,7 @@
                 {/if}
               </div>
               <div>
-                <span class="font-medium text-textPrimary">Status-bar and title-bar slots</span>
+                <span class="font-medium text-textPrimary">UI slots</span>
                 {#if mod.manifest.slots.length === 0}
                   <span class="text-textMuted">none</span>
                 {:else}
