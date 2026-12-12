@@ -152,4 +152,15 @@ describe("PopoutShell overlays", () => {
     expect(popoutElse).not.toContain("<Tooltip");
     expect(popoutElse).not.toContain("<PromptModal");
   });
+
+  it("withholds Continue in Mavi from detached terminal windows where MaviView is not mounted", () => {
+    const terminalSource = readFileSync(new URL("./TerminalPanel.svelte", import.meta.url), "utf8");
+    expect(terminalSource).toContain("parsePopoutQuery(window.location.search) !== null");
+    expect(terminalSource).toContain('ctxTab.launcher === "claude" && !isPopoutWindow');
+    const moveFn = terminalSource.slice(
+      terminalSource.indexOf("async function moveTabToMavi"),
+      terminalSource.indexOf("async function openWorktreeAgentPreset"),
+    );
+    expect(moveFn).toContain("if (isPopoutWindow)");
+  });
 });

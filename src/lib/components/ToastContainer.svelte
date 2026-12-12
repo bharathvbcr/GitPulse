@@ -1,5 +1,6 @@
 <script lang="ts">
   import { toastStore, type ToastItem, type ToastKind } from "../stores/toastStore";
+  import { promptState } from "../stores/modalStore";
   import { notificationRoutingStore, SEVERITY_LABELS } from "../notifications/routing";
   import { BellOff, CheckCircle2, Info, AlertTriangle, AlertCircle, X } from "@lucide/svelte";
   import { fly, fade } from "svelte/transition";
@@ -81,6 +82,7 @@
   let expanded = $state(false);
   let pile = $state<HTMLDivElement | undefined>();
   const toasts = $derived($toastStore);
+  const promptOpen = $derived($promptState !== null);
   const stack = $derived(notificationPile(toasts.length, expanded));
   // slice(-0) is slice(0) and would return every toast. An empty store stays empty.
   const shown = $derived(toasts.length === 0 ? [] : toasts.slice(-stack.shown));
@@ -132,7 +134,10 @@
 
   {#if toasts.length > 0}
     {#if showDndToggle}
-      <div class="pointer-events-auto flex items-center justify-end">
+      <div
+        class="{promptOpen ? 'pointer-events-none' : 'pointer-events-auto'} flex items-center justify-end"
+        inert={promptOpen}
+      >
         <button
           type="button"
           class={dndButtonClass($notificationRoutingStore.focusDnd)}
@@ -156,11 +161,12 @@
          message text and icon are hidden, because the live regions above
          already announced them. -->
     <div
-      class="pile pointer-events-auto"
+      class="pile {promptOpen ? 'pointer-events-none' : 'pointer-events-auto'}"
       class:open={stack.peeks === 0}
       role="group"
       aria-label="Notification actions"
       data-testid="toast-pile"
+      inert={promptOpen}
       bind:this={pile}
       onmouseenter={engage}
       onmouseleave={release}
@@ -177,7 +183,7 @@
           role="presentation"
           in:fly={{ y: 12, duration: motionMs("fast") }}
           out:fade={{ duration: motionExitMs("fast") }}
-          class="toast pointer-events-auto gp-pop gp-card rounded-2xl p-3 border shadow-float flex items-start gap-2.5 bg-surface {config.border}"
+          class="toast {promptOpen ? 'pointer-events-none' : 'pointer-events-auto'} gp-pop gp-card rounded-2xl p-3 border shadow-float flex items-start gap-2.5 bg-surface {config.border}"
         >
           <div class="shrink-0 mt-0.5 flex items-center gap-1.5" aria-hidden="true">
             <Logo size={18} variant="badge" />

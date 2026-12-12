@@ -1,12 +1,19 @@
 import { readFileSync } from "node:fs";
-import { describe, expect, it, beforeEach } from "vitest";
+import { describe, expect, it, beforeEach, afterEach } from "vitest";
 import { render } from "svelte/server";
 import ToastContainer from "./ToastContainer.svelte";
+import { askConfirm, cancelPrompt } from "../stores/modalStore";
 import { toastStore } from "../stores/toastStore";
 
 describe("ToastContainer", () => {
   beforeEach(() => {
     toastStore.clear();
+    cancelPrompt();
+  });
+
+  afterEach(() => {
+    toastStore.clear();
+    cancelPrompt();
   });
 
   it("renders toast container with region, aria attributes, and LAYERS.TOAST z-index", () => {
@@ -82,6 +89,30 @@ describe("ToastContainer", () => {
     expect(body).toContain("Copied patch to clipboard");
     expect(body).toContain("Undo");
     expect(body).toContain('aria-label="Dismiss: Copied patch to clipboard"');
+  });
+
+  it("keeps toast text readable above prompts while disabling pointer interaction on controls", async () => {
+    toastStore.success("Saved split layout", { label: "Undo", onClick: () => {} });
+
+    const beforePrompt = render(ToastContainer).body;
+    expect(beforePrompt).toContain("z-index: 65;");
+    expect(beforePrompt).toContain("pile pointer-events-auto");
+    expect(beforePrompt).not.toContain("inert");
+
+    const promptPromise = askConfirm({ title: "Paste 5 lines?", confirmLabel: "Paste" });
+    const duringPrompt = render(ToastContainer).body;
+    expect(duringPrompt).toContain("z-index: 65;");
+    expect(duringPrompt).toContain("Saved split layout");
+    expect(duringPrompt).toContain("pile pointer-events-none");
+    expect(duringPrompt).toContain("inert");
+    expect(duringPrompt).not.toContain("pointer-events-auto");
+
+    cancelPrompt();
+    await expect(promptPromise).resolves.toBe(false);
+
+    const afterPrompt = render(ToastContainer).body;
+    expect(afterPrompt).toContain("pile pointer-events-auto");
+    expect(afterPrompt).not.toContain("inert");
   });
 });
 

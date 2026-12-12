@@ -94,7 +94,7 @@
   import type { TerminalRunResult } from "../terminal/runResult";
   import { isImeComposition } from "../keyboard/imeGuard";
   import { copyText } from "../desktop/clipboard";
-  import { openPopoutWindow } from "../windowing/popout";
+  import { openPopoutWindow, parsePopoutQuery } from "../windowing/popout";
   import { describeError } from "../ui/copy/describeFailure";
   import TerminalSession from "./TerminalSession.svelte";
   import BrowserSession from "./BrowserSession.svelte";
@@ -2478,6 +2478,9 @@
   }
 
   let creatingWorktreePreset = $state(false);
+  const isPopoutWindow = $derived(
+    typeof window !== "undefined" && parsePopoutQuery(window.location.search) !== null,
+  );
 
   /**
    * "Continue in Mavi": the conversation moves to a Mavi thread, which shows
@@ -2485,6 +2488,12 @@
    * session ends; this tab's process ends before Mavi's agent starts.
    */
   async function moveTabToMavi(tabId: string) {
+    if (isPopoutWindow) {
+      toastStore.warning(
+        "Move this conversation to Mavi from the main window so you can supervise the thread.",
+      );
+      return;
+    }
     const result = await continueInMavi(tabId, (move) =>
       askConfirm({
         title: "Continue in Mavi",
@@ -6756,7 +6765,7 @@
             <Plus size={13} class="shrink-0" />
             <span class="truncate">New {ctxKindLabel} Tab</span>
           </button>
-          {#if ctxTab.launcher === "claude"}
+          {#if ctxTab.launcher === "claude" && !isPopoutWindow}
             <button
               type="button"
               role="menuitem"
