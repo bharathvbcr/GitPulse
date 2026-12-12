@@ -1497,6 +1497,37 @@ pub(crate) fn git_captured_quarantined(
     run_bounded(command, &label, timeout, None)
 }
 
+/// Like [`git_text`], with `GIT_ALTERNATE_OBJECT_DIRECTORIES` set to
+/// `alternates` so git can read quarantined objects before they are migrated
+/// into the repository's object database.
+pub(crate) fn git_text_with_alternates(
+    repo: &Path,
+    args: &[&str],
+    alternates: &std::ffi::OsStr,
+) -> Result<String, CommandError> {
+    crate::repository_trust::require_git_safe(repo)?;
+    let label = format!("git {}", subcommand(args));
+    let mut command = git_command(Some(repo), args);
+    command.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternates);
+    let output = run_bounded(
+        command,
+        &label,
+        hooks::default_timeout_for(subcommand(args)),
+        None,
+    )?;
+    if let Some(reason) = output.incomplete {
+        return Err(format!("{label} output {}", reason.describe()).into());
+    }
+    if !output.success {
+        return Err(format!(
+            "{label} failed: {}",
+            String::from_utf8_lossy(&output.stderr[..output.stderr.len().min(2000)]).trim()
+        )
+        .into());
+    }
+    Ok(text_from_bytes(output.stdout))
+}
+
 /// Spawns a quarantined git child process for lockstep stdin/stdout streaming
 /// under one held spawn-gate permit.
 pub(crate) fn git_spawn_quarantined_streaming(

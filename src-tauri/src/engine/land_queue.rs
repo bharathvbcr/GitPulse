@@ -34,7 +34,7 @@ use crate::engine::git_cli::{
 use crate::engine::git_writer::{is_full_oid, repo_mutation_lock, GitWriter};
 use crate::engine::merge_tree::{
     active_commit_hooks, already_covered, checkout_holders_for_target, land_verified,
-    verify_in_scratch_with_free_space, CandidateVerifier, HeldReason, IntegrateFailure,
+    verify_in_scratch_with_quarantine, CandidateVerifier, HeldReason, IntegrateFailure,
     ScratchReport,
 };
 use crate::engine::object_quarantine::{
@@ -627,171 +627,423 @@ impl LandQueueRegistry {
         }
         let batch_size = batch.len();
         let repo = batch[0].req.repo.clone();
-        let mut remaining: Vec<usize> = (0..batch_size).collect();
         let mut final_outcomes: Vec<Option<Result<LandOutcome, LandError>>> =
             vec![None; batch_size];
+        let mut delivered: Vec<bool> = vec![false; batch_size];
         let mut quarantine_runs = 0usize;
         let mut cas_attempts = 0usize;
-        let mut rebuilds = 0usize;
 
-        loop {
-            remaining.retain(|&idx| {
-                if batch[idx].is_canceled() {
-                    final_outcomes[idx] = Some(Err(LandError::Canceled));
-                    false
-                } else {
-                    true
-                }
-            });
-            if remaining.is_empty() {
-                break;
+        // Partition unverified and verified lanes so a failing check in a
+        // verified lane never blocks or poisons unverified lanes in the same
+        // coalescing window. Push verified first onto the LIFO stack so
+        // unverified lanes run and deliver immediately without waiting on
+        // scratch verification.
+        let mut unverified = Vec::new();
+        let mut verified = Vec::new();
+        for (idx, entry) in batch.iter().enumerate() {
+            if entry.req.verify_in_scratch {
+                verified.push(idx);
+            } else {
+                unverified.push(idx);
             }
+        }
+        let mut work_stack: Vec<Vec<usize>> = Vec::new();
+        if !verified.is_empty() {
+            work_stack.push(verified);
+        }
+        if !unverified.is_empty() {
+            work_stack.push(unverified);
+        }
 
-            // Acquire per-batch hot-file FIFO ticket if any remaining item requests one.
-            let ticket_guard = match acquire_batch_ticket(&repo, key, &batch, &remaining) {
-                Ok(guard) => guard,
-                Err(LandError::Canceled) => {
-                    let mut canceled_any = false;
-                    remaining.retain(|&idx| {
-                        if batch[idx].is_canceled() {
-                            final_outcomes[idx] = Some(Err(LandError::Canceled));
-                            canceled_any = true;
-                            false
-                        } else {
-                            true
+        let flush_finalized = |final_outcomes: &mut [Option<Result<LandOutcome, LandError>>],
+                               delivered: &mut [bool]| {
+            for idx in 0..batch_size {
+                if !delivered[idx] {
+                    if let Some(res) = final_outcomes[idx].take() {
+                        delivered[idx] = true;
+                        deliver_entry(&repo, &key.target_branch, &batch[idx], res);
+                    }
+                }
+            }
+        };
+
+        while let Some(mut remaining) = work_stack.pop() {
+            // Bound CAS rebuild retries independently per sub-batch so
+            // bisection depth does not exhaust unrelated sub-batches.
+            let mut rebuilds = 0usize;
+
+            loop {
+                remaining.retain(|&idx| {
+                    if batch[idx].is_canceled() {
+                        final_outcomes[idx] = Some(Err(LandError::Canceled));
+                        false
+                    } else {
+                        true
+                    }
+                });
+                flush_finalized(&mut final_outcomes, &mut delivered);
+                if remaining.is_empty() {
+                    break;
+                }
+
+                // Acquire per-sub-batch hot-file FIFO ticket if any remaining item requests one.
+                let ticket_guard = match acquire_batch_ticket(&repo, key, &batch, &remaining) {
+                    Ok(guard) => guard,
+                    Err(LandError::Canceled) => {
+                        let mut canceled_any = false;
+                        remaining.retain(|&idx| {
+                            if batch[idx].is_canceled() {
+                                final_outcomes[idx] = Some(Err(LandError::Canceled));
+                                canceled_any = true;
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        if !canceled_any {
+                            for idx in remaining.drain(..) {
+                                final_outcomes[idx] = Some(Err(LandError::Canceled));
+                            }
                         }
-                    });
-                    if !canceled_any {
+                        flush_finalized(&mut final_outcomes, &mut delivered);
+                        continue;
+                    }
+                    Err(err) => {
                         for idx in remaining.drain(..) {
-                            final_outcomes[idx] = Some(Err(LandError::Canceled));
+                            final_outcomes[idx] = Some(Err(err.clone()));
                         }
+                        flush_finalized(&mut final_outcomes, &mut delivered);
+                        break;
                     }
-                    continue;
-                }
-                Err(err) => {
-                    for idx in remaining.drain(..) {
-                        final_outcomes[idx] = Some(Err(err.clone()));
+                };
+
+                let tip = match read_target_tip(&repo, &key.target_branch) {
+                    Ok(tip) => tip,
+                    Err(err) => {
+                        drop(ticket_guard);
+                        for idx in remaining.drain(..) {
+                            final_outcomes[idx] = Some(Err(err.clone()));
+                        }
+                        flush_finalized(&mut final_outcomes, &mut delivered);
+                        break;
                     }
-                    break;
-                }
-            };
+                };
 
-            let tip = match read_target_tip(&repo, &key.target_branch) {
-                Ok(tip) => tip,
-                Err(err) => {
-                    drop(ticket_guard);
-                    for idx in remaining.drain(..) {
-                        final_outcomes[idx] = Some(Err(err.clone()));
+                quarantine_runs += 1;
+                let attempt = self.run_quarantine_attempt(
+                    &repo,
+                    &key.target_branch,
+                    &tip,
+                    &batch,
+                    &remaining,
+                    batch_size,
+                    quarantine_runs,
+                    cas_attempts,
+                    false,
+                );
+
+                let mut attempt = match attempt {
+                    Ok(a) => a,
+                    Err(err) => {
+                        drop(ticket_guard);
+                        for idx in remaining.drain(..) {
+                            final_outcomes[idx] = Some(Err(err.clone()));
+                        }
+                        flush_finalized(&mut final_outcomes, &mut delivered);
+                        break;
                     }
-                    break;
-                }
-            };
+                };
 
-            quarantine_runs += 1;
-            let attempt = self.run_quarantine_attempt(
-                &repo,
-                &key.target_branch,
-                &tip,
-                &batch,
-                &remaining,
-                batch_size,
-                quarantine_runs,
-                cas_attempts,
-                false,
-            );
-
-            let mut attempt = match attempt {
-                Ok(a) => a,
-                Err(err) => {
-                    drop(ticket_guard);
-                    for idx in remaining.drain(..) {
-                        final_outcomes[idx] = Some(Err(err.clone()));
-                    }
-                    break;
-                }
-            };
-
-            // Deliver any items that passed CompleteEarly safety during the attempt.
-            let mut finalized_set: HashSet<usize> = HashSet::new();
-            for (orig_idx, step_res) in &attempt.steps {
-                if can_complete_early(step_res, attempt.members_empty_at_step(*orig_idx)) {
-                    let mut out = step_res.to_result(
-                        &batch[*orig_idx].req,
-                        &tip,
-                        LandTelemetry {
-                            quarantine_runs,
-                            cas_attempts,
-                            batch_size,
-                            batch_members: attempt.members.len(),
-                            completed_early: true,
-                            solo_fallback: false,
-                        },
-                    );
-                    if let Ok(ref mut ok) = out {
-                        ok.telemetry.completed_early = true;
-                    }
-                    final_outcomes[*orig_idx] = Some(out);
-                    finalized_set.insert(*orig_idx);
-                }
-            }
-
-            if attempt.members.is_empty() {
-                drop(ticket_guard);
-                for (orig_idx, step_res) in attempt.steps {
-                    if !finalized_set.contains(&orig_idx) {
-                        final_outcomes[orig_idx] = Some(step_res.to_result(
-                            &batch[orig_idx].req,
+                // Deliver any items that passed CompleteEarly safety during the attempt.
+                let mut finalized_set: HashSet<usize> = HashSet::new();
+                for (orig_idx, step_res) in &attempt.steps {
+                    if can_complete_early(step_res, attempt.members_empty_at_step(*orig_idx)) {
+                        let mut out = step_res.to_result(
+                            &batch[*orig_idx].req,
                             &tip,
                             LandTelemetry {
                                 quarantine_runs,
                                 cas_attempts,
                                 batch_size,
-                                batch_members: 0,
-                                completed_early: false,
+                                batch_members: attempt.members.len(),
+                                completed_early: true,
                                 solo_fallback: false,
                             },
-                        ));
-                    }
-                }
-                break;
-            }
-
-            // Pack quarantined objects once (unless pure fast-forward left 0 loose objects).
-            if let Err(err) = attempt.quarantine.pack_and_migrate() {
-                drop(ticket_guard);
-                for idx in remaining.drain(..) {
-                    if !finalized_set.contains(&idx) {
-                        final_outcomes[idx] = Some(Err(err.clone()));
-                    }
-                }
-                break;
-            }
-            drop(attempt.quarantine);
-
-            // verify_in_scratch runs the scratch verifier (CI:local by default)
-            // against the candidate and fails closed; only a candidate the
-            // verifier passed is a verified tip. Any cold fallback is reported.
-            let mut verified_tip: Option<String> = None;
-            let mut scratch_note: Option<String> = None;
-            let any_verify = attempt
-                .members
-                .iter()
-                .any(|&idx| batch[idx].req.verify_in_scratch);
-            if any_verify {
-                let mut gate = |args: &[&str]| harness_policy_gate(&repo, args);
-                let mut verifier =
-                    |scratch: &Path, candidate: &str| self.verify_candidate(scratch, candidate);
-                match verify_candidate_in_scratch(&repo, &attempt.cur_tip, &mut verifier, &mut gate)
-                {
-                    Ok(report) => {
-                        if report.verified {
-                            verified_tip = Some(attempt.cur_tip.clone());
+                        );
+                        if let Ok(ref mut ok) = out {
+                            ok.telemetry.completed_early = true;
                         }
-                        scratch_note = scratch_report_note(report);
+                        final_outcomes[*orig_idx] = Some(out);
+                        finalized_set.insert(*orig_idx);
                     }
-                    Err(failure) => {
-                        drop(ticket_guard);
-                        let err = map_integrate_failure(failure);
+                }
+                flush_finalized(&mut final_outcomes, &mut delivered);
+
+                if attempt.members.is_empty() {
+                    drop(attempt.quarantine);
+                    drop(ticket_guard);
+                    for (orig_idx, step_res) in attempt.steps {
+                        if !finalized_set.contains(&orig_idx) {
+                            final_outcomes[orig_idx] = Some(step_res.to_result(
+                                &batch[orig_idx].req,
+                                &tip,
+                                LandTelemetry {
+                                    quarantine_runs,
+                                    cas_attempts,
+                                    batch_size,
+                                    batch_members: 0,
+                                    completed_early: false,
+                                    solo_fallback: false,
+                                },
+                            ));
+                        }
+                    }
+                    flush_finalized(&mut final_outcomes, &mut delivered);
+                    break;
+                }
+
+                // verify_in_scratch runs the scratch verifier (CI:local by default)
+                // against the quarantined candidate BEFORE pack migration so rejected
+                // candidates never write pack files into `<common>/objects/pack/`.
+                let mut verified_tip: Option<String> = None;
+                let mut scratch_note: Option<String> = None;
+                let any_verify = attempt
+                    .members
+                    .iter()
+                    .any(|&idx| batch[idx].req.verify_in_scratch);
+                if any_verify {
+                    let quarantine_dir = attempt.quarantine.quarantine_path().to_path_buf();
+                    let mut gate = |args: &[&str]| harness_policy_gate(&repo, args);
+                    let mut verifier =
+                        |scratch: &Path, candidate: &str| self.verify_candidate(scratch, candidate);
+                    match verify_candidate_in_scratch(
+                        &repo,
+                        &attempt.cur_tip,
+                        Some(&quarantine_dir),
+                        &mut verifier,
+                        &mut gate,
+                    ) {
+                        Ok(report) => {
+                            if report.verified {
+                                verified_tip = Some(attempt.cur_tip.clone());
+                            }
+                            scratch_note = scratch_report_note(report);
+                        }
+                        Err(failure) => {
+                            drop(attempt.quarantine);
+                            drop(ticket_guard);
+                            if attempt.members.len() > 1 {
+                                let first_member = attempt.members[0];
+                                let m0_pos = remaining
+                                    .iter()
+                                    .position(|&idx| idx == first_member)
+                                    .unwrap_or(0);
+                                let member_set: HashSet<usize> =
+                                    attempt.members.iter().copied().collect();
+                                let mut dependents = Vec::new();
+                                for (pos, &orig_idx) in remaining.iter().enumerate() {
+                                    if finalized_set.contains(&orig_idx) {
+                                        continue;
+                                    }
+                                    if pos < m0_pos {
+                                        if let Some((_, step_res)) =
+                                            attempt.steps.iter().find(|(id, _)| *id == orig_idx)
+                                        {
+                                            final_outcomes[orig_idx] = Some(step_res.to_result(
+                                                &batch[orig_idx].req,
+                                                &tip,
+                                                LandTelemetry {
+                                                    quarantine_runs,
+                                                    cas_attempts,
+                                                    batch_size,
+                                                    batch_members: attempt.members.len(),
+                                                    completed_early: false,
+                                                    solo_fallback: false,
+                                                },
+                                            ));
+                                        }
+                                    } else if !member_set.contains(&orig_idx) {
+                                        dependents.push(orig_idx);
+                                    }
+                                }
+                                flush_finalized(&mut final_outcomes, &mut delivered);
+                                if !dependents.is_empty() {
+                                    work_stack.push(dependents);
+                                }
+                                let mid = attempt.members.len() / 2;
+                                let (left, right) = attempt.members.split_at(mid);
+                                work_stack.push(right.to_vec());
+                                work_stack.push(left.to_vec());
+                                break;
+                            }
+
+                            let err = map_integrate_failure(failure);
+                            let next = split_dependents_on_failure(
+                                &remaining,
+                                &attempt.members,
+                                &attempt.steps,
+                                &finalized_set,
+                                &batch,
+                                &tip,
+                                err,
+                                quarantine_runs,
+                                cas_attempts,
+                                batch_size,
+                                &mut final_outcomes,
+                            );
+                            flush_finalized(&mut final_outcomes, &mut delivered);
+                            if !next.is_empty() {
+                                work_stack.push(next);
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                // Pack quarantined objects once (unless pure fast-forward left 0 loose objects),
+                // only after scratch verification has succeeded.
+                if let Err(err) = attempt.quarantine.pack_and_migrate() {
+                    drop(attempt.quarantine);
+                    drop(ticket_guard);
+                    for idx in remaining.drain(..) {
+                        if !finalized_set.contains(&idx) {
+                            final_outcomes[idx] = Some(Err(err.clone()));
+                        }
+                    }
+                    flush_finalized(&mut final_outcomes, &mut delivered);
+                    break;
+                }
+                drop(attempt.quarantine);
+
+                cas_attempts += 1;
+                let publish = self.publish_attempt(
+                    &repo,
+                    &key.target_branch,
+                    &tip,
+                    &attempt.cur_tip,
+                    &attempt.recorded_identities,
+                    attempt.members.len(),
+                    verified_tip.as_deref(),
+                    false,
+                );
+                drop(ticket_guard);
+
+                match publish {
+                    PublishOutcome::Applied {
+                        checkout_advanced,
+                        checkout_note,
+                        green_ref_note,
+                    } => {
+                        for (orig_idx, step_res) in attempt.steps {
+                            if finalized_set.contains(&orig_idx) {
+                                continue;
+                            }
+                            let mut res = step_res.to_result(
+                                &batch[orig_idx].req,
+                                &attempt.cur_tip,
+                                LandTelemetry {
+                                    quarantine_runs,
+                                    cas_attempts,
+                                    batch_size,
+                                    batch_members: attempt.members.len(),
+                                    completed_early: false,
+                                    solo_fallback: false,
+                                },
+                            );
+                            if let Ok(ref mut ok) = res {
+                                ok.checkout_advanced = checkout_advanced;
+                                ok.checkout_note = checkout_note.clone();
+                                ok.green_ref_note = if batch[orig_idx].req.verify_in_scratch {
+                                    join_notes(green_ref_note.clone(), scratch_note.clone())
+                                } else {
+                                    green_ref_note.clone()
+                                };
+                                flag_unverified(
+                                    &repo,
+                                    ok,
+                                    verified_tip.is_some(),
+                                    attempt.cur_tip != tip,
+                                );
+                            }
+                            final_outcomes[orig_idx] = Some(res);
+                        }
+                        flush_finalized(&mut final_outcomes, &mut delivered);
+                        break;
+                    }
+                    PublishOutcome::LostCas(reason) => {
+                        remaining.retain(|idx| !finalized_set.contains(idx));
+                        rebuilds += 1;
+                        if rebuilds > self.config.max_rebuilds {
+                            let first_member = attempt.members[0];
+                            let m0_pos = remaining
+                                .iter()
+                                .position(|&idx| idx == first_member)
+                                .unwrap_or(0);
+                            for (pos, &orig_idx) in remaining.iter().enumerate() {
+                                if pos < m0_pos {
+                                    if let Some(step_res) = attempt
+                                        .steps
+                                        .iter()
+                                        .find(|(id, _)| *id == orig_idx)
+                                        .map(|(_, s)| s)
+                                    {
+                                        final_outcomes[orig_idx] = Some(step_res.to_result(
+                                            &batch[orig_idx].req,
+                                            &tip,
+                                            LandTelemetry {
+                                                quarantine_runs,
+                                                cas_attempts,
+                                                batch_size,
+                                                batch_members: attempt.members.len(),
+                                                completed_early: false,
+                                                solo_fallback: false,
+                                            },
+                                        ));
+                                    }
+                                } else {
+                                    final_outcomes[orig_idx] = Some(Err(LandError::CasExhausted {
+                                        message: format!(
+                                            "CAS rebuilds exhausted after {} attempts ({reason})",
+                                            self.config.max_rebuilds
+                                        ),
+                                    }));
+                                }
+                            }
+                            flush_finalized(&mut final_outcomes, &mut delivered);
+                            break;
+                        }
+                        std::thread::sleep(jittered_cas_backoff(rebuilds));
+                    }
+                    PublishOutcome::Rejected(reason) => {
+                        remaining.retain(|idx| !finalized_set.contains(idx));
+                        if remaining.len() == 1
+                            || !remaining
+                                .iter()
+                                .any(|&i| batch[i].req.allow_solo_hook_fallback)
+                        {
+                            for idx in remaining.drain(..) {
+                                final_outcomes[idx] = Some(Err(LandError::Rejected {
+                                    message: reason.clone(),
+                                }));
+                            }
+                            flush_finalized(&mut final_outcomes, &mut delivered);
+                            break;
+                        }
+                        // Sequential solo fallback so each item gets its own hooks/identity attribution.
+                        for idx in remaining.drain(..) {
+                            let solo_res = self.execute_solo_fallback(
+                                key,
+                                &batch[idx].req,
+                                &mut quarantine_runs,
+                                &mut cas_attempts,
+                                batch_size,
+                            );
+                            final_outcomes[idx] = Some(solo_res);
+                            flush_finalized(&mut final_outcomes, &mut delivered);
+                        }
+                        break;
+                    }
+                    PublishOutcome::Failed(err) => {
                         let next = split_dependents_on_failure(
                             &remaining,
                             &attempt.members,
@@ -805,173 +1057,21 @@ impl LandQueueRegistry {
                             batch_size,
                             &mut final_outcomes,
                         );
+                        flush_finalized(&mut final_outcomes, &mut delivered);
                         remaining = next;
-                        continue;
                     }
-                }
-            }
-
-            cas_attempts += 1;
-            let publish = self.publish_attempt(
-                &repo,
-                &key.target_branch,
-                &tip,
-                &attempt.cur_tip,
-                &attempt.recorded_identities,
-                attempt.members.len(),
-                verified_tip.as_deref(),
-                false,
-            );
-            drop(ticket_guard);
-
-            match publish {
-                PublishOutcome::Applied {
-                    checkout_advanced,
-                    checkout_note,
-                    green_ref_note,
-                } => {
-                    for (orig_idx, step_res) in attempt.steps {
-                        if finalized_set.contains(&orig_idx) {
-                            continue;
-                        }
-                        let mut res = step_res.to_result(
-                            &batch[orig_idx].req,
-                            &attempt.cur_tip,
-                            LandTelemetry {
-                                quarantine_runs,
-                                cas_attempts,
-                                batch_size,
-                                batch_members: attempt.members.len(),
-                                completed_early: false,
-                                solo_fallback: false,
-                            },
-                        );
-                        if let Ok(ref mut ok) = res {
-                            ok.checkout_advanced = checkout_advanced;
-                            ok.checkout_note = checkout_note.clone();
-                            ok.green_ref_note = if batch[orig_idx].req.verify_in_scratch {
-                                join_notes(green_ref_note.clone(), scratch_note.clone())
-                            } else {
-                                green_ref_note.clone()
-                            };
-                            flag_unverified(
-                                &repo,
-                                ok,
-                                verified_tip.is_some(),
-                                attempt.cur_tip != tip,
-                            );
-                        }
-                        final_outcomes[orig_idx] = Some(res);
-                    }
-                    break;
-                }
-                PublishOutcome::LostCas(reason) => {
-                    remaining.retain(|idx| !finalized_set.contains(idx));
-                    rebuilds += 1;
-                    if rebuilds > self.config.max_rebuilds {
-                        let first_member = attempt.members[0];
-                        let m0_pos = remaining
-                            .iter()
-                            .position(|&idx| idx == first_member)
-                            .unwrap_or(0);
-                        for (pos, &orig_idx) in remaining.iter().enumerate() {
-                            if pos < m0_pos {
-                                if let Some(step_res) = attempt
-                                    .steps
-                                    .iter()
-                                    .find(|(id, _)| *id == orig_idx)
-                                    .map(|(_, s)| s)
-                                {
-                                    final_outcomes[orig_idx] = Some(step_res.to_result(
-                                        &batch[orig_idx].req,
-                                        &tip,
-                                        LandTelemetry {
-                                            quarantine_runs,
-                                            cas_attempts,
-                                            batch_size,
-                                            batch_members: attempt.members.len(),
-                                            completed_early: false,
-                                            solo_fallback: false,
-                                        },
-                                    ));
-                                }
-                            } else {
-                                final_outcomes[orig_idx] = Some(Err(LandError::CasExhausted {
-                                    message: format!(
-                                        "CAS rebuilds exhausted after {} attempts ({reason})",
-                                        self.config.max_rebuilds
-                                    ),
-                                }));
-                            }
-                        }
-                        break;
-                    }
-                    std::thread::sleep(jittered_cas_backoff(rebuilds));
-                }
-                PublishOutcome::Rejected(reason) => {
-                    remaining.retain(|idx| !finalized_set.contains(idx));
-                    if remaining.len() == 1
-                        || !remaining
-                            .iter()
-                            .any(|&i| batch[i].req.allow_solo_hook_fallback)
-                    {
-                        for idx in remaining.drain(..) {
-                            final_outcomes[idx] = Some(Err(LandError::Rejected {
-                                message: reason.clone(),
-                            }));
-                        }
-                        break;
-                    }
-                    // Sequential solo fallback so each item gets its own hooks/identity attribution.
-                    for idx in remaining.drain(..) {
-                        let solo_res = self.execute_solo_fallback(
-                            key,
-                            &batch[idx].req,
-                            &mut quarantine_runs,
-                            &mut cas_attempts,
-                            batch_size,
-                        );
-                        final_outcomes[idx] = Some(solo_res);
-                    }
-                    break;
-                }
-                PublishOutcome::Failed(err) => {
-                    remaining = split_dependents_on_failure(
-                        &remaining,
-                        &attempt.members,
-                        &attempt.steps,
-                        &finalized_set,
-                        &batch,
-                        &tip,
-                        err,
-                        quarantine_runs,
-                        cas_attempts,
-                        batch_size,
-                        &mut final_outcomes,
-                    );
                 }
             }
         }
 
         for (idx, entry) in batch.into_iter().enumerate() {
+            if delivered[idx] {
+                continue;
+            }
             let res = final_outcomes[idx].take().unwrap_or(Err(LandError::Failed {
                 message: "land batch terminated without an outcome".into(),
             }));
-            match &res {
-                Ok(outcome) if outcome.reverted_by.is_none() => {
-                    drop_proposal_best_effort(&repo, &key.target_branch, &entry.req.source_oid);
-                }
-                Err(LandError::Conflict { .. }) => {
-                    create_conflict_proposal_best_effort(
-                        &repo,
-                        &key.target_branch,
-                        &entry.req.source_oid,
-                        &entry.req.branch,
-                    );
-                }
-                _ => {}
-            }
-            entry.deliver(res);
+            deliver_entry(&repo, &key.target_branch, &entry, res);
         }
     }
 
@@ -1033,18 +1133,17 @@ impl LandQueueRegistry {
                 );
             }
 
-            attempt.quarantine.pack_and_migrate()?;
-            drop(attempt.quarantine);
-
             let mut verified_tip = None;
             let mut scratch_note = None;
             if req.verify_in_scratch {
+                let quarantine_dir = attempt.quarantine.quarantine_path().to_path_buf();
                 let mut gate = |args: &[&str]| harness_policy_gate(&req.repo, args);
                 let mut verifier =
                     |scratch: &Path, candidate: &str| self.verify_candidate(scratch, candidate);
                 let report = verify_candidate_in_scratch(
                     &req.repo,
                     &attempt.cur_tip,
+                    Some(&quarantine_dir),
                     &mut verifier,
                     &mut gate,
                 )
@@ -1054,6 +1153,9 @@ impl LandQueueRegistry {
                 }
                 scratch_note = scratch_report_note(report);
             }
+
+            attempt.quarantine.pack_and_migrate()?;
+            drop(attempt.quarantine);
 
             *cas_attempts += 1;
             let publish = self.publish_attempt(
@@ -1612,18 +1714,43 @@ fn split_dependents_on_failure(
     dependents
 }
 
+fn deliver_entry(
+    repo: &Path,
+    target_branch: &str,
+    entry: &QueueEntry,
+    res: Result<LandOutcome, LandError>,
+) {
+    match &res {
+        Ok(outcome) if outcome.reverted_by.is_none() => {
+            drop_proposal_best_effort(repo, target_branch, &entry.req.source_oid);
+        }
+        Err(LandError::Conflict { .. }) => {
+            create_conflict_proposal_best_effort(
+                repo,
+                target_branch,
+                &entry.req.source_oid,
+                &entry.req.branch,
+            );
+        }
+        _ => {}
+    }
+    entry.deliver(res);
+}
+
 /// Checks the candidate out in scratch and runs `verifier` against it. A
 /// failing verifier is an error (nothing lands); the report says whether the
 /// verifier ran and passed, and carries any cold fallback.
 fn verify_candidate_in_scratch(
     repo: &Path,
     candidate: &str,
+    quarantine_dir: Option<&Path>,
     verifier: &mut CandidateVerifier<'_>,
     gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
 ) -> Result<ScratchReport, IntegrateFailure> {
-    verify_in_scratch_with_free_space(
+    verify_in_scratch_with_quarantine(
         repo,
         candidate,
+        quarantine_dir,
         Some(verifier),
         gate,
         crate::sysload::free_bytes,
@@ -2228,6 +2355,13 @@ impl QuarantineSession {
             format!("git merge-tree --stdin exited {code}: {detail}")
         };
         Err(LandError::Failed { message: msg })
+    }
+
+    /// Closes any active streaming `merge-tree` child so all loose objects are
+    /// flushed on disk and returns the quarantine object directory path.
+    fn quarantine_path(&mut self) -> &Path {
+        self.stream.take();
+        self.quarantine.path()
     }
 
     /// Scans loose objects in the quarantine, packs them into one fsynced pack
@@ -4459,6 +4593,252 @@ mod tests {
         let green =
             git_captured(repo, &["rev-parse", "--verify", "refs/gitpulse/green/main"]).unwrap();
         assert!(!green.success);
+    }
+
+    #[test]
+    fn verify_in_scratch_bisects_eight_lane_batch_with_one_failing_lane() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+
+        let failing_idx = 5usize;
+        let mut reqs = Vec::with_capacity(8);
+        for i in 0..8 {
+            let branch = format!("bisect-lane-{i}");
+            let file = if i == failing_idx {
+                "broken_lane.txt".to_string()
+            } else {
+                format!("clean_lane_{i}.txt")
+            };
+            let oid = make_branch_commit(repo, &branch, &file, &format!("lane {i}\n"), &base);
+            let mut req = LandRequest::new(repo, &branch, "main", &oid);
+            req.verify_in_scratch = true;
+            reqs.push(req);
+        }
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig {
+                window: Duration::from_millis(80),
+                ..LandQueueConfig::default()
+            },
+            Arc::new(move |scratch, candidate| {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                if scratch.join("broken_lane.txt").exists() {
+                    Err(format!("broken_lane.txt failed checks on {candidate}"))
+                } else {
+                    Ok(())
+                }
+            }),
+        ));
+
+        let outcomes = registry.submit_batch(reqs);
+        assert_eq!(outcomes.len(), 8);
+        for (i, res) in outcomes.iter().enumerate() {
+            if i == failing_idx {
+                assert!(
+                    matches!(res, Err(LandError::Failed { .. })),
+                    "failing lane {i} must be rejected, got {res:?}"
+                );
+            } else {
+                assert!(
+                    res.is_ok(),
+                    "clean lane {i} must land via bisection, got {res:?}"
+                );
+                assert!(
+                    repo.join(format!("clean_lane_{i}.txt")).is_file(),
+                    "clean lane {i} file must be present on target"
+                );
+            }
+        }
+        assert!(
+            !repo.join("broken_lane.txt").exists(),
+            "failing lane file must not land on target"
+        );
+        let verify_calls = calls.load(Ordering::SeqCst);
+        assert!(
+            verify_calls < 8,
+            "bisection must invoke verifier fewer than 8 times for 8 lanes with 1 failure, got {verify_calls}"
+        );
+        let head = git(repo, &["rev-parse", "refs/heads/main"]);
+        assert_eq!(
+            git(repo, &["rev-parse", "refs/gitpulse/green/main"]),
+            head,
+            "green ref must match the final verified target tip"
+        );
+    }
+
+    #[test]
+    fn verify_in_scratch_bisection_catches_cross_lane_interaction_failure() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid_a = make_branch_commit(repo, "interact-a", "interact_a.txt", "a\n", &base);
+        let oid_b = make_branch_commit(repo, "interact-b", "interact_b.txt", "b\n", &base);
+
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig {
+                window: Duration::from_millis(80),
+                ..LandQueueConfig::default()
+            },
+            Arc::new(move |scratch, candidate| {
+                if scratch.join("interact_a.txt").exists()
+                    && scratch.join("interact_b.txt").exists()
+                {
+                    Err(format!("semantic interaction failure on {candidate}"))
+                } else {
+                    Ok(())
+                }
+            }),
+        ));
+
+        let mut req_a = LandRequest::new(repo, "interact-a", "main", &oid_a);
+        req_a.verify_in_scratch = true;
+        let mut req_b = LandRequest::new(repo, "interact-b", "main", &oid_b);
+        req_b.verify_in_scratch = true;
+
+        let outcomes = registry.submit_batch(vec![req_a, req_b]);
+        assert_eq!(outcomes.len(), 2);
+        let (landed, rejected, landed_file, rejected_file) = match (&outcomes[0], &outcomes[1]) {
+            (Ok(ok_a), Err(err_b)) => (ok_a, err_b, "interact_a.txt", "interact_b.txt"),
+            (Err(err_a), Ok(ok_b)) => (ok_b, err_a, "interact_b.txt", "interact_a.txt"),
+            other => panic!(
+                "expected exactly one lane to land and the second to fail interaction verification, got {other:?}"
+            ),
+        };
+        assert!(
+            matches!(rejected, LandError::Failed { message } if message.contains("semantic interaction failure")),
+            "second half must fail semantic interaction verification against updated tip: {rejected:?}"
+        );
+        assert_eq!(
+            git(repo, &["rev-parse", "refs/heads/main"]),
+            landed.landed_oid
+        );
+        assert_eq!(
+            git(repo, &["rev-parse", "refs/gitpulse/green/main"]),
+            landed.landed_oid
+        );
+        assert!(repo.join(landed_file).is_file());
+        assert!(!repo.join(rejected_file).exists());
+    }
+
+    #[test]
+    fn verify_in_scratch_mixed_batch_isolates_unverified_from_failing_verified() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid_u1 = make_branch_commit(repo, "unverified-1", "u1.txt", "u1\n", &base);
+        let oid_vf = make_branch_commit(repo, "verified-fail", "vfail.txt", "bad\n", &base);
+        let oid_u2 = make_branch_commit(repo, "unverified-2", "u2.txt", "u2\n", &base);
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig {
+                window: Duration::from_millis(80),
+                ..LandQueueConfig::default()
+            },
+            Arc::new(move |scratch, candidate| {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                if scratch.join("vfail.txt").exists() {
+                    Err(format!("verified lane failed on {candidate}"))
+                } else {
+                    Ok(())
+                }
+            }),
+        ));
+
+        let req_u1 = LandRequest::new(repo, "unverified-1", "main", &oid_u1);
+        let mut req_vf = LandRequest::new(repo, "verified-fail", "main", &oid_vf);
+        req_vf.verify_in_scratch = true;
+        let req_u2 = LandRequest::new(repo, "unverified-2", "main", &oid_u2);
+
+        let outcomes = registry.submit_batch(vec![req_u1, req_vf, req_u2]);
+        assert_eq!(outcomes.len(), 3);
+        assert!(
+            outcomes[0].is_ok(),
+            "first unverified lane must land without being blocked: {:?}",
+            outcomes[0]
+        );
+        assert!(
+            matches!(outcomes[1], Err(LandError::Failed { .. })),
+            "failing verified lane must still be rejected: {:?}",
+            outcomes[1]
+        );
+        assert!(
+            outcomes[2].is_ok(),
+            "second unverified lane must land without being blocked: {:?}",
+            outcomes[2]
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "verifier should only run for the verified sub-batch"
+        );
+        assert!(repo.join("u1.txt").is_file());
+        assert!(repo.join("u2.txt").is_file());
+        assert!(!repo.join("vfail.txt").exists());
+    }
+
+    #[test]
+    fn verify_in_scratch_rejected_candidates_write_zero_packs_and_reset_pool() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid_bad1 = make_branch_commit(repo, "bad-1", "bad1.txt", "bad1\n", &base);
+        let oid_bad2 = make_branch_commit(repo, "bad-2", "bad2.txt", "bad2\n", &base);
+
+        let common = resolve_git_common_dir(repo).unwrap();
+        let pack_dir = common.join("objects").join("pack");
+        let list_packs = |p: &Path| -> BTreeSet<String> {
+            std::fs::read_dir(p)
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        };
+        let packs_before = list_packs(&pack_dir);
+
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig {
+                window: Duration::from_millis(80),
+                ..LandQueueConfig::default()
+            },
+            Arc::new(move |_, candidate| Err(format!("always reject {candidate}"))),
+        ));
+
+        let mut req1 = LandRequest::new(repo, "bad-1", "main", &oid_bad1);
+        req1.verify_in_scratch = true;
+        let mut req2 = LandRequest::new(repo, "bad-2", "main", &oid_bad2);
+        req2.verify_in_scratch = true;
+
+        let outcomes = registry.submit_batch(vec![req1, req2]);
+        assert_eq!(outcomes.len(), 2);
+        assert!(matches!(outcomes[0], Err(LandError::Failed { .. })));
+        assert!(matches!(outcomes[1], Err(LandError::Failed { .. })));
+        assert_eq!(git(repo, &["rev-parse", "refs/heads/main"]), base);
+
+        let packs_after = list_packs(&pack_dir);
+        assert_eq!(
+            packs_after, packs_before,
+            "rejected combined and bisected candidates must write zero new pack files"
+        );
+
+        let pooled = common
+            .join("gitpulse")
+            .join("verify-scratch")
+            .join("worktree");
+        if pooled.exists() {
+            let resolved = git_captured(&pooled, &["rev-parse", "--verify", "HEAD^{commit}"])
+                .expect("pooled worktree HEAD check");
+            assert!(
+                resolved.success,
+                "pooled scratch worktree must be reset to a valid commit in the main ODB after dropping rejected quarantine"
+            );
+        }
     }
 
     #[test]

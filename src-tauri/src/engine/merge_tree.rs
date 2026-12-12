@@ -13,8 +13,8 @@
 
 use crate::engine::cow_clone::{clone_ignored_caches, CacheSelection};
 use crate::engine::git_cli::{
-    git_captured, git_supports, git_text, resolve_git_common_dir, resolve_git_dir,
-    without_lazy_fetch, HOOK_LIST, MERGE_TREE_WRITE_TREE,
+    git_captured, git_supports, git_text, git_text_with_alternates, resolve_git_common_dir,
+    resolve_git_dir, without_lazy_fetch, HOOK_LIST, MERGE_TREE_WRITE_TREE,
 };
 use crate::engine::git_writer::{is_full_oid, GitWriter};
 use crate::engine::object_quarantine::{
@@ -534,11 +534,37 @@ pub(crate) fn verify_in_scratch_with_free_space(
     gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
     free_space: FreeSpace,
 ) -> Result<ScratchReport, IntegrateFailure> {
+    verify_in_scratch_with_quarantine(repo, candidate, None, verify, gate, free_space)
+}
+
+/// Checks `candidate` out in scratch, optionally reading unmigrated objects
+/// from `quarantine_dir` via `GIT_ALTERNATE_OBJECT_DIRECTORIES`, and runs
+/// `verify` when `Some`.
+///
+/// When `quarantine_dir` is `Some` and the candidate is rejected (or not
+/// verified), the pooled scratch worktree is reset away from `candidate` while
+/// the pool lock is still held so dropping the quarantine never leaves the
+/// pooled worktree pointing at a missing commit.
+pub(crate) fn verify_in_scratch_with_quarantine(
+    repo: &Path,
+    candidate: &str,
+    quarantine_dir: Option<&Path>,
+    verify: Option<&mut CandidateVerifier<'_>>,
+    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    free_space: FreeSpace,
+) -> Result<ScratchReport, IntegrateFailure> {
+    let alternates = match quarantine_dir {
+        Some(dir) => Some(encode_quarantine_alternates(dir)?),
+        None => None,
+    };
+    let alternates_ref = alternates.as_deref();
+
     let Ok(common) = resolve_git_common_dir(repo) else {
         log::warn!("Cold scratch fallback (pool unavailable): the git common dir of {} could not be resolved", repo.display());
         return verify_in_detached_temp_dir(
             repo,
             candidate,
+            alternates_ref,
             verify,
             gate,
             ScratchFallback::PoolUnavailable,
@@ -553,6 +579,7 @@ pub(crate) fn verify_in_scratch_with_free_space(
         return verify_in_detached_temp_dir(
             repo,
             candidate,
+            alternates_ref,
             verify,
             gate,
             ScratchFallback::PoolUnavailable,
@@ -567,6 +594,7 @@ pub(crate) fn verify_in_scratch_with_free_space(
             return verify_in_detached_temp_dir(
                 repo,
                 candidate,
+                alternates_ref,
                 verify,
                 gate,
                 ScratchFallback::LowDisk,
@@ -583,6 +611,7 @@ pub(crate) fn verify_in_scratch_with_free_space(
         return verify_in_detached_temp_dir(
             repo,
             candidate,
+            alternates_ref,
             verify,
             gate,
             ScratchFallback::PoolBusy,
@@ -599,7 +628,15 @@ pub(crate) fn verify_in_scratch_with_free_space(
         Some(text) => PathBuf::from(plain_path_text(text)),
         None => pooled,
     };
-    match prepare_pooled_worktree(repo, &common, &checkout_dir, candidate, gate, free_space) {
+    match prepare_pooled_worktree(
+        repo,
+        &common,
+        &checkout_dir,
+        candidate,
+        alternates_ref,
+        gate,
+        free_space,
+    ) {
         Ok(true) => {}
         Ok(false) => {
             drop(_pool_guard);
@@ -607,6 +644,7 @@ pub(crate) fn verify_in_scratch_with_free_space(
             return verify_in_detached_temp_dir(
                 repo,
                 candidate,
+                alternates_ref,
                 verify,
                 gate,
                 ScratchFallback::PoolSetupFailed,
@@ -616,6 +654,9 @@ pub(crate) fn verify_in_scratch_with_free_space(
     }
 
     let Some(verify) = verify else {
+        if alternates_ref.is_some() {
+            reset_pooled_worktree_to_safe_commit(repo, &checkout_dir, gate);
+        }
         return Ok(ScratchReport {
             fallback: None,
             verified: false,
@@ -629,14 +670,77 @@ pub(crate) fn verify_in_scratch_with_free_space(
                 verified: true,
             })
         }
-        Err(why) => Err(IntegrateFailure::CandidateFailed {
-            message: format!(
-                "The candidate {candidate} for merging into the target failed verification ({why}). \
-                 Nothing was merged."
-            ),
-            candidate: candidate.to_string(),
-        }),
+        Err(why) => {
+            if alternates_ref.is_some() {
+                reset_pooled_worktree_to_safe_commit(repo, &checkout_dir, gate);
+            }
+            Err(IntegrateFailure::CandidateFailed {
+                message: format!(
+                    "The candidate {candidate} for merging into the target failed verification ({why}). \
+                     Nothing was merged."
+                ),
+                candidate: candidate.to_string(),
+            })
+        }
     }
+}
+
+fn encode_quarantine_alternates(dir: &Path) -> Result<std::ffi::OsString, IntegrateFailure> {
+    let plain = match dir.to_str() {
+        Some(text) => PathBuf::from(plain_path_text(text)),
+        None => dir.to_path_buf(),
+    };
+    if cfg!(windows) && plain.to_string_lossy().contains(';') {
+        return Err(refused_text(format!(
+            "quarantine alternates path {} holds the list separator ';'",
+            plain.display()
+        )));
+    }
+    std::env::join_paths([&plain])
+        .map_err(|e| refused_text(format!("quarantine alternates path invalid: {e}")))
+}
+
+fn git_text_maybe_alternates(
+    repo: &Path,
+    args: &[&str],
+    alternates: Option<&std::ffi::OsStr>,
+) -> Result<String, CommandError> {
+    match alternates {
+        Some(alt) => git_text_with_alternates(repo, args, alt),
+        None => git_text(repo, args),
+    }
+}
+
+/// Resets the pooled scratch worktree away from an unmigrated quarantined
+/// candidate commit so dropping the quarantine directory never leaves the
+/// pooled worktree's HEAD or index referencing missing objects.
+fn reset_pooled_worktree_to_safe_commit(
+    repo: &Path,
+    checkout_dir: &Path,
+    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+) {
+    let safe_commit = git_text(repo, &["rev-parse", "--verify", "HEAD"])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| is_full_oid(s))
+        .or_else(|| {
+            git_text(repo, &["rev-list", "--max-count=1", "--all"])
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| is_full_oid(s))
+        });
+
+    if let Some(safe) = safe_commit {
+        if matches!(
+            reset_pooled_worktree(checkout_dir, &safe, None, gate),
+            Ok(true)
+        ) {
+            return;
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(checkout_dir);
+    let _ = git_text(repo, &["worktree", "prune"]);
 }
 
 struct PoolLockGuard {
@@ -694,12 +798,13 @@ fn prepare_pooled_worktree(
     common: &Path,
     checkout_dir: &Path,
     candidate: &str,
+    alternates: Option<&std::ffi::OsStr>,
     gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
     free_space: FreeSpace,
 ) -> Result<bool, IntegrateFailure> {
     let mut ready = false;
     if is_pooled_worktree_valid(common, checkout_dir) {
-        ready = reset_pooled_worktree(checkout_dir, candidate, gate)?;
+        ready = reset_pooled_worktree(checkout_dir, candidate, alternates, gate)?;
     }
     if !ready {
         if checkout_dir.exists() {
@@ -711,7 +816,7 @@ fn prepare_pooled_worktree(
         };
         let add = ["worktree", "add", "--detach", path_str, candidate];
         gate(&add).map_err(refused)?;
-        if let Err(err) = git_text(repo, &add) {
+        if let Err(err) = git_text_maybe_alternates(repo, &add, alternates) {
             log::warn!(
                 "Pooled verify worktree add failed at {} ({}); falling back to temp_dir",
                 checkout_dir.display(),
@@ -746,6 +851,7 @@ fn prepare_pooled_worktree(
 fn reset_pooled_worktree(
     checkout_dir: &Path,
     candidate: &str,
+    alternates: Option<&std::ffi::OsStr>,
     gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
 ) -> Result<bool, IntegrateFailure> {
     let clean = ["clean", "-fdx", "-e", "target", "-e", "node_modules"];
@@ -760,7 +866,7 @@ fn reset_pooled_worktree(
 
     let read_tree = ["read-tree", "--reset", "-u", candidate];
     gate(&read_tree).map_err(refused)?;
-    if let Err(err) = git_text(checkout_dir, &read_tree) {
+    if let Err(err) = git_text_maybe_alternates(checkout_dir, &read_tree, alternates) {
         log::warn!(
             "Pooled verify read-tree failed ({}); recreating pooled worktree",
             err.message()
@@ -770,7 +876,7 @@ fn reset_pooled_worktree(
 
     let update_head = ["update-ref", "--no-deref", "HEAD", candidate];
     gate(&update_head).map_err(refused)?;
-    if let Err(err) = git_text(checkout_dir, &update_head) {
+    if let Err(err) = git_text_maybe_alternates(checkout_dir, &update_head, alternates) {
         log::warn!(
             "Pooled verify HEAD update failed ({}); recreating pooled worktree",
             err.message()
@@ -784,6 +890,7 @@ fn reset_pooled_worktree(
 fn verify_in_detached_temp_dir(
     repo: &Path,
     candidate: &str,
+    alternates: Option<&std::ffi::OsStr>,
     verify: Option<&mut CandidateVerifier<'_>>,
     gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
     fallback: ScratchFallback,
@@ -807,7 +914,7 @@ fn verify_in_detached_temp_dir(
     })?;
     let add = ["worktree", "add", "--detach", path, candidate];
     gate(&add).map_err(refused)?;
-    git_text(repo, &add).map_err(refused)?;
+    git_text_maybe_alternates(repo, &add, alternates).map_err(refused)?;
 
     let ran = verify.is_some();
     let verdict = match verify {
