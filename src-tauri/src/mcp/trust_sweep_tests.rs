@@ -102,6 +102,7 @@ fn hand_arguments(name: &str) -> Option<Value> {
             "pool_id": "pool-probe", "pool_token": "gpst_probe_0123456789abcdef"
         }),
         "waylode_worktree_merge_batch" => json!({ "lanes": [{ "branch": "feat/untrusted" }] }),
+        "waylode_pr_submit_review" => json!({ "verdict": "comment", "body": "probe" }),
         _ => return None,
     })
 }

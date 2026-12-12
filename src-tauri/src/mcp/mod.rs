@@ -2523,6 +2523,63 @@ tool_args! {
     }
 }
 
+tool_args! {
+    struct PrReviewsArgs {
+        repo_path: String = repo_spec(),
+        pr_number: u64 = Spec::int("Pull request number", 1, 10_000_000),
+        cached_only: Option<bool> = Spec::flag(
+            "Read only from the local SQLite PR review cache without invoking gh (default false)",
+        ),
+    }
+}
+
+tool_args! {
+    struct PrChecksArgs {
+        repo_path: String = repo_spec(),
+        pr_number: u64 = Spec::int("Pull request number", 1, 10_000_000),
+        cached_only: Option<bool> = Spec::flag(
+            "Read only from the local SQLite PR review cache without invoking gh (default false)",
+        ),
+    }
+}
+
+tool_args! {
+    struct PreReviewScanArgs {
+        repo_path: String = repo_spec(),
+        branch: String = Spec::chars("Branch name being reviewed", 1, 256),
+        base_oid: String = Spec::chars("Base commit SHA or ref", 1, 128),
+        head_oid: String = Spec::chars("Head commit SHA or ref", 1, 128),
+        diff_text: String = Spec::bytes("Unified diff text to inspect (read-only)", 1, 524_288),
+    }
+}
+
+tool_args! {
+    struct PrReplyThreadArgs {
+        repo_path: String = repo_spec(),
+        pr_number: u64 = Spec::int("Pull request number", 1, 10_000_000),
+        thread_id: String = Spec::chars("GitHub GraphQL PullRequestReviewThread node ID", 1, 128),
+        body: String = Spec::chars("Reply text to post to the inline review thread", 1, 16_384),
+    }
+}
+
+tool_args! {
+    struct PrSubmitReviewArgs {
+        repo_path: String = repo_spec(),
+        pr_number: u64 = Spec::int("Pull request number", 1, 10_000_000),
+        verdict: String = Spec::one_of(
+            "Review verdict: 'approve', 'comment', or 'request_changes'",
+            &["approve", "comment", "request_changes"],
+        ),
+        body: Option<String> = Spec::chars("Top-level review summary body", 0, 16_384),
+        commit_id: Option<String> = Spec::chars("Optional head commit SHA to pin the review to", 40, 64),
+        comments_json: Option<String> = Spec::bytes(
+            "Optional JSON array of inline comments [{\"path\",\"line\",\"side\",\"body\"}]",
+            2,
+            65_536,
+        ),
+    }
+}
+
 fn awake_sudoers_output_schema() -> Value {
     let mut props = serde_json::Map::new();
     for (k, v) in [
@@ -5176,6 +5233,96 @@ fn build_tools() -> Vec<Value> {
             awake_snapshot_output_schema(),
             false,
         ),
+        tool(
+            "waylode_pr_reviews",
+            "Read PR reviews and inline review threads",
+            "Inspect pull request reviews, conversation comments, and GraphQL inline reviewThreads for a PR, synced with the local SQLite PR review cache. Read-only.",
+            PrReviewsArgs::properties(),
+            &PrReviewsArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "pr_number": { "type": "integer" },
+                    "review_decision": { "type": "string" },
+                    "reviews": { "type": "array" },
+                    "comments": { "type": "array" },
+                    "review_threads": { "type": "array" },
+                    "source": { "type": "string" }
+                },
+                "required": ["pr_number", "review_decision", "reviews", "comments", "review_threads", "source"]
+            }),
+        ),
+        tool(
+            "waylode_pr_checks",
+            "Read PR status checks",
+            "Inspect structured per-check CI status and aggregate ci_status for a pull request, synced with the local SQLite PR review cache. Read-only.",
+            PrChecksArgs::properties(),
+            &PrChecksArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "pr_number": { "type": "integer" },
+                    "ci_status": { "type": "string" },
+                    "checks": { "type": "array" },
+                    "source": { "type": "string" }
+                },
+                "required": ["pr_number", "ci_status", "checks", "source"]
+            }),
+        ),
+        tool(
+            "waylode_pre_review_scan",
+            "Run read-only inspect-mode pre-review scan",
+            "Run deterministic static checks plus optional BYOK LLM inspect-mode pre-review configured in .devcouncil/config.yaml over a unified diff. Strictly read-only with InspectToolPolicy and secret redaction.",
+            PreReviewScanArgs::properties(),
+            &PreReviewScanArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string" },
+                    "read_only": { "type": "boolean" },
+                    "recommendation": { "type": "string" },
+                    "findings": { "type": "array" },
+                    "counts": { "type": "object" },
+                    "provider_label": { "type": "string" }
+                },
+                "required": ["mode", "read_only", "recommendation", "findings", "counts", "provider_label"]
+            }),
+        ),
+        mutating_tool(
+            "waylode_pr_reply_thread",
+            "Reply to an inline PR review thread",
+            "Post a reply to an existing GitHub pull request inline review thread. Policy-gated by repository trust and harness::guard_command.",
+            PrReplyThreadArgs::properties(),
+            &PrReplyThreadArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "pr_number": { "type": "integer" },
+                    "thread_id": { "type": "string" },
+                    "output": { "type": "string" }
+                },
+                "required": ["pr_number", "thread_id", "output"]
+            }),
+            false,
+        ),
+        mutating_tool(
+            "waylode_pr_submit_review",
+            "Submit a PR review with optional inline comments",
+            "Submit a GitHub pull request review (approve, comment, or request_changes) with optional batched inline comments. Policy-gated by repository trust and harness::guard_command; never merges.",
+            PrSubmitReviewArgs::properties(),
+            &PrSubmitReviewArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "pr_number": { "type": "integer" },
+                    "verdict": { "type": "string" },
+                    "inline_comments_count": { "type": "integer" },
+                    "output": { "type": "string" }
+                },
+                "required": ["pr_number", "verdict", "inline_comments_count", "output"]
+            }),
+            false,
+        ),
     ];
     tools.extend(devmap_parity::tool_definitions());
     tools
@@ -5200,7 +5347,7 @@ fn discover_result(modern: bool) -> Value {
             json!({
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": capabilities(),
-                "instructions": "Waylode control plane (86 canonical tools by default: 74 waylode_* + 12 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
+                "instructions": "Waylode control plane (91 canonical tools by default: 79 waylode_* + 12 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, waylode_pr_reviews, waylode_pr_checks, waylode_pre_review_scan, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), PR review replies/submissions (waylode_pr_reply_thread, waylode_pr_submit_review), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
             }),
         ),
         DISCOVER_TTL_MS,
@@ -7346,6 +7493,11 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 a.base.as_deref()
             )))
         }
+        "waylode_pr_reviews" => handle_pr_reviews(parse(name, arguments)?),
+        "waylode_pr_checks" => handle_pr_checks(parse(name, arguments)?),
+        "waylode_pre_review_scan" => handle_pre_review_scan(parse(name, arguments)?),
+        "waylode_pr_reply_thread" => handle_pr_reply_thread(parse(name, arguments)?),
+        "waylode_pr_submit_review" => handle_pr_submit_review(parse(name, arguments)?),
         "waylode_awake_status" => {
             let a: AwakeStatusArgs = parse(name, arguments)?;
             let _ = a.repo_path;
@@ -8584,6 +8736,183 @@ fn handle_checkpoint_restore(a: CheckpointRestoreArgs) -> Result<Value, String> 
     }))
 }
 
+fn handle_pr_reviews(a: PrReviewsArgs) -> Result<Value, String> {
+    crate::engine::git_cli::validate_repo_git_safe(&a.repo_path)
+        .map_err(CommandError::into_message)?;
+    if a.cached_only.unwrap_or(false) {
+        if let Ok(Some(snap)) =
+            crate::workbench::pr_review_cache::load_pr_snapshot(&a.repo_path, a.pr_number)
+        {
+            return Ok(json!({
+                "pr_number": a.pr_number,
+                "review_decision": snap.review_decision,
+                "reviews": snap.reviews,
+                "comments": snap.comments,
+                "review_threads": snap.review_threads,
+                "source": "sqlite_cache"
+            }));
+        }
+        return Ok(json!({
+            "pr_number": a.pr_number,
+            "review_decision": "",
+            "reviews": [],
+            "comments": [],
+            "review_threads": [],
+            "source": "sqlite_cache_miss"
+        }));
+    }
+    match crate::github::view_pull_request(&a.repo_path, a.pr_number) {
+        Ok(detail) => Ok(json!({
+            "pr_number": detail.number,
+            "review_decision": detail.review_decision,
+            "reviews": detail.reviews,
+            "comments": detail.comments,
+            "review_threads": detail.review_threads,
+            "source": "github"
+        })),
+        Err(err) => {
+            if let Ok(Some(snap)) =
+                crate::workbench::pr_review_cache::load_pr_snapshot(&a.repo_path, a.pr_number)
+            {
+                return Ok(json!({
+                    "pr_number": a.pr_number,
+                    "review_decision": snap.review_decision,
+                    "reviews": snap.reviews,
+                    "comments": snap.comments,
+                    "review_threads": snap.review_threads,
+                    "source": "sqlite_cache_fallback",
+                    "warning": err.into_message()
+                }));
+            }
+            Err(err.into_message())
+        }
+    }
+}
+
+fn handle_pr_checks(a: PrChecksArgs) -> Result<Value, String> {
+    crate::engine::git_cli::validate_repo_git_safe(&a.repo_path)
+        .map_err(CommandError::into_message)?;
+    if a.cached_only.unwrap_or(false) {
+        if let Ok(Some(snap)) =
+            crate::workbench::pr_review_cache::load_pr_snapshot(&a.repo_path, a.pr_number)
+        {
+            return Ok(json!({
+                "pr_number": a.pr_number,
+                "ci_status": snap.ci_status,
+                "checks": snap.checks,
+                "source": "sqlite_cache"
+            }));
+        }
+        return Ok(json!({
+            "pr_number": a.pr_number,
+            "ci_status": "unknown",
+            "checks": [],
+            "source": "sqlite_cache_miss"
+        }));
+    }
+    match crate::github::view_pull_request(&a.repo_path, a.pr_number) {
+        Ok(detail) => Ok(json!({
+            "pr_number": detail.number,
+            "ci_status": detail.ci_status,
+            "checks": detail.checks,
+            "source": "github"
+        })),
+        Err(err) => {
+            if let Ok(Some(snap)) =
+                crate::workbench::pr_review_cache::load_pr_snapshot(&a.repo_path, a.pr_number)
+            {
+                return Ok(json!({
+                    "pr_number": a.pr_number,
+                    "ci_status": snap.ci_status,
+                    "checks": snap.checks,
+                    "source": "sqlite_cache_fallback",
+                    "warning": err.into_message()
+                }));
+            }
+            Err(err.into_message())
+        }
+    }
+}
+
+fn handle_pre_review_scan(a: PreReviewScanArgs) -> Result<Value, String> {
+    let canonical = crate::engine::git_cli::validate_repo_git_safe(&a.repo_path)
+        .map_err(CommandError::into_message)?;
+    let config = crate::workbench::devcouncil_config::load_and_validate_review_config(&canonical)
+        .map_err(|e| e.message)?;
+    let report = crate::workbench::pre_review::run_inspect_pre_review(
+        &a.branch,
+        &a.base_oid,
+        &a.head_oid,
+        &a.diff_text,
+        &config,
+    );
+    serde_json::to_value(report).map_err(|e| e.to_string())
+}
+
+fn handle_pr_reply_thread(a: PrReplyThreadArgs) -> Result<Value, String> {
+    crate::repository_trust::require(std::path::Path::new(&a.repo_path))
+        .map_err(CommandError::into_message)?;
+    let remote = crate::github::discover_github_remote(&a.repo_path)
+        .map_err(CommandError::into_message)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let action = crate::github::PrAction::ReplyThread {
+        number: a.pr_number,
+        thread_id: a.thread_id.clone(),
+        body: a.body,
+    };
+    let argv = crate::github::pr_action_argv(&remote, &action, None)
+        .map_err(CommandError::into_message)?;
+    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+    crate::harness::guard_command(&a.repo_path, &refs)?;
+    let output =
+        crate::github::run_pr_action(&a.repo_path, &argv).map_err(CommandError::into_message)?;
+    Ok(json!({
+        "pr_number": a.pr_number,
+        "thread_id": a.thread_id,
+        "output": output
+    }))
+}
+
+fn handle_pr_submit_review(a: PrSubmitReviewArgs) -> Result<Value, String> {
+    crate::repository_trust::require(std::path::Path::new(&a.repo_path))
+        .map_err(CommandError::into_message)?;
+    let verdict = match a.verdict.as_str() {
+        "approve" => crate::github::PrReviewVerdict::Approve,
+        "request_changes" => crate::github::PrReviewVerdict::RequestChanges,
+        "comment" => crate::github::PrReviewVerdict::Comment,
+        other => return Err(format!("unsupported review verdict '{other}'")),
+    };
+    let comments: Vec<crate::github::PullRequestReviewCommentInput> = match a.comments_json {
+        Some(raw) => {
+            serde_json::from_str(&raw).map_err(|e| format!("invalid comments_json array: {e}"))?
+        }
+        None => Vec::new(),
+    };
+    let inline_comments_count = comments.len();
+    let remote = crate::github::discover_github_remote(&a.repo_path)
+        .map_err(CommandError::into_message)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let action = crate::github::PrAction::SubmitReview {
+        number: a.pr_number,
+        verdict,
+        body: a.body.unwrap_or_default(),
+        commit_id: a.commit_id.unwrap_or_default(),
+        comments,
+    };
+    let argv = crate::github::pr_action_argv(&remote, &action, None)
+        .map_err(CommandError::into_message)?;
+    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+    crate::harness::guard_command(&a.repo_path, &refs)?;
+    let output =
+        crate::github::run_pr_action(&a.repo_path, &argv).map_err(CommandError::into_message)?;
+    Ok(json!({
+        "pr_number": a.pr_number,
+        "verdict": a.verdict,
+        "inline_comments_count": inline_comments_count,
+        "output": output
+    }))
+}
+
 fn handle_worktree_commit(a: WorktreeCommitArgs) -> Result<Value, String> {
     crate::repository_trust::require(std::path::Path::new(&a.repo_path))
         .map_err(CommandError::into_message)?;
@@ -9665,6 +9994,8 @@ mod tests {
                             | "waylode_agent_wait"
                             | "waylode_claim_transfer"
                             | "waylode_awake_session"
+                            | "waylode_pr_reply_thread"
+                            | "waylode_pr_submit_review"
                     ),
                     "unexpected mutating tool {name}"
                 );
@@ -15683,6 +16014,11 @@ mod tests {
             ("waylode_landed", LandedArgs),
             ("waylode_awake_status", AwakeStatusArgs),
             ("waylode_awake_session", AwakeSessionArgs),
+            ("waylode_pr_reviews", PrReviewsArgs),
+            ("waylode_pr_checks", PrChecksArgs),
+            ("waylode_pre_review_scan", PreReviewScanArgs),
+            ("waylode_pr_reply_thread", PrReplyThreadArgs),
+            ("waylode_pr_submit_review", PrSubmitReviewArgs),
             ("devmap_status", RepoArgs),
             ("devmap_search", dm::SearchArgs),
             ("devmap_dependencies", dm::DependenciesArgs),
@@ -15837,6 +16173,11 @@ mod tests {
                 ("waylode_landed", LandedArgs),
                 ("waylode_awake_status", AwakeStatusArgs),
                 ("waylode_awake_session", AwakeSessionArgs),
+                ("waylode_pr_reviews", PrReviewsArgs),
+                ("waylode_pr_checks", PrChecksArgs),
+                ("waylode_pre_review_scan", PreReviewScanArgs),
+                ("waylode_pr_reply_thread", PrReplyThreadArgs),
+                ("waylode_pr_submit_review", PrSubmitReviewArgs),
                 ("devmap_status", RepoArgs),
                 ("devmap_search", dm::SearchArgs),
                 ("devmap_dependencies", dm::DependenciesArgs),

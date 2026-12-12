@@ -2755,6 +2755,187 @@
     ],
     "type": "object"
   },
+  "waylode_pr_checks": {
+    "additionalProperties": false,
+    "properties": {
+      "cached_only": {
+        "description": "Read only from the local SQLite PR review cache without invoking gh (default false)",
+        "type": "boolean"
+      },
+      "pr_number": {
+        "description": "Pull request number",
+        "maximum": 10000000,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "pr_number"
+    ],
+    "type": "object"
+  },
+  "waylode_pr_reply_thread": {
+    "additionalProperties": false,
+    "properties": {
+      "body": {
+        "description": "Reply text to post to the inline review thread (at most 16384 characters)",
+        "maxLength": 16384,
+        "minLength": 1,
+        "type": "string"
+      },
+      "pr_number": {
+        "description": "Pull request number",
+        "maximum": 10000000,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "thread_id": {
+        "description": "GitHub GraphQL PullRequestReviewThread node ID (at most 128 characters)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "pr_number",
+      "thread_id",
+      "body"
+    ],
+    "type": "object"
+  },
+  "waylode_pr_reviews": {
+    "additionalProperties": false,
+    "properties": {
+      "cached_only": {
+        "description": "Read only from the local SQLite PR review cache without invoking gh (default false)",
+        "type": "boolean"
+      },
+      "pr_number": {
+        "description": "Pull request number",
+        "maximum": 10000000,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "pr_number"
+    ],
+    "type": "object"
+  },
+  "waylode_pr_submit_review": {
+    "additionalProperties": false,
+    "properties": {
+      "body": {
+        "description": "Top-level review summary body (at most 16384 characters)",
+        "maxLength": 16384,
+        "type": "string"
+      },
+      "comments_json": {
+        "description": "Optional JSON array of inline comments [{\"path\",\"line\",\"side\",\"body\"}] (at most 65536 bytes, UTF-8)",
+        "maxLength": 65536,
+        "minLength": 2,
+        "type": "string"
+      },
+      "commit_id": {
+        "description": "Optional head commit SHA to pin the review to (at most 64 characters)",
+        "maxLength": 64,
+        "minLength": 40,
+        "type": "string"
+      },
+      "pr_number": {
+        "description": "Pull request number",
+        "maximum": 10000000,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "verdict": {
+        "description": "Review verdict: 'approve', 'comment', or 'request_changes'",
+        "enum": [
+          "approve",
+          "comment",
+          "request_changes"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "pr_number",
+      "verdict"
+    ],
+    "type": "object"
+  },
+  "waylode_pre_review_scan": {
+    "additionalProperties": false,
+    "properties": {
+      "base_oid": {
+        "description": "Base commit SHA or ref (at most 128 characters)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "branch": {
+        "description": "Branch name being reviewed (at most 256 characters)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
+      "diff_text": {
+        "description": "Unified diff text to inspect (read-only) (at most 524288 bytes, UTF-8)",
+        "maxLength": 524288,
+        "minLength": 1,
+        "type": "string"
+      },
+      "head_oid": {
+        "description": "Head commit SHA or ref (at most 128 characters)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "branch",
+      "base_oid",
+      "head_oid",
+      "diff_text"
+    ],
+    "type": "object"
+  },
   "waylode_provenance": {
     "additionalProperties": false,
     "properties": {

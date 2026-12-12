@@ -75,29 +75,19 @@ integrations:
     default_client: claude
     enabled: true
     signals_path: .devcouncil/live/signals
-models:
-  provider: openrouter
-  roles:
-    arbiter:
-      model: qwen/qwen3-max
-    critic_a:
-      model: qwen/qwen3-max
-    critic_b:
-      model: qwen/qwen3-max
-    implementation_reviewer:
-      model: qwen/qwen3-max
-    live_reviewer:
-      model: qwen/qwen3-max
-    native_agent:
-      model: qwen/qwen3-max
-    planner_a:
-      model: qwen/qwen3-max
-    planner_b:
-      model: qwen/qwen3-max
-    prompt_enhancer:
-      model: qwen/qwen3-max
-    spec_writer:
-      model: qwen/qwen3-max
+review:
+  schema_version: 1
+  mode: inspect
+  read_only: true
+  block_approval_on_critical: true
+  redact_secrets: true
+  byok:
+    enabled: false
+    provider: local
+    endpoint: http://127.0.0.1:11434/v1
+    model: qwen2.5-coder:14b
+    region: us-east-1
+    api_key_env: AWS_BEARER_TOKEN_BEDROCK
 privacy:
   redact_env_vars: true
   redact_secrets_in_logs: true

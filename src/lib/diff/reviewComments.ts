@@ -8,10 +8,17 @@
  */
 
 import { writable } from "svelte/store";
+import { invoke } from "../ipc/invoke";
+import type { PrReviewDraft } from "../github/types";
 import { safeText } from "../terminal/agentPromptText";
 import { AGENT_MESSAGE_MAX_BYTES } from "../workbench/sendToAgent";
 
 export type ReviewCommentSide = "old" | "new" | "ctx";
+
+export interface ReviewCommentPersistenceScope {
+  repoPath: string;
+  prNumber: number;
+}
 
 export interface ReviewComment {
   readonly id: string;
@@ -43,8 +50,14 @@ function nextId(): string {
   }
 }
 
+function normalizeSide(side: string): ReviewCommentSide {
+  if (side === "old" || side === "ctx") return side;
+  return "new";
+}
+
 function createReviewCommentsStore() {
   const byScope = new Map<string, ReviewComment[]>();
+  const persistenceByScope = new Map<string, ReviewCommentPersistenceScope>();
   const { subscribe, set } = writable<Record<string, ReviewComment[]>>({});
 
   function publish() {
@@ -55,10 +68,78 @@ function createReviewCommentsStore() {
     set(out);
   }
 
+  function persistUpsert(comment: ReviewComment) {
+    const ctx = persistenceByScope.get(comment.scopeKey);
+    if (!ctx) return;
+    void invoke("cmd_pr_review_draft_upsert", {
+      repoPath: ctx.repoPath,
+      draft: {
+        id: comment.id,
+        repo_path: ctx.repoPath,
+        pr_number: ctx.prNumber,
+        file_path: comment.filePath,
+        start_line: comment.startLine,
+        end_line: comment.endLine,
+        side: comment.side,
+        snippet: comment.snippet,
+        body: comment.note,
+        created_at: comment.createdAt,
+        updated_at: Date.now(),
+      } satisfies PrReviewDraft,
+    }).catch(() => {
+      // Non-Tauri test environments or unavailable profile DB: keep reactive state intact.
+    });
+  }
+
+  function persistDelete(scopeKey: string, id: string) {
+    const ctx = persistenceByScope.get(scopeKey);
+    if (!ctx) return;
+    void invoke("cmd_pr_review_draft_delete", {
+      repoPath: ctx.repoPath,
+      draftId: id,
+    }).catch(() => {});
+  }
+
+  function persistClear(scopeKey: string) {
+    const ctx = persistenceByScope.get(scopeKey);
+    if (!ctx) return;
+    void invoke("cmd_pr_review_draft_clear", {
+      repoPath: ctx.repoPath,
+      prNumber: ctx.prNumber,
+    }).catch(() => {});
+  }
+
   return {
     subscribe,
     forScope(scopeKey: string): ReviewComment[] {
       return byScope.get(scopeKey) ?? [];
+    },
+    bindPersistence(scopeKey: string, context: ReviewCommentPersistenceScope): void {
+      if (!scopeKey || !context.repoPath || context.prNumber <= 0) return;
+      persistenceByScope.set(scopeKey, context);
+    },
+    hydrateScope(scopeKey: string, drafts: readonly PrReviewDraft[]): void {
+      if (!scopeKey) return;
+      const mapped: ReviewComment[] = drafts.map((d) => ({
+        id: d.id,
+        scopeKey,
+        filePath: d.file_path,
+        startLine: Math.max(1, d.start_line),
+        endLine: Math.max(d.start_line, d.end_line),
+        side: normalizeSide(d.side),
+        snippet: d.snippet,
+        note: d.body,
+        createdAt: d.created_at,
+      }));
+      if (mapped.length === 0) {
+        if (byScope.has(scopeKey)) {
+          byScope.delete(scopeKey);
+          publish();
+        }
+        return;
+      }
+      byScope.set(scopeKey, mapped);
+      publish();
     },
     add(input: AddReviewCommentInput): ReviewComment | null {
       const note = input.note.trim();
@@ -79,6 +160,7 @@ function createReviewCommentsStore() {
       const existing = byScope.get(input.scopeKey) ?? [];
       byScope.set(input.scopeKey, [...existing, comment]);
       publish();
+      persistUpsert(comment);
       return comment;
     },
     update(scopeKey: string, id: string, note: string): void {
@@ -89,11 +171,17 @@ function createReviewCommentsStore() {
       }
       const list = byScope.get(scopeKey);
       if (!list) return;
+      let updated: ReviewComment | null = null;
       byScope.set(
         scopeKey,
-        list.map((c) => (c.id === id ? { ...c, note: trimmed } : c)),
+        list.map((c) => {
+          if (c.id !== id) return c;
+          updated = { ...c, note: trimmed };
+          return updated;
+        }),
       );
       publish();
+      if (updated) persistUpsert(updated);
     },
     remove(scopeKey: string, id: string): void {
       const list = byScope.get(scopeKey);
@@ -102,11 +190,13 @@ function createReviewCommentsStore() {
       if (next.length === 0) byScope.delete(scopeKey);
       else byScope.set(scopeKey, next);
       publish();
+      persistDelete(scopeKey, id);
     },
     clearScope(scopeKey: string): void {
-      if (!byScope.has(scopeKey)) return;
+      const had = byScope.has(scopeKey);
       byScope.delete(scopeKey);
-      publish();
+      if (had) publish();
+      persistClear(scopeKey);
     },
   };
 }

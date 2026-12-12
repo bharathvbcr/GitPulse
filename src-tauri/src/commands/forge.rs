@@ -222,6 +222,88 @@ pub async fn cmd_github_pr_action(
     .await
 }
 
+/// Loads cached PR reviews/threads/checks and durable local draft comments from
+/// the workbench profile SQLite database.
+#[tauri::command(async)]
+pub async fn cmd_pr_review_cache_get(
+    repo_path: String,
+    number: u64,
+    scope_key: String,
+) -> Result<crate::workbench::pr_review_cache::PrReviewCacheBundle, IpcError> {
+    off_thread(move || {
+        crate::workbench::pr_review_cache::load_bundle(&repo_path, number, &scope_key)
+            .map_err(|e| CommandError::from(e.message))
+    })
+    .await
+}
+
+/// Persists or updates one local inline PR review draft comment in SQLite.
+#[tauri::command(async)]
+pub async fn cmd_pr_review_draft_upsert(
+    draft: crate::workbench::pr_review_cache::PrReviewDraft,
+) -> Result<crate::workbench::pr_review_cache::PrReviewDraft, IpcError> {
+    off_thread(move || {
+        crate::workbench::pr_review_cache::upsert_draft(&draft)
+            .map_err(|e| CommandError::from(e.message))
+    })
+    .await
+}
+
+/// Deletes one local inline PR review draft comment from SQLite.
+#[tauri::command(async)]
+pub async fn cmd_pr_review_draft_delete(scope_key: String, id: String) -> Result<bool, IpcError> {
+    off_thread(move || {
+        crate::workbench::pr_review_cache::delete_draft(&scope_key, &id)
+            .map_err(|e| CommandError::from(e.message))
+    })
+    .await
+}
+
+/// Clears all local inline PR review draft comments for a scope in SQLite.
+#[tauri::command(async)]
+pub async fn cmd_pr_review_draft_clear(scope_key: String) -> Result<usize, IpcError> {
+    off_thread(move || {
+        crate::workbench::pr_review_cache::clear_drafts(&scope_key)
+            .map_err(|e| CommandError::from(e.message))
+    })
+    .await
+}
+
+/// Runs a read-only `inspect`-mode pre-review scan (deterministic static checks
+/// plus optional BYOK LLM review configured in `.devcouncil/config.yaml`).
+#[tauri::command(async)]
+pub async fn cmd_pre_review_scan(
+    repo_path: String,
+    branch: String,
+    base_oid: String,
+    head_oid: String,
+    diff_text: String,
+) -> Result<crate::workbench::pre_review::PreReviewReport, IpcError> {
+    off_thread(move || {
+        let canonical = crate::engine::git_cli::validate_repo(&repo_path)?;
+        let config =
+            crate::workbench::devcouncil_config::load_and_validate_review_config(&canonical)
+                .map_err(|e| CommandError::from(e.message))?;
+        Ok(crate::workbench::pre_review::run_inspect_pre_review(
+            &branch, &base_oid, &head_oid, &diff_text, &config,
+        ))
+    })
+    .await
+}
+
+/// Loads and validates `.devcouncil/config.yaml` review and BYOK provider settings.
+#[tauri::command(async)]
+pub async fn cmd_devcouncil_review_config(
+    repo_path: String,
+) -> Result<crate::workbench::devcouncil_config::DevCouncilReviewConfig, IpcError> {
+    off_thread(move || {
+        let canonical = crate::engine::git_cli::validate_repo(&repo_path)?;
+        crate::workbench::devcouncil_config::load_and_validate_review_config(&canonical)
+            .map_err(|e| CommandError::from(e.message))
+    })
+    .await
+}
+
 /// The repository's Actions workflows (`gh workflow list`). A separate,
 /// lazily-loaded command rather than another section of
 /// [`cmd_github_context`]: that call already serializes four gh round trips,

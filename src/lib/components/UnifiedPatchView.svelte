@@ -1,7 +1,17 @@
 <script lang="ts">
-  import { ChevronDown, ChevronRight, FileDiff, Filter, MessageSquarePlus, Trash2 } from "@lucide/svelte";
+  import {
+    CheckCircle2,
+    ChevronDown,
+    ChevronRight,
+    FileDiff,
+    Filter,
+    MessageSquare,
+    MessageSquarePlus,
+    Trash2,
+  } from "@lucide/svelte";
   import { splitUnifiedPatch, type UnifiedFileStatus } from "../diff/unifiedPatch";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
+  import type { PullRequestReviewThread } from "../github/types";
 
   interface Props {
     patch: string;
@@ -11,8 +21,12 @@
     emptyMessage?: string;
     defaultExpandLimit?: number;
     comments?: readonly ReviewComment[];
+    threads?: readonly PullRequestReviewThread[];
+    focusedAnchor?: { filePath: string; line: number; seq: number } | null;
     onAddComment?: (input: Omit<AddReviewCommentInput, "scopeKey">) => void;
     onRemoveComment?: (id: string) => void;
+    onReplyThread?: (threadId: string, body: string) => void | Promise<void>;
+    onResolveThread?: (threadId: string, resolved: boolean) => void | Promise<void>;
   }
 
   let {
@@ -23,8 +37,12 @@
     emptyMessage = "No textual changes in this diff.",
     defaultExpandLimit = 6,
     comments = [],
+    threads = [],
+    focusedAnchor = null,
     onAddComment,
     onRemoveComment,
+    onReplyThread,
+    onResolveThread,
   }: Props = $props();
 
   let draftAnchor = $state<{
@@ -35,6 +53,9 @@
     rowKey: string;
   } | null>(null);
   let draftNote = $state("");
+  let replyDrafts = $state<Record<string, string>>({});
+  let openReplyThreads = $state<Record<string, boolean>>({});
+  let busyThreadId = $state<string | null>(null);
 
   function submitDraftComment() {
     if (!draftAnchor || !onAddComment || !draftNote.trim()) return;
@@ -50,14 +71,56 @@
     draftNote = "";
   }
 
+  async function submitThreadReply(threadId: string) {
+    const body = (replyDrafts[threadId] ?? "").trim();
+    if (!body || !onReplyThread || busyThreadId) return;
+    busyThreadId = threadId;
+    try {
+      await onReplyThread(threadId, body);
+      replyDrafts = { ...replyDrafts, [threadId]: "" };
+      openReplyThreads = { ...openReplyThreads, [threadId]: false };
+    } finally {
+      busyThreadId = null;
+    }
+  }
+
+  async function toggleThreadResolve(thread: PullRequestReviewThread) {
+    if (!onResolveThread || busyThreadId) return;
+    busyThreadId = thread.id;
+    try {
+      await onResolveThread(thread.id, !thread.is_resolved);
+    } finally {
+      busyThreadId = null;
+    }
+  }
+
   function commentsForLine(filePath: string, lineNumber: number, side: ReviewCommentSide): ReviewComment[] {
     return comments.filter(
       (c) => c.filePath === filePath && c.side === side && lineNumber >= c.startLine && lineNumber <= c.endLine,
     );
   }
 
+  function threadsForLine(
+    filePath: string,
+    lineNumber: number,
+    side: ReviewCommentSide,
+  ): PullRequestReviewThread[] {
+    if (threads.length === 0 || lineNumber <= 0) return [];
+    return threads.filter((t) => {
+      if (t.path !== filePath) return false;
+      const targetLine = t.line ?? t.original_line ?? 0;
+      if (targetLine !== lineNumber) return false;
+      const wantsOld = t.diff_side.toUpperCase() === "LEFT";
+      return wantsOld ? side === "old" : side !== "old";
+    });
+  }
+
   function fileCommentCount(filePath: string): number {
     return comments.filter((c) => c.filePath === filePath).length;
+  }
+
+  function fileThreadCount(filePath: string): number {
+    return threads.filter((t) => t.path === filePath).length;
   }
 
   const files = $derived(splitUnifiedPatch(patch));
@@ -107,6 +170,22 @@
     expandedMap = initial;
     lineLimits = {};
     fileFilter = "";
+  });
+
+  $effect(() => {
+    const anchor = focusedAnchor;
+    if (!anchor) return;
+    const matchIdx = files.findIndex((f) => f.path === anchor.filePath);
+    if (matchIdx >= 0) {
+      const key = `${matchIdx}:${files[matchIdx].path}`;
+      expandedMap = { ...expandedMap, [key]: true };
+      queueMicrotask(() => {
+        const el = document.querySelector(
+          `[data-diff-anchor="${CSS.escape(`${anchor.filePath}:${anchor.line}`)}"]`,
+        );
+        el?.scrollIntoView({ behavior: "smooth", block: "center" });
+      });
+    }
   });
 
   function isExpanded(key: string): boolean {
@@ -223,6 +302,11 @@
               </span>
             </span>
             <span class="flex items-center gap-2 shrink-0 font-mono text-micro">
+              {#if fileThreadCount(file.path) > 0}
+                <span class="gp-chip" data-tone="neutral" data-testid="unified-file-thread-count">
+                  {fileThreadCount(file.path)} thread{fileThreadCount(file.path) === 1 ? "" : "s"}
+                </span>
+              {/if}
               {#if fileCommentCount(file.path) > 0}
                 <span class="gp-chip" data-tone="accent" data-testid="unified-file-comment-count">
                   {fileCommentCount(file.path)} note{fileCommentCount(file.path) === 1 ? "" : "s"}
@@ -267,8 +351,11 @@
                       {@const lineNum = side === "old" ? (line.oldLine ?? 0) : (line.newLine ?? line.oldLine ?? 0)}
                       {@const rowKey = `${key}:${hunkIdx}:${lineIdx}`}
                       {@const lineComments = lineNum > 0 ? commentsForLine(file.path, lineNum, side) : []}
+                      {@const lineThreads = lineNum > 0 ? threadsForLine(file.path, lineNum, side) : []}
+                      {@const isFocused = focusedAnchor?.filePath === file.path && focusedAnchor?.line === lineNum}
                       <div
-                        class="group flex items-stretch whitespace-pre {line.kind === 'add'
+                        data-diff-anchor={lineNum > 0 ? `${file.path}:${lineNum}` : undefined}
+                        class="group flex items-stretch whitespace-pre {isFocused ? 'ring-1 ring-accent bg-accent/15' : ''} {line.kind === 'add'
                           ? 'bg-ok/10 text-text'
                           : line.kind === 'del'
                             ? 'bg-danger/10 text-text'
@@ -302,10 +389,105 @@
                         <span class="w-5 shrink-0 text-center select-none">{line.kind === "add" ? "+" : line.kind === "del" ? "-" : line.kind === "meta" ? "\\" : " "}</span>
                         <span class="px-1.5 flex-1">{line.text}</span>
                       </div>
+                      {#each lineThreads as thread (thread.id)}
+                        <div
+                          class="mx-4 my-1.5 rounded-lg border {thread.is_resolved ? 'border-border/65 bg-surface/50 opacity-80' : 'border-edge bg-surface'} p-2.5 font-sans text-micro text-textPrimary space-y-2"
+                          data-testid="unified-inline-thread"
+                        >
+                          <div class="flex flex-wrap items-center justify-between gap-2">
+                            <div class="flex items-center gap-1.5 min-w-0">
+                              <MessageSquare size={12} class="shrink-0 text-accent" />
+                              <span class="font-mono text-textMuted truncate">{thread.path}:{thread.line ?? thread.original_line ?? ""}</span>
+                              {#if thread.is_resolved}
+                                <span class="gp-chip" data-tone="ok">Resolved</span>
+                              {:else}
+                                <span class="gp-chip" data-tone="warn">Open thread</span>
+                              {/if}
+                              {#if thread.is_outdated}
+                                <span class="gp-chip" data-tone="neutral">Outdated</span>
+                              {/if}
+                            </div>
+                            {#if onResolveThread}
+                              <button
+                                type="button"
+                                class="gp-btn"
+                                data-size="sm"
+                                data-variant="ghost"
+                                disabled={busyThreadId === thread.id}
+                                onclick={() => void toggleThreadResolve(thread)}
+                              >
+                                <CheckCircle2 size={11} />
+                                <span>{thread.is_resolved ? "Reopen thread" : "Resolve thread"}</span>
+                              </button>
+                            {/if}
+                          </div>
+                          <div class="space-y-1.5">
+                            {#each thread.comments as tc (tc.id)}
+                              <div class="rounded border border-border/35 bg-background/60 px-2.5 py-1.5">
+                                <div class="flex items-center justify-between gap-2 text-textMuted">
+                                  <span class="font-medium text-textPrimary">{tc.author || "reviewer"}</span>
+                                  {#if tc.created_at}
+                                    <span class="font-mono text-micro">{tc.created_at.slice(0, 16).replace("T", " ")}</span>
+                                  {/if}
+                                </div>
+                                <p class="mt-1 whitespace-pre-wrap break-words text-textPrimary/90">{tc.body}</p>
+                              </div>
+                            {/each}
+                          </div>
+                          {#if onReplyThread}
+                            {#if openReplyThreads[thread.id]}
+                              <div class="space-y-1.5">
+                                <textarea
+                                  class="gp-field-multi w-full min-h-12 text-xs"
+                                  placeholder="Reply to thread…"
+                                  aria-label={`Reply to thread on ${thread.path}`}
+                                  value={replyDrafts[thread.id] ?? ""}
+                                  oninput={(e) => {
+                                    replyDrafts = { ...replyDrafts, [thread.id]: e.currentTarget.value };
+                                  }}
+                                ></textarea>
+                                <div class="flex items-center justify-end gap-1.5">
+                                  <button
+                                    type="button"
+                                    class="gp-btn"
+                                    data-size="sm"
+                                    data-variant="ghost"
+                                    onclick={() => {
+                                      openReplyThreads = { ...openReplyThreads, [thread.id]: false };
+                                    }}
+                                  >Cancel</button>
+                                  <button
+                                    type="button"
+                                    class="gp-btn"
+                                    data-size="sm"
+                                    data-variant="primary"
+                                    disabled={busyThreadId === thread.id || !(replyDrafts[thread.id] ?? "").trim()}
+                                    onclick={() => void submitThreadReply(thread.id)}
+                                  >Reply</button>
+                                </div>
+                              </div>
+                            {:else}
+                              <div class="flex justify-end">
+                                <button
+                                  type="button"
+                                  class="gp-btn"
+                                  data-size="sm"
+                                  onclick={() => {
+                                    openReplyThreads = { ...openReplyThreads, [thread.id]: true };
+                                  }}
+                                >Reply…</button>
+                              </div>
+                            {/if}
+                          {/if}
+                        </div>
+                      {/each}
                       {#each lineComments as c (c.id)}
                         <div class="mx-4 my-1 flex items-start justify-between gap-2 rounded border border-accent/35 bg-accent/10 px-2.5 py-1.5 font-sans text-micro text-textPrimary" data-testid="unified-inline-comment">
                           <div class="min-w-0 flex-1">
-                            <span class="font-mono text-accent">{c.filePath}:{c.startLine}{c.endLine > c.startLine ? `-${c.endLine}` : ""}</span>
+                            <div class="flex flex-wrap items-center gap-1.5">
+                              <span class="font-mono text-accent">{c.filePath}:{c.startLine}{c.endLine > c.startLine ? `-${c.endLine}` : ""}</span>
+                              <span class="gp-chip" data-tone="accent">Pending draft · saved locally</span>
+                            </div>
                             <p class="mt-0.5 whitespace-pre-wrap break-words">{c.note}</p>
                           </div>
                           {#if onRemoveComment}

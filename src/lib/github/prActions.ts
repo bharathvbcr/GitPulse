@@ -195,5 +195,48 @@ export function describePrAction(
         destructive: true,
       };
     }
+    case "reply_thread": {
+      const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
+      return {
+        title: "Reply to Review Thread",
+        message: [
+          `Post a reply to a review thread on ${subject}?`,
+          action.body.trim(),
+          published,
+        ].join("\n\n"),
+        confirmLabel: "Post Reply",
+        destructive: false,
+      };
+    }
+    case "resolve_thread": {
+      const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
+      const verb = action.resolved ? "Resolve" : "Reopen";
+      return {
+        title: `${verb} Review Thread`,
+        message: [`${verb} review thread on ${subject}?`, published].join("\n\n"),
+        confirmLabel: `${verb} Thread`,
+        destructive: false,
+      };
+    }
+    case "submit_review": {
+      const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
+      const count = action.comments.length;
+      const lines = [
+        `Submit a ${action.event.toLowerCase().replace("_", " ")} review on ${subject} with ${count} inline comment${count === 1 ? "" : "s"}?`,
+      ];
+      if (action.body.trim()) {
+        lines.push(`Review summary:\n${action.body.trim()}`);
+      }
+      if (action.commit_id) {
+        lines.push(`Anchored to commit ${shortHash(action.commit_id)}.`);
+      }
+      lines.push(published);
+      return {
+        title: "Publish Pending Review",
+        message: lines.join("\n\n"),
+        confirmLabel: "Publish Review",
+        destructive: false,
+      };
+    }
   }
 }

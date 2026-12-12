@@ -204,6 +204,65 @@ export interface PullRequestInfo {
   head_owner?: string;
 }
 
+/** Mirrors `PullRequestReview` in src-tauri/src/github/mod.rs. */
+export interface PullRequestReview {
+  id: string;
+  author: string;
+  state: string;
+  body: string;
+  submitted_at: string;
+  url: string;
+}
+
+/** Mirrors `PullRequestIssueComment` in src-tauri/src/github/mod.rs. */
+export interface PullRequestIssueComment {
+  id: string;
+  author: string;
+  body: string;
+  created_at: string;
+  url: string;
+}
+
+/** Mirrors `PullRequestCheck` in src-tauri/src/github/mod.rs. */
+export interface PullRequestCheck {
+  name: string;
+  status: string;
+  conclusion: string;
+  details_url: string;
+  started_at: string;
+  completed_at: string;
+}
+
+/** Mirrors `PullRequestThreadComment` in src-tauri/src/github/mod.rs. */
+export interface PullRequestThreadComment {
+  id: string;
+  database_id: number | null;
+  author: string;
+  body: string;
+  created_at: string;
+  url: string;
+}
+
+/** Mirrors `PullRequestReviewThread` in src-tauri/src/github/mod.rs. */
+export interface PullRequestReviewThread {
+  id: string;
+  is_resolved: boolean;
+  is_outdated: boolean;
+  path: string;
+  line: number | null;
+  original_line: number | null;
+  diff_side: string;
+  comments: PullRequestThreadComment[];
+}
+
+/** Mirrors `PullRequestReviewCommentInput` in src-tauri/src/github/mod.rs. */
+export interface PullRequestReviewCommentInput {
+  path: string;
+  line: number;
+  side?: string;
+  body: string;
+}
+
 /** Mirrors `PullRequestDetail` in src-tauri/src/github/mod.rs (`gh pr view`). */
 export interface PullRequestDetail {
   number: number;
@@ -225,6 +284,10 @@ export interface PullRequestDetail {
   merge_state: string;
   review_decision: string;
   ci_status: string;
+  reviews?: PullRequestReview[];
+  comments?: PullRequestIssueComment[];
+  checks?: PullRequestCheck[];
+  review_threads?: PullRequestReviewThread[];
 }
 
 /** Mirrors `PullRequestDiff` in src-tauri/src/github/mod.rs (`gh pr diff`). */
@@ -242,7 +305,108 @@ export type PrMergeMethod = "merge" | "squash" | "rebase";
 export type PrAction =
   | { kind: "create"; title: string; body: string; base: string; draft: boolean }
   | { kind: "review"; number: number; verdict: PrReviewVerdict; body: string }
-  | { kind: "merge"; number: number; method: PrMergeMethod; delete_branch: boolean; head_oid: string };
+  | { kind: "merge"; number: number; method: PrMergeMethod; delete_branch: boolean; head_oid: string }
+  | { kind: "reply_thread"; number: number; thread_id: string; body: string }
+  | { kind: "resolve_thread"; number: number; thread_id: string; resolved: boolean }
+  | {
+      kind: "submit_review";
+      number: number;
+      event: string;
+      body: string;
+      comments: PullRequestReviewCommentInput[];
+      commit_id?: string | null;
+    };
+
+/** Mirrors `PrReviewDraft` in src-tauri/src/workbench/pr_review_cache.rs. */
+export interface PrReviewDraft {
+  id: string;
+  repo_path: string;
+  pr_number: number;
+  file_path: string;
+  start_line: number;
+  end_line: number;
+  side: string;
+  snippet: string;
+  body: string;
+  created_at: number;
+  updated_at: number;
+}
+
+/** Mirrors `CachedPrReviewSnapshot` in src-tauri/src/workbench/pr_review_cache.rs. */
+export interface CachedPrReviewSnapshot {
+  repo_path: string;
+  pr_number: number;
+  head_oid: string;
+  review_decision: string;
+  ci_status: string;
+  reviews: PullRequestReview[];
+  comments: PullRequestIssueComment[];
+  fetched_at: number;
+}
+
+/** Mirrors `PrReviewCacheBundle` in src-tauri/src/workbench/pr_review_cache.rs. */
+export interface PrReviewCacheBundle {
+  snapshot: CachedPrReviewSnapshot | null;
+  threads: PullRequestReviewThread[];
+  checks: PullRequestCheck[];
+  drafts: PrReviewDraft[];
+}
+
+/** Mirrors `PreReviewFinding` in src-tauri/src/workbench/pre_review.rs. */
+export interface PreReviewFinding {
+  id: string;
+  severity: "info" | "warning" | "error" | "critical";
+  category: string;
+  file: string;
+  line: number | null;
+  message: string;
+  suggestion: string | null;
+  source: string;
+}
+
+/** Mirrors `PreReviewCounts` in src-tauri/src/workbench/pre_review.rs. */
+export interface PreReviewCounts {
+  critical: number;
+  error: number;
+  warning: number;
+  info: number;
+}
+
+/** Mirrors `PreReviewReport` in src-tauri/src/workbench/pre_review.rs. */
+export interface PreReviewReport {
+  branch: string;
+  base_oid: string;
+  head_oid: string;
+  mode: string;
+  read_only: boolean;
+  recommendation: string;
+  findings: PreReviewFinding[];
+  counts: PreReviewCounts;
+  truncated: boolean;
+  provider_label: string;
+  redactions_applied: number;
+  byok_note?: string | null;
+}
+
+/** Mirrors `DevCouncilByokConfig` in src-tauri/src/workbench/devcouncil_config.rs. */
+export interface DevCouncilByokConfig {
+  provider: string;
+  model: string;
+  base_url: string | null;
+  region: string | null;
+  api_key_env: string | null;
+  timeout_ms: number;
+}
+
+/** Mirrors `DevCouncilReviewConfig` in src-tauri/src/workbench/devcouncil_config.rs. */
+export interface DevCouncilReviewConfig {
+  schema_version: number;
+  mode: string;
+  read_only: boolean;
+  block_approval_on_critical: boolean;
+  redact_secrets: boolean;
+  byok: DevCouncilByokConfig | null;
+}
 
 /**
  * The full context payload. Declared inside GitHubPanel until `check:types`

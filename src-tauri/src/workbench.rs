@@ -21,6 +21,7 @@ pub(crate) mod agy_plugin;
 pub(crate) mod ci_watch;
 pub(crate) mod claude_hook;
 pub mod conversation;
+pub mod devcouncil_config;
 #[doc(hidden)]
 #[cfg(feature = "gui")]
 pub mod external_changes;
@@ -38,6 +39,8 @@ pub(crate) mod notifications;
 #[path = "workbench/notifications_headless.rs"]
 pub(crate) mod notifications;
 mod organize;
+pub mod pr_review_cache;
+pub mod pre_review;
 pub(crate) mod process_birth;
 mod queue_driver;
 pub(crate) mod rate_governor;
