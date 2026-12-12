@@ -459,8 +459,11 @@ impl From<LedgerError> for IpcError {
 }
 
 #[cfg(test)]
+#[path = "ipc_error/adv_l6_tests.rs"]
 mod adv_l6_tests;
 #[cfg(test)]
+#[path = "ipc_error/adversarial2_tests.rs"]
 mod adversarial2_tests;
 #[cfg(test)]
+#[path = "ipc_error/tests.rs"]
 mod tests;

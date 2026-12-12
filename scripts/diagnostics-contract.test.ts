@@ -64,9 +64,18 @@ describe("every shipped binary is wired for diagnostics", () => {
   for (const { name, path } of binaries) {
     it(`${name} installs the logger and the panic hook`, () => {
       const entry = production(repo(`src-tauri/${path}`));
-      // main.rs delegates to lib.rs's `run()`; follow that one hop rather
-      // than demanding the calls sit in a file that only forwards.
-      const source = /waylode_lib::run\(\)/.test(entry) ? production(LIB_RS) : entry;
+      // main.rs delegates to lib.rs's `run()`, and the CLI shims delegate to
+      // `waylode_radar_core::cli_*::main_entry(...)`; follow that one hop
+      // rather than demanding the calls sit in a file that only forwards.
+      let source = entry;
+      if (/waylode_lib::run\(\)/.test(entry)) {
+        source = production(LIB_RS);
+      } else {
+        const coreMatch = /waylode_radar_core::(cli_[a-z_]+)::main_entry\(/.exec(entry);
+        if (coreMatch) {
+          source = production(repo(`crates/waylode-radar-core/src/${coreMatch[1]}.rs`));
+        }
+      }
       expect(source, `${name} never calls logging::init()`).toMatch(/logging::init\(\)/);
       expect(source, `${name} never installs a panic hook`).toMatch(
         /logging::install_panic_hook\(\)/,

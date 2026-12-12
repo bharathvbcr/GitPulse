@@ -74,6 +74,33 @@ export const PLATFORM_INSTALLERS = Object.freeze({
 });
 
 /**
+ * Standalone headless CLI archives (`waylode-mcp` + `waylode-hook`) built from
+ * `crates/waylode-radar-core` by the `cli-release` job in `release.yml`.
+ *
+ * Keyed by the same five runner labels as {@link PLATFORM_INSTALLERS}.
+ *
+ * @type {Readonly<Record<string, (version: string) => string>>}
+ */
+export const CLI_ARCHIVES = Object.freeze({
+  "ubuntu-22.04": (version) => `waylode-cli_${version}_linux_x86_64.tar.gz`,
+  "ubuntu-22.04-arm": (version) => `waylode-cli_${version}_linux_aarch64.tar.gz`,
+  "macos-latest": (version) => `waylode-cli_${version}_macos_universal.tar.gz`,
+  "windows-latest": (version) => `waylode-cli_${version}_windows_x64.zip`,
+  "windows-11-arm": (version) => `waylode-cli_${version}_windows_arm64.zip`,
+});
+
+/** Binaries packaged inside every standalone CLI archive. */
+export const CLI_BINARIES = Object.freeze(["waylode-mcp", "waylode-hook"]);
+
+/**
+ * @param {string} version
+ * @returns {string[]}
+ */
+export function expectedCliArchiveNames(version) {
+  return Object.values(CLI_ARCHIVES).map((name) => name(version)).sort();
+}
+
+/**
  * Extra `tauri build` arguments for one release runner at `version`: on a
  * Linux leg building a beta, `--bundles deb,appimage`, so the bundler skips
  * the rpm it cannot build (see {@link rpmFor}); otherwise none, and
@@ -95,7 +122,10 @@ export function bundleArgs(platform, version) {
  * @returns {string[]}
  */
 export function expectedInstallerNames(version) {
-  return Object.values(PLATFORM_INSTALLERS).flatMap((names) => names(version)).sort();
+  return [
+    ...Object.values(PLATFORM_INSTALLERS).flatMap((names) => names(version)),
+    ...expectedCliArchiveNames(version),
+  ].sort();
 }
 
 /**
@@ -880,7 +910,7 @@ export function credentialFreeEnv(env) {
  *
  * @param {string} archive
  * @param {string} outDir
- * @param {{ format: "msi" | "nsis", maxBytes?: number, budget?: Budget }} options
+ * @param {{ format: "msi" | "nsis" | "zip", maxBytes?: number, budget?: Budget }} options
  */
 export function extractWithSevenZip(archive, outDir, { format, maxBytes = MAX_UNPACKED_BYTES, budget }) {
   /** @param {string[]} args @param {import("node:child_process").SpawnSyncOptionsWithStringEncoding} spawnOptions */
@@ -905,7 +935,7 @@ export function extractWithSevenZip(archive, outDir, { format, maxBytes = MAX_UN
 }
 
 /** What `7z l -slt` prints as `Type =` for each installer kind: an MSI is a Compound file holding a Cab. */
-const SEVEN_ZIP_TYPES = Object.freeze({ msi: ["Compound", "Msi", "Cab"], nsis: ["Nsis"] });
+const SEVEN_ZIP_TYPES = Object.freeze({ msi: ["Compound", "Msi", "Cab"], nsis: ["Nsis"], zip: ["zip"] });
 
 /**
  * Judges a `7z l -slt` listing. Before the last `----------` line it is the
@@ -917,7 +947,7 @@ const SEVEN_ZIP_TYPES = Object.freeze({ msi: ["Compound", "Msi", "Cab"], nsis: [
  *
  * @param {string} listing
  * @param {number} maxBytes
- * @param {"msi" | "nsis"} format
+ * @param {"msi" | "nsis" | "zip"} format
  */
 export function checkSevenZipListing(listing, maxBytes, format) {
   const marker = listing.lastIndexOf("\n----------\n");
@@ -1073,7 +1103,7 @@ function msiFileId(binary) {
 
 /**
  * @param {string} archive
- * @param {"msi" | "nsis"} format
+ * @param {"msi" | "nsis" | "zip"} format
  * @param {"x64" | "arm64"} arch
  * @param {string[]} binaries
  * @param {string} workDir
@@ -1117,16 +1147,17 @@ function inspectWindowsInstaller(archive, format, arch, binaries, workDir, extra
 }
 
 /**
- * @typedef {(archive: string, outDir: string, options: { format: "msi" | "nsis", maxBytes: number, budget?: Budget }) => void} Extractor
+ * @typedef {(archive: string, outDir: string, options: { format: "msi" | "nsis" | "zip", maxBytes: number, budget?: Budget }) => void} Extractor
  */
 
 /**
- * @typedef {{ asset: string, format: "app-tar" | "deb" | "msi" | "nsis", arch: "universal" | "x64" | "arm64" }} BundleSpec
+ * @typedef {{ asset: string, format: "app-tar" | "deb" | "msi" | "nsis" | "cli-tar" | "cli-zip", arch: "universal" | "x64" | "arm64" }} BundleSpec
  */
 
 /**
- * The installers whose contents are opened, derived from the release matrix
- * rather than listed again. The dmg, rpm and AppImage are not opened.
+ * The installers and standalone CLI archives whose contents are opened, derived
+ * from the release matrix rather than listed again. The dmg, rpm and AppImage
+ * are not opened.
  *
  * @param {string} version
  * @returns {BundleSpec[]}
@@ -1142,6 +1173,12 @@ export function bundleSpecs(version) {
       else if (asset.endsWith(".msi")) specs.push({ asset, format: "msi", arch });
       else if (asset.endsWith("-setup.exe")) specs.push({ asset, format: "nsis", arch });
     }
+  }
+  for (const [platform, nameFor] of Object.entries(CLI_ARCHIVES)) {
+    const arch = platform.endsWith("-arm") ? "arm64" : platform.startsWith("macos-") ? "universal" : "x64";
+    const asset = nameFor(version);
+    if (asset.endsWith(".tar.gz")) specs.push({ asset, format: "cli-tar", arch });
+    else if (asset.endsWith(".zip")) specs.push({ asset, format: "cli-zip", arch });
   }
   return specs;
 }
@@ -1224,6 +1261,19 @@ export function inspectBundleContents({ version, binaries, files, workDir, extra
               found.push(...judgeTarBinary(entries, wanted[index], binary, judgeUniversalMachO));
             }
           }
+        } else if (spec.format === "cli-tar") {
+          const archive = readFileSync(file);
+          const entries = readTar(gunzipSync(archive, { maxOutputLength: maxUnpackedBytes }));
+          const judge = spec.arch === "universal" ? judgeUniversalMachO : judgeElf(/** @type {"x64" | "arm64"} */ (spec.arch));
+          found = [
+            ...unsafeTarPaths(entries),
+            ...judgeTarSourceMaps(entries),
+          ];
+          for (const binary of CLI_BINARIES) {
+            found.push(...judgeTarBinary(entries, binary, binary, judge));
+          }
+        } else if (spec.format === "cli-zip") {
+          found = inspectWindowsInstaller(file, "zip", /** @type {"x64" | "arm64"} */ (spec.arch), [...CLI_BINARIES], root, extract, maxUnpackedBytes, budget);
         } else {
           found = inspectWindowsInstaller(file, spec.format, /** @type {"x64" | "arm64"} */ (spec.arch), binaries, root, extract, maxUnpackedBytes, budget);
         }

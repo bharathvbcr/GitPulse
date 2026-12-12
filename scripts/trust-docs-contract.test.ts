@@ -201,28 +201,24 @@ describe("the kickoff outcome list", () => {
 describe("cloud and SSH text", () => {
   const cloud = read("docs/CLOUD_SESSIONS.md");
 
-  it("keeps 'no Linux build is published' and never offers a Linux download", () => {
-    expect(cloud).toMatch(/no Linux build is published/);
-    for (const file of [...PUBLIC_DOCS, "AGENTS.md", "scripts/cloud/setup.sh"]) {
-      expect(read(file), file).not.toMatch(/Linux (build )?(is )?(supported|download)/i);
-    }
+  it("documents the standalone CLI archives and SHA-256 verification", () => {
+    expect(cloud).toMatch(/waylode-cli_<version>_linux_x86_64\.tar\.gz/);
+    expect(cloud).toMatch(/waylode-cli_<version>_linux_aarch64\.tar\.gz/);
+    expect(cloud).toMatch(/Waylode_<version>_SHA256SUMS\.txt/);
   });
 
-  it("documents the headless host path, marked manual and unpublished", () => {
-    expect(cloud).toMatch(/Headless host \(build from source, unpublished\)/);
-    expect(cloud).toMatch(/--no-default-features --bin waylode-hook --bin waylode-mcp --bin wayloded --bin waylode-ptyd/);
+  it("documents the headless host path with standalone CLI archives and source build", () => {
+    expect(cloud).toMatch(/Headless host \(standalone CLI archives & source build\)/);
+    expect(cloud).toMatch(/crates\/waylode-radar-core\/Cargo\.toml --bin waylode-mcp --bin waylode-hook/);
     expect(cloud).toMatch(/waylode-mcp trust/);
     expect(cloud).toMatch(/GITPULSE_SESSION_BOOTSTRAP=1/);
   });
 
-  it("the documented build line names every Cargo.toml bin that does not require the gui feature", () => {
-    // The document lists the four binaries that do not require the `gui` feature.
-    const manifest = read("src-tauri/Cargo.toml");
-    const gated = [...manifest.matchAll(/\[\[bin\]\]\s*name = "([^"]+)"(?:(?!\[\[bin\]\])[\s\S])*?required-features = \["gui"\]/g)].map(
-      (match) => match[1],
-    );
+  it("the documented source build names every binary declared in crates/waylode-radar-core/Cargo.toml", () => {
+    const manifest = read("crates/waylode-radar-core/Cargo.toml");
     const bins = [...manifest.matchAll(/\[\[bin\]\]\s*name = "([^"]+)"/g)].map((match) => match[1]);
-    for (const bin of bins.filter((name) => !gated.includes(name))) expect(cloud, bin).toContain(`--bin ${bin}`);
+    expect(bins.length).toBeGreaterThanOrEqual(2);
+    for (const bin of bins) expect(cloud, bin).toContain(`--bin ${bin}`);
   });
 });
 

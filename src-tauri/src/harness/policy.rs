@@ -977,11 +977,9 @@ mod contract_tests {
     }
 
     fn load() -> CasesFile {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../contracts/verdict.cases.json"
-        );
-        let raw = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("reading {path}: {e}"));
+        let path = crate::test_support::repo_root().join("contracts/verdict.cases.json");
+        let raw = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
         serde_json::from_str(&raw).expect("parsing verdict.cases.json")
     }
 

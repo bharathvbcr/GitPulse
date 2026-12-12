@@ -5628,23 +5628,7 @@ fn ask_app_to_orchestrate(
                         .to_string(),
                 );
             }
-            static HEADLESS_SESSIONS: std::sync::OnceLock<
-                Result<crate::terminal::TerminalSessions, String>,
-            > = std::sync::OnceLock::new();
-            let sessions = HEADLESS_SESSIONS.get_or_init(|| {
-                let s = crate::terminal::TerminalSessions::from_settings();
-                s.connect_host()?;
-                Ok(s)
-            });
-            let state = sessions.as_ref().map_err(Clone::clone)?;
-            let ui = crate::terminal::orchestrate::HeadlessOrchestrateUiSink;
-            let allow_shell_reads = crate::tool_config::agent_defaults().allows_agent_shell_reads();
-            crate::terminal::orchestrate::execute_with_shell_reads(
-                state,
-                &ui,
-                call,
-                allow_shell_reads,
-            )
+            crate::terminal::orchestrate::run_headless_orchestrate(call)
         }
         #[cfg(test)]
         {
@@ -13021,8 +13005,7 @@ mod tests {
     fn the_tasks_skill_states_the_limits_and_tools_the_code_enforces() {
         use crate::tasks::file_tasks as ft;
         let skill = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../plugins/waylode/skills/tasks/SKILL.md"),
+            crate::test_support::repo_root().join("plugins/waylode/skills/tasks/SKILL.md"),
         )
         .unwrap();
         let grouped = |n: usize| {

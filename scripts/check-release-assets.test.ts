@@ -9,6 +9,8 @@ import { gzipSync } from "node:zlib";
 import { afterAll, describe, expect, it } from "vitest";
 import {
   BudgetExhausted,
+  CLI_ARCHIVES,
+  CLI_BINARIES,
   PLATFORM_INSTALLERS,
   bundleArgs,
   bundleSpecs,
@@ -18,6 +20,7 @@ import {
   declaredBinaryNames,
   extractWithSevenZip,
   expectedAssetNames,
+  expectedCliArchiveNames,
   expectedInstallerNames,
   inspectAppBundle,
   inspectBundleContents,
@@ -137,11 +140,14 @@ describe("release asset completeness contract", () => {
     expect(result.invalid).toBe(false);
     expect(result.violations.filter((violation) => !violation.startsWith("missing: "))).toEqual([]);
     const supplements = Object.values(supplementNames("0.0.3"));
-    const arm = expectedInstallerNames("0.0.3").filter((name) => /aarch64|arm64/.test(name));
+    const cli = expectedCliArchiveNames("0.0.3");
+    const desktopInstallers = expectedInstallerNames("0.0.3").filter((name) => !cli.includes(name));
+    const arm = desktopInstallers.filter((name) => /aarch64|arm64/.test(name));
     expect(arm).toHaveLength(5);
+    expect(cli).toHaveLength(5);
     expect(result.violations.map((violation) => violation.slice("missing: ".length)).sort())
-      .toEqual([...arm, ...supplements].sort());
-    expect(result.actual).toEqual(expectedInstallerNames("0.0.3").filter((name) => !arm.includes(name)));
+      .toEqual([...arm, ...cli, ...supplements].sort());
+    expect(result.actual).toEqual(desktopInstallers.filter((name) => !arm.includes(name)));
   });
 
   it("rejects the pre-v1 archive name, so the rename cannot silently come back", () => {
@@ -234,10 +240,10 @@ describe("a beta ships no rpm", () => {
   const beta = "0.2.0-beta.1";
   const rpms = (names: string[]) => names.filter((name) => name.endsWith(".rpm"));
 
-  it("expects ten installers and no rpm for a beta, twelve with both rpms for a stable release", () => {
-    expect(expectedInstallerNames(beta)).toHaveLength(10);
+  it("expects fifteen installers/CLI archives and no rpm for a beta, seventeen with both rpms for a stable release", () => {
+    expect(expectedInstallerNames(beta)).toHaveLength(15);
     expect(rpms(expectedInstallerNames(beta))).toEqual([]);
-    expect(expectedInstallerNames("0.2.0")).toHaveLength(12);
+    expect(expectedInstallerNames("0.2.0")).toHaveLength(17);
     expect(rpms(expectedInstallerNames("0.2.0"))).toEqual(["Waylode-0.2.0-1.aarch64.rpm", "Waylode-0.2.0-1.x86_64.rpm"]);
     // Only the rpms differ: every other installer is the same set by name.
     const stableWithoutRpm = expectedInstallerNames("0.2.0").filter((name) => !name.endsWith(".rpm"));
@@ -256,7 +262,7 @@ describe("a beta ships no rpm", () => {
     // Built from the stable set minus its rpms, not from the manifest under
     // test, so a manifest that still wanted rpms for a beta fails here.
     const betaDraft = expectedAssetNames("0.2.0").filter((name) => !name.endsWith(".rpm")).map((name) => name.replace("0.2.0", beta));
-    expect(betaDraft).toHaveLength(13);
+    expect(betaDraft).toHaveLength(18);
     expect(inspectReleaseAssets({ tag: `v${beta}`, json: payload(beta, betaDraft) })).toMatchObject({ ok: true, violations: [] });
     const stable = expectedAssetNames("0.2.0").filter((name) => !name.endsWith(".rpm"));
     const result = inspectReleaseAssets({ tag: "v0.2.0", json: payload("0.2.0", stable) });
@@ -278,11 +284,11 @@ describe("a beta ships no rpm", () => {
     expect(() => bundleArgs("solaris", beta)).toThrow(/unknown release platform/);
   });
 
-  it("opens the same seven installers for a beta and says no rpm was expected", () => {
+  it("opens the same twelve bundles for a beta and says no rpm was expected", () => {
     expect(bundleSpecs(beta).map((spec) => spec.asset.replace(beta, "1.2.3")).sort())
       .toEqual(bundleSpecs("1.2.3").map((spec) => spec.asset).sort());
     const result = inspectBundleContents({ version: beta, binaries: BINS, files: {} });
-    expect(result.coverage).toBe("opened 0 of 10 installers; AppImage and dmg are not opened");
+    expect(result.coverage).toBe("opened 0 of 15 installers; AppImage and dmg are not opened");
   });
 
   it("prints a runner's bundle args at tauri.conf.json's version from the CLI", async () => {
@@ -328,9 +334,9 @@ describe("local bundle names", () => {
 
   it("accepts a beta Linux ARM build with .deb and .AppImage only, and rejects .rpm", () => {
     const beta = "0.2.0-beta.1";
-    expect(expectedInstallerNames(beta)).toHaveLength(10);
+    expect(expectedInstallerNames(beta)).toHaveLength(15);
     expect(expectedInstallerNames(beta).some((name) => name.endsWith(".rpm"))).toBe(false);
-    expect(expectedInstallerNames("0.2.0")).toHaveLength(12);
+    expect(expectedInstallerNames("0.2.0")).toHaveLength(17);
     const betaLinuxArm = [
       `/w/bundle/deb/Waylode_${beta}_arm64.deb`,
       `/w/bundle/appimage/Waylode_${beta}_aarch64.AppImage`,
@@ -531,6 +537,16 @@ async function bundles(overrides: Record<string, Buffer | Extracted> = {}, bins 
           debControl(VERSION, debArch),
         );
       writeFileSync(target, body);
+    } else if (spec.format === "cli-tar") {
+      const payloadFor = () => (spec.arch === "universal" ? universal() : elf(spec.arch === "arm64" ? 0xb7 : 0x3e));
+      const body = override instanceof Buffer ? override
+        : gzipSync(tarball(...CLI_BINARIES.map((bin) => tarEntry(bin, payloadFor()))));
+      writeFileSync(target, body);
+    } else if (spec.format === "cli-zip") {
+      writeFileSync(target, "cli-zip");
+      const machine = spec.arch === "arm64" ? 0xaa64 : 0x8664;
+      const layout = override === undefined || Buffer.isBuffer(override) ? undefined : override;
+      windows.set(target, layout ?? Object.fromEntries(CLI_BINARIES.map((bin) => [`${bin}.exe`, pe(machine)])));
     } else {
       writeFileSync(target, "installer");
       const machine = spec.arch === "arm64" ? 0xaa64 : 0x8664;
@@ -561,6 +577,11 @@ const MSI = `Waylode_${VERSION}_x64_en-US.msi`;
 const MSI_ARM = `Waylode_${VERSION}_arm64_en-US.msi`;
 const NSIS = `Waylode_${VERSION}_x64-setup.exe`;
 const NSIS_ARM = `Waylode_${VERSION}_arm64-setup.exe`;
+const CLI_LINUX = CLI_ARCHIVES["ubuntu-22.04"](VERSION);
+const CLI_LINUX_ARM = CLI_ARCHIVES["ubuntu-22.04-arm"](VERSION);
+const CLI_MAC = CLI_ARCHIVES["macos-latest"](VERSION);
+const CLI_WIN = CLI_ARCHIVES["windows-latest"](VERSION);
+const CLI_WIN_ARM = CLI_ARCHIVES["windows-11-arm"](VERSION);
 const macTar = (...entries: Buffer[]) => gzipSync(tarball(...entries));
 const macBin = (bin: string, data = universal(), opts = {}) => tarEntry(`Waylode.app/Contents/MacOS/${bin}`, data, opts);
 const macPlist = (version = VERSION, identifier = "dev.vbcr.waylode", bundleVersion = version) =>
@@ -725,7 +746,7 @@ describe("one time budget for the bundle check", () => {
     expect(result.ok).toBe(false);
     expect(result.invalid).toBe(true);
     expect(result.opened).toHaveLength(5);
-    expect(result.violations).toEqual(["bundle check budget exhausted after 5 of 7 bundles"]);
+    expect(result.violations).toEqual(["bundle check budget exhausted after 5 of 12 bundles"]);
   });
 
   it("calls a 7z killed by a budget-clamped timeout the budget running out, not an unreadable installer", async () => {
@@ -734,24 +755,45 @@ describe("one time budget for the bundle check", () => {
       version: VERSION, binaries: BINS, files: made.files,
       extract: () => { throw new BudgetExhausted(); },
     });
-    expect(result.violations).toEqual(["bundle check budget exhausted after 3 of 7 bundles"]);
+    expect(result.violations).toEqual(["bundle check budget exhausted after 3 of 12 bundles"]);
   });
 });
 
 describe("bundle contents", () => {
-  it("opens exactly the seven bundled installers, derived from the release matrix", () => {
+  it("opens exactly the twelve bundled installers and CLI archives, derived from the release matrix", () => {
     const specs = bundleSpecs(VERSION);
-    expect(specs.map((spec) => spec.asset).sort()).toEqual([MAC, DEB, DEB_ARM, MSI, MSI_ARM, NSIS, NSIS_ARM].sort());
+    expect(specs.map((spec) => spec.asset).sort()).toEqual([
+      MAC, DEB, DEB_ARM, MSI, MSI_ARM, NSIS, NSIS_ARM,
+      CLI_LINUX, CLI_LINUX_ARM, CLI_MAC, CLI_WIN, CLI_WIN_ARM,
+    ].sort());
     for (const spec of specs) expect(expectedInstallerNames(VERSION)).toContain(spec.asset);
-    expect(specs.filter((spec) => spec.arch === "arm64")).toHaveLength(3);
+    expect(specs.filter((spec) => spec.arch === "arm64")).toHaveLength(5);
   });
 
-  it("passes when every installer holds every binary, and states what was not opened", async () => {
+  it("passes when every installer and CLI archive holds every binary, and states what was not opened", async () => {
     const result = check(await bundles());
     expect(result.violations).toEqual([]);
     expect(result.ok).toBe(true);
-    expect(result.opened).toHaveLength(7);
-    expect(result.coverage).toBe("opened 7 of 12 installers; AppImage, dmg and rpm are not opened");
+    expect(result.opened).toHaveLength(12);
+    expect(result.coverage).toBe("opened 12 of 17 installers; AppImage, dmg and rpm are not opened");
+  });
+
+  it("verifies standalone CLI archive binary presence and architecture across Linux, macOS, and Windows", async () => {
+    const result = check(await bundles({
+      [CLI_LINUX]: gzipSync(tarball(tarEntry("waylode-mcp", elf(0x3e)))),
+      [CLI_LINUX_ARM]: gzipSync(tarball(tarEntry("waylode-mcp", elf(0x3e)), tarEntry("waylode-hook", elf(0xb7)))),
+      [CLI_MAC]: gzipSync(tarball(tarEntry("waylode-mcp", fat([ARM64])), tarEntry("waylode-hook", universal()))),
+      [CLI_WIN]: { "waylode-mcp.exe": pe(0xaa64), "waylode-hook.exe": pe(0x8664) },
+      [CLI_WIN_ARM]: { "waylode-mcp.exe": pe(0xaa64) },
+    }));
+    expect(result.ok).toBe(false);
+    expect(result.violations).toEqual([
+      `${CLI_LINUX}: missing: waylode-hook`,
+      `${CLI_LINUX_ARM}: wrong-arch: waylode-mcp`,
+      `${CLI_MAC}: wrong-arch: waylode-mcp`,
+      `${CLI_WIN}: wrong-arch: waylode-mcp`,
+      `${CLI_WIN_ARM}: missing: waylode-hook`,
+    ]);
   });
 
   it("names the binary and the installer when one is missing from each format", async () => {
@@ -784,7 +826,7 @@ describe("bundle contents", () => {
     const result = inspectBundleContents({ version: VERSION, binaries: BINS, files: rest, extract: made.extract });
     expect(result.ok).toBe(false);
     expect(result.violations).toEqual([`missing: ${DEB} was not provided for inspection`]);
-    expect(result.opened).toHaveLength(6);
+    expect(result.opened).toHaveLength(11);
   });
 
   describe("architecture", () => {
@@ -978,7 +1020,7 @@ describe("bundle contents", () => {
       const result = inspectBundleContents({ version: VERSION, binaries: BINS, files: made.files, extract: () => { throw missing; } });
       expect(result.ok).toBe(false);
       expect(result.invalid).toBe(true);
-      expect(result.violations).toHaveLength(4);
+      expect(result.violations).toHaveLength(6);
       expect(result.violations[0]).toContain("cannot be opened: spawn 7z ENOENT");
     });
   });
@@ -1048,11 +1090,11 @@ describe("bundle contents", () => {
     const noSevenZip = await execFileAsync(process.execPath, [scriptPath, ...args], { env }).catch((error) => error);
     expect(noSevenZip.code).toBe(2);
     expect(String(noSevenZip.stderr)).toContain("7z could not run");
-    for (const asset of [MSI, MSI_ARM, NSIS, NSIS_ARM]) await rm(path.join(made.dir, asset));
+    for (const asset of [MSI, MSI_ARM, NSIS, NSIS_ARM, CLI_WIN, CLI_WIN_ARM]) await rm(path.join(made.dir, asset));
     const absent = await execFileAsync(process.execPath, [scriptPath, ...args], { env }).catch((error) => error);
     expect(absent.code).toBe(1);
     expect(String(absent.stderr)).toContain(`missing: ${MSI} was not provided`);
-    expect(String(absent.stdout)).toContain("opened 3 of 12 installers");
+    expect(String(absent.stdout)).toContain("opened 6 of 17 installers");
   });
 });
 
@@ -1065,8 +1107,10 @@ describe("bundle contents: adversarial bundles", () => {
   /** What real v1.3.1 Windows installers extract to: every binary at the root of the tree (checked with 7z 23.01 on both). */
   const windowsExtract = (place: (bin: string, id: string) => string, extraFile?: (outDir: string) => void) => (archive: string, outDir: string) => {
     const msi = archive.endsWith(".msi");
+    const zip = archive.endsWith(".zip");
     const machine = archive.includes("arm64") ? 0xaa64 : 0x8664;
-    for (const bin of BINS) {
+    const list = zip ? CLI_BINARIES : BINS;
+    for (const bin of list) {
       const id = msi ? (bin === "waylode" ? "Path" : `Bin_${bin.replaceAll("-", "_")}`) : `${bin}.exe`;
       const dest = path.join(outDir, place(bin, id));
       mkdirSync(path.dirname(dest), { recursive: true });

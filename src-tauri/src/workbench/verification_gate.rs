@@ -35,6 +35,7 @@
 //! claim was made. Pass the lane's own worktree, not the repository's main
 //! checkout, or the commit judged is the main checkout's tip.
 
+#[path = "verification_gate/memo.rs"]
 pub(crate) mod memo;
 pub(crate) use memo::Memo;
 

@@ -39,6 +39,7 @@ pub mod diff;
 pub mod docs;
 pub mod engine;
 pub mod env_compat;
+pub use waylode_radar_core::events;
 pub mod firebase;
 mod fs_entry;
 pub mod github;
@@ -430,7 +431,15 @@ pub fn run() {
             }
             // Installed before anything can mutate, so the first guarded action
             // of the session is announced like every one after it.
-            crate::ledger::set_app_handle(app.handle().clone());
+            {
+                use tauri::Emitter as _;
+                let ledger_app = app.handle().clone();
+                crate::events::set_ledger_emitter(std::sync::Arc::new(move |event, payload| {
+                    if let Err(e) = ledger_app.emit(event, payload) {
+                        log::warn!("{event} emit failed: {e}");
+                    }
+                }));
+            }
             workbench::notifications::install(app.handle());
             // Tasks other processes file (an agent over MCP) reach the board
             // without waiting for the window to lose and regain focus.
@@ -458,7 +467,12 @@ pub fn run() {
                 let terminals = app.state::<terminal::TerminalSessions>().inner().clone();
                 terminals.apply_stored_limit();
                 let state = app.state::<workbench::WorkbenchState>().inner().clone();
-                state.attach_terminals(terminals.clone());
+                {
+                    let tracked_terminals = terminals.clone();
+                    state.attach_run_tracker(std::sync::Arc::new(move |run_id| {
+                        terminal::tracks_run(&tracked_terminals, run_id)
+                    }));
+                }
                 // Sessions a terminal host kept from an earlier app report
                 // here, and a task run among them is observed again.
                 terminals.bind_app(app.handle());
@@ -584,8 +598,24 @@ pub fn run() {
                     }
                 }
             }
-            crate::tool_install::set_app_handle(app.handle().clone());
-            crate::devmap::set_build_progress_handle(app.handle().clone());
+            {
+                use tauri::Emitter as _;
+                let install_app = app.handle().clone();
+                crate::events::set_tool_install_emitter(std::sync::Arc::new(
+                    move |event, payload| {
+                        let _ = install_app.emit(event, payload);
+                    },
+                ));
+                let devmap_app = app.handle().clone();
+                crate::events::set_devmap_progress_emitter(std::sync::Arc::new(
+                    move |event, payload| {
+                        let _ = devmap_app.emit(event, payload);
+                    },
+                ));
+            }
+            waylode_radar_core::terminal::register_retire_idle_socket_hook(
+                terminal::host::client::try_retire_idle_socket,
+            );
             if let Err(error) = storage::hygiene::global::start_scheduler() {
                 log::error!("Cleaner scheduler failed to start: {error}", error = error.message());
             }

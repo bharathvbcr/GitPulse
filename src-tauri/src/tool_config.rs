@@ -6115,6 +6115,7 @@ mod tests {
     /// "Keep managed agent runs running when GitPulse quits": stored under
     /// `agent_launch.keep_terminals_running`, on when absent or unreadable, and
     /// independent of the terminal backend (which is unconditionally `host` on Unix).
+    #[cfg(feature = "gui")]
     #[test]
     fn keeping_terminals_running_is_stored_and_host_backend_stays_unconditional() {
         with_temp_config(|path| {
@@ -6228,26 +6229,29 @@ mod tests {
             // The one path from the setting to the live registry, taken at
             // startup and after every save: a clone the app handed to a lane
             // sees it too.
-            let terminals = crate::terminal::TerminalSessions::default();
-            let lane = terminals.clone();
-            set_agent_defaults(AgentDefaults {
-                max_terminal_sessions: Some(48),
-                ..AgentDefaults::default()
-            })
-            .unwrap();
-            assert_eq!(terminals.apply_stored_limit(), 48);
-            assert_eq!(lane.session_limit(), 48);
-            set_agent_defaults(AgentDefaults::default()).unwrap();
-            assert_eq!(
-                terminals.apply_stored_limit(),
-                DEFAULT_TERMINAL_SESSIONS as usize
-            );
-            write_raw(path, "{ not json");
-            assert_eq!(
-                terminals.apply_stored_limit(),
-                DEFAULT_TERMINAL_SESSIONS as usize,
-                "an unreadable file must mean the default, not the last limit"
-            );
+            #[cfg(feature = "gui")]
+            {
+                let terminals = crate::terminal::TerminalSessions::default();
+                let lane = terminals.clone();
+                set_agent_defaults(AgentDefaults {
+                    max_terminal_sessions: Some(48),
+                    ..AgentDefaults::default()
+                })
+                .unwrap();
+                assert_eq!(terminals.apply_stored_limit(), 48);
+                assert_eq!(lane.session_limit(), 48);
+                set_agent_defaults(AgentDefaults::default()).unwrap();
+                assert_eq!(
+                    terminals.apply_stored_limit(),
+                    DEFAULT_TERMINAL_SESSIONS as usize
+                );
+                write_raw(path, "{ not json");
+                assert_eq!(
+                    terminals.apply_stored_limit(),
+                    DEFAULT_TERMINAL_SESSIONS as usize,
+                    "an unreadable file must mean the default, not the last limit"
+                );
+            }
             for raw in [
                 r#""max_terminal_sessions":0"#,
                 r#""max_terminal_sessions":129"#,

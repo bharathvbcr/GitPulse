@@ -3324,6 +3324,7 @@ fn resolve_plugin_root() -> (bool, String, String) {
         }
     }
     candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../plugins/waylode"));
+    candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/waylode"));
     for candidate in candidates {
         if is_native_plugin_root(&candidate) {
             let canon = candidate
@@ -5810,8 +5811,8 @@ mod tests {
     }
 
     fn shipped_plugin_root() -> String {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../plugins/waylode")
+        crate::test_support::repo_root()
+            .join("plugins/waylode")
             .canonicalize()
             .expect("the plugin package is in the tree")
             .to_string_lossy()
@@ -5820,7 +5821,7 @@ mod tests {
 
     fn plugin_hooks_template() -> String {
         fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../plugins/waylode/hooks/hooks.json"),
+            crate::test_support::repo_root().join("plugins/waylode/hooks/hooks.json"),
         )
         .expect("the plugin ships a hooks manifest")
     }

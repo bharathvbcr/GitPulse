@@ -308,6 +308,7 @@ fn an_offset_call_time_resolves_at_its_utc_instant() {
 /// A bind row naming this worktree's path but written under another repository
 /// identity is not this repository's binding. The history read refuses a ledger
 /// holding one, so a pass stamps `unresolved` and no task rather than using it.
+#[cfg(feature = "gui")]
 #[test]
 fn a_bind_row_under_another_repository_identity_is_never_used() {
     let (_dir, repo) = repo();

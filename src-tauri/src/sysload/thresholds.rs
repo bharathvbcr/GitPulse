@@ -1020,4 +1020,5 @@ fn gib(bytes: u64) -> String {
 }
 
 #[cfg(test)]
+#[path = "thresholds/tests.rs"]
 mod tests;

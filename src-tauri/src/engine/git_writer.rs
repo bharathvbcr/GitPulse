@@ -12692,16 +12692,19 @@ mod bound_to_checked_state {
         assert_eq!(child.commit_count_ahead_of_parent, 1);
 
         // Also verify cmd_get_stack_hierarchy uses persisted metadata end-to-end.
-        let payload = tauri::async_runtime::block_on(crate::commands::cmd_get_stack_hierarchy(
-            path_str.to_string(),
-        ))
-        .expect("cmd_get_stack_hierarchy");
-        let ipc_child = payload
-            .nodes
-            .iter()
-            .find(|n| n.branch_name == "feat-child")
-            .expect("ipc child");
-        assert_eq!(ipc_child.parent_branch_name.as_deref(), Some("feat-parent"));
+        #[cfg(feature = "gui")]
+        {
+            let payload = tauri::async_runtime::block_on(crate::commands::cmd_get_stack_hierarchy(
+                path_str.to_string(),
+            ))
+            .expect("cmd_get_stack_hierarchy");
+            let ipc_child = payload
+                .nodes
+                .iter()
+                .find(|n| n.branch_name == "feat-child")
+                .expect("ipc child");
+            assert_eq!(ipc_child.parent_branch_name.as_deref(), Some("feat-parent"));
+        }
     }
 
     #[test]

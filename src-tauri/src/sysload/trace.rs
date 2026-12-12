@@ -1064,6 +1064,8 @@ pub fn due(is_writer: bool, enabled: bool, tick: u64) -> bool {
 }
 
 #[cfg(test)]
+#[path = "trace/blocked_sink_tests.rs"]
 pub(super) mod blocked_sink_tests;
 #[cfg(test)]
+#[path = "trace/tests.rs"]
 mod tests;

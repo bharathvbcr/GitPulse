@@ -311,7 +311,10 @@
         },
         {
           "file": "src-tauri/src/ledger/reliability_tests.rs",
-          "name": "a_failing_prune_is_surfaced_on_the_catch_up_report"
+          "name": "a_failing_prune_is_surfaced_on_the_catch_up_report",
+          "cfg": [
+            "feature=\"gui\""
+          ]
         }
       ],
       "recovery": "an unfinished pass is not remembered as clean, so the next pass prunes the whole backlog; a failing pass reports its error instead of reading as nothing to prune",

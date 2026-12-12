@@ -390,6 +390,7 @@ fn insert_events(repo: &str, count: i64, ts: &str, tag: &str) {
 
 /// Catch-up with the transcript root pointed at an empty directory, so the
 /// pass touches nothing of the machine's real history.
+#[cfg(feature = "gui")]
 fn hermetic_catch_up(repo: &str) -> crate::ingest::CatchUp {
     let root = tempfile::tempdir().unwrap();
     let serial = crate::test_support::env::env_serial();
@@ -400,6 +401,7 @@ fn hermetic_catch_up(repo: &str) -> crate::ingest::CatchUp {
 
 /// `prune_events` had no caller, so the events table only ever grew. Catch-up
 /// is the pass every host runs; it applies the retention policy.
+#[cfg(feature = "gui")]
 #[test]
 fn catch_up_prunes_events_past_the_retention_policy() {
     let (_dir, repo) = repo_dir();
@@ -416,6 +418,7 @@ fn catch_up_prunes_events_past_the_retention_policy() {
 
 /// The window is the contract: a row younger than the retention age survives
 /// even when it is not among the newest rows.
+#[cfg(feature = "gui")]
 #[test]
 fn catch_up_never_prunes_inside_the_retention_window() {
     let (_dir, repo) = repo_dir();
@@ -428,6 +431,7 @@ fn catch_up_never_prunes_inside_the_retention_window() {
 
 /// A prune that fails is reported on the pass, not folded into "nothing to
 /// prune".
+#[cfg(feature = "gui")]
 #[test]
 fn a_failing_prune_is_surfaced_on_the_catch_up_report() {
     let (_dir, repo) = repo_dir();
@@ -479,6 +483,7 @@ fn age_all_events(repo: &str) {
 /// `keep_newest` inside the write transaction. On a year of real events that
 /// is close to a second of write lock per catch-up when nothing has expired,
 /// so a pass that reached "nothing left" is not repeated for a day.
+#[cfg(feature = "gui")]
 #[test]
 fn a_clean_prune_pass_is_not_repeated_within_the_interval() {
     let (_dir, repo) = repo_dir();

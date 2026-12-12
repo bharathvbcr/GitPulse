@@ -382,16 +382,8 @@ fn store_network_ladder(tool: ExternalTool, assessment: LadderAssessment) {
     });
 }
 
-#[cfg(feature = "gui")]
-static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
 static PROGRESS_LAST: Mutex<Option<Instant>> = Mutex::new(None);
 
-#[cfg(feature = "gui")]
-pub fn set_app_handle(handle: tauri::AppHandle) {
-    let _ = APP.set(handle);
-}
-
-#[cfg(feature = "gui")]
 fn emit_progress(tool: ExternalTool, line: &str, rung: Option<InstallRung>) {
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -408,22 +400,14 @@ fn emit_progress(tool: ExternalTool, line: &str, rung: Option<InstallRung>) {
         }
         *last = Some(Instant::now());
     }
-    use tauri::Emitter;
-    if let Some(app) = APP.get() {
-        let _ = app.emit(
-            "tool-install-progress",
-            ToolInstallProgress {
-                tool: tool.as_str().into(),
-                line: trimmed.chars().take(400).collect(),
-                rung: rung.map(|r| format!("{r:?}").to_ascii_lowercase()),
-            },
-        );
+    if let Ok(payload) = serde_json::to_value(ToolInstallProgress {
+        tool: tool.as_str().into(),
+        line: trimmed.chars().take(400).collect(),
+        rung: rung.map(|r| format!("{r:?}").to_ascii_lowercase()),
+    }) {
+        crate::events::emit_tool_install("tool-install-progress", payload);
     }
 }
-
-/// No window to tell without the desktop shell.
-#[cfg(not(feature = "gui"))]
-fn emit_progress(_tool: ExternalTool, _line: &str, _rung: Option<InstallRung>) {}
 
 pub fn request_cancel() {
     cancel_flag().store(true, Ordering::SeqCst);
@@ -548,6 +532,9 @@ fn search_roots() -> Vec<PathBuf> {
     roots.push(manifest.clone());
     if let Some(parent) = manifest.parent() {
         roots.push(parent.to_path_buf());
+        if let Some(grandparent) = parent.parent() {
+            roots.push(grandparent.to_path_buf());
+        }
     }
     roots
 }

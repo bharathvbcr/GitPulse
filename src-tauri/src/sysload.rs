@@ -37,24 +37,43 @@
 //! been verified on a real Linux host. Windows reports unavailable. See
 //! [`Platform`].
 
+#[path = "sysload/activity.rs"]
 pub mod activity;
+#[path = "sysload/disk.rs"]
 mod disk;
+#[path = "sysload/diskrate.rs"]
 mod diskrate;
+#[path = "sysload/exec_probe.rs"]
 mod exec_probe;
+#[path = "sysload/governor.rs"]
 mod governor;
+#[path = "sysload/isolation.rs"]
 pub mod isolation;
+#[path = "sysload/lease.rs"]
 pub mod lease;
+#[path = "sysload/probe.rs"]
 mod probe;
+#[path = "sysload/procscan.rs"]
 pub(crate) mod procscan;
+#[path = "sysload/profile.rs"]
 mod profile;
+#[path = "sysload/relief.rs"]
 pub mod relief;
+#[path = "sysload/relief_status.rs"]
 pub(crate) mod relief_status;
+#[path = "sysload/sampler.rs"]
 pub(crate) mod sampler;
+#[path = "sysload/sensor.rs"]
 mod sensor;
+#[path = "sysload/snapshot.rs"]
 mod snapshot;
+#[path = "sysload/thresholds.rs"]
 mod thresholds;
+#[path = "sysload/trace.rs"]
 mod trace;
+#[path = "sysload/webcontent.rs"]
 pub(crate) mod webcontent;
+#[path = "sysload/winproc.rs"]
 pub(crate) mod winproc;
 
 pub use exec_probe::ExecLatency;
@@ -577,4 +596,5 @@ mod tests {
 }
 
 #[cfg(test)]
+#[path = "sysload/adv_w3b_thread_cpu.rs"]
 mod adv_w3b_thread_cpu;

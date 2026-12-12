@@ -65,12 +65,16 @@ use std::time::UNIX_EPOCH;
 // `std::collections::hash_map::DefaultHasher` cannot orphan approvals.
 use crate::ledger::ids::fnv1a64;
 
+#[path = "repository_trust/always_ask.rs"]
 pub mod always_ask;
+#[path = "repository_trust/folder.rs"]
 pub mod folder;
+#[path = "repository_trust/inert.rs"]
 mod inert;
 pub(crate) use inert::{url_shape, UrlShape};
 
 #[cfg(all(test, unix))]
+#[path = "repository_trust/admission_tests.rs"]
 mod admission_tests;
 
 pub const REQUIRED: &str = "REPOSITORY_TRUST_REQUIRED";

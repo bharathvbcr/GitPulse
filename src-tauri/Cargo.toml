@@ -105,6 +105,9 @@ sha2 = "0.10"
 # Shared audited protocol, canonical JSON/SHA-256 hashing, DeviceCertificate +
 # SignedRevocationList verification, and P-256 hardware approval verification.
 waylode-protocol = { path = "crates/waylode-protocol" }
+# Standalone desktop-free collision radar, MCP server, hook engine, trust,
+# ledger, procguard, and git engine shared with standalone CLI archives.
+waylode-radar-core = { path = "../crates/waylode-radar-core" }
 rayon = "1.12"
 # The async runtime `pools::install_async_runtime` builds and hands to tauri.
 # Pinned to the version already resolved in Cargo.lock (the framework's own

@@ -568,7 +568,7 @@ mod tests {
 
     #[test]
     fn real_gitpulse_repo_map_deserializes_when_present() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+        let root = crate::test_support::repo_root();
         let path = repo_map_path(&root);
         if !path.is_file() {
             eprintln!("SKIPPED: no repo map at {}", path.display());

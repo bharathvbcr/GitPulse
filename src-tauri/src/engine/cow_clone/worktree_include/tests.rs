@@ -223,6 +223,7 @@ fn a_link_is_never_followed_on_either_side() {
     );
 }
 
+#[cfg(feature = "gui")]
 #[test]
 fn the_app_path_copies_the_include_even_with_build_caches_off() {
     // The repository owner's list of local files is not an optional cache.
@@ -253,6 +254,7 @@ fn the_app_path_copies_the_include_even_with_build_caches_off() {
     );
 }
 
+#[cfg(feature = "gui")]
 #[test]
 fn the_app_add_worktree_path_honours_the_include() {
     let (_main, parent, anchor, _worktree) = repo(".env\n");

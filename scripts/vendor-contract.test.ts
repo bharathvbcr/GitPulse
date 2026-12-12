@@ -63,7 +63,9 @@ describe("GitPulse builds standalone", () => {
 
   it("has no path dependency that leaves the repository", () => {
     for (const dep of pathDependencies(manifest)) {
-      expect(dep.startsWith(".."), `${dep} reaches outside src-tauri`).toBe(false);
+      if (dep.startsWith("..")) {
+        expect(dep.startsWith("../crates/"), `${dep} reaches outside src-tauri and crates/`).toBe(true);
+      }
       const resolved = path.resolve(path.dirname(CARGO_TOML), dep);
       expect(resolved.startsWith(REPO + path.sep), `${dep} resolves outside the repository`).toBe(true);
       expect(existsSync(path.join(resolved, "Cargo.toml")), `${dep} has no manifest`).toBe(true);

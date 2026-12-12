@@ -464,6 +464,8 @@ pub(super) fn remove(natives: &[String]) {
 }
 
 #[cfg(all(test, unix))]
+#[path = "graft/fake_server_tests.rs"]
 pub(crate) mod fake_server_tests;
 #[cfg(all(test, unix))]
+#[path = "graft/tests.rs"]
 mod tests;
