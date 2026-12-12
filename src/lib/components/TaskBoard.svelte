@@ -445,7 +445,7 @@
   const EDITOR_OVERLAY_KEEP_SELECTOR = [
     ".editor-dock",
     "[data-task-card]",
-    'button[aria-label="New task"]',
+    "[data-task-create]",
     "[data-task-repo-popup]",
     "[data-task-due-popup]",
     "[data-task-menu]",
@@ -469,11 +469,26 @@
     '[role="listbox"]',
     ".gp-menu",
   ].join(", ");
+  /**
+   * Returns true only when a matching popup/dialog is actually visible in layout,
+   * ignoring hidden mounted surfaces (such as the repository DiffHistoryGraph
+   * listbox kept in the DOM with `display: none` while Tasks is active).
+   */
+  function hasActiveOverlayPopup(): boolean {
+    for (const el of document.querySelectorAll(EDITOR_OVERLAY_CHILD_POPUP_SELECTOR)) {
+      if (el.getClientRects().length === 0) continue;
+      if (getComputedStyle(el).visibility === "hidden") continue;
+      return true;
+    }
+    return false;
+  }
   async function dismissOverlayEditor() {
     if (dismissingEditor || !editorOverlay || !taskTabs.tabs.length) return;
     dismissingEditor = true;
     try {
       if (!(await canLeaveSession())) return;
+      openingRevision++;
+      opening = false;
       dropDraftSessionTab();
       session = null;
       taskTabs = emptyTaskTabs();
@@ -490,7 +505,7 @@
       if (target.closest(EDITOR_OVERLAY_KEEP_SELECTOR)) return;
       // Let an open nested popover or dialog consume the outside click first
       // rather than dismissing both the popup and the drawer beneath it.
-      if (document.querySelector(EDITOR_OVERLAY_CHILD_POPUP_SELECTOR)) return;
+      if (hasActiveOverlayPopup()) return;
       void dismissOverlayEditor();
     };
     window.addEventListener("pointerdown", onPointerDown, true);
@@ -2769,7 +2784,7 @@
          showing thirty of forty is over a limit of thirty-five. -->
     <span data-testid="task-column-count" title={searching ? `${columnCount(status)} matching in ${STATUS_LABELS[status]}` : limit ? `${columns[status]?.total ?? 0} of a work-in-progress limit of ${limit}` : undefined}>{columns[status] && !(provisional && !searching) ? columnCount(status) : "—"}{#if limit && !searching}<span class="limit">/{limit}</span>{/if}</span>
     {#if wip === "over"}<span class="gp-chip over-badge" data-kind="label" data-tone="danger" data-testid="task-column-over">Over limit<span class="sr-only">: {STATUS_LABELS[status]} holds {columns[status]?.total ?? 0} tasks against a limit of {limit}</span></span>{/if}
-    <button type="button" class="gp-icon-btn" aria-label={`New task in ${STATUS_LABELS[status]}`} title={creation.blocked ?? creation.caveat ?? `New task in ${STATUS_LABELS[status]}`} disabled={!creation.allowed} onclick={() => void createTask(status)}><Plus size={11} /></button>
+    <button type="button" class="gp-icon-btn" data-task-create aria-label={`New task in ${STATUS_LABELS[status]}`} title={creation.blocked ?? creation.caveat ?? `New task in ${STATUS_LABELS[status]}`} disabled={!creation.allowed} onclick={() => void createTask(status)}><Plus size={11} /></button>
   </span>
 {/snippet}
 {#snippet boardCard(card: TaskCard, status: TaskStatus)}
@@ -3136,7 +3151,7 @@
         {/if}
         <button type="button" class="gp-icon-btn" aria-label="Refresh" title="Refresh" onclick={() => { void boardAgents.refresh(); checkoutToken++; void explicitRefresh(); }} disabled={refreshing || blank || (!initialized && loading)}><RefreshCw size={13} /></button>
         <span class="tool-sep" aria-hidden="true"></span>
-        <button type="button" class="gp-btn" data-variant="primary" onclick={() => void createTask()} disabled={!creation.allowed} title={creation.blocked ?? creation.caveat ?? "New task"} aria-label="New task"><Plus size={12} />New task</button>
+        <button type="button" class="gp-btn" data-variant="primary" data-task-create onclick={() => void createTask()} disabled={!creation.allowed} title={creation.blocked ?? creation.caveat ?? "New task"} aria-label="New task"><Plus size={12} />New task</button>
         <!-- A disabled New task always says why, and a caveat says what the
              sheet will ask for. This used to render only for a profile with no
              repositories at all, so an empty workspace left the button dead

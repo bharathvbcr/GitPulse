@@ -92,6 +92,11 @@ describe("TaskBoard source contracts", () => {
     expect(source).toMatch(/const\s+EDITOR_DOCK_MIN_PX\s*=\s*1440\b/);
     expect(source).toContain("class:is-overlay={editorOverlay}");
     expect(source).toContain("LAYERS.SCROLL_CUE");
+    expect(source).toContain('"[data-task-create]"');
+    expect(source.match(/\bdata-task-create\b/g)?.length).toBeGreaterThanOrEqual(2);
+    expect(source).toMatch(/async function dismissOverlayEditor\(\)[\s\S]*?openingRevision\+\+;[\s\S]*?opening = false;/);
+    expect(source).toContain("function hasActiveOverlayPopup()");
+    expect(source).toContain("el.getClientRects().length === 0");
     expect(source).toMatch(/\.editor-dock\.is-overlay\{[^}]*position:absolute[^}]*width:var\(--gp-task-sheet-w\)/);
     expect(source).toMatch(/\.tool-group\{[^}]*flex-wrap:wrap/);
   });
