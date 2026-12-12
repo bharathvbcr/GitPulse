@@ -101,6 +101,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: bun run check:ipc
 
+      - name: Edition Boundary Contract Check (Primary)
+        if: ${{ !cancelled() }}
+        run: bun run check:edition
+
       - name: Coverage Type Contract Check
         if: ${{ !cancelled() }}
         run: bun run check:types

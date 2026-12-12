@@ -98,7 +98,27 @@
           "capabilities": {
             "type": "array",
             "items": {
-              "type": "string"
+              "type": "string",
+              "enum": [
+                "share_receiving_inbox",
+                "device_sync",
+                "task_sharing_5",
+                "r2_devmap_cache",
+                "mobile_steering",
+                "private_pr_gates",
+                "space_radar",
+                "team_presence",
+                "team_blast",
+                "cloud_a2a",
+                "team_killswitch",
+                "unlimited_private_pr_gates",
+                "team_spend_rollups",
+                "org_signed_policy_bundles",
+                "siem_soc2_audit_export",
+                "oidc_scim",
+                "byoc_relay",
+                "mdm"
+              ]
             }
           }
         }
@@ -176,6 +196,9 @@
           "paywalled": true,
           "capabilities": [
             "space_radar",
+            "team_presence",
+            "team_blast",
+            "cloud_a2a",
             "team_killswitch",
             "unlimited_private_pr_gates",
             "team_spend_rollups"

@@ -948,7 +948,7 @@
     if (targetRepo) {
       await handleKickOffAgent();
     } else {
-      notice = `Prepared ${directive.provider} (${directive.mode}) session from mobile companion`;
+      notice = `Prepared ${directive.provider} (${directive.mode}) session from Waylode Mobile`;
     }
   }
 
@@ -972,7 +972,7 @@
         breakdownAssignee = breakdown.assignAgent ?? "";
         breakdownBranch = breakdown.branch ?? "";
         activeDrawer = "decompose";
-        notice = `Loaded ${breakdown.steps.length} subtasks from mobile companion`;
+        notice = `Loaded ${breakdown.steps.length} subtasks from Waylode Mobile`;
         return;
       }
       await invoke<InboxDecomposeReceipt>("cmd_inbox_decompose_task", {
@@ -991,10 +991,10 @@
       if (targetRepo !== repoPath || refreshEpoch !== expectedPostRefreshEpoch) {
         return;
       }
-      notice = `Applied ${breakdown.steps.length} subtasks from mobile companion`;
+      notice = `Applied ${breakdown.steps.length} subtasks from Waylode Mobile`;
     } catch (err: unknown) {
       if (targetRepo === repoPath && startEpoch === refreshEpoch) {
-        error = failure("apply", "the subtasks from mobile companion", err);
+        error = failure("apply", "the subtasks from Waylode Mobile", err);
       }
     } finally {
       if (startEpoch === refreshEpoch) {
@@ -1687,8 +1687,8 @@
                       <span class="agent-name-text">{thread.from_agent}</span>
                     </span>
                     {#if isMobileOriginated(thread.from_agent)}
-                      <span class="gp-chip" data-tone="accent" data-kind="label" data-testid="mobile-origin-badge" title="Sent from Graft Mobile on phone">
-                        Phone · Graft Mobile
+                      <span class="gp-chip" data-tone="accent" data-kind="label" data-testid="mobile-origin-badge" title="Sent from Waylode Mobile on phone">
+                        Phone · Waylode Mobile
                       </span>
                     {/if}
                   </div>
@@ -1727,7 +1727,7 @@
               <span class="gp-chip" data-tone={STATUS_TONE[selectedThread.status] ?? "neutral"} data-kind="label">{selectedThread.status}</span>
               {#if isMobileOriginated(selectedThread.from_agent)}
                 <span class="gp-chip" data-tone="accent" data-kind="label" data-testid="detail-mobile-origin-badge">
-                  Phone · Graft Mobile
+                  Phone · Waylode Mobile
                 </span>
               {/if}
               <span class="agent-route">
@@ -1762,7 +1762,7 @@
                 onclick={() => currentMobileBreakdown && void handleApplyMobileBreakdown(currentMobileBreakdown)}
                 disabled={busy}
                 data-testid="mobile-apply-subtasks-btn"
-                title="Apply {currentMobileBreakdown.steps.length} subtasks from mobile companion"
+                title="Apply {currentMobileBreakdown.steps.length} subtasks from Waylode Mobile"
               >
                 <Layers class="w-3.5 h-3.5" /> Apply subtasks
               </button>
@@ -2096,8 +2096,8 @@
                       <span class="font-medium">{msg.from_agent}</span>
                     {/if}
                     {#if isMobileOriginated(msg.from_agent)}
-                      <span class="gp-chip" data-tone="accent" data-kind="label" data-testid="timeline-mobile-origin-badge" title="Sent from Graft Mobile on phone">
-                        Phone · Graft Mobile
+                      <span class="gp-chip" data-tone="accent" data-kind="label" data-testid="timeline-mobile-origin-badge" title="Sent from Waylode Mobile on phone">
+                        Phone · Waylode Mobile
                       </span>
                     {/if}
                   </div>
