@@ -44,6 +44,7 @@
   import { easeOutCubic, motionDuration, prefersReducedMotion } from "../motion/easing";
   import { observeResize } from "../dom/observeResize";
   import { watchDevicePixelRatio } from "../dom/devicePixelRatio";
+  import { interfaceStore } from "../stores/interfaceStore";
   import { themeStore } from "../stores/themeStore";
   import { Filter, Info, Minus, Network, Plus } from "@lucide/svelte";
   import Checkbox from "./Checkbox.svelte";
@@ -125,7 +126,7 @@
   let pointerStart = { x: 0, y: 0 };
   let lastPointer = { x: 0, y: 0 };
   let tweenFrame = 0;
-  let themeFor: boolean | null = null;
+  let themeFor: string | null = null;
   let theme: CodeGraphTheme = DEFAULT_CODE_GRAPH_THEME;
   const projectionScratch: ProjectedPoint[] = [];
 
@@ -185,6 +186,13 @@
   const connectionPages = $derived(Math.max(1, Math.ceil(visibleConnections.length / 20)));
   const currentConnectionPage = $derived(Math.min(connectionPage, connectionPages - 1));
   const light = $derived($themeStore === "light");
+  const accent = $derived($interfaceStore.accent);
+  const customAccent = $derived($interfaceStore.customAccent);
+  const customTheme = $derived($interfaceStore.customTheme);
+  const customThemeByAppearance = $derived($interfaceStore.customThemeByAppearance);
+  const themeKey = $derived(
+    JSON.stringify([light, accent, customAccent, customTheme, customThemeByAppearance]),
+  );
   const languages = $derived(graphLanguageLegend(model.nodes));
   const zoomValue = $derived(globeActive ? globeZoom : scale);
   const zoomMin = $derived(globeActive ? GLOBE_ZOOM_MIN : 0.000001);
@@ -219,11 +227,11 @@
     return { projection: projectOrthographic(unitPoints, view, projectionScratch), cx: view.cx, cy: view.cy, radius: view.radius * view.zoom };
   }
 
-  /** Token colours are read where the DOM is, once per theme flip. */
+  /** Token colours are read where the DOM is, once per theme or appearance change. */
   function currentTheme(): CodeGraphTheme {
-    if (hostEl && themeFor !== light) {
+    if (hostEl && themeFor !== themeKey) {
       theme = codeGraphThemeFromElement(hostEl);
-      themeFor = light;
+      themeFor = themeKey;
     }
     return theme;
   }
@@ -592,6 +600,7 @@
     void hoveredId;
     void showLabels;
     void light;
+    void themeKey;
     void globeActive;
     void yaw;
     void pitch;

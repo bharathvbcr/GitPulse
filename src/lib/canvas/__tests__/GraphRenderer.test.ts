@@ -1,13 +1,15 @@
 import { describe, it, expect, vi } from "vitest";
 import {
   DENSITY_CONFIGS,
+  DEFAULT_THEME,
   GraphRenderer,
   DEFAULT_CONFIG,
   emphasisRingRadius,
+  themeFromCss,
   type LaneConnection,
   type VisualCommitRow,
 } from "../GraphRenderer";
-import { getBranchColor, BRANCH_PALETTE } from "../Palette";
+import { getBranchColor, BRANCH_PALETTE, BRANCH_PALETTE_LIGHT } from "../Palette";
 import { canvasPointFromClient } from "../graphInteraction";
 
 function createMockContext(): CanvasRenderingContext2D {
@@ -776,6 +778,42 @@ describe("drawDanglingStubs overlay API", () => {
     const renderer = new GraphRenderer();
     const { ctx } = stubContext();
     expect(() => renderer.drawDanglingStubs(ctx, [], 0, 0, 0)).not.toThrow();
+  });
+
+  it("strokes dangling stubs with BRANCH_PALETTE_LIGHT when given a light theme", () => {
+    const renderer = new GraphRenderer();
+    const strokes: string[] = [];
+    const { ctx, raw } = stubContext();
+    raw.stroke = () => strokes.push(raw.strokeStyle);
+
+    renderer.drawDanglingStubs(ctx, [danglingRow("tip")], 0, 1, 0, undefined, {
+      theme: { ...DEFAULT_THEME, appearance: "light" },
+    });
+
+    expect(strokes).toEqual([BRANCH_PALETTE_LIGHT[3], BRANCH_PALETTE_LIGHT[3]]);
+  });
+});
+
+describe("themeFromCss appearance resolution", () => {
+  it("resolves appearance as light from documentElement when a canvas element is passed", () => {
+    const htmlEl = {
+      classList: { contains: (cls: string) => cls === "light" },
+    } as unknown as HTMLElement;
+    const canvasEl = {
+      classList: { contains: () => false },
+      ownerDocument: { documentElement: htmlEl },
+    } as unknown as Element;
+    const styles = {
+      getPropertyValue: () => "",
+    };
+    vi.stubGlobal("window", {});
+    vi.stubGlobal("document", { documentElement: htmlEl });
+    vi.stubGlobal("getComputedStyle", () => styles);
+    try {
+      expect(themeFromCss(canvasEl).appearance).toBe("light");
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 

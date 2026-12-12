@@ -139,16 +139,45 @@ describe("tag standing on graph chips", () => {
 });
 
 describe("CommitTable palette invalidation", () => {
-  it("drops cached graph tiles only when the theme or accent changes", () => {
+  it("drops cached graph tiles only when the theme, accent, custom theme, or UI font changes", () => {
     // interfaceStore publishes a fresh object per preference write, so
     // `$interfaceStore.accent` inside the effect invalidated every tile on
-    // unrelated emissions. The accent is read through a strictly-equal derived.
+    // unrelated emissions. Each appearance field is read through a strictly-equal derived.
     expect(source).toContain("const graphAccent = $derived($interfaceStore.accent);");
+    expect(source).toContain("const graphCustomAccent = $derived($interfaceStore.customAccent);");
+    expect(source).toContain("const graphCustomTheme = $derived($interfaceStore.customTheme);");
+    expect(source).toContain("const graphCustomThemeByAppearance = $derived($interfaceStore.customThemeByAppearance);");
+    expect(source).toContain("const graphFontUi = $derived($interfaceStore.fontUi);");
     const marker = source.indexOf("    graphAccent;\n");
     expect(marker).toBeGreaterThan(-1);
     const start = source.lastIndexOf("$effect(() => {", marker);
     const effect = source.slice(start, source.indexOf("\n  });\n", marker));
     expect(effect).toContain("$themeStore;");
+    expect(effect).toContain("graphCustomAccent;");
+    expect(effect).toContain("graphCustomTheme;");
+    expect(effect).toContain("graphCustomThemeByAppearance;");
+    expect(effect).toContain("graphFontUi;");
+    expect(effect).toContain("graphCache.invalidate();");
+    expect(effect).not.toContain("$interfaceStore");
+  });
+
+  it("tracks the same appearance fields via strictly-equal deriveds in DiffHistoryGraph", () => {
+    const diffHistory = readFileSync(new URL("./DiffHistoryGraph.svelte", import.meta.url), "utf8");
+    expect(diffHistory).toContain("const accent = $derived($interfaceStore.accent);");
+    expect(diffHistory).toContain("const customAccent = $derived($interfaceStore.customAccent);");
+    expect(diffHistory).toContain("const customTheme = $derived($interfaceStore.customTheme);");
+    expect(diffHistory).toContain("const customThemeByAppearance = $derived($interfaceStore.customThemeByAppearance);");
+    expect(diffHistory).toContain("const fontUi = $derived($interfaceStore.fontUi);");
+    const marker = diffHistory.indexOf("    accent;\n");
+    expect(marker).toBeGreaterThan(-1);
+    const start = diffHistory.lastIndexOf("$effect(() => {", marker);
+    const effect = diffHistory.slice(start, diffHistory.indexOf("\n  });\n", marker));
+    expect(effect).toContain("$themeStore;");
+    expect(effect).toContain("customAccent;");
+    expect(effect).toContain("customTheme;");
+    expect(effect).toContain("customThemeByAppearance;");
+    expect(effect).toContain("fontUi;");
+    expect(effect).toContain("cachedTheme = null;");
     expect(effect).toContain("graphCache.invalidate();");
     expect(effect).not.toContain("$interfaceStore");
   });

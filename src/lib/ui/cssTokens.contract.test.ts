@@ -83,10 +83,9 @@ const defined = new Set([
 /** Read by CSS, and by the helpers that pull a token through getComputedStyle. */
 const production = files.filter((file) => !file.isTest);
 const cssReferences = collect(/var\(\s*(--[A-Za-z0-9_-]+)/g, production);
-const scriptReferences = collect(
-  /(?:\bv|\bread|getPropertyValue)\(\s*["'`](--[A-Za-z0-9_-]+)/g,
-  production,
-);
+const SCRIPT_REFERENCE =
+  /(?:(?:\bv|\bread|getPropertyValue)\(\s*|\btone\(\s*[^,)\n]+,\s*)["'`](--[A-Za-z0-9_-]+)/g;
+const scriptReferences = collect(SCRIPT_REFERENCE, production);
 
 describe("custom properties resolve to something that defines them", () => {
   it("sweeps a realistic surface, so a broken pattern cannot pass vacuously", () => {
@@ -133,6 +132,14 @@ describe("custom properties resolve to something that defines them", () => {
       undefinedTokens,
       "var() on an undefined token silently paints its fallback instead of failing",
     ).toEqual([]);
+  });
+
+  it("detects tokens passed as arguments to tone()", () => {
+    const snippet = 'dead: tone(read, "--probe-missing", 1, d.dead),\nentry: tone(reader, \'--probe-ok\', 0.5, d.entry),';
+    expect([...snippet.matchAll(SCRIPT_REFERENCE)].map((match) => match[1])).toEqual([
+      "--probe-missing",
+      "--probe-ok",
+    ]);
   });
 
   it("defines every token read from script", () => {

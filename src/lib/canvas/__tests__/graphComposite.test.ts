@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 import { paintGraphFrame, type GraphFrameRequest } from "../graphComposite";
 import { GraphRenderer, type VisualCommitRow } from "../GraphRenderer";
+import { BRANCH_PALETTE_LIGHT } from "../Palette";
 import {
   createGraphStaticCache,
   type CachedSurface,
@@ -13,19 +14,19 @@ import {
  * frame's layering contract can be asserted as a sequence.
  */
 function frameRecorder() {
-  const ops: Array<{ op: string; alpha: number }> = [];
+  const ops: Array<{ op: string; alpha: number; strokeStyle: string }> = [];
   const ctx: Record<string, unknown> = {
     save: vi.fn(),
     restore: vi.fn(),
     beginPath: vi.fn(),
     moveTo: vi.fn(),
     lineTo: vi.fn(),
-    bezierCurveTo: vi.fn(() => ops.push({ op: "bezierCurveTo", alpha: ctx.globalAlpha as number })),
-    arc: vi.fn(() => ops.push({ op: "arc", alpha: ctx.globalAlpha as number })),
-    fill: vi.fn(() => ops.push({ op: "fill", alpha: ctx.globalAlpha as number })),
-    stroke: vi.fn(() => ops.push({ op: "stroke", alpha: ctx.globalAlpha as number })),
-    fillRect: vi.fn(() => ops.push({ op: "fillRect", alpha: ctx.globalAlpha as number })),
-    drawImage: vi.fn(() => ops.push({ op: "drawImage", alpha: ctx.globalAlpha as number })),
+    bezierCurveTo: vi.fn(() => ops.push({ op: "bezierCurveTo", alpha: ctx.globalAlpha as number, strokeStyle: ctx.strokeStyle as string })),
+    arc: vi.fn(() => ops.push({ op: "arc", alpha: ctx.globalAlpha as number, strokeStyle: ctx.strokeStyle as string })),
+    fill: vi.fn(() => ops.push({ op: "fill", alpha: ctx.globalAlpha as number, strokeStyle: ctx.strokeStyle as string })),
+    stroke: vi.fn(() => ops.push({ op: "stroke", alpha: ctx.globalAlpha as number, strokeStyle: ctx.strokeStyle as string })),
+    fillRect: vi.fn(() => ops.push({ op: "fillRect", alpha: ctx.globalAlpha as number, strokeStyle: ctx.strokeStyle as string })),
+    drawImage: vi.fn(() => ops.push({ op: "drawImage", alpha: ctx.globalAlpha as number, strokeStyle: ctx.strokeStyle as string })),
     setTransform: vi.fn(),
     globalAlpha: 1,
     imageSmoothingEnabled: true,
@@ -171,6 +172,28 @@ describe("paintGraphFrame layering", () => {
     expect(stubIndexes.length).toBeGreaterThanOrEqual(2); // both fade segments ran
     expect(Math.min(...stubIndexes)).toBeGreaterThan(lastBlit); // stubs after blits
     expect(Math.min(...arcIndexes)).toBeGreaterThan(Math.max(...stubIndexes)); // rings last
+  });
+
+  it("forwards req.theme to drawDanglingStubs so light-mode stubs use BRANCH_PALETTE_LIGHT", () => {
+    const rows = stubAndSelectionRows();
+    const { recorder } = paintWithRealStrips(
+      frameRequest(rows, {
+        theme: {
+          background: "#ffffff",
+          nodeStroke: "#f0f2f5",
+          selection: "#1352C4",
+          head: "#111827",
+          muted: "#6b7280",
+          appearance: "light",
+        },
+      }),
+    );
+
+    const stubStrokes = recorder.ops.filter((o) => o.op === "stroke" && o.alpha < 1);
+    expect(stubStrokes.length).toBeGreaterThanOrEqual(2);
+    for (const s of stubStrokes) {
+      expect(s.strokeStyle).toBe(BRANCH_PALETTE_LIGHT[1]);
+    }
   });
 
   it("bypass path still layers stubs under a full render and reports the miss", () => {

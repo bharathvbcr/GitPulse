@@ -259,6 +259,20 @@ describe("CodeGraphCanvas globe, focus and design-rule pins", () => {
     expect(source).toContain("nodePathText(row.node)");
     expect(source).toContain("focusNode(row.node.id)");
   });
+
+  it("derives a theme cache key from light, accent, customAccent, customTheme, and customThemeByAppearance and repaints on changes", () => {
+    expect(source).toContain('import { interfaceStore } from "../stores/interfaceStore";');
+    expect(source).toContain("const accent = $derived($interfaceStore.accent);");
+    expect(source).toContain("const customAccent = $derived($interfaceStore.customAccent);");
+    expect(source).toContain("const customTheme = $derived($interfaceStore.customTheme);");
+    expect(source).toContain("const customThemeByAppearance = $derived($interfaceStore.customThemeByAppearance);");
+    expect(source).toContain("const themeKey = $derived(");
+    expect(functionBody("currentTheme")).toContain("themeFor !== themeKey");
+    expect(functionBody("currentTheme")).toContain("themeFor = themeKey;");
+    const repaintEffect = source.slice(source.indexOf("// Repaint when model, viewport, or visual state changes."));
+    expect(repaintEffect).toContain("void themeKey;");
+    expect(repaintEffect).not.toContain("$interfaceStore");
+  });
 });
 
 describe("CodeGraphCanvas About hint", () => {

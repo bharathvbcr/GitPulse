@@ -837,9 +837,17 @@
   // object for every preference write, and `$interfaceStore.accent` here would
   // throw away every cached graph tile on a dock resize or a surface switch.
   const graphAccent = $derived($interfaceStore.accent);
+  const graphCustomAccent = $derived($interfaceStore.customAccent);
+  const graphCustomTheme = $derived($interfaceStore.customTheme);
+  const graphCustomThemeByAppearance = $derived($interfaceStore.customThemeByAppearance);
+  const graphFontUi = $derived($interfaceStore.fontUi);
   $effect(() => {
     $themeStore;
     graphAccent;
+    graphCustomAccent;
+    graphCustomTheme;
+    graphCustomThemeByAppearance;
+    graphFontUi;
     cachedTheme = null;
     gutterRect = null;
     rootRect = null;
