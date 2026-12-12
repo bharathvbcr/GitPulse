@@ -4,7 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { invoke } from "../ipc/invoke";
 import * as platform from "../platform";
 import * as sessionLedger from "../terminal/sessionLedger";
-import type { SessionLedgerOffer, ReopenOfferResult } from "../terminal/sessionLedger";
+import type { SessionLedgerOffer } from "../terminal/sessionLedger";
 import type { TerminalIncident } from "../terminal/incident";
 import {
   dismissTerminalLedgerRow,
@@ -242,6 +242,7 @@ describe("terminalIncidents store and actions", () => {
     vi.mocked(sessionLedger.reopenSessionLedgerOffer).mockResolvedValueOnce({
       reopened: true,
       offer,
+      error: null,
     });
     const okRes = await reopenTerminalLedgerOffer(offer);
     expect(okRes.reopened).toBe(true);
@@ -267,7 +268,7 @@ describe("terminalIncidents store and actions", () => {
       reopened: 1,
       failed: 0,
       skipped: 0,
-      results: [{ reopened: true, offer: offer1 } as ReopenOfferResult],
+      results: [{ reopened: true, offer: offer1, error: null }],
     });
     await reopenAllTerminalLedgerOffers([offer1]);
     expect(get(terminalIncidentsStore).reopeningAll).toBe(false);
@@ -308,7 +309,11 @@ describe("terminalIncidents store and actions", () => {
 
   it("dismissTerminalLedgerRow clears existing errors and records dismissal failures", async () => {
     setTerminalIncidentsForTest({ ledgerRowErrors: { "row-x": "prior error" } });
-    vi.mocked(sessionLedger.dismissSessionLedgerRow).mockResolvedValueOnce(undefined);
+    vi.mocked(sessionLedger.dismissSessionLedgerRow).mockResolvedValueOnce({
+      offers: [],
+      reopenable_count: 0,
+      unreadable_count: 0,
+    });
     await dismissTerminalLedgerRow("row-x");
     expect(get(terminalIncidentsStore).ledgerRowErrors["row-x"]).toBeUndefined();
 
