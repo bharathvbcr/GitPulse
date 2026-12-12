@@ -30,10 +30,8 @@ fn row(path: &str) -> FileStatus {
 #[cfg(target_os = "macos")]
 fn registration_of(state: &WatcherState, key: &str) -> Arc<debouncer::Registration> {
     state
-        .lock_sessions()
-        .unwrap()
-        .get(key)
-        .and_then(|session| session.registration.clone())
+        .daemon
+        .registration_of(key)
         .expect("a live session has a registration")
 }
 
