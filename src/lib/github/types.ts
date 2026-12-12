@@ -182,6 +182,28 @@ export interface GitHubContextBase {
   warnings?: string[];
 }
 
+/** Mirrors `PrCheckCounts` in src-tauri/src/github/mod.rs. */
+export interface PrCheckCounts {
+  passed: number;
+  failed: number;
+  pending: number;
+  skipped: number;
+  unknown: number;
+  total: number;
+}
+
+/** Mirrors `PrCheckItem` in src-tauri/src/github/mod.rs. */
+export interface PrCheckItem {
+  name: string;
+  workflow_name: string;
+  bucket: string;
+  status: string;
+  conclusion: string;
+  target_url: string;
+  started_at: string;
+  completed_at: string;
+}
+
 /** Mirrors `PullRequestInfo` in src-tauri/src/github/mod.rs field for field. */
 export interface PullRequestInfo {
   number: number;
@@ -192,6 +214,7 @@ export interface PullRequestInfo {
   url: string;
   is_draft: boolean;
   ci_status: string;
+  check_counts?: PrCheckCounts;
   created_at: string;
   updated_at: string;
   review_decision: string;
@@ -225,6 +248,8 @@ export interface PullRequestDetail {
   merge_state: string;
   review_decision: string;
   ci_status: string;
+  check_counts?: PrCheckCounts;
+  checks?: PrCheckItem[];
 }
 
 /** Mirrors `PullRequestDiff` in src-tauri/src/github/mod.rs (`gh pr diff`). */

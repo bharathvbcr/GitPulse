@@ -6,6 +6,7 @@
     openHours,
     summarizeVelocity,
   } from "../github/prVelocity";
+  import { formatCheckCountParts, formatCheckCountsTitle } from "../github/prChecks";
   import type { WorkflowsReport, GitHubContext } from "../github/types";
   import { notePullRequests } from "../github/pullRequestReads";
 
@@ -1291,6 +1292,25 @@
                       <div class="mt-1 text-meta text-textMuted font-mono">
                         {pr.head_ref} → {pr.base_ref}
                         <span class="{ciClass(pr.ci_status)} ml-2">CI {pr.ci_status}</span>
+                        {#if pr.check_counts && pr.check_counts.total > 0}
+                          <span
+                            class="ml-1.5 inline-flex items-center gap-1"
+                            data-testid="pr-check-counts"
+                            title={formatCheckCountsTitle(pr.check_counts)}
+                          >
+                            <span class="text-textMuted/70">·</span>
+                            {#each formatCheckCountParts(pr.check_counts) as part, idx (part.key)}
+                              {#if idx > 0}<span class="text-textMuted/60">/</span>{/if}
+                              <span class={ciClass(part.statusTone)}>{part.label}</span>
+                            {/each}
+                          </span>
+                        {:else if pr.ci_status === "none" || pr.check_counts?.total === 0}
+                          <span
+                            class="{ciClass('none')} ml-1.5"
+                            data-testid="pr-check-counts-empty"
+                            title="No status checks reported"
+                          >· no checks</span>
+                        {/if}
                         <span class="ml-2" title="Open for {formatAge(openHours(pr, velocityNow))}">
                           open {formatAge(openHours(pr, velocityNow))}
                         </span>

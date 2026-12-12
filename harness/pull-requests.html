@@ -30,9 +30,73 @@
         head_ref: "feat/search", base_ref: "main", head_oid: HEAD,
         body: number === 8 ? LONG_BODY : number === 9 ? "" : "Adds repository search.", body_truncated: number === 8,
         additions: 12, deletions: 3, changed_files: 2, mergeable: "MERGEABLE", merge_state: "CLEAN",
-        review_decision: number === 7 ? "" : "APPROVED", ci_status: "success",
+        review_decision: number === 7 ? "" : "APPROVED",
+        ci_status: number === 7 ? "failure" : number === 9 ? "none" : "success",
+        check_counts: number === 7
+          ? { passed: 1, failed: 1, pending: 1, skipped: 0, unknown: 0, total: 3 }
+          : number === 9
+            ? { passed: 0, failed: 0, pending: 0, skipped: 0, unknown: 0, total: 0 }
+            : { passed: 2, failed: 0, pending: 0, skipped: 0, unknown: 0, total: 2 },
+        checks: number === 7
+          ? [
+              {
+                name: "rust-tests",
+                workflow_name: "CI",
+                bucket: "failed",
+                status: "COMPLETED",
+                conclusion: "TIMED_OUT",
+                target_url: "https://github.com/acme/gitpulse/actions/runs/99/job/1",
+                started_at: "2026-01-01T00:00:00Z",
+                completed_at: "2026-01-01T00:10:00Z",
+              },
+              {
+                name: "build-macos",
+                workflow_name: "Release",
+                bucket: "pending",
+                status: "IN_PROGRESS",
+                conclusion: "",
+                target_url: "https://github.com/acme/gitpulse/actions/runs/99/job/2",
+                started_at: "2026-01-01T00:01:00Z",
+                completed_at: "",
+              },
+              {
+                name: "codecov/patch",
+                workflow_name: "",
+                bucket: "passed",
+                status: "SUCCESS",
+                conclusion: "",
+                target_url: "https://codecov.io/gh/acme/gitpulse/pull/7",
+                started_at: "2026-01-01T00:02:00Z",
+                completed_at: "",
+              },
+            ]
+          : number === 9
+            ? []
+            : [
+                {
+                  name: "typecheck",
+                  workflow_name: "CI",
+                  bucket: "passed",
+                  status: "COMPLETED",
+                  conclusion: "SUCCESS",
+                  target_url: "https://github.com/acme/gitpulse/actions/runs/88/job/1",
+                  started_at: "2026-01-01T00:00:00Z",
+                  completed_at: "2026-01-01T00:01:00Z",
+                },
+                {
+                  name: "lint",
+                  workflow_name: "CI",
+                  bucket: "passed",
+                  status: "COMPLETED",
+                  conclusion: "SUCCESS",
+                  target_url: "https://github.com/acme/gitpulse/actions/runs/88/job/2",
+                  started_at: "2026-01-01T00:00:00Z",
+                  completed_at: "2026-01-01T00:01:00Z",
+                },
+              ],
       });
       const sent = [];
+      const openedUrls = [];
       let views = 0;
       /** The next action gh refuses, with gh's own words. */
       let refuseNext = null;
@@ -67,6 +131,9 @@
           case "cmd_github_checkout_pr":
             sent.push({ kind: "checkout", number: args.number });
             return { policy: null, output: `Switched to pr/${args.number}` };
+          case "plugin:opener|open_url":
+            openedUrls.push(args.url);
+            return null;
           default: throw new Error(`Unimplemented fixture: ${cmd}`);
         }
       }, { shouldMockEvents: true });
@@ -118,6 +185,24 @@
           // --- what the reader is shown ---------------------------------------
           check("the detail states the head a merge would be pinned to", () => open.textContent.includes("@ ccccccc"));
           check("and the size of the change", () => open.textContent.includes("+12") && open.textContent.includes("in 2 files"));
+          check("checks section shows counts and failure-first rows with workflow names", () => {
+            const rows = [...open.querySelectorAll('[data-testid="pr-check-row"]')].map(r => r.textContent);
+            return open.textContent.includes("Checks (3)")
+              && open.textContent.includes("1 failed")
+              && open.textContent.includes("1 pending")
+              && open.textContent.includes("1 passed")
+              && rows.length === 3
+              && rows[0].includes("rust-tests") && rows[0].includes("CI") && rows[0].includes("timed out")
+              && rows[1].includes("build-macos") && rows[1].includes("Release")
+              && rows[2].includes("codecov/patch");
+          });
+          open.querySelector('button[aria-label="Open rust-tests on GitHub"]').click();
+          await until(() => openedUrls.length === 1);
+          check("clicking a check link opens it through the shared OS opener", () =>
+            openedUrls[0] === "https://github.com/acme/gitpulse/actions/runs/99/job/1");
+          check("a pull request with no checks renders a clear empty state", () =>
+            !!pane(9).querySelector('[data-testid="pr-checks-empty"]') &&
+            pane(9).textContent.includes("No status checks reported"));
           check("a cut description says so", () => pane(8).textContent.includes("longer than shown here"));
           check("a whole description does not", () => !open.textContent.includes("longer than shown here"));
           check("a closed pull request offers no review or merge", () =>

@@ -33,6 +33,16 @@
   import { sendToAgentFromPage } from "../../terminal/sendFromPage";
   import { composeMaviThread } from "../../mavi/navigate";
   import { toastStore } from "../../stores/toastStore";
+  import { openExternal as openExternalUrl } from "../../desktop/openExternal";
+  import { ChevronDown, ChevronRight, ExternalLink } from "@lucide/svelte";
+  import {
+    checkBucketTone,
+    checkStatusLabel,
+    ciStatusClass,
+    formatCheckCountParts,
+    formatCheckCountsTitle,
+    isSafeCheckUrl,
+  } from "../../github/prChecks";
   import { crossfade } from "svelte/transition";
   import { isMacOS } from "../../platform";
   import { liquidSelection } from "../../ui/transitions";
@@ -178,6 +188,20 @@
   let diffGuard: AsyncGuard | null = null;
   let loadedDiffKey = "";
   let sendingComments = $state(false);
+  let checksExpanded = $state(true);
+
+  const checkParts = $derived(formatCheckCountParts(detail?.check_counts));
+  const checkRows = $derived(detail?.checks ?? []);
+
+  async function openCheckUrl(url: string) {
+    if (!isSafeCheckUrl(url)) return;
+    actionError = null;
+    try {
+      await openExternalUrl(url);
+    } catch (error) {
+      actionError = failure("open", "the check link", error);
+    }
+  }
 
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
@@ -274,7 +298,9 @@
       <span>by {detail.author || "unknown"}</span>
       <span>{detail.head_ref} → {detail.base_ref} @ {shortHash(detail.head_oid)}</span>
       <span><span class="text-ok">+{detail.additions}</span> <span class="text-danger">−{detail.deletions}</span> in {detail.changed_files} files</span>
-      <span>CI {detail.ci_status}</span>
+      <span class={ciStatusClass(detail.ci_status)} title={formatCheckCountsTitle(detail.check_counts)}>
+        CI {detail.ci_status}{#if checkParts.length > 0}{" "}({checkParts.map((p) => p.label).join(", ")}){:else if detail.ci_status === "none" || detail.check_counts?.total === 0}{" "}(no checks){/if}
+      </span>
       <span>{detail.mergeable.toLowerCase()} · {detail.merge_state.toLowerCase()}</span>
       {#if detail.review_decision}<span>{detail.review_decision.toLowerCase().replace("_", " ")}</span>{/if}
       {#if !open}<span class="gp-chip" data-tone="neutral">{detail.state.toLowerCase()}</span>{/if}
@@ -374,6 +400,65 @@
         />
       {/if}
     {:else}
+      <div class="rounded-lg border border-edge bg-surface/40 p-2.5 space-y-2" data-testid="pr-checks-section">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <button
+            type="button"
+            class="inline-flex items-center gap-1.5 text-meta font-medium text-textPrimary hover:text-accent"
+            aria-expanded={checksExpanded}
+            onclick={() => (checksExpanded = !checksExpanded)}
+          >
+            {#if checksExpanded}<ChevronDown size={13} />{:else}<ChevronRight size={13} />{/if}
+            <span>Checks ({detail.check_counts?.total ?? checkRows.length})</span>
+          </button>
+          {#if checkParts.length > 0}
+            <div class="flex flex-wrap items-center gap-1" data-testid="pr-detail-check-counts">
+              {#each checkParts as part (part.key)}
+                <span class="gp-chip" data-tone={part.chipTone}>{part.label}</span>
+              {/each}
+            </div>
+          {/if}
+        </div>
+        {#if checksExpanded}
+          {#if checkRows.length === 0}
+            <div class="text-meta text-textMuted italic" data-testid="pr-checks-empty">
+              No status checks reported for this pull request.
+            </div>
+          {:else}
+            <ul class="space-y-1.5 max-h-56 overflow-auto" data-testid="pr-checks-list">
+              {#each checkRows as check, idx (`${check.workflow_name}:${check.name}:${idx}`)}
+                <li class="flex items-center justify-between gap-2 py-0.5" data-testid="pr-check-row">
+                  <div class="flex items-center gap-2 min-w-0">
+                    <span class="gp-chip shrink-0" data-tone={checkBucketTone(check.bucket)}>
+                      {checkStatusLabel(check)}
+                    </span>
+                    <span class="truncate text-textPrimary font-medium" title={check.name || "Unnamed check"}>
+                      {check.name || "Unnamed check"}
+                    </span>
+                    {#if check.workflow_name}
+                      <span class="truncate text-micro text-textMuted font-mono" title={check.workflow_name}>
+                        {check.workflow_name}
+                      </span>
+                    {/if}
+                  </div>
+                  {#if isSafeCheckUrl(check.target_url)}
+                    <button
+                      type="button"
+                      class="gp-icon-btn hover:text-accent shrink-0"
+                      onclick={() => void openCheckUrl(check.target_url)}
+                      aria-label={`Open ${check.name || "check"} on GitHub`}
+                      title="Open check details"
+                    >
+                      <ExternalLink size={12} />
+                    </button>
+                  {/if}
+                </li>
+              {/each}
+            </ul>
+          {/if}
+        {/if}
+      </div>
+
       {#if detail.body.trim()}
       <div class="max-h-48 overflow-auto whitespace-pre-wrap text-textPrimary/90 font-sans leading-relaxed">{detail.body}</div>
       {#if detail.body_truncated}

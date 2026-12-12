@@ -94,11 +94,11 @@
         [A]: {
           available: true, cli_present: true, host: "github.com", owner: "acme", repo: "app", html_url: "https://github.com/acme/app",
           pull_requests: [
-            pr(1, { review_decision: "", first_review_at: "" }),
-            pr(2, { ci_status: "failure" }),
-            pr(3, { is_draft: true }),
-            pr(4),
-            pr(5, { ci_status: "failure" }),
+            pr(1, { review_decision: "", first_review_at: "", check_counts: { passed: 4, failed: 0, pending: 0, skipped: 1, unknown: 0, total: 5 } }),
+            pr(2, { ci_status: "failure", check_counts: { passed: 3, failed: 2, pending: 1, skipped: 0, unknown: 0, total: 6 } }),
+            pr(3, { is_draft: true, ci_status: "none", check_counts: { passed: 0, failed: 0, pending: 0, skipped: 0, unknown: 0, total: 0 } }),
+            pr(4, { check_counts: { passed: 2, failed: 0, pending: 0, skipped: 0, unknown: 0, total: 2 } }),
+            pr(5, { ci_status: "failure", check_counts: { passed: 1, failed: 1, pending: 0, skipped: 0, unknown: 0, total: 2 } }),
           ],
           prs_truncated: true,
           issues: [issue(11), issue(12), issue(13), issue(14), issue(15)], issues_truncated: true, issues_error: null,
@@ -882,6 +882,13 @@
           await input($('input[aria-label="Release tag"]', releases()), "v3.0.2");
           check("a typed release message survives a tag edit, even one starting with Release", () =>
             $('input[aria-label="Release message"]', releases())?.value === "Release notes: login hotfix");
+
+          check("PR rows show compact check counts and an empty state when no checks exist", () => {
+            const countsNodes = [...document.querySelectorAll('[data-testid="pr-check-counts"]')];
+            const emptyNodes = [...document.querySelectorAll('[data-testid="pr-check-counts-empty"]')];
+            return countsNodes.some((n) => n.textContent.includes("2 failed") && n.textContent.includes("1 pending") && n.textContent.includes("3 passed"))
+              && emptyNodes.some((n) => n.textContent.includes("no checks"));
+          });
 
           check("no window.open anywhere", () => windowOpens.length === 0);
           check("every IPC call had a fixture", () => unexpected.length === 0);
