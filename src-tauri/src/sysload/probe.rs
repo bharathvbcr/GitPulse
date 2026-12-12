@@ -50,7 +50,7 @@ pub(crate) struct PowerSourceDesc {
     pub voltage_mv: Option<i64>,
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct BatteryReadings {
     pub power: Reading<Power>,
@@ -58,6 +58,63 @@ pub(crate) struct BatteryReadings {
     pub battery_charging: Reading<bool>,
     pub battery_present: Reading<bool>,
     pub instant_watts: Reading<f64>,
+}
+
+/// Classifies Win32 `SYSTEM_POWER_STATUS` fields (`ACLineStatus`, `BatteryFlag`,
+/// `BatteryLifePercent`) into [`BatteryReadings`], separated for cross-platform
+/// unit testing.
+///
+/// Win32 constants:
+/// - `ACLineStatus`: `0` = offline (battery), `1` = online (AC), `255` = unknown.
+/// - `BatteryFlag`: bit `0x08` (8) = charging, `0x80` (128) = no system battery,
+///   `0xFF` (255) = unknown status.
+/// - `BatteryLifePercent`: `0..=100`, or `255` = unknown.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn classify_windows_power_status(
+    ac_line_status: u8,
+    battery_flag: u8,
+    battery_life_percent: u8,
+) -> BatteryReadings {
+    let power = match ac_line_status {
+        0 => Reading::Value(Power::Battery),
+        1 => Reading::Value(Power::Ac),
+        _ => Reading::Unavailable(Why::Unreadable),
+    };
+    if battery_flag == 0x80 {
+        return BatteryReadings {
+            power,
+            battery_pct: Reading::Unavailable(Why::Unsupported),
+            battery_charging: Reading::Unavailable(Why::Unsupported),
+            battery_present: Reading::Value(false),
+            instant_watts: Reading::Unavailable(Why::Unsupported),
+        };
+    }
+    if battery_flag == 0xFF {
+        return BatteryReadings {
+            power,
+            battery_pct: if battery_life_percent <= 100 {
+                Reading::Value(battery_life_percent)
+            } else {
+                Reading::Unavailable(Why::Unreadable)
+            },
+            battery_charging: Reading::Unavailable(Why::Unreadable),
+            battery_present: Reading::Unavailable(Why::Unreadable),
+            instant_watts: Reading::Unavailable(Why::Unsupported),
+        };
+    }
+    let battery_pct = if battery_life_percent <= 100 {
+        Reading::Value(battery_life_percent)
+    } else {
+        Reading::Unavailable(Why::Unreadable)
+    };
+    let battery_charging = Reading::Value((battery_flag & 0x08) != 0);
+    BatteryReadings {
+        power,
+        battery_pct,
+        battery_charging,
+        battery_present: Reading::Value(true),
+        instant_watts: Reading::Unavailable(Why::Unsupported),
+    }
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -1741,7 +1798,89 @@ mod imp {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(target_os = "windows")]
+mod imp {
+    use super::super::sensor::{HostSample, Reading, Why};
+    use super::{classify_windows_power_status, BatteryReadings};
+    use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+
+    pub(crate) fn shared_monotonic_ns() -> u64 {
+        0
+    }
+
+    pub(crate) fn thread_cpu_ns() -> Option<u64> {
+        None
+    }
+
+    pub(crate) fn boot_id() -> u64 {
+        0
+    }
+
+    pub(super) fn set_user_initiated_qos() -> Result<(), String> {
+        Err("this platform has no QoS classes; the sampler runs at the default priority".into())
+    }
+
+    pub(crate) struct Activity;
+
+    impl Activity {
+        pub(crate) fn begin(_reason: &str) -> Result<Self, String> {
+            Ok(Self)
+        }
+    }
+
+    fn read_power() -> BatteryReadings {
+        let mut status = SYSTEM_POWER_STATUS {
+            ACLineStatus: 255,
+            BatteryFlag: 255,
+            BatteryLifePercent: 255,
+            SystemStatusFlag: 0,
+            BatteryLifeTime: u32::MAX,
+            BatteryFullLifeTime: u32::MAX,
+        };
+        // SAFETY: `status` is a valid mutable `SYSTEM_POWER_STATUS` buffer.
+        if unsafe { GetSystemPowerStatus(&mut status) } != 0 {
+            classify_windows_power_status(
+                status.ACLineStatus,
+                status.BatteryFlag,
+                status.BatteryLifePercent,
+            )
+        } else {
+            BatteryReadings {
+                power: Reading::Unavailable(Why::Failed),
+                battery_pct: Reading::Unavailable(Why::Failed),
+                battery_charging: Reading::Unavailable(Why::Failed),
+                battery_present: Reading::Unavailable(Why::Failed),
+                instant_watts: Reading::Unavailable(Why::Unsupported),
+            }
+        }
+    }
+
+    pub(crate) struct HostProbe;
+
+    impl HostProbe {
+        pub(crate) fn new(_disk_path: &std::path::Path) -> Self {
+            Self
+        }
+
+        pub(crate) fn reset(&mut self) {}
+
+        /// Samples Win32 AC/battery power telemetry while degrading gracefully
+        /// (`Why::Unsupported`) for sensors Windows does not expose here.
+        pub(crate) fn sample(&mut self) -> HostSample {
+            let bat = read_power();
+            HostSample {
+                power: bat.power,
+                battery_pct: bat.battery_pct,
+                battery_charging: bat.battery_charging,
+                battery_present: bat.battery_present,
+                instant_watts: bat.instant_watts,
+                ..HostSample::default()
+            }
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 mod imp {
     use super::super::sensor::HostSample;
 
@@ -2177,5 +2316,46 @@ mod tests {
         assert_eq!(r4.power, Reading::Unavailable(Why::Failed));
         assert_eq!(r4.battery_pct, Reading::Unavailable(Why::Failed));
         assert_eq!(r4.battery_present, Reading::Unavailable(Why::Failed));
+    }
+
+    #[test]
+    fn classify_windows_power_status_handles_ac_battery_desktop_and_unknown() {
+        // Laptop on battery at 72%, not charging
+        let bat = classify_windows_power_status(0, 0x01, 72);
+        assert_eq!(bat.power, Reading::Value(Power::Battery));
+        assert_eq!(bat.battery_pct, Reading::Value(72));
+        assert_eq!(bat.battery_charging, Reading::Value(false));
+        assert_eq!(bat.battery_present, Reading::Value(true));
+        assert_eq!(bat.instant_watts, Reading::Unavailable(Why::Unsupported));
+
+        // Laptop on AC, charging at 45%
+        let ac = classify_windows_power_status(1, 0x08 | 0x01, 45);
+        assert_eq!(ac.power, Reading::Value(Power::Ac));
+        assert_eq!(ac.battery_pct, Reading::Value(45));
+        assert_eq!(ac.battery_charging, Reading::Value(true));
+        assert_eq!(ac.battery_present, Reading::Value(true));
+
+        // Desktop PC on AC with no battery (0x80)
+        let desktop = classify_windows_power_status(1, 0x80, 255);
+        assert_eq!(desktop.power, Reading::Value(Power::Ac));
+        assert_eq!(desktop.battery_present, Reading::Value(false));
+        assert_eq!(desktop.battery_pct, Reading::Unavailable(Why::Unsupported));
+        assert_eq!(
+            desktop.battery_charging,
+            Reading::Unavailable(Why::Unsupported)
+        );
+
+        // Unknown AC line & unknown battery status (0xFF)
+        let unknown = classify_windows_power_status(255, 255, 255);
+        assert_eq!(unknown.power, Reading::Unavailable(Why::Unreadable));
+        assert_eq!(
+            unknown.battery_present,
+            Reading::Unavailable(Why::Unreadable)
+        );
+        assert_eq!(unknown.battery_pct, Reading::Unavailable(Why::Unreadable));
+        assert_eq!(
+            unknown.battery_charging,
+            Reading::Unavailable(Why::Unreadable)
+        );
     }
 }

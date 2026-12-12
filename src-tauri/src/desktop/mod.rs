@@ -1494,12 +1494,12 @@ pub const DOCK_HIDING: bool = cfg!(target_os = "macos");
 
 /// Whether the window sits on a native translucent material.
 ///
-/// The `html.macos` glass tokens (material intensity, float blur, the
-/// background field) only mean something over `NSVisualEffectView`; Windows and
-/// Linux paint an opaque window. The frontend gates the Appearance material
-/// settings on this capability, not on the OS name. `host_platform` asserts the
-/// two agree.
-pub const NATIVE_MATERIAL: bool = cfg!(target_os = "macos");
+/// macOS uses `NSVisualEffectView` (`underWindowBackground`) and Windows uses
+/// DWM Mica (Windows 11) or Acrylic (Windows 10) via `native_rendering`.
+/// Linux paints an opaque window while still supporting pure-webview
+/// appearance features (wallpapers, hue fields, float blur, and motion).
+/// `host_platform` asserts the two agree.
+pub const NATIVE_MATERIAL: bool = cfg!(any(target_os = "macos", target_os = "windows"));
 
 /// Dock visibility for menu-bar-only mode. Pure so MockRuntime tests can pin the matrix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

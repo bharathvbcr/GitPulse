@@ -217,7 +217,59 @@ mod platform {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Maps Windows' `EnableTransparency` registry DWORD (`0` = transparency off,
+/// non-zero = enabled) to whether transparency should be reduced.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn windows_reduce_transparency_from_dword(enable_transparency: u32) -> bool {
+    enable_transparency == 0
+}
+
+#[cfg(target_os = "windows")]
+mod platform {
+    use std::ffi::c_void;
+    use tauri::{AppHandle, Runtime};
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+
+    use super::windows_reduce_transparency_from_dword;
+
+    /// Reads `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\EnableTransparency`.
+    pub(super) fn reduce_transparency() -> Result<bool, String> {
+        let subkey: Vec<u16> =
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0"
+                .encode_utf16()
+                .collect();
+        let value_name: Vec<u16> = "EnableTransparency\0".encode_utf16().collect();
+        let mut data: u32 = 1;
+        let mut data_len: u32 = std::mem::size_of::<u32>() as u32;
+        // SAFETY: NUL-terminated UTF-16 strings and a live 4-byte DWORD output buffer.
+        let rc = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                value_name.as_ptr(),
+                RRF_RT_REG_DWORD,
+                std::ptr::null_mut(),
+                std::ptr::addr_of_mut!(data).cast::<c_void>(),
+                std::ptr::addr_of_mut!(data_len),
+            )
+        };
+        if rc == ERROR_SUCCESS {
+            Ok(windows_reduce_transparency_from_dword(data))
+        } else if rc == ERROR_FILE_NOT_FOUND {
+            Ok(false)
+        } else {
+            Err(format!("RegGetValueW(EnableTransparency) returned {rc}"))
+        }
+    }
+
+    /// Windows re-checks on window focus in the frontend (`transparencyPreference.ts`).
+    pub(super) fn observe<R: Runtime>(_app: &AppHandle<R>) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 mod platform {
     use tauri::{AppHandle, Runtime};
 
@@ -283,7 +335,14 @@ mod tests {
         assert!(second.seq > first.seq);
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn windows_enable_transparency_dword_maps_zero_to_reduced() {
+        assert!(windows_reduce_transparency_from_dword(0));
+        assert!(!windows_reduce_transparency_from_dword(1));
+        assert!(!windows_reduce_transparency_from_dword(2));
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     #[test]
     fn other_platforms_are_not_reduced() {
         assert_eq!(

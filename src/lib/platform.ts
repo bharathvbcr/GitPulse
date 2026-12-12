@@ -26,6 +26,7 @@ export function isTauri(): boolean {
 
 export function applyPlatformClass(): void {
   if (typeof document === "undefined") return;
+  document.documentElement.classList.toggle("gp-surface", true);
   document.documentElement.classList.toggle("macos", isMacOS());
 }
 

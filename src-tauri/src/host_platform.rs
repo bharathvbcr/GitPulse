@@ -30,11 +30,11 @@ pub struct HostPlatform {
     /// dock) are compiled in. See [`crate::browser::SUPPORTED`]: the native
     /// hosting exists only on macOS so far.
     pub browser_sessions: bool,
-    /// Whether the window is drawn on a native translucent material (macOS
-    /// `NSVisualEffectView`) that the `html.macos` glass tokens sit on. See
-    /// [`crate::desktop::NATIVE_MATERIAL`]. Windows and Linux paint an opaque
-    /// window, so material intensity, float blur, the background field and
-    /// the transparency preference would be dead knobs there.
+    /// Whether the window can draw on a native translucent material (macOS
+    /// `NSVisualEffectView` or Windows DWM Mica/Acrylic). See
+    /// [`crate::desktop::NATIVE_MATERIAL`]. Pure-webview appearance features
+    /// (wallpapers, hue fields, float blur, and motion) work on all desktop
+    /// hosts, including opaque Linux windows.
     pub native_material: bool,
     /// Whether this binary can apply macOS Liquid Glass to the window. See
     /// [`crate::native_rendering::LIQUID_GLASS`]. Compile-time only, like the
@@ -102,13 +102,13 @@ mod tests {
         );
     }
 
-    /// The material settings are offered exactly where the translucent window
-    /// material is compiled in.
+    /// Native translucent window material is advertised on macOS and Windows,
+    /// matching [`crate::desktop::NATIVE_MATERIAL`].
     #[test]
-    fn native_material_tracks_the_macos_window_material() {
+    fn native_material_tracks_supported_window_material() {
         assert_eq!(
             HostPlatform::detect().native_material,
-            cfg!(target_os = "macos")
+            cfg!(any(target_os = "macos", target_os = "windows"))
         );
     }
 

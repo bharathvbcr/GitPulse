@@ -28,6 +28,7 @@
 import { get, type Readable } from "svelte/store";
 import { browserAdaptiveHost, createAdaptiveTimer, type AdaptiveHost } from "../../runtime/adaptiveTimer";
 import { readHiddenDocument } from "../../runtime/foreground";
+import type { HostOS } from "../../platform";
 import type { HostLoadPulse } from "../../stores/hostLoadStore";
 import { BACKDROP_MOTION, builtinBackdropUrl, isBuiltinBackdrop, motionTextureUrl, type BackdropId, type MotionKind } from "./backdrops";
 import type { WallpaperState } from "./wallpaperStore";
@@ -77,8 +78,10 @@ export interface MotionInputs {
   readonly wanted: boolean;
   /** Whether the chosen wallpaper has motion: a built-in, or a custom video. */
   readonly moves: boolean;
-  /** Whether wallpapers draw at all here (`native_material`). */
+  /** Whether wallpapers draw at all here. */
   readonly nativeMaterial: boolean;
+  /** Host OS, used to apply platform-appropriate telemetry fail-closed rules. Defaults to "macos". */
+  readonly hostOs?: HostOS;
   readonly reduceMotion: boolean;
   readonly reduceTransparency: boolean;
   readonly visible: boolean;
@@ -111,22 +114,25 @@ type RoomReason = Extract<MotionReason, "unknown" | "sensing-off" | "battery" | 
 /** The host half of the decision, with its hysteresis. Pure. */
 function hostRoom(prev: MotionState, input: MotionInputs): { room: boolean; reason: RoomReason; quiet: number; load: number | null } {
   const pulse = input.pulse;
+  const hostOs: HostOS = input.hostOs ?? "macos";
   const load = pulse?.load_per_core ?? null;
   const stop = (reason: RoomReason) => ({ room: false, reason, quiet: 0, load });
   if (pulse === null || input.pulseAgeMs === null || input.pulseAgeMs > PULSE_EXPIRY_MS) return stop("unknown");
   // Switched off by the reader: a different fix from a reading that failed.
   if (!pulse.enabled) return stop("sensing-off");
   if (pulse.state !== "fresh" && pulse.state !== "stale_recent") return stop("unknown");
-  if (pulse.power == null) return stop("unknown");
-  if (pulse.power !== "ac") return stop("battery");
-  if (pulse.thermal == null) return stop("unknown");
+  if (hostOs === "macos" || hostOs === "windows") {
+    if (pulse.power == null) return stop("unknown");
+  }
+  if (pulse.power !== null && pulse.power !== "ac") return stop("battery");
+  if (hostOs === "macos" && pulse.thermal == null) return stop("unknown");
   if (pulse.thermal === "serious" || pulse.thermal === "critical") return stop("thermal");
-  if (pulse.pressure === "unavailable") return stop("unknown");
-  if (pulse.pressure !== "normal" || pulse.compressor_thrash) return stop("pressure");
-  if (load === null) return stop("unknown");
-  if (load > BUSY_LOAD) return stop("busy");
+  if (hostOs === "macos" && pulse.pressure === "unavailable") return stop("unknown");
+  if ((pulse.pressure !== "unavailable" && pulse.pressure !== "normal") || pulse.compressor_thrash) return stop("pressure");
+  if (hostOs === "macos" && load === null) return stop("unknown");
+  if (load !== null && load > BUSY_LOAD) return stop("busy");
   if (prev.room) return { room: true, reason: "playing", quiet: 0, load };
-  if (load > QUIET_LOAD) return stop("busy");
+  if (load !== null && load > QUIET_LOAD) return stop("busy");
   const quiet = input.pulseSeq !== prev.seq ? prev.quiet + 1 : prev.quiet;
   return quiet >= QUIET_PULSES ? { room: true, reason: "playing", quiet: 0, load } : { room: false, reason: "settling", quiet, load };
 }
@@ -173,11 +179,11 @@ export function motionReasonText(state: MotionState): string | null {
     case "unknown":
       return "Still: the power source or system load can't be read right now, so it doesn't move.";
     case "sensing-off":
-      return "Still: host load sampling is off, so Waylode can't tell whether the Mac has room. Turn it on in Settings, Agents, Host load.";
+      return "Still: host load sampling is off, so Waylode can't tell whether the system has room. Turn it on in Settings, Agents, Host load.";
     case "battery":
       return "Still: running on battery. It moves again when plugged in.";
     case "thermal":
-      return "Still: the Mac is running hot.";
+      return "Still: the system is running hot.";
     case "pressure":
       return "Still: memory is under pressure.";
     case "busy":
@@ -320,7 +326,7 @@ export interface MotionSources {
     /** The app's own Reduce Motion, read here so the gate needs no component to stamp it. */
     readonly reduceMotion: boolean;
   }>;
-  readonly platform: Readable<{ readonly native_material: boolean }>;
+  readonly platform: Readable<{ readonly native_material: boolean; readonly os?: HostOS }>;
   readonly custom: Readable<WallpaperState>;
   readonly pulse: Readable<HostLoadPulse | null>;
   /** Starts the sampler's pulse; called once movement is wanted. Idempotent. */
@@ -374,14 +380,16 @@ export function installWallpaperMotion(sources: MotionSources): () => void {
     const plan = motionPlan(prefs.backdrop, custom);
     const wanted = prefs.wallpaperMotion && prefs.backdrop !== "none";
     // Only a window that draws the wallpaper moves it: the main window carries
-    // `html.macos` (main.ts); the menu-bar popover loads these stores but never
-    // draws a wallpaper, and must not decode a video nobody can see.
-    const drawsHere = get(sources.platform).native_material && root.classList.contains("macos");
+    // `html.gp-surface` (and `html.macos` on macOS, stamped in main.ts); the
+    // menu-bar popover loads these stores but never draws a wallpaper, and must
+    // not decode a video nobody can see.
+    const drawsHere = root.classList.contains("gp-surface") || root.classList.contains("macos");
     if (wanted && plan !== null && drawsHere) sources.startPulse();
     state = decideMotion(state, {
       wanted,
       moves: plan !== null,
       nativeMaterial: drawsHere,
+      hostOs: get(sources.platform).os,
       reduceMotion:
         prefs.reduceMotion || root.getAttribute("data-motion") === "reduced" || systemReduceMotion?.matches === true,
       reduceTransparency:

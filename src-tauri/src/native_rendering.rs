@@ -250,6 +250,138 @@ pub fn refresh_outcome(
     }
 }
 
+/// Whether this binary can apply Windows DWM Mica/Acrylic window vibrancy.
+pub const WINDOWS_VIBRANCY: bool = cfg!(target_os = "windows");
+
+/// Minimum Windows build number supporting Mica (`Effect::MicaDark` / `Effect::MicaLight`),
+/// matching Windows 11 21H2 (build 22000).
+pub const WINDOWS_MICA_MIN_BUILD: u32 = 22_000;
+
+/// Minimum Windows build number supporting Acrylic (`Effect::Acrylic`),
+/// matching Windows 10 1803 (build 17134).
+pub const WINDOWS_ACRYLIC_MIN_BUILD: u32 = 17_134;
+
+/// Which native DWM backdrop material Windows should draw behind the transparent webview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowsVibrancyKind {
+    MicaDark,
+    MicaLight,
+    Acrylic,
+    Opaque,
+}
+
+impl WindowsVibrancyKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MicaDark => "mica_dark",
+            Self::MicaLight => "mica_light",
+            Self::Acrylic => "acrylic",
+            Self::Opaque => "opaque",
+        }
+    }
+}
+
+/// Pure decision for Windows DWM window vibrancy before calling into Tauri.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WindowsVibrancyPlan {
+    Apply(WindowsVibrancyKind),
+    Clear(Option<String>),
+}
+
+/// Observed Windows vibrancy state returned to the frontend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WindowsVibrancyStatus {
+    pub active: bool,
+    pub kind: String,
+    pub reason: Option<String>,
+}
+
+impl WindowsVibrancyStatus {
+    fn opaque(reason: Option<String>) -> Self {
+        Self {
+            active: false,
+            kind: WindowsVibrancyKind::Opaque.as_str().to_string(),
+            reason,
+        }
+    }
+
+    fn active(kind: WindowsVibrancyKind) -> Self {
+        Self {
+            active: true,
+            kind: kind.as_str().to_string(),
+            reason: None,
+        }
+    }
+}
+
+/// Decides which native Windows DWM effect to apply, failing closed to an
+/// opaque window when the OS build is unsupported, Transparency Effects are
+/// disabled, or reduced transparency / forced colors is active.
+pub fn windows_vibrancy_plan(
+    compiled_in: bool,
+    build_number: Option<u32>,
+    transparency_enabled: Option<bool>,
+    reduce_transparency: bool,
+    dark: bool,
+) -> WindowsVibrancyPlan {
+    if !compiled_in {
+        return WindowsVibrancyPlan::Clear(Some(
+            "Windows DWM vibrancy is only available on Windows.".to_string(),
+        ));
+    }
+    if reduce_transparency {
+        return WindowsVibrancyPlan::Clear(None);
+    }
+    match transparency_enabled {
+        Some(false) => {
+            return WindowsVibrancyPlan::Clear(Some(
+                "Windows Transparency Effects are disabled in system settings.".to_string(),
+            ));
+        }
+        None => {
+            return WindowsVibrancyPlan::Clear(Some(
+                "Waylode couldn't read Windows Transparency Effects, so the window stays opaque."
+                    .to_string(),
+            ));
+        }
+        Some(true) => {}
+    }
+    match build_number {
+        Some(build) if build >= WINDOWS_MICA_MIN_BUILD => WindowsVibrancyPlan::Apply(if dark {
+            WindowsVibrancyKind::MicaDark
+        } else {
+            WindowsVibrancyKind::MicaLight
+        }),
+        Some(build) if build >= WINDOWS_ACRYLIC_MIN_BUILD => {
+            WindowsVibrancyPlan::Apply(WindowsVibrancyKind::Acrylic)
+        }
+        Some(_) => WindowsVibrancyPlan::Clear(Some(
+            "This Windows version does not support Mica or Acrylic, so the window stays opaque."
+                .to_string(),
+        )),
+        None => WindowsVibrancyPlan::Clear(Some(
+            "Waylode couldn't read the Windows build number, so the window stays opaque."
+                .to_string(),
+        )),
+    }
+}
+
+/// Turns the outcome of applying or clearing Windows vibrancy into a wire status.
+pub fn windows_vibrancy_outcome(
+    plan: &WindowsVibrancyPlan,
+    apply_result: Result<(), String>,
+) -> WindowsVibrancyStatus {
+    match plan {
+        WindowsVibrancyPlan::Clear(reason) => WindowsVibrancyStatus::opaque(reason.clone()),
+        WindowsVibrancyPlan::Apply(kind) => match apply_result {
+            Ok(()) => WindowsVibrancyStatus::active(*kind),
+            Err(error) => WindowsVibrancyStatus::opaque(Some(format!(
+                "Windows DWM vibrancy could not be applied: {error}"
+            ))),
+        },
+    }
+}
+
 /// The status when the main-thread work could not be run or finished.
 pub fn failed(liquid_glass: bool, high_refresh: bool, error: &str) -> NativeRenderingStatus {
     let reason = format!("Waylode couldn't reach the window to apply this: {error}");
@@ -609,6 +741,195 @@ pub async fn cmd_native_rendering_apply(
     }
 }
 
+// --- The Windows DWM side ----------------------------------------------------
+
+#[cfg(target_os = "windows")]
+mod win32 {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+
+    #[repr(C)]
+    struct RtlOsVersionInfoW {
+        dw_os_version_info_size: u32,
+        dw_major_version: u32,
+        dw_minor_version: u32,
+        dw_build_number: u32,
+        dw_platform_id: u32,
+        sz_csd_version: [u16; 128],
+    }
+
+    type RtlGetVersionFn = unsafe extern "system" fn(*mut RtlOsVersionInfoW) -> i32;
+
+    /// Reads the true OS build number via `ntdll!RtlGetVersion`, which is not
+    /// subject to compatibility-manifest version lying.
+    pub fn windows_build_number() -> Option<u32> {
+        let ntdll: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
+        // SAFETY: `ntdll.dll` is always loaded in every Win32 process.
+        let module = unsafe { GetModuleHandleW(ntdll.as_ptr()) };
+        if module.is_null() {
+            return None;
+        }
+        // SAFETY: `module` is a live handle to `ntdll.dll` and the proc name is NUL-terminated.
+        let proc = unsafe { GetProcAddress(module, b"RtlGetVersion\0".as_ptr()) }?;
+        // SAFETY: `RtlGetVersion` has the exact signature `NTSTATUS (RTL_OSVERSIONINFOW*)`.
+        let rtl_get_version: RtlGetVersionFn = unsafe { std::mem::transmute(proc) };
+        let mut info = RtlOsVersionInfoW {
+            dw_os_version_info_size: std::mem::size_of::<RtlOsVersionInfoW>() as u32,
+            dw_major_version: 0,
+            dw_minor_version: 0,
+            dw_build_number: 0,
+            dw_platform_id: 0,
+            sz_csd_version: [0; 128],
+        };
+        // SAFETY: `info` is properly sized and initialized.
+        let status = unsafe { rtl_get_version(&mut info) };
+        if status == 0 && info.dw_build_number > 0 {
+            Some(info.dw_build_number)
+        } else {
+            None
+        }
+    }
+
+    /// Reads `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\EnableTransparency`.
+    /// Missing key/value defaults to enabled (`Some(true)`), matching Windows' default.
+    pub fn transparency_effects_enabled() -> Option<bool> {
+        let subkey: Vec<u16> =
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0"
+                .encode_utf16()
+                .collect();
+        let value_name: Vec<u16> = "EnableTransparency\0".encode_utf16().collect();
+        let mut data: u32 = 1;
+        let mut data_len: u32 = std::mem::size_of::<u32>() as u32;
+        // SAFETY: NUL-terminated UTF-16 strings and a live 4-byte DWORD output buffer.
+        let rc = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                value_name.as_ptr(),
+                RRF_RT_REG_DWORD,
+                std::ptr::null_mut(),
+                std::ptr::addr_of_mut!(data).cast::<c_void>(),
+                std::ptr::addr_of_mut!(data_len),
+            )
+        };
+        if rc == ERROR_SUCCESS {
+            Some(data != 0)
+        } else if rc == ERROR_FILE_NOT_FOUND {
+            Some(true)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_effects_config(
+    kind: WindowsVibrancyKind,
+    dark: bool,
+) -> Option<tauri::utils::config::WindowEffectsConfig> {
+    use tauri::window::{Color, Effect, EffectsBuilder};
+    match kind {
+        WindowsVibrancyKind::MicaDark => {
+            Some(EffectsBuilder::new().effect(Effect::MicaDark).build())
+        }
+        WindowsVibrancyKind::MicaLight => {
+            Some(EffectsBuilder::new().effect(Effect::MicaLight).build())
+        }
+        WindowsVibrancyKind::Acrylic => {
+            let tint = if dark {
+                Color(11, 14, 23, 180)
+            } else {
+                Color(243, 244, 250, 180)
+            };
+            Some(
+                EffectsBuilder::new()
+                    .effect(Effect::Acrylic)
+                    .color(tint)
+                    .build(),
+            )
+        }
+        WindowsVibrancyKind::Opaque => None,
+    }
+}
+
+/// Applies or clears native Windows DWM Mica/Acrylic on `window` and reports
+/// the observed outcome. Exposed so Windows runtime smoke tests can exercise
+/// dark, light, and reduced-transparency transitions directly.
+pub fn apply_windows_vibrancy_window(
+    window: &tauri::WebviewWindow,
+    dark: bool,
+    reduce_transparency: bool,
+) -> WindowsVibrancyStatus {
+    #[cfg(target_os = "windows")]
+    {
+        let plan = windows_vibrancy_plan(
+            WINDOWS_VIBRANCY,
+            win32::windows_build_number(),
+            win32::transparency_effects_enabled(),
+            reduce_transparency,
+            dark,
+        );
+        match &plan {
+            WindowsVibrancyPlan::Apply(kind) => {
+                let result = window
+                    .set_effects(windows_effects_config(*kind, dark))
+                    .map_err(|error| error.to_string());
+                if result.is_err() {
+                    let _ = window.set_effects(None);
+                }
+                windows_vibrancy_outcome(&plan, result)
+            }
+            WindowsVibrancyPlan::Clear(_) => {
+                if let Err(error) = window.set_effects(None) {
+                    log::warn!(target: "desktop", "Windows DWM vibrancy could not be cleared: {error}");
+                }
+                windows_vibrancy_outcome(&plan, Ok(()))
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = window;
+        let plan = windows_vibrancy_plan(WINDOWS_VIBRANCY, None, None, reduce_transparency, dark);
+        windows_vibrancy_outcome(&plan, Ok(()))
+    }
+}
+
+/// Synchronizes Windows DWM Mica/Acrylic with the resolved app theme and
+/// transparency accessibility state. No-op (fails closed to opaque) off Windows.
+#[tauri::command]
+pub async fn cmd_windows_vibrancy_apply(
+    window: tauri::WebviewWindow,
+    dark: bool,
+    reduce_transparency: bool,
+) -> WindowsVibrancyStatus {
+    #[cfg(target_os = "windows")]
+    {
+        use tauri::Manager;
+        let app = window.app_handle().clone();
+        match crate::desktop::on_main_thread(app, move |_| {
+            Ok(apply_windows_vibrancy_window(
+                &window,
+                dark,
+                reduce_transparency,
+            ))
+        })
+        .await
+        {
+            Ok(status) => status,
+            Err(error) => WindowsVibrancyStatus::opaque(Some(format!(
+                "Waylode couldn't reach the window to apply Windows vibrancy: {error}"
+            ))),
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        apply_windows_vibrancy_window(&window, dark, reduce_transparency)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -876,5 +1197,77 @@ mod tests {
             FRAME_RATE_FEATURE_KEY,
             "PreferPageRenderingUpdatesNear60FPSEnabled"
         );
+    }
+
+    // --- Windows DWM vibrancy ---
+
+    #[test]
+    fn windows_11_applies_mica_dark_and_mica_light_matching_theme() {
+        assert_eq!(
+            windows_vibrancy_plan(true, Some(WINDOWS_MICA_MIN_BUILD), Some(true), false, true),
+            WindowsVibrancyPlan::Apply(WindowsVibrancyKind::MicaDark)
+        );
+        assert_eq!(
+            windows_vibrancy_plan(true, Some(22_631), Some(true), false, false),
+            WindowsVibrancyPlan::Apply(WindowsVibrancyKind::MicaLight)
+        );
+    }
+
+    #[test]
+    fn windows_10_falls_back_to_acrylic_and_older_builds_fail_closed_to_opaque() {
+        assert_eq!(
+            windows_vibrancy_plan(
+                true,
+                Some(WINDOWS_ACRYLIC_MIN_BUILD),
+                Some(true),
+                false,
+                true
+            ),
+            WindowsVibrancyPlan::Apply(WindowsVibrancyKind::Acrylic)
+        );
+        assert_eq!(
+            windows_vibrancy_plan(true, Some(19_045), Some(true), false, false),
+            WindowsVibrancyPlan::Apply(WindowsVibrancyKind::Acrylic)
+        );
+        assert!(matches!(
+            windows_vibrancy_plan(true, Some(17_133), Some(true), false, true),
+            WindowsVibrancyPlan::Clear(Some(_))
+        ));
+        assert!(matches!(
+            windows_vibrancy_plan(true, None, Some(true), false, true),
+            WindowsVibrancyPlan::Clear(Some(_))
+        ));
+    }
+
+    #[test]
+    fn windows_vibrancy_clears_when_transparency_disabled_or_reduced() {
+        assert_eq!(
+            windows_vibrancy_plan(true, Some(22_631), Some(true), true, true),
+            WindowsVibrancyPlan::Clear(None)
+        );
+        let disabled = windows_vibrancy_plan(true, Some(22_631), Some(false), false, true);
+        assert!(matches!(disabled, WindowsVibrancyPlan::Clear(Some(_))));
+        let unreadable = windows_vibrancy_plan(true, Some(22_631), None, false, true);
+        assert!(matches!(unreadable, WindowsVibrancyPlan::Clear(Some(_))));
+        let off_windows = windows_vibrancy_plan(false, Some(22_631), Some(true), false, true);
+        assert!(matches!(off_windows, WindowsVibrancyPlan::Clear(Some(_))));
+    }
+
+    #[test]
+    fn windows_vibrancy_outcome_fails_closed_on_apply_error_and_serializes_wire_shape() {
+        let plan = WindowsVibrancyPlan::Apply(WindowsVibrancyKind::MicaDark);
+        let ok = windows_vibrancy_outcome(&plan, Ok(()));
+        assert_eq!(
+            serde_json::to_value(&ok).unwrap(),
+            serde_json::json!({
+                "active": true,
+                "kind": "mica_dark",
+                "reason": null
+            })
+        );
+        let err = windows_vibrancy_outcome(&plan, Err("DWM refused".into()));
+        assert!(!err.active);
+        assert_eq!(err.kind, "opaque");
+        assert!(err.reason.as_deref().unwrap().contains("DWM refused"));
     }
 }

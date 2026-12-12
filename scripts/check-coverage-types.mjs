@@ -232,7 +232,7 @@ export const CONTRACTS = Object.freeze([
   // What the two opt-in rendering switches ended up as. `active` is observed,
   // so a renamed field reading as `undefined` would turn a refusal into an
   // absent answer instead of a reason in Diagnostics.
-  { label: "native rendering", rustPath: rust("native_rendering.rs"), tsPath: ts("desktop", "nativeRendering.ts"), structs: ["FlagStatus", "NativeRenderingStatus"] },
+  { label: "native rendering", rustPath: rust("native_rendering.rs"), tsPath: ts("desktop", "nativeRendering.ts"), structs: ["FlagStatus", "NativeRenderingStatus", "WindowsVibrancyStatus"] },
   { label: "repository trust", rustPath: rust("repository_trust.rs"), tsPath: ts("repos", "repositoryTrust.ts"), structs: ["TrustPreview"] },
   { label: "ci-local", rustPath: rust("ci_local.rs"), tsPath: ts("github", "types.ts"), structs: ["CiLocalReport"] },
   { label: "workflows", rustPath: rust("github", "actions.rs"), tsPath: ts("github", "types.ts"), structs: ["WorkflowsReport"] },

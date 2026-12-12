@@ -6,7 +6,7 @@ import { installBrowseRequests } from "./lib/browser/browseRequests";
 import { installAgentKickoffRequests } from "./lib/terminal/launchRequests";
 import { installChildSpawnListener } from "./lib/terminal/agentEvents";
 import { loadHostPlatform } from "./lib/stores/platformStore";
-import { installNativeRendering } from "./lib/desktop/nativeRendering";
+import { installNativeRendering, installWindowsVibrancy } from "./lib/desktop/nativeRendering";
 import { installGlobalDiagnostics, diagnostics } from "./lib/diagnostics/diagnostics";
 import { installLogForwarding } from "./lib/diagnostics/forward";
 import { installResponsivenessDiagnostics } from "./lib/diagnostics/responsiveness";
@@ -41,7 +41,11 @@ void loadHostPlatform();
 // written to Diagnostics with its reason.
 if (isTauri()) {
   const stopNativeRendering = installNativeRendering();
-  import.meta.hot?.dispose(stopNativeRendering);
+  const stopWindowsVibrancy = installWindowsVibrancy();
+  import.meta.hot?.dispose(() => {
+    stopNativeRendering();
+    stopWindowsVibrancy();
+  });
 }
 
 // Capture every failure channel (uncaught errors, unhandled rejections,

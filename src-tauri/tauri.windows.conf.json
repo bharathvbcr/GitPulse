@@ -19,6 +19,8 @@
           "x": 16,
           "y": 14
         },
+        "transparent": true,
+        "backgroundColor": "#00000000",
         "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI --enable-gpu-rasterization --enable-zero-copy --ignore-gpu-blocklist --enable-features=CanvasOopRasterization"
       }
     ]

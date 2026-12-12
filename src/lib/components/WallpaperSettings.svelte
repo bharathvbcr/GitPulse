@@ -209,7 +209,7 @@
   <div class="flex flex-col gap-1.5" data-wallpaper-motion-setting>
     <SettingToggle
       label="Animate"
-      description="Built-in wallpapers drift and glint, and a video plays, only while the Mac is plugged in and the system is quiet (load under {QUIET_LOAD} per core; it stops above {BUSY_LOAD}). Reduce Motion always keeps it still."
+      description="Built-in wallpapers drift and glint, and a video plays, only while plugged in and the system is quiet (load under {QUIET_LOAD} per core; it stops above {BUSY_LOAD}). Reduce Motion always keeps it still."
       ariaLabel="Animate the wallpaper when plugged in and the system is quiet"
       checked={prefs.wallpaperMotion}
       onchange={(next) => interfaceStore.setWallpaperMotion(next)}

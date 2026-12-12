@@ -132,15 +132,17 @@ describe("material intensity is stored per appearance", () => {
   });
 });
 
-describe("planAppearance: capability gating", () => {
-  it("writes no glass token where the host has no native material", () => {
+describe("planAppearance: cross-platform webview appearance", () => {
+  it("applies webview material, blur, hue field, and reduced transparency even without native window material", () => {
     const plan = planAppearance(
       prefs({ materialIntensity: both(0.8), floatBlur: 0, fieldLevel: "off", fieldHue: 90, reduceTransparency: true }),
       elsewhere,
     );
-    expect(plan.vars).toEqual({});
-    expect(plan.attributes["data-float-blur"]).toBeNull();
-    expect(plan.transparencyReduced).toBe(false);
+    expect(plan.vars["--gp-material"]).toBe("0.8");
+    expect(plan.vars["--mac-hue-gain"]).toBe("0");
+    expect(plan.vars["--mac-hue-a"]).toBeDefined();
+    expect(plan.attributes["data-float-blur"]).toBe("off");
+    expect(plan.transparencyReduced).toBe(true);
   });
 
   it("still applies density, corner style and fonts everywhere", () => {
@@ -428,14 +430,14 @@ describe("installAppearance", () => {
 });
 
 describe("the wallpaper", () => {
-  it("writes the input variable and attribute only where the window material exists", () => {
+  it("writes the input variable and attribute on all platforms regardless of native window material", () => {
     const plan = planAppearance(prefs({ backdrop: "neural" }), mac);
     expect(plan.vars["--gp-backdrop"]).toMatch(/^url\("data:image\/svg\+xml,/);
     expect(plan.attributes["data-backdrop"]).toBe("neural");
     const other = planAppearance(prefs({ backdrop: "neural" }), elsewhere);
-    expect(other.vars["--gp-backdrop"]).toBeUndefined();
-    expect(other.attributes["data-backdrop"]).toBeNull();
-    expect(other.notes.map((note) => note.id)).toContain("backdrop-host");
+    expect(other.vars["--gp-backdrop"]).toBe(plan.vars["--gp-backdrop"]);
+    expect(other.attributes["data-backdrop"]).toBe("neural");
+    expect(other.notes.map((note) => note.id)).not.toContain("backdrop-host");
   });
 
   it("at full intensity writes no fade, so the still is drawn exactly as before", () => {

@@ -65,6 +65,7 @@ describe("platform", () => {
     };
     try {
       applyPlatformClass();
+      expect(classes.has("gp-surface")).toBe(true);
       expect(classes.has("macos")).toBe(isMacOS());
     } finally {
       delete (globalThis as Record<string, unknown>).document;

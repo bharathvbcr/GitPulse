@@ -51,11 +51,24 @@ fn main() {
                 .expect("valid local HTML response")
         })
         .setup(move |app| {
+            let platform = waylode_lib::host_platform::HostPlatform::detect();
+            assert_eq!(platform.os, "windows");
+            assert!(
+                platform.native_material,
+                "Windows must advertise native_material capability"
+            );
+            assert!(
+                !platform.liquid_glass && !platform.high_refresh,
+                "macOS-only rendering switches must stay disabled on Windows"
+            );
+
             let main = tauri::WebviewWindowBuilder::new(
                 app,
                 "win-runtime",
                 WebviewUrl::External("http://win-runtime.localhost/index.html".parse()?),
             )
+            .transparent(true)
+            .background_color(tauri::window::Color(0, 0, 0, 0))
             .data_directory(main_profile)
             .additional_browser_args(BROWSER_ARGS)
             .on_page_load(|window, payload| {
@@ -82,6 +95,20 @@ fn main() {
             })
             .build()?;
             main.set_size(tauri::LogicalSize::new(640.0, 480.0))?;
+            // Exercise Windows DWM vibrancy dark -> light -> reduced-transparency opaque transitions.
+            let dark_status =
+                waylode_lib::native_rendering::apply_windows_vibrancy_window(&main, true, false);
+            let light_status =
+                waylode_lib::native_rendering::apply_windows_vibrancy_window(&main, false, false);
+            let reduced_status =
+                waylode_lib::native_rendering::apply_windows_vibrancy_window(&main, true, true);
+            println!(
+                "windows_runtime: vibrancy dark={dark_status:?} light={light_status:?} reduced={reduced_status:?}"
+            );
+            assert!(
+                !reduced_status.active && reduced_status.kind == "opaque",
+                "reduced transparency must clear native vibrancy to opaque: {reduced_status:?}"
+            );
             main.hide()?;
             main.show()?;
             install_menu(app.handle())?;

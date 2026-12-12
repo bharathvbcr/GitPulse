@@ -3,6 +3,7 @@ import { diagnostics } from "../diagnostics/diagnostics";
 import { invoke } from "../ipc/invoke";
 import { hostPlatform } from "../stores/platformStore";
 import { interfaceStore } from "../stores/interfaceStore";
+import { themeStore, type Theme } from "../stores/themeStore";
 import { describeFailure } from "../ui/copy/describeFailure";
 import type { HostProfile } from "../platform";
 
@@ -217,5 +218,200 @@ export function installNativeRendering(deps: NativeRenderingDeps = defaultDeps):
   return () => {
     stopHost();
     stopPrefs();
+  };
+}
+
+/**
+ * Outcome of applying Windows DWM vibrancy (Mica on Windows 11, Acrylic on
+ * Windows 10) to the main window.
+ *
+ * Mirrors `WindowsVibrancyStatus` in src-tauri/src/native_rendering.rs.
+ */
+export interface WindowsVibrancyStatus {
+  readonly active: boolean;
+  readonly kind: string;
+  readonly reason: string | null;
+}
+
+export interface WindowsVibrancyRequest {
+  readonly dark: boolean;
+  readonly reducedTransparency: boolean;
+}
+
+/** Root attribute stamped while native window vibrancy is active on Windows. */
+export const NATIVE_VIBRANCY_ATTRIBUTE = "data-native-vibrancy";
+
+/** `null` for any reply this build does not recognise. */
+export function parseWindowsVibrancy(value: unknown): WindowsVibrancyStatus | null {
+  if (typeof value !== "object" || value === null) return null;
+  const raw = value as Record<string, unknown>;
+  if (typeof raw.active !== "boolean" || typeof raw.kind !== "string") return null;
+  if (raw.reason !== null && raw.reason !== undefined && typeof raw.reason !== "string") return null;
+  const reason = typeof raw.reason === "string" && raw.reason.length > 0 ? raw.reason : null;
+  return { active: raw.active && reason === null, kind: raw.kind, reason };
+}
+
+const currentWindowsVibrancy = writable<WindowsVibrancyStatus | null>(null);
+
+export const windowsVibrancyStatus: Readable<WindowsVibrancyStatus | null> = {
+  subscribe: currentWindowsVibrancy.subscribe,
+};
+
+export function publishWindowsVibrancyStatus(status: WindowsVibrancyStatus | null): void {
+  currentWindowsVibrancy.set(status);
+}
+
+export interface WindowsVibrancyDeps {
+  readonly apply: (request: WindowsVibrancyRequest) => Promise<unknown>;
+  readonly warn: (source: string, message: string) => void;
+  readonly publish: (status: WindowsVibrancyStatus | null) => void;
+  readonly doc?: Document | null;
+}
+
+const defaultWindowsVibrancyDeps: WindowsVibrancyDeps = {
+  apply: (request) =>
+    invoke<unknown>("cmd_windows_vibrancy_apply", {
+      dark: request.dark,
+      reducedTransparency: request.reducedTransparency,
+    }),
+  warn: (source, message) => diagnostics.warn(source, message),
+  publish: publishWindowsVibrancyStatus,
+};
+
+function syncVibrancyAttribute(doc: Document | null, active: boolean): void {
+  const root = doc?.documentElement;
+  if (!root) return;
+  if (active) root.setAttribute(NATIVE_VIBRANCY_ATTRIBUTE, "active");
+  else root.removeAttribute(NATIVE_VIBRANCY_ATTRIBUTE);
+}
+
+/**
+ * Applies a single Windows vibrancy request and updates `data-native-vibrancy`
+ * on the document root. Never rejects.
+ */
+export async function applyWindowsVibrancy(
+  request: WindowsVibrancyRequest,
+  deps: WindowsVibrancyDeps = defaultWindowsVibrancyDeps,
+): Promise<WindowsVibrancyStatus> {
+  const doc = deps.doc !== undefined ? deps.doc : typeof document === "undefined" ? null : document;
+  let status: WindowsVibrancyStatus;
+  try {
+    const parsed = parseWindowsVibrancy(await deps.apply(request));
+    status = parsed ?? { active: false, kind: "none", reason: "The window sent back a vibrancy answer Waylode couldn't read." };
+  } catch (error) {
+    const copy = describeFailure({ verb: "apply", object: "Windows window translucency" }, error);
+    const reason = copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
+    status = { active: false, kind: "none", reason };
+  }
+  syncVibrancyAttribute(doc, status.active && !request.reducedTransparency);
+  deps.publish(status);
+  if (!request.reducedTransparency && !status.active && status.reason) {
+    deps.warn(NATIVE_RENDERING_SOURCE, `Windows translucency is not active. ${status.reason}`);
+  }
+  return status;
+}
+
+/**
+ * Keeps Windows DWM Mica/Acrylic in step with the resolved theme and reduced-
+ * transparency / forced-colors preferences. Inactive on non-Windows hosts.
+ */
+export function installWindowsVibrancy(deps: WindowsVibrancyDeps = defaultWindowsVibrancyDeps): () => void {
+  const doc = deps.doc !== undefined ? deps.doc : typeof document === "undefined" ? null : document;
+  const root = doc?.documentElement ?? null;
+  const view = doc?.defaultView ?? null;
+  const media = (query: string) => (view && typeof view.matchMedia === "function" ? view.matchMedia(query) : null);
+  const mReducedTransparency = media("(prefers-reduced-transparency: reduce)");
+  const mMoreContrast = media("(prefers-contrast: more)");
+  const mForcedColors = media("(forced-colors: active)");
+
+  let host: Pick<HostProfile, "os" | "native_material"> = { os: "other", native_material: false };
+  let theme: Theme = "dark";
+  let prefReduced = false;
+  let sent: WindowsVibrancyRequest | null = null;
+  let wanted: WindowsVibrancyRequest | null = null;
+  let forceNext = false;
+  let running = false;
+
+  const isReduced = (): boolean =>
+    prefReduced ||
+    root?.getAttribute("data-transparency") === "reduced" ||
+    mReducedTransparency?.matches === true ||
+    mMoreContrast?.matches === true ||
+    mForcedColors?.matches === true;
+
+  const drain = async () => {
+    if (running) return;
+    running = true;
+    try {
+      while (
+        wanted !== null &&
+        (forceNext || sent === null || wanted.dark !== sent.dark || wanted.reducedTransparency !== sent.reducedTransparency)
+      ) {
+        const next: WindowsVibrancyRequest = wanted;
+        forceNext = false;
+        sent = next;
+        await applyWindowsVibrancy(next, deps);
+      }
+    } finally {
+      running = false;
+    }
+  };
+
+  const update = (force = false) => {
+    if (host.os !== "windows" || !host.native_material) {
+      wanted = null;
+      syncVibrancyAttribute(doc, false);
+      return;
+    }
+    const reducedTransparency = isReduced();
+    // Paint opaque surfaces immediately when reduced transparency or forced
+    // colors turns on, without waiting for the IPC round-trip.
+    if (reducedTransparency) syncVibrancyAttribute(doc, false);
+    wanted = { dark: theme === "dark", reducedTransparency };
+    if (force) forceNext = true;
+    void drain();
+  };
+
+  const stops: (() => void)[] = [];
+  stops.push(
+    themeStore.subscribe((value) => {
+      theme = value;
+      update();
+    }),
+  );
+  stops.push(
+    interfaceStore.subscribe((value) => {
+      prefReduced = value.reduceTransparency;
+      update();
+    }),
+  );
+  stops.push(
+    hostPlatform.subscribe((value) => {
+      host = value;
+      update();
+    }),
+  );
+
+  const onMediaChange = () => update();
+  for (const query of [mReducedTransparency, mMoreContrast, mForcedColors]) {
+    if (!query) continue;
+    query.addEventListener("change", onMediaChange);
+    stops.push(() => query.removeEventListener("change", onMediaChange));
+  }
+  if (root && typeof MutationObserver !== "undefined") {
+    const observer = new MutationObserver(() => update());
+    observer.observe(root, { attributes: true, attributeFilter: ["data-transparency"] });
+    stops.push(() => observer.disconnect());
+  }
+  if (view && typeof view.addEventListener === "function") {
+    // Re-check OS Transparency Effects when the user returns to the window
+    // (e.g. after toggling Windows Settings -> Personalization -> Colors).
+    const onFocus = () => update(true);
+    view.addEventListener("focus", onFocus);
+    stops.push(() => view.removeEventListener("focus", onFocus));
+  }
+
+  return () => {
+    for (const stop of stops) stop();
   };
 }

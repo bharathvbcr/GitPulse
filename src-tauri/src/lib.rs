@@ -693,6 +693,7 @@ pub fn run() {
             workbench::cmd_inbox_decompose_task,
             host_platform::cmd_host_platform,
             native_rendering::cmd_native_rendering_apply,
+            native_rendering::cmd_windows_vibrancy_apply,
             browser::commands::cmd_browser_open,
             browser::commands::cmd_browser_set_bounds,
             browser::commands::cmd_browser_set_visible,

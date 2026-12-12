@@ -205,10 +205,13 @@ describe("macOS material", () => {
     const mediaRules = rulesOf(blockAfter(css.indexOf(MEDIA)));
     const attributeRules = rulesOf(css).filter((rule) => rule.selectors.some((selector) => selector.includes(ATTRIBUTE)));
 
-    /** `html.macos …` / `html.macos.light …` gain the attribute on their html compound. */
+    /** `html.macos …`, `html.gp-surface …`, and `html[data-native-vibrancy="active"]` gain the attribute on their html compound. */
     function mirror(selector: string): string {
-      const mirrored = selector.replace(/^html(\.macos(?:\.light)?)/, `html$1${ATTRIBUTE}`);
-      expect(mirrored, `not anchored on html.macos: ${selector}`).not.toBe(selector);
+      const mirrored = selector.replace(
+        /^html(\.(?:macos|gp-surface)(?:\.light)?|\[data-native-vibrancy="active"\])/,
+        `html$1${ATTRIBUTE}`,
+      );
+      expect(mirrored, `not anchored on html.macos / html.gp-surface / html[data-native-vibrancy="active"]: ${selector}`).not.toBe(selector);
       return mirrored;
     }
 
@@ -234,9 +237,13 @@ describe("macOS material", () => {
       const floatOptOut = (rules: Rule[]) =>
         rules.find(
           (rule) =>
-            rule.selectors.length === 1 &&
-            rule.selectors[0].includes('[class~="shadow-float"]') &&
-            rule.selectors[0].includes('[class~="shadow-pop"]'),
+            rule.selectors.length > 0 &&
+            rule.selectors.every(
+              (selector) =>
+                selector.includes('[class~="shadow-float"]') &&
+                selector.includes('[class~="shadow-pop"]') &&
+                !selector.includes(".gp-glass"),
+            ),
         );
       expect(floatOptOut(mediaRules)?.body).toContain("backdrop-filter: none;");
       expect(floatOptOut(attributeRules)?.body).toContain("backdrop-filter: none;");
@@ -327,12 +334,12 @@ describe("macOS material", () => {
     }
   });
 
-  it("gives the Windows window the base window plus its WebView2-only keys", () => {
+  it("gives the Windows window the base window plus its WebView2 and vibrancy keys", () => {
     const base = baseConf.app.windows[0];
     const win = winConf.app.windows[0];
     expect(winConf.app.windows).toHaveLength(1);
     expect(Object.keys(win).filter((key) => !(key in base)).sort()).toEqual(
-      [...WINDOWS_ONLY_WINDOW_KEYS].sort(),
+      [...WINDOWS_ONLY_WINDOW_KEYS, "backgroundColor", "transparent"].sort(),
     );
     for (const [key, value] of Object.entries(base)) {
       expect(win[key], `tauri.windows.conf.json drifted from the base window at "${key}"`).toEqual(
@@ -340,6 +347,8 @@ describe("macOS material", () => {
       );
     }
     for (const key of WINDOWS_ONLY_WINDOW_KEYS) expect(win[key]).toBeTruthy();
+    expect(win.transparent).toBe(true);
+    expect(win.backgroundColor).toBe("#00000000");
     // What a Windows build sees, after the merge replaces the array.
     const merged = (mergePatch(baseConf, winConf) as { app: { windows: object[] } }).app.windows[0];
     expect(merged).toEqual(win);

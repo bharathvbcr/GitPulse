@@ -2,19 +2,27 @@ import { describe, expect, it, vi } from "vitest";
 import { get } from "svelte/store";
 import {
   NATIVE_RENDERING_SOURCE,
+  NATIVE_VIBRANCY_ATTRIBUTE,
   applyNativeRendering,
+  applyWindowsVibrancy,
   failureStatus,
   installNativeRendering,
+  installWindowsVibrancy,
   nativeRenderingBoot,
   setNativeRenderingBoot,
   parseNativeRendering,
+  parseWindowsVibrancy,
   refusals,
   requestFor,
   type NativeRenderingDeps,
   type NativeRenderingStatus,
+  type WindowsVibrancyDeps,
+  type WindowsVibrancyRequest,
+  type WindowsVibrancyStatus,
 } from "./nativeRendering";
 import { interfaceStore } from "../stores/interfaceStore";
 import { resetHostPlatformForTests } from "../stores/platformStore";
+import { themeStore } from "../stores/themeStore";
 
 const OFF = { requested: false, active: false, reason: null };
 const on = { requested: true, active: true, reason: null };
@@ -229,5 +237,116 @@ describe("installNativeRendering", () => {
     await settle();
     stop();
     expect(calls).toEqual([false, true, false]);
+  });
+});
+
+describe("Windows vibrancy", () => {
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  function fakeDoc() {
+    const attrs = new Map<string, string>();
+    const root = {
+      setAttribute: (name: string, value: string) => {
+        attrs.set(name, value);
+      },
+      removeAttribute: (name: string) => {
+        attrs.delete(name);
+      },
+      getAttribute: (name: string) => attrs.get(name) ?? null,
+    };
+    return {
+      attrs,
+      doc: { documentElement: root, defaultView: null } as unknown as Document,
+    };
+  }
+
+  function winDeps(apply: WindowsVibrancyDeps["apply"], doc: Document) {
+    const warn = vi.fn<(source: string, message: string) => void>();
+    const publish = vi.fn<(status: WindowsVibrancyStatus | null) => void>();
+    return { apply, warn, publish, doc } satisfies WindowsVibrancyDeps;
+  }
+
+  it("parses valid vibrancy replies and rejects malformed or contradictory ones", () => {
+    expect(parseWindowsVibrancy({ active: true, kind: "mica-dark", reason: null })).toEqual({
+      active: true,
+      kind: "mica-dark",
+      reason: null,
+    });
+    expect(parseWindowsVibrancy({ active: true, kind: "mica-dark", reason: "disabled" })).toEqual({
+      active: false,
+      kind: "mica-dark",
+      reason: "disabled",
+    });
+    expect(parseWindowsVibrancy({ active: "yes", kind: "mica-dark", reason: null })).toBeNull();
+  });
+
+  it("stamps data-native-vibrancy on Windows when active and clears it when reduced transparency turns on", async () => {
+    const { attrs, doc } = fakeDoc();
+    const calls: WindowsVibrancyRequest[] = [];
+    const apply: WindowsVibrancyDeps["apply"] = async (req) => {
+      calls.push(req);
+      if (req.reducedTransparency) return { active: false, kind: "none", reason: null };
+      return { active: true, kind: req.dark ? "mica-dark" : "mica-light", reason: null };
+    };
+
+    resetHostPlatformForTests({
+      os: "windows",
+      dock_hiding: false,
+      browser_sessions: false,
+      native_material: true,
+      liquid_glass: false,
+      high_refresh: false,
+    });
+    interfaceStore.setReduceTransparency(false);
+    themeStore.setTheme("dark");
+
+    const stop = installWindowsVibrancy(winDeps(apply, doc));
+    await settle();
+    expect(calls[0]).toEqual({ dark: true, reducedTransparency: false });
+    expect(attrs.get(NATIVE_VIBRANCY_ATTRIBUTE)).toBe("active");
+
+    themeStore.setTheme("light");
+    await settle();
+    expect(calls[1]).toEqual({ dark: false, reducedTransparency: false });
+    expect(attrs.get(NATIVE_VIBRANCY_ATTRIBUTE)).toBe("active");
+
+    interfaceStore.setReduceTransparency(true);
+    // Cleared synchronously before the IPC round-trip finishes.
+    expect(attrs.has(NATIVE_VIBRANCY_ATTRIBUTE)).toBe(false);
+    await settle();
+    expect(calls[2]).toEqual({ dark: false, reducedTransparency: true });
+    expect(attrs.has(NATIVE_VIBRANCY_ATTRIBUTE)).toBe(false);
+
+    stop();
+    interfaceStore.setReduceTransparency(false);
+    themeStore.setTheme("dark");
+  });
+
+  it("does not invoke Windows vibrancy on macOS or Linux hosts", async () => {
+    const { attrs, doc } = fakeDoc();
+    const apply = vi.fn(async () => ({ active: true, kind: "mica-dark", reason: null }));
+    resetHostPlatformForTests({
+      os: "linux",
+      dock_hiding: false,
+      browser_sessions: false,
+      native_material: false,
+      liquid_glass: false,
+      high_refresh: false,
+    });
+    const stop = installWindowsVibrancy(winDeps(apply, doc));
+    await settle();
+    stop();
+    expect(apply).not.toHaveBeenCalled();
+    expect(attrs.has(NATIVE_VIBRANCY_ATTRIBUTE)).toBe(false);
+  });
+
+  it("clears data-native-vibrancy and logs a warning when the backend refuses vibrancy", async () => {
+    const { attrs, doc } = fakeDoc();
+    attrs.set(NATIVE_VIBRANCY_ATTRIBUTE, "active");
+    const d = winDeps(async () => ({ active: false, kind: "none", reason: "Windows transparency effects are disabled." }), doc);
+    const status = await applyWindowsVibrancy({ dark: true, reducedTransparency: false }, d);
+    expect(status.active).toBe(false);
+    expect(attrs.has(NATIVE_VIBRANCY_ATTRIBUTE)).toBe(false);
+    expect(d.warn).toHaveBeenCalledTimes(1);
   });
 });

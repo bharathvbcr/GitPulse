@@ -270,14 +270,17 @@ and a macOS **Window wallpaper** picker (`WallpaperSettings.svelte`,
 - **My themes shelf.** Saves the current look or retains imported
   `waylode-theme/1` / `gitpulse-theme/1` files (bounded to 24 entries, re-validated on read, and
   preserved across **Reset appearance**).
-- **Window wallpapers (macOS only).** Eleven seeded, static SVG backdrops (*Neural HUD*,
+- **Window wallpapers (cross-platform).** Eleven seeded, static SVG backdrops (*Neural HUD*,
   *Reactor*, *Hex plate*, *Circuit*, *Horizon*, *CRT*, *Blueprint*,
   *Nebula*, *Orbit*, *Skyline*, *Warp*) or a user-supplied raster image
   re-encoded through an offscreen canvas to a JPEG of at most `2560px` and
   stored in IndexedDB rather than the preference blob (SVG uploads are refused).
-  The backdrop paints on `body` beneath `--mac-shell-veil`, and is removed
-  automatically under Reduce Transparency, increased contrast, forced colors, or
-  the in-app **Reduced** material mode.
+  The backdrop paints on `body` beneath `--mac-shell-veil` on macOS, Windows,
+  and Linux, and is removed automatically under Reduce Transparency, increased
+  contrast, forced colors, or the in-app **Reduced** material mode. On macOS
+  and Windows (Mica/Acrylic), the window root also clears to transparent while
+  native desktop vibrancy is active; on Linux or when native vibrancy is
+  inactive, the page keeps an opaque base under the wallpaper and hue field.
 
 ## Motion and rendering
 

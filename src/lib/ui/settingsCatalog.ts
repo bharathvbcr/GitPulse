@@ -287,21 +287,18 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     section: "appearance",
     label: "Material intensity",
     keywords: "glass material translucent transparency opacity opaque thickness liquid plate vibrancy see through",
-    requires: "nativeMaterial",
   },
   {
     id: "float-blur",
     section: "appearance",
     label: "Float blur",
     keywords: "blur menus popovers dialogs backdrop glass frosted radius background blur performance",
-    requires: "nativeMaterial",
   },
   {
     id: "background-field",
     section: "appearance",
     label: "Background field",
     keywords: "background field hue color glow gradient blobs wallpaper tint vivid subtle off rotate",
-    requires: "nativeMaterial",
   },
   {
     id: "wallpaper",
@@ -309,14 +306,12 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     label: "Wallpaper",
     keywords:
       "wallpaper background image picture photo custom upload behind window desktop backdrop neural reactor hex circuit horizon crt scanlines blueprint nebula stars space orbit planet skyline city warp intensity strength fade dim brightness animate animated animation motion moving live video mp4 webm mov plugged battery",
-    requires: "nativeMaterial",
   },
   {
     id: "transparency",
     section: "appearance",
     label: "Transparency",
     keywords: "reduce transparency opaque translucent glass accessibility solid auto system",
-    requires: "nativeMaterial",
   },
   {
     id: "native-glass",

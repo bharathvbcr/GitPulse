@@ -184,10 +184,63 @@ describe("motionReasonText", () => {
     expect(motionReasonText(feed(MOTION_IDLE, 1, { wanted: false }))).toBeNull();
   });
 
-  it("has a line for every reason a reader can see", () => {
+  it("has a line for every reason a reader can see, using platform-neutral wording", () => {
     for (const reason of ["playing", "settling", "still", "reduce-transparency", "reduce-motion", "hidden", "refused", "unknown", "sensing-off", "battery", "thermal", "pressure", "busy"] as const) {
-      expect(motionReasonText({ ...MOTION_IDLE, reason })?.length ?? 0, reason).toBeGreaterThan(0);
+      const line = motionReasonText({ ...MOTION_IDLE, reason });
+      expect(line?.length ?? 0, reason).toBeGreaterThan(0);
+      expect(line, reason).not.toMatch(/\bMac\b/);
     }
+  });
+});
+
+describe("decideMotion: cross-platform telemetry degradation", () => {
+  const windowsAcPulse: HostLoadPulse = {
+    ...quietPulse,
+    power: "ac",
+    thermal: null,
+    pressure: "unavailable",
+    load_per_core: null,
+  };
+
+  it("Windows: plays on AC when thermal, pressure, and load are unavailable, and stops at once on battery", () => {
+    const running = feed(MOTION_IDLE, QUIET_PULSES, { hostOs: "windows", pulse: windowsAcPulse });
+    expect(running.play).toBe(true);
+    expect(running.reason).toBe("playing");
+
+    const onBattery = feed(running, 1, {
+      hostOs: "windows",
+      pulse: { ...windowsAcPulse, power: "battery" },
+    });
+    expect(onBattery.play).toBe(false);
+    expect(onBattery.reason).toBe("battery");
+  });
+
+  it("Windows: fails closed when power source cannot be read", () => {
+    const unknown = feed(MOTION_IDLE, QUIET_PULSES, {
+      hostOs: "windows",
+      pulse: { ...windowsAcPulse, power: null },
+    });
+    expect(unknown.play).toBe(false);
+    expect(unknown.reason).toBe("unknown");
+  });
+
+  it("Linux: plays when power and thermal are unavailable but load and pressure are quiet, and stops when busy", () => {
+    const linuxPulse: HostLoadPulse = {
+      ...quietPulse,
+      power: null,
+      thermal: null,
+      pressure: "normal",
+      load_per_core: 0.25,
+    };
+    const running = feed(MOTION_IDLE, QUIET_PULSES, { hostOs: "linux", pulse: linuxPulse });
+    expect(running.play).toBe(true);
+
+    const busy = feed(running, 1, {
+      hostOs: "linux",
+      pulse: { ...linuxPulse, load_per_core: BUSY_LOAD + 0.1 },
+    });
+    expect(busy.play).toBe(false);
+    expect(busy.reason).toBe("busy");
   });
 });
 
