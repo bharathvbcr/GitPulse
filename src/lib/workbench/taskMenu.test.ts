@@ -69,8 +69,20 @@ describe("taskMenuItems", () => {
     expect(ids).toContain("copy-agent");
     expect(menuPageItems(items, "root").map((item) => item.id)).not.toContain("copy-agent");
     expect(menuPageItems(items, "copy").map((item) => item.id)).toContain("copy-agent");
+    expect(ids).toContain("move-up");
+    expect(ids).toContain("move-down");
+    expect(items.find((item) => item.id === "move-up")).toMatchObject({ action: { kind: "moveUp" }, disabled: false });
+    expect(items.find((item) => item.id === "move-down")).toMatchObject({ action: { kind: "moveDown" }, disabled: false });
     expect(ids).toContain("move-menu");
     expect(ids).toContain("move-backlog");
+    const bounded = taskMenuItems({
+      cards: [card({ status: "ready" })],
+      column: "ready",
+      canMoveUp: false,
+      canMoveDown: false,
+    });
+    expect(bounded.find((item) => item.id === "move-up")?.disabled).toBe(true);
+    expect(bounded.find((item) => item.id === "move-down")?.disabled).toBe(true);
     expect(ids).toContain("priority-menu");
     expect(ids).toContain("priority-0");
     // Every value is listed. The one the task already has is marked and

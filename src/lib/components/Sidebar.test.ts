@@ -49,13 +49,14 @@ describe("Sidebar batch staging", () => {
 
 describe("Sidebar resize shell", () => {
   it("renders an accessible vertical separator with live value metadata", () => {
-    expect(source).toContain('role="separator"');
-    expect(source).toContain('aria-orientation="vertical"');
-    expect(source).toContain('aria-label="Resize sidebar"');
-    expect(source).toContain("aria-valuenow=");
-    expect(source).toContain("aria-valuemin={SIDEBAR_MIN_WIDTH}");
-    expect(source).toContain("aria-valuemax={SIDEBAR_MAX_WIDTH}");
-    expect(source).toContain("tabindex=\"0\"");
+    expect(source).toContain("<SplitHandle");
+    expect(source).toContain('orientation="vertical"');
+    expect(source).toContain('label="Resize sidebar"');
+    expect(source).toContain("valuenow=");
+    expect(source).toContain("valuemin={SIDEBAR_MIN_WIDTH}");
+    expect(source).toContain("valuemax={SIDEBAR_MAX_WIDTH}");
+    expect(source).toContain('stepStartLabel="Narrow sidebar"');
+    expect(source).toContain('stepEndLabel="Widen sidebar"');
   });
 
   it("resizes via pointer capture and keyboard steps, resetting on double-click", () => {

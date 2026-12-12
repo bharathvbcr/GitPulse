@@ -16,6 +16,7 @@
    * in Mavi preferences, and from any file chip or turn footer.
    */
   import { onMount } from "svelte";
+  import SplitHandle from "../SplitHandle.svelte";
   import { toastStore } from "../../stores/toastStore";
   import { MAX_MAVI_PANES, maviStore } from "../../mavi/store.svelte";
   import { hasAnyChange } from "../../mavi/changes";
@@ -312,20 +313,22 @@
   {#if railOpen}
     <div class="mavi-rail-col relative shrink-0" style:width="{maviPrefs.railWidth}px">
       <MaviRail onNew={startFreshThread} onOpen={open} onOpenSplit={openInSplit} />
-      <!-- Justified: WAI-ARIA window-splitter pattern — a focusable `separator` with aria-valuenow/min/max is interactive by spec, though the linter treats every `separator` as non-interactive. -->
-      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-      <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-      <div
-        role="separator"
-        aria-orientation="vertical"
-        aria-label="Resize threads panel"
-        tabindex="0"
-        aria-valuemin={MAVI_RAIL_WIDTH_BOUNDS.min}
-        aria-valuemax={MAVI_RAIL_WIDTH_BOUNDS.max}
-        aria-valuenow={maviPrefs.railWidth}
-        style:z-index={LAYERS.STICKY}
-        class="absolute top-0 right-[-3px] h-full w-[6px] cursor-col-resize hover:bg-accent/40 transition-colors"
+      <SplitHandle
+        orientation="vertical"
+        label="Resize threads panel"
+        valuemin={MAVI_RAIL_WIDTH_BOUNDS.min}
+        valuemax={MAVI_RAIL_WIDTH_BOUNDS.max}
+        valuenow={maviPrefs.railWidth}
+        zIndex={LAYERS.STICKY}
+        dragging={draggingRail}
+        class="absolute top-0 right-[-3px] h-full w-[6px] hover:bg-accent/40 transition-colors"
         title="Drag to resize · double-click to reset · ←/→ to nudge"
+        stepStartLabel="Narrow threads panel"
+        stepEndLabel="Widen threads panel"
+        canStepStart={maviPrefs.railWidth > MAVI_RAIL_WIDTH_BOUNDS.min}
+        canStepEnd={maviPrefs.railWidth < MAVI_RAIL_WIDTH_BOUNDS.max}
+        onStepStart={() => maviPrefs.setRailWidth(maviPrefs.railWidth - MAVI_RESIZE_STEP)}
+        onStepEnd={() => maviPrefs.setRailWidth(maviPrefs.railWidth + MAVI_RESIZE_STEP)}
         onpointerdown={startRailResize}
         onpointermove={moveRailResize}
         onpointerup={endRailResize}
@@ -334,7 +337,7 @@
         ondblclick={() => {
           if (Date.now() - lastRailDragEndAt > 250) maviPrefs.setRailWidth(MAVI_RAIL_WIDTH_BOUNDS.default);
         }}
-      ></div>
+      />
     </div>
   {/if}
 
@@ -385,20 +388,22 @@
 
   {#if changesOpen && record && thread && !focusedComposing}
     <div class="mavi-changes-col relative shrink-0" style:width="{maviPrefs.changesWidth}px">
-      <!-- Justified: WAI-ARIA window-splitter pattern — a focusable `separator` with aria-valuenow/min/max is interactive by spec, though the linter treats every `separator` as non-interactive. -->
-      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-      <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-      <div
-        role="separator"
-        aria-orientation="vertical"
-        aria-label="Resize changes panel"
-        tabindex="0"
-        aria-valuemin={MAVI_CHANGES_WIDTH_BOUNDS.min}
-        aria-valuemax={MAVI_CHANGES_WIDTH_BOUNDS.max}
-        aria-valuenow={maviPrefs.changesWidth}
-        style:z-index={LAYERS.STICKY}
-        class="absolute top-0 left-[-3px] h-full w-[6px] cursor-col-resize hover:bg-accent/40 transition-colors"
+      <SplitHandle
+        orientation="vertical"
+        label="Resize changes panel"
+        valuemin={MAVI_CHANGES_WIDTH_BOUNDS.min}
+        valuemax={MAVI_CHANGES_WIDTH_BOUNDS.max}
+        valuenow={maviPrefs.changesWidth}
+        zIndex={LAYERS.STICKY}
+        dragging={draggingChanges}
+        class="absolute top-0 left-[-3px] h-full w-[6px] hover:bg-accent/40 transition-colors"
         title="Drag to resize · double-click to reset · ←/→ to nudge"
+        stepStartLabel="Widen changes panel"
+        stepEndLabel="Narrow changes panel"
+        canStepStart={maviPrefs.changesWidth < MAVI_CHANGES_WIDTH_BOUNDS.max}
+        canStepEnd={maviPrefs.changesWidth > MAVI_CHANGES_WIDTH_BOUNDS.min}
+        onStepStart={() => maviPrefs.setChangesWidth(maviPrefs.changesWidth + MAVI_RESIZE_STEP)}
+        onStepEnd={() => maviPrefs.setChangesWidth(maviPrefs.changesWidth - MAVI_RESIZE_STEP)}
         onpointerdown={startChangesResize}
         onpointermove={moveChangesResize}
         onpointerup={endChangesResize}
@@ -407,7 +412,7 @@
         ondblclick={() => {
           if (Date.now() - lastChangesDragEndAt > 250) maviPrefs.setChangesWidth(MAVI_CHANGES_WIDTH_BOUNDS.default);
         }}
-      ></div>
+      />
       {#key record.key}
         <MaviChanges
           {thread}

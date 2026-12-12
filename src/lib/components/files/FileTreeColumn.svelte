@@ -5,6 +5,7 @@
   import { get } from "svelte/store";
   import { observeResize } from "../../dom/observeResize";
   import { LAYERS } from "../../ui/layers";
+  import SplitHandle from "../SplitHandle.svelte";
   import {
     FILE_TREE_DEFAULT_WIDTH,
     FILE_TREE_MIN_WIDTH,
@@ -135,35 +136,40 @@
 <div
   {@attach watchRow}
   data-file-tree-column
-  class="relative shrink-0 overflow-hidden {className}"
+  class="relative shrink-0 overflow-visible {className}"
   style="width: {displayed}px; min-width: {FILE_TREE_MIN_WIDTH}px; max-width: 50%"
 >
-  {@render children()}
+  <div class="h-full w-full overflow-hidden">
+    {@render children()}
+  </div>
 
-  <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-  <!-- Justified: the WAI-ARIA window-splitter pattern, the same one the
-       sidebar and the diff file rail use — a focusable `separator` with
-       aria-valuenow/min/max. The rule treats every separator as
-       non-interactive, which is true of the decorative ones. -->
-  <div
-    role="separator"
-    aria-orientation="vertical"
-    aria-label="Resize file tree"
-    tabindex="0"
-    aria-valuemin={FILE_TREE_MIN_WIDTH}
-    aria-valuemax={maxWidth}
-    aria-valuenow={displayed}
+  <SplitHandle
+    orientation="vertical"
+    label="Resize file tree"
+    valuemin={FILE_TREE_MIN_WIDTH}
+    valuemax={maxWidth}
+    valuenow={displayed}
     title="Drag to resize · double-click to reset · ←/→ to nudge"
-    style:z-index={LAYERS.STICKY}
-    class="absolute inset-y-0 right-0 w-2 cursor-col-resize touch-none hover:bg-accent/40 focus-visible:bg-accent/50 focus-visible:outline-hidden {dragging
-      ? 'bg-accent/50'
-      : ''}"
+    zIndex={LAYERS.STICKY}
+    {dragging}
+    stepStartLabel="Narrow file tree"
+    stepEndLabel="Widen file tree"
+    canStepStart={displayed > FILE_TREE_MIN_WIDTH}
+    canStepEnd={displayed < maxWidth}
+    onStepStart={() => {
+      rememberPane();
+      fileTreeColumn.setWidth(displayed - FILE_TREE_RESIZE_STEP, paneWidth, reserve);
+    }}
+    onStepEnd={() => {
+      rememberPane();
+      fileTreeColumn.setWidth(displayed + FILE_TREE_RESIZE_STEP, paneWidth, reserve);
+    }}
+    class="absolute inset-y-0 right-0 w-2 touch-none hover:bg-accent/40 focus-visible:bg-accent/50 focus-visible:outline-hidden"
     onpointerdown={startResize}
     onpointermove={moveResize}
     onpointerup={endResize}
     onpointercancel={endResize}
     onkeydown={resizeKeydown}
     ondblclick={resetWidth}
-  ></div>
+  />
 </div>

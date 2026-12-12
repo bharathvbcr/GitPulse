@@ -602,6 +602,8 @@ describe("RepoTabBar", () => {
         expect(tabMenu).not.toContain(label);
       }
       expect(tabMenu.match(/role="menuitem"/g)?.length ?? 0).toBeLessThanOrEqual(12);
+      // Inline single-click Move left / Move right steppers on the active tab pill.
+      expect(source).toContain("data-testid={`repo-tab-move-${dir}`}");
 
       // Its stacked-tab switcher lists checkouts, not group controls.
       expect(stackMenu).not.toContain("Collapse inactive");

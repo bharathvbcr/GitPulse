@@ -103,7 +103,7 @@ describe("TerminalDock", () => {
   it("sizes itself through the clamp rather than trusting the stored height", () => {
     expect(source).toContain("fitTerminalDockHeight($interfaceStore.terminalDockHeight");
     expect(source).toContain("fitTerminalDockHeight(TERMINAL_DOCK_MAX_HEIGHT, containerHeight, 0)");
-    expect(source).toContain("aria-valuemax={heightCeiling}");
+    expect(source).toContain("valuemax={heightCeiling}");
   });
 
   it("renders its height as CSS against the column, so a window resize moves it with the width", () => {
@@ -233,7 +233,8 @@ describe("TerminalDock modes", () => {
 
   it("hands the panel the mode and a toggle, and keeps its separator and testids", () => {
     expect(source).toContain('onToggleDockMode: () => panelModes.toggle("dock")');
-    expect(source).toContain('aria-label="Resize the dock"');
+    expect(source).toContain("<SplitHandle");
+    expect(source).toContain('label="Resize the dock"');
     expect(source).toContain("data-terminal-host={tab.id}");
     expect(source).toContain("data-terminal-dock");
   });

@@ -34,8 +34,9 @@ describe("SvgPreviewViewer contracts", () => {
     expect(source).not.toContain("{@html");
     expect(source).not.toMatch(/overflow-auto[^"]*items-center/);
     expect(source).toContain("withDigest: false");
-    expect(source).toContain('aria-orientation="horizontal"');
-    expect(source).toContain('aria-orientation="vertical"');
+    expect(source).toContain("<SplitHandle");
+    expect(source).toContain('orientation="horizontal"');
+    expect(source).toContain('orientation="vertical"');
     expect(source).toContain("use:fileSearchControl={previewSearchController}");
     expect(source).toContain("REVEAL_TTL_MS");
   });
