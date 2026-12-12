@@ -4788,8 +4788,9 @@ mod tests {
             println!("{place:<18} {command:<14} {count}");
         }
         assert!(!output.is_silent() || total > 0, "the guard did not run");
+        // Lowered from 4 to 3 once `worktree list` moved in-process via `gix_pool`.
         assert_eq!(
-            total, 4,
+            total, 3,
             "the hook's spend changed: {table:?}; if this is the hooks-half cut, lower the pin"
         );
     }
