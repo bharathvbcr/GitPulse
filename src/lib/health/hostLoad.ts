@@ -169,7 +169,7 @@ function pressureChip(pulse: HostLoadPulse | null): StatusChip | null {
       text: `Host load: ${bindingLabel(pulse.governor.binding)}${governing}${stale}`,
       tone: refused ? "danger" : "warn",
       title:
-        "Waylode is acting on a host reading other than memory pressure. Open Health for which one, its value and the threshold it crossed. Thresholds are in Settings, Agents, Host load.",
+        "Waylode is acting on a host reading other than memory pressure. Open Health for which one, its value and the threshold it crossed. Thresholds are in Settings → System & support → Host load.",
     };
   }
   return null;

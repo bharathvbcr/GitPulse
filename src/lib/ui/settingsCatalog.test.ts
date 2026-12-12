@@ -58,6 +58,13 @@ describe("matchSettings", () => {
     expect(matchSettings("dependabot").settings).toContain("auto-github-alerts");
     // The title-bar label does not say "local model"; the keyword column does.
     expect(matchSettings("local model").settings).toContain("harness-badges");
+    // Queries from the consolidated Terminal controls must still find the
+    // canonical Terminal entry after deduplication from Appearance.
+    expect(matchSettings("screen reader support").settings).toContain("terminal-input");
+    expect(matchSettings("prompt box under").settings).toContain("terminal-input");
+    expect(matchSettings("option as meta in terminals").settings).toContain("terminal-input");
+    expect(matchSettings("smooth mouse-wheel scrolling").settings).toContain("terminal-input");
+    expect(matchSettings("select to copy in terminals").settings).toContain("terminal-input");
   });
 
   it("is case-insensitive", () => {
