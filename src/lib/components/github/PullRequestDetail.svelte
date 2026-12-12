@@ -22,8 +22,21 @@
     openPullRequestWorktree,
     withVerdict,
   } from "../../github/prActions";
-  import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
+  import type {
+    PrMergeMethod,
+    PrReviewVerdict,
+    PullRequestDetail,
+    PullRequestDiff,
+    PullRequestDiscussion,
+  } from "../../github/types";
+  import {
+    buildDiscussionTimeline,
+    discussionTruncationSummary,
+    formatDiscussionTimestamp,
+    formatReviewState,
+  } from "../../github/prDiscussion";
   import { shortHash } from "../../format";
+  import MarkdownBody from "../MarkdownBody.svelte";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
   import {
     dispatchReviewCommentsToAgent,
@@ -119,10 +132,14 @@
       const result = await confirmAndRunPrAction(repoPath, action, slug, { pr: detail });
       if (!result) return;
       reviewBody = "";
+      loadedDiscussionKey = "";
       onChanged(`${result.output || done}${result.policy ? ` — ${verdictLabel(result.policy)}` : ""}`);
       // The list reload may drop this pull request and unmount the row; the
       // effect's teardown then cancels this read, so it is not wasted work.
       await load();
+      if (activeTab === "conversation" || activeTab === "files") {
+        void loadDiscussion(true);
+      }
     } catch (error) {
       actionError = action.kind === "merge"
         ? failure("merge", `#${number}`, error)
@@ -171,13 +188,23 @@
       `Merged #${number}.`,
     );
   }
-  let activeTab = $state<"overview" | "files">("overview");
+  let activeTab = $state<"overview" | "conversation" | "files">("overview");
   let diff = $state<PullRequestDiff | null>(null);
   let diffLoading = $state(false);
   let diffError = $state<string | null>(null);
   let diffGuard: AsyncGuard | null = null;
   let loadedDiffKey = "";
+  let discussion = $state<PullRequestDiscussion | null>(null);
+  let discussionLoading = $state(false);
+  let discussionError = $state<string | null>(null);
+  let discussionGuard: AsyncGuard | null = null;
+  let loadedDiscussionKey = "";
+  let focusFilePath = $state<string | null>(null);
+  let focusRequestId = $state(0);
   let sendingComments = $state(false);
+
+  const timeline = $derived(discussion ? buildDiscussionTimeline(discussion) : []);
+  const discussionTruncationNotice = $derived(discussion ? discussionTruncationSummary(discussion) : null);
 
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
@@ -235,21 +262,60 @@
     }
   }
 
-  function selectTab(tab: "overview" | "files") {
+  async function loadDiscussion(force = false) {
+    const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+    if (!force && loadedDiscussionKey === key && discussion !== null) return;
+    discussionGuard?.cancel();
+    const guard = createAsyncGuard();
+    discussionGuard = guard;
+    discussionLoading = true;
+    discussionError = null;
+    try {
+      const next = await invoke<PullRequestDiscussion>("cmd_github_pr_discussion", { repoPath, number });
+      if (guard.isLive()) {
+        discussion = next;
+        loadedDiscussionKey = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+      }
+    } catch (error) {
+      if (guard.isLive()) discussionError = failure("load", `#${number} conversation`, error);
+    } finally {
+      if (guard.isLive()) discussionLoading = false;
+    }
+  }
+
+  function selectTab(tab: "overview" | "conversation" | "files") {
     activeTab = tab;
-    if (tab === "files") void loadDiff();
+    if (tab === "conversation") void loadDiscussion();
+    if (tab === "files") {
+      void loadDiff();
+      void loadDiscussion();
+    }
+  }
+
+  function jumpToFile(filePath: string) {
+    focusFilePath = filePath;
+    focusRequestId += 1;
+    selectTab("files");
   }
 
   $effect(() => {
     void `${repoPath}:${number}`;
     diffGuard?.cancel();
+    discussionGuard?.cancel();
     activeTab = "overview";
     diff = null;
     diffLoading = false;
     diffError = null;
     loadedDiffKey = "";
+    discussion = null;
+    discussionLoading = false;
+    discussionError = null;
+    loadedDiscussionKey = "";
+    focusFilePath = null;
+    focusRequestId = 0;
     return () => {
       diffGuard?.cancel();
+      discussionGuard?.cancel();
     };
   });
 
@@ -257,6 +323,16 @@
     const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
     if (activeTab === "files" && detail && loadedDiffKey !== "" && loadedDiffKey !== key && !diffLoading && !diffError) {
       void loadDiff();
+    }
+    if (
+      (activeTab === "conversation" || activeTab === "files") &&
+      detail &&
+      loadedDiscussionKey !== "" &&
+      loadedDiscussionKey !== key &&
+      !discussionLoading &&
+      !discussionError
+    ) {
+      void loadDiscussion();
     }
   });
 </script>
@@ -302,6 +378,25 @@
         type="button"
         role="tab"
         class="gp-seg-btn px-2! text-micro"
+        aria-selected={activeTab === "conversation"}
+        data-active={activeTab === "conversation" ? "true" : "false"}
+        data-testid="pr-tab-conversation"
+        onclick={() => selectTab("conversation")}
+      >
+        {#if macos && activeTab === "conversation"}
+          <span
+            class="gp-liquid-selection gp-gpu"
+            aria-hidden="true"
+            in:receiveSelection={{ key: "pr-detail-view" }}
+            out:sendSelection={{ key: "pr-detail-view" }}
+          ></span>
+        {/if}
+        <span>Conversation{discussion ? ` (${timeline.length})` : ""}</span>
+      </button>
+      <button
+        type="button"
+        role="tab"
+        class="gp-seg-btn px-2! text-micro"
         aria-selected={activeTab === "files"}
         data-active={activeTab === "files" ? "true" : "false"}
         onclick={() => selectTab("files")}
@@ -317,7 +412,119 @@
         <span>Files ({detail.changed_files})</span>
       </button>
     </div>
-    {#if activeTab === "files"}
+    {#if activeTab === "conversation"}
+      {#if discussionLoading && !discussion}
+        <Skeleton variant="text" count={4} />
+      {:else if discussionError && !discussion}
+        <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert" data-testid="pr-discussion-error">
+          <span class="min-w-0 flex-1">{discussionError}</span>
+          <button
+            type="button"
+            class="gp-btn shrink-0"
+            data-size="sm"
+            data-testid="pr-discussion-retry"
+            onclick={() => void loadDiscussion(true)}
+          >Try again</button>
+        </div>
+      {:else if discussion}
+        {#if discussionError}
+          <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert" data-testid="pr-discussion-error">
+            <span class="min-w-0 flex-1">{discussionError}</span>
+            <button
+              type="button"
+              class="gp-btn shrink-0"
+              data-size="sm"
+              data-testid="pr-discussion-retry"
+              onclick={() => void loadDiscussion(true)}
+            >Try again</button>
+          </div>
+        {/if}
+        {#if discussionTruncationNotice}
+          <div class="gp-notice" data-tone="warn" role="status" data-testid="pr-discussion-truncated">
+            <span>{discussionTruncationNotice}</span>
+          </div>
+        {/if}
+        {#if timeline.length === 0}
+          <div class="text-textMuted italic py-2" data-testid="pr-discussion-empty">No conversation yet.</div>
+        {:else}
+          <div class="space-y-2.5 max-h-96 overflow-auto pr-1" data-testid="pr-discussion-timeline">
+            {#each timeline as item (item.id)}
+              {#if item.kind === "comment"}
+                <div class="rounded-lg border border-edge bg-surface/60 p-2.5 space-y-1.5" data-testid="pr-discussion-comment">
+                  <div class="flex flex-wrap items-center gap-1.5 text-micro font-mono text-textMuted">
+                    <span class="text-textPrimary font-semibold">{item.comment.author || "ghost"}</span>
+                    <span>commented</span>
+                    {#if item.comment.created_at}
+                      <span>· {formatDiscussionTimestamp(item.comment.created_at)}</span>
+                    {/if}
+                  </div>
+                  <MarkdownBody source={item.comment.body} class="text-xs text-textPrimary/90 font-sans leading-relaxed select-text" />
+                  {#if item.comment.body_truncated}
+                    <div class="text-micro text-warn">Comment truncated; open on GitHub for the rest.</div>
+                  {/if}
+                </div>
+              {:else if item.kind === "review"}
+                {@const badge = formatReviewState(item.review.state)}
+                <div class="rounded-lg border border-edge bg-surface/60 p-2.5 space-y-1.5" data-testid="pr-discussion-review">
+                  <div class="flex flex-wrap items-center gap-1.5 text-micro font-mono text-textMuted">
+                    <span class="text-textPrimary font-semibold">{item.review.author || "ghost"}</span>
+                    <span class="gp-chip" data-tone={badge.tone}>{badge.label}</span>
+                    {#if item.review.submitted_at}
+                      <span>· {formatDiscussionTimestamp(item.review.submitted_at)}</span>
+                    {/if}
+                  </div>
+                  {#if item.review.body.trim()}
+                    <MarkdownBody source={item.review.body} class="text-xs text-textPrimary/90 font-sans leading-relaxed select-text" />
+                    {#if item.review.body_truncated}
+                      <div class="text-micro text-warn">Review body truncated; open on GitHub for the rest.</div>
+                    {/if}
+                  {/if}
+                </div>
+              {:else}
+                {@const lineLabel = item.thread.line ?? item.thread.original_line}
+                <div class="rounded-lg border border-edge bg-surface/60 p-2.5 space-y-2" data-testid="pr-discussion-thread">
+                  <div class="flex flex-wrap items-center justify-between gap-2 text-micro">
+                    <button
+                      type="button"
+                      class="font-mono text-accent hover:underline text-left truncate"
+                      data-testid="pr-thread-jump"
+                      onclick={() => jumpToFile(item.thread.path)}
+                    >
+                      {item.thread.path}{lineLabel ? `:${lineLabel}` : ""}
+                    </button>
+                    <span class="flex flex-wrap items-center gap-1.5 shrink-0">
+                      {#if item.thread.is_resolved}
+                        <span class="gp-chip" data-tone="ok">Resolved</span>
+                      {/if}
+                      {#if item.thread.is_outdated}
+                        <span class="gp-chip" data-tone="warn">Outdated</span>
+                      {/if}
+                    </span>
+                  </div>
+                  {#each item.thread.comments as tc (tc.id)}
+                    <div class="space-y-1 pt-1.5 first:pt-0">
+                      <div class="flex flex-wrap items-center gap-1.5 text-micro font-mono text-textMuted">
+                        <span class="text-textPrimary font-semibold">{tc.author || "ghost"}</span>
+                        {#if tc.created_at}
+                          <span>· {formatDiscussionTimestamp(tc.created_at)}</span>
+                        {/if}
+                      </div>
+                      <MarkdownBody source={tc.body} class="text-xs text-textPrimary/90 font-sans leading-relaxed select-text" />
+                      {#if tc.body_truncated}
+                        <div class="text-micro text-warn">Comment truncated; open on GitHub for the rest.</div>
+                      {/if}
+                    </div>
+                  {/each}
+                  {#if item.thread.comments_truncated}
+                    <div class="text-micro text-warn">More replies exist on GitHub for this thread.</div>
+                  {/if}
+                </div>
+              {/if}
+            {/each}
+          </div>
+        {/if}
+      {/if}
+    {:else if activeTab === "files"}
       {#if diffLoading && !diff}
         <Skeleton variant="text" count={4} />
       {:else if diffError}
@@ -363,6 +570,12 @@
             </button>
           </div>
         {/if}
+        {#if discussionError}
+          <div class="gp-notice flex items-center justify-between gap-2" data-tone="warn" role="status">
+            <span class="min-w-0 flex-1">Inline GitHub threads unavailable: {discussionError}</span>
+            <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadDiscussion(true)}>Try again</button>
+          </div>
+        {/if}
         <UnifiedPatchView
           patch={diff.patch}
           truncated={diff.truncated}
@@ -371,11 +584,16 @@
           comments={prComments}
           onAddComment={addPrComment}
           onRemoveComment={removePrComment}
+          remoteThreads={discussion?.review_threads ?? []}
+          {focusFilePath}
+          {focusRequestId}
         />
       {/if}
     {:else}
       {#if detail.body.trim()}
-      <div class="max-h-48 overflow-auto whitespace-pre-wrap text-textPrimary/90 font-sans leading-relaxed">{detail.body}</div>
+      <div class="max-h-48 overflow-auto" data-testid="pr-detail-body">
+        <MarkdownBody source={detail.body} class="text-xs text-textPrimary/90 font-sans leading-relaxed select-text" />
+      </div>
       {#if detail.body_truncated}
         <div class="text-meta text-warn">The description is longer than shown here; open it on GitHub for the rest.</div>
       {/if}

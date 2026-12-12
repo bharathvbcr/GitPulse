@@ -84,4 +84,17 @@ describe("PullRequestDetail & UnifiedPatchView inline review comments", () => {
     expect(prSource).toContain('data-testid="pr-send-review-comments-mavi"');
     expect(prSource).toContain("Send {prComments.length} review comment");
   });
+
+  it("renders PR descriptions and lazy GraphQL conversation through MarkdownBody with jump links and retry controls", () => {
+    const prSource = readFileSync(new URL("./PullRequestDetail.svelte", import.meta.url), "utf8");
+    expect(prSource).toContain('import MarkdownBody from "../MarkdownBody.svelte"');
+    expect(prSource).toContain("<MarkdownBody source={detail.body}");
+    expect(prSource).toContain("detail.body_truncated");
+    expect(prSource).toContain('"cmd_github_pr_discussion"');
+    expect(prSource).toContain('data-testid="pr-tab-conversation"');
+    expect(prSource).toContain('data-testid="pr-discussion-retry"');
+    expect(prSource).toContain('data-testid="pr-discussion-truncated"');
+    expect(prSource).toContain('data-testid="pr-thread-jump"');
+    expect(prSource).toContain("remoteThreads={discussion?.review_threads ?? []}");
+  });
 });

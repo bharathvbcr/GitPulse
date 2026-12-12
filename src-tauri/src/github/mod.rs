@@ -2997,6 +2997,385 @@ pub fn fetch_pull_request_diff(
     Ok(parse_pr_diff(number, &patch))
 }
 
+/// Page and payload caps for a single pull request GraphQL discussion fetch.
+pub const PR_DISCUSSION_MAX_COMMENTS: usize = 100;
+pub const PR_DISCUSSION_MAX_REVIEWS: usize = 100;
+pub const PR_DISCUSSION_MAX_THREADS: usize = 100;
+pub const PR_DISCUSSION_MAX_THREAD_COMMENTS: usize = 50;
+pub const PR_DISCUSSION_BODY_BYTES: usize = PR_BODY_DISPLAY_BYTES;
+const PR_DISCUSSION_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// One top-level issue comment on a pull request.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestIssueComment {
+    pub id: String,
+    pub author: String,
+    pub body: String,
+    pub body_truncated: bool,
+    pub created_at: String,
+    pub url: String,
+}
+
+/// One submitted review on a pull request.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestReview {
+    pub id: String,
+    pub author: String,
+    pub state: String,
+    pub body: String,
+    pub body_truncated: bool,
+    pub submitted_at: String,
+    pub url: String,
+}
+
+/// One comment inside an inline pull request review thread.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestThreadComment {
+    pub id: String,
+    pub author: String,
+    pub body: String,
+    pub body_truncated: bool,
+    pub created_at: String,
+    pub url: String,
+}
+
+/// One inline review thread anchored to a file and diff line on a pull request.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestReviewThread {
+    pub id: String,
+    pub path: String,
+    pub line: Option<u64>,
+    pub original_line: Option<u64>,
+    pub diff_side: String,
+    pub is_resolved: bool,
+    pub is_outdated: bool,
+    pub comments: Vec<PullRequestThreadComment>,
+    pub comments_truncated: bool,
+}
+
+/// Lazily loaded discussion payload for one pull request via `gh api graphql`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestDiscussion {
+    pub number: u64,
+    pub comments: Vec<PullRequestIssueComment>,
+    pub reviews: Vec<PullRequestReview>,
+    pub review_threads: Vec<PullRequestReviewThread>,
+    pub comments_truncated: bool,
+    pub reviews_truncated: bool,
+    pub threads_truncated: bool,
+}
+
+#[derive(Deserialize)]
+struct GhGraphqlDiscussionResponse {
+    data: Option<GhGraphqlDiscussionData>,
+    #[serde(default)]
+    errors: Vec<GhGraphqlError>,
+}
+
+#[derive(Deserialize)]
+struct GhGraphqlError {
+    #[serde(default)]
+    message: String,
+}
+
+#[derive(Deserialize)]
+struct GhGraphqlDiscussionData {
+    repository: Option<GhGraphqlDiscussionRepo>,
+}
+
+#[derive(Deserialize)]
+struct GhGraphqlDiscussionRepo {
+    #[serde(rename = "pullRequest")]
+    pull_request: Option<GhGraphqlPullRequestDiscussion>,
+}
+
+#[derive(Deserialize)]
+struct GhGraphqlPageInfo {
+    #[serde(rename = "hasNextPage", default)]
+    has_next_page: bool,
+}
+
+#[derive(Deserialize)]
+struct GhGraphqlConnection<T> {
+    #[serde(rename = "pageInfo")]
+    page_info: Option<GhGraphqlPageInfo>,
+    #[serde(default = "Vec::new")]
+    nodes: Vec<Option<T>>,
+}
+
+#[derive(Deserialize)]
+struct GhGraphqlPullRequestDiscussion {
+    comments: Option<GhGraphqlConnection<GhGraphqlIssueComment>>,
+    reviews: Option<GhGraphqlConnection<GhGraphqlReview>>,
+    #[serde(rename = "reviewThreads")]
+    review_threads: Option<GhGraphqlConnection<GhGraphqlReviewThread>>,
+}
+
+#[derive(Deserialize)]
+struct GhGraphqlIssueComment {
+    #[serde(default)]
+    id: String,
+    author: Option<GhAuthor>,
+    #[serde(default)]
+    body: String,
+    #[serde(rename = "createdAt", default)]
+    created_at: String,
+    #[serde(default)]
+    url: String,
+}
+
+#[derive(Deserialize)]
+struct GhGraphqlReview {
+    #[serde(default)]
+    id: String,
+    author: Option<GhAuthor>,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    body: String,
+    #[serde(rename = "submittedAt")]
+    submitted_at: Option<String>,
+    #[serde(rename = "createdAt", default)]
+    created_at: String,
+    #[serde(default)]
+    url: String,
+}
+
+#[derive(Deserialize)]
+struct GhGraphqlReviewThread {
+    #[serde(default)]
+    id: String,
+    #[serde(rename = "isResolved", default)]
+    is_resolved: bool,
+    #[serde(rename = "isOutdated", default)]
+    is_outdated: bool,
+    #[serde(default)]
+    path: String,
+    line: Option<u64>,
+    #[serde(rename = "originalLine")]
+    original_line: Option<u64>,
+    #[serde(rename = "diffSide")]
+    diff_side: Option<String>,
+    comments: Option<GhGraphqlConnection<GhGraphqlIssueComment>>,
+}
+
+fn cap_gh_body(raw: &str, max_bytes: usize) -> (String, bool) {
+    let clean = sanitize_gh_body(raw);
+    if clean.len() <= max_bytes {
+        return (clean, false);
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !clean.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    (clean[..cut].to_string(), true)
+}
+
+/// Bounded GraphQL query fetching issue comments, submitted reviews, and inline
+/// review threads for one pull request in a single round trip.
+pub fn pr_discussion_graphql_query(number: u64) -> String {
+    format!(
+        "query($owner: String!, $name: String!) {{\
+          repository(owner: $owner, name: $name) {{\
+            pullRequest(number: {number}) {{\
+              comments(first: {PR_DISCUSSION_MAX_COMMENTS}) {{\
+                pageInfo {{ hasNextPage }}\
+                nodes {{ id author {{ login }} body createdAt url }}\
+              }}\
+              reviews(first: {PR_DISCUSSION_MAX_REVIEWS}) {{\
+                pageInfo {{ hasNextPage }}\
+                nodes {{ id author {{ login }} state body submittedAt createdAt url }}\
+              }}\
+              reviewThreads(first: {PR_DISCUSSION_MAX_THREADS}) {{\
+                pageInfo {{ hasNextPage }}\
+                nodes {{\
+                  id isResolved isOutdated path line originalLine diffSide\
+                  comments(first: {PR_DISCUSSION_MAX_THREAD_COMMENTS}) {{\
+                    pageInfo {{ hasNextPage }}\
+                    nodes {{ id author {{ login }} body createdAt url }}\
+                  }}\
+                }}\
+              }}\
+            }}\
+          }}\
+        }}"
+    )
+}
+
+/// Parses and bounds a `gh api graphql` pull request discussion payload.
+pub fn parse_pr_discussion(number: u64, raw: &str) -> Result<PullRequestDiscussion, String> {
+    let resp: GhGraphqlDiscussionResponse = serde_json::from_str(raw)
+        .map_err(|e| format!("could not parse gh pull-request discussion: {e}"))?;
+
+    let pr = resp
+        .data
+        .and_then(|d| d.repository)
+        .and_then(|r| r.pull_request);
+
+    let Some(pr) = pr else {
+        let detail = resp
+            .errors
+            .iter()
+            .map(|e| e.message.trim())
+            .filter(|m| !m.is_empty())
+            .collect::<Vec<_>>()
+            .join("; ");
+        if !detail.is_empty() {
+            return Err(bounded_error(detail));
+        }
+        return Err(format!("Pull request #{number} was not found on GitHub."));
+    };
+
+    let mut comments = Vec::new();
+    let mut comments_truncated = false;
+    if let Some(conn) = pr.comments {
+        comments_truncated = conn.page_info.is_some_and(|p| p.has_next_page)
+            || conn.nodes.len() > PR_DISCUSSION_MAX_COMMENTS;
+        for node in conn
+            .nodes
+            .into_iter()
+            .flatten()
+            .take(PR_DISCUSSION_MAX_COMMENTS)
+        {
+            let (body, body_truncated) = cap_gh_body(&node.body, PR_DISCUSSION_BODY_BYTES);
+            comments.push(PullRequestIssueComment {
+                id: node.id,
+                author: node.author.map(|a| a.login).unwrap_or_default(),
+                body,
+                body_truncated,
+                created_at: node.created_at,
+                url: node.url,
+            });
+        }
+    }
+
+    let mut reviews = Vec::new();
+    let mut reviews_truncated = false;
+    if let Some(conn) = pr.reviews {
+        reviews_truncated = conn.page_info.is_some_and(|p| p.has_next_page)
+            || conn.nodes.len() > PR_DISCUSSION_MAX_REVIEWS;
+        for node in conn
+            .nodes
+            .into_iter()
+            .flatten()
+            .take(PR_DISCUSSION_MAX_REVIEWS)
+        {
+            if node.state.eq_ignore_ascii_case("PENDING") {
+                continue;
+            }
+            let (body, body_truncated) = cap_gh_body(&node.body, PR_DISCUSSION_BODY_BYTES);
+            if node.state.eq_ignore_ascii_case("COMMENTED") && body.trim().is_empty() {
+                continue;
+            }
+            let submitted_at = node
+                .submitted_at
+                .filter(|s| !s.is_empty())
+                .unwrap_or(node.created_at);
+            reviews.push(PullRequestReview {
+                id: node.id,
+                author: node.author.map(|a| a.login).unwrap_or_default(),
+                state: node.state,
+                body,
+                body_truncated,
+                submitted_at,
+                url: node.url,
+            });
+        }
+    }
+
+    let mut review_threads = Vec::new();
+    let mut threads_truncated = false;
+    if let Some(conn) = pr.review_threads {
+        threads_truncated = conn.page_info.is_some_and(|p| p.has_next_page)
+            || conn.nodes.len() > PR_DISCUSSION_MAX_THREADS;
+        for node in conn
+            .nodes
+            .into_iter()
+            .flatten()
+            .take(PR_DISCUSSION_MAX_THREADS)
+        {
+            let mut thread_comments = Vec::new();
+            let mut thread_comments_truncated = false;
+            if let Some(c_conn) = node.comments {
+                thread_comments_truncated = c_conn.page_info.is_some_and(|p| p.has_next_page)
+                    || c_conn.nodes.len() > PR_DISCUSSION_MAX_THREAD_COMMENTS;
+                for c in c_conn
+                    .nodes
+                    .into_iter()
+                    .flatten()
+                    .take(PR_DISCUSSION_MAX_THREAD_COMMENTS)
+                {
+                    let (body, body_truncated) = cap_gh_body(&c.body, PR_DISCUSSION_BODY_BYTES);
+                    thread_comments.push(PullRequestThreadComment {
+                        id: c.id,
+                        author: c.author.map(|a| a.login).unwrap_or_default(),
+                        body,
+                        body_truncated,
+                        created_at: c.created_at,
+                        url: c.url,
+                    });
+                }
+            }
+            if thread_comments_truncated {
+                threads_truncated = true;
+            }
+            review_threads.push(PullRequestReviewThread {
+                id: node.id,
+                path: sanitize_gh_title(&node.path),
+                line: node.line,
+                original_line: node.original_line,
+                diff_side: node.diff_side.unwrap_or_default(),
+                is_resolved: node.is_resolved,
+                is_outdated: node.is_outdated,
+                comments: thread_comments,
+                comments_truncated: thread_comments_truncated,
+            });
+        }
+    }
+
+    Ok(PullRequestDiscussion {
+        number,
+        comments,
+        reviews,
+        review_threads,
+        comments_truncated,
+        reviews_truncated,
+        threads_truncated,
+    })
+}
+
+/// Lazily fetches issue comments, submitted reviews, and inline review threads
+/// for one pull request via a single bounded `gh api graphql` call. Read-only.
+pub fn fetch_pull_request_discussion(
+    repo_path: &str,
+    number: u64,
+) -> Result<PullRequestDiscussion, CommandError> {
+    if number == 0 {
+        return Err("Invalid pull request number".into());
+    }
+    let _repo = validate_repo(repo_path)?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let query = pr_discussion_graphql_query(number);
+    let out = capture_gh_graphql(&remote, &query, PR_DISCUSSION_TIMEOUT)
+        .map_err(|e| e.wrap(|m| bounded_error(m.to_string())))?;
+    let stdout = out.stdout_text();
+    if out.success {
+        return parse_pr_discussion(number, &stdout).map_err(CommandError::from);
+    }
+    let has_graphql_body = serde_json::from_str::<Value>(stdout.trim())
+        .is_ok_and(|v| v.get("data").is_some() || v.get("errors").is_some());
+    if has_graphql_body {
+        return parse_pr_discussion(number, &stdout).map_err(CommandError::from);
+    }
+    Err(CommandError::plain(bounded_error(gh_api_error_message(
+        &out,
+    ))))
+}
+
 /// What a review says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -4344,6 +4723,180 @@ mod tests {
             "cut before the 2-byte é"
         );
         assert!(parse_pr_view(b"not json").is_err());
+    }
+
+    #[test]
+    fn pr_discussion_parses_comments_reviews_and_threads() {
+        let json = serde_json::json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "comments": {
+                            "pageInfo": { "hasNextPage": false },
+                            "nodes": [{
+                                "id": "IC_1",
+                                "author": { "login": "ada" },
+                                "body": "Looks promising!",
+                                "createdAt": "2026-10-01T10:00:00Z",
+                                "url": "https://github.com/acme/gitpulse/pull/5#issuecomment-1"
+                            }]
+                        },
+                        "reviews": {
+                            "pageInfo": { "hasNextPage": false },
+                            "nodes": [
+                                {
+                                    "id": "PRR_pending",
+                                    "author": { "login": "bob" },
+                                    "state": "PENDING",
+                                    "body": "Draft",
+                                    "submittedAt": null,
+                                    "createdAt": "2026-10-01T10:01:00Z",
+                                    "url": "https://github.com/acme/gitpulse/pull/5#pullrequestreview-0"
+                                },
+                                {
+                                    "id": "PRR_empty_comment",
+                                    "author": { "login": "bob" },
+                                    "state": "COMMENTED",
+                                    "body": "   ",
+                                    "submittedAt": "2026-10-01T10:02:00Z",
+                                    "createdAt": "2026-10-01T10:02:00Z",
+                                    "url": "https://github.com/acme/gitpulse/pull/5#pullrequestreview-1"
+                                },
+                                {
+                                    "id": "PRR_approved",
+                                    "author": { "login": "carol" },
+                                    "state": "APPROVED",
+                                    "body": "Ship it!",
+                                    "submittedAt": "2026-10-01T11:00:00Z",
+                                    "createdAt": "2026-10-01T10:59:00Z",
+                                    "url": "https://github.com/acme/gitpulse/pull/5#pullrequestreview-2"
+                                }
+                            ]
+                        },
+                        "reviewThreads": {
+                            "pageInfo": { "hasNextPage": false },
+                            "nodes": [{
+                                "id": "PRRT_1",
+                                "isResolved": true,
+                                "isOutdated": false,
+                                "path": "src/auth.ts",
+                                "line": 42,
+                                "originalLine": 40,
+                                "diffSide": "RIGHT",
+                                "comments": {
+                                    "pageInfo": { "hasNextPage": false },
+                                    "nodes": [{
+                                        "id": "PRRC_1",
+                                        "author": { "login": "bob" },
+                                        "body": "Consider guarding null.",
+                                        "createdAt": "2026-10-01T10:05:00Z",
+                                        "url": "https://github.com/acme/gitpulse/pull/5#discussion_r1"
+                                    }]
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+
+        let discussion = parse_pr_discussion(5, &json.to_string()).unwrap();
+        assert_eq!(discussion.number, 5);
+        assert_eq!(discussion.comments.len(), 1);
+        assert_eq!(discussion.comments[0].author, "ada");
+        assert_eq!(discussion.reviews.len(), 1);
+        assert_eq!(discussion.reviews[0].id, "PRR_approved");
+        assert_eq!(discussion.reviews[0].state, "APPROVED");
+        assert_eq!(discussion.review_threads.len(), 1);
+        assert_eq!(discussion.review_threads[0].path, "src/auth.ts");
+        assert_eq!(discussion.review_threads[0].line, Some(42));
+        assert_eq!(discussion.review_threads[0].original_line, Some(40));
+        assert_eq!(discussion.review_threads[0].diff_side, "RIGHT");
+        assert!(discussion.review_threads[0].is_resolved);
+        assert!(!discussion.review_threads[0].is_outdated);
+        assert_eq!(discussion.review_threads[0].comments.len(), 1);
+        assert!(!discussion.comments_truncated);
+        assert!(!discussion.reviews_truncated);
+        assert!(!discussion.threads_truncated);
+    }
+
+    #[test]
+    fn pr_discussion_sets_truncation_flags_and_caps_bodies_on_char_boundary() {
+        let oversized = format!("{}é", "a".repeat(PR_DISCUSSION_BODY_BYTES - 1));
+        let json = serde_json::json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "comments": {
+                            "pageInfo": { "hasNextPage": true },
+                            "nodes": [{
+                                "id": "IC_big",
+                                "author": null,
+                                "body": oversized,
+                                "createdAt": "2026-10-01T10:00:00Z",
+                                "url": ""
+                            }]
+                        },
+                        "reviews": {
+                            "pageInfo": { "hasNextPage": true },
+                            "nodes": []
+                        },
+                        "reviewThreads": {
+                            "pageInfo": { "hasNextPage": false },
+                            "nodes": [{
+                                "id": "PRRT_trunc",
+                                "isResolved": false,
+                                "isOutdated": true,
+                                "path": "src/lib.rs",
+                                "line": null,
+                                "originalLine": 12,
+                                "diffSide": "LEFT",
+                                "comments": {
+                                    "pageInfo": { "hasNextPage": true },
+                                    "nodes": []
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+
+        let discussion = parse_pr_discussion(9, &json.to_string()).unwrap();
+        assert!(discussion.comments_truncated);
+        assert!(discussion.reviews_truncated);
+        assert!(discussion.threads_truncated);
+        assert!(discussion.comments[0].body_truncated);
+        assert_eq!(
+            discussion.comments[0].body.len(),
+            PR_DISCUSSION_BODY_BYTES - 1
+        );
+        assert_eq!(discussion.comments[0].author, "");
+        assert!(discussion.review_threads[0].comments_truncated);
+        assert!(discussion.review_threads[0].is_outdated);
+        assert_eq!(discussion.review_threads[0].line, None);
+    }
+
+    #[test]
+    fn pr_discussion_surfaces_graphql_errors_and_uses_host_flags_without_repo() {
+        let err_json = serde_json::json!({
+            "data": { "repository": { "pullRequest": null } },
+            "errors": [{ "message": "Could not resolve to a PullRequest with the number of 999." }]
+        });
+        let err = parse_pr_discussion(999, &err_json.to_string()).unwrap_err();
+        assert!(err.contains("Could not resolve to a PullRequest"));
+        assert!(parse_pr_discussion(1, "not json").is_err());
+
+        let ghe = GitHubRepoRef {
+            host: "git.example.com".to_string(),
+            owner: "acme".to_string(),
+            name: "app".to_string(),
+        };
+        let query = pr_discussion_graphql_query(42);
+        let args = gh_graphql_args(&ghe, &query);
+        assert!(args.iter().any(|a| a == "--hostname"));
+        assert!(args.iter().any(|a| a == "git.example.com"));
+        assert!(!args.iter().any(|a| a == "--repo" || a == "-R"));
     }
 
     /// The matcher must trust exactly github.com, *.github.com and *.ghe.com.

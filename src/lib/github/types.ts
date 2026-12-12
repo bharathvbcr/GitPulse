@@ -235,6 +235,61 @@ export interface PullRequestDiff {
   total_bytes: number;
 }
 
+/** Mirrors `PullRequestIssueComment` in src-tauri/src/github/mod.rs. */
+export interface PullRequestIssueComment {
+  id: string;
+  author: string;
+  body: string;
+  body_truncated: boolean;
+  created_at: string;
+  url: string;
+}
+
+/** Mirrors `PullRequestReview` in src-tauri/src/github/mod.rs. */
+export interface PullRequestReview {
+  id: string;
+  author: string;
+  state: string;
+  body: string;
+  body_truncated: boolean;
+  submitted_at: string;
+  url: string;
+}
+
+/** Mirrors `PullRequestThreadComment` in src-tauri/src/github/mod.rs. */
+export interface PullRequestThreadComment {
+  id: string;
+  author: string;
+  body: string;
+  body_truncated: boolean;
+  created_at: string;
+  url: string;
+}
+
+/** Mirrors `PullRequestReviewThread` in src-tauri/src/github/mod.rs. */
+export interface PullRequestReviewThread {
+  id: string;
+  path: string;
+  line: number | null;
+  original_line: number | null;
+  diff_side: string;
+  is_resolved: boolean;
+  is_outdated: boolean;
+  comments: PullRequestThreadComment[];
+  comments_truncated: boolean;
+}
+
+/** Mirrors `PullRequestDiscussion` in src-tauri/src/github/mod.rs (`gh api graphql`). */
+export interface PullRequestDiscussion {
+  number: number;
+  comments: PullRequestIssueComment[];
+  reviews: PullRequestReview[];
+  review_threads: PullRequestReviewThread[];
+  comments_truncated: boolean;
+  reviews_truncated: boolean;
+  threads_truncated: boolean;
+}
+
 export type PrReviewVerdict = "approve" | "request_changes" | "comment";
 export type PrMergeMethod = "merge" | "squash" | "rebase";
 

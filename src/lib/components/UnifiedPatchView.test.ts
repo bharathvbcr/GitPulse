@@ -24,4 +24,74 @@ describe("UnifiedPatchView", () => {
     expect(body).toContain("Show 400 more");
     expect(body).not.toContain("const line401");
   });
+
+  it("renders anchored remote review threads and surfaces outdated or unanchored threads separately", () => {
+    const patch = [
+      "diff --git a/src/auth.ts b/src/auth.ts",
+      "--- a/src/auth.ts",
+      "+++ b/src/auth.ts",
+      "@@ -10,2 +10,3 @@ export function check() {",
+      "   const ok = true;",
+      "+  if (!ok) throw new Error('bad');",
+      "   return ok;",
+    ].join("\n");
+
+    const { body } = render(UnifiedPatchView, {
+      props: {
+        patch,
+        truncated: true,
+        remoteThreads: [
+          {
+            id: "PRRT_anchored",
+            path: "src/auth.ts",
+            line: 11,
+            original_line: 11,
+            diff_side: "RIGHT",
+            is_resolved: true,
+            is_outdated: false,
+            comments: [
+              {
+                id: "PRRC_1",
+                author: "reviewer-a",
+                body: "Consider a typed error.",
+                body_truncated: false,
+                created_at: "2026-10-01T10:00:00Z",
+                url: "",
+              },
+            ],
+            comments_truncated: false,
+          },
+          {
+            id: "PRRT_outdated",
+            path: "src/legacy.ts",
+            line: null,
+            original_line: 77,
+            diff_side: "RIGHT",
+            is_resolved: false,
+            is_outdated: true,
+            comments: [
+              {
+                id: "PRRC_2",
+                author: "reviewer-b",
+                body: "Old line feedback.",
+                body_truncated: false,
+                created_at: "2026-10-01T09:00:00Z",
+                url: "",
+              },
+            ],
+            comments_truncated: false,
+          },
+        ],
+      },
+    });
+
+    expect(body).toContain('data-testid="unified-remote-thread"');
+    expect(body).toContain('data-testid="unified-file-remote-thread-count"');
+    expect(body).toContain("reviewer-a");
+    expect(body).toContain("Resolved");
+    expect(body).toContain('data-testid="unified-unanchored-threads"');
+    expect(body).toContain("src/legacy.ts:77");
+    expect(body).toContain("Outdated");
+    expect(body).toContain("Diff was truncated");
+  });
 });

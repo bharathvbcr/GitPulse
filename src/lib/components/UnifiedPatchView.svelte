@@ -1,7 +1,11 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import { ChevronDown, ChevronRight, FileDiff, Filter, MessageSquarePlus, Trash2 } from "@lucide/svelte";
   import { splitUnifiedPatch, type UnifiedFileStatus } from "../diff/unifiedPatch";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
+  import { anchorReviewThreads, formatDiscussionTimestamp } from "../github/prDiscussion";
+  import type { PullRequestReviewThread } from "../github/types";
+  import MarkdownBody from "./MarkdownBody.svelte";
 
   interface Props {
     patch: string;
@@ -13,6 +17,9 @@
     comments?: readonly ReviewComment[];
     onAddComment?: (input: Omit<AddReviewCommentInput, "scopeKey">) => void;
     onRemoveComment?: (id: string) => void;
+    remoteThreads?: readonly PullRequestReviewThread[];
+    focusFilePath?: string | null;
+    focusRequestId?: number;
   }
 
   let {
@@ -25,6 +32,9 @@
     comments = [],
     onAddComment,
     onRemoveComment,
+    remoteThreads = [],
+    focusFilePath = null,
+    focusRequestId = 0,
   }: Props = $props();
 
   let draftAnchor = $state<{
@@ -61,7 +71,9 @@
   }
 
   const files = $derived(splitUnifiedPatch(patch));
+  const anchoredThreads = $derived(anchorReviewThreads(files, remoteThreads));
   let fileFilter = $state("");
+  let containerEl = $state<HTMLDivElement | null>(null);
   const indexedFiles = $derived.by(() => {
     const query = fileFilter.trim().toLowerCase();
     return files
@@ -101,12 +113,43 @@
   $effect(() => {
     const initial: Record<string, boolean> = {};
     const expandAll = files.length <= defaultExpandLimit;
+    const targetPath = untrack(() => focusFilePath);
     for (let i = 0; i < files.length; i += 1) {
-      initial[`${i}:${files[i].path}`] = expandAll || i < 2;
+      const f = files[i];
+      const matchesTarget = Boolean(targetPath && (f.path === targetPath || f.oldPath === targetPath));
+      initial[`${i}:${f.path}`] = expandAll || i < 2 || matchesTarget;
     }
     expandedMap = initial;
     lineLimits = {};
     fileFilter = "";
+  });
+
+  $effect(() => {
+    void focusRequestId;
+    const targetPath = focusFilePath;
+    if (!targetPath || files.length === 0) return;
+    const matchIdx = files.findIndex((f) => f.path === targetPath || f.oldPath === targetPath);
+    if (matchIdx < 0) return;
+    const matchKey = `${matchIdx}:${files[matchIdx].path}`;
+    const currentExpanded = untrack(() => expandedMap);
+    if (!currentExpanded[matchKey]) {
+      expandedMap = { ...currentExpanded, [matchKey]: true };
+    }
+    if (untrack(() => fileFilter.trim())) {
+      fileFilter = "";
+    }
+    const root = untrack(() => containerEl);
+    if (root && typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => {
+        const nodes = root.querySelectorAll<HTMLElement>("[data-patch-file]");
+        for (const node of nodes) {
+          if (node.dataset.patchFile === files[matchIdx].path) {
+            node.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
+            break;
+          }
+        }
+      });
+    }
   });
 
   function isExpanded(key: string): boolean {
@@ -142,7 +185,7 @@
   }
 </script>
 
-<div class="space-y-2 text-meta">
+<div class="space-y-2 text-meta" bind:this={containerEl}>
   {#if redacted || truncated}
     <div class="flex flex-wrap items-center gap-2 rounded border border-warn/35 bg-warn/10 px-2.5 py-1.5 text-micro text-text">
       {#if redacted}
@@ -201,7 +244,11 @@
     <div class="space-y-1.5">
       {#each indexedFiles as { file, key } (key)}
         {@const open = isExpanded(key)}
-        <div class="rounded border border-border bg-background overflow-hidden">
+        {@const remoteFileCount = anchoredThreads.countByFile.get(file.path) ?? (file.oldPath ? (anchoredThreads.countByFile.get(file.oldPath) ?? 0) : 0)}
+        <div
+          class="rounded border bg-background overflow-hidden {focusFilePath && (file.path === focusFilePath || file.oldPath === focusFilePath) ? 'border-accent/65' : 'border-border'}"
+          data-patch-file={file.path}
+        >
           <button
             type="button"
             class="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 text-left hover:bg-background/80 transition-colors"
@@ -223,6 +270,11 @@
               </span>
             </span>
             <span class="flex items-center gap-2 shrink-0 font-mono text-micro">
+              {#if remoteFileCount > 0}
+                <span class="gp-chip" data-tone="neutral" data-testid="unified-file-remote-thread-count">
+                  {remoteFileCount} thread{remoteFileCount === 1 ? "" : "s"}
+                </span>
+              {/if}
               {#if fileCommentCount(file.path) > 0}
                 <span class="gp-chip" data-tone="accent" data-testid="unified-file-comment-count">
                   {fileCommentCount(file.path)} note{fileCommentCount(file.path) === 1 ? "" : "s"}
@@ -267,6 +319,7 @@
                       {@const lineNum = side === "old" ? (line.oldLine ?? 0) : (line.newLine ?? line.oldLine ?? 0)}
                       {@const rowKey = `${key}:${hunkIdx}:${lineIdx}`}
                       {@const lineComments = lineNum > 0 ? commentsForLine(file.path, lineNum, side) : []}
+                      {@const lineRemoteThreads = anchoredThreads.byRowKey.get(rowKey) ?? []}
                       <div
                         class="group flex items-stretch whitespace-pre {line.kind === 'add'
                           ? 'bg-ok/10 text-text'
@@ -302,6 +355,39 @@
                         <span class="w-5 shrink-0 text-center select-none">{line.kind === "add" ? "+" : line.kind === "del" ? "-" : line.kind === "meta" ? "\\" : " "}</span>
                         <span class="px-1.5 flex-1">{line.text}</span>
                       </div>
+                      {#each lineRemoteThreads as thread (thread.id)}
+                        <div
+                          class="mx-4 my-1.5 rounded border border-border bg-surface/80 px-2.5 py-2 font-sans text-micro text-textPrimary whitespace-normal space-y-2"
+                          data-testid="unified-remote-thread"
+                        >
+                          <div class="flex flex-wrap items-center gap-1.5 text-micro text-textMuted">
+                            <span class="font-mono text-textPrimary">{thread.path}:{thread.line ?? thread.original_line ?? "?"}</span>
+                            {#if thread.is_resolved}
+                              <span class="gp-chip" data-tone="ok">Resolved</span>
+                            {/if}
+                            {#if thread.is_outdated}
+                              <span class="gp-chip" data-tone="warn">Outdated</span>
+                            {/if}
+                          </div>
+                          {#each thread.comments as tc (tc.id)}
+                            <div class="space-y-1 pt-1.5 first:pt-0">
+                              <div class="flex flex-wrap items-center gap-1.5 text-micro text-textMuted font-mono">
+                                <span class="text-textPrimary font-semibold">{tc.author || "ghost"}</span>
+                                {#if tc.created_at}
+                                  <span>· {formatDiscussionTimestamp(tc.created_at)}</span>
+                                {/if}
+                              </div>
+                              <MarkdownBody source={tc.body} class="text-micro text-textPrimary/90 font-sans leading-relaxed select-text" />
+                              {#if tc.body_truncated}
+                                <div class="text-micro text-warn">Comment body truncated; open on GitHub for the rest.</div>
+                              {/if}
+                            </div>
+                          {/each}
+                          {#if thread.comments_truncated}
+                            <div class="text-micro text-warn">More replies exist on GitHub for this thread.</div>
+                          {/if}
+                        </div>
+                      {/each}
                       {#each lineComments as c (c.id)}
                         <div class="mx-4 my-1 flex items-start justify-between gap-2 rounded border border-accent/35 bg-accent/10 px-2.5 py-1.5 font-sans text-micro text-textPrimary" data-testid="unified-inline-comment">
                           <div class="min-w-0 flex-1">
@@ -372,6 +458,55 @@
           {/if}
         </div>
       {/each}
+    </div>
+  {/if}
+
+  {#if anchoredThreads.unanchored.length > 0}
+    <div class="rounded border border-border bg-background/80 p-2.5 space-y-2 font-sans" data-testid="unified-unanchored-threads">
+      <div class="flex flex-wrap items-center justify-between gap-2 text-micro">
+        <span class="font-semibold text-textPrimary">
+          Unanchored &amp; outdated review threads ({anchoredThreads.unanchored.length})
+        </span>
+        {#if truncated}
+          <span class="text-warn">Diff was truncated; some threads couldn't be anchored inline.</span>
+        {/if}
+      </div>
+      <div class="space-y-2">
+        {#each anchoredThreads.unanchored as thread (thread.id)}
+          <div class="rounded border border-border bg-surface/70 px-2.5 py-2 text-micro space-y-1.5">
+            <div class="flex flex-wrap items-center gap-1.5 font-mono text-textMuted">
+              <span class="text-textPrimary">
+                {thread.path}{thread.line ?? thread.original_line ? `:${thread.line ?? thread.original_line}` : ""}
+              </span>
+              {#if thread.is_resolved}
+                <span class="gp-chip" data-tone="ok">Resolved</span>
+              {/if}
+              {#if thread.is_outdated}
+                <span class="gp-chip" data-tone="warn">Outdated</span>
+              {:else}
+                <span class="gp-chip" data-tone="neutral">Not in diff</span>
+              {/if}
+            </div>
+            {#each thread.comments as tc (tc.id)}
+              <div class="space-y-1 pt-1.5 first:pt-0">
+                <div class="flex flex-wrap items-center gap-1.5 text-micro text-textMuted font-mono">
+                  <span class="text-textPrimary font-semibold">{tc.author || "ghost"}</span>
+                  {#if tc.created_at}
+                    <span>· {formatDiscussionTimestamp(tc.created_at)}</span>
+                  {/if}
+                </div>
+                <MarkdownBody source={tc.body} class="text-micro text-textPrimary/90 font-sans leading-relaxed select-text" />
+                {#if tc.body_truncated}
+                  <div class="text-micro text-warn">Comment body truncated; open on GitHub for the rest.</div>
+                {/if}
+              </div>
+            {/each}
+            {#if thread.comments_truncated}
+              <div class="text-micro text-warn">More replies exist on GitHub for this thread.</div>
+            {/if}
+          </div>
+        {/each}
+      </div>
     </div>
   {/if}
 </div>
