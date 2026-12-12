@@ -690,7 +690,423 @@ impl AssertionBackend for MacAssertionBackend {
     }
 }
 
-/// Manages an active IOKit power assertion with deadline timeout, renewal on extend,
+impl AssertionBackend for Box<dyn AssertionBackend> {
+    fn create(&self, kind: ScreenAssertionKind, timeout_secs: u64) -> Result<u32, String> {
+        (**self).create(kind, timeout_secs)
+    }
+
+    fn renew(&self, id: u32, timeout_secs: u64) -> Result<(), String> {
+        (**self).renew(id, timeout_secs)
+    }
+
+    fn release(&self, id: u32) -> Result<(), String> {
+        (**self).release(id)
+    }
+}
+
+/// Live Windows `SetThreadExecutionState` backend.
+///
+/// `SetThreadExecutionState` is thread-affine: clearing the state must happen
+/// on the exact OS thread that set it. Each active assertion therefore runs on
+/// a dedicated lightweight thread that sets `ES_CONTINUOUS | ES_SYSTEM_REQUIRED`
+/// (plus `ES_DISPLAY_REQUIRED` when `DisplaySleep` is requested), blocks until
+/// released or dropped, and clears back to `ES_CONTINUOUS` before exiting.
+#[cfg(target_os = "windows")]
+pub struct WindowsAssertionBackend {
+    next_id: std::sync::atomic::AtomicU32,
+    handles: std::sync::Mutex<std::collections::HashMap<u32, WindowsAssertionHandle>>,
+}
+
+#[cfg(target_os = "windows")]
+struct WindowsAssertionHandle {
+    tx: std::sync::mpsc::Sender<WindowsAssertionMsg>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "windows")]
+enum WindowsAssertionMsg {
+    Renew(u32),
+    Release,
+}
+
+#[cfg(target_os = "windows")]
+impl Default for WindowsAssertionBackend {
+    fn default() -> Self {
+        Self {
+            next_id: std::sync::atomic::AtomicU32::new(1),
+            handles: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl WindowsAssertionBackend {
+    fn flags_for(kind: ScreenAssertionKind) -> u32 {
+        use windows_sys::Win32::System::Power::{
+            ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
+        };
+        match kind {
+            ScreenAssertionKind::DisplaySleep => {
+                ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+            }
+            ScreenAssertionKind::SystemSleep => ES_CONTINUOUS | ES_SYSTEM_REQUIRED,
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl AssertionBackend for WindowsAssertionBackend {
+    fn create(&self, kind: ScreenAssertionKind, _timeout_secs: u64) -> Result<u32, String> {
+        use std::sync::mpsc;
+        use windows_sys::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS};
+
+        let flags = Self::flags_for(kind);
+        let (tx, rx) = mpsc::channel::<WindowsAssertionMsg>();
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+
+        let join = std::thread::Builder::new()
+            .name("waylode-win-awake".to_string())
+            .spawn(move || {
+                // SAFETY: `SetThreadExecutionState` is a standard Win32 kernel32 call
+                // that applies only to the calling thread.
+                let prev = unsafe { SetThreadExecutionState(flags) };
+                if prev == 0 {
+                    let _ = ready_tx.send(Err("SetThreadExecutionState returned 0".into()));
+                    return;
+                }
+                let _ = ready_tx.send(Ok(()));
+
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        WindowsAssertionMsg::Renew(renew_flags) => {
+                            let _ = unsafe { SetThreadExecutionState(renew_flags) };
+                        }
+                        WindowsAssertionMsg::Release => break,
+                    }
+                }
+                // Always clear the thread execution state before exit.
+                let _ = unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+            })
+            .map_err(|e| format!("failed to spawn Windows execution-state thread: {e}"))?;
+
+        match ready_rx.recv() {
+            Ok(Ok(())) => {
+                let id = self
+                    .next_id
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let mut map = self
+                    .handles
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                map.insert(
+                    id,
+                    WindowsAssertionHandle {
+                        tx,
+                        join: Some(join),
+                    },
+                );
+                Ok(id)
+            }
+            Ok(Err(err)) => {
+                let _ = join.join();
+                Err(err)
+            }
+            Err(_) => {
+                let _ = join.join();
+                Err("Windows execution-state thread exited before asserting".into())
+            }
+        }
+    }
+
+    fn renew(&self, id: u32, _timeout_secs: u64) -> Result<(), String> {
+        let map = self
+            .handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(handle) = map.get(&id) else {
+            return Err(format!("Windows sleep assertion {id} is not active"));
+        };
+        handle
+            .tx
+            .send(WindowsAssertionMsg::Renew(Self::flags_for(
+                ScreenAssertionKind::SystemSleep,
+            )))
+            .map_err(|_| "Windows sleep assertion thread is no longer running".to_string())
+    }
+
+    fn release(&self, id: u32) -> Result<(), String> {
+        let handle = {
+            let mut map = self
+                .handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.remove(&id)
+        };
+        if let Some(mut h) = handle {
+            let _ = h.tx.send(WindowsAssertionMsg::Release);
+            if let Some(join) = h.join.take() {
+                let _ = join.join();
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for WindowsAssertionBackend {
+    fn drop(&mut self) {
+        let handles: Vec<WindowsAssertionHandle> = {
+            let mut map = self
+                .handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.drain().map(|(_, h)| h).collect()
+        };
+        for mut h in handles {
+            let _ = h.tx.send(WindowsAssertionMsg::Release);
+            if let Some(join) = h.join.take() {
+                let _ = join.join();
+            }
+        }
+    }
+}
+
+/// Parses the `uint32` cookie returned by `gdbus call ... org.freedesktop.ScreenSaver.Inhibit`,
+/// e.g. `"(uint32 42,)"` -> `Some(42)`.
+#[cfg(any(target_os = "linux", test))]
+pub fn parse_gdbus_screensaver_cookie(stdout: &str) -> Option<u32> {
+    let trimmed = stdout.trim();
+    let inner = trimmed.strip_prefix('(')?.strip_suffix(')')?;
+    let first = inner.split(',').next()?.trim();
+    let num = first.strip_prefix("uint32").map(str::trim).unwrap_or(first);
+    num.parse::<u32>().ok()
+}
+
+/// Live Linux power-assertion backend using `systemd-inhibit` (preferred, with
+/// pipe-backed auto-release on crash) and D-Bus `org.freedesktop.ScreenSaver`
+/// via `gdbus` as fallback.
+#[cfg(target_os = "linux")]
+pub struct LinuxAssertionBackend {
+    next_id: std::sync::atomic::AtomicU32,
+    active: std::sync::Mutex<std::collections::HashMap<u32, LinuxInhibitor>>,
+}
+
+#[cfg(target_os = "linux")]
+enum LinuxInhibitor {
+    SystemdInhibit {
+        child: std::process::Child,
+        /// Closing stdin causes `cat` (and therefore `systemd-inhibit`) to exit
+        /// cleanly; if Waylode crashes, the kernel closes the pipe automatically.
+        stdin: Option<std::process::ChildStdin>,
+    },
+    ScreenSaverDbus {
+        cookie: u32,
+    },
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxInhibitor {
+    fn release(&mut self) -> Result<(), String> {
+        match self {
+            Self::SystemdInhibit { child, stdin } => {
+                // Close stdin first so `cat` exits immediately and releases the lock.
+                drop(stdin.take());
+                let deadline = std::time::Instant::now() + Duration::from_millis(250);
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) => return Ok(()),
+                        Ok(None) if std::time::Instant::now() < deadline => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Ok(None) => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return Ok(());
+                        }
+                        Err(e) => return Err(format!("systemd-inhibit wait failed: {e}")),
+                    }
+                }
+            }
+            Self::ScreenSaverDbus { cookie } => {
+                let arg = cookie.to_string();
+                let _ = crate::engine::process::capture_command(
+                    "gdbus",
+                    &[
+                        "call",
+                        "--session",
+                        "--dest",
+                        "org.freedesktop.ScreenSaver",
+                        "--object-path",
+                        "/org/freedesktop/ScreenSaver",
+                        "--method",
+                        "org.freedesktop.ScreenSaver.UnInhibit",
+                        &arg,
+                    ],
+                    None,
+                    Duration::from_secs(3),
+                    &[],
+                );
+                Ok(())
+            }
+        }
+    }
+
+    fn is_alive(&mut self) -> bool {
+        match self {
+            Self::SystemdInhibit { child, .. } => matches!(child.try_wait(), Ok(None)),
+            Self::ScreenSaverDbus { .. } => true,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Default for LinuxAssertionBackend {
+    fn default() -> Self {
+        Self {
+            next_id: std::sync::atomic::AtomicU32::new(1),
+            active: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxAssertionBackend {
+    fn try_systemd_inhibit(kind: ScreenAssertionKind) -> Result<LinuxInhibitor, String> {
+        use crate::procguard::LockedSpawn as _;
+        use std::process::{Command, Stdio};
+
+        let what = match kind {
+            ScreenAssertionKind::DisplaySleep => "--what=idle:sleep",
+            ScreenAssertionKind::SystemSleep => "--what=sleep:idle",
+        };
+        let mut cmd = Command::new("systemd-inhibit");
+        cmd.args([
+            what,
+            "--who=Waylode",
+            "--why=Waylode Keep Awake session",
+            "--mode=block",
+            "cat",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+        let mut child = cmd
+            .spawn_locked()
+            .map_err(|e| format!("systemd-inhibit spawn failed: {e}"))?;
+        let stdin = child.stdin.take();
+
+        // Give systemd-inhibit a short moment to fail fast if logind is absent.
+        std::thread::sleep(Duration::from_millis(30));
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!("systemd-inhibit exited immediately ({status})"));
+        }
+        Ok(LinuxInhibitor::SystemdInhibit { child, stdin })
+    }
+
+    fn try_dbus_screensaver() -> Result<LinuxInhibitor, String> {
+        let out = crate::engine::process::capture_command(
+            "gdbus",
+            &[
+                "call",
+                "--session",
+                "--dest",
+                "org.freedesktop.ScreenSaver",
+                "--object-path",
+                "/org/freedesktop/ScreenSaver",
+                "--method",
+                "org.freedesktop.ScreenSaver.Inhibit",
+                "Waylode",
+                "Waylode Keep Awake session",
+            ],
+            None,
+            Duration::from_secs(3),
+            &[],
+        )
+        .map_err(|e| format!("D-Bus org.freedesktop.ScreenSaver failed: {}", e.message()))?;
+        if !out.success {
+            return Err(format!(
+                "D-Bus org.freedesktop.ScreenSaver.Inhibit failed: {}",
+                out.stderr_text().trim()
+            ));
+        }
+        let cookie = parse_gdbus_screensaver_cookie(&out.stdout_text()).ok_or_else(|| {
+            format!(
+                "Could not parse ScreenSaver inhibit cookie from: {}",
+                out.stdout_text().trim()
+            )
+        })?;
+        Ok(LinuxInhibitor::ScreenSaverDbus { cookie })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl AssertionBackend for LinuxAssertionBackend {
+    fn create(&self, kind: ScreenAssertionKind, _timeout_secs: u64) -> Result<u32, String> {
+        let inhibitor = match Self::try_systemd_inhibit(kind) {
+            Ok(inh) => inh,
+            Err(systemd_err) => Self::try_dbus_screensaver().map_err(|dbus_err| {
+                format!("Could not acquire Linux sleep inhibitor ({systemd_err}; {dbus_err})")
+            })?,
+        };
+        let id = self
+            .next_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut map = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.insert(id, inhibitor);
+        Ok(id)
+    }
+
+    fn renew(&self, id: u32, _timeout_secs: u64) -> Result<(), String> {
+        let mut map = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(inhibitor) = map.get_mut(&id) else {
+            return Err(format!("Linux sleep inhibitor {id} is not active"));
+        };
+        if !inhibitor.is_alive() {
+            map.remove(&id);
+            return Err("Linux sleep inhibitor exited unexpectedly".into());
+        }
+        Ok(())
+    }
+
+    fn release(&self, id: u32) -> Result<(), String> {
+        let inhibitor = {
+            let mut map = self
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.remove(&id)
+        };
+        if let Some(mut inh) = inhibitor {
+            inh.release()?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for LinuxAssertionBackend {
+    fn drop(&mut self) {
+        let inhibitors: Vec<LinuxInhibitor> = {
+            let mut map = self
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.drain().map(|(_, inh)| inh).collect()
+        };
+        for mut inh in inhibitors {
+            let _ = inh.release();
+        }
+    }
+}
+
+/// Manages an active OS power assertion with deadline timeout, renewal on extend,
 /// and guaranteed release on drop/end.
 pub struct ScreenAwake<B: AssertionBackend> {
     backend: B,
@@ -702,6 +1118,20 @@ pub struct ScreenAwake<B: AssertionBackend> {
 impl ScreenAwake<MacAssertionBackend> {
     pub fn live() -> Self {
         Self::new(MacAssertionBackend)
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl ScreenAwake<WindowsAssertionBackend> {
+    pub fn live() -> Self {
+        Self::new(WindowsAssertionBackend::default())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl ScreenAwake<LinuxAssertionBackend> {
+    pub fn live() -> Self {
+        Self::new(LinuxAssertionBackend::default())
     }
 }
 
@@ -958,5 +1388,30 @@ AC Power:
                 "release:77",
             ]
         );
+    }
+
+    #[test]
+    fn parse_gdbus_screensaver_cookie_parses_valid_and_rejects_invalid_output() {
+        assert_eq!(parse_gdbus_screensaver_cookie("(uint32 42,)\n"), Some(42));
+        assert_eq!(
+            parse_gdbus_screensaver_cookie("(uint32 100001,)"),
+            Some(100001)
+        );
+        assert_eq!(parse_gdbus_screensaver_cookie("(7,)"), Some(7));
+        assert_eq!(parse_gdbus_screensaver_cookie(""), None);
+        assert_eq!(parse_gdbus_screensaver_cookie("(string 'nope',)"), None);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_assertion_backend_acquires_renews_and_releases_cleanly() {
+        let mut awake = ScreenAwake::<WindowsAssertionBackend>::live();
+        awake
+            .acquire(ScreenAssertionKind::SystemSleep, 3600)
+            .unwrap();
+        assert!(awake.is_active());
+        awake.renew(7200).unwrap();
+        awake.release().unwrap();
+        assert!(!awake.is_active());
     }
 }

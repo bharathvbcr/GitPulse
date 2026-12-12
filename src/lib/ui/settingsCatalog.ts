@@ -15,6 +15,7 @@ export type SettingRequirement =
   | "dockHiding"
   | "appleIntelligence"
   | "macos"
+  | "keepAwakeBasic"
   | "nativeMaterial"
   | "liquidGlass"
   | "highRefresh";
@@ -106,7 +107,7 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     section: "awake",
     label: "Keep Awake session",
     keywords: "keep awake lid closed sleep caffeinate start stop extend end timer ventilation bag surface",
-    requires: "macos",
+    requires: "keepAwakeBasic",
   },
   {
     id: "awake-setup",
@@ -127,7 +128,7 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     section: "awake",
     label: "Auto-keep-awake while agents run",
     keywords: "auto agents running cap grace idle automatic awake",
-    requires: "macos",
+    requires: "keepAwakeBasic",
   },
   {
     id: "awake-keep-screen",

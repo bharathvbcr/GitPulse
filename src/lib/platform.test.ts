@@ -145,6 +145,11 @@ describe("host platform envelope", () => {
         native_material: false,
         liquid_glass: false,
         high_refresh: false,
+        keep_awake_basic: true,
+        keep_awake_lid_closed: false,
+        desktop_notifications: false,
+        terminal_host_daemon: false,
+        agent_op_hooks: false,
       }),
     ).toEqual({
       os: "windows",
@@ -153,6 +158,11 @@ describe("host platform envelope", () => {
       native_material: false,
       liquid_glass: false,
       high_refresh: false,
+      keep_awake_basic: true,
+      keep_awake_lid_closed: false,
+      desktop_notifications: false,
+      terminal_host_daemon: false,
+      agent_op_hooks: false,
     });
     expect(
       parseHostPlatform({
@@ -162,6 +172,11 @@ describe("host platform envelope", () => {
         native_material: true,
         liquid_glass: true,
         high_refresh: true,
+        keep_awake_basic: true,
+        keep_awake_lid_closed: true,
+        desktop_notifications: true,
+        terminal_host_daemon: true,
+        agent_op_hooks: true,
       }),
     ).toEqual({
       os: "macos",
@@ -170,10 +185,23 @@ describe("host platform envelope", () => {
       native_material: true,
       liquid_glass: true,
       high_refresh: true,
+      keep_awake_basic: true,
+      keep_awake_lid_closed: true,
+      desktop_notifications: true,
+      terminal_host_daemon: true,
+      agent_op_hooks: true,
     });
   });
 
-  it.each(["liquid_glass", "high_refresh"] as const)(
+  it.each([
+    "liquid_glass",
+    "high_refresh",
+    "keep_awake_basic",
+    "keep_awake_lid_closed",
+    "desktop_notifications",
+    "terminal_host_daemon",
+    "agent_op_hooks",
+  ] as const)(
     "reads %s as false unless the backend sent exactly true",
     (field) => {
       expect(parseHostPlatform({ os: "macos" })[field]).toBe(false);

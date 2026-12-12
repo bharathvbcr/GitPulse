@@ -82,8 +82,8 @@ export function hostPlatformNow(): HostProfile {
 }
 
 /** Test seam: restores the module to its pre-load state. */
-export function resetHostPlatformForTests(next?: HostProfile): void {
+export function resetHostPlatformForTests(next?: Partial<HostProfile>): void {
   loaded = next !== undefined;
   inFlight = null;
-  publish(next ?? fallbackHostPlatform());
+  publish(next ? { ...fallbackHostPlatform(), ...next } : fallbackHostPlatform());
 }

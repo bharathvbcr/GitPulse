@@ -32,7 +32,9 @@
     KEEP_AWAKE_COPY,
     keepAwakeBackstopLabel,
     keepAwakeBrightnessRestoreRefused,
+    keepAwakeCapabilityStrip,
     keepAwakeRelaunchBrowserMessage,
+    keepAwakeTierLabel,
     keepAwakeUnavailableNotice,
     osDisplayName,
   } from "../ui/platformCopy";
@@ -106,8 +108,18 @@
     { value: "1800", label: "30m", title: "End lid-closed session after 30 minutes at Serious thermal state" },
   ] as const;
 
+  const NATIVE_SESSION_PRESETS = [
+    { value: "3600", label: "1h", title: "Keep awake for 1 hour" },
+    { value: "7200", label: "2h", title: "Keep awake for 2 hours" },
+    { value: "14400", label: "4h", title: "Keep awake for 4 hours" },
+    { value: "auto", label: "Until agents finish", title: "Stay awake until active agent runs finish" },
+  ] as const;
+
   const any = (ids: readonly string[]) => ids.some((id) => shown(id));
-  const isMac = $derived($hostPlatform.os === "macos");
+  const hasBasicAwake = $derived($hostPlatform.keep_awake_basic);
+  const hasLidClosed = $derived($hostPlatform.keep_awake_lid_closed);
+  const capabilityStrip = $derived(keepAwakeCapabilityStrip($hostPlatform.os));
+  let nativePreset = $state<"3600" | "7200" | "14400" | "auto">("3600");
 
   let config = $state<AwakeConfig>(defaultAwakeConfig());
   let snapshot = $state<AwakeSnapshot | null>(null);
@@ -139,19 +151,28 @@
   }
 
   async function refreshAll() {
-    if (!isMac || !isTauri() || loading) return;
+    if (!hasBasicAwake || !isTauri() || loading) return;
     loading = true;
     try {
-      const [statusResult, settingsResult, setupResult, appsResult] = await Promise.all([
-        awakeStatus(),
-        awakeSettingsGet(),
-        awakeSetupCommands(),
-        awakeRunningApps(),
-      ]);
-      snapshot = statusResult;
-      setupInfo = setupResult;
-      runningApps = appsResult;
-      syncDrafts(settingsResult);
+      if (hasLidClosed) {
+        const [statusResult, settingsResult, setupResult, appsResult] = await Promise.all([
+          awakeStatus(),
+          awakeSettingsGet(),
+          awakeSetupCommands(),
+          awakeRunningApps(),
+        ]);
+        snapshot = statusResult;
+        setupInfo = setupResult;
+        runningApps = appsResult;
+        syncDrafts(settingsResult);
+      } else {
+        const [statusResult, settingsResult] = await Promise.all([
+          awakeStatus(),
+          awakeSettingsGet(),
+        ]);
+        snapshot = statusResult;
+        syncDrafts(settingsResult);
+      }
       error = null;
     } catch (cause) {
       error = formatError(cause);
@@ -161,19 +182,23 @@
   }
 
   async function refreshStatusAndApps() {
-    if (!isMac || !isTauri()) return;
+    if (!hasBasicAwake || !isTauri()) return;
     try {
-      const [nextStatus, nextApps] = await Promise.all([awakeStatus(), awakeRunningApps()]);
-      snapshot = nextStatus;
-      setupInfo = nextStatus.sudoers;
-      runningApps = nextApps;
+      if (hasLidClosed) {
+        const [nextStatus, nextApps] = await Promise.all([awakeStatus(), awakeRunningApps()]);
+        snapshot = nextStatus;
+        setupInfo = nextStatus.sudoers;
+        runningApps = nextApps;
+      } else {
+        snapshot = await awakeStatus();
+      }
     } catch (cause) {
       error = formatError(cause);
     }
   }
 
   async function refreshSetupOnly() {
-    if (!isMac || !isTauri() || busy) return;
+    if (!hasLidClosed || !isTauri() || busy) return;
     busy = true;
     error = null;
     try {
@@ -212,21 +237,29 @@
     await saveConfig({ ...config, ...patch });
   }
 
-  async function startTimed() {
+  async function startTimed(durationOverrideSecs?: number) {
     if (busy || !isTauri()) return;
     busy = true;
     error = null;
     try {
       snapshot = await awakeStart({
-        durationSecs: config.default_duration_secs,
+        durationSecs: durationOverrideSecs ?? config.default_duration_secs,
         autoAgents: false,
         screenAwake: config.keep_screen_awake,
       });
-      setupInfo = snapshot.sudoers;
+      if (hasLidClosed) setupInfo = snapshot.sudoers;
     } catch (cause) {
       error = formatError(cause);
     } finally {
       busy = false;
+    }
+  }
+
+  async function startNativeSelected() {
+    if (nativePreset === "auto") {
+      await startAuto();
+    } else {
+      await startTimed(Number(nativePreset));
     }
   }
 
@@ -408,7 +441,7 @@
   }
 
   $effect(() => {
-    if (!active || !isMac || !isTauri()) return;
+    if (!active || !hasBasicAwake || !isTauri()) return;
     void refreshAll();
     const stopTimer = createAdaptiveTimer(() => {
       if (snapshot?.active) void refreshStatusAndApps();
@@ -446,15 +479,36 @@
 </script>
 
 <div class="flex flex-col gap-4" data-awake-settings>
-  {#if !isMac && !filtering}
+  {#if !hasBasicAwake && !filtering}
     <div class="gp-notice" data-tone="info" role="status" data-awake-unsupported>
       <div class="min-w-0 flex-1">
-        {keepAwakeUnavailableNotice()}
+        {keepAwakeUnavailableNotice($hostPlatform.os)}
       </div>
     </div>
   {/if}
 
-  {#if isMac && !filtering}
+  {#if hasBasicAwake && !hasLidClosed && !filtering}
+    <div
+      class="rounded-xl border border-edge bg-surfaceHover/35 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2"
+      data-testid="awake-capability-strip"
+    >
+      <div class="flex flex-wrap items-center gap-2">
+        <span class="gp-chip" data-tone="ok" data-kind="label">
+          {capabilityStrip.adapter}
+        </span>
+        <span class="gp-pill text-textMuted">
+          {capabilityStrip.scope}
+        </span>
+      </div>
+      {#if capabilityStrip.excludedNote}
+        <span class="text-micro text-textMuted">
+          {capabilityStrip.excludedNote}
+        </span>
+      {/if}
+    </div>
+  {/if}
+
+  {#if hasLidClosed && !filtering}
     <div class="gp-notice" data-tone="warn" role="note" data-testid="awake-ventilation-notice">
       <AlertTriangle size={14} class="shrink-0 mt-0.5" />
       <div class="min-w-0 flex-1">
@@ -488,7 +542,7 @@
         type="button"
         class="gp-btn inline-flex items-center gap-1"
         data-size="sm"
-        disabled={busy || loading || !isMac}
+        disabled={busy || loading || !hasBasicAwake}
         onclick={() => void refreshAll()}
       >
         <RefreshCw size={11} class={loading ? "animate-spin" : ""} />
@@ -517,35 +571,35 @@
             {/if}
           </div>
           <span class="text-micro text-textMuted">
-            {snapshot?.tier === "lidClosedPmset"
-              ? "Tier: Lid-closed (pmset)"
-              : "Tier: Unprivileged assertion (lid open / docked)"}
+            {keepAwakeTierLabel($hostPlatform.os, snapshot?.tier === "lidClosedPmset")}
           </span>
         </div>
 
         {#if snapshot}
-          <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 text-micro text-textMuted">
-            <div>{describeLidState(snapshot.lidState)}</div>
-            <div class="flex items-center gap-1">
-              <BatteryCharging size={11} />
-              <span>
-                {snapshot.batteryPct !== null ? `${snapshot.batteryPct}%` : "No battery %"}
-                {snapshot.batteryCharging ? " (charging)" : ""}
-                {snapshot.instantWatts !== null ? ` · ${snapshot.instantWatts.toFixed(1)}W` : ""}
-              </span>
+          {#if hasLidClosed}
+            <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 text-micro text-textMuted">
+              <div>{describeLidState(snapshot.lidState)}</div>
+              <div class="flex items-center gap-1">
+                <BatteryCharging size={11} />
+                <span>
+                  {snapshot.batteryPct !== null ? `${snapshot.batteryPct}%` : "No battery %"}
+                  {snapshot.batteryCharging ? " (charging)" : ""}
+                  {snapshot.instantWatts !== null ? ` · ${snapshot.instantWatts.toFixed(1)}W` : ""}
+                </span>
+              </div>
+              <div class="flex items-center gap-1">
+                <Thermometer size={11} />
+                <span>Thermal: {describeThermal(snapshot.thermalState)}</span>
+              </div>
+              <div>
+                LPM: {snapshot.lowPowerMode === null ? "Unknown" : snapshot.lowPowerMode ? "On" : "Off"}
+                {#if snapshot.frozenCount > 0} · {snapshot.frozenCount} frozen{/if}
+                {#if snapshot.dockerFrozen} · Docker paused{/if}
+              </div>
             </div>
-            <div class="flex items-center gap-1">
-              <Thermometer size={11} />
-              <span>Thermal: {describeThermal(snapshot.thermalState)}</span>
-            </div>
-            <div>
-              LPM: {snapshot.lowPowerMode === null ? "Unknown" : snapshot.lowPowerMode ? "On" : "Off"}
-              {#if snapshot.frozenCount > 0} · {snapshot.frozenCount} frozen{/if}
-              {#if snapshot.dockerFrozen} · Docker paused{/if}
-            </div>
-          </div>
+          {/if}
 
-          {#if snapshot.foreignSleepDisabled}
+          {#if hasLidClosed && snapshot.foreignSleepDisabled}
             <div class="gp-notice" data-tone="warn" role="status">
               <ShieldAlert size={13} class="shrink-0 mt-0.5" />
               <div class="min-w-0 flex-1">
@@ -570,54 +624,85 @@
           {/each}
         {/if}
 
-        <div class="flex flex-wrap items-center gap-2 pt-1">
-          {#if snapshot?.active}
-            <button
-              type="button"
-              class="gp-btn inline-flex items-center gap-1"
-              data-size="sm"
-              disabled={busy}
-              onclick={() => void extendSession(1800)}
-            >
-              <Plus size={11} />
-              +30m
-            </button>
-            <button
-              type="button"
-              class="gp-btn inline-flex items-center gap-1"
-              data-variant="danger"
-              data-size="sm"
-              disabled={busy}
-              onclick={() => void endSession()}
-            >
-              <Square size={11} />
-              End Keep Awake
-            </button>
-          {:else}
+        {#if !hasLidClosed && !snapshot?.active}
+          <div class="flex flex-wrap items-center justify-between gap-2 pt-1" data-testid="awake-native-timer">
+            <SettingSegment
+              ariaLabel="Keep Awake session duration"
+              size="sm"
+              options={NATIVE_SESSION_PRESETS}
+              value={nativePreset}
+              disabled={busy || !hasBasicAwake}
+              onselect={(v) => {
+                nativePreset = v as "3600" | "7200" | "14400" | "auto";
+              }}
+            />
             <button
               type="button"
               class="gp-btn inline-flex items-center gap-1"
               data-variant="primary"
               data-size="sm"
-              disabled={busy || !isMac}
-              onclick={() => void startTimed()}
+              disabled={busy || !hasBasicAwake}
+              onclick={() => void startNativeSelected()}
             >
               <Play size={11} />
-              Start ({formatRemainingSecs(config.default_duration_secs)})
+              Start Keep Awake
             </button>
-            <button
-              type="button"
-              class="gp-btn inline-flex items-center gap-1"
-              data-size="sm"
-              disabled={busy || !isMac}
-              onclick={() => void startAuto()}
-            >
-              <Cpu size={11} />
-              Start auto (while agents run)
-            </button>
+          </div>
+          <p class="text-micro text-textMuted">
+            Prevents idle sleep while your session is active and releases the OS sleep lock automatically when the timer ends or Waylode exits.
+          </p>
+        {:else}
+          <div class="flex flex-wrap items-center gap-2 pt-1">
+            {#if snapshot?.active}
+              <button
+                type="button"
+                class="gp-btn inline-flex items-center gap-1"
+                data-size="sm"
+                disabled={busy}
+                onclick={() => void extendSession(1800)}
+              >
+                <Plus size={11} />
+                +30m
+              </button>
+              <button
+                type="button"
+                class="gp-btn inline-flex items-center gap-1"
+                data-variant="danger"
+                data-size="sm"
+                disabled={busy}
+                onclick={() => void endSession()}
+              >
+                <Square size={11} />
+                End Keep Awake
+              </button>
+            {:else}
+              <button
+                type="button"
+                class="gp-btn inline-flex items-center gap-1"
+                data-variant="primary"
+                data-size="sm"
+                disabled={busy || !hasBasicAwake}
+                onclick={() => void startTimed()}
+              >
+                <Play size={11} />
+                Start ({formatRemainingSecs(config.default_duration_secs)})
+              </button>
+              <button
+                type="button"
+                class="gp-btn inline-flex items-center gap-1"
+                data-size="sm"
+                disabled={busy || !hasBasicAwake}
+                onclick={() => void startAuto()}
+              >
+                <Cpu size={11} />
+                Start auto (while agents run)
+              </button>
+            {/if}
+          </div>
+          {#if hasLidClosed}
+            <p class="text-micro text-textMuted">{VENTILATION_SAFETY_NOTICE}.</p>
           {/if}
-        </div>
-        <p class="text-micro text-textMuted">{VENTILATION_SAFETY_NOTICE}.</p>
+        {/if}
       </div>
     </div>
   </section>
@@ -634,7 +719,7 @@
         type="button"
         class="gp-btn inline-flex items-center gap-1"
         data-size="sm"
-        disabled={busy || !isMac}
+        disabled={busy || !hasLidClosed}
         onclick={() => void refreshSetupOnly()}
       >
         <RefreshCw size={11} />
@@ -729,7 +814,10 @@
     hidden={!any(["awake-default-duration", "awake-auto-agents", "awake-keep-screen", "awake-tray-countdown"])}
     data-group="session-screen"
   >
-    <h3 class="gp-label flex items-center gap-1.5"><Clock size={13} /> Session &amp; Screen</h3>
+    <h3 class="gp-label flex items-center gap-1.5">
+      <Clock size={13} />
+      {hasLidClosed ? "Session & Screen" : "Automatic agent sessions"}
+    </h3>
 
     <div data-setting="awake-default-duration" hidden={!shown("awake-default-duration")} class="flex flex-col gap-2">
       <div class="text-meta font-medium text-textPrimary">Default duration</div>
@@ -773,30 +861,32 @@
         disabled={busy}
         onchange={(next) => void savePatch({ auto_agents_enabled: next })}
       />
-      <div class="pl-4 flex flex-col gap-2">
-        <div>
-          <div class="text-micro text-textMuted mb-1">Maximum auto-awake cap</div>
-          <SettingSegment
-            ariaLabel="Auto-awake max cap"
-            size="sm"
-            options={AUTO_CAP_OPTIONS}
-            value={autoCapValue}
-            disabled={busy}
-            onselect={(v) => void savePatch({ auto_agents_max_secs: Number(v) })}
-          />
+      {#if hasLidClosed || config.auto_agents_enabled}
+        <div class="pl-4 flex flex-col gap-2">
+          <div>
+            <div class="text-micro text-textMuted mb-1">Maximum auto-awake cap</div>
+            <SettingSegment
+              ariaLabel="Auto-awake max cap"
+              size="sm"
+              options={AUTO_CAP_OPTIONS}
+              value={autoCapValue}
+              disabled={busy}
+              onselect={(v) => void savePatch({ auto_agents_max_secs: Number(v) })}
+            />
+          </div>
+          <div>
+            <div class="text-micro text-textMuted mb-1">Idle grace before ending</div>
+            <SettingSegment
+              ariaLabel="Auto-awake idle grace"
+              size="sm"
+              options={AUTO_GRACE_OPTIONS}
+              value={autoGraceValue}
+              disabled={busy}
+              onselect={(v) => void savePatch({ auto_agents_grace_secs: Number(v) })}
+            />
+          </div>
         </div>
-        <div>
-          <div class="text-micro text-textMuted mb-1">Idle grace before ending</div>
-          <SettingSegment
-            ariaLabel="Auto-awake idle grace"
-            size="sm"
-            options={AUTO_GRACE_OPTIONS}
-            value={autoGraceValue}
-            disabled={busy}
-            onselect={(v) => void savePatch({ auto_agents_grace_secs: Number(v) })}
-          />
-        </div>
-      </div>
+      {/if}
     </div>
 
     <div data-setting="awake-keep-screen" hidden={!shown("awake-keep-screen")}>
@@ -924,7 +1014,7 @@
           type="button"
           class="gp-btn shrink-0 inline-flex items-center gap-1"
           data-size="sm"
-          disabled={busy || !isMac}
+          disabled={busy || !hasLidClosed}
           onclick={() => void refreshStatusAndApps()}
         >
           <RefreshCw size={11} />
@@ -1138,7 +1228,7 @@
           <input
             type="text"
             class="gp-field min-w-0 flex-1"
-            placeholder="e.g. Bharath’s iPhone"
+            placeholder="e.g. My iPhone"
             maxlength={64}
             spellcheck="false"
             autocomplete="off"

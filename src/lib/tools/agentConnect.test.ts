@@ -202,6 +202,30 @@ describe("plan wording", () => {
     expect(text).toContain("claude mcp add x");
     expect(text).not.toContain("Link hook");
   });
+
+  it("emits Windows PowerShell commands and %USERPROFILE% paths when windows=true", () => {
+    const winPlan = plan({
+      mcp_path: "C:\\Program Files\\Waylode\\waylode-mcp.exe",
+      hook_path: "C:\\Program Files\\Waylode\\waylode-hook.exe",
+      actions: [
+        action({
+          id: "link:waylode-mcp",
+          title: "Link waylode-mcp",
+          target: "C:\\Users\\me\\.local\\bin\\waylode-mcp.exe",
+        }),
+      ],
+    });
+    const prompt = buildSetupPrompt(winPlan, true);
+    expect(prompt).toContain("PowerShell");
+    expect(prompt).toContain("%USERPROFILE%\\.local\\bin");
+    expect(prompt).toContain("Copy-Item -LiteralPath");
+    expect(prompt).not.toContain("ln -s ");
+    expect(prompt).not.toContain("~/.local/bin");
+
+    const confirm = connectConfirmText(winPlan, true);
+    expect(confirm).toContain("C:\\Users\\me\\.local\\bin\\waylode-mcp.exe");
+    expect(confirm).toContain("%USERPROFILE%\\.local\\bin");
+  });
 });
 
 describe("connect UI wiring", () => {

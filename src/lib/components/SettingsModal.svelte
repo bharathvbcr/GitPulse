@@ -94,7 +94,14 @@
     writeLaunchAtLogin,
     type LaunchAtLogin,
   } from "../desktop/launchAtLogin";
-  import { launchAtLoginMechanism, shortcutTextLabel, statusIconLocationName, statusIconSettingLabel } from "../ui/platformCopy";
+  import {
+    keepAwakeSummary,
+    launchAtLoginMechanism,
+    privacyPermissionsSummary,
+    shortcutTextLabel,
+    statusIconLocationName,
+    statusIconSettingLabel,
+  } from "../ui/platformCopy";
   import { appleIntelligenceStatus, appleReady, type AppleIntelligenceStatus } from "../ai/appleIntelligence";
   import { VIEW_NAV } from "../views/viewNav";
   import type { GraphWidthMode } from "../graph/graphLayout";
@@ -347,6 +354,7 @@
       // switched off still needs the row in order to be told so.
       appleIntelligence: $hostPlatform.os === "macos",
       macos: $hostPlatform.os === "macos",
+      keepAwakeBasic: $hostPlatform.keep_awake_basic,
       // By capability: the glass tokens mean something only over a native
       // translucent window, which the backend reports; the OS name does not.
       nativeMaterial: $hostPlatform.native_material,
@@ -1121,7 +1129,15 @@
               <div class="flex items-start justify-between gap-4 mb-6">
                 <div>
                   <h2 class="gp-surface-title">{entry.label}</h2>
-                  <p class="text-textMuted text-xs mt-1">{entry.summary}</p>
+                  <p class="text-textMuted text-xs mt-1">
+                    {#if entry.id === "awake"}
+                      {keepAwakeSummary($hostPlatform.os)}
+                    {:else if entry.id === "permissions"}
+                      {privacyPermissionsSummary($hostPlatform.os)}
+                    {:else}
+                      {entry.summary}
+                    {/if}
+                  </p>
                 </div>
                 {#if SECTION_RESET_FIELDS[entry.id] && isSectionModified(entry.id, $interfaceStore)}
                   <button

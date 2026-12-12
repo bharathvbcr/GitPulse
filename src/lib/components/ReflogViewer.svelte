@@ -20,6 +20,7 @@
   import type { Guarded } from "../stores/harnessStore";
   import { untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
+  import { hostPlatform } from "../stores/platformStore";
   import { graphStore } from "../stores/graphStore";
   import { filterStore } from "../stores/filterStore";
   import { filterReflogEntries } from "../branches/reflogFilter";
@@ -30,6 +31,7 @@
   import SettingSegment from "./SettingSegment.svelte";
   import Skeleton from "./Skeleton.svelte";
   import { LAYERS } from "../ui/layers";
+  import { AGENT_OP_HOOKS_COPY } from "../ui/platformCopy";
   import { describeFailure } from "../ui/copy/describeFailure";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { formatDate, plural, shortHash } from "../format";
@@ -332,6 +334,17 @@
         HEAD's reflog · {plural(entries.length, "entry", "entries")}
       {/if}
     </span>
+    {#if mode === "ops" && !$hostPlatform.agent_op_hooks}
+      <span
+        class="gp-chip shrink-0"
+        data-tone="neutral"
+        data-kind="label"
+        data-testid="reflog-op-hooks-badge"
+        title={AGENT_OP_HOOKS_COPY.unavailableTitle}
+      >
+        {AGENT_OP_HOOKS_COPY.unavailableBadge}
+      </span>
+    {/if}
     <button type="button" onclick={() => (mode === "ops" ? void loadOps() : void load())} class="gp-btn" data-size="sm">Refresh</button>
   </div>
 
@@ -488,7 +501,9 @@
         <EmptyState
           icon={RotateCcw}
           title="No agent op snapshots"
-          hint="Gated agent Git writes will record restorable ref snapshots under refs/gitpulse/ops."
+          hint={$hostPlatform.agent_op_hooks
+            ? "Gated agent Git writes will record restorable ref snapshots under refs/gitpulse/ops."
+            : AGENT_OP_HOOKS_COPY.unavailableEmptyHint}
         />
       {:else if shownOps.length === 0}
         <EmptyState

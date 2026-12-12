@@ -98,6 +98,11 @@ describe("host platform store inside Tauri", () => {
         native_material: true,
         liquid_glass: true,
         high_refresh: true,
+        keep_awake_basic: true,
+        keep_awake_lid_closed: true,
+        desktop_notifications: true,
+        terminal_host_daemon: true,
+        agent_op_hooks: true,
       }),
     }));
     const { loadHostPlatform } = await freshStore();
@@ -108,6 +113,11 @@ describe("host platform store inside Tauri", () => {
       native_material: true,
       liquid_glass: true,
       high_refresh: true,
+      keep_awake_basic: true,
+      keep_awake_lid_closed: true,
+      desktop_notifications: true,
+      terminal_host_daemon: true,
+      agent_op_hooks: true,
     });
   });
 
@@ -171,6 +181,11 @@ describe("host platform store inside Tauri", () => {
       native_material: false,
       liquid_glass: false,
       high_refresh: false,
+      keep_awake_basic: true,
+      keep_awake_lid_closed: false,
+      desktop_notifications: false,
+      terminal_host_daemon: false,
+      agent_op_hooks: false,
     } as const;
     resetHostPlatformForTests(windows);
     expect(hostPlatformNow()).toEqual(windows);

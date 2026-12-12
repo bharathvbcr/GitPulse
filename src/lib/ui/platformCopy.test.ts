@@ -1,16 +1,23 @@
 import { describe, expect, it } from "vitest";
 import type { HostOS } from "../platform";
 import {
+  AGENT_OP_HOOKS_COPY,
   bundleInstallTip,
   repositoryAccessGuidance,
   closedAppSchedulingReason,
   desktopNotificationsSupported,
   fileManagerName,
+  hostExecutableGuidance,
+  keepAwakeCapabilityStrip,
+  keepAwakeSummary,
+  keepAwakeTierLabel,
   launchAtLoginMechanism,
   liquidGlassRequirement,
+  nonMacPermissionsSummary,
   notificationPermissionHint,
   notificationUnavailableReason,
   osDisplayName,
+  privacyPermissionsSummary,
   shortcutKeyLabel,
   shortcutKeyLabels,
   shortcutTextLabel,
@@ -342,5 +349,39 @@ describe("bundleInstallTip", () => {
     const wizard = readFileSync(new URL("../components/onboarding/SetupWizard.svelte", import.meta.url), "utf8");
     expect(wizard).toContain("bundleInstallTip($hostPlatform.os)");
     expect(wizard).not.toMatch(/\bon macOS\b|macOS tip/);
+  });
+});
+
+describe("cross-platform capability copy", () => {
+  it("describes Keep Awake tiers accurately across macOS, Windows, and Linux", () => {
+    expect(keepAwakeSummary("macos", true, true)).toContain("lid-closed");
+    expect(keepAwakeSummary("windows", true, false)).toContain("SetThreadExecutionState");
+    expect(keepAwakeSummary("linux", true, false)).toContain("systemd-inhibit");
+    expect(keepAwakeCapabilityStrip("windows").adapter).toContain("SetThreadExecutionState");
+    expect(keepAwakeCapabilityStrip("windows").scope).toBe("Open-lid sessions");
+    expect(keepAwakeCapabilityStrip("linux").adapter).toContain("systemd-inhibit");
+    expect(keepAwakeTierLabel("windows", false)).toContain("SetThreadExecutionState");
+    expect(keepAwakeTierLabel("macos", true)).toContain("Lid-closed");
+  });
+
+  it("aligns non-macOS permissions and host executable copy with live capabilities", () => {
+    expect(privacyPermissionsSummary("macos")).toContain("macOS privacy access");
+    expect(privacyPermissionsSummary("windows")).not.toContain("macOS");
+    expect(privacyPermissionsSummary("linux")).not.toContain("macOS");
+
+    expect(hostExecutableGuidance("windows")).toContain("Windows");
+    expect(hostExecutableGuidance("windows")).not.toContain("/Applications");
+    expect(hostExecutableGuidance("linux")).toContain("Linux");
+    expect(hostExecutableGuidance("linux")).not.toContain("/Applications");
+
+    expect(nonMacPermissionsSummary("windows", false)).toContain("in-app inbox");
+    expect(nonMacPermissionsSummary("windows", true)).toContain("native desktop notifications");
+    expect(nonMacPermissionsSummary("linux", false)).toContain("in-app inbox");
+  });
+
+  it("centralizes macOS-only agent op-hook copy in platformCopy", () => {
+    expect(AGENT_OP_HOOKS_COPY.unavailableBadge).toBe("Hook capture: macOS-only");
+    expect(AGENT_OP_HOOKS_COPY.unavailableTitle).toContain("macOS-only");
+    expect(AGENT_OP_HOOKS_COPY.unavailableEmptyHint).toContain("refs/gitpulse/ops");
   });
 });

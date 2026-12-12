@@ -59,6 +59,8 @@ describe("KeepTerminalsSetting", () => {
     expect(body).toContain('data-testid="keep-terminals-note"');
     expect(body).toContain("held by the terminal host (survive quit and crash)");
     expect(body).toContain('data-testid="keep-managed-status"');
+    expect(body).toContain('data-testid="keep-terminals-capability-badge"');
+    expect(body).toContain("Daemon-backed (waylode-ptyd)");
     expect(body).toContain("Managed agent runs are kept running when Waylode quits");
     expect(body).not.toContain('data-testid="keep-terminals-trouble"');
     expect(body).not.toContain('data-testid="keep-terminals-backend-error"');
@@ -139,6 +141,8 @@ describe("KeepTerminalsSetting", () => {
     });
     expect(body).toContain("On Windows, terminal sessions run inside Waylode and end when Waylode quits.");
     expect(body).toContain("held in-process (end when Waylode quits)");
+    expect(body).toContain('data-testid="keep-terminals-capability-badge"');
+    expect(body).toContain("In-process only on Windows");
     expect(body).not.toContain("Terminal sessions run in a separate host process");
     expect(body).not.toContain("gitpulse-ptyd");
   });
