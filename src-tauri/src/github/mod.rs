@@ -2848,10 +2848,17 @@ pub struct PullRequestDetail {
     pub ci_status: String,
     #[serde(default)]
     pub commits: Vec<PullRequestCommit>,
+    /// True when `gh pr view --json commits` hit its 100-commit GraphQL page cap
+    /// and additional commits may exist beyond the returned slice.
+    #[serde(default)]
+    pub commits_truncated: bool,
 }
 
 /// How much of a pull request's description the detail view carries.
 pub const PR_BODY_DISPLAY_BYTES: usize = 16 * 1024;
+
+/// `gh pr view --json commits` queries `commits(first: 100)` without pagination.
+const PR_COMMITS_CAP: usize = 100;
 
 #[derive(Debug, Default, Deserialize)]
 struct GhCommitAuthor {
@@ -2935,6 +2942,7 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
     } else {
         clean_body
     };
+    let commits_truncated = pr.commits.len() >= PR_COMMITS_CAP;
     let commits = pr
         .commits
         .into_iter()
@@ -2983,6 +2991,7 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
         review_decision: pr.review_decision.unwrap_or_default(),
         ci_status: summarize_checks(&pr.status_check_rollup),
         commits,
+        commits_truncated,
     })
 }
 

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { untrack } from "svelte";
+  import { tick, untrack } from "svelte";
   import { Check, ChevronDown, ChevronRight, FileDiff, Filter, MessageSquarePlus, Trash2 } from "@lucide/svelte";
   import Checkbox from "./Checkbox.svelte";
   import { splitUnifiedPatch, type UnifiedDiffLine, type UnifiedFileStatus } from "../diff/unifiedPatch";
@@ -232,12 +232,18 @@
     expandedMap = { ...expandedMap, [key]: !next };
   }
 
-  function jumpToFile(key: string) {
-    if (fileFilter.trim() && !indexedFiles.some((entry) => entry.key === key)) {
+  async function jumpToFile(key: string) {
+    const clearingFilter = Boolean(
+      fileFilter.trim() && !indexedFiles.some((entry) => entry.key === key),
+    );
+    if (clearingFilter) {
       fileFilter = "";
     }
     lastFocusedFileKey = key;
     expandedMap = { ...expandedMap, [key]: true };
+    if (clearingFilter) {
+      await tick();
+    }
     fileElements[key]?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
   }
 
@@ -250,7 +256,7 @@
       const idx = (currentIdx + step + allIndexedFiles.length) % allIndexedFiles.length;
       const candidate = allIndexedFiles[idx];
       if (candidate && !isFileViewed(candidate.file.path)) {
-        jumpToFile(candidate.key);
+        void jumpToFile(candidate.key);
         return;
       }
     }

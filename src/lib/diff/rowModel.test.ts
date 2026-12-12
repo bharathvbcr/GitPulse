@@ -99,6 +99,28 @@ describe("buildSplitRows alignment", () => {
     expect(model.rows).toEqual([]);
     expect(model.lineToRow).toHaveLength(0);
   });
+
+  it("pairs EOF replacement lines across an intervening no-newline metadata marker", () => {
+    const lines = [
+      { type: "del" as const, content: "final old line", oldNo: 5 },
+      { type: "meta" as const, content: "No newline at end of file" },
+      { type: "add" as const, content: "final new line", newNo: 5 },
+      { type: "meta" as const, content: "No newline at end of file" },
+    ];
+    const model = buildSplitRows(lines);
+    const paired = model.rows.filter((row): row is SplitCodeRow => row.kind === "code");
+    expect(paired).toHaveLength(1);
+    expect(paired[0].left?.content).toBe("final old line");
+    expect(paired[0].right?.content).toBe("final new line");
+    const metaSpans = model.rows.filter(
+      (row) => row.kind === "span" && row.line.type === "meta",
+    );
+    expect(metaSpans).toHaveLength(2);
+    expect(model.lineToRow[0]).toBe(0);
+    expect(model.lineToRow[2]).toBe(0);
+    expect(model.lineToRow[1]).toBe(1);
+    expect(model.lineToRow[3]).toBe(2);
+  });
 });
 
 describe("buildSplitRows agrees with the unified word diff", () => {

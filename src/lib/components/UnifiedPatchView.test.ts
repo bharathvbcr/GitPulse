@@ -60,6 +60,12 @@ describe("UnifiedPatchView", () => {
     expect(body).toContain("alpha.ts");
     expect(body).toContain("beta.ts");
     expect(body).toContain('data-testid="unified-file-viewed-checkbox"');
+    // Verify the checkbox for src/alpha.ts is checked while src/beta.ts is unchecked.
+    const alphaCheckbox = body.match(/<input[^>]*aria-label="Mark src\/alpha\.ts as viewed"[^>]*>/);
+    const betaCheckbox = body.match(/<input[^>]*aria-label="Mark src\/beta\.ts as viewed"[^>]*>/);
+    expect(alphaCheckbox?.[0]).toMatch(/\bchecked\b/);
+    expect(betaCheckbox?.[0]).toBeDefined();
+    expect(betaCheckbox?.[0]).not.toMatch(/\bchecked\b/);
     // Viewed file starts collapsed while unviewed file starts expanded.
     expect(body).not.toContain("const b = 3;");
     expect(body).toContain("return 42;");
@@ -88,8 +94,12 @@ describe("UnifiedPatchView", () => {
 
     expect(body).toContain('data-testid="unified-split-view"');
     expect(body).toContain('data-testid="unified-split-row"');
-    expect(body).toContain("const b = 2;");
-    expect(body).toContain("const b = 3;");
+    // Both replacement lines must appear inside the same unified-split-row element.
+    const splitRowSegments = body.split('data-testid="unified-split-row"').slice(1);
+    const pairedRow = splitRowSegments.find(
+      (segment) => segment.includes("const b = 2;") && segment.includes("const b = 3;"),
+    );
+    expect(pairedRow).toBeDefined();
     expect(body).toContain('data-testid="unified-line-comment-btn"');
 
     const capped = render(UnifiedPatchView, {

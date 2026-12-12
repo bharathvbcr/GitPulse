@@ -234,6 +234,8 @@ export interface PullRequestDetail {
   review_decision: string;
   ci_status: string;
   commits: PullRequestCommit[];
+  /** True when `gh pr view --json commits` hit its 100-commit cap and more commits may exist. */
+  commits_truncated: boolean;
 }
 
 /** Mirrors `PullRequestDiff` in src-tauri/src/github/mod.rs (`gh pr diff`). */

@@ -23,6 +23,12 @@
     withVerdict,
   } from "../../github/prActions";
   import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
+  import {
+    fetchPullRequestDiff,
+    prDiffCacheKey,
+    prReviewScopeKey,
+    prViewedScopeKey,
+  } from "../../github/prDiffLoader";
   import { shortHash } from "../../format";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
   import {
@@ -182,10 +188,12 @@
   let selectedCommitSha = $state("");
   let diffLayoutMode = $state<"unified" | "split">("unified");
 
-  const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
+  const reviewScopeKey = $derived(
+    prReviewScopeKey(repoPath, number, detail?.head_oid ?? "", selectedCommitSha),
+  );
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
   const viewedScopeKey = $derived(
-    `pr:${repoPath}:${number}:${detail?.head_oid ?? ""}:${selectedCommitSha || "all"}`,
+    prViewedScopeKey(repoPath, number, detail, selectedCommitSha),
   );
   const viewedPaths = $derived(new Set($viewedFilesStore[viewedScopeKey] ?? []));
 
@@ -207,7 +215,12 @@
     try {
       const res = await dispatchReviewCommentsToAgent(
         prComments,
-        { target, checkout: repoPath, prNumber: number },
+        {
+          target,
+          checkout: repoPath,
+          prNumber: number,
+          commitSha: selectedCommitSha || undefined,
+        },
         {
           sendToTerminal: (text, checkout) => sendToAgentFromPage(text, checkout),
           sendToMavi: (text) => composeMaviThread(text),
@@ -227,7 +240,8 @@
 
   async function loadDiff(force = false) {
     const commitSha = selectedCommitSha;
-    const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}:${commitSha}`;
+    const headOid = detail?.head_oid ?? "";
+    const key = prDiffCacheKey(repoPath, number, headOid, commitSha);
     if (!force && loadedDiffKey === key && diff !== null) return;
     diffGuard?.cancel();
     const guard = createAsyncGuard();
@@ -235,16 +249,14 @@
     diffLoading = true;
     diffError = null;
     try {
-      const next = commitSha
-        ? await invoke<PullRequestDiff>("cmd_github_pr_commit_diff", {
-            repoPath,
-            number,
-            commitSha,
-          })
-        : await invoke<PullRequestDiff>("cmd_github_pr_diff", { repoPath, number });
+      const next = await fetchPullRequestDiff(repoPath, number, commitSha);
       if (guard.isLive()) {
+        if ((detail?.head_oid ?? "") !== headOid || selectedCommitSha !== commitSha) {
+          if (activeTab === "files") void loadDiff(true);
+          return;
+        }
         diff = next;
-        loadedDiffKey = `${repoPath}:${number}:${detail?.head_oid ?? ""}:${commitSha}`;
+        loadedDiffKey = key;
       }
     } catch (error) {
       if (guard.isLive()) {
@@ -286,18 +298,27 @@
   });
 
   $effect(() => {
+    let commitReset = false;
     if (
       selectedCommitSha &&
       detail &&
       !detail.commits.some((commit) => commit.oid === selectedCommitSha)
     ) {
+      diffGuard?.cancel();
       selectedCommitSha = "";
       diff = null;
+      diffLoading = false;
+      diffError = null;
       loadedDiffKey = "";
+      commitReset = true;
     }
-    const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}:${selectedCommitSha}`;
-    if (activeTab === "files" && detail && loadedDiffKey !== "" && loadedDiffKey !== key && !diffLoading && !diffError) {
-      void loadDiff();
+    const key = prDiffCacheKey(repoPath, number, detail?.head_oid ?? "", selectedCommitSha);
+    if (
+      activeTab === "files" &&
+      detail &&
+      (commitReset || (loadedDiffKey !== "" && loadedDiffKey !== key && !diffLoading && !diffError))
+    ) {
+      void loadDiff(commitReset);
     }
   });
 </script>
@@ -371,7 +392,9 @@
               disabled={diffLoading}
               onchange={(e) => selectCommit((e.currentTarget as HTMLSelectElement).value)}
             >
-              <option value="">All changes ({detail.commits.length} commit{detail.commits.length === 1 ? "" : "s"})</option>
+              <option value="">
+                All changes ({detail.commits.length}{detail.commits_truncated ? "+" : ""} commit{detail.commits.length === 1 && !detail.commits_truncated ? "" : "s"})
+              </option>
               {#each detail.commits as commit (commit.oid)}
                 <option value={commit.oid}>
                   {shortHash(commit.oid)} · {commit.message_headline || "(no commit message)"}{commit.author ? ` (${commit.author})` : ""}

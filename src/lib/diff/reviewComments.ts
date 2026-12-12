@@ -126,14 +126,15 @@ function formatLineAnchor(comment: ReviewComment): string {
  */
 export function formatReviewCommentsForAgent(
   comments: readonly ReviewComment[],
-  options: { label?: string; prNumber?: number } = {},
+  options: { label?: string; prNumber?: number; commitSha?: string } = {},
 ): string {
   if (comments.length === 0) return "";
+  const commitTag = options.commitSha ? ` at commit ${safeText(options.commitSha.slice(0, 12))}` : "";
   const header = options.prNumber
-    ? `Please address these ${comments.length} review comment${comments.length === 1 ? "" : "s"} on PR #${options.prNumber}:`
+    ? `Please address these ${comments.length} review comment${comments.length === 1 ? "" : "s"} on PR #${options.prNumber}${commitTag}:`
     : options.label
-      ? `Please address these ${comments.length} review comment${comments.length === 1 ? "" : "s"} (${safeText(options.label)}):`
-      : `Please address these ${comments.length} review comment${comments.length === 1 ? "" : "s"}:`;
+      ? `Please address these ${comments.length} review comment${comments.length === 1 ? "" : "s"} (${safeText(options.label)}${commitTag}):`
+      : `Please address these ${comments.length} review comment${comments.length === 1 ? "" : "s"}${commitTag}:`;
 
   const blocks = comments.map((comment, idx) => {
     const anchor = formatLineAnchor(comment);
@@ -171,12 +172,14 @@ export async function dispatchReviewCommentsToAgent(
     checkout?: string;
     label?: string;
     prNumber?: number;
+    commitSha?: string;
   },
   deps: ReviewCommentDispatchDeps,
 ): Promise<{ sent: boolean; text: string }> {
   const text = formatReviewCommentsForAgent(comments, {
     label: options.label,
     prNumber: options.prNumber,
+    commitSha: options.commitSha,
   });
   if (!text) return { sent: false, text: "" };
   if (options.target === "mavi") {

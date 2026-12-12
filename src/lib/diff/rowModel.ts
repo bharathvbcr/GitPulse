@@ -83,11 +83,25 @@ export function buildSplitRows(lines: readonly AnnotatedDiffLine[]): SplitModel 
       // One replacement block: every deletion, then every addition. This is
       // the same extent `replacementBlockBounds` computes, so the pairing
       // below cannot disagree with the unified view's word-diff pairing.
+      // When an EOF replacement lacks a trailing newline, git inserts a
+      // `\ No newline at end of file` meta line between the deletions and
+      // additions; bridge across those markers so the lines still face each
+      // other, then emit the markers as span rows right after the block.
       const delStart = i;
       while (i < lines.length && lines[i].type === "del") i += 1;
-      const addStart = i;
+      const delEnd = i;
+      const delCount = delEnd - delStart;
+
+      let metaEnd = delEnd;
+      if (delCount > 0) {
+        while (metaEnd < lines.length && lines[metaEnd].type === "meta") {
+          metaEnd += 1;
+        }
+      }
+      const hasBridgedMeta = metaEnd > delEnd && metaEnd < lines.length && lines[metaEnd].type === "add";
+      const addStart = hasBridgedMeta ? metaEnd : delEnd;
+      i = addStart;
       while (i < lines.length && lines[i].type === "add") i += 1;
-      const delCount = addStart - delStart;
       const addCount = i - addStart;
       const height = Math.max(delCount, addCount);
       for (let k = 0; k < height; k += 1) {
@@ -102,6 +116,12 @@ export function buildSplitRows(lines: readonly AnnotatedDiffLine[]): SplitModel 
           leftIndex,
           rightIndex,
         });
+      }
+      if (hasBridgedMeta) {
+        for (let m = delEnd; m < metaEnd; m += 1) {
+          lineToRow[m] = rows.length;
+          rows.push({ kind: "span", line: lines[m], index: m });
+        }
       }
       continue;
     }
