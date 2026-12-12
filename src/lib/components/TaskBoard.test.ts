@@ -87,4 +87,44 @@ describe("TaskBoard source contracts", () => {
     expect(source).toContain('data-testid="task-repo-sort-trigger"');
     expect(source).toContain('data-testid="task-repo-sort-menu"');
   });
+
+  it("uses aria-expanded and conditional aria-controls on conditionally mounted panel toggles", () => {
+    for (const panelId of ["task-search-help", "task-archive-dock", "task-suggest", "task-organize"]) {
+      expect(source, `static aria-controls="${panelId}" dangles while closed`).not.toContain(`aria-controls="${panelId}"`);
+    }
+    const buttonTags = source.match(/<button\b[^>]*>/g) ?? [];
+    const expectations: Array<{ label: string; marker: string; expanded: string; controls: string }> = [
+      {
+        label: "Search syntax",
+        marker: 'aria-label="Search syntax"',
+        expanded: "aria-expanded={initialized && showSearchHelp}",
+        controls: 'aria-controls={initialized && showSearchHelp ? "task-search-help" : undefined}',
+      },
+      {
+        label: "Archive",
+        marker: 'aria-label="Archive"',
+        expanded: "aria-expanded={showArchive}",
+        controls: 'aria-controls={showArchive ? "task-archive-dock" : undefined}',
+      },
+      {
+        label: "Suggest next",
+        marker: 'data-testid="task-suggest-toggle"',
+        expanded: "aria-expanded={initialized && showSuggest}",
+        controls: 'aria-controls={initialized && showSuggest ? "task-suggest" : undefined}',
+      },
+      {
+        label: "Organize",
+        marker: 'data-testid="task-organize-toggle"',
+        expanded: "aria-expanded={initialized && showOrganize}",
+        controls: 'aria-controls={initialized && showOrganize ? "task-organize" : undefined}',
+      },
+    ];
+    for (const { label, marker, expanded, controls } of expectations) {
+      const tag = buttonTags.find((candidate) => candidate.includes(marker));
+      expect(tag, `missing ${label} button`).toBeDefined();
+      expect(tag, `${label} button should expose aria-expanded`).toContain(expanded);
+      expect(tag, `${label} button should bind aria-controls conditionally`).toContain(controls);
+      expect(tag, `${label} button should not use aria-pressed`).not.toContain("aria-pressed");
+    }
+  });
 });

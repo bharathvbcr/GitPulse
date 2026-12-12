@@ -2452,10 +2452,15 @@ if (params.has("check")) {
     // is off the board, and the Done column holds only what is not archived.
     check("archived work is not drawn in the Done column",
       tasks.filter(task => task.archived && !deleted.has(task.id)).every(task => !card(task.id)));
+    check("the archive toggle starts collapsed with no dangling aria-controls",
+      archiveToggle().getAttribute("aria-expanded") === "false" && !archiveToggle().hasAttribute("aria-controls"));
     archiveToggle().click(); await settle(200);
     await wait(() => archiveRows().length > 0);
     check("the archive opens on the archived tasks for this scope",
-      Boolean(archive()) && archiveRows().length === 30);
+      Boolean(archive()) && archiveRows().length === 30
+      && archiveToggle().getAttribute("aria-expanded") === "true"
+      && archiveToggle().getAttribute("aria-controls") === "task-archive-dock"
+      && Boolean(root.querySelector("#task-archive-dock")));
     check("the archive lists the most recently completed first, stamped with it",
       archiveRows()[0].getAttribute("data-card-id") === [...tasks].filter(task => task.archived && !deleted.has(task.id)).sort((a, b) => (b.completed_at ?? 0) - (a.completed_at ?? 0))[0].id
       && archiveRows()[0].querySelector('[data-testid="task-archive-stamp"]')?.textContent.startsWith("Completed"));
@@ -2633,7 +2638,25 @@ if (params.has("check")) {
 
     archiveToggle().click(); await settle();
     check("the archive closes and leaves the board as it was",
-      !archive() && root.querySelectorAll("[data-task-column]").length === 5);
+      !archive() && root.querySelectorAll("[data-task-column]").length === 5
+      && archiveToggle().getAttribute("aria-expanded") === "false"
+      && !archiveToggle().hasAttribute("aria-controls"));
+
+    {
+      const searchHelpToggle = () => [...root.querySelectorAll("header button")].find(el => el.getAttribute("aria-label") === "Search syntax");
+      check("Search syntax starts collapsed with no dangling aria-controls",
+        Boolean(searchHelpToggle()) && searchHelpToggle().getAttribute("aria-expanded") === "false"
+        && !searchHelpToggle().hasAttribute("aria-controls") && !root.querySelector("#task-search-help"));
+      searchHelpToggle().click(); await settle();
+      check("Search syntax exposes aria-expanded and aria-controls while its help panel is mounted",
+        searchHelpToggle().getAttribute("aria-expanded") === "true"
+        && searchHelpToggle().getAttribute("aria-controls") === "task-search-help"
+        && Boolean(root.querySelector("#task-search-help")));
+      searchHelpToggle().click(); await settle();
+      check("closing Search syntax clears aria-controls and collapses aria-expanded",
+        searchHelpToggle().getAttribute("aria-expanded") === "false"
+        && !searchHelpToggle().hasAttribute("aria-controls") && !root.querySelector("#task-search-help"));
+    }
 
     // ---- Archiving a task -------------------------------------------------
     // The report this block exists for: a panel called Archive, a Restore
@@ -4451,11 +4474,11 @@ if (params.has("check")) {
         const ids = input => suggestRanking(input).map(task => task.id);
         await toAll();
         suggestCalls.length = 0; suggestMode = "ok";
-        check("Suggest next asks nothing until it is pressed", suggestCalls.length === 0 && !panel() && toggle().getAttribute("aria-pressed") === "false");
+        check("Suggest next asks nothing until it is pressed", suggestCalls.length === 0 && !panel() && toggle().getAttribute("aria-expanded") === "false" && !toggle().hasAttribute("aria-controls"));
         toggle().click(); await wait(() => idle() && listed().length > 0);
         check("pressing it asks once, for the whole board, and lists the ranking with each reason",
           suggestCalls.length === 1 && suggestCalls[0].limit === 5 && !("repository_id" in suggestCalls[0]) && !("max_priority" in suggestCalls[0])
-          && toggle().getAttribute("aria-pressed") === "true" && same(listed(), ids({ limit: 5 })) && panel().textContent.includes("fixture rank 1"));
+          && toggle().getAttribute("aria-expanded") === "true" && toggle().getAttribute("aria-controls") === "task-suggest" && same(listed(), ids({ limit: 5 })) && panel().textContent.includes("fixture rank 1"));
         const globalIds = listed();
         await toRepo("repo-1"); await wait(() => suggestCalls.length === 2 && idle());
         check("moving to a repository's board asks again, for that repository only",
@@ -4495,7 +4518,7 @@ if (params.has("check")) {
         button("Refresh", panel()).click(); await wait(() => idle() && listed().length > 0);
         check("Refresh asks again and the list comes back", !panel().querySelector('[data-testid="task-suggest-error"]') && same(listed(), ids({ repository_id: "repo-1", limit: 5 })));
         button("Close suggestions", panel()).click(); await settle();
-        check("Close puts the panel away", !panel() && toggle().getAttribute("aria-pressed") === "false");
+        check("Close puts the panel away", !panel() && toggle().getAttribute("aria-expanded") === "false" && !toggle().hasAttribute("aria-controls"));
         await toAll();
       } catch (error) { check(`the Suggest next checks ran to the end (${error.message} at ${step})`, false); }
       finally { suggestMode = "ok"; for (const release of heldSuggest.splice(0)) release(); if (root.querySelector('[data-testid="task-suggest"]')) { button("Close suggestions", root)?.click(); await settle(); } }
@@ -4514,10 +4537,11 @@ if (params.has("check")) {
         const fromLabel = labels[subject().priority] ?? "Normal";
         await toAll();
         organizeCalls.length = 0; organizeMode = "ok";
-        check("Organize asks nothing until it is pressed", organizeCalls.length === 0 && !panel() && toggle().getAttribute("aria-pressed") === "false");
+        check("Organize asks nothing until it is pressed", organizeCalls.length === 0 && !panel() && toggle().getAttribute("aria-expanded") === "false" && !toggle().hasAttribute("aria-controls"));
         toggle().click(); await wait(() => idle() && row());
         check("pressing it asks once and shows the change, its reason, and that nothing is written yet",
           organizeCalls.length === 1 && !("repository_id" in organizeCalls[0])
+          && toggle().getAttribute("aria-expanded") === "true" && toggle().getAttribute("aria-controls") === "task-organize"
           && row().dataset.taskId === "task-3" && row().dataset.rule === "severity_critical"
           && row().textContent.includes("critical severity") && row().textContent.includes(fromLabel) && row().textContent.includes("Urgent")
           && panel().textContent.includes("Nothing on the board changes until you accept a row"));
@@ -4539,7 +4563,7 @@ if (params.has("check")) {
           && put.title === snapshot.title && JSON.stringify(put.acceptance_criteria) === JSON.stringify(snapshot.acceptance_criteria)
           && panel().querySelector('[data-testid="task-organize-outcome"]').textContent.includes(fromLabel) && panel().querySelector('[data-testid="task-organize-outcome"]').textContent.includes("Urgent"));
         button("Close the priority proposal", panel()).click(); await settle();
-        check("Close puts the priority proposal away", !panel() && toggle().getAttribute("aria-pressed") === "false");
+        check("Close puts the priority proposal away", !panel() && toggle().getAttribute("aria-expanded") === "false" && !toggle().hasAttribute("aria-controls"));
         const boardRefresh = () => root.querySelector('button[aria-label="Refresh"]');
         await wait(() => boardRefresh() && boardRefresh().disabled === false);
         tasks = tasks.map(task => task.id === "task-3" ? snapshot : task);
