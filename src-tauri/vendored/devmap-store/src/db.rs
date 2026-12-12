@@ -1538,6 +1538,18 @@ pub struct FileSymbolsPage {
     pub rows: Vec<StoredSymbol>,
 }
 
+/// Symbols declared in a batch of files in the latest generation, keyed by path,
+/// with that generation's identity from the same read snapshot.
+///
+/// Paths with no indexed symbols in the latest generation are absent from
+/// `by_path` (equivalent to an empty slice).
+#[derive(Debug, Clone)]
+pub struct FilesSymbolsPage {
+    pub generation: u32,
+    pub head_sha: String,
+    pub by_path: BTreeMap<String, Vec<StoredSymbol>>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoredSymbol {
     pub name: String,

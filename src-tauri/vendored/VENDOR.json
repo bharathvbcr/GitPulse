@@ -644,7 +644,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/devmap-store",
-        "commit": "50c59247868fa3ffa0a9958ffefe97ce8e29e918"
+        "commit": "6d6a7562b132a96c3bb9fccba0acec02d3eab43b"
       },
       "omitted": [
         "tests/",
@@ -673,7 +673,7 @@
         "src/csr/handle.rs": "df58b4680b35126006ba4923e3e7965b25a7836240a6fca22911fe483b8c288c",
         "src/csr/mod.rs": "ea163cdba30105060c768b1f36abaacdb6e9fe8dd7992ab2ceb3d9840e07a3d1",
         "src/csr/sqlite_v30.rs": "cdbff7cc19fdab9c20df0d4e5d1922e07d9f7c3a0f12fb4dc3888968a23e69a2",
-        "src/db/generation.rs": "fb3dd6b82fbf6ee2a6806cf9ee4afbcd5cb90dcf53ff492ebffc6c3605899c51",
+        "src/db/generation.rs": "b0fb23a034a1f865caa092579ff041e2d40a63b47d0678da80e78701ee958cb5",
         "src/db/integrity.rs": "d67907fcfd6eb3dd180e8beb9fa6bd7a50df1fb287580b4333e642b7a2a73d31",
         "src/db/maintenance.rs": "dcafd7ea494dc975e8650f99123cb66c63a87462e32bf2ea164f3dc27f9ff114",
         "src/db/migrate.rs": "34e3581918be9e5ec75cfd3b19cf699d24e8b9a59d97836c26d0fa89fa3c8e42",
@@ -693,11 +693,11 @@
         "src/db/tests/sidecar_link_tests.rs": "fd0014892605e15b4baafe36c1991861dbbfc8c3237a0c3c7fa584788be800a5",
         "src/db/tests/symbol_identity_tests.rs": "7618b3d5255ae4321aa1e42d38de0cda0cba22da2f01c9828d94cbbe3afd9c4b",
         "src/db/write.rs": "1e94b13426d25425a8e2d864f7a42ffe4cdaabdf86af6dda4b316cd7199fae2b",
-        "src/db.rs": "ab827ec2c4971afc7d839f36ecab866a6d1ba737b2fc1ab31b674b08fc48adca",
+        "src/db.rs": "99923b32f1ae205535e85e7852f7e5416f6324bee483777fcaab16439b49e5a9",
         "src/delta.rs": "7efc7508ab4124e45b6aac38c63d7e88b01d62ab2baddbef8049a78d7d1c99f6",
         "src/edge_index.rs": "cdf1fb54ca7a87b68f085f92abbc14bf87dada6077578355d4518a320f0a532c",
         "src/extract_cache.rs": "b8cdf05c24b49477bf898da23290bef4b5347da3190e704679baf668c4bc1b18",
-        "src/lib.rs": "25f2b74fd29658e3f4161df789c5324a37b55feeeb21f670398e69edc0edeaab",
+        "src/lib.rs": "e604dcfc8cb0e7eafe267b0cb224116c0bf6ead77a7c344f7341dee0500c6c38",
         "src/payload_codec.rs": "862de96c2c1b7d918831ad54898b3b2c05084b915896d11d65139bfefc7f0876",
         "src/schema.rs": "136ae65f37eeaa9b28dbc611337208a85e87ae2785734feaa704c482f3625b1a",
         "src/seed.rs": "c9a1ed22470d869f1026dac02ab2b9bd36636954e597ea53b1c329d9637bad46"

@@ -1,8 +1,8 @@
 use super::{
     checked_span, fts_damage_reason, fts_match_query, lock_conn, refusal, sqlite_limit,
     validate_head_sha, BuildHistoryRow, CachedSourceFreshness, ConnectionStamp, FileSymbolsPage,
-    Keyed, LedgerKey, QuerySourceFreshness, SourceTreeDelta, Store, StoreStatus, StoredSymbol,
-    UnresolvedSiteRow, UnresolvedSitesByName, FTS_PAYLOAD_SQL, MAX_PENDING_ATTEMPTS,
+    FilesSymbolsPage, Keyed, LedgerKey, QuerySourceFreshness, SourceTreeDelta, Store, StoreStatus,
+    StoredSymbol, UnresolvedSiteRow, UnresolvedSitesByName, FTS_PAYLOAD_SQL, MAX_PENDING_ATTEMPTS,
 };
 use crate::coverage::{CoverageGapRow, CoverageGapSample, CoverageGaps, DiscoveryRefusal};
 use crate::edge_index::ResolutionSource;
@@ -1002,6 +1002,99 @@ impl Store {
             generation,
             head_sha,
             rows,
+        }))
+    }
+
+    /// Maximum number of paths bound per `IN (...)` query in
+    /// [`Self::latest_symbols_for_files`], staying safely below SQLite's bind
+    /// parameter limit.
+    pub const LATEST_SYMBOLS_BATCH_SIZE: usize = 500;
+
+    /// Symbols declared in each path of `paths` in the latest generation.
+    ///
+    /// Locks SQLite once, opens one read snapshot, and resolves the latest
+    /// generation and `head_sha` once. Matching rows are queried in chunks of
+    /// up to [`Self::LATEST_SYMBOLS_BATCH_SIZE`] (500) deduplicated paths using
+    /// the same 5-table join predicates and source ordering as
+    /// [`Self::latest_symbols_for_file`].
+    ///
+    /// `None` when the store holds no generation. Paths with no indexed symbols
+    /// in the latest generation are absent from `by_path`.
+    pub fn latest_symbols_for_files(&self, paths: &[&str]) -> Result<Option<FilesSymbolsPage>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
+            return Ok(None);
+        };
+        let head_sha: String = snapshot.query_row(
+            "SELECT head_sha FROM generations WHERE id = ?1",
+            params![generation],
+            |row| row.get(0),
+        )?;
+
+        let mut by_path: BTreeMap<String, Vec<StoredSymbol>> = BTreeMap::new();
+        if paths.is_empty() {
+            return Ok(Some(FilesSymbolsPage {
+                generation,
+                head_sha,
+                by_path,
+            }));
+        }
+
+        // Deduplicate before chunking so a repeated path cannot land in two
+        // chunks and push its rows twice.
+        let mut seen = BTreeSet::new();
+        let unique: Vec<&str> = paths.iter().copied().filter(|p| seen.insert(*p)).collect();
+
+        for chunk in unique.chunks(Self::LATEST_SYMBOLS_BATCH_SIZE) {
+            let placeholders = (0..chunk.len())
+                .map(|i| format!("?{}", i + 2))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT n.name, n.qualified_name, n.kind, p.path,
+                        n.span_start, n.span_end, n.is_exported, f.content_hash
+                 FROM generations g
+                 JOIN file_rows r
+                   ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
+                 JOIN payload_nodes n ON n.payload_id = r.payload_id
+                 JOIN file_payloads f ON f.payload_id = r.payload_id
+                 JOIN paths p ON p.id = r.file_id
+                 WHERE g.id = ?1 AND p.path IN ({placeholders})
+                 ORDER BY p.path, n.span_start, n.ord_in_file"
+            );
+            let mut stmt = snapshot.prepare(&sql)?;
+            let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 1);
+            values.push(rusqlite::types::Value::Integer(i64::from(generation)));
+            values.extend(
+                chunk
+                    .iter()
+                    .map(|p| rusqlite::types::Value::Text((*p).to_string())),
+            );
+            let rows = stmt.query_map(rusqlite::params_from_iter(values), |row| {
+                let name: String = row.get(0)?;
+                let path: String = row.get(3)?;
+                let (span_start, span_end) = checked_span(&path, &name, row.get(4)?, row.get(5)?)?;
+                Ok(StoredSymbol {
+                    name,
+                    qualified_name: row.get(1)?,
+                    kind: row.get(2)?,
+                    path,
+                    span_start,
+                    span_end,
+                    is_exported: row.get::<_, i64>(6)? != 0,
+                    content_hash: row.get::<_, i64>(7)? as u64,
+                })
+            })?;
+            for row in rows {
+                let sym = row?;
+                by_path.entry(sym.path.clone()).or_default().push(sym);
+            }
+        }
+
+        Ok(Some(FilesSymbolsPage {
+            generation,
+            head_sha,
+            by_path,
         }))
     }
 
