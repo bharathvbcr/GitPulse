@@ -254,6 +254,7 @@
     initialState,
     launcherLabel,
     isHandoffCapableLauncher,
+    isSupervisedAgentSession,
     openAttachedChildTab,
     openCheckoutTab,
     openTab,
@@ -1807,7 +1808,7 @@
   // never a second list of sessions — so a row here selects a strip tab.
   const agentRowsHere = $derived.by<DockAgentRow[]>(() =>
     tabState.tabs
-      .filter((tab) => isHandoffCapableLauncher(tab.launcher))
+      .filter((tab) => isSupervisedAgentSession(tab.launcher, tab.parentSessionId))
       .map((tab) => {
         const agentStatus = effectiveAgentStatuses[tab.id];
         const display = tabDisplayTitle(tab, agentStatus, tabBrowserStates[tab.id]);
@@ -1864,8 +1865,7 @@
   const agentSessionsElsewhere = $derived(
     $terminalSessions.filter(
       (session) =>
-        session.launcher !== undefined &&
-        isHandoffCapableLauncher(session.launcher) &&
+        isSupervisedAgentSession(session.launcher, session.parentSessionId) &&
         !sessionRow(session, repoPath, checkouts, pathOpts).here,
     ),
   );

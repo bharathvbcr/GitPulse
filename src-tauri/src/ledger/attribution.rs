@@ -392,7 +392,12 @@ fn read_rows(conn: &Connection) -> Result<(Vec<Row>, Option<i64>), LedgerError> 
                          THEN json_extract(detail_json, '$.cwd_trusted') END
              FROM events
              WHERE id > ?1
-               AND ((action = 'session.command' AND object LIKE '%git%')
+               AND ((action = 'session.command'
+                     AND object LIKE '%git%'
+                     AND (detail_json IS NULL
+                          OR NOT json_valid(detail_json)
+                          OR json_extract(detail_json, '$.source') IS NULL
+                          OR json_extract(detail_json, '$.source') != 'orchestrate'))
                     OR action LIKE 'reflog.%')",
         )
         .map_err(failed)?;

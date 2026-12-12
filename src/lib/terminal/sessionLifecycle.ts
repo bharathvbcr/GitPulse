@@ -162,6 +162,13 @@ export function createSessionLifecycle(options: {
    */
   let lossNotice: string | null = null;
   let currentTitle: string | undefined = options.title;
+  let currentLineage: {
+    parentSessionId?: string;
+    childAlias?: string;
+  } = {
+    ...(options.parentSessionId?.trim() ? { parentSessionId: options.parentSessionId.trim() } : {}),
+    ...(options.childAlias?.trim() ? { childAlias: options.childAlias.trim() } : {}),
+  };
   let currentPlacement: {
     isActive: boolean;
     splitSlot: number | null;
@@ -328,8 +335,8 @@ export function createSessionLifecycle(options: {
           ...(currentPlacement.attention ? { attention: currentPlacement.attention } : {}),
           ...(options.taskRunId ? { taskRunId: options.taskRunId } : {}),
           ...(options.continuesRunId ? { continuesRunId: options.continuesRunId } : {}),
-          ...(options.parentSessionId ? { parentSessionId: options.parentSessionId } : {}),
-          ...(options.childAlias ? { childAlias: options.childAlias } : {}),
+          ...(currentLineage.parentSessionId ? { parentSessionId: currentLineage.parentSessionId } : {}),
+          ...(currentLineage.childAlias ? { childAlias: currentLineage.childAlias } : {}),
         };
         try {
           slot = options.adopting?.() ? registry.adopt(record) : registry.reserve(record);
@@ -546,6 +553,18 @@ export function createSessionLifecycle(options: {
         attention: placement.attention?.trim() || null,
       };
       slot?.setPlacement(currentPlacement);
+    },
+    setLineage(lineage: {
+      parentSessionId?: string | null;
+      childAlias?: string | null;
+    }) {
+      const nextParent = lineage.parentSessionId?.trim() || undefined;
+      const nextAlias = lineage.childAlias?.trim() || undefined;
+      currentLineage = {
+        ...(nextParent ? { parentSessionId: nextParent } : {}),
+        ...(nextAlias ? { childAlias: nextAlias } : {}),
+      };
+      slot?.setLineage({ parentSessionId: nextParent ?? null, childAlias: nextAlias ?? null });
     },
     /** The user's Close: ends the process. A view going away uses `dispose`. */
     close,

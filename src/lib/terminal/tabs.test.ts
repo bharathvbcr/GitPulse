@@ -1011,6 +1011,27 @@ describe("folderMode file tabs", () => {
   });
 });
 
+describe("isSupervisedAgentSession", () => {
+  it("returns true for handoff-capable agent launchers and parented shells, false for human shells", async () => {
+    const { isSupervisedAgentSession } = await import("./tabs");
+
+    for (const kind of ["claude", "manvi", "codex", "grok", "agy"] as const) {
+      expect(isSupervisedAgentSession(kind)).toBe(true);
+      expect(isSupervisedAgentSession(kind, null)).toBe(true);
+      expect(isSupervisedAgentSession(kind, "term-parent-1")).toBe(true);
+    }
+
+    expect(isSupervisedAgentSession("shell", "term-parent-1")).toBe(true);
+    expect(isSupervisedAgentSession("shell", "  term-parent-1  ")).toBe(true);
+    expect(isSupervisedAgentSession("shell")).toBe(false);
+    expect(isSupervisedAgentSession("shell", null)).toBe(false);
+    expect(isSupervisedAgentSession("shell", "")).toBe(false);
+    expect(isSupervisedAgentSession("shell", "   ")).toBe(false);
+    expect(isSupervisedAgentSession("file", "term-parent-1")).toBe(false);
+    expect(isSupervisedAgentSession(undefined, "term-parent-1")).toBe(false);
+  });
+});
+
 describe("createTitleCoalescer's default clock", () => {
   afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 

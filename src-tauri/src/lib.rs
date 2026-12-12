@@ -1153,6 +1153,9 @@ pub fn run() {
             if matches!(event, tauri::RunEvent::Exit) {
                 use tauri::Manager;
                 teardown::run(&app.state::<terminal::TerminalSessions>());
+                // Drain bounded terminal ledger worker so pending spawn/command
+                // audit rows are flushed before process exit.
+                let _ = terminal::flush_terminal_ledger(std::time::Duration::from_secs(2));
                 // No Mavi agent outlives the app that shows it.
                 mavi::stop_all(&app.state::<mavi::MaviState>());
             }

@@ -721,6 +721,24 @@ export function isHandoffCapableLauncher(kind: TabKind): kind is AgentLauncherKi
 }
 
 /**
+ * Returns `true` for handoff-capable agent launchers or any `shell` session
+ * spawned as an orchestrated child (non-empty `parentSessionId`).
+ * Human-opened shells without a `parentSessionId` remain excluded.
+ */
+export function isSupervisedAgentSession(
+  kind: TabKind | undefined,
+  parentSessionId?: string | null,
+): boolean {
+  if (kind === undefined) return false;
+  if (isHandoffCapableLauncher(kind)) return true;
+  return (
+    kind === "shell" &&
+    typeof parentSessionId === "string" &&
+    parentSessionId.trim().length > 0
+  );
+}
+
+/**
  * Normalizes a user-supplied worktree slug into a safe `[a-z0-9._-]` segment,
  * or returns `null` when empty or unsafe (`..`).
  */

@@ -390,6 +390,36 @@ describe("live title updates via slot.retitle", () => {
     expect(get(registry)).toHaveLength(0);
     stop();
   });
+
+  it("synchronizes parentSessionId and childAlias via setLineage for granted shells", () => {
+    const registry = createSessionRegistry();
+    const slot = registry.reserve(record({ key: "shell-1", launcher: "shell" }));
+    expect(get(registry)[0].parentSessionId).toBeUndefined();
+
+    const publications: Array<string | undefined> = [];
+    const stop = registry.subscribe((rows) => {
+      if (rows[0]) publications.push(rows[0].parentSessionId);
+    });
+    publications.length = 0;
+
+    slot.setLineage({ parentSessionId: "term-parent-1", childAlias: "worker-1" });
+    expect(get(registry)[0].parentSessionId).toBe("term-parent-1");
+    expect(get(registry)[0].childAlias).toBe("worker-1");
+    expect(publications).toEqual(["term-parent-1"]);
+
+    // Identical lineage is a no-op.
+    slot.setLineage({ parentSessionId: "term-parent-1", childAlias: "worker-1" });
+    expect(publications).toHaveLength(1);
+
+    // Clearing lineage removes the fields cleanly.
+    slot.setLineage({ parentSessionId: null, childAlias: null });
+    expect(get(registry)[0].parentSessionId).toBeUndefined();
+    expect(get(registry)[0].childAlias).toBeUndefined();
+    expect(publications).toEqual(["term-parent-1", undefined]);
+
+    slot.release();
+    stop();
+  });
 });
 
 describe("closeWithConfirmation origin", () => {
