@@ -261,6 +261,9 @@ pub(crate) type BatchUpdateGate =
 
 pub(crate) type ScratchVerifier = Arc<dyn Fn(&Path, &str) -> Result<(), String> + Send + Sync>;
 
+type PreviewScratchVerifier<'a> =
+    dyn FnMut(&Path, &str, &Path, &std::ffi::OsStr) -> Result<(), String> + 'a;
+
 /// Default production scratch verifier backed by `ci_local::run_ci_local`.
 /// Fails closed if `ci_local` returns an error (including missing CI manifests),
 /// executes zero steps, or reports any failed step.
@@ -287,6 +290,57 @@ pub(crate) fn run_ci_local_verifier(scratch: &Path, candidate: &str) -> Result<(
             .unwrap_or_else(|| "no verification steps executed".to_string());
         return Err(format!(
             "CI:local verification failed for candidate {candidate}: {detail}"
+        ));
+    }
+    Ok(())
+}
+
+/// Read-only scratch verifier for [`LandQueueRegistry::preview_batch`].
+///
+/// Calls [`crate::ci_local::run_ci_local_preview`] so verification notes are
+/// never written to `refs/notes/gitpulse/verification`, and forwards the
+/// quarantine's `GIT_OBJECT_DIRECTORY` and `GIT_ALTERNATE_OBJECT_DIRECTORIES`
+/// so CI steps that invoke Git can inspect quarantined candidates without
+/// publishing objects into `.git/objects`.
+fn run_ci_local_preview_verifier(
+    scratch: &Path,
+    candidate: &str,
+    quarantine_dir: &Path,
+    alternates: &std::ffi::OsStr,
+) -> Result<(), String> {
+    let scratch_str = scratch
+        .to_str()
+        .ok_or_else(|| "scratch checkout path is not valid UTF-8".to_string())?;
+    let q_dir_str = quarantine_dir
+        .to_str()
+        .ok_or_else(|| "quarantine directory path is not valid UTF-8".to_string())?;
+    let alt_str = alternates
+        .to_str()
+        .ok_or_else(|| "quarantine alternates path is not valid UTF-8".to_string())?;
+    let extra_env = [
+        ("GIT_OBJECT_DIRECTORY", q_dir_str),
+        ("GIT_ALTERNATE_OBJECT_DIRECTORIES", alt_str),
+    ];
+    let report = crate::ci_local::run_ci_local_preview(scratch_str, &extra_env)
+        .map_err(|e| e.into_message())?;
+    if report.steps.is_empty()
+        || report.failed > 0
+        || crate::ci_local::run_verdict(&report) == "failed"
+    {
+        let detail = report
+            .steps
+            .iter()
+            .find(|s| s.status == "failed")
+            .map(|s| {
+                if s.detail.trim().is_empty() {
+                    format!("{} ({}) failed", s.name, s.command)
+                } else {
+                    format!("{} ({}) failed: {}", s.name, s.command, s.detail)
+                }
+            })
+            .unwrap_or_else(|| "no verification steps executed".to_string());
+        return Err(format!(
+            "CI:local preview verification failed for candidate {candidate}: {detail}"
         ));
     }
     Ok(())
@@ -602,7 +656,21 @@ impl LandQueueRegistry {
             let verify_err = if !attempt.members.is_empty() && any_verify {
                 let mut gate = |args: &[&str]| harness_policy_gate(&repo, args);
                 let mut verifier =
-                    |scratch: &Path, candidate: &str| self.verify_candidate(scratch, candidate);
+                    |scratch: &Path,
+                     candidate: &str,
+                     quarantine_dir: &Path,
+                     alternates: &std::ffi::OsStr| {
+                        if let Some(ref custom) = self.scratch_verifier {
+                            custom(scratch, candidate)
+                        } else {
+                            run_ci_local_preview_verifier(
+                                scratch,
+                                candidate,
+                                quarantine_dir,
+                                alternates,
+                            )
+                        }
+                    };
                 attempt
                     .quarantine
                     .verify_candidate_in_detached_scratch(
@@ -627,7 +695,15 @@ impl LandQueueRegistry {
             for (local_idx, step_res) in attempt.steps {
                 let orig_idx = orig_indices[local_idx];
                 if let Some(ref err) = verify_err {
-                    if member_set.contains(&local_idx) {
+                    let depends_on_batch = member_set.contains(&local_idx)
+                        || matches!(
+                            step_res,
+                            StepResult::AlreadyLanded {
+                                from_batch: true,
+                                ..
+                            }
+                        );
+                    if depends_on_batch {
                         results[orig_idx] = Some(Err(err.clone()));
                         continue;
                     }
@@ -1291,7 +1367,8 @@ impl LandQueueRegistry {
         refuse_partial_clone(repo).map_err(|e| LandError::PermissionDenied {
             message: e.into_message(),
         })?;
-        let mut quarantine = QuarantineSession::open(repo, Instant::now() + DEFAULT_TIMEOUT)?;
+        let group_budget = DEFAULT_TIMEOUT.saturating_mul(remaining.len().clamp(1, 16) as u32);
+        let mut quarantine = QuarantineSession::open(repo, Instant::now() + group_budget)?;
         let mut cur = tip.to_string();
         let mut members: Vec<usize> = Vec::new();
         let mut member_count_before: HashMap<usize, usize> = HashMap::new();
@@ -1334,6 +1411,7 @@ impl LandQueueRegistry {
                     StepResult::AlreadyLanded {
                         landed_oid: prev_tip.clone(),
                         reverted_by: None,
+                        from_batch: true,
                     },
                 ));
                 continue;
@@ -1350,17 +1428,21 @@ impl LandQueueRegistry {
                     StepResult::AlreadyLanded {
                         landed_oid: matched.landed_oid,
                         reverted_by: matched.reverted_by,
+                        from_batch: false,
                     },
                 ));
                 continue;
             }
 
             if !req.squash && quarantine.is_ancestor(&req.source_oid, &cur)? {
+                let from_batch =
+                    !members.is_empty() && !quarantine.is_ancestor(&req.source_oid, tip)?;
                 steps.push((
                     orig_idx,
                     StepResult::AlreadyLanded {
                         landed_oid: req.source_oid.clone(),
                         reverted_by: None,
+                        from_batch,
                     },
                 ));
                 continue;
@@ -1434,6 +1516,7 @@ impl LandQueueRegistry {
                     StepResult::AlreadyLanded {
                         landed_oid: cur.clone(),
                         reverted_by: None,
+                        from_batch: !members.is_empty(),
                     },
                 ));
                 continue;
@@ -1632,6 +1715,7 @@ enum StepResult {
     AlreadyLanded {
         landed_oid: String,
         reverted_by: Option<String>,
+        from_batch: bool,
     },
     Conflict {
         message: String,
@@ -1669,6 +1753,7 @@ impl StepResult {
             Self::AlreadyLanded {
                 landed_oid,
                 reverted_by,
+                ..
             } => Ok(LandOutcome {
                 branch: req.branch.clone(),
                 target_branch: req.target_branch.clone(),
@@ -2497,6 +2582,65 @@ impl QuarantineSession {
         Ok(())
     }
 
+    /// Removes a temporary preview scratch worktree created by
+    /// [`Self::verify_candidate_in_detached_scratch`].
+    ///
+    /// Honors policy-gate refusals (does not bypass them with `remove_dir_all`),
+    /// and if `git worktree remove --force` fails after the gate allows it,
+    /// cleans up the checkout directory and prunes stale worktree registrations
+    /// while still returning the removal error.
+    fn cleanup_preview_scratch(
+        &self,
+        path: &str,
+        scratch: &Path,
+        gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    ) -> Result<(), CommandError> {
+        let remove = ["worktree", "remove", "--force", path];
+        // Honor policy gate refusal without bypassing it via fs::remove_dir_all.
+        gate(&remove)?;
+        let remove_res = self
+            .quarantine
+            .run(&self.repo, &remove, Instant::now() + DEFAULT_TIMEOUT)
+            .map_err(|e| CommandError::plain(e.to_string()))
+            .and_then(|r| {
+                if r.success {
+                    Ok(())
+                } else {
+                    Err(CommandError::plain(
+                        String::from_utf8_lossy(&r.stderr).trim().to_string(),
+                    ))
+                }
+            });
+        if remove_res.is_ok() {
+            return Ok(());
+        }
+
+        let mut details = vec![remove_res.unwrap_err().into_message()];
+        if scratch.exists() {
+            if let Err(io_err) = std::fs::remove_dir_all(scratch) {
+                details.push(format!("failed to remove scratch directory: {io_err}"));
+            }
+        }
+        let prune = ["worktree", "prune"];
+        if let Err(prune_err) = gate(&prune).and_then(|()| {
+            self.quarantine
+                .run(&self.repo, &prune, Instant::now() + DEFAULT_TIMEOUT)
+                .map_err(|e| CommandError::plain(e.to_string()))
+                .and_then(|r| {
+                    if r.success {
+                        Ok(())
+                    } else {
+                        Err(CommandError::plain(
+                            String::from_utf8_lossy(&r.stderr).trim().to_string(),
+                        ))
+                    }
+                })
+        }) {
+            details.push(format!("worktree prune failed: {}", prune_err.message()));
+        }
+        Err(CommandError::plain(details.join("; ")))
+    }
+
     /// Checks `candidate` out in a detached temporary scratch directory using
     /// this quarantine as the object store (reading existing objects via
     /// `self.alternates`) and runs `verifier` before removing the scratch
@@ -2504,7 +2648,7 @@ impl QuarantineSession {
     fn verify_candidate_in_detached_scratch(
         &mut self,
         candidate: &str,
-        verifier: &mut CandidateVerifier<'_>,
+        verifier: &mut PreviewScratchVerifier<'_>,
         gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
     ) -> Result<(), LandError> {
         // Close merge-tree --stdin first so all loose objects are flushed.
@@ -2531,41 +2675,42 @@ impl QuarantineSession {
         gate(&add).map_err(|e| LandError::Failed {
             message: e.into_message(),
         })?;
-        let add_run = self
-            .quarantine
-            .run(&self.repo, &add, self.deadline)
-            .map_err(|e| LandError::Failed {
-                message: e.to_string(),
-            })?;
-        if !add_run.success {
-            return Err(LandError::Failed {
-                message: format!(
-                    "preview scratch checkout failed for {candidate}: {}",
-                    String::from_utf8_lossy(&add_run.stderr).trim()
-                ),
-            });
-        }
+        let add_run = match self.quarantine.run(&self.repo, &add, self.deadline) {
+            Ok(run) if run.success => run,
+            Ok(run) => {
+                let cleanup_note = match self.cleanup_preview_scratch(path, &scratch, gate) {
+                    Ok(()) => String::new(),
+                    Err(err) => format!(" (cleanup also failed: {})", err.message()),
+                };
+                return Err(LandError::Failed {
+                    message: format!(
+                        "preview scratch checkout failed for {candidate}: {}{cleanup_note}",
+                        String::from_utf8_lossy(&run.stderr).trim()
+                    ),
+                });
+            }
+            Err(e) => {
+                let cleanup_note = match self.cleanup_preview_scratch(path, &scratch, gate) {
+                    Ok(()) => String::new(),
+                    Err(err) => format!(" (cleanup also failed: {})", err.message()),
+                };
+                return Err(LandError::Failed {
+                    message: format!(
+                        "preview scratch checkout failed for {candidate}: {e}{cleanup_note}"
+                    ),
+                });
+            }
+        };
+        let _ = add_run;
 
-        let verdict = verifier(Path::new(path), candidate);
+        let verdict = verifier(
+            Path::new(path),
+            candidate,
+            self.quarantine.path(),
+            self.quarantine.alternates(),
+        );
 
-        let remove = ["worktree", "remove", "--force", path];
-        let removed = gate(&remove).and_then(|()| {
-            self.quarantine
-                .run(&self.repo, &remove, Instant::now() + DEFAULT_TIMEOUT)
-                .map_err(|e| CommandError::plain(e.to_string()))
-                .and_then(|r| {
-                    if r.success {
-                        Ok(())
-                    } else {
-                        Err(CommandError::plain(
-                            String::from_utf8_lossy(&r.stderr).trim().to_string(),
-                        ))
-                    }
-                })
-        });
-        if scratch.exists() {
-            let _ = std::fs::remove_dir_all(&scratch);
-        }
+        let removed = self.cleanup_preview_scratch(path, &scratch, gate);
         let leftover = match &removed {
             Err(error) => format!(
                 " The preview scratch worktree at {path} could not be removed: {}.",
@@ -4790,15 +4935,28 @@ mod tests {
         crate::test_support::git_in(repo, &["commit", "-q", "-m", "advance main"]);
         let tip_before = git(repo, &["rev-parse", "refs/heads/main"]);
 
-        // Snapshot object database files before preview_batch.
-        let pack_dir = repo.join(".git").join("objects").join("pack");
-        let packs_before: Vec<_> = std::fs::read_dir(&pack_dir)
-            .ok()
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.file_name())
-            .collect();
+        fn snapshot_objects(root: &Path) -> std::collections::BTreeSet<PathBuf> {
+            fn walk(dir: &Path, base: &Path, out: &mut std::collections::BTreeSet<PathBuf>) {
+                let Ok(entries) = std::fs::read_dir(dir) else {
+                    return;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        walk(&path, base, out);
+                    } else if let Ok(rel) = path.strip_prefix(base) {
+                        out.insert(rel.to_path_buf());
+                    }
+                }
+            }
+            let mut out = std::collections::BTreeSet::new();
+            walk(root, root, &mut out);
+            out
+        }
+
+        // Snapshot entire object database (loose objects + packfiles) before preview_batch.
+        let objects_dir = repo.join(".git").join("objects");
+        let objects_before = snapshot_objects(&objects_dir);
 
         let registry = LandQueueRegistry::new(LandQueueConfig::default());
         let mut req_a = LandRequest::new(repo, "preview/a", "main", &oid_a);
@@ -4832,18 +4990,12 @@ mod tests {
         assert_eq!(ok_b.branch, "preview/b");
         assert_eq!(ok_a.batch_tip, ok_b.batch_tip);
 
-        // Target ref, packfiles, and conflict proposals must be completely untouched.
+        // Target ref, loose objects + packfiles, and conflict proposals must be completely untouched.
         assert_eq!(git(repo, &["rev-parse", "refs/heads/main"]), tip_before);
-        let packs_after: Vec<_> = std::fs::read_dir(&pack_dir)
-            .ok()
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.file_name())
-            .collect();
+        let objects_after = snapshot_objects(&objects_dir);
         assert_eq!(
-            packs_before, packs_after,
-            "preview_batch must not create packfiles"
+            objects_before, objects_after,
+            "preview_batch must not write loose objects or packfiles into .git/objects"
         );
         let proposals = git(repo, &["for-each-ref", "refs/gitpulse/proposals/"]);
         assert!(
@@ -4896,12 +5048,16 @@ mod tests {
             "preview_batch must not advance refs/gitpulse/green/"
         );
 
-        // Failing verifier must fail the preview members without mutating the repo.
+        // Failing verifier must fail the preview members AND any dependent
+        // AlreadyLanded lane (same source_oid as an earlier batch member)
+        // without mutating the repo.
         let fail_verifier: ScratchVerifier =
             Arc::new(|_scratch, candidate| Err(format!("ci failed on {candidate}")));
         let fail_registry =
             LandQueueRegistry::with_verifier(LandQueueConfig::default(), fail_verifier);
-        let failed = fail_registry.preview_batch(vec![req_a, req_b]);
+        let mut req_a_dup = LandRequest::new(repo, "preview/v-a-dup", "main", &oid_a);
+        req_a_dup.squash = true;
+        let failed = fail_registry.preview_batch(vec![req_a, req_b, req_a_dup]);
         assert!(
             matches!(failed[0], Err(LandError::Failed { .. })),
             "{:?}",
@@ -4912,6 +5068,59 @@ mod tests {
             "{:?}",
             failed[1]
         );
+        assert!(
+            matches!(failed[2], Err(LandError::Failed { .. })),
+            "dependent AlreadyLanded lane must also fail when batch verification fails: {:?}",
+            failed[2]
+        );
         assert_eq!(git(repo, &["rev-parse", "refs/heads/main"]), tip_before);
+    }
+
+    #[test]
+    fn preview_batch_ci_local_reads_quarantined_head_and_writes_no_verification_notes() {
+        let dir = init_repo();
+        let repo = dir.path();
+        std::fs::write(
+            repo.join("package.json"),
+            r#"{"name":"preview-ci-test","scripts":{"check":"git show --no-patch --format=%H HEAD","test":"git show --no-patch --format=%H HEAD && echo 'Tests  1 passed (1)'","build":"git show --no-patch --format=%H HEAD"}}"#,
+        )
+        .unwrap();
+        crate::test_support::git_in(repo, &["add", "package.json"]);
+        crate::test_support::git_in(repo, &["commit", "-q", "-m", "add preview ci fixture"]);
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid_a = make_branch_commit(repo, "preview/ci-a", "ci_a.txt", "a\n", &base);
+        let tip_before = git(repo, &["rev-parse", "refs/heads/main"]);
+        crate::test_support::trust_repo(repo);
+
+        // Production verifier (no test override): runs ci_local::run_ci_local_preview.
+        // Squash produces a commit that exists ONLY in the quarantine object store.
+        let registry = LandQueueRegistry::new(LandQueueConfig::default());
+        let mut req_squash = LandRequest::new(repo, "preview/ci-a", "main", &oid_a);
+        req_squash.squash = true;
+        req_squash.verify_in_scratch = true;
+        let out_squash = registry.preview_batch(vec![req_squash]);
+        assert!(
+            out_squash[0].is_ok(),
+            "CI:local preview must read quarantined squash HEAD via GIT_OBJECT_DIRECTORY: {:?}",
+            out_squash[0]
+        );
+
+        // Fast-forward candidate already exists in .git/objects: verify no verification note is written.
+        let mut req_ff = LandRequest::new(repo, "preview/ci-a", "main", &oid_a);
+        req_ff.squash = false;
+        req_ff.verify_in_scratch = true;
+        let out_ff = registry.preview_batch(vec![req_ff]);
+        assert!(
+            out_ff[0].is_ok(),
+            "CI:local preview must succeed on fast-forward candidate: {:?}",
+            out_ff[0]
+        );
+
+        assert_eq!(git(repo, &["rev-parse", "refs/heads/main"]), tip_before);
+        let notes = git(repo, &["for-each-ref", "refs/notes/gitpulse/verification"]);
+        assert!(
+            notes.trim().is_empty(),
+            "preview_batch must not write verification notes: {notes}"
+        );
     }
 }

@@ -2378,13 +2378,17 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 }
             }
 
-            let after_oid = waylode_lib::engine::git_cli::git_text(
-                &anchor,
-                &["rev-parse", "--verify", &target_ref],
-            )
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+            let after_oid = if dry_run {
+                before_oid.clone()
+            } else {
+                waylode_lib::engine::git_cli::git_text(
+                    &anchor,
+                    &["rev-parse", "--verify", &target_ref],
+                )
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            };
 
             let final_outcomes: Vec<Value> = outcomes
                 .into_iter()

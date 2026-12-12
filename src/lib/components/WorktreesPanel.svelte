@@ -276,6 +276,7 @@
       batchSelected = new Set();
       batchConfirm = false;
       batchBusy = false;
+      batchPreviewBusy = false;
       batchResult = null;
     },
   );

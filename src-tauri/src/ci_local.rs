@@ -1655,6 +1655,36 @@ pub fn run_ci_local(repo_path: &str) -> Result<CiLocalReport, CommandError> {
     run_ci_local_for(repo_path, None)
 }
 
+/// Read-only [`run_ci_local`] for dry-run preview scratch checkouts.
+///
+/// Unlike [`run_ci_local`], this never writes a verification note to
+/// `refs/notes/gitpulse/verification`, and forwards `extra_env` (such as
+/// `GIT_OBJECT_DIRECTORY` and `GIT_ALTERNATE_OBJECT_DIRECTORIES` for an
+/// [`crate::engine::object_quarantine::ObjectQuarantine`]) to every step
+/// subprocess so Git-reading CI checks can inspect quarantined candidates
+/// without publishing objects to the repository.
+pub fn run_ci_local_preview(
+    repo_path: &str,
+    extra_env: &[(&str, &str)],
+) -> Result<CiLocalReport, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    let ci_cfg = load_declarative_ci_config(&repo)?;
+    let use_nextest =
+        ci_cfg.as_ref().and_then(|c| c.nextest).unwrap_or(true) && nextest_installed();
+    let started = Instant::now();
+    let mut plan = plan_ci_with_affected(&repo, &[]);
+    if plan.steps.is_empty() {
+        return Err(
+            "No supported CI manifests found (expected package.json, Cargo.toml, go.mod, pytest config, or .waylode/ci.toml)"
+                .into(),
+        );
+    }
+    apply_nextest_if_installed(&mut plan.steps, use_nextest);
+    Ok(finish_run_with_options(
+        &repo, plan, started, None, false, extra_env,
+    ))
+}
+
 /// [`run_ci_local`] for a checkout that may be an agent attempt's worktree.
 /// `attempt_task` is that attempt's task, which the verification note then
 /// carries so the result is attributable to it.
@@ -1709,9 +1739,27 @@ fn finish_run(
     started: Instant,
     attempt_task: Option<&str>,
 ) -> CiLocalReport {
+    finish_run_with_options(repo, plan, started, attempt_task, true, &[])
+}
+
+fn finish_run_with_options(
+    repo: &Path,
+    plan: CiPlan,
+    started: Instant,
+    attempt_task: Option<&str>,
+    record_note: bool,
+    extra_env: &[(&str, &str)],
+) -> CiLocalReport {
     // The tree the steps are about to test, read before they run: the note
     // below attests to this commit, not to whatever HEAD is minutes later.
-    let tested = TestedTree::capture(repo);
+    let tested = if record_note {
+        Some(TestedTree::capture(repo))
+    } else {
+        None
+    };
+    let mut step_env: Vec<(&str, &str)> = Vec::with_capacity(NPM_CI_ENV.len() + extra_env.len());
+    step_env.extend_from_slice(NPM_CI_ENV);
+    step_env.extend_from_slice(extra_env);
     let test_scope = plan.test_scope.clone();
     let results = run_plan(plan.steps, |step| {
         let step_started = Instant::now();
@@ -1750,7 +1798,7 @@ fn finish_run(
             &arg_refs,
             Some(repo),
             STEP_TIMEOUT,
-            NPM_CI_ENV,
+            &step_env,
         );
         let duration_ms = u64::try_from(step_started.elapsed().as_millis()).unwrap_or(u64::MAX);
         (outcome, duration_ms)
@@ -1761,10 +1809,14 @@ fn finish_run(
         u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         test_scope,
     );
-    let (recorded_commit, not_recorded_reason) =
-        record_verification_for(repo, &report, &tested, attempt_task);
-    report.recorded_commit = recorded_commit;
-    report.not_recorded_reason = not_recorded_reason;
+    if let Some(tested) = tested {
+        let (recorded_commit, not_recorded_reason) =
+            record_verification_for(repo, &report, &tested, attempt_task);
+        report.recorded_commit = recorded_commit;
+        report.not_recorded_reason = not_recorded_reason;
+    } else {
+        report.not_recorded_reason = "dry-run preview does not record verification notes".into();
+    }
     report
 }
 

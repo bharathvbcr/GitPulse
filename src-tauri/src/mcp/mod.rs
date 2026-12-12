@@ -8216,7 +8216,19 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
     }
 
     let final_outcomes: Vec<Value> = outcomes.into_iter().flatten().collect();
-    let landed_count = final_outcomes
+    let ready_count = final_outcomes
+        .iter()
+        .filter(|o| o["status"].as_str() == Some("ready"))
+        .count();
+    let landed_count = if dry_run {
+        0
+    } else {
+        final_outcomes
+            .iter()
+            .filter(|o| matches!(o["status"].as_str(), Some("landed" | "already_landed")))
+            .count()
+    };
+    let ok_count = final_outcomes
         .iter()
         .filter(|o| {
             matches!(
@@ -8225,12 +8237,15 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
             )
         })
         .count();
-    let failed_count = final_outcomes.len().saturating_sub(landed_count);
-    let after_oid =
+    let failed_count = final_outcomes.len().saturating_sub(ok_count);
+    let after_oid = if dry_run {
+        before_oid.clone()
+    } else {
         crate::engine::git_cli::git_text(&repo, &["rev-parse", "--verify", &target_ref])
             .ok()
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())
+    };
 
     Ok(json!({
         "ok": failed_count == 0,
@@ -8238,6 +8253,7 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
         "target_branch": target,
         "before_oid": before_oid,
         "after_oid": after_oid,
+        "ready_count": ready_count,
         "landed_count": landed_count,
         "failed_count": failed_count,
         "outcomes": final_outcomes,
@@ -18498,6 +18514,9 @@ mod deferral_retry_tests {
 
         assert_eq!(res["dry_run"], json!(true), "{res}");
         assert_eq!(res["ok"], json!(false), "{res}");
+        assert_eq!(res["ready_count"], json!(1), "{res}");
+        assert_eq!(res["landed_count"], json!(0), "{res}");
+        assert_eq!(res["failed_count"], json!(1), "{res}");
         assert_eq!(res["before_oid"], json!(tip_before));
         assert_eq!(res["after_oid"], json!(tip_before));
         assert_eq!(res["outcomes"][0]["status"], json!("ready"));

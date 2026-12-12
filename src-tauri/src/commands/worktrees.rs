@@ -899,10 +899,14 @@ pub(crate) fn worktree_merge_batch_guarded(
         }
     }
 
-    let after_oid = git_text(&repo, &["rev-parse", "--verify", &target_ref])
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let after_oid = if dry_run {
+        before_oid.clone()
+    } else {
+        git_text(&repo, &["rev-parse", "--verify", &target_ref])
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
 
     let final_outcomes = outcomes
         .into_iter()
