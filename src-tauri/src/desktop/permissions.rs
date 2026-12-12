@@ -199,10 +199,20 @@ fn probe_codesign(target: &Path) -> (SigningKind, String) {
 
 #[cfg(not(target_os = "macos"))]
 fn probe_codesign(_target: &Path) -> (SigningKind, String) {
-    (
-        SigningKind::Unknown,
-        "macOS code-signing checks are only applicable on macOS.".into(),
-    )
+    #[cfg(target_os = "windows")]
+    {
+        (
+            SigningKind::Unknown,
+            "Windows Authenticode and NTFS ownership are managed by Windows.".into(),
+        )
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        (
+            SigningKind::Unknown,
+            "Code signing and folder access are managed by your Linux desktop environment.".into(),
+        )
+    }
 }
 
 fn probe_bundle<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> AppBundleTrustInfo {
@@ -285,13 +295,6 @@ fn probe_notifications<R: tauri::Runtime>(
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-fn probe_notifications<R: tauri::Runtime>(
-    _app: &tauri::AppHandle<R>,
-) -> (PermissionStatus, Option<String>) {
-    (PermissionStatus::Unavailable, None)
-}
-
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn probe_full_disk_access_at(tcc_db: &Path) -> PermissionStatus {
     match std::fs::File::open(tcc_db) {
@@ -317,12 +320,6 @@ fn probe_full_disk_access() -> PermissionStatus {
     )
 }
 
-#[cfg(not(target_os = "macos"))]
-fn probe_full_disk_access() -> PermissionStatus {
-    PermissionStatus::Unavailable
-}
-
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn same_existing_file(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(ca), Ok(cb)) => ca == cb,
@@ -446,22 +443,281 @@ fn probe_login_items() -> (PermissionStatus, Option<String>) {
     probe_login_items_in(&home.join("Library").join("LaunchAgents"), &current_exe)
 }
 
-#[cfg(not(target_os = "macos"))]
-fn probe_login_items() -> (PermissionStatus, Option<String>) {
-    (PermissionStatus::Unavailable, None)
+#[cfg(any(target_os = "windows", test))]
+fn extract_windows_run_exe(command_line: &str) -> Option<PathBuf> {
+    let trimmed = command_line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let exe = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split_once('"')?.0
+    } else {
+        trimmed.split_whitespace().next()?
+    };
+    (!exe.is_empty()).then(|| PathBuf::from(exe))
 }
 
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn classify_windows_run_value(registered: &str, current_exe: &Path) -> Registration {
+    let Some(exe) = extract_windows_run_exe(registered) else {
+        return Registration::Stale {
+            registered: registered.trim().to_string(),
+        };
+    };
+    if same_existing_file(&exe, current_exe)
+        || exe
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&current_exe.to_string_lossy())
+    {
+        Registration::Current
+    } else {
+        Registration::Stale {
+            registered: exe.to_string_lossy().into_owned(),
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn probe_login_items() -> (PermissionStatus, Option<String>) {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+        REG_EXPAND_SZ, REG_SZ,
+    };
+
+    let Ok(current_exe) = std::env::current_exe() else {
+        return (
+            PermissionStatus::Off,
+            Some("Could not resolve current executable path for startup check.".into()),
+        );
+    };
+
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let mut hkey: HKEY = std::ptr::null_mut();
+    // SAFETY: subkey is NUL-terminated and KEY_READ is non-interactive read-only access.
+    let status =
+        unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
+    if status != ERROR_SUCCESS || hkey.is_null() {
+        return (
+            PermissionStatus::Off,
+            Some("No Windows startup registry entry is currently registered.".into()),
+        );
+    }
+
+    let read_value = |name: &str| -> Option<String> {
+        let wide_name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+        let mut kind: u32 = 0;
+        let mut bytes_len: u32 = 0;
+        // SAFETY: querying value type and required byte length from open read-only HKEY.
+        let q1 = unsafe {
+            RegQueryValueExW(
+                hkey,
+                wide_name.as_ptr(),
+                std::ptr::null(),
+                &mut kind,
+                std::ptr::null_mut(),
+                &mut bytes_len,
+            )
+        };
+        if q1 != ERROR_SUCCESS || bytes_len == 0 || (kind != REG_SZ && kind != REG_EXPAND_SZ) {
+            return None;
+        }
+        let mut buf = vec![0u8; bytes_len as usize];
+        // SAFETY: buf has capacity bytes_len for RegQueryValueExW.
+        let q2 = unsafe {
+            RegQueryValueExW(
+                hkey,
+                wide_name.as_ptr(),
+                std::ptr::null(),
+                &mut kind,
+                buf.as_mut_ptr(),
+                &mut bytes_len,
+            )
+        };
+        if q2 != ERROR_SUCCESS {
+            return None;
+        }
+        let units: Vec<u16> = buf
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+        Some(String::from_utf16_lossy(&units[..end]))
+    };
+
+    let mut active = Vec::new();
+    let mut stale = Vec::new();
+    for (name, legacy) in [
+        ("Waylode", false),
+        ("waylode", false),
+        ("GitPulse", true),
+        ("gitpulse", true),
+    ] {
+        let Some(val) = read_value(name) else {
+            continue;
+        };
+        if legacy {
+            stale.push(format!("Legacy startup entry ({name}) points to {val}"));
+            continue;
+        }
+        match classify_windows_run_value(&val, &current_exe) {
+            Registration::Current => active.push(format!("Startup ({name})")),
+            Registration::Stale { registered } => {
+                stale.push(format!("Startup ({name}) points to {registered}"));
+            }
+            Registration::Absent => {}
+        }
+    }
+
+    // SAFETY: hkey was opened by RegOpenKeyExW.
+    unsafe {
+        RegCloseKey(hkey);
+    }
+
+    if !stale.is_empty() {
+        (PermissionStatus::Stale, Some(stale.join("; ")))
+    } else if !active.is_empty() {
+        (
+            PermissionStatus::Active,
+            Some(format!("Active: {}", active.join(", "))),
+        )
+    } else {
+        (
+            PermissionStatus::Off,
+            Some("Waylode is not set to launch at Windows login.".into()),
+        )
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_desktop_autostart(contents: &str) -> (bool, Option<PathBuf>) {
+    let mut hidden = false;
+    let mut gnome_disabled = false;
+    let mut exec_exe: Option<PathBuf> = None;
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(val) = line.strip_prefix("Hidden=") {
+            if val.trim().eq_ignore_ascii_case("true") {
+                hidden = true;
+            }
+        } else if let Some(val) = line.strip_prefix("X-GNOME-Autostart-enabled=") {
+            if val.trim().eq_ignore_ascii_case("false") {
+                gnome_disabled = true;
+            }
+        } else if let Some(val) = line.strip_prefix("Exec=") {
+            let trimmed = val.trim();
+            let token = if let Some(rest) = trimmed.strip_prefix('"') {
+                rest.split_once('"').map(|(a, _)| a).unwrap_or(rest)
+            } else {
+                trimmed.split_whitespace().next().unwrap_or("")
+            };
+            if !token.is_empty() {
+                exec_exe = Some(PathBuf::from(token));
+            }
+        }
+    }
+    (!hidden && !gnome_disabled, exec_exe)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn probe_linux_autostart_in(
+    autostart_dir: &Path,
+    current_exe: &Path,
+) -> (PermissionStatus, Option<String>) {
+    let mut active = Vec::new();
+    let mut stale = Vec::new();
+    for (file_name, legacy) in [
+        ("waylode.desktop", false),
+        ("Waylode.desktop", false),
+        ("gitpulse.desktop", true),
+        ("GitPulse.desktop", true),
+    ] {
+        let path = autostart_dir.join(file_name);
+        let Ok(contents) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let (enabled, exec_exe) = parse_desktop_autostart(&contents);
+        if !enabled {
+            continue;
+        }
+        if legacy {
+            stale.push(format!(
+                "Legacy autostart entry ({file_name}) is unmigrated"
+            ));
+            continue;
+        }
+        match exec_exe {
+            Some(exe) if same_existing_file(&exe, current_exe) || exe == current_exe => {
+                active.push(format!("XDG autostart ({file_name})"));
+            }
+            Some(exe) => {
+                stale.push(format!(
+                    "XDG autostart ({file_name}) points to {}",
+                    exe.display()
+                ));
+            }
+            None => {
+                stale.push(format!("XDG autostart ({file_name}) has no Exec= command"));
+            }
+        }
+    }
+
+    if !stale.is_empty() {
+        (PermissionStatus::Stale, Some(stale.join("; ")))
+    } else if !active.is_empty() {
+        (
+            PermissionStatus::Active,
+            Some(format!("Active: {}", active.join(", "))),
+        )
+    } else {
+        (
+            PermissionStatus::Off,
+            Some("No XDG autostart desktop entry is currently enabled.".into()),
+        )
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn probe_login_items() -> (PermissionStatus, Option<String>) {
+    let Ok(current_exe) = std::env::current_exe() else {
+        return (
+            PermissionStatus::Off,
+            Some("Could not resolve current executable path for autostart check.".into()),
+        );
+    };
+    let autostart_dir = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .map(|cfg| cfg.join("autostart"));
+    let Some(dir) = autostart_dir else {
+        return (
+            PermissionStatus::Off,
+            Some("No XDG autostart directory is configured.".into()),
+        );
+    };
+    probe_linux_autostart_in(&dir, &current_exe)
+}
+
+#[cfg(all(
+    not(target_os = "macos"),
+    not(target_os = "windows"),
+    not(target_os = "linux")
+))]
+fn probe_login_items() -> (PermissionStatus, Option<String>) {
+    (PermissionStatus::Off, None)
+}
+
+#[cfg(target_os = "macos")]
 fn build_permissions_entries<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
 ) -> Vec<SystemPermissionEntry> {
-    let is_macos = cfg!(target_os = "macos");
-
-    let files_status = if is_macos {
-        PermissionStatus::OnDemand
-    } else {
-        PermissionStatus::Unavailable
-    };
-
     let (notif_status, notif_detail) = probe_notifications(app);
     let notif_summary = match notif_status {
         PermissionStatus::Granted => "Notifications are allowed for Waylode.".into(),
@@ -494,12 +750,6 @@ fn build_permissions_entries<R: tauri::Runtime>(
         _ => "Full Disk Access status could not be determined.".into(),
     };
 
-    let automation_status = if is_macos {
-        PermissionStatus::OnDemand
-    } else {
-        PermissionStatus::Unavailable
-    };
-
     let (login_status, login_detail) = probe_login_items();
     let login_summary = match login_status {
         PermissionStatus::Active => {
@@ -520,21 +770,14 @@ fn build_permissions_entries<R: tauri::Runtime>(
             id: "files_and_folders".into(),
             title: "Files & Folders".into(),
             required: true,
-            status: files_status,
-            summary: if is_macos {
-                "Granted on demand when you open a repository in Desktop, Documents, or Downloads.".into()
-            } else {
-                "Managed by your operating system's standard user file permissions.".into()
-            },
+            status: PermissionStatus::OnDemand,
+            summary: "Granted on demand when you open a repository in Desktop, Documents, or Downloads.".into(),
             why_needed: "Waylode reads repository status, diffs, and history inside folders you explicitly open on Desktop, Documents, or Downloads.".into(),
-            settings_path: is_macos
-                .then(|| "System Settings → Privacy & Security → Files and Folders".into()),
-            settings_pane: is_macos.then_some(SystemSettingsPane::FilesAndFolders),
+            settings_path: Some("System Settings → Privacy & Security → Files and Folders".into()),
+            settings_pane: Some(SystemSettingsPane::FilesAndFolders),
             can_request_in_app: false,
             requires_relaunch: false,
-            detail: is_macos.then(|| {
-                "Waylode never probes Desktop, Documents, or Downloads in the background.".into()
-            }),
+            detail: Some("Waylode never probes Desktop, Documents, or Downloads in the background.".into()),
         },
         SystemPermissionEntry {
             id: "notifications".into(),
@@ -543,8 +786,8 @@ fn build_permissions_entries<R: tauri::Runtime>(
             status: notif_status,
             summary: notif_summary,
             why_needed: "Delivers optional banners when an agent asks for input, a build finishes, or a task update arrives while Waylode is in the background.".into(),
-            settings_path: is_macos.then(|| "System Settings → Notifications → Waylode".into()),
-            settings_pane: is_macos.then_some(SystemSettingsPane::Notifications),
+            settings_path: Some("System Settings → Notifications → Waylode".into()),
+            settings_pane: Some(SystemSettingsPane::Notifications),
             can_request_in_app: notif_status == PermissionStatus::NotDetermined,
             requires_relaunch: false,
             detail: notif_detail,
@@ -556,29 +799,21 @@ fn build_permissions_entries<R: tauri::Runtime>(
             status: fda_status,
             summary: fda_summary,
             why_needed: "Optional. Only needed if you work in macOS-protected directories or want one permission toggle to cover Desktop, Documents, and Downloads without per-folder prompts.".into(),
-            settings_path: is_macos
-                .then(|| "System Settings → Privacy & Security → Full Disk Access".into()),
-            settings_pane: is_macos.then_some(SystemSettingsPane::FullDiskAccess),
+            settings_path: Some("System Settings → Privacy & Security → Full Disk Access".into()),
+            settings_pane: Some(SystemSettingsPane::FullDiskAccess),
             can_request_in_app: false,
             requires_relaunch: true,
-            detail: is_macos.then(|| {
-                "Toggling Full Disk Access in System Settings requires relaunching Waylode.".into()
-            }),
+            detail: Some("Toggling Full Disk Access in System Settings requires relaunching Waylode.".into()),
         },
         SystemPermissionEntry {
             id: "automation".into(),
             title: "Automation".into(),
             required: false,
-            status: automation_status,
-            summary: if is_macos {
-                "Requested by macOS only if external scripts or agents send Apple Events to Waylode.".into()
-            } else {
-                "Apple Events automation is only applicable on macOS.".into()
-            },
+            status: PermissionStatus::OnDemand,
+            summary: "Requested by macOS only if external scripts or agents send Apple Events to Waylode.".into(),
             why_needed: "Applies only if external scripts or agents send Apple Events (for example, via osascript) to Waylode; normal Git and agent workflows do not use Apple Events.".into(),
-            settings_path: is_macos
-                .then(|| "System Settings → Privacy & Security → Automation".into()),
-            settings_pane: is_macos.then_some(SystemSettingsPane::Automation),
+            settings_path: Some("System Settings → Privacy & Security → Automation".into()),
+            settings_pane: Some(SystemSettingsPane::Automation),
             can_request_in_app: false,
             requires_relaunch: false,
             detail: None,
@@ -590,9 +825,124 @@ fn build_permissions_entries<R: tauri::Runtime>(
             status: login_status,
             summary: login_summary,
             why_needed: "Optional LaunchAgents for starting Waylode at login and running scheduled workspace cache hygiene while the window is closed.".into(),
-            settings_path: is_macos
-                .then(|| "System Settings → General → Login Items & Extensions".into()),
-            settings_pane: is_macos.then_some(SystemSettingsPane::LoginItems),
+            settings_path: Some("System Settings → General → Login Items & Extensions".into()),
+            settings_pane: Some(SystemSettingsPane::LoginItems),
+            can_request_in_app: false,
+            requires_relaunch: false,
+            detail: login_detail,
+        },
+    ]
+}
+
+#[cfg(target_os = "windows")]
+fn build_permissions_entries<R: tauri::Runtime>(
+    _app: &tauri::AppHandle<R>,
+) -> Vec<SystemPermissionEntry> {
+    let (login_status, login_detail) = probe_login_items();
+    let login_summary = match login_status {
+        PermissionStatus::Active => {
+            "Windows startup registry entry matches this Waylode executable.".into()
+        }
+        PermissionStatus::Stale => {
+            "A Windows startup entry points to an older or moved executable; re-save Open at login in Settings.".into()
+        }
+        _ => "Launch at login is off. Enable it anytime in Settings or Windows Startup Apps.".into(),
+    };
+
+    vec![
+        SystemPermissionEntry {
+            id: "files_and_folders".into(),
+            title: "NTFS Folder Access".into(),
+            required: true,
+            status: PermissionStatus::Granted,
+            summary: "Plain repositories owned by your account on NTFS open safely without extra prompts.".into(),
+            why_needed: "Waylode reads repository status, diffs, and history inside folders your Windows account can read and write.".into(),
+            settings_path: None,
+            settings_pane: None,
+            can_request_in_app: false,
+            requires_relaunch: false,
+            detail: Some("Managed by Windows account permissions and NTFS ACLs.".into()),
+        },
+        SystemPermissionEntry {
+            id: "notifications".into(),
+            title: "Notifications".into(),
+            required: false,
+            status: PermissionStatus::OnDemand,
+            summary: "Manage desktop banners and focus preferences in Windows Settings.".into(),
+            why_needed: "Controls desktop notification delivery while activity also appears in Waylode's in-app inbox.".into(),
+            settings_path: Some("Windows Settings → System → Notifications".into()),
+            settings_pane: Some(SystemSettingsPane::Notifications),
+            can_request_in_app: false,
+            requires_relaunch: false,
+            detail: None,
+        },
+        SystemPermissionEntry {
+            id: "login_items".into(),
+            title: "Startup Apps".into(),
+            required: false,
+            status: login_status,
+            summary: login_summary,
+            why_needed: "Optional per-user Windows startup entry to launch Waylode when you sign in.".into(),
+            settings_path: Some("Windows Settings → Apps → Startup".into()),
+            settings_pane: Some(SystemSettingsPane::LoginItems),
+            can_request_in_app: false,
+            requires_relaunch: false,
+            detail: login_detail,
+        },
+    ]
+}
+
+#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+fn build_permissions_entries<R: tauri::Runtime>(
+    _app: &tauri::AppHandle<R>,
+) -> Vec<SystemPermissionEntry> {
+    let (login_status, login_detail) = probe_login_items();
+    let login_summary = match login_status {
+        PermissionStatus::Active => {
+            "XDG autostart entry matches this Waylode executable.".into()
+        }
+        PermissionStatus::Stale => {
+            "An XDG autostart entry points to an older or moved executable; re-save Open at login in Settings.".into()
+        }
+        _ => "Autostart at login is off. Enable it anytime in Settings.".into(),
+    };
+
+    vec![
+        SystemPermissionEntry {
+            id: "files_and_folders".into(),
+            title: "Account Folder Access".into(),
+            required: true,
+            status: PermissionStatus::Granted,
+            summary: "Managed by your Linux user filesystem ownership and permissions.".into(),
+            why_needed: "Waylode reads repository status, diffs, and history inside folders your Linux account can access.".into(),
+            settings_path: None,
+            settings_pane: None,
+            can_request_in_app: false,
+            requires_relaunch: false,
+            detail: None,
+        },
+        SystemPermissionEntry {
+            id: "notifications".into(),
+            title: "In-App Notifications".into(),
+            required: false,
+            status: PermissionStatus::Active,
+            summary: "Activity alerts appear in Waylode's in-app inbox without extra OS permission prompts.".into(),
+            why_needed: "Surfaces agent asks, build completions, and task updates inside Waylode.".into(),
+            settings_path: None,
+            settings_pane: None,
+            can_request_in_app: false,
+            requires_relaunch: false,
+            detail: None,
+        },
+        SystemPermissionEntry {
+            id: "login_items".into(),
+            title: "Autostart at Login".into(),
+            required: false,
+            status: login_status,
+            summary: login_summary,
+            why_needed: "Optional XDG autostart desktop entry (~/.config/autostart) for launching Waylode at login.".into(),
+            settings_path: None,
+            settings_pane: None,
             can_request_in_app: false,
             requires_relaunch: false,
             detail: login_detail,
@@ -635,23 +985,39 @@ fn never_requested_entries() -> Vec<NeverRequestedPermission> {
     ]
 }
 
-/// Validates and maps a settings pane key to its macOS System Settings deep-link URI.
-pub(crate) fn system_settings_uri(pane: &str) -> Result<&'static str, String> {
-    match pane {
-        "privacy" => Ok("x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension"),
-        "files_and_folders" => Ok(
-            "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_FilesAndFolders",
-        ),
-        "full_disk_access" => {
-            Ok("x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles")
-        }
-        "automation" => {
-            Ok("x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Automation")
-        }
-        "notifications" => Ok("x-apple.systempreferences:com.apple.Notifications-Settings.extension"),
-        "login_items" => Ok("x-apple.systempreferences:com.apple.LoginItems-Settings.extension"),
-        other => Err(format!("Unsupported System Settings pane: {other}")),
+/// Validates and maps a settings pane key to its OS Settings deep-link URI.
+pub(crate) fn system_settings_uri_for_os(os: &str, pane: &str) -> Result<&'static str, String> {
+    match os {
+        "macos" => match pane {
+            "privacy" => Ok("x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension"),
+            "files_and_folders" => Ok(
+                "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_FilesAndFolders",
+            ),
+            "full_disk_access" => {
+                Ok("x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles")
+            }
+            "automation" => {
+                Ok("x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Automation")
+            }
+            "notifications" => Ok("x-apple.systempreferences:com.apple.Notifications-Settings.extension"),
+            "login_items" => Ok("x-apple.systempreferences:com.apple.LoginItems-Settings.extension"),
+            other => Err(format!("Unsupported System Settings pane: {other}")),
+        },
+        "windows" => match pane {
+            "notifications" => Ok("ms-settings:notifications"),
+            "login_items" => Ok("ms-settings:startupapps"),
+            "privacy" => Ok("ms-settings:privacy"),
+            "files_and_folders" => Ok("ms-settings:privacy-broadfilesystemaccess"),
+            other => Err(format!("Unsupported Windows Settings pane: {other}")),
+        },
+        _ => Err("System Settings deep links are only available on macOS and Windows.".into()),
     }
+}
+
+/// Validates and maps a settings pane key to its macOS System Settings deep-link URI.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn system_settings_uri(pane: &str) -> Result<&'static str, String> {
+    system_settings_uri_for_os("macos", pane)
 }
 
 pub(crate) fn system_permissions_status<R: tauri::Runtime>(
@@ -674,7 +1040,7 @@ pub fn cmd_system_permissions_status<R: tauri::Runtime>(
 
 #[tauri::command(async)]
 pub fn cmd_open_system_settings_pane(pane: String) -> Result<(), String> {
-    let uri = system_settings_uri(&pane)?;
+    let uri = system_settings_uri_for_os(std::env::consts::OS, &pane)?;
     #[cfg(target_os = "macos")]
     {
         let output = crate::engine::process::capture_command(
@@ -699,10 +1065,34 @@ pub fn cmd_open_system_settings_pane(pane: String) -> Result<(), String> {
             }
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        let output = crate::engine::process::capture_command(
+            "explorer.exe",
+            &[uri],
+            None,
+            std::time::Duration::from_secs(5),
+            &[],
+        )
+        .map_err(|e| e.message().to_string())?;
+        if output.success {
+            Ok(())
+        } else {
+            let err = output.stderr_text();
+            let detail = err.trim();
+            if detail.is_empty() {
+                Err(format!("Could not open Windows Settings pane ({pane})."))
+            } else {
+                Err(format!(
+                    "Could not open Windows Settings pane ({pane}): {detail}"
+                ))
+            }
+        }
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
         let _ = uri;
-        Err("System Settings deep links are only available on macOS.".into())
+        Err("System Settings deep links are only available on macOS and Windows.".into())
     }
 }
 
@@ -988,28 +1378,107 @@ mod tests {
 
         let perms = json["permissions"].as_array().unwrap();
         let ids: Vec<&str> = perms.iter().map(|p| p["id"].as_str().unwrap()).collect();
-        assert_eq!(
-            ids,
-            vec![
-                "files_and_folders",
-                "notifications",
-                "full_disk_access",
-                "automation",
-                "login_items",
-            ]
-        );
-        assert_eq!(perms[0]["required"], true);
         if cfg!(target_os = "macos") {
+            assert_eq!(
+                ids,
+                vec![
+                    "files_and_folders",
+                    "notifications",
+                    "full_disk_access",
+                    "automation",
+                    "login_items",
+                ]
+            );
+            assert_eq!(perms[0]["required"], true);
             assert_eq!(perms[0]["status"], "on_demand");
             assert_eq!(perms[0]["settings_pane"], "files_and_folders");
             assert_eq!(perms[3]["status"], "on_demand");
             assert_eq!(perms[3]["settings_pane"], "automation");
         } else {
-            assert_eq!(perms[0]["status"], "unavailable");
+            assert_eq!(
+                ids,
+                vec!["files_and_folders", "notifications", "login_items"]
+            );
+            assert_eq!(perms[0]["required"], true);
+            assert_eq!(perms[0]["status"], "granted");
+            for perm in perms {
+                assert_ne!(perm["status"], "unknown");
+                assert_ne!(perm["status"], "unavailable");
+            }
         }
 
         let never = json["never_requested"].as_array().unwrap();
         assert_eq!(never.len(), 6);
         assert_eq!(never[0]["id"], "camera");
+    }
+
+    #[test]
+    fn windows_settings_uris_and_run_classification_work() {
+        assert_eq!(
+            system_settings_uri_for_os("windows", "notifications").unwrap(),
+            "ms-settings:notifications"
+        );
+        assert_eq!(
+            system_settings_uri_for_os("windows", "login_items").unwrap(),
+            "ms-settings:startupapps"
+        );
+        assert!(system_settings_uri_for_os("windows", "full_disk_access").is_err());
+        assert!(system_settings_uri_for_os("linux", "notifications").is_err());
+
+        let exe = Path::new(r"C:\Program Files\Waylode\waylode.exe");
+        assert_eq!(
+            classify_windows_run_value(
+                r#""C:\Program Files\Waylode\waylode.exe" --minimized"#,
+                exe
+            ),
+            Registration::Current
+        );
+        assert!(matches!(
+            classify_windows_run_value(r#""C:\Old\waylode.exe""#, exe),
+            Registration::Stale { .. }
+        ));
+    }
+
+    #[test]
+    fn linux_xdg_autostart_probe_detects_active_stale_and_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("waylode");
+        std::fs::write(&exe, b"bin").unwrap();
+        let autostart = dir.path().join("autostart");
+        std::fs::create_dir_all(&autostart).unwrap();
+
+        let (status, _) = probe_linux_autostart_in(&autostart, &exe);
+        assert_eq!(status, PermissionStatus::Off);
+
+        std::fs::write(
+            autostart.join("waylode.desktop"),
+            format!(
+                "[Desktop Entry]\nType=Application\nExec={} --minimized\n",
+                exe.display()
+            ),
+        )
+        .unwrap();
+        let (status, detail) = probe_linux_autostart_in(&autostart, &exe);
+        assert_eq!(status, PermissionStatus::Active);
+        assert!(detail.unwrap().contains("waylode.desktop"));
+
+        std::fs::write(
+            autostart.join("waylode.desktop"),
+            format!(
+                "[Desktop Entry]\nType=Application\nHidden=true\nExec={}\n",
+                exe.display()
+            ),
+        )
+        .unwrap();
+        let (status, _) = probe_linux_autostart_in(&autostart, &exe);
+        assert_eq!(status, PermissionStatus::Off);
+
+        std::fs::write(
+            autostart.join("waylode.desktop"),
+            "[Desktop Entry]\nType=Application\nExec=/old/path/waylode\n",
+        )
+        .unwrap();
+        let (status, _) = probe_linux_autostart_in(&autostart, &exe);
+        assert_eq!(status, PermissionStatus::Stale);
     }
 }

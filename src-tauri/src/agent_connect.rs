@@ -24,7 +24,9 @@
 
 use crate::devmap::{host_cli_program, probe_host_clis_with, IntegrationHost};
 use crate::engine::process;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -312,8 +314,13 @@ fn cap(text: &str) -> String {
 /// Why a link can be in place and still not be found. The app cannot read the
 /// PATH of the shell an agent starts from (a GUI app's own PATH differs), so
 /// it says what depends on it instead of guessing.
+#[cfg(not(windows))]
 const PATH_NOTE: &str = "The MCP registration uses the full path and works either way; \
      Claude Code hooks call waylode-hook by name, so ~/.local/bin must be on your shell's PATH.";
+
+#[cfg(windows)]
+const PATH_NOTE: &str = "The MCP registration uses the full path and works either way; \
+     Claude Code hooks call waylode-hook.exe by name, so %LOCALAPPDATA%\\Waylode\\bin must be on your shell's PATH.";
 
 /// Whether `path` lies inside an ephemeral OS mount (macOS App Translocation or
 /// Linux AppImage `/tmp/.mount_*` FUSE mount).
@@ -329,8 +336,198 @@ fn link_dest_name(name: &str) -> String {
     }
 }
 
+/// Resolves the Windows per-user managed binary directory (`%LOCALAPPDATA%\Waylode\bin`).
+/// When `home` differs from `user_profile` (such as hermetic tests using a temp home),
+/// stays inside `home\AppData\Local\Waylode\bin`.
+#[cfg(any(windows, test))]
+fn windows_bin_dir(
+    home: &Path,
+    local_app_data: Option<&Path>,
+    user_profile: Option<&Path>,
+) -> PathBuf {
+    if let Some(dir) = local_app_data.filter(|p| p.is_absolute()) {
+        if user_profile.is_some_and(|profile| profile == home) || dir.starts_with(home) {
+            return dir.join("Waylode").join("bin");
+        }
+    }
+    home.join("AppData")
+        .join("Local")
+        .join("Waylode")
+        .join("bin")
+}
+
+#[cfg(windows)]
+fn link_path(home: &Path, name: &str) -> PathBuf {
+    let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let user_profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    windows_bin_dir(home, local_app_data.as_deref(), user_profile.as_deref())
+        .join(link_dest_name(name))
+}
+
+#[cfg(not(windows))]
 fn link_path(home: &Path, name: &str) -> PathBuf {
     home.join(".local").join("bin").join(link_dest_name(name))
+}
+
+#[cfg(any(windows, test))]
+fn powershell_quote(arg: &str) -> String {
+    format!("'{}'", arg.replace('\'', "''"))
+}
+
+#[cfg(any(windows, test))]
+fn windows_replace_command(dest: &Path, source: &Path) -> String {
+    format!(
+        "Copy-Item -Force {} {}",
+        powershell_quote(&source.to_string_lossy()),
+        powershell_quote(&dest.to_string_lossy())
+    )
+}
+
+const MANAGED_BINARIES_MANIFEST: &str = ".waylode-managed-binaries.json";
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+struct ManagedBinaryManifest {
+    #[serde(default)]
+    entries: BTreeMap<String, ManagedBinaryEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct ManagedBinaryEntry {
+    path: String,
+    sha256: String,
+}
+
+#[cfg(any(windows, test))]
+fn file_sha256_hex(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut file =
+        std::fs::File::open(path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("could not hash {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+
+#[cfg(any(windows, test))]
+fn manifest_key(dest: &Path) -> Option<String> {
+    dest.file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_ascii_lowercase())
+}
+
+#[cfg(any(windows, test))]
+fn manifest_path_for(dest: &Path) -> Option<PathBuf> {
+    dest.parent().map(|dir| dir.join(MANAGED_BINARIES_MANIFEST))
+}
+
+#[cfg(any(windows, test))]
+fn read_managed_manifest(dest: &Path) -> ManagedBinaryManifest {
+    let Some(path) = manifest_path_for(dest) else {
+        return ManagedBinaryManifest::default();
+    };
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<ManagedBinaryManifest>(&raw).ok())
+        .unwrap_or_default()
+}
+
+#[cfg(any(windows, test))]
+fn record_managed_binary(dest: &Path, sha256: &str) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static MANIFEST_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let Some(manifest_path) = manifest_path_for(dest) else {
+        return Err(format!("{} has no parent directory", dest.display()));
+    };
+    let Some(key) = manifest_key(dest) else {
+        return Err(format!("{} has no valid file name", dest.display()));
+    };
+    let mut manifest = read_managed_manifest(dest);
+    manifest.entries.insert(
+        key,
+        ManagedBinaryEntry {
+            path: dest.to_string_lossy().into_owned(),
+            sha256: sha256.to_string(),
+        },
+    );
+    let body = serde_json::to_string_pretty(&manifest)
+        .map_err(|e| format!("could not serialize binary manifest: {e}"))?;
+    let parent = manifest_path.parent().unwrap_or_else(|| Path::new("."));
+    let seq = MANIFEST_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(
+        "{MANAGED_BINARIES_MANIFEST}.tmp-{}-{seq}",
+        std::process::id()
+    ));
+    std::fs::write(&tmp, body)
+        .map_err(|e| format!("could not write binary manifest {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &manifest_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!(
+            "could not commit binary manifest {}: {e}",
+            manifest_path.display()
+        )
+    })
+}
+
+#[cfg(any(windows, test))]
+fn is_managed_binary_at(dest: &Path, current_hash: &str) -> bool {
+    let Some(key) = manifest_key(dest) else {
+        return false;
+    };
+    let manifest = read_managed_manifest(dest);
+    let Some(entry) = manifest.entries.get(&key) else {
+        return false;
+    };
+    entry.sha256 == current_hash && same_file(Path::new(&entry.path), dest)
+}
+
+#[cfg(any(windows, test))]
+fn inspect_regular_file_link_state(dest: &Path, source: &Path) -> (ConnectActionState, String) {
+    let Ok(dest_hash) = file_sha256_hex(dest) else {
+        return (
+            ConnectActionState::Blocked,
+            format!("could not read {}", dest.display()),
+        );
+    };
+    let Ok(source_hash) = file_sha256_hex(source) else {
+        return (
+            ConnectActionState::Blocked,
+            format!("could not read {}", source.display()),
+        );
+    };
+    if dest_hash == source_hash {
+        return (
+            ConnectActionState::Done,
+            format!("Already installed for this app. {PATH_NOTE}"),
+        );
+    }
+    if is_managed_binary_at(dest, &dest_hash) {
+        return (
+            ConnectActionState::Todo,
+            format!(
+                "Updates installed Waylode binary to {}. {PATH_NOTE}",
+                source.display()
+            ),
+        );
+    }
+    (
+        ConnectActionState::Blocked,
+        "Left alone: a file you put there is not managed by Waylode.".into(),
+    )
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -345,16 +542,27 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// the line that would repoint a link Connect leaves alone.
 fn inspect_link(dest: &Path, source: &Path) -> (ConnectActionState, String, Vec<String>) {
     let (state, detail) = inspect_link_state(dest, source);
-    let repoint = state == ConnectActionState::Blocked
-        && std::fs::symlink_metadata(dest).is_ok_and(|m| m.file_type().is_symlink());
-    let commands = if repoint {
-        vec![format!(
-            "ln -sfn {} {}",
-            shell_quote(&source.to_string_lossy()),
-            shell_quote(&dest.to_string_lossy())
-        )]
+    #[cfg(windows)]
+    let commands = if state == ConnectActionState::Blocked
+        && std::fs::symlink_metadata(dest).is_ok_and(|m| m.is_file() || m.file_type().is_symlink())
+    {
+        vec![windows_replace_command(dest, source)]
     } else {
         Vec::new()
+    };
+    #[cfg(not(windows))]
+    let commands = {
+        let repoint = state == ConnectActionState::Blocked
+            && std::fs::symlink_metadata(dest).is_ok_and(|m| m.file_type().is_symlink());
+        if repoint {
+            vec![format!(
+                "ln -sfn {} {}",
+                shell_quote(&source.to_string_lossy()),
+                shell_quote(&dest.to_string_lossy())
+            )]
+        } else {
+            Vec::new()
+        }
     };
     (state, detail, commands)
 }
@@ -433,16 +641,8 @@ fn inspect_link_state(dest: &Path, source: &Path) -> (ConnectActionState, String
         },
         Ok(_meta) => {
             #[cfg(windows)]
-            if _meta.is_file()
-                && std::fs::read(dest)
-                    .ok()
-                    .zip(std::fs::read(source).ok())
-                    .is_some_and(|(a, b)| a == b)
-            {
-                return (
-                    ConnectActionState::Done,
-                    format!("Already installed for this app. {PATH_NOTE}"),
-                );
+            if _meta.is_file() {
+                return inspect_regular_file_link_state(dest, source);
             }
             (
                 ConnectActionState::Blocked,
@@ -1633,10 +1833,16 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                     ));
                     commands.push(format!("cargo uninstall {pkg}"));
                 }
-                let title = if legacy_alias {
-                    format!("Link legacy compat {name} into ~/.local/bin")
+                let bin_display = if cfg!(windows) {
+                    "%LOCALAPPDATA%\\Waylode\\bin"
                 } else {
-                    format!("Link {name} into ~/.local/bin")
+                    "~/.local/bin"
+                };
+                let verb = if cfg!(windows) { "Install" } else { "Link" };
+                let title = if legacy_alias {
+                    format!("{verb} legacy compat {name} into {bin_display}")
+                } else {
+                    format!("{verb} {name} into {bin_display}")
                 };
                 plan.actions.push(ConnectAction {
                     id: format!("link:{name}"),
@@ -2336,6 +2542,59 @@ pub(crate) fn hard_link_or_copy(source: &Path, dest: &Path) -> Result<(), String
     }
 }
 
+/// Atomically installs or upgrades a Waylode-managed binary copy/hard-link and
+/// records its path and SHA-256 hash in `.waylode-managed-binaries.json`.
+/// Never overwrites an existing file unless its hash matches the recorded manifest
+/// (or already matches `source`).
+#[cfg(any(windows, test))]
+fn apply_managed_binary(dest: &Path, source: &Path) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static BIN_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    if let Some(dir) = dest.parent() {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+    }
+    let source_hash = file_sha256_hex(source)?;
+    match std::fs::symlink_metadata(dest) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(meta) if meta.is_file() => {
+            let dest_hash = file_sha256_hex(dest)?;
+            if dest_hash == source_hash {
+                record_managed_binary(dest, &source_hash)?;
+                return Ok(());
+            }
+            if !is_managed_binary_at(dest, &dest_hash) {
+                return Err(format!(
+                    "refusing to overwrite unmanaged file at {}",
+                    dest.display()
+                ));
+            }
+        }
+        Ok(_) => {
+            return Err(format!(
+                "refusing to overwrite non-file entry at {}",
+                dest.display()
+            ));
+        }
+        Err(e) => return Err(format!("could not inspect {}: {e}", dest.display())),
+    }
+
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("waylode-bin");
+    let seq = BIN_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{name}.waylode-bin-{}-{seq}", std::process::id()));
+    hard_link_or_copy(source, &tmp)?;
+    std::fs::rename(&tmp, dest).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("could not replace {}: {e}", dest.display())
+    })?;
+    record_managed_binary(dest, &source_hash)
+}
+
 fn apply_link(dest: &Path, source: &Path) -> Result<(), String> {
     if let Some(dir) = dest.parent() {
         std::fs::create_dir_all(dir)
@@ -2384,7 +2643,7 @@ fn apply_link(dest: &Path, source: &Path) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
-        hard_link_or_copy(source, dest)
+        apply_managed_binary(dest, source)
     }
     #[cfg(all(not(unix), not(windows)))]
     {
@@ -2600,7 +2859,7 @@ fn with_real_env<T>(f: impl FnOnce(&ConnectEnv) -> T) -> T {
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .unwrap_or_default();
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let (mcp, hook) = (
         crate::insights::bundled_binary_compat(
             "WAYLODE_MCP_PATH",
@@ -2613,7 +2872,7 @@ fn with_real_env<T>(f: impl FnOnce(&ConnectEnv) -> T) -> T {
             "waylode-hook",
         ),
     );
-    #[cfg(not(unix))]
+    #[cfg(all(not(unix), not(windows)))]
     let (mcp, hook) = (
         Err::<PathBuf, String>("connecting an agent is not available on this platform yet".into()),
         Err::<PathBuf, String>("connecting an agent is not available on this platform yet".into()),
@@ -2829,5 +3088,61 @@ mod cursor_antigravity_tests {
             std::fs::read_to_string(home.join(".cursor/mcp.json")).unwrap(),
             "{not json"
         );
+    }
+
+    #[test]
+    fn windows_bin_dir_and_powershell_command_follow_windows_conventions() {
+        let home = Path::new("/users/dev");
+        let local = Path::new("/data/LocalAppData");
+        assert_eq!(
+            windows_bin_dir(home, Some(local), Some(home)),
+            local.join("Waylode").join("bin")
+        );
+        // Hermetic test home different from USERPROFILE stays under home.
+        assert_eq!(
+            windows_bin_dir(Path::new("/tmp/test-home"), Some(local), Some(home)),
+            Path::new("/tmp/test-home/AppData/Local/Waylode/bin")
+        );
+
+        let cmd = windows_replace_command(
+            Path::new(r"C:\Users\O'Brien\AppData\Local\Waylode\bin\waylode-mcp.exe"),
+            Path::new(r"C:\Program Files\Waylode\waylode-mcp.exe"),
+        );
+        assert!(cmd.starts_with("Copy-Item -Force "), "{cmd}");
+        assert!(cmd.contains("O''Brien"), "{cmd}");
+        assert!(!cmd.contains("ln -sfn"), "{cmd}");
+    }
+
+    #[test]
+    fn managed_binary_manifest_upgrades_waylode_binaries_and_blocks_foreign_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        let v1 = dir.path().join("v1-waylode-mcp.exe");
+        let v2 = dir.path().join("v2-waylode-mcp.exe");
+        let dest = bin_dir.join("waylode-mcp.exe");
+        std::fs::write(&v1, b"waylode-binary-v1").unwrap();
+        std::fs::write(&v2, b"waylode-binary-v2").unwrap();
+
+        // Initial install writes binary and manifest.
+        apply_managed_binary(&dest, &v1).expect("initial install");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"waylode-binary-v1");
+        let (state_v1, _) = inspect_regular_file_link_state(&dest, &v1);
+        assert_eq!(state_v1, ConnectActionState::Done);
+
+        // App upgrade changes source binary -> managed binary transitions to Todo, not Blocked.
+        let (state_upgrade, detail_upgrade) = inspect_regular_file_link_state(&dest, &v2);
+        assert_eq!(state_upgrade, ConnectActionState::Todo, "{detail_upgrade}");
+        apply_managed_binary(&dest, &v2).expect("atomic upgrade");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"waylode-binary-v2");
+        let (state_v2, _) = inspect_regular_file_link_state(&dest, &v2);
+        assert_eq!(state_v2, ConnectActionState::Done);
+
+        // Foreign file (not matching manifest hash) stays Blocked and is never overwritten.
+        let foreign = bin_dir.join("waylode-hook.exe");
+        std::fs::write(&foreign, b"user-custom-script").unwrap();
+        let (state_foreign, _) = inspect_regular_file_link_state(&foreign, &v2);
+        assert_eq!(state_foreign, ConnectActionState::Blocked);
+        assert!(apply_managed_binary(&foreign, &v2).is_err());
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"user-custom-script");
     }
 }

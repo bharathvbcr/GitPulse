@@ -173,14 +173,32 @@ export interface PrivacyLayerCard {
 }
 
 export function privacyLayers(os: HostOS): readonly PrivacyLayerCard[] {
+  if (os === "windows") {
+    return [
+      {
+        id: "repo-trust",
+        title: "Repository Trust",
+        summary: "Workspace hooks, filters, and custom scripts only execute inside folders you explicitly mark as trusted; plain repositories on NTFS open safely in read-only mode.",
+      },
+      {
+        id: "windows-credentials",
+        title: "Windows Credential Manager",
+        summary: "Non-interactive forge token lookup uses Windows Credential Manager without storing plaintext secrets on disk.",
+      },
+      {
+        id: "never-requested",
+        title: "Never Requested",
+        summary: "No Camera, Microphone, Screen Recording, Accessibility/Keylogging, or remote Telemetry.",
+      },
+    ];
+  }
+
   const osLayerSummary =
     os === "macos"
       ? "Files & Folders asked on-demand (Desktop, Documents, Downloads), Notifications, plus optional Full Disk Access."
-      : os === "windows"
-        ? "Standard account folder read/write permissions and Windows Security exclusions when needed."
-        : os === "linux"
-          ? "Standard user filesystem ownership and permissions for your repository folders."
-          : "Operating-system folder permissions enforced by your host environment.";
+      : os === "linux"
+        ? "Standard user filesystem ownership and permissions for your repository folders."
+        : "Operating-system folder permissions enforced by your host environment.";
 
   return [
     {

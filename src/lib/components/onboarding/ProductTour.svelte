@@ -123,6 +123,7 @@
   let requestingNotifications = $state(false);
   let signingSummary = $state<SigningGuidance | null>(null);
   let notificationBadge = $state<PermissionBadge | null>(null);
+  let loginBadge = $state<PermissionBadge | null>(null);
   let wasSettingsOpen = false;
   let wasWizardOpen = false;
   let toolsLoaded = $state(false);
@@ -192,8 +193,16 @@
   const surfaces = $derived(workspaceSurfaces($hostPlatform.os));
   const privacyCards = $derived(privacyLayers($hostPlatform.os));
   const tipCards = $derived(powerTips($hostPlatform.os));
+  const isWindows = $derived($hostPlatform.os === "windows");
+  const isLinux = $derived($hostPlatform.os === "linux");
+  const filesEntry = $derived(
+    permissionsSnapshot?.permissions.find((entry) => entry.id === "files_and_folders") ?? null,
+  );
   const notifEntry = $derived(
     permissionsSnapshot?.permissions.find((entry) => entry.id === "notifications") ?? null,
+  );
+  const loginEntry = $derived(
+    permissionsSnapshot?.permissions.find((entry) => entry.id === "login_items") ?? null,
   );
   const isTranslocated = $derived(permissionsSnapshot?.bundle.translocated === true);
   const showAllowNotifications = $derived(
@@ -207,6 +216,7 @@
         notifEntry.status === "stale" ||
         notifEntry.status === "not_granted"),
   );
+  const showOpenWindowsSettings = $derived(isWindows && isTauri());
   const targetSystemPane = $derived<SystemSettingsPane>("notifications");
   const checklist = $derived([
     { id: "repository", label: "Repository", done: !!repositoryPath },
@@ -267,6 +277,11 @@
       signingSummary = mod.signingGuidance(snapshot.bundle);
       const notif = snapshot.permissions.find((entry) => entry.id === "notifications");
       notificationBadge = notif ? mod.permissionBadge(notif.status, notif.required) : null;
+      const login = snapshot.permissions.find((entry) => entry.id === "login_items");
+      loginBadge =
+        login && login.status !== "unknown" && login.status !== "unavailable"
+          ? mod.permissionBadge(login.status, login.required)
+          : null;
       permissionsLoaded = true;
     } catch {
       permissionsError = "Couldn't read live system permission status.";
@@ -735,9 +750,85 @@
           </div>
         {:else if step === "permissions"}
           <p>{repositoryAccessGuidance($hostPlatform.os)}</p>
-          <div class="tour-tile space-y-2" data-testid="tour-live-permissions">
+          <div class="tour-tile space-y-2.5" data-testid="tour-live-permissions">
             {#if permissionsLoading && !permissionsSnapshot}
-              <p class="text-xs text-textMuted">Checking live bundle signing and notification status…</p>
+              <p class="text-xs text-textMuted">
+                {isWindows
+                  ? "Checking Windows environment status…"
+                  : isLinux
+                    ? "Checking Linux environment status…"
+                    : "Checking live bundle signing and notification status…"}
+              </p>
+            {:else if isWindows}
+              <div class="text-xs font-semibold text-textPrimary">
+                Windows environment
+              </div>
+              <div class="flex items-start justify-between gap-2">
+                <div class="min-w-0">
+                  <div class="text-xs font-semibold text-textPrimary">NTFS repository admission</div>
+                  <p class="text-xs text-textMuted leading-snug">
+                    {filesEntry?.summary ?? "Plain repositories owned by your account open safely without extra prompts."}
+                  </p>
+                </div>
+                <span class="gp-chip shrink-0" data-tone="ok">Ready</span>
+              </div>
+              <div class="flex items-start justify-between gap-2 pt-1">
+                <div class="min-w-0 space-y-1">
+                  <div class="text-xs font-semibold text-textPrimary">Agent CLI binaries</div>
+                  <code class="block font-mono text-meta text-textPrimary bg-surfaceHover/60 border border-edge rounded px-1.5 py-0.5 w-fit">
+                    %LOCALAPPDATA%\Waylode\bin
+                  </code>
+                  <p class="text-xs text-textMuted leading-snug">Updates automatically with Waylode.</p>
+                </div>
+                <span class="gp-chip shrink-0" data-tone="ok">Managed</span>
+              </div>
+              <div class="flex items-start justify-between gap-2 pt-1">
+                <div class="min-w-0">
+                  <div class="text-xs font-semibold text-textPrimary">Notifications &amp; startup</div>
+                  <p class="text-xs text-textMuted leading-snug">
+                    {loginEntry && loginEntry.status !== "off"
+                      ? loginEntry.summary
+                      : "Manage desktop banners and launch at login in Windows Settings."}
+                  </p>
+                </div>
+                <span class="gp-chip shrink-0" data-tone="info">Windows Settings</span>
+              </div>
+            {:else if isLinux}
+              <div class="text-xs font-semibold text-textPrimary">
+                Linux environment
+              </div>
+              <div class="flex items-start justify-between gap-2">
+                <div class="min-w-0">
+                  <div class="text-xs font-semibold text-textPrimary">Account folder access</div>
+                  <p class="text-xs text-textMuted leading-snug">
+                    {filesEntry?.summary ?? "Managed by your Linux user filesystem ownership and permissions."}
+                  </p>
+                </div>
+                <span class="gp-chip shrink-0" data-tone="ok">Ready</span>
+              </div>
+              <div class="flex items-start justify-between gap-2 pt-1">
+                <div class="min-w-0">
+                  <div class="text-xs font-semibold text-textPrimary">Autostart at login</div>
+                  <p class="text-xs text-textMuted leading-snug">
+                    {loginEntry?.summary ?? "Autostart at login is off. Enable it anytime in Settings."}
+                  </p>
+                </div>
+                <span
+                  class="gp-chip shrink-0"
+                  data-tone={loginBadge && loginBadge.tone !== "muted" ? loginBadge.tone : undefined}
+                >
+                  {loginBadge?.label ?? "Off"}
+                </span>
+              </div>
+              <div class="flex items-start justify-between gap-2 pt-1">
+                <div class="min-w-0">
+                  <div class="text-xs font-semibold text-textPrimary">In-app notifications</div>
+                  <p class="text-xs text-textMuted leading-snug">
+                    {notifEntry?.summary ?? "Activity alerts appear in Waylode's in-app inbox without extra OS permission prompts."}
+                  </p>
+                </div>
+                <span class="gp-chip shrink-0" data-tone="info">In-app</span>
+              </div>
             {:else if permissionsSnapshot}
               <div class="flex items-center justify-between gap-2">
                 <span class="text-xs font-semibold text-textPrimary">App signing &amp; location</span>
@@ -794,6 +885,9 @@
             {/if}
             {#if showOpenSystemSettings}
               <button type="button" class="gp-btn" onclick={() => void openSystemSettingsAction()}>Open System Settings</button>
+            {/if}
+            {#if showOpenWindowsSettings}
+              <button type="button" class="gp-btn" onclick={() => void openSystemSettingsAction()}>Open Windows Settings</button>
             {/if}
           </div>
           {#if settingsVisited}

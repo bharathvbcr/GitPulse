@@ -45,4 +45,15 @@ describe("ProductTour scroll edge", () => {
     expect(source).toContain("runInstallStack");
     expect(source).toContain("Install DevCouncil &amp; Manvi");
   });
+
+  it("renders platform-native Step 7 environment cards for Windows and Linux without macOS signing rows", () => {
+    expect(source).toContain("Windows environment");
+    expect(source).toContain("NTFS repository admission");
+    expect(source).toContain("%LOCALAPPDATA%\\Waylode\\bin");
+    expect(source).toContain("Open Windows Settings");
+    expect(source).toContain("Linux environment");
+    expect(source).toContain("Account folder access");
+    expect(source).toContain("Autostart at login");
+    expect(source).toContain("In-app notifications");
+  });
 });
