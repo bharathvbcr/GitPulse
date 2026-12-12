@@ -244,6 +244,14 @@ export type PrAction =
   | { kind: "review"; number: number; verdict: PrReviewVerdict; body: string }
   | { kind: "merge"; number: number; method: PrMergeMethod; delete_branch: boolean; head_oid: string };
 
+/** Mirrors `PullRequestsPage` in src-tauri/src/github/mod.rs (`cmd_github_prs_page`). */
+export interface PullRequestsPage {
+  items: PullRequestInfo[];
+  total_count?: number;
+  has_next_page: boolean;
+  next_cursor?: string;
+}
+
 /**
  * The full context payload. Declared inside GitHubPanel until `check:types`
  * grew `extends` resolution and could read it here, next to the base whose
@@ -256,6 +264,10 @@ export interface GitHubContext extends GitHubContextBase {
   pull_requests: PullRequestInfo[];
   /** True when more open PRs exist than the display cap kept. */
   prs_truncated?: boolean;
+  /** True total number of open pull requests on the remote, when known. */
+  prs_total_count?: number;
+  /** Opaque pagination cursor for fetching the next page of open pull requests. */
+  prs_next_cursor?: string;
   /** Set when the pull-request listing could not run or be parsed. */
   prs_error?: string | null;
   issues: IssueInfo[];

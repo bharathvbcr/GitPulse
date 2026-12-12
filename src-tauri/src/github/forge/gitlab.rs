@@ -4,8 +4,9 @@
 //! with `GITLAB_TOKEN` / `GL_TOKEN` environment fallback. Zero proxy/relay coupling.
 
 use super::{
-    forge_http_request, lookup_forge_token, validate_https_api_base, ForgeIssue, ForgeKind,
-    ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgeRepoRef,
+    forge_http_request, lookup_forge_token, validate_https_api_base, ForgeHttpResponse, ForgeIssue,
+    ForgeKind, ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest,
+    ForgePullRequestPage, ForgeRepoRef,
 };
 use crate::ipc_error::CommandError;
 use http::Method;
@@ -52,7 +53,11 @@ impl GitLabProvider {
         lookup_forge_token(GITLAB_KEYCHAIN_SERVICE, host, GITLAB_TOKEN_ENVS)
     }
 
-    fn get_json(&self, repo: &ForgeRepoRef, suffix: &str) -> Result<Vec<u8>, CommandError> {
+    fn get_response(
+        &self,
+        repo: &ForgeRepoRef,
+        suffix: &str,
+    ) -> Result<ForgeHttpResponse, CommandError> {
         let url = Self::project_endpoint(repo, suffix)?;
         let token = Self::auth_token(&repo.host);
         let mut headers = Vec::new();
@@ -72,7 +77,28 @@ impl GitLabProvider {
                 resp.status, repo.full_path
             )));
         }
-        Ok(resp.body)
+        Ok(resp)
+    }
+
+    fn get_json(&self, repo: &ForgeRepoRef, suffix: &str) -> Result<Vec<u8>, CommandError> {
+        Ok(self.get_response(repo, suffix)?.body)
+    }
+}
+
+fn gitlab_mr_list_suffix(cursor: Option<&str>) -> Result<String, CommandError> {
+    match cursor.map(str::trim).filter(|c| !c.is_empty()) {
+        None => Ok("merge_requests?state=opened&per_page=50".to_string()),
+        Some(raw_page) => {
+            let page: usize = raw_page
+                .parse()
+                .map_err(|_| CommandError::from("Invalid GitLab page cursor"))?;
+            if page == 0 {
+                return Err(CommandError::from("Invalid GitLab page cursor"));
+            }
+            Ok(format!(
+                "merge_requests?state=opened&per_page=50&page={page}"
+            ))
+        }
     }
 }
 
@@ -84,9 +110,15 @@ impl ForgeProvider for GitLabProvider {
     fn list_pull_requests(
         &self,
         repo: &ForgeRepoRef,
-    ) -> Result<Vec<ForgePullRequest>, CommandError> {
-        let body = self.get_json(repo, "merge_requests?state=opened&per_page=30")?;
-        parse_gitlab_mrs(&body)
+        cursor: Option<&str>,
+    ) -> Result<ForgePullRequestPage, CommandError> {
+        let suffix = gitlab_mr_list_suffix(cursor)?;
+        let resp = self.get_response(repo, &suffix)?;
+        parse_gitlab_mr_page(
+            &resp.body,
+            resp.x_total.as_deref(),
+            resp.x_next_page.as_deref(),
+        )
     }
 
     fn list_pipelines(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgePipelineRun>, CommandError> {
@@ -222,6 +254,30 @@ pub fn parse_gitlab_mrs(bytes: &[u8]) -> Result<Vec<ForgePullRequest>, CommandEr
             author: mr.author.map(|u| u.username).unwrap_or_default(),
         })
         .collect())
+}
+
+pub fn parse_gitlab_mr_page(
+    bytes: &[u8],
+    x_total: Option<&str>,
+    x_next_page: Option<&str>,
+) -> Result<ForgePullRequestPage, CommandError> {
+    let items = parse_gitlab_mrs(bytes)?;
+    let total_count = x_total
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<usize>().ok());
+    let next_cursor = x_next_page
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<usize>().ok().filter(|&n| n > 0))
+        .map(|n| n.to_string());
+    let truncated = next_cursor.is_some();
+    Ok(ForgePullRequestPage {
+        items,
+        total_count,
+        truncated,
+        next_cursor,
+    })
 }
 
 pub fn parse_gitlab_pipelines(bytes: &[u8]) -> Result<Vec<ForgePipelineRun>, CommandError> {
@@ -381,5 +437,60 @@ mod tests {
         let note = parse_gitlab_note(br#"{"id": 555, "body": "LGTM"}"#).unwrap();
         assert_eq!(note.id, "555");
         assert_eq!(note.body, "LGTM");
+    }
+
+    #[test]
+    fn parses_gitlab_mr_page_with_total_and_next_cursor() {
+        let items: Vec<serde_json::Value> = (1..=50)
+            .map(|iid| {
+                serde_json::json!({
+                    "iid": iid,
+                    "title": format!("MR #{iid}"),
+                    "state": "opened",
+                    "source_branch": format!("feat/{iid}"),
+                    "target_branch": "main",
+                    "web_url": format!("https://gitlab.com/acme/app/-/merge_requests/{iid}"),
+                    "draft": false,
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "updated_at": "2026-01-02T00:00:00Z"
+                })
+            })
+            .collect();
+        let bytes = serde_json::to_vec(&items).unwrap();
+
+        let page = parse_gitlab_mr_page(&bytes, Some("137"), Some("2")).unwrap();
+        assert_eq!(page.items.len(), 50);
+        assert_eq!(page.total_count, Some(137));
+        assert!(page.truncated);
+        assert_eq!(page.next_cursor.as_deref(), Some("2"));
+
+        // Final page has empty/missing X-Next-Page.
+        let last = parse_gitlab_mr_page(&bytes, Some("137"), Some("")).unwrap();
+        assert_eq!(last.total_count, Some(137));
+        assert!(!last.truncated);
+        assert_eq!(last.next_cursor, None);
+    }
+
+    #[test]
+    fn handles_missing_gitlab_x_total_header_when_paginated() {
+        // GitLab omits X-Total on projects with >10,000 merge requests.
+        let page = parse_gitlab_mr_page(b"[]", None, Some("2")).unwrap();
+        assert_eq!(page.total_count, None);
+        assert!(page.truncated);
+        assert_eq!(page.next_cursor.as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn builds_and_validates_gitlab_mr_pagination_suffix() {
+        assert_eq!(
+            gitlab_mr_list_suffix(None).unwrap(),
+            "merge_requests?state=opened&per_page=50"
+        );
+        assert_eq!(
+            gitlab_mr_list_suffix(Some("3")).unwrap(),
+            "merge_requests?state=opened&per_page=50&page=3"
+        );
+        assert!(gitlab_mr_list_suffix(Some("0")).is_err());
+        assert!(gitlab_mr_list_suffix(Some("2&state=all")).is_err());
     }
 }

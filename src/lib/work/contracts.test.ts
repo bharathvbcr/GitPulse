@@ -179,4 +179,35 @@ describe("validateWorkResponse", () => {
       }),
     ).toThrow("cmd_github_context: invalid response");
   });
+
+  it("accepts optional prs_total_count and prs_next_cursor on cmd_github_context", () => {
+    expect(() =>
+      validateWorkResponse("cmd_github_context", {
+        available: true,
+        prs_truncated: true,
+        prs_total_count: 142,
+        prs_next_cursor: "Y3Vyc29yOjUw",
+        pull_requests: [],
+        workflow_runs: [],
+      }),
+    ).not.toThrow();
+
+    expect(() =>
+      validateWorkResponse("cmd_github_context", {
+        available: true,
+        prs_total_count: -1,
+        pull_requests: [],
+        workflow_runs: [],
+      }),
+    ).toThrow("cmd_github_context: invalid response");
+
+    expect(() =>
+      validateWorkResponse("cmd_github_context", {
+        available: true,
+        prs_next_cursor: 123,
+        pull_requests: [],
+        workflow_runs: [],
+      }),
+    ).toThrow("cmd_github_context: invalid response");
+  });
 });

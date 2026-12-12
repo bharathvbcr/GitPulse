@@ -132,6 +132,16 @@ pub struct ReleaseInfo {
     pub url: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestsPage {
+    pub items: Vec<PullRequestInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_count: Option<usize>,
+    pub has_next_page: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GitHubContext {
     pub available: bool,
@@ -144,6 +154,12 @@ pub struct GitHubContext {
     /// True when more open pull requests exist than the display cap kept.
     #[serde(default)]
     pub prs_truncated: bool,
+    /// True total number of open pull requests on the remote, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prs_total_count: Option<usize>,
+    /// Opaque pagination cursor for fetching the next page of open pull requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prs_next_cursor: Option<String>,
     /// Set when the `gh pr list` listing could not run or be parsed, while the
     /// rest of the context is still usable. An empty `pull_requests` with this
     /// set is "could not check", not "no open pull requests".
@@ -1125,33 +1141,296 @@ fn validate_outbox_idempotency_key(key: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Display cap for the open-PR list. One extra row is fetched so a capped
-/// result is flagged instead of silently looking complete.
+/// Display cap for the initial open-PR preview and each subsequent page.
 const PR_DISPLAY_LIMIT: usize = 50;
 
-fn list_pull_requests(
+const OPEN_PRS_GRAPHQL_QUERY: &str = r#"query($owner: String!, $name: String!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(states: [OPEN], first: 50, after: $after, orderBy: { field: CREATED_AT, direction: DESC }) {
+      totalCount
+      pageInfo {
+        hasNextPage
+        endCursor
+      }
+      nodes {
+        number
+        title
+        state
+        headRefName
+        baseRefName
+        url
+        isDraft
+        createdAt
+        updatedAt
+        reviewDecision
+        isCrossRepository
+        headRepositoryOwner { login }
+        reviews(first: 20) {
+          nodes {
+            submittedAt
+            state
+          }
+        }
+        commits(last: 1) {
+          nodes {
+            commit {
+              statusCheckRollup {
+                state
+                contexts(first: 100) {
+                  nodes {
+                    ... on CheckRun { status conclusion }
+                    ... on StatusContext { state }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}"#;
+
+#[derive(Debug, Deserialize)]
+struct GhGraphqlError {
+    #[serde(default)]
+    message: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhPrGraphqlEnvelope {
+    data: Option<GhPrGraphqlData>,
+    #[serde(default)]
+    errors: Vec<GhGraphqlError>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhPrGraphqlData {
+    repository: Option<GhPrGraphqlRepository>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhPrGraphqlRepository {
+    #[serde(rename = "pullRequests")]
+    pull_requests: Option<GhPrGraphqlConnection>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhPrGraphqlConnection {
+    #[serde(rename = "totalCount")]
+    total_count: Option<usize>,
+    #[serde(rename = "pageInfo")]
+    page_info: Option<GhPrGraphqlPageInfo>,
+    #[serde(default)]
+    nodes: Vec<Option<GhPrGraphqlNode>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhPrGraphqlPageInfo {
+    #[serde(rename = "hasNextPage", default)]
+    has_next_page: bool,
+    #[serde(rename = "endCursor", default)]
+    end_cursor: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhPrGraphqlReviews {
+    #[serde(default)]
+    nodes: Vec<GhReview>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhPrGraphqlCommits {
+    #[serde(default)]
+    nodes: Vec<GhPrGraphqlCommitNode>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhPrGraphqlCommitNode {
+    commit: Option<GhPrGraphqlCommit>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhPrGraphqlCommit {
+    #[serde(rename = "statusCheckRollup")]
+    status_check_rollup: Option<GhPrGraphqlRollup>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhPrGraphqlRollup {
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    contexts: Option<GhPrGraphqlContexts>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhPrGraphqlContexts {
+    #[serde(default)]
+    nodes: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhPrGraphqlNode {
+    number: u64,
+    title: String,
+    state: String,
+    #[serde(rename = "headRefName")]
+    head_ref_name: String,
+    #[serde(rename = "baseRefName")]
+    base_ref_name: String,
+    url: String,
+    #[serde(rename = "isDraft", default)]
+    is_draft: bool,
+    #[serde(rename = "isCrossRepository", default)]
+    is_cross_repository: bool,
+    #[serde(rename = "headRepositoryOwner", default)]
+    head_repository_owner: Option<GhOwner>,
+    #[serde(rename = "createdAt", default)]
+    created_at: Option<String>,
+    #[serde(rename = "updatedAt", default)]
+    updated_at: Option<String>,
+    #[serde(rename = "reviewDecision", default)]
+    review_decision: Option<String>,
+    #[serde(default)]
+    reviews: Option<GhPrGraphqlReviews>,
+    #[serde(default)]
+    commits: Option<GhPrGraphqlCommits>,
+}
+
+fn graphql_rollup_value(commits: &Option<GhPrGraphqlCommits>) -> Option<serde_json::Value> {
+    let rollup = commits
+        .as_ref()?
+        .nodes
+        .last()?
+        .commit
+        .as_ref()?
+        .status_check_rollup
+        .as_ref()?;
+    if let Some(contexts) = rollup.contexts.as_ref() {
+        if !contexts.nodes.is_empty() {
+            return Some(serde_json::Value::Array(contexts.nodes.clone()));
+        }
+    }
+    rollup
+        .state
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|state| serde_json::json!({ "state": state }))
+}
+
+fn parse_pr_graphql_page(stdout: &[u8]) -> Result<PullRequestsPage, String> {
+    let envelope: GhPrGraphqlEnvelope = serde_json::from_slice(stdout)
+        .map_err(|e| format!("could not parse gh pull-request GraphQL output: {e}"))?;
+    let connection = envelope
+        .data
+        .and_then(|d| d.repository)
+        .and_then(|r| r.pull_requests);
+    let Some(connection) = connection else {
+        if let Some(err) = envelope
+            .errors
+            .into_iter()
+            .find(|e| !e.message.trim().is_empty())
+        {
+            return Err(format!("GitHub GraphQL error: {}", err.message.trim()));
+        }
+        return Err("could not parse gh pull-request GraphQL output: missing pullRequests".into());
+    };
+
+    let items = connection
+        .nodes
+        .into_iter()
+        .flatten()
+        .map(|pr| {
+            let reviews = pr.reviews.map(|r| r.nodes);
+            let rollup = graphql_rollup_value(&pr.commits);
+            PullRequestInfo {
+                number: pr.number,
+                title: sanitize_gh_title(&pr.title),
+                state: pr.state,
+                head_ref: pr.head_ref_name,
+                base_ref: pr.base_ref_name,
+                url: pr.url,
+                is_draft: pr.is_draft,
+                ci_status: summarize_checks(&rollup),
+                first_review_at: earliest_review(&reviews),
+                created_at: pr.created_at.unwrap_or_default(),
+                updated_at: pr.updated_at.unwrap_or_default(),
+                review_decision: pr.review_decision.unwrap_or_default(),
+                is_cross_repository: pr.is_cross_repository,
+                head_owner: pr
+                    .head_repository_owner
+                    .map(|o| o.login)
+                    .unwrap_or_default(),
+            }
+        })
+        .collect();
+
+    let (has_next_page, next_cursor) = match connection.page_info {
+        Some(info) => {
+            let cursor = info
+                .end_cursor
+                .map(|c| c.trim().to_string())
+                .filter(|c| !c.is_empty());
+            (
+                info.has_next_page && cursor.is_some(),
+                if info.has_next_page { cursor } else { None },
+            )
+        }
+        None => (false, None),
+    };
+
+    Ok(PullRequestsPage {
+        items,
+        total_count: connection.total_count,
+        has_next_page,
+        next_cursor,
+    })
+}
+
+fn list_pull_requests_page(
     remote: &GitHubRepoRef,
-) -> Result<(Vec<PullRequestInfo>, bool), CommandError> {
-    let fetch_limit = (PR_DISPLAY_LIMIT + 1).to_string();
-    let stdout = run_gh(
+    cursor: Option<&str>,
+) -> Result<PullRequestsPage, CommandError> {
+    let vars: Vec<(&str, &str)> = match cursor.map(str::trim).filter(|c| !c.is_empty()) {
+        Some(after) => vec![("after", after)],
+        None => Vec::new(),
+    };
+    let out = capture_gh_graphql_with_vars(
         remote,
-        &[
-            "pr",
-            "list",
-            "--state",
-            "open",
-            "--limit",
-            &fetch_limit,
-            "--json",
-            // Every name here is verified against `gh pr list --json` with no
-            // arguments, which prints the valid set. A field gh does not know
-            // fails the WHOLE listing, not just that column.
-            "number,title,state,headRefName,baseRefName,url,isDraft,statusCheckRollup,createdAt,updatedAt,reviewDecision,reviews,isCrossRepository,headRepositoryOwner",
-        ],
+        OPEN_PRS_GRAPHQL_QUERY,
+        &vars,
         Duration::from_secs(45),
-        None,
     )?;
-    parse_pr_list(&stdout, PR_DISPLAY_LIMIT).map_err(CommandError::from)
+    if !out.success {
+        if let Ok(page) = parse_pr_graphql_page(&out.stdout) {
+            return Ok(page);
+        }
+        return Err(bounded_error(gh_api_error_message(&out)).into());
+    }
+    parse_pr_graphql_page(&out.stdout).map_err(CommandError::from)
+}
+
+fn list_pull_requests(remote: &GitHubRepoRef) -> Result<PullRequestsPage, CommandError> {
+    list_pull_requests_page(remote, None)
+}
+
+pub fn load_pull_requests_page(
+    repo_path: &str,
+    cursor: Option<&str>,
+) -> Result<PullRequestsPage, CommandError> {
+    if let Some(forge_repo) = forge::discover_forge_remote(repo_path)? {
+        if forge_repo.kind != forge::ForgeKind::GitHub {
+            return forge::load_non_github_forge_prs_page(&forge_repo, cursor);
+        }
+    }
+    let gh = probe_gh_cli();
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| CommandError::from("No GitHub remote configured"))?;
+    if let Some(reason) = gh_unavailable_reason(&gh) {
+        return Err(CommandError::from(reason));
+    }
+    list_pull_requests_page(&remote, cursor)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1205,6 +1484,7 @@ fn list_workflow_runs(
     parse_workflow_runs(&stdout, RUN_DISPLAY_LIMIT).map_err(CommandError::from)
 }
 
+#[cfg(test)]
 fn parse_pr_list(
     stdout: &[u8],
     display_limit: usize,
@@ -1723,9 +2003,14 @@ fn capture_gh_api(
     capture_gh_args(&args, timeout)
 }
 
-/// Argv of a read-only `gh api graphql` call for this remote. Variables go in
-/// as `-f` (raw strings), never `-F`, which reads `@file` and guesses types.
-pub(crate) fn gh_graphql_args(remote: &GitHubRepoRef, query: &str) -> Vec<String> {
+/// Argv of a read-only `gh api graphql` call for this remote with optional
+/// extra raw string variables. Variables go in as `-f` (raw strings), never
+/// `-F`, which reads `@file` and guesses types.
+pub(crate) fn gh_graphql_args_with_vars(
+    remote: &GitHubRepoRef,
+    query: &str,
+    extra_vars: &[(&str, &str)],
+) -> Vec<String> {
     let mut args: Vec<String> = vec!["api".to_string(), "graphql".to_string()];
     for (key, value) in [
         ("owner", remote.owner.as_str()),
@@ -1735,8 +2020,18 @@ pub(crate) fn gh_graphql_args(remote: &GitHubRepoRef, query: &str) -> Vec<String
         args.push("-f".to_string());
         args.push(format!("{key}={value}"));
     }
+    for &(key, value) in extra_vars {
+        args.push("-f".to_string());
+        args.push(format!("{key}={value}"));
+    }
     args.extend(api_host_flags(remote));
     args
+}
+
+/// Argv of a read-only `gh api graphql` call for this remote. Variables go in
+/// as `-f` (raw strings), never `-F`, which reads `@file` and guesses types.
+pub(crate) fn gh_graphql_args(remote: &GitHubRepoRef, query: &str) -> Vec<String> {
+    gh_graphql_args_with_vars(remote, query, &[])
 }
 
 /// Runs one read-only `gh api graphql` call pinned to this remote's host.
@@ -1746,6 +2041,19 @@ fn capture_gh_graphql(
     timeout: Duration,
 ) -> Result<CapturedOutput, CommandError> {
     capture_gh_args(&gh_graphql_args(remote, query), timeout)
+}
+
+/// Runs one read-only `gh api graphql` call with extra raw string variables.
+fn capture_gh_graphql_with_vars(
+    remote: &GitHubRepoRef,
+    query: &str,
+    extra_vars: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<CapturedOutput, CommandError> {
+    capture_gh_args(
+        &gh_graphql_args_with_vars(remote, query, extra_vars),
+        timeout,
+    )
 }
 
 fn capture_gh_args(args: &[String], timeout: Duration) -> Result<CapturedOutput, CommandError> {
@@ -3181,6 +3489,8 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
                 html_url: String::new(),
                 pull_requests: Vec::new(),
                 prs_truncated: false,
+                prs_total_count: None,
+                prs_next_cursor: None,
                 prs_error: None,
                 issues: Vec::new(),
                 issues_truncated: false,
@@ -3205,6 +3515,8 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
                 html_url: String::new(),
                 pull_requests: Vec::new(),
                 prs_truncated: false,
+                prs_total_count: None,
+                prs_next_cursor: None,
                 prs_error: None,
                 issues: Vec::new(),
                 issues_truncated: false,
@@ -3231,6 +3543,8 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
             html_url: remote.html_url(),
             pull_requests: Vec::new(),
             prs_truncated: false,
+            prs_total_count: None,
+            prs_next_cursor: None,
             prs_error: None,
             issues: Vec::new(),
             issues_truncated: false,
@@ -3289,6 +3603,7 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
 }
 
 type ListingOutcome<T> = Result<(Vec<T>, bool), CommandError>;
+type PrListingOutcome = Result<PullRequestsPage, CommandError>;
 
 /// Folds the four section listings into one context. Pure, so the degradation
 /// rules are testable without spawning `gh`.
@@ -3296,17 +3611,24 @@ fn assemble_github_context(
     remote: GitHubRepoRef,
     (issues, issues_truncated, issues_error): (Vec<IssueInfo>, bool, Option<CommandError>),
     (releases, releases_truncated, releases_error): (Vec<ReleaseInfo>, bool, Option<CommandError>),
-    pr_outcome: ListingOutcome<PullRequestInfo>,
+    pr_outcome: PrListingOutcome,
     run_outcome: ListingOutcome<WorkflowRunInfo>,
 ) -> GitHubContext {
     let html_url = remote.html_url();
     // Degrade each section independently: a fetch/parse failure keeps the
     // repository facts and carries its reason in both the structured field
     // and `warnings`, never masquerading as an empty-but-complete list.
-    let (pull_requests, prs_truncated, pr_error) = match pr_outcome {
-        Ok((prs, truncated)) => (prs, truncated, None),
-        Err(e) => (Vec::new(), false, Some(e)),
-    };
+    let (pull_requests, prs_truncated, prs_total_count, prs_next_cursor, pr_error) =
+        match pr_outcome {
+            Ok(page) => (
+                page.items,
+                page.has_next_page,
+                page.total_count,
+                page.next_cursor,
+                None,
+            ),
+            Err(e) => (Vec::new(), false, None, None, Some(e)),
+        };
     let (workflow_runs, runs_truncated, runs_error) = match run_outcome {
         Ok((runs, truncated)) => (runs, truncated, None),
         Err(e) => (Vec::new(), false, Some(e)),
@@ -3371,6 +3693,8 @@ fn assemble_github_context(
         html_url,
         pull_requests,
         prs_truncated,
+        prs_total_count,
+        prs_next_cursor,
         prs_error: pr_error.map(CommandError::into_message),
         issues,
         issues_truncated,
@@ -3496,7 +3820,7 @@ mod tests {
     }
 
     fn assemble_with(
-        pr_outcome: ListingOutcome<PullRequestInfo>,
+        pr_outcome: PrListingOutcome,
         issues_error: Option<CommandError>,
     ) -> GitHubContext {
         assemble_github_context(
@@ -3516,6 +3840,8 @@ mod tests {
     fn a_failed_pr_listing_carries_its_reason_beside_the_empty_list() {
         let ctx = assemble_with(Err("gh: API rate limit exceeded".into()), None);
         assert!(ctx.pull_requests.is_empty() && !ctx.prs_truncated);
+        assert_eq!(ctx.prs_total_count, None);
+        assert_eq!(ctx.prs_next_cursor, None);
         assert_eq!(
             ctx.prs_error.as_deref(),
             Some("gh: API rate limit exceeded")
@@ -3526,10 +3852,111 @@ mod tests {
 
     #[test]
     fn a_successful_empty_pr_listing_has_no_error() {
-        let ctx = assemble_with(Ok((Vec::new(), false)), None);
+        let ctx = assemble_with(
+            Ok(PullRequestsPage {
+                items: Vec::new(),
+                total_count: Some(0),
+                has_next_page: false,
+                next_cursor: None,
+            }),
+            None,
+        );
         assert!(ctx.pull_requests.is_empty());
+        assert_eq!(ctx.prs_total_count, Some(0));
+        assert_eq!(ctx.prs_next_cursor, None);
         assert_eq!(ctx.prs_error, None);
         assert!(ctx.warnings.is_empty());
+    }
+
+    #[test]
+    fn parses_graphql_pr_page_with_50_plus_total_and_cursor() {
+        let nodes: Vec<serde_json::Value> = (1..=50)
+            .map(|n| {
+                serde_json::json!({
+                    "number": n,
+                    "title": format!("PR #{n}"),
+                    "state": "OPEN",
+                    "headRefName": format!("feat/{n}"),
+                    "baseRefName": "main",
+                    "url": format!("https://github.com/acme/alpha/pull/{n}"),
+                    "isDraft": n == 1,
+                    "createdAt": "2026-03-01T00:00:00Z",
+                    "updatedAt": "2026-03-02T00:00:00Z",
+                    "reviewDecision": "REVIEW_REQUIRED",
+                    "isCrossRepository": n == 2,
+                    "headRepositoryOwner": { "login": if n == 2 { "fork-user" } else { "acme" } },
+                    "reviews": {
+                        "nodes": [
+                            { "submittedAt": "2026-03-01T12:00:00Z", "state": "COMMENTED" }
+                        ]
+                    },
+                    "commits": {
+                        "nodes": [{
+                            "commit": {
+                                "statusCheckRollup": {
+                                    "state": "SUCCESS",
+                                    "contexts": {
+                                        "nodes": [{ "status": "COMPLETED", "conclusion": "SUCCESS" }]
+                                    }
+                                }
+                            }
+                        }]
+                    }
+                })
+            })
+            .collect();
+        let payload = serde_json::json!({
+            "data": {
+                "repository": {
+                    "pullRequests": {
+                        "totalCount": 142,
+                        "pageInfo": {
+                            "hasNextPage": true,
+                            "endCursor": "Y3Vyc29yOjUw"
+                        },
+                        "nodes": nodes
+                    }
+                }
+            }
+        });
+        let page = parse_pr_graphql_page(&serde_json::to_vec(&payload).unwrap()).unwrap();
+        assert_eq!(page.items.len(), 50);
+        assert_eq!(page.total_count, Some(142));
+        assert!(page.has_next_page);
+        assert_eq!(page.next_cursor.as_deref(), Some("Y3Vyc29yOjUw"));
+        assert!(page.items[0].is_draft);
+        assert_eq!(page.items[0].ci_status, "success");
+        assert_eq!(page.items[0].first_review_at, "2026-03-01T12:00:00Z");
+        assert!(page.items[1].is_cross_repository);
+        assert_eq!(page.items[1].head_owner, "fork-user");
+
+        // Final page has hasNextPage: false and omits cursor.
+        let last_payload = serde_json::json!({
+            "data": {
+                "repository": {
+                    "pullRequests": {
+                        "totalCount": 142,
+                        "pageInfo": {
+                            "hasNextPage": false,
+                            "endCursor": "Y3Vyc29yOjE0Mg=="
+                        },
+                        "nodes": []
+                    }
+                }
+            }
+        });
+        let last = parse_pr_graphql_page(&serde_json::to_vec(&last_payload).unwrap()).unwrap();
+        assert_eq!(last.total_count, Some(142));
+        assert!(!last.has_next_page);
+        assert_eq!(last.next_cursor, None);
+    }
+
+    #[test]
+    fn graphql_pr_args_pass_cursor_as_raw_string_flag() {
+        let remote = assembly_remote();
+        let args = gh_graphql_args_with_vars(&remote, "query {}", &[("after", "cursor==")]);
+        assert!(args.contains(&"after=cursor==".to_string()));
+        assert!(!args.contains(&"-F".to_string()));
     }
 
     #[test]
@@ -5550,8 +5977,18 @@ mod tests {
         let unix_log = log_dir.join("unix.log");
         let unix_sh = format!(
             "#!/bin/sh\n\
-             echo \"$*\" >> {log}\n\
+             printf '%s\\n' \"$*\" | tr '\\n' ' ' >> {log}\n\
+             printf '\\n' >> {log}\n\
              case \"$1\" in --version) echo 'gh version 2.102.0'; exit 0;; esac\n\
+             if [ \"$1\" = api ]; then\n\
+               for a in \"$@\"; do [ \"$a\" = --repo ] && {{ echo 'unknown flag: --repo' >&2; exit 1; }}; done\n\
+               if [ \"$2\" = graphql ]; then\n\
+                 echo '{{\"data\":{{\"repository\":{{\"pullRequests\":{{\"totalCount\":0,\"pageInfo\":{{\"hasNextPage\":false,\"endCursor\":null}},\"nodes\":[]}}}}}}}}'\n\
+               else\n\
+                 echo '[]'\n\
+               fi\n\
+               exit 0\n\
+             fi\n\
              for a in \"$@\"; do [ \"$a\" = --hostname ] && {{ echo 'unknown flag: --hostname' >&2; exit 1; }}; done\n\
              echo '[]'\n",
             log = crate::test_support::sh_quote(&unix_log)
@@ -5569,11 +6006,13 @@ mod tests {
              )\r\n\
              set \"LINE=\"\r\n\
              set \"BAD=0\"\r\n\
+             set \"BADREPO=0\"\r\n\
              :loop\r\n\
              set \"RAW=%1\"\r\n\
              if not defined RAW goto done\r\n\
              set \"ARG=%~1\"\r\n\
              if \"!ARG!\"==\"--hostname\" set \"BAD=1\"\r\n\
+             if \"!ARG!\"==\"--repo\" set \"BADREPO=1\"\r\n\
              if defined LINE (\r\n\
                set \"LINE=!LINE! !ARG!\"\r\n\
              ) else (\r\n\
@@ -5583,6 +6022,18 @@ mod tests {
              goto loop\r\n\
              :done\r\n\
              >> \"!LOGDIR!\\!FIRST!_!SECOND!.log\" echo(!LINE!\r\n\
+             if \"!FIRST!\"==\"api\" (\r\n\
+               if \"!BADREPO!\"==\"1\" (\r\n\
+                 echo unknown flag: --repo 1>&2\r\n\
+                 exit /b 1\r\n\
+               )\r\n\
+               if \"!SECOND!\"==\"graphql\" (\r\n\
+                 echo {{\"data\":{{\"repository\":{{\"pullRequests\":{{\"totalCount\":0,\"pageInfo\":{{\"hasNextPage\":false,\"endCursor\":null}},\"nodes\":[]}}}}}}}}\r\n\
+               ) else (\r\n\
+                 echo []\r\n\
+               )\r\n\
+               exit /b 0\r\n\
+             )\r\n\
              if \"!BAD!\"==\"1\" (\r\n\
                echo unknown flag: --hostname 1>&2\r\n\
                exit /b 1\r\n\
@@ -5615,7 +6066,8 @@ mod tests {
 
     /// Every repo-context call against a GHES remote must pin the host through
     /// `--repo HOST/OWNER/REPO`; `gh pr/issue/run/release` have no
-    /// `--hostname` flag, so one in the argv fails the whole panel.
+    /// `--hostname` flag, so one in the argv fails the whole panel. `gh api
+    /// graphql` uses `--hostname HOST` and never `--repo`.
     #[test]
     fn ghes_remote_calls_pin_the_host_inside_repo_and_never_pass_hostname() {
         let serial = crate::harness::sidecar::test_serial();
@@ -5642,13 +6094,7 @@ mod tests {
         .expect("checkout must not be rejected for --hostname");
 
         let calls = read_fake_gh_logs(&log_dir);
-        for sub in [
-            "pr list",
-            "issue list",
-            "run list",
-            "release list",
-            "pr checkout",
-        ] {
+        for sub in ["issue list", "run list", "release list", "pr checkout"] {
             assert!(
                 calls
                     .lines()
@@ -5656,7 +6102,19 @@ mod tests {
                 "`gh {sub}` was not pinned with --repo acme.ghe.com/o/r:\n{calls}"
             );
         }
-        assert!(!calls.contains("--hostname"), "{calls}");
+        assert!(
+            calls
+                .lines()
+                .any(|l| l.starts_with("api graphql") && l.contains("--hostname acme.ghe.com")),
+            "`gh api graphql` was not pinned with --hostname acme.ghe.com:\n{calls}"
+        );
+        assert!(
+            calls
+                .lines()
+                .filter(|l| !l.starts_with("api "))
+                .all(|l| !l.contains("--hostname")),
+            "{calls}"
+        );
     }
 
     #[test]

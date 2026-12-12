@@ -64,7 +64,13 @@
     WorkflowInfo,
     WorkflowRunInfo,
     CiLocalReport,
+    PullRequestsPage,
   } from "../github/types";
+  import {
+    applyPullRequestsPage,
+    formatPrTotalLabel,
+    MAX_SHOW_ALL_PAGES,
+  } from "../github/prPagination";
   import {
     canCancelRun,
     canRerunRun,
@@ -182,6 +188,10 @@
   let detailBusy = $state(false);
   const prActionsLocked = $derived(checkingOut.size > 0 || openingWorktree.size > 0 || detailBusy);
   let inflight: AsyncGuard | null = null;
+  let loadingMorePrs = $state(false);
+  let loadingAllPrs = $state(false);
+  let prsPageError = $state<string | null>(null);
+  let prsPageInflight: AsyncGuard | null = null;
 
   // --- Actions workflows (CI/CD) ---
   let workflows = $state<WorkflowsReport | null>(null);
@@ -241,6 +251,13 @@
   let ciReportOpen = $state(true);
 
   const prCounts = $derived(prFacetCounts(ctx?.pull_requests ?? []));
+  const prTotalLabel = $derived(
+    formatPrTotalLabel(
+      ctx?.pull_requests.length ?? 0,
+      ctx?.prs_total_count,
+      ctx?.prs_truncated,
+    ),
+  );
   const visiblePrs = $derived(filterPullRequests(ctx?.pull_requests ?? [], prFacet, prQuery));
   const visibleIssues = $derived(filterIssues(ctx?.issues ?? [], issueQuery));
   /**
@@ -457,6 +474,11 @@
   /** `force` is every refresh a person or an action asked for; only the mount read may reuse a fresh one. */
   async function loadFor(repo: string, force = true) {
     inflight?.cancel();
+    prsPageInflight?.cancel();
+    prsPageInflight = null;
+    loadingMorePrs = false;
+    loadingAllPrs = false;
+    prsPageError = null;
     const guard = createAsyncGuard();
     inflight = guard;
     loading = true;
@@ -508,7 +530,7 @@
    * revive the run poll; only an explicit Refresh does that.
    */
   async function refreshQuietly(repo: string) {
-    if (quietRefreshing || loading || $repoStore.currentPath !== repo) return;
+    if (quietRefreshing || loading || loadingMorePrs || loadingAllPrs || $repoStore.currentPath !== repo) return;
     quietRefreshing = true;
     try {
       const next = await readGitHubContext<GitHubContext>(repo, { force: false });
@@ -606,9 +628,78 @@
     });
   });
 
+  function cancelPrPagination() {
+    prsPageInflight?.cancel();
+    prsPageInflight = null;
+    loadingMorePrs = false;
+    loadingAllPrs = false;
+  }
+
+  async function loadMorePrs() {
+    const repo = $repoStore.currentPath;
+    if (!repo || !ctx || !ctx.prs_truncated || !ctx.prs_next_cursor || loadingMorePrs || loadingAllPrs) {
+      return;
+    }
+    prsPageInflight?.cancel();
+    const guard = createAsyncGuard();
+    prsPageInflight = guard;
+    loadingMorePrs = true;
+    prsPageError = null;
+    try {
+      const page = await invoke<PullRequestsPage>("cmd_github_prs_page", {
+        repoPath: repo,
+        cursor: ctx.prs_next_cursor,
+      });
+      if (!guard.isLive() || $repoStore.currentPath !== repo || !ctx) return;
+      const next = applyPullRequestsPage(ctx, page);
+      ctx = next;
+      velocityNow = Date.now();
+      ctxCache.set(repo, next);
+      notePullRequests(repo, next);
+    } catch (err) {
+      if (guard.isLive()) prsPageError = formatError(err);
+    } finally {
+      if (guard.isLive()) loadingMorePrs = false;
+    }
+  }
+
+  async function loadAllPrs() {
+    const repo = $repoStore.currentPath;
+    if (!repo || !ctx || !ctx.prs_truncated || !ctx.prs_next_cursor || loadingMorePrs || loadingAllPrs) {
+      return;
+    }
+    prsPageInflight?.cancel();
+    const guard = createAsyncGuard();
+    prsPageInflight = guard;
+    loadingAllPrs = true;
+    prsPageError = null;
+    try {
+      for (let pages = 0; pages < MAX_SHOW_ALL_PAGES; pages += 1) {
+        const current = ctx;
+        if (!current || !current.prs_truncated || !current.prs_next_cursor) break;
+        const page = await invoke<PullRequestsPage>("cmd_github_prs_page", {
+          repoPath: repo,
+          cursor: current.prs_next_cursor,
+        });
+        if (!guard.isLive() || $repoStore.currentPath !== repo || !ctx) return;
+        const next = applyPullRequestsPage(ctx, page);
+        ctx = next;
+        velocityNow = Date.now();
+        ctxCache.set(repo, next);
+        notePullRequests(repo, next);
+        if (!next.prs_truncated || !next.prs_next_cursor) break;
+      }
+    } catch (err) {
+      if (guard.isLive()) prsPageError = formatError(err);
+    } finally {
+      if (guard.isLive()) loadingAllPrs = false;
+    }
+  }
+
   $effect(() => {
     return () => {
       inflight?.cancel();
+      prsPageInflight?.cancel();
       workflowsInflight?.cancel();
       ciInflight?.cancel();
     };
@@ -1171,11 +1262,14 @@
       <div class="@4xl:col-span-2 space-y-5 min-w-0">
         <section>
           <div class="flex items-center justify-between gap-3 mb-2">
-            <h3 class="gp-label">Open pull requests</h3>
+            <h3 class="gp-label">
+              Open pull requests
+              <span class="ml-1 font-mono text-textMuted font-normal">({prTotalLabel})</span>
+            </h3>
             <div class="flex items-center gap-2">
               {#if prFilterOn}
                 <span class="text-meta text-textMuted font-mono">
-                  {visiblePrs.length} of {ctx.pull_requests.length}
+                  {visiblePrs.length} of {ctx.pull_requests.length}{#if ctx.prs_truncated} loaded{/if}
                 </span>
               {/if}
               <button
@@ -1210,15 +1304,20 @@
                  become the headline number for the queue. Drafts are excluded
                  because they are not waiting on anyone. -->
             <div class="mb-2 text-meta text-textMuted font-mono flex flex-wrap gap-x-3">
-              <span title="Median time the {velocity.considered} non-draft open pull requests have been open">
+              <span title="Median time the {velocity.considered} non-draft open pull requests{ctx.prs_truncated ? ` (in the ${ctx.pull_requests.length} loaded)` : ''} have been open">
                 median open {formatAge(velocity.medianOpenHours)}
               </span>
-              <span title="Median time from opening to the first submitted review, across pull requests that have one">
+              <span title="Median time from opening to the first submitted review, across loaded pull requests that have one">
                 median to first review {formatAge(velocity.medianFirstReviewHours)}
               </span>
-              <span title="Longest-open non-draft pull request">
+              <span title="Longest-open non-draft pull request{ctx.prs_truncated ? ` among the ${ctx.pull_requests.length} loaded` : ''}">
                 oldest {formatAge(velocity.oldestOpenHours)}
               </span>
+              {#if ctx.prs_truncated}
+                <span class="text-warn" title="Velocity and facet counts reflect the {ctx.pull_requests.length} loaded pull requests out of {prTotalLabel} total">
+                  (first {ctx.pull_requests.length} loaded)
+                </span>
+              {/if}
             </div>
 
             <!-- The queue's own counts, as the way into it. "4 awaiting
@@ -1233,6 +1332,7 @@
                     data-active={prFacet === candidate ? "true" : "false"}
                     disabled={candidate !== "all" && prCounts[candidate] === 0}
                     onclick={() => (prFacet = candidate)}
+                    title={candidate !== "all" && ctx.prs_truncated ? `Count among the ${ctx.pull_requests.length} loaded pull requests` : undefined}
                     class="gp-seg-btn disabled:opacity-40 disabled:cursor-default"
                   >
                     {#if macos && prFacet === candidate}
@@ -1243,7 +1343,7 @@
                         out:sendSelection={{ key: "pr-facet" }}
                       ></span>
                     {/if}
-                    <span>{PR_FACET_LABELS[candidate]}<span class="ml-1 font-mono text-micro opacity-70">{prCounts[candidate]}</span></span>
+                    <span>{PR_FACET_LABELS[candidate]}<span class="ml-1 font-mono text-micro opacity-70">{candidate === "all" ? prTotalLabel : prCounts[candidate]}</span></span>
                   </button>
                 {/each}
               </div>
@@ -1362,7 +1462,46 @@
               </div>
             {/if}
             {#if ctx.prs_truncated}
-              <div class="mt-2 text-warn text-meta">Showing {ctx.pull_requests.length} pull requests; more open PRs exist. This is not complete coverage.</div>
+              <div class="mt-2 gp-card p-2.5 flex flex-wrap items-center justify-between gap-2 text-meta">
+                <span class="text-textMuted">
+                  Showing <span class="font-mono text-textPrimary">{ctx.pull_requests.length}</span> of <span class="font-mono text-textPrimary">{prTotalLabel}</span> open pull requests
+                </span>
+                <div class="flex items-center gap-2">
+                  {#if loadingAllPrs}
+                    <span class="text-textMuted flex items-center gap-1">
+                      <LoaderCircle size={12} class="animate-spin" /> Loading…
+                    </span>
+                    <button type="button" class="gp-btn" data-size="sm" onclick={cancelPrPagination}>
+                      Cancel
+                    </button>
+                  {:else}
+                    <button
+                      type="button"
+                      class="gp-btn flex items-center gap-1"
+                      data-size="sm"
+                      disabled={loadingMorePrs || !ctx.prs_next_cursor}
+                      onclick={() => void loadMorePrs()}
+                    >
+                      {#if loadingMorePrs}<LoaderCircle size={12} class="animate-spin" />{/if}
+                      Load more
+                    </button>
+                    <button
+                      type="button"
+                      class="gp-btn flex items-center gap-1"
+                      data-size="sm"
+                      disabled={loadingMorePrs || !ctx.prs_next_cursor}
+                      onclick={() => void loadAllPrs()}
+                    >
+                      Show all
+                    </button>
+                  {/if}
+                </div>
+              </div>
+              {#if prsPageError}
+                <div class="mt-1.5 text-warn text-meta" role="status">
+                  Couldn't load more pull requests: {prsPageError}
+                </div>
+              {/if}
             {/if}
           {/if}
         </section>

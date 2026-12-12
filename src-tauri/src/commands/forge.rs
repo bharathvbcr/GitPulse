@@ -20,6 +20,8 @@ pub async fn cmd_github_context(repo_path: String) -> GitHubContext {
             html_url: String::new(),
             pull_requests: Vec::new(),
             prs_truncated: false,
+            prs_total_count: None,
+            prs_next_cursor: None,
             prs_error: None,
             workflow_runs: Vec::new(),
             runs_error: None,
@@ -33,6 +35,17 @@ pub async fn cmd_github_context(repo_path: String) -> GitHubContext {
             releases_truncated: false,
             warnings: Vec::new(),
         })
+}
+
+/// One page of open pull requests for on-demand expansion in the Remote panel.
+/// Read-only and ungated, like [`cmd_github_context`]; routes to GitHub,
+/// GitLab, or Bitbucket based on the repository's configured forge remote.
+#[tauri::command(async)]
+pub async fn cmd_github_prs_page(
+    repo_path: String,
+    cursor: Option<String>,
+) -> Result<crate::github::PullRequestsPage, IpcError> {
+    off_thread(move || crate::github::load_pull_requests_page(&repo_path, cursor.as_deref())).await
 }
 
 /// The workflow-run listing alone, for the live delivery poll.
