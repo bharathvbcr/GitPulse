@@ -1228,6 +1228,11 @@ pub(crate) fn encode_path_component(part: &str) -> String {
 /// Escapes text for an HTML text node or a double-quoted attribute.
 fn escape_html(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
+    escape_html_into(text, &mut out);
+    out
+}
+
+fn escape_html_into(text: &str, out: &mut String) {
     for character in text.chars() {
         match character {
             '&' => out.push_str("&amp;"),
@@ -1238,7 +1243,54 @@ fn escape_html(text: &str) -> String {
             _ => out.push(character),
         }
     }
-    out
+}
+
+#[cfg(feature = "highlight")]
+fn render_highlighted_code(language: &str, code: &str) -> Option<String> {
+    if language.is_empty() || code.is_empty() {
+        return None;
+    }
+    let spans = markdev_highlight::highlight_bytes_checked(language, code).ok()?;
+    if spans.is_empty() {
+        return None;
+    }
+
+    let mut out = String::with_capacity(code.len().saturating_mul(2) + 64);
+    out.push_str("<pre><code class=\"language-");
+    escape_html_into(language, &mut out);
+    out.push_str("\">");
+
+    let mut cursor = 0usize;
+    for span in spans {
+        let start = span.start.min(code.len());
+        let end = span.end.min(code.len());
+        if start < cursor
+            || start >= end
+            || !code.is_char_boundary(start)
+            || !code.is_char_boundary(end)
+        {
+            continue;
+        }
+        if cursor < start {
+            escape_html_into(&code[cursor..start], &mut out);
+        }
+        out.push_str("<span class=\"hl-");
+        out.push_str(span.kind.css_class());
+        out.push_str("\">");
+        escape_html_into(&code[start..end], &mut out);
+        out.push_str("</span>");
+        cursor = end;
+    }
+    if cursor < code.len() {
+        escape_html_into(&code[cursor..], &mut out);
+    }
+    out.push_str("</code></pre>\n");
+    Some(out)
+}
+
+#[cfg(not(feature = "highlight"))]
+fn render_highlighted_code(_language: &str, _code: &str) -> Option<String> {
+    None
 }
 
 /// A blockquote in flight: plain, or a callout that owes a closing tag.
@@ -1579,6 +1631,30 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                     Some(mathml) => {
                         self.html(format!("<p class=\"math math-display\">{mathml}</p>\n"))
                     }
+                    None => {
+                        self.pending.push_back(Event::Start(Tag::CodeBlock(
+                            CodeBlockKind::Fenced(language),
+                        )));
+                        self.pending.extend(body);
+                    }
+                }
+            }
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(language))) => {
+                let mut body: Vec<Event<'a>> = Vec::new();
+                let mut code = String::new();
+                while let Some((event, _)) = self.pull() {
+                    let end = matches!(event, Event::End(TagEnd::CodeBlock));
+                    if let Event::Text(value) = &event {
+                        code.push_str(value);
+                    }
+                    body.push(event);
+                    if end {
+                        break;
+                    }
+                }
+                let lang = language.trim().split([' ', '\t', ',']).next().unwrap_or("");
+                match render_highlighted_code(lang, &code) {
+                    Some(markup) => self.html(markup),
                     None => {
                         self.pending.push_back(Event::Start(Tag::CodeBlock(
                             CodeBlockKind::Fenced(language),
@@ -2758,6 +2834,9 @@ const DOCUMENT_MIDDLE: &str = r#"</title>
   --border: #d1d9e0; --link: #0969da; --mark: #fff8c5; --accent: #b91c1c;
   --note: #0969da; --tip: #1a7f37; --important: #8250df; --warning: #9a6700; --caution: #cf222e;
   --cyan: #0a8f8c; --orange: #c2410c; --gray: #6e7781;
+  --hl-keyword: #cf222e; --hl-string: #0a3069; --hl-number: #0550ae; --hl-comment: #59636e;
+  --hl-function: #8250df; --hl-type: #953800; --hl-constant: #0550ae; --hl-variable: #1f2328;
+  --hl-operator: #cf222e; --hl-punctuation: #59636e; --hl-attribute: #116329;
   font: 17px/1.65 -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif;
   -webkit-text-size-adjust: 100%; text-size-adjust: 100%;
 }
@@ -2767,6 +2846,9 @@ const DOCUMENT_MIDDLE: &str = r#"</title>
     --border: #3d444d; --link: #4493f8; --mark: #bb800926; --accent: #f87171;
     --note: #4493f8; --tip: #3fb950; --important: #ab7df8; --warning: #d29922; --caution: #f85149;
     --cyan: #2cc7c3; --orange: #fb923c; --gray: #9198a1;
+    --hl-keyword: #ff7b72; --hl-string: #a5d6ff; --hl-number: #79c0ff; --hl-comment: #8b949e;
+    --hl-function: #d2a8ff; --hl-type: #ffa657; --hl-constant: #79c0ff; --hl-variable: #e6edf3;
+    --hl-operator: #ff7b72; --hl-punctuation: #9198a1; --hl-attribute: #7ee787;
   }
 }
 *, *::before, *::after { box-sizing: border-box; }
@@ -2801,6 +2883,17 @@ pre:has(> code[class*="language-"]) { position: relative; }
 pre > code[class*="language-"]::before { position: absolute; top: .35rem; right: .6rem; color: var(--muted); font: 600 .68rem/1 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; letter-spacing: .04em; text-transform: uppercase; }
 pre > code.language-mermaid::before { content: "Mermaid"; }
 pre > code.language-math::before, pre > code.language-latex::before, pre > code.language-tex::before { content: "Math"; }
+.hl-keyword { color: var(--hl-keyword); }
+.hl-string { color: var(--hl-string); }
+.hl-number { color: var(--hl-number); }
+.hl-comment { color: var(--hl-comment); font-style: italic; }
+.hl-function { color: var(--hl-function); }
+.hl-type { color: var(--hl-type); }
+.hl-constant { color: var(--hl-constant); }
+.hl-variable { color: var(--hl-variable); }
+.hl-operator { color: var(--hl-operator); }
+.hl-punctuation { color: var(--hl-punctuation); }
+.hl-attribute { color: var(--hl-attribute); }
 kbd { font-size: .8em; padding: .1em .4em; border: 1px solid var(--border); border-bottom-width: 2px; border-radius: 5px; background: var(--subtle); }
 .math { font-family: math, "STIX Two Math", "Cambria Math", "Latin Modern Math", "Times New Roman", serif; }
 math { font-family: math, "STIX Two Math", "Cambria Math", "Latin Modern Math", serif; font-size: 1.08em; }
@@ -2917,5 +3010,75 @@ mod mathml_tests {
             Some("<mi>a &amp; b &amp; c</mi>")
         );
         assert!(sanitize_mathml("<mrow style=\"color: rgb(255 0 0)\"><mi>x</mi></mrow>").is_some());
+    }
+}
+
+#[cfg(all(test, feature = "highlight"))]
+mod highlight_tests {
+    use super::{render_document_with_options, render_fragment, ExportOptions};
+
+    #[test]
+    fn fenced_code_blocks_emit_escaped_highlight_spans() {
+        let md = "```rust\nfn main() {\n    println!(\"a < b & c\");\n}\n```\n";
+        let fragment = render_fragment(md, &ExportOptions::default()).unwrap();
+        assert!(
+            fragment
+                .html
+                .contains("<pre><code class=\"language-rust\">"),
+            "{}",
+            fragment.html
+        );
+        assert!(
+            fragment
+                .html
+                .contains("<span class=\"hl-keyword\">fn</span>"),
+            "{}",
+            fragment.html
+        );
+        assert!(
+            fragment.html.contains("a &lt; b &amp; c"),
+            "{}",
+            fragment.html
+        );
+        assert!(!fragment.html.contains("< b"));
+    }
+
+    #[test]
+    fn unknown_and_empty_fences_fall_back_to_plain_escaped_code() {
+        let unknown = render_fragment(
+            "```klingon\n<script>alert(1)</script>\n```\n",
+            &ExportOptions::default(),
+        )
+        .unwrap();
+        assert!(unknown.html.contains("<code class=\"language-klingon\">"));
+        assert!(!unknown.html.contains("hl-"));
+        assert!(unknown.html.contains("&lt;script&gt;"));
+
+        let empty = render_fragment("```\nplain <text>\n```\n", &ExportOptions::default()).unwrap();
+        assert!(empty
+            .html
+            .contains("<pre><code>plain &lt;text&gt;\n</code></pre>"));
+        assert!(!empty.html.contains("hl-"));
+    }
+
+    #[test]
+    fn hostile_language_names_and_code_cannot_inject_markup() {
+        let md = "```rust\"onclick=\"alert(1)\nlet x = \"<img onerror=alert(1)>\";\n```\n";
+        let fragment = render_fragment(md, &ExportOptions::default()).unwrap();
+        assert!(!fragment.html.contains("<img"), "{}", fragment.html);
+        assert!(!fragment.html.contains("\"onclick=\""), "{}", fragment.html);
+    }
+
+    #[test]
+    fn standalone_document_includes_syntax_highlight_styles() {
+        let doc = render_document_with_options(
+            "```ts\nconst x: number = 1;\n```\n",
+            "Test",
+            &ExportOptions::default(),
+        )
+        .unwrap();
+        assert!(doc.contains("--hl-keyword:"));
+        assert!(doc.contains(".hl-keyword { color: var(--hl-keyword); }"));
+        assert!(doc.contains("<span class=\"hl-keyword\">const</span>"));
     }
 }

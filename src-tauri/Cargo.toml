@@ -201,12 +201,12 @@ dc-regress-store = { path = "vendored/dc-regress-store" }
 
 # MarkDev's module crates — only the modules GitPulse uses, never MarkDev.app's
 # C ABI. The renderer the Markdown viewer and commit bodies embed
-# (`markdev-html`, without MathML typesetting, so math shows as its LaTeX
-# source), the six grammars DiffViewer and CodeViewer dispatch to
+# (`markdev-html`, with MathML typesetting and Tree-sitter fenced-code
+# highlighting), the grammars DiffViewer and CodeViewer dispatch to
 # (`markdev-highlight`), and the docs vault (`markdev-vault`). The parse model
 # (`markdev-md`) is vendored for the renderer and the vault; nothing here
 # calls it directly.
-markdev-html = { path = "vendored/markdev-html", default-features = false }
+markdev-html = { path = "vendored/markdev-html" }
 markdev-highlight = { path = "vendored/markdev-highlight" }
 markdev-vault = { path = "vendored/markdev-vault" }
 # Fallback syntax highlighting for 100+ languages beyond markdev-highlight's six
