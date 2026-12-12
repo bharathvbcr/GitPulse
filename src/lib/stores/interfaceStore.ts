@@ -519,6 +519,11 @@ export interface InterfacePrefs extends AppearancePrefs {
   activeProfileId: string | null;
   /** User-saved portable workspace profiles (`waylode-profile/1`). */
   savedProfiles: SavedInterfaceProfile[];
+  /**
+   * Default parent directory for cloning repositories, anchored to a
+   * user-approved trusted workspace folder when configured.
+   */
+  defaultWorkspaceFolder: string | null;
 }
 
 export type SidebarSide = "left" | "right";
@@ -753,6 +758,7 @@ const DEFAULTS: InterfacePrefs = {
   keymapOverrides: {},
   activeProfileId: null,
   savedProfiles: [],
+  defaultWorkspaceFolder: null,
 };
 
 const KNOWN_PREF_KEYS = new Set<string>(Object.keys(DEFAULTS));
@@ -772,6 +778,14 @@ const MAX_PRESERVED_UNKNOWN_KEYS = 64;
  */
 let preservedUnknownKeys: Record<string, unknown> = {};
 let preservedSchemaVersion: number = INTERFACE_PREFS_SCHEMA_VERSION;
+
+function sanitizeDefaultWorkspaceFolder(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 4096) return null;
+  if (/[\x00-\x1f\x7f]/.test(trimmed)) return null;
+  return trimmed;
+}
 
 function sanitizeCoachMarks(value: unknown): Record<string, boolean> {
   if (!value || typeof value !== "object" || Array.isArray(value)) return {};
@@ -1059,6 +1073,7 @@ function readPrefs(): InterfacePrefs {
           ? parsed.activeProfileId
           : null,
       savedProfiles: sanitizeSavedProfiles(parsed.savedProfiles),
+      defaultWorkspaceFolder: sanitizeDefaultWorkspaceFolder(parsed.defaultWorkspaceFolder),
     };
   } catch {
     /* corrupt or unavailable storage falls back to defaults */
@@ -1424,6 +1439,8 @@ function createInterfaceStore() {
     setWatchScope: (scope: WatchScope) => patch({ watchScope: isWatchScope(scope) ? scope : "narrow" }),
     setPreferredEditor: (editor: EditorChoice) =>
       patch({ preferredEditor: normalizeEditorChoice(editor) }),
+    setDefaultWorkspaceFolder: (folder: string | null) =>
+      patch({ defaultWorkspaceFolder: sanitizeDefaultWorkspaceFolder(folder) }),
     setSectionHidden: (view: ViewTab, section: string, hidden: boolean) =>
       patch((prefs) => {
         const key = `${view}:${section}`;

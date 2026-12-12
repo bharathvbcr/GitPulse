@@ -25,6 +25,7 @@ import {
 } from "./projection";
 import { familyFromCommonDir } from "./repoFamily";
 import { requestRepositoryTrust as defaultRequestTrust, revokeCopy, type TrustPreview } from "./repositoryTrust";
+import { isNotAGitRepositoryError } from "./workspaceFolder";
 import type { createSessionBook } from "./sessionBook";
 import { expandedStacks, lastUsedCheckouts } from "./stackState";
 import type { createStatusPoller } from "./statusPoller";
@@ -388,6 +389,29 @@ export function createTabActions(deps: TabActionsDeps) {
         }
       } else if (refused) {
         deferredTrustMessage = message;
+      } else if (
+        !extras.allowBroken &&
+        !extras.deferTrust &&
+        extras.activate !== false &&
+        isNotAGitRepositoryError(err)
+      ) {
+        const shouldInit = await askConfirmFn({
+          title: "Initialize Git repository?",
+          message: `${rawPath}\n\nThis folder is not a Git repository yet. Initialize a new Git repository here and open it in Waylode?`,
+          confirmLabel: "Initialize Git",
+          cancelLabel: "Cancel",
+        });
+        if (!shouldInit) return false;
+        try {
+          const initializedPath = await invokeFn<string>("cmd_init_repo", { path: rawPath });
+          const trustedPath = await requestTrustFn(initializedPath, "Trust and Open", invokeFn);
+          if (!trustedPath) return false;
+          resolved = await hydration.resolvePath(trustedPath);
+        } catch (initError: unknown) {
+          deps.setWorkspaceError(describeError(initError, "repo"));
+          deps.publish();
+          return false;
+        }
       } else if (!extras.allowBroken) {
         deps.setWorkspaceError(describeError(err, "repo"));
         deps.publish();

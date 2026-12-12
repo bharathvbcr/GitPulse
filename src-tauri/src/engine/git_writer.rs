@@ -1,7 +1,8 @@
 use crate::engine::git_cli::{
-    git_captured, git_captured_with_stdin, git_global_observed_with_env, git_text,
-    git_text_network, git_with_stdin, git_with_timeout, is_transient_git_lock_error,
-    resolve_git_common_dir, resolve_git_dir, sandbox_join, validate_repo,
+    git_captured, git_captured_with_stdin, git_global, git_global_observed_with_env, git_text,
+    git_text_network, git_with_stdin, git_with_timeout, is_git_repository,
+    is_transient_git_lock_error, resolve_git_common_dir, resolve_git_dir, sandbox_join,
+    validate_repo,
 };
 use crate::engine::git_reader::{config_snapshot, config_snapshot_fresh};
 use crate::engine::process::{
@@ -4311,6 +4312,48 @@ Unset the local override with `git config --local --unset-all user.name` and \
             return Err(partial_clone_message(clone_err.message(), &staging, removal).into());
         }
         Ok(clone_str)
+    }
+
+    /// Initializes a validated non-Git directory with `git init` and returns
+    /// its canonical path.
+    pub fn init_repo(path: &str) -> Result<String, CommandError> {
+        if path.is_empty() || path.contains('\0') || path.chars().any(|c| c.is_control()) {
+            return Err("Invalid directory path".into());
+        }
+        let requested = Path::new(path);
+        if !requested.is_absolute() {
+            return Err("Directory path must be absolute".into());
+        }
+        let canonical = crate::engine::process::canonicalize_plain(requested)
+            .map_err(|e| format!("Cannot access path '{}': {}", path, e))?;
+        if !canonical.is_dir() {
+            return Err(format!("Not a directory: {}", canonical.display()).into());
+        }
+        if canonical
+            .components()
+            .any(|component| component.as_os_str() == ".git")
+        {
+            return Err(format!(
+                "Cannot initialize a Git repository inside a .git directory: {}",
+                canonical.display()
+            )
+            .into());
+        }
+        if is_git_repository(&canonical) {
+            return Err(format!("Already a Git repository: {}", canonical.display()).into());
+        }
+        let canonical_str = canonical
+            .to_str()
+            .ok_or("Directory path is not valid UTF-8")?;
+        git_global(&["init", canonical_str])?;
+        if !canonical.join(".git").exists() {
+            return Err(format!(
+                "Git init completed without creating .git in {}",
+                canonical.display()
+            )
+            .into());
+        }
+        Ok(canonical_str.to_string())
     }
 }
 
@@ -13156,6 +13199,40 @@ mod move_path_leftovers {
             "{err:?}"
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), future);
+    }
+
+    #[test]
+    fn init_repo_initializes_non_git_directory_and_rejects_invalid_targets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("fresh-project");
+        std::fs::create_dir(&folder).unwrap();
+
+        let initialized = GitWriter::init_repo(folder.to_str().unwrap())
+            .expect("valid non-Git directory should initialize");
+        let initialized_path = PathBuf::from(&initialized);
+        assert!(initialized_path.join(".git").exists());
+
+        // Initializing again must fail because it is already a Git repository.
+        let again = GitWriter::init_repo(&initialized)
+            .expect_err("re-initializing an existing repository must fail");
+        assert!(
+            again.message().contains("Already a Git repository"),
+            "{again:?}"
+        );
+
+        // Initializing inside `.git` must be refused.
+        let inside_git = initialized_path.join(".git").join("hooks");
+        std::fs::create_dir_all(&inside_git).unwrap();
+        let nested = GitWriter::init_repo(inside_git.to_str().unwrap())
+            .expect_err("initializing inside .git must be refused");
+        assert!(nested.message().contains(".git"), "{nested:?}");
+
+        // Relative paths, files, and non-existent paths must be refused.
+        assert!(GitWriter::init_repo("relative/path").is_err());
+        let file = tmp.path().join("plain.txt");
+        std::fs::write(&file, "hello").unwrap();
+        assert!(GitWriter::init_repo(file.to_str().unwrap()).is_err());
+        assert!(GitWriter::init_repo(tmp.path().join("missing").to_str().unwrap()).is_err());
     }
 }
 

@@ -10,6 +10,11 @@ pub async fn cmd_resolve_repo(repo_path: String) -> Result<ResolvedRepo, IpcErro
 }
 
 #[tauri::command(async)]
+pub async fn cmd_init_repo(path: String) -> Result<String, IpcError> {
+    off_thread(move || crate::engine::git_writer::GitWriter::init_repo(&path)).await
+}
+
+#[tauri::command(async)]
 pub async fn cmd_repository_trust(
     repo_path: String,
 ) -> Result<crate::repository_trust::TrustPreview, IpcError> {

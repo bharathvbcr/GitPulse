@@ -5,6 +5,7 @@
   import { guardedDismiss } from "./modalGuard";
   import { fade, scale } from "svelte/transition";
   import { repoStore } from "../stores/repoStore";
+  import { interfaceStore } from "../stores/interfaceStore";
   import {
     backdropFade,
     backdropFadeOut,
@@ -14,7 +15,29 @@
   import { trapFocus } from "../ui/focusTrap";
   import { LAYERS } from "../ui/layers";
   import { reportPanelError } from "../diagnostics/report";
-  import { Download, FolderOpen, Check } from "@lucide/svelte";
+  import { describeError } from "../ui/copy/describeFailure";
+  import {
+    FOLDER_NOT_CONFIRMED,
+    refusedFolderMessage,
+    type FolderList,
+    type FolderListing,
+    type FolderPreview,
+  } from "../repos/trustedFolders";
+  import {
+    activeTrustedWorkspaceFolder,
+    coveringTrustedFolder,
+    previewCloneDestination,
+    resolveDefaultWorkspaceFolder,
+  } from "../repos/workspaceFolder";
+  import {
+    Download,
+    FolderOpen,
+    Check,
+    X,
+    ShieldCheck,
+    Shield,
+    CornerDownRight,
+  } from "@lucide/svelte";
 
   let {
     isOpen = false,
@@ -28,11 +51,18 @@
   let targetDir = $state("");
   let isCloning = $state(false);
   let errorMsg = $state<string | null>(null);
+  let noticeMsg = $state<string | null>(null);
   let showOptions = $state(false);
   let branch = $state("");
   let depthText = $state("");
   let recurseSubmodules = $state(false);
   let progress = $state<{ phase: string; percent: number | null } | null>(null);
+
+  let trustedFolders = $state<FolderListing[]>([]);
+  let trustedFoldersLoaded = $state(false);
+  let trustBusy = $state(false);
+  let inspectedDest = $state<FolderPreview | null>(null);
+  let inspectSeq = 0;
 
   const MAX_CLONE_DEPTH = 1_000_000;
   /** Empty is a full clone; anything else must be a whole number in range. */
@@ -43,18 +73,153 @@
     return Number.isInteger(value) && value >= 1 && value <= MAX_CLONE_DEPTH ? value : "invalid";
   });
 
+  let storedWorkspaceFolder = $derived($interfaceStore.defaultWorkspaceFolder);
+  let trustedWorkspacePath = $derived(
+    activeTrustedWorkspaceFolder(storedWorkspaceFolder, trustedFolders),
+  );
+  let trimmedTarget = $derived(targetDir.trim());
+  let resolvedPreview = $derived(previewCloneDestination(targetDir, url));
+  let coveringFolder = $derived(
+    trimmedTarget
+      ? coveringTrustedFolder(inspectedDest?.path ?? trimmedTarget, trustedFolders)
+      : null,
+  );
+  let isDestinationTrusted = $derived(
+    Boolean(coveringFolder) || inspectedDest?.trusted === true,
+  );
+  let canOfferTrustForDest = $derived(
+    Boolean(
+      trimmedTarget &&
+        !isDestinationTrusted &&
+        inspectedDest &&
+        !inspectedDest.refused &&
+        !inspectedDest.trusted,
+    ),
+  );
+
   interface CloneProgressEvent {
     id: string;
     phase: string;
     percent: number | null;
   }
 
+  async function loadTrustedFolders(prefillIfEmpty: boolean) {
+    try {
+      const list = await invoke<FolderList>("cmd_list_trusted_folders");
+      trustedFolders = list.folders;
+      trustedFoldersLoaded = true;
+      if (prefillIfEmpty && !targetDir.trim()) {
+        const fallback = resolveDefaultWorkspaceFolder(
+          $interfaceStore.defaultWorkspaceFolder,
+          list.folders,
+        );
+        if (fallback) targetDir = fallback;
+      }
+    } catch {
+      trustedFoldersLoaded = true;
+      if (prefillIfEmpty && !targetDir.trim() && $interfaceStore.defaultWorkspaceFolder) {
+        targetDir = $interfaceStore.defaultWorkspaceFolder;
+      }
+    }
+  }
+
+  async function inspectDestination(dir: string) {
+    const seq = ++inspectSeq;
+    if (!dir) {
+      inspectedDest = null;
+      return;
+    }
+    try {
+      const preview = await invoke<FolderPreview>("cmd_inspect_trusted_folder", { path: dir });
+      if (seq === inspectSeq) inspectedDest = preview;
+    } catch {
+      if (seq === inspectSeq) inspectedDest = null;
+    }
+  }
+
+  $effect(() => {
+    if (isOpen) {
+      void loadTrustedFolders(true);
+    }
+  });
+
+  $effect(() => {
+    if (!isOpen) return;
+    const dir = trimmedTarget;
+    void inspectDestination(dir);
+  });
+
   async function pickTargetDir() {
     try {
       const folder = await invoke<string | null>("cmd_pick_folder");
-      if (folder) targetDir = folder;
+      if (folder) {
+        targetDir = folder;
+        noticeMsg = null;
+      }
     } catch (err) {
       errorMsg = reportPanelError("clone", err);
+    }
+  }
+
+  async function chooseTrustedWorkspaceFolder() {
+    if (trustBusy || isCloning) return;
+    trustBusy = true;
+    errorMsg = null;
+    noticeMsg = null;
+    try {
+      const picked = await invoke<string | null>("cmd_pick_folder");
+      if (!picked) return;
+      const preview = await invoke<FolderPreview>("cmd_inspect_trusted_folder", { path: picked });
+      if (preview.refused) {
+        errorMsg = refusedFolderMessage(preview.path, preview.refused);
+        return;
+      }
+      if (!preview.trusted) {
+        const granted = await invoke<boolean>("cmd_grant_trusted_folder", {
+          path: preview.path,
+          expectedIdentity: preview.identity,
+        });
+        if (!granted) {
+          noticeMsg = FOLDER_NOT_CONFIRMED;
+          return;
+        }
+      }
+      interfaceStore.setDefaultWorkspaceFolder(preview.path);
+      targetDir = preview.path;
+      await loadTrustedFolders(false);
+      await inspectDestination(preview.path);
+    } catch (err) {
+      errorMsg = describeError(err, "trusted folders");
+    } finally {
+      trustBusy = false;
+    }
+  }
+
+  async function trustSelectedDestination() {
+    if (trustBusy || isCloning || !inspectedDest || inspectedDest.refused || inspectedDest.trusted) {
+      return;
+    }
+    trustBusy = true;
+    errorMsg = null;
+    noticeMsg = null;
+    try {
+      const granted = await invoke<boolean>("cmd_grant_trusted_folder", {
+        path: inspectedDest.path,
+        expectedIdentity: inspectedDest.identity,
+      });
+      if (!granted) {
+        noticeMsg = FOLDER_NOT_CONFIRMED;
+        return;
+      }
+      if (!$interfaceStore.defaultWorkspaceFolder) {
+        interfaceStore.setDefaultWorkspaceFolder(inspectedDest.path);
+      }
+      await loadTrustedFolders(false);
+      await inspectDestination(trimmedTarget);
+    } catch (err) {
+      errorMsg = describeError(err, "trusted folders");
+    } finally {
+      trustBusy = false;
     }
   }
 
@@ -62,6 +227,7 @@
     if (!url.trim() || !targetDir.trim() || depth === "invalid") return;
     isCloning = true;
     errorMsg = null;
+    noticeMsg = null;
     progress = null;
     // The id ties progress events to this clone, not another window's.
     const progressId = `clone-${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -120,19 +286,96 @@
       use:trapFocus
       in:scale={cardScale()}
       out:scale={cardScaleOut()}
-      class="w-full max-w-md gp-card shadow-float rounded-2xl overflow-hidden flex flex-col font-sans text-xs gp-gpu"
+      class="w-full max-w-lg gp-card shadow-float rounded-2xl overflow-hidden flex flex-col font-sans text-xs gp-gpu"
     >
-      <div class="p-4 gp-section-edge flex items-center justify-between">
-        <h2 id="clone-modal-title" class="flex items-center gap-2 text-sm font-semibold text-textPrimary">
-          <Download size={16} class="text-accent" />
+      <div class="px-5 py-3.5 gp-section-edge flex items-center justify-between">
+        <h2 id="clone-modal-title" class="flex items-center gap-2.5 text-sm font-semibold text-textPrimary">
+          <span class="w-7 h-7 rounded-lg bg-accent/10 border border-accent/35 flex items-center justify-center text-accent shrink-0">
+            <Download size={15} />
+          </span>
           <span>Clone Git repository</span>
         </h2>
+        <button
+          type="button"
+          aria-label="Close modal"
+          onclick={requestClose}
+          disabled={isCloning}
+          class="gp-icon-btn disabled:opacity-40 disabled:cursor-not-allowed"
+        >
+          <X size={15} />
+        </button>
       </div>
 
-      <div class="p-4 space-y-3">
+      <div class="p-5 space-y-4">
         {#if errorMsg}
-          <div class="p-2 bg-danger/10 border border-danger/35 rounded-xl text-danger text-xs">
+          <div role="alert" class="p-2.5 bg-danger/10 border border-danger/35 rounded-xl text-danger text-xs">
             {errorMsg}
+          </div>
+        {/if}
+
+        {#if noticeMsg}
+          <div role="status" class="p-2.5 bg-surfaceHover/60 border border-edge rounded-xl text-textMuted text-xs">
+            {noticeMsg}
+          </div>
+        {/if}
+
+        {#if trustedWorkspacePath}
+          <div
+            data-testid="clone-trusted-workspace-banner"
+            class="flex items-center justify-between gap-3 p-3 rounded-xl bg-ok/8 border border-ok/35"
+          >
+            <div class="flex items-start gap-2.5 min-w-0">
+              <ShieldCheck size={17} class="text-ok mt-0.5 shrink-0" />
+              <div class="min-w-0 space-y-0.5">
+                <div class="flex items-center gap-1.5 flex-wrap">
+                  <span class="font-medium text-textPrimary">Trusted workspace folder</span>
+                  <span
+                    class="font-mono text-micro text-ok bg-ok/10 px-1.5 py-0.5 rounded border border-ok/35 truncate max-w-full"
+                    title={trustedWorkspacePath}
+                  >
+                    {trustedWorkspacePath}
+                  </span>
+                </div>
+                <p class="text-meta text-textMuted">
+                  Cloned repositories inherit full trust for terminals and agents
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              data-testid="clone-change-workspace"
+              onclick={chooseTrustedWorkspaceFolder}
+              disabled={trustBusy || isCloning}
+              class="gp-btn shrink-0"
+              data-size="sm"
+            >
+              Change folder
+            </button>
+          </div>
+        {:else if trustedFoldersLoaded}
+          <div
+            data-testid="clone-setup-workspace-banner"
+            class="flex items-center justify-between gap-3 p-3 rounded-xl bg-surfaceHover/50 border border-edge"
+          >
+            <div class="flex items-start gap-2.5 min-w-0">
+              <Shield size={17} class="text-accent mt-0.5 shrink-0" />
+              <div class="min-w-0 space-y-0.5">
+                <span class="block font-medium text-textPrimary">Set a trusted workspace folder</span>
+                <p class="text-meta text-textMuted">
+                  Approve one folder once so cloned repositories open with full trust and no extra prompts.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              data-testid="clone-setup-workspace"
+              onclick={chooseTrustedWorkspaceFolder}
+              disabled={trustBusy || isCloning}
+              class="gp-btn shrink-0"
+              data-size="sm"
+            >
+              Choose folder
+            </button>
           </div>
         {/if}
 
@@ -142,34 +385,97 @@
             id="clone-url"
             type="text"
             bind:value={url}
+            disabled={isCloning}
             placeholder="https://github.com/owner/name.git or git@github.com:…"
             class="gp-field w-full font-mono"
           />
         </div>
 
-        <div>
-          <label for="clone-dest" class="block text-textMuted text-meta mb-1.5">Destination directory</label>
-          <div class="flex items-center gap-2">
-            <input
-              id="clone-dest"
-              type="text"
-              bind:value={targetDir}
-              placeholder="/path/to/folder"
-              class="gp-field flex-1 min-w-0 font-mono"
-            />
-            <button
-              onclick={pickTargetDir}
-              title="Choose directory"
-              class="gp-btn px-2.5! shrink-0"
-            >
-              <FolderOpen size={14} />
-            </button>
+        <div class="space-y-2">
+          <div>
+            <label for="clone-dest" class="block text-textMuted text-meta mb-1.5">Destination directory</label>
+            <div class="flex items-center gap-2">
+              <input
+                id="clone-dest"
+                type="text"
+                bind:value={targetDir}
+                disabled={isCloning}
+                placeholder="/path/to/folder"
+                class="gp-field flex-1 min-w-0 font-mono"
+              />
+              <button
+                type="button"
+                onclick={pickTargetDir}
+                disabled={isCloning}
+                title="Choose directory"
+                aria-label="Choose destination folder"
+                class="gp-btn px-2.5! shrink-0"
+              >
+                <FolderOpen size={14} />
+              </button>
+            </div>
           </div>
+
+          {#if resolvedPreview}
+            <div
+              data-testid="clone-preview-strip"
+              class="flex items-center justify-between gap-2.5 px-3 py-2 rounded-xl bg-surfaceHover/50 border border-edgeSoft"
+            >
+              <div class="flex items-center gap-2 min-w-0">
+                <CornerDownRight size={13} class="text-textMuted shrink-0" />
+                <span
+                  data-testid="clone-resolved-path"
+                  class="font-mono text-meta text-textMuted truncate"
+                  title={resolvedPreview}
+                >
+                  {resolvedPreview}
+                </span>
+              </div>
+              {#if isDestinationTrusted}
+                <span
+                  data-testid="clone-trust-badge"
+                  class="shrink-0 inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-ok/10 border border-ok/35 text-ok text-micro font-medium"
+                >
+                  <span class="w-1.5 h-1.5 rounded-full bg-ok"></span>
+                  Trusted automatically
+                </span>
+              {:else if canOfferTrustForDest}
+                <button
+                  type="button"
+                  data-testid="clone-trust-dest"
+                  onclick={trustSelectedDestination}
+                  disabled={trustBusy || isCloning}
+                  class="gp-btn shrink-0"
+                  data-size="sm"
+                >
+                  Trust folder
+                </button>
+              {:else if inspectedDest?.refused}
+                <span
+                  data-testid="clone-trust-refused"
+                  class="shrink-0 text-micro text-textMuted"
+                  title={refusedFolderMessage(inspectedDest.path, inspectedDest.refused)}
+                >
+                  Cannot trust folder
+                </span>
+              {:else}
+                <span
+                  data-testid="clone-trust-per-repo"
+                  class="shrink-0 text-micro text-textMuted"
+                >
+                  Per-repository trust
+                </span>
+              {/if}
+            </div>
+          {/if}
         </div>
 
         <details bind:open={showOptions} class="text-meta">
-          <summary class="cursor-pointer text-textMuted select-none">Settings</summary>
-          <div class="mt-2 space-y-2">
+          <summary class="cursor-pointer text-textMuted hover:text-textPrimary select-none flex items-center justify-between py-1">
+            <span class="font-medium">Settings</span>
+            <span class="text-micro text-faint">Depth, submodules, branch</span>
+          </summary>
+          <div class="mt-2 p-3 rounded-xl bg-surfaceHover/40 border border-edgeSoft space-y-2.5">
             <div>
               <label for="clone-branch" class="block text-textMuted text-meta mb-1">Branch or tag (optional)</label>
               <input id="clone-branch" type="text" bind:value={branch} disabled={isCloning} placeholder="Remote default" class="gp-field w-full font-mono" />
@@ -201,9 +507,10 @@
         {/if}
       </div>
 
-      <div class="p-4 gp-section-edge bg-surfaceHover/30 flex justify-end gap-2">
-        <button onclick={requestClose} disabled={isCloning} class="gp-btn disabled:opacity-40 disabled:cursor-not-allowed">Cancel</button>
+      <div class="px-5 py-3.5 gp-section-edge bg-surfaceHover/30 flex justify-end gap-2">
+        <button type="button" onclick={requestClose} disabled={isCloning} class="gp-btn disabled:opacity-40 disabled:cursor-not-allowed">Cancel</button>
         <button
+          type="button"
           onclick={handleClone}
           disabled={!url.trim() || !targetDir.trim() || isCloning || depth === "invalid"}
           class="gp-btn-primary"

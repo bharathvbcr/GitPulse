@@ -242,6 +242,7 @@
     "allow-cmd-inbox-post",
     "allow-cmd-inbox-read",
     "allow-cmd-inbox-withdraw",
+    "allow-cmd-init-repo",
     "allow-cmd-insights-snapshot",
     "allow-cmd-isolation-audit-devcontainer",
     "allow-cmd-isolation-egress-log",
