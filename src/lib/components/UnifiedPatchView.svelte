@@ -2,6 +2,7 @@
   import { ChevronDown, ChevronRight, FileDiff, Filter, MessageSquarePlus, Trash2 } from "@lucide/svelte";
   import { splitUnifiedPatch, type UnifiedFileStatus } from "../diff/unifiedPatch";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
+  import MarkdownBody from "./MarkdownBody.svelte";
 
   interface Props {
     patch: string;
@@ -306,7 +307,7 @@
                         <div class="mx-4 my-1 flex items-start justify-between gap-2 rounded border border-accent/35 bg-accent/10 px-2.5 py-1.5 font-sans text-micro text-textPrimary" data-testid="unified-inline-comment">
                           <div class="min-w-0 flex-1">
                             <span class="font-mono text-accent">{c.filePath}:{c.startLine}{c.endLine > c.startLine ? `-${c.endLine}` : ""}</span>
-                            <p class="mt-0.5 whitespace-pre-wrap break-words">{c.note}</p>
+                            <MarkdownBody source={c.note} class="mt-0.5 text-micro text-textPrimary break-words select-text" />
                           </div>
                           {#if onRemoveComment}
                             <button

@@ -24,6 +24,7 @@
   import { untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { invoke } from "../ipc/invoke";
+  import MarkdownBody from "./MarkdownBody.svelte";
   import { runManviAction } from "../terminal/manviAction";
   import {
     Percent,
@@ -2200,7 +2201,7 @@
                 {/each}
               </ul>
             {/if}
-            <div class="whitespace-pre-wrap select-all leading-relaxed text-textSecondary">{aiGeneration.text}</div>
+            <MarkdownBody source={aiGeneration.text} class="leading-relaxed text-textSecondary select-text" />
             <div class="flex justify-end">
               <button type="button" onclick={copyGeneration} class="gp-btn" data-size="sm" title="Copy the analysis">
                 <Clipboard size={12} />

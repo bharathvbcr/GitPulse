@@ -113,4 +113,13 @@ describe("CoverageViewer source contracts", () => {
     // this hint needs `!contentError`, and a failed content read always sets it.
     expect(source).toContain("this file's absence may be incomplete rather than a real zero");
   });
+
+  it("renders AI coverage analysis prose through MarkdownBody while keeping the Copy action", () => {
+    expect(source).toContain('import MarkdownBody from "./MarkdownBody.svelte";');
+    expect(source).toContain(
+      '<MarkdownBody source={aiGeneration.text} class="leading-relaxed text-textSecondary select-text" />',
+    );
+    expect(source).not.toContain("{aiGeneration.text}</div>");
+    expect(source).toContain("onclick={copyGeneration}");
+  });
 });

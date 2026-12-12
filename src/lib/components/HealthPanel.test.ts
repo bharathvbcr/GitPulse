@@ -138,3 +138,13 @@ describe("HealthPanel missing-code-map notice", () => {
     expect(source).toContain("onBuilt={() => void scan()}");
   });
 });
+
+describe("HealthPanel AI remediation Markdown rendering", () => {
+  it("renders fallback AI remediation plan text through MarkdownBody", () => {
+    expect(source).toContain('import MarkdownBody from "./MarkdownBody.svelte";');
+    expect(source).toContain(
+      '<MarkdownBody source={plan.text} class="leading-relaxed text-textSecondary select-text" />',
+    );
+    expect(source).not.toContain("{plan.text}</div>");
+  });
+});
