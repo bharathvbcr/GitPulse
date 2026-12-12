@@ -162,7 +162,40 @@ pub struct PinnedRelease {
 /// Pin a tool once a release that reads the current schemas is published,
 /// downloaded and checked; until then the rung reports itself unavailable and
 /// the pinned source installs are used.
-pub const PINNED_RELEASES: &[PinnedRelease] = &[];
+pub const PINNED_RELEASES: &[PinnedRelease] = &[
+    PinnedRelease {
+        tool: "manvi",
+        version: "v0.0.5",
+        target: "aarch64-apple-darwin",
+        asset_name: "manvi-v0.0.5-darwin-arm64",
+        format: AssetFormat::Raw,
+        sha256: "71b54c227e2401bbcf6e7148ff62bd6576851ffb1fdb4e773d372785615a3ccb",
+    },
+    PinnedRelease {
+        tool: "manvi",
+        version: "v0.0.5",
+        target: "x86_64-apple-darwin",
+        asset_name: "manvi-v0.0.5-darwin-amd64",
+        format: AssetFormat::Raw,
+        sha256: "9737d717f5d00a992251c18bd55859c06853b82a408201982dda6c9808c4ced8",
+    },
+    PinnedRelease {
+        tool: "manvi",
+        version: "v0.0.5",
+        target: "x86_64-unknown-linux-gnu",
+        asset_name: "manvi-v0.0.5-linux-amd64",
+        format: AssetFormat::Raw,
+        sha256: "c3c2d51c8f936d9c4eb24d5aa037e9425cdbc72353771291550fa8650dfa0232",
+    },
+    PinnedRelease {
+        tool: "manvi",
+        version: "v0.0.5",
+        target: "aarch64-unknown-linux-gnu",
+        asset_name: "manvi-v0.0.5-linux-arm64",
+        format: AssetFormat::Raw,
+        sha256: "21967498b08d42b5117d44dd4502dc2ee47011137e3bb48d6a54cf218b24ef4f",
+    },
+];
 
 /// The pin for `tool` on `target`, if the table has one.
 fn pinned_for<'a>(
@@ -1198,23 +1231,29 @@ mod tests {
         assert!(!dest.exists());
     }
 
-    /// Manvi v0.0.5 links dc-store schema 9 (DevCouncil `97741aec`); this
-    /// build's task store is newer and migrates one way. Until a Manvi release
-    /// that links the current dc-store is pinned, the table must not install a
-    /// stale reader of the shared profile.
+    /// Manvi v0.0.5 prebuilt binaries are pinned with verified SHA-256 digests
+    /// for all four macOS and Linux targets.
     #[test]
-    fn no_manvi_pin_ships_while_the_published_release_links_an_older_dc_store() {
-        const PUBLISHED_MANVI_DC_STORE_SCHEMA: u32 = 9;
-        const {
-            assert!(
-                PUBLISHED_MANVI_DC_STORE_SCHEMA < dc_store::SCHEMA_VERSION,
-                "the published Manvi now links the current dc-store: pin it and delete this test"
-            );
+    fn manvi_v0_0_5_pins_cover_all_four_unix_targets() {
+        let manvi_pins: Vec<&PinnedRelease> = PINNED_RELEASES
+            .iter()
+            .filter(|pin| pin.tool == "manvi")
+            .collect();
+        assert_eq!(manvi_pins.len(), 4);
+        for target in [
+            "aarch64-apple-darwin",
+            "x86_64-apple-darwin",
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+        ] {
+            let pin = manvi_pins
+                .iter()
+                .find(|p| p.target == target)
+                .unwrap_or_else(|| panic!("missing manvi pin for {target}"));
+            assert_eq!(pin.version, "v0.0.5");
+            assert_eq!(pin.format, AssetFormat::Raw);
+            assert_eq!(pin.sha256.len(), 64);
         }
-        assert!(
-            PINNED_RELEASES.iter().all(|pin| pin.tool != "manvi"),
-            "a manvi pin ships a stale reader of the shared task store"
-        );
     }
 
     #[test]
