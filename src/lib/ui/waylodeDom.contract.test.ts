@@ -16,6 +16,7 @@ describe("Waylode DOM moddability and protected contracts", () => {
     const viewBar = read("src/lib/components/ViewBar.svelte");
     const sidebar = read("src/lib/components/Sidebar.svelte");
     const dock = read("src/lib/components/TerminalDock.svelte");
+    const popout = read("src/lib/components/PopoutShell.svelte");
 
     expect(app).toContain('data-waylode-moddable="true"');
     expect(app).toContain('data-waylode-region="titlebar"');
@@ -34,6 +35,10 @@ describe("Waylode DOM moddability and protected contracts", () => {
 
     expect(dock).toContain('data-waylode-moddable="true"');
     expect(dock).toContain('data-waylode-region="terminal-dock"');
+
+    expect(popout).toContain('data-waylode-moddable="true"');
+    expect(popout).toContain('data-waylode-region="popout-header"');
+    expect(popout).toContain('data-waylode-region="popout-main"');
   });
 
   it("places PromptModal inside a sibling [data-waylode-protected='true'] boundary, never inside a moddable ancestor", () => {
@@ -101,6 +106,7 @@ describe("recovery doors are outside what a mod can style", () => {
     // recovery doors checked above, in the same change.
     const allowed = new Set([
       "src/App.svelte",
+      "src/lib/components/PopoutShell.svelte",
       "src/lib/components/StatusBar.svelte",
       "src/lib/components/ViewBar.svelte",
       "src/lib/components/TerminalDock.svelte",

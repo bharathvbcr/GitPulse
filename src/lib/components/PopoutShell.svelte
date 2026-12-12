@@ -26,6 +26,8 @@
     class="h-9 shrink-0 px-3 flex items-center justify-between bg-surface select-none"
     data-tauri-drag-region
     data-testid="popout-header"
+    data-waylode-moddable="true"
+    data-waylode-region="popout-header"
   >
     <div class="flex items-center gap-2 min-w-0">
       <Logo size={16} variant="badge" />
@@ -39,7 +41,11 @@
       {/if}
     </div>
   </div>
-  <main class="flex-1 min-h-0 flex flex-col">
+  <main
+    class="flex-1 min-h-0 flex flex-col"
+    data-waylode-moddable="true"
+    data-waylode-region="popout-main"
+  >
     {#if target.kind === "diff"}
       <LazyView load={loadDiffViewer} name="Detached Diff" />
     {:else}

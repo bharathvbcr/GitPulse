@@ -379,8 +379,6 @@ export interface AppearanceContext {
   readonly nativeMaterial: boolean;
   /** The reader's own wallpaper; only read while `backdrop` is `custom`. */
   readonly customBackdrop?: CustomBackdrop;
-  /** Ordered theme layers from enabled Tier 1+ Mods (lowest to highest priority). */
-  readonly modThemes?: readonly GitPulseTheme[];
 }
 
 function ansiVarName(key: AnsiColorKey): string {
@@ -447,17 +445,15 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
   }
 
   // Palette and accent. Resolve per-appearance custom theme first, falling back to
-  // single-slot `customTheme` and then to the highest-priority enabled Mod theme
-  // for this appearance.
+  // single-slot `customTheme`.
   const pairSlot = prefs.customThemeByAppearance?.[theme] ?? null;
   const fallbackSingle = prefs.customTheme;
-  const modTheme = [...(context.modThemes ?? [])].reverse().find((t) => t.appearance === theme) ?? null;
   const customTheme =
     pairSlot && pairSlot.appearance === theme
       ? pairSlot
       : fallbackSingle !== null && fallbackSingle.appearance === theme
         ? fallbackSingle
-        : modTheme;
+        : null;
   const themeActive = customTheme !== null && customTheme.appearance === theme;
   if (customTheme === null && fallbackSingle !== null && fallbackSingle.appearance !== theme) {
     notes.push({
