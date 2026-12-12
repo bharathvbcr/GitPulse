@@ -533,6 +533,9 @@ pub(crate) enum BackendControl {
         decision: super::wire::Decision,
     },
     Interrupt,
+    Fingerprint {
+        reply: std::sync::mpsc::SyncSender<Result<Option<super::worktree::Fingerprint>, String>>,
+    },
     Stop,
 }
 
@@ -678,6 +681,11 @@ pub(crate) fn spawn_codex_driver(
                                 let _ = msg_tx.send(super::session::Msg::Stderr(err.to_string()));
                             }
                         }
+                    }
+                    BackendControl::Fingerprint { reply } => {
+                        let _ = reply.send(Err(
+                            "Fingerprint RPC is only supported on remote daemon sessions.".into(),
+                        ));
                     }
                     BackendControl::Stop => {
                         stopped = true;
@@ -857,6 +865,11 @@ pub(crate) fn spawn_acp_driver(
                     }
                     BackendControl::Interrupt => {
                         let _ = client.cancel(&session_id).await;
+                    }
+                    BackendControl::Fingerprint { reply } => {
+                        let _ = reply.send(Err(
+                            "Fingerprint RPC is only supported on remote daemon sessions.".into(),
+                        ));
                     }
                     BackendControl::Stop => {
                         stopped = true;

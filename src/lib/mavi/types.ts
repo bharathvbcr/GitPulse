@@ -76,6 +76,7 @@ export interface MaviProbe {
   readonly message: string;
   readonly root: string | null;
   readonly millis: number;
+  readonly manvi_available?: boolean;
 }
 
 /** `MaviTranscriptState` in src-tauri/src/mavi/history.rs. */
