@@ -31,6 +31,7 @@
   import MaviQuestion from "./MaviQuestion.svelte";
   import { ASK_TOOL, encodeAnswers, parseQuestions } from "../../mavi/questions";
   import { toRows } from "../../mavi/rows";
+  import { formatTurnTokens } from "../../mavi/telemetry";
   import { sharedContextLabel, splitSharedContext } from "../../mavi/sharedContext";
   import { allTurnTotals } from "../../mavi/changes";
   import {
@@ -50,7 +51,7 @@
     type ScrollMetrics,
   } from "../../mavi/scrollPin";
   import { LAYERS } from "../../ui/layers";
-  import type { ThreadState, ThreadWorkSummary, TurnEndItem } from "../../mavi/types";
+  import type { ThreadState, ThreadWorkSummary, ToolItem, TurnEndItem } from "../../mavi/types";
 
   let {
     thread,
@@ -69,6 +70,8 @@
     onShowTurn,
     onOpenFile,
     onOpenAttachment,
+    canInspectOutput = false,
+    onInspectOutput,
     onRegenerateSummary,
     onDismissSummary,
   }: {
@@ -88,6 +91,8 @@
     onShowTurn: (turn: number) => void;
     onOpenFile: (path: string) => void;
     onOpenAttachment?: (relPath: string) => void;
+    canInspectOutput?: boolean;
+    onInspectOutput?: (tool: ToolItem) => void;
     onRegenerateSummary?: () => void;
     onDismissSummary?: () => void;
   } = $props();
@@ -321,10 +326,13 @@
               failed={row.failed}
               running={row.running}
               editedFiles={row.editedFiles}
+              childTools={row.childTools}
               {root}
               activity={row.running ? thread.activity : null}
               defaultExpanded={expandTools}
+              {canInspectOutput}
               {onOpenFile}
+              {onInspectOutput}
             />
           </div>
         {:else if row.kind === "approval"}
@@ -439,6 +447,13 @@
             <span class="font-medium text-textPrimary">{endLabel(end)}</span>
             {#if showTurnMeta && end.durationMs !== null}<span>· {formatDuration(end.durationMs)}</span>{/if}
             {#if showTurnMeta && end.costUsd !== null && end.costUsd > 0}<span>· ${end.costUsd.toFixed(2)}</span>{/if}
+            {#if showTurnMeta && (end.inputTokens !== null || end.outputTokens !== null)}
+              {@const inTokens = (end.inputTokens ?? 0) + (end.cacheReadTokens ?? 0) + (end.cacheCreationTokens ?? 0)}
+              {@const outTokens = end.outputTokens ?? 0}
+              {#if inTokens > 0 || outTokens > 0}
+                <span class="font-mono" data-testid="mavi-turn-tokens">· {formatTurnTokens(inTokens)} in / {formatTurnTokens(outTokens)} out</span>
+              {/if}
+            {/if}
             {#if turnTotal && turnTotal.files > 0}
               <button class="gp-chip" data-tone="accent" onclick={() => onShowTurn(end.turn)} title="Review what this turn changed">
                 {turnTotal.files} {turnTotal.files === 1 ? "file" : "files"}

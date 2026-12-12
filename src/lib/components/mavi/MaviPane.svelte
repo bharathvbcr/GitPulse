@@ -52,8 +52,9 @@
     planPathAttachments,
     readBrowserFiles,
   } from "../../mavi/attachments";
-  import type { MaviAttachmentDraft } from "../../mavi/types";
+  import type { MaviAttachmentDraft, ToolItem } from "../../mavi/types";
   import { openApprovals } from "../../mavi/reduce";
+  import { buildContextMeter } from "../../mavi/telemetry";
   import { collectChanges, hasAnyChange } from "../../mavi/changes";
   import { STATUS_LABEL, statusTone, targetLabel } from "../../mavi/threads";
   import { maviPrefs } from "../../mavi/prefs.svelte";
@@ -66,6 +67,7 @@
   import MaviModePicker from "./MaviModePicker.svelte";
   import MaviShareContext from "./MaviShareContext.svelte";
   import MaviSharedContextBar from "./MaviSharedContextBar.svelte";
+  import MaviOutputDrawer from "./MaviOutputDrawer.svelte";
   import Checkbox from "../Checkbox.svelte";
 
   let {
@@ -117,6 +119,13 @@
   let resumeError = $state<string | null>(null);
   let resuming = $state(false);
   let pendingHandoff = $state<{ agent: "claude" | "agy"; model: string | null } | null>(null);
+  let inspectedTool = $state<ToolItem | null>(null);
+
+  $effect(() => {
+    const _key = threadKey;
+    void _key;
+    inspectedTool = null;
+  });
 
   let paneEl: HTMLElement | undefined = $state();
   let newThreadRef: ReturnType<typeof MaviNewThread> | undefined = $state();
@@ -604,6 +613,15 @@
         </button>
       {/if}
       {#if record && !showNew}
+        {@const contextMeter = buildContextMeter({
+          used: thread?.contextUsedTokens ?? summary?.context_used_tokens,
+          window: thread?.contextWindowTokens ?? summary?.context_window_tokens,
+          threshold: thread?.autocompactThresholdTokens ?? summary?.autocompact_threshold_tokens,
+          inputTokens: thread?.inputTokens ?? summary?.input_tokens,
+          cacheReadTokens: thread?.cacheReadTokens ?? summary?.cache_read_tokens,
+          cacheCreationTokens: thread?.cacheCreationTokens ?? summary?.cache_creation_tokens,
+          outputTokens: thread?.outputTokens ?? summary?.output_tokens,
+        })}
         <div class="min-w-0 flex-1">
           <div class="flex items-center gap-2 min-w-0">
             <span class="text-xs font-medium text-textPrimary truncate">{record.title}</span>
@@ -617,8 +635,29 @@
           <div class="mavi-meta flex items-center gap-1.5 text-micro text-textMuted min-w-0 whitespace-nowrap overflow-hidden">
             {#if record.target.kind === "ssh"}<Server size={10} aria-hidden="true" />{:else}<Laptop size={10} aria-hidden="true" />{/if}
             <span class="truncate font-mono min-w-0" title={record.target.kind === "ssh" ? `${record.target.host}:${record.target.dir}` : record.target.root}>{targetLabel(record.target)}</span>
-            {#if thread?.model}<span>· {thread.model}</span>{/if}
-            {#if summary && summary.cost_usd > 0}<span>· ${summary.cost_usd.toFixed(2)}</span>{/if}
+            {#if thread?.model}<span class="shrink-0">· {thread.model}</span>{/if}
+            {#if summary && summary.cost_usd > 0}<span class="shrink-0 font-mono">· ${summary.cost_usd.toFixed(2)}</span>{/if}
+            {#if contextMeter}
+              <span class="shrink-0">·</span>
+              <span
+                class="mavi-ctx-meter inline-flex items-center gap-1.5 shrink-0 font-mono"
+                class:text-warn={contextMeter.tone === "warn"}
+                class:text-danger={contextMeter.tone === "danger"}
+                title={contextMeter.tooltip}
+                data-testid="mavi-context-meter"
+                data-tone={contextMeter.tone}
+              >
+                <span class="mavi-ctx-track" aria-hidden="true">
+                  <span
+                    class="mavi-ctx-fill"
+                    class:mavi-ctx-fill-warn={contextMeter.tone === "warn"}
+                    class:mavi-ctx-fill-danger={contextMeter.tone === "danger"}
+                    style:transform={`scaleX(${Math.max(contextMeter.percent, 2) / 100})`}
+                  ></span>
+                </span>
+                <span>{contextMeter.label}</span>
+              </span>
+            {/if}
           </div>
         </div>
         <div class="flex items-center gap-1.5 shrink-0">
@@ -740,32 +779,44 @@
     {:else if record && !thread}
       <p class="flex-1 text-xs text-textMuted text-center py-8" role="status">Loading the conversation…</p>
     {:else if record && thread}
-      {#key record.key}
-        <MaviTimeline
-          {thread}
-          {root}
-          {working}
-          autoScroll={maviPrefs.autoScroll}
-          showThinking={maviPrefs.showThinking}
-          expandTools={maviPrefs.expandTools}
-          showTurnMeta={maviPrefs.showTurnMeta}
-          textSize={maviPrefs.textSize}
-          messageStyle={maviPrefs.messageStyle}
-          workSummary={record.workSummary ?? null}
-          summarizing={!!maviStore.summarizing[record.key]}
-          summaryError={maviStore.summaryErrors[record.key] ?? null}
-          onRegenerateSummary={() =>
-            void maviStore.summarize(record.key, {
-              engine: maviPrefs.summaryEngine,
-              model: maviPrefs.summaryModel,
-            })}
-          onDismissSummary={() => maviStore.clearSummary(record.key)}
-          onAnswer={(requestId, decision, message) => maviStore.answer(record.key, requestId, decision, message)}
-          onShowTurn={showTurn}
-          onOpenFile={showFile}
-          onOpenAttachment={openAttachmentFile}
-        />
-      {/key}
+      <div class="relative flex-1 flex flex-col min-h-0 min-w-0">
+        {#key record.key}
+          <MaviTimeline
+            {thread}
+            {root}
+            {working}
+            autoScroll={maviPrefs.autoScroll}
+            showThinking={maviPrefs.showThinking}
+            expandTools={maviPrefs.expandTools}
+            showTurnMeta={maviPrefs.showTurnMeta}
+            textSize={maviPrefs.textSize}
+            messageStyle={maviPrefs.messageStyle}
+            workSummary={record.workSummary ?? null}
+            summarizing={!!maviStore.summarizing[record.key]}
+            summaryError={maviStore.summaryErrors[record.key] ?? null}
+            onRegenerateSummary={() =>
+              void maviStore.summarize(record.key, {
+                engine: maviPrefs.summaryEngine,
+                model: maviPrefs.summaryModel,
+              })}
+            onDismissSummary={() => maviStore.clearSummary(record.key)}
+            onAnswer={(requestId, decision, message) => maviStore.answer(record.key, requestId, decision, message)}
+            onShowTurn={showTurn}
+            onOpenFile={showFile}
+            onOpenAttachment={openAttachmentFile}
+            canInspectOutput={!!record.sessionId}
+            onInspectOutput={(tool) => (inspectedTool = tool)}
+          />
+        {/key}
+        {#if inspectedTool && record.sessionId}
+          <MaviOutputDrawer
+            sessionId={record.sessionId}
+            tool={inspectedTool}
+            {root}
+            onClose={() => (inspectedTool = null)}
+          />
+        {/if}
+      </div>
       {#if maviStore.errors[record.key]}
         <p class="gp-notice gp-notice-error text-meta" role="alert">{maviStore.errors[record.key]}</p>
       {/if}
@@ -919,6 +970,34 @@
     height: 44px;
     min-height: 44px;
     border-bottom: 1px solid var(--gp-edge-soft);
+  }
+  .mavi-ctx-track {
+    display: inline-block;
+    width: 56px;
+    height: 5px;
+    border-radius: var(--gp-r-full);
+    background: rgb(var(--c-surface-hover));
+    overflow: hidden;
+  }
+  @container (max-width: 520px) {
+    .mavi-ctx-track {
+      width: 36px;
+    }
+  }
+  .mavi-ctx-fill {
+    display: block;
+    width: 100%;
+    height: 100%;
+    border-radius: var(--gp-r-full);
+    background: rgb(var(--c-accent));
+    transform-origin: left center;
+    transition: transform var(--gp-dur-fast) var(--gp-ease-effect);
+  }
+  .mavi-ctx-fill-warn {
+    background: rgb(var(--c-warn));
+  }
+  .mavi-ctx-fill-danger {
+    background: rgb(var(--c-danger));
   }
   .mavi-new-wrap {
     padding: 36px 28px 48px;

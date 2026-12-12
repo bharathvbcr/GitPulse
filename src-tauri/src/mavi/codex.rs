@@ -279,6 +279,38 @@ pub fn translate_codex_notification(notif: &CodexNotification) -> TranslatedCode
                 _ => {}
             }
         }
+        "item/commandExecution/outputDelta"
+        | "item/command_execution/outputDelta"
+        | "codex/event/exec_command_output_delta" => {
+            let delta = params
+                .get("delta")
+                .or_else(|| params.get("chunk"))
+                .or_else(|| params.get("text"))
+                .or_else(|| params.get("output"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if !delta.is_empty() {
+                let tool_use_id = params
+                    .get("itemId")
+                    .or_else(|| params.get("item_id"))
+                    .or_else(|| params.get("call_id"))
+                    .or_else(|| params.pointer("/item/id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("cmd");
+                let stream = params
+                    .get("stream")
+                    .and_then(Value::as_str)
+                    .unwrap_or("stdout");
+                out.lines.push(super::wire::synthetic(
+                    "mavi_tool_output_delta",
+                    json!({
+                        "tool_use_id": tool_use_id,
+                        "delta": delta,
+                        "stream": stream,
+                    }),
+                ));
+            }
+        }
         "turn/diff/updated" => {
             let paths = extract_file_change_paths(params);
             out.touched_paths.extend(paths.clone());
@@ -1100,5 +1132,39 @@ mod tests {
                 request_id: "tc-9".into()
             }
         );
+    }
+
+    #[test]
+    fn translates_codex_command_output_deltas() {
+        let notif = CodexNotification {
+            method: "item/commandExecution/outputDelta".into(),
+            params: json!({
+                "itemId": "cmd-42",
+                "delta": "running 14 tests\n",
+                "stream": "stdout"
+            }),
+        };
+        let out = translate_codex_notification(&notif);
+        assert_eq!(out.lines.len(), 1);
+        let v: Value = serde_json::from_str(&out.lines[0]).unwrap();
+        assert_eq!(v["type"], "mavi_tool_output_delta");
+        assert_eq!(v["tool_use_id"], "cmd-42");
+        assert_eq!(v["delta"], "running 14 tests\n");
+        assert_eq!(v["stream"], "stdout");
+
+        let legacy = CodexNotification {
+            method: "codex/event/exec_command_output_delta".into(),
+            params: json!({
+                "call_id": "cmd-99",
+                "chunk": "warning: unused\n",
+                "stream": "stderr"
+            }),
+        };
+        let out2 = translate_codex_notification(&legacy);
+        assert_eq!(out2.lines.len(), 1);
+        let v2: Value = serde_json::from_str(&out2.lines[0]).unwrap();
+        assert_eq!(v2["tool_use_id"], "cmd-99");
+        assert_eq!(v2["delta"], "warning: unused\n");
+        assert_eq!(v2["stream"], "stderr");
     }
 }

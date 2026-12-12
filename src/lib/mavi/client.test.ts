@@ -41,6 +41,7 @@ describe("maviClient", () => {
     await maviClient.stop("s");
     await maviClient.list();
     await maviClient.events("s", 4);
+    await maviClient.toolOutput("s", "toolu_1", 1024, 32768);
     await maviClient.fileDiff("s", "a.ts");
     await maviClient.sshHosts();
     await maviClient.sshProbe("gpu", "~/x");
@@ -61,6 +62,7 @@ describe("maviClient", () => {
       ["cmd_mavi_stop", { id: "s" }],
       ["cmd_mavi_list", undefined],
       ["cmd_mavi_events", { id: "s", after: 4 }],
+      ["cmd_mavi_tool_output", { id: "s", toolUseId: "toolu_1", offset: 1024, limit: 32768 }],
       ["cmd_mavi_file_diff", { id: "s", path: "a.ts" }],
       ["cmd_mavi_ssh_hosts", undefined],
       ["cmd_mavi_ssh_probe", { host: "gpu", dir: "~/x" }],

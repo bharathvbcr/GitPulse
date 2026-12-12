@@ -37,6 +37,12 @@ const MAX_BATCH: usize = 256;
 /// this holds hundreds of turns of finished blocks.
 const RING_MAX_BYTES: usize = 24 * 1024 * 1024;
 const RING_MAX_ENTRIES: usize = 20_000;
+/// Bounded memory-only spillover map for full redacted tool outputs trimmed by
+/// `wire::slim`. Never written to disk.
+const SPILLOVER_MAX_BYTES: usize = 8 * 1024 * 1024;
+const SPILLOVER_MAX_ENTRIES: usize = 64;
+const DEFAULT_OUTPUT_PAGE_BYTES: usize = 64 * 1024;
+const MAX_OUTPUT_PAGE_BYTES: usize = 256 * 1024;
 /// A line past this is discarded while it is read, never buffered whole.
 const MAX_READ_LINE: usize = 32 * 1024 * 1024;
 const MAX_STDERR_LINES: usize = 200;
@@ -109,6 +115,20 @@ pub struct MaviSummary {
     pub turns: u32,
     /// Cumulative, as the agent reports it in each `result`.
     pub cost_usd: f64,
+    /// Latest main-thread context fill in tokens (`input + cache_read + cache_creation`).
+    pub context_used_tokens: Option<u64>,
+    /// Effective context window size in tokens (from `autocompact_state`, `modelUsage`, or Codex).
+    pub context_window_tokens: Option<u64>,
+    /// Autocompact trigger threshold in tokens when reported by the agent.
+    pub autocompact_threshold_tokens: Option<u64>,
+    /// Cumulative uncached input tokens reported for the session.
+    pub input_tokens: u64,
+    /// Cumulative cache-read input tokens reported for the session.
+    pub cache_read_tokens: u64,
+    /// Cumulative cache-write input tokens reported for the session.
+    pub cache_creation_tokens: u64,
+    /// Cumulative output tokens reported for the session.
+    pub output_tokens: u64,
     /// Files the agent edited with its own tools, relative to the worktree
     /// root when local, in first-touched order.
     pub touched: Vec<String>,
@@ -151,16 +171,122 @@ struct LineOutcome {
     mode_reply: Option<(SummaryReply, Result<MaviSummary, String>)>,
 }
 
+/// One UTF-8-safe byte-offset page of redacted full tool output returned by
+/// `cmd_mavi_tool_output`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct MaviToolOutputPage {
+    pub tool_use_id: String,
+    pub chunk: String,
+    pub offset: usize,
+    pub next_offset: usize,
+    pub total_bytes: usize,
+    pub has_more: bool,
+}
+
+/// Bounded memory-only per-session LRU store for full redacted tool outputs
+/// trimmed at `wire::MAX_RESULT_TEXT` before entering the replay ring.
+#[derive(Default)]
+struct SpilloverStore {
+    entries: VecDeque<(String, String)>,
+    bytes: usize,
+}
+
+impl SpilloverStore {
+    fn insert(&mut self, tool_use_id: String, mut text: String) {
+        if text.len() > SPILLOVER_MAX_BYTES {
+            let mut end = SPILLOVER_MAX_BYTES;
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+        }
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &tool_use_id) {
+            if let Some((_, old)) = self.entries.remove(pos) {
+                self.bytes = self.bytes.saturating_sub(old.len());
+            }
+        }
+        while self.entries.len() >= SPILLOVER_MAX_ENTRIES
+            || (self.bytes + text.len() > SPILLOVER_MAX_BYTES && !self.entries.is_empty())
+        {
+            if let Some((_, evicted)) = self.entries.pop_front() {
+                self.bytes = self.bytes.saturating_sub(evicted.len());
+            }
+        }
+        self.bytes += text.len();
+        self.entries.push_back((tool_use_id, text));
+    }
+
+    fn get_slice(
+        &mut self,
+        tool_use_id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Option<MaviToolOutputPage> {
+        let pos = self.entries.iter().position(|(k, _)| k == tool_use_id)?;
+        let entry = self.entries.remove(pos)?;
+        self.entries.push_back(entry);
+        let (_, text) = self.entries.back()?;
+        let total_bytes = text.len();
+        let page_limit = if limit == 0 {
+            DEFAULT_OUTPUT_PAGE_BYTES
+        } else {
+            limit.min(MAX_OUTPUT_PAGE_BYTES)
+        };
+        if offset >= total_bytes {
+            return Some(MaviToolOutputPage {
+                tool_use_id: tool_use_id.to_owned(),
+                chunk: String::new(),
+                offset: total_bytes,
+                next_offset: total_bytes,
+                total_bytes,
+                has_more: false,
+            });
+        }
+        let mut start = offset;
+        while start > 0 && !text.is_char_boundary(start) {
+            start -= 1;
+        }
+        let mut end = start.saturating_add(page_limit).min(total_bytes);
+        while end > start && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == start && start < total_bytes {
+            // Advance by one UTF-8 scalar if limit was smaller than a multibyte char.
+            end = text[start..]
+                .char_indices()
+                .nth(1)
+                .map(|(idx, _)| start + idx)
+                .unwrap_or(total_bytes);
+        }
+        Some(MaviToolOutputPage {
+            tool_use_id: tool_use_id.to_owned(),
+            chunk: text[start..end].to_owned(),
+            offset: start,
+            next_offset: end,
+            total_bytes,
+            has_more: end < total_bytes,
+        })
+    }
+}
+
 struct Core {
     mode: String,
     ring: VecDeque<MaviEntry>,
     ring_bytes: usize,
+    spillover: SpilloverStore,
     next_seq: u64,
     pending: wire::Pending,
     phase: MaviPhase,
     conversation_id: Option<String>,
     turns: u32,
     cost_usd: f64,
+    context_used_tokens: Option<u64>,
+    context_window_tokens: Option<u64>,
+    autocompact_threshold_tokens: Option<u64>,
+    input_tokens: u64,
+    cache_read_tokens: u64,
+    cache_creation_tokens: u64,
+    output_tokens: u64,
     touched: Vec<String>,
     background: HashSet<String>,
     /// The worktree's fingerprint when the running turn was sent.
@@ -333,12 +459,20 @@ impl Session {
                 mode,
                 ring: VecDeque::new(),
                 ring_bytes: 0,
+                spillover: SpilloverStore::default(),
                 next_seq: 1,
                 pending: wire::Pending::default(),
                 phase: MaviPhase::Ready,
                 conversation_id: None,
                 turns: 0,
                 cost_usd: 0.0,
+                context_used_tokens: None,
+                context_window_tokens: None,
+                autocompact_threshold_tokens: None,
+                input_tokens: 0,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                output_tokens: 0,
                 touched: Vec::new(),
                 background: HashSet::new(),
                 baseline: None,
@@ -474,12 +608,20 @@ impl Session {
                 mode,
                 ring: VecDeque::new(),
                 ring_bytes: 0,
+                spillover: SpilloverStore::default(),
                 next_seq: 1,
                 pending: wire::Pending::default(),
                 phase: MaviPhase::Ready,
                 conversation_id: None,
                 turns: 0,
                 cost_usd: 0.0,
+                context_used_tokens: None,
+                context_window_tokens: None,
+                autocompact_threshold_tokens: None,
+                input_tokens: 0,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                output_tokens: 0,
                 touched: Vec::new(),
                 background: HashSet::new(),
                 baseline: None,
@@ -722,6 +864,13 @@ impl Session {
             pending: core.pending.len(),
             turns: core.turns,
             cost_usd: core.cost_usd,
+            context_used_tokens: core.context_used_tokens,
+            context_window_tokens: core.context_window_tokens,
+            autocompact_threshold_tokens: core.autocompact_threshold_tokens,
+            input_tokens: core.input_tokens,
+            cache_read_tokens: core.cache_read_tokens,
+            cache_creation_tokens: core.cache_creation_tokens,
+            output_tokens: core.output_tokens,
             touched: core.touched.clone(),
             background_tasks: core.background.len(),
             started_at_ms: self.started_at_ms,
@@ -746,6 +895,20 @@ impl Session {
             .cloned()
             .collect();
         (entries, core.next_seq)
+    }
+
+    /// Reads one UTF-8-safe page of redacted full tool output from this
+    /// session's bounded spillover store.
+    pub(crate) fn tool_output(
+        &self,
+        tool_use_id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<MaviToolOutputPage, String> {
+        let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+        core.spillover
+            .get_slice(tool_use_id, offset, limit)
+            .ok_or_else(|| "Full output is no longer in memory for this tool call.".to_owned())
     }
 
     fn push(core: &mut Core, line: String, keep: bool) -> MaviEntry {
@@ -1461,13 +1624,11 @@ impl Session {
                 let baseline = core.baseline.take();
                 core.finishing = baseline.is_some();
                 turn_ended = Some((baseline, core.turns));
-                if let Some(cost) = prepared
-                    .value
-                    .as_ref()
-                    .and_then(|v| v.get("total_cost_usd"))
-                    .and_then(Value::as_f64)
-                {
-                    core.cost_usd = cost;
+                if let Some(value) = prepared.value.as_ref() {
+                    if let Some(cost) = value.get("total_cost_usd").and_then(Value::as_f64) {
+                        core.cost_usd = cost;
+                    }
+                    extract_result_telemetry(&mut core, value);
                 }
                 dirty = true;
             }
@@ -1547,6 +1708,9 @@ impl Session {
             }
             Signal::None => {}
         }
+        for spilled in prepared.spilled {
+            core.spillover.insert(spilled.tool_use_id, spilled.text);
+        }
         if let Some(value) = &prepared.value {
             dirty |= self.track(&mut core, value);
         }
@@ -1574,7 +1738,38 @@ impl Session {
     fn track(&self, core: &mut Core, value: &Value) -> bool {
         let mut dirty = false;
         match value.get("type").and_then(Value::as_str) {
+            Some("autocompact_state") => {
+                if let Some(ac) = value.get("value").and_then(Value::as_object) {
+                    if let Some(win) = ac.get("effective_window").and_then(Value::as_u64) {
+                        if win > 0 && core.context_window_tokens != Some(win) {
+                            core.context_window_tokens = Some(win);
+                            dirty = true;
+                        }
+                    }
+                    if let Some(threshold) = ac.get("threshold").and_then(Value::as_u64) {
+                        if threshold > 0 && core.autocompact_threshold_tokens != Some(threshold) {
+                            core.autocompact_threshold_tokens = Some(threshold);
+                            dirty = true;
+                        }
+                    }
+                }
+            }
             Some("assistant") => {
+                // Only update main-thread context fill from main-thread assistant messages.
+                let is_subagent = value
+                    .get("parent_tool_use_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty());
+                if !is_subagent {
+                    if let Some(usage) = value.pointer("/message/usage") {
+                        if let Some(ctx) = claude_context_used(usage) {
+                            if core.context_used_tokens != Some(ctx) {
+                                core.context_used_tokens = Some(ctx);
+                                dirty = true;
+                            }
+                        }
+                    }
+                }
                 let blocks = value.pointer("/message/content").and_then(Value::as_array);
                 for block in blocks.into_iter().flatten() {
                     if block.get("type").and_then(Value::as_str) != Some("tool_use") {
@@ -1640,6 +1835,9 @@ impl Session {
                     core.cost_usd = cost;
                     dirty = true;
                 }
+                if let Some(tu) = value.get("token_usage") {
+                    dirty |= extract_codex_token_usage(core, tu);
+                }
             }
             _ => {}
         }
@@ -1689,6 +1887,189 @@ impl Session {
             me.core.lock().unwrap_or_else(|p| p.into_inner()).finishing = false;
         });
     }
+}
+
+fn u64_at(value: &Value, keys: &[&str]) -> Option<u64> {
+    keys.iter()
+        .find_map(|k| value.get(*k).and_then(Value::as_u64))
+}
+
+fn claude_context_used(usage: &Value) -> Option<u64> {
+    let input = u64_at(usage, &["input_tokens", "inputTokens"]).unwrap_or(0);
+    let cache_read =
+        u64_at(usage, &["cache_read_input_tokens", "cacheReadInputTokens"]).unwrap_or(0);
+    let cache_create = u64_at(
+        usage,
+        &["cache_creation_input_tokens", "cacheCreationInputTokens"],
+    )
+    .unwrap_or(0);
+    let total = input
+        .saturating_add(cache_read)
+        .saturating_add(cache_create);
+    (total > 0).then_some(total)
+}
+
+fn extract_result_telemetry(core: &mut Core, value: &Value) {
+    if let Some(model_usage) = value.get("modelUsage").and_then(Value::as_object) {
+        if !model_usage.is_empty() {
+            let mut input = 0u64;
+            let mut cache_read = 0u64;
+            let mut cache_create = 0u64;
+            let mut output = 0u64;
+            let mut max_window = 0u64;
+            for entry in model_usage.values() {
+                input = input
+                    .saturating_add(u64_at(entry, &["inputTokens", "input_tokens"]).unwrap_or(0));
+                cache_read = cache_read.saturating_add(
+                    u64_at(entry, &["cacheReadInputTokens", "cache_read_input_tokens"])
+                        .unwrap_or(0),
+                );
+                cache_create = cache_create.saturating_add(
+                    u64_at(
+                        entry,
+                        &["cacheCreationInputTokens", "cache_creation_input_tokens"],
+                    )
+                    .unwrap_or(0),
+                );
+                output = output
+                    .saturating_add(u64_at(entry, &["outputTokens", "output_tokens"]).unwrap_or(0));
+                if let Some(win) = u64_at(entry, &["contextWindow", "context_window"]) {
+                    max_window = max_window.max(win);
+                }
+            }
+            core.input_tokens = input;
+            core.cache_read_tokens = cache_read;
+            core.cache_creation_tokens = cache_create;
+            core.output_tokens = output;
+            if core.context_window_tokens.is_none() && max_window > 0 {
+                core.context_window_tokens = Some(max_window);
+            }
+        }
+    } else if let Some(usage) = value.get("usage") {
+        core.input_tokens = core
+            .input_tokens
+            .saturating_add(u64_at(usage, &["input_tokens", "inputTokens"]).unwrap_or(0));
+        core.cache_read_tokens = core.cache_read_tokens.saturating_add(
+            u64_at(usage, &["cache_read_input_tokens", "cacheReadInputTokens"]).unwrap_or(0),
+        );
+        core.cache_creation_tokens = core.cache_creation_tokens.saturating_add(
+            u64_at(
+                usage,
+                &["cache_creation_input_tokens", "cacheCreationInputTokens"],
+            )
+            .unwrap_or(0),
+        );
+        core.output_tokens = core
+            .output_tokens
+            .saturating_add(u64_at(usage, &["output_tokens", "outputTokens"]).unwrap_or(0));
+    }
+    if let Some(last_iter) = value
+        .pointer("/usage/iterations")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.last())
+    {
+        if let Some(ctx) = claude_context_used(last_iter) {
+            core.context_used_tokens = Some(ctx);
+        }
+    }
+}
+
+fn extract_codex_token_usage(core: &mut Core, tu: &Value) -> bool {
+    let Some(obj) = tu.as_object() else {
+        return false;
+    };
+    let mut dirty = false;
+    let total_block = obj
+        .get("total")
+        .or_else(|| obj.get("total_token_usage"))
+        .unwrap_or(tu);
+    let last_block = obj
+        .get("last")
+        .or_else(|| obj.get("last_token_usage"))
+        .unwrap_or(total_block);
+
+    if let Some(v) = u64_at(total_block, &["inputTokens", "input_tokens"]) {
+        if core.input_tokens != v {
+            core.input_tokens = v;
+            dirty = true;
+        }
+    }
+    if let Some(v) = u64_at(
+        total_block,
+        &[
+            "cachedInputTokens",
+            "cached_input_tokens",
+            "cacheReadInputTokens",
+            "cache_read_input_tokens",
+        ],
+    ) {
+        if core.cache_read_tokens != v {
+            core.cache_read_tokens = v;
+            dirty = true;
+        }
+    }
+    if let Some(v) = u64_at(
+        total_block,
+        &["cacheCreationInputTokens", "cache_creation_input_tokens"],
+    ) {
+        if core.cache_creation_tokens != v {
+            core.cache_creation_tokens = v;
+            dirty = true;
+        }
+    }
+    if let Some(v) = u64_at(total_block, &["outputTokens", "output_tokens"]) {
+        if core.output_tokens != v {
+            core.output_tokens = v;
+            dirty = true;
+        }
+    }
+
+    let ctx_used = u64_at(last_block, &["totalTokens", "total_tokens"]).or_else(|| {
+        let inp = u64_at(last_block, &["inputTokens", "input_tokens"]).unwrap_or(0);
+        let cached = u64_at(
+            last_block,
+            &[
+                "cachedInputTokens",
+                "cached_input_tokens",
+                "cacheReadInputTokens",
+                "cache_read_input_tokens",
+            ],
+        )
+        .unwrap_or(0);
+        let sum = inp.saturating_add(cached);
+        (sum > 0).then_some(sum)
+    });
+    if let Some(ctx) = ctx_used {
+        if ctx > 0 && core.context_used_tokens != Some(ctx) {
+            core.context_used_tokens = Some(ctx);
+            dirty = true;
+        }
+    }
+
+    if let Some(win) = u64_at(
+        tu,
+        &[
+            "modelContextWindow",
+            "model_context_window",
+            "contextWindow",
+            "context_window",
+        ],
+    ) {
+        if win > 0 && core.context_window_tokens != Some(win) {
+            core.context_window_tokens = Some(win);
+            dirty = true;
+        }
+    }
+    if let Some(thresh) = u64_at(
+        tu,
+        &["autocompactThreshold", "autocompact_threshold", "threshold"],
+    ) {
+        if thresh > 0 && core.autocompact_threshold_tokens != Some(thresh) {
+            core.autocompact_threshold_tokens = Some(thresh);
+            dirty = true;
+        }
+    }
+    dirty
 }
 
 /// What a turn starts from, given the fingerprint read before it: the
@@ -3326,5 +3707,145 @@ done
             Duration::from_secs(5),
             || { session.summary().phase == MaviPhase::Ended }
         ));
+    }
+
+    #[test]
+    fn spillover_store_evicts_lru_and_pages_utf8_safely() {
+        let mut store = SpilloverStore::default();
+        // Multibyte UTF-8 paging without splitting a scalar.
+        let utf8 = "αβγδεζηθικλμνξοπ".repeat(4);
+        store.insert("t-utf8".into(), utf8.clone());
+        let p1 = store.get_slice("t-utf8", 0, 5).unwrap();
+        assert!(p1.has_more);
+        assert_eq!(p1.offset, 0);
+        assert!(p1.chunk.len() <= 5);
+        let mut reconstructed = p1.chunk.clone();
+        let mut next = p1.next_offset;
+        while next < utf8.len() {
+            let p = store.get_slice("t-utf8", next, 5).unwrap();
+            reconstructed.push_str(&p.chunk);
+            assert!(p.next_offset > next);
+            next = p.next_offset;
+        }
+        assert_eq!(reconstructed, utf8);
+
+        // Count cap (SPILLOVER_MAX_ENTRIES = 64): inserting 65 evicts the oldest.
+        let mut capped = SpilloverStore::default();
+        for i in 0..=SPILLOVER_MAX_ENTRIES {
+            capped.insert(format!("id-{i}"), format!("payload-{i}"));
+        }
+        assert!(capped.get_slice("id-0", 0, 64).is_none());
+        assert!(capped.get_slice("id-1", 0, 64).is_some());
+        assert!(capped
+            .get_slice(&format!("id-{SPILLOVER_MAX_ENTRIES}"), 0, 64)
+            .is_some());
+
+        // Byte cap (SPILLOVER_MAX_BYTES = 8 MiB): inserting > 8 MiB evicts LRU.
+        let mut byte_capped = SpilloverStore::default();
+        let chunk_3m = "x".repeat(3 * 1024 * 1024);
+        byte_capped.insert("a".into(), chunk_3m.clone());
+        byte_capped.insert("b".into(), chunk_3m.clone());
+        // Touch "a" so "b" becomes LRU.
+        assert!(byte_capped.get_slice("a", 0, 16).is_some());
+        byte_capped.insert("c".into(), chunk_3m.clone());
+        assert!(byte_capped.bytes <= SPILLOVER_MAX_BYTES);
+        assert!(byte_capped.get_slice("b", 0, 16).is_none());
+        assert!(byte_capped.get_slice("a", 0, 16).is_some());
+        assert!(byte_capped.get_slice("c", 0, 16).is_some());
+    }
+
+    #[test]
+    fn extracts_claude_and_codex_token_telemetry_into_core() {
+        let mut core = Core {
+            mode: "ask".into(),
+            ring: VecDeque::new(),
+            ring_bytes: 0,
+            spillover: SpilloverStore::default(),
+            next_seq: 1,
+            pending: wire::Pending::default(),
+            phase: MaviPhase::Working,
+            conversation_id: None,
+            turns: 1,
+            cost_usd: 0.0,
+            context_used_tokens: None,
+            context_window_tokens: None,
+            autocompact_threshold_tokens: None,
+            input_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            output_tokens: 0,
+            touched: Vec::new(),
+            background: HashSet::new(),
+            baseline: None,
+            no_repo: false,
+            last_activity_ms: 0,
+            exit: None,
+            stderr_tail: VecDeque::new(),
+            interrupts: 0,
+            mode_requests: 0,
+            pending_mode_switch: None,
+            stopped: false,
+            exit_ok: false,
+            interrupting: false,
+            finishing: false,
+            reconnecting: false,
+            last_turn: None,
+            turn_ends: 0,
+        };
+
+        let claude_res = json!({
+            "type": "result",
+            "subtype": "success",
+            "usage": {
+                "input_tokens": 6,
+                "cache_creation_input_tokens": 24430,
+                "cache_read_input_tokens": 133980,
+                "output_tokens": 317,
+                "iterations": [{
+                    "input_tokens": 2,
+                    "cache_creation_input_tokens": 256,
+                    "cache_read_input_tokens": 53672,
+                    "output_tokens": 33
+                }]
+            },
+            "modelUsage": {
+                "claude-opus-5-5": {
+                    "inputTokens": 6,
+                    "outputTokens": 317,
+                    "cacheReadInputTokens": 133980,
+                    "cacheCreationInputTokens": 24430,
+                    "contextWindow": 1000000
+                }
+            }
+        });
+        extract_result_telemetry(&mut core, &claude_res);
+        assert_eq!(core.input_tokens, 6);
+        assert_eq!(core.cache_read_tokens, 133980);
+        assert_eq!(core.cache_creation_tokens, 24430);
+        assert_eq!(core.output_tokens, 317);
+        assert_eq!(core.context_window_tokens, Some(1_000_000));
+        assert_eq!(core.context_used_tokens, Some(53_930));
+
+        let codex_tu = json!({
+            "total": {
+                "inputTokens": 1200,
+                "cachedInputTokens": 40000,
+                "outputTokens": 550
+            },
+            "last": {
+                "inputTokens": 300,
+                "cachedInputTokens": 25000,
+                "totalTokens": 25300
+            },
+            "modelContextWindow": 258000,
+            "autocompactThreshold": 220000
+        });
+        assert!(extract_codex_token_usage(&mut core, &codex_tu));
+        assert_eq!(core.input_tokens, 1200);
+        assert_eq!(core.cache_read_tokens, 40000);
+        assert_eq!(core.output_tokens, 550);
+        assert_eq!(core.context_used_tokens, Some(25_300));
+        assert_eq!(core.context_window_tokens, Some(258_000));
+        assert_eq!(core.autocompact_threshold_tokens, Some(220_000));
     }
 }

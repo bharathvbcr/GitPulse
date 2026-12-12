@@ -463,3 +463,172 @@ describe("mavi_mode", () => {
     expect(state.items).toHaveLength(countBefore);
   });
 });
+
+describe("telemetry, live tool output, and truncation", () => {
+  it("extracts Claude autocompact_state, assistant usage, and result modelUsage into ThreadState and TurnEndItem", () => {
+    const state = emptyThread();
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "autocompact_state",
+        value: { enabled: true, effective_window: 980_000, threshold: 901_600 },
+      }),
+    );
+    expect(state.contextWindowTokens).toBe(980_000);
+    expect(state.autocompactThresholdTokens).toBe(901_600);
+
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "assistant",
+        parent_tool_use_id: null,
+        message: {
+          id: "msg_1",
+          role: "assistant",
+          content: [{ type: "text", text: "Done." }],
+          usage: {
+            input_tokens: 2,
+            cache_creation_input_tokens: 256,
+            cache_read_input_tokens: 53_672,
+            output_tokens: 33,
+          },
+        },
+      }),
+    );
+    expect(state.contextUsedTokens).toBe(53_930);
+
+    // Subagent assistant messages must not overwrite main-thread context usage.
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "assistant",
+        parent_tool_use_id: "task_1",
+        message: {
+          id: "msg_sub",
+          role: "assistant",
+          content: [],
+          usage: { input_tokens: 100, cache_read_input_tokens: 500 },
+        },
+      }),
+    );
+    expect(state.contextUsedTokens).toBe(53_930);
+
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        duration_ms: 5997,
+        total_cost_usd: 0.23,
+        usage: {
+          input_tokens: 6,
+          cache_creation_input_tokens: 24_430,
+          cache_read_input_tokens: 133_980,
+          output_tokens: 317,
+        },
+        modelUsage: {
+          "claude-opus-5-5": {
+            inputTokens: 6,
+            outputTokens: 317,
+            cacheReadInputTokens: 133_980,
+            cacheCreationInputTokens: 24_430,
+            contextWindow: 1_000_000,
+          },
+        },
+      }),
+    );
+    expect(state.inputTokens).toBe(6);
+    expect(state.cacheReadTokens).toBe(133_980);
+    expect(state.cacheCreationTokens).toBe(24_430);
+    expect(state.outputTokens).toBe(317);
+    const end = state.items.find((i) => i.kind === "turn_end");
+    expect(end).toMatchObject({
+      kind: "turn_end",
+      inputTokens: 6,
+      cacheReadTokens: 133_980,
+      cacheCreationTokens: 24_430,
+      outputTokens: 317,
+    });
+  });
+
+  it("extracts Codex token_usage from mavi_codex_usage and computes per-turn deltas on result", () => {
+    const state = emptyThread();
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "mavi_codex_usage",
+        cost_usd: 0.14,
+        token_usage: {
+          total: { inputTokens: 1200, cachedInputTokens: 40_000, outputTokens: 550 },
+          last: { inputTokens: 300, cachedInputTokens: 25_000, totalTokens: 25_300 },
+          modelContextWindow: 258_000,
+          autocompactThreshold: 220_000,
+        },
+      }),
+    );
+    expect(state.costUsd).toBe(0.14);
+    expect(state.contextUsedTokens).toBe(25_300);
+    expect(state.contextWindowTokens).toBe(258_000);
+    expect(state.autocompactThresholdTokens).toBe(220_000);
+
+    applyLine(state, JSON.stringify({ type: "result", subtype: "success", is_error: false }));
+    const end = state.items.find((i) => i.kind === "turn_end");
+    expect(end).toMatchObject({
+      inputTokens: 1200,
+      cacheReadTokens: 40_000,
+      outputTokens: 550,
+    });
+  });
+
+  it("appends mavi_tool_output_delta into a rolling 16,000-character tail and flags host-truncated results", () => {
+    const state = emptyThread();
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          id: "m1",
+          role: "assistant",
+          content: [{ type: "tool_use", id: "cmd-1", name: "Bash", input: { command: "cargo test" } }],
+        },
+      }),
+    );
+    const chunkA = "A".repeat(10_000);
+    const chunkB = "B".repeat(10_000);
+    applyLine(state, JSON.stringify({ type: "mavi_tool_output_delta", tool_use_id: "cmd-1", delta: chunkA, stream: "stdout" }));
+    applyLine(state, JSON.stringify({ type: "mavi_tool_output_delta", tool_use_id: "cmd-1", delta: chunkB, stream: "stdout" }));
+
+    const tool = state.items.find((i) => i.kind === "tool" && i.id === "cmd-1");
+    expect(tool?.kind).toBe("tool");
+    if (tool?.kind === "tool") {
+      expect(tool.liveOutputBytes).toBe(20_000);
+      expect(tool.liveOutput?.length).toBe(16_000);
+      expect(tool.liveOutput?.startsWith("A".repeat(6_000))).toBe(true);
+      expect(tool.liveOutput?.endsWith("B".repeat(10_000))).toBe(true);
+    }
+
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "user",
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "cmd-1",
+              content: "preview\n… [50000 more bytes not shown]",
+              mavi_output_bytes: 82_768,
+            },
+          ],
+        },
+      }),
+    );
+    if (tool?.kind === "tool") {
+      expect(tool.status).toBe("ok");
+      expect(tool.outputTruncated).toBe(true);
+      expect(tool.outputTotalBytes).toBe(82_768);
+    }
+  });
+});

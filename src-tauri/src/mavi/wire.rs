@@ -1287,6 +1287,93 @@ pub(crate) fn slim(value: &mut Value) {
     }
 }
 
+/// One tool result whose full redacted output exceeded [`MAX_RESULT_TEXT`] and
+/// was trimmed before entering the replay ring.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SpilledToolOutput {
+    pub tool_use_id: String,
+    pub text: String,
+}
+
+fn tool_result_full_text(
+    block: &Value,
+    tool_use_result: Option<&Value>,
+    single_block: bool,
+) -> String {
+    let block_text = match block.get("content") {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|part| {
+                part.get("text").and_then(Value::as_str).or_else(|| {
+                    (part.get("type").and_then(Value::as_str) == Some("image"))
+                        .then_some("[image not shown]")
+                })
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    };
+    if !block_text.is_empty() || !single_block {
+        return block_text;
+    }
+    if let Some(meta) = tool_use_result.and_then(Value::as_object) {
+        for key in ["stdout", "stderr", "content"] {
+            if let Some(text) = meta.get(key).and_then(Value::as_str) {
+                if !text.is_empty() {
+                    return text.to_owned();
+                }
+            }
+        }
+    }
+    block_text
+}
+
+/// Extracts full redacted tool outputs that exceed [`MAX_RESULT_TEXT`] before
+/// [`slim`] trims them for the replay ring, and tags each truncated `tool_result`
+/// block with `mavi_output_bytes` so the page knows paging is available.
+fn extract_spilled_tool_outputs(value: &mut Value) -> Vec<SpilledToolOutput> {
+    if value.get("type").and_then(Value::as_str) != Some("user") {
+        return Vec::new();
+    }
+    let tool_use_result = value.get("tool_use_result").cloned();
+    let Some(Value::Array(blocks)) = value.pointer_mut("/message/content") else {
+        return Vec::new();
+    };
+    let tool_result_count = blocks
+        .iter()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+        .count();
+    let single_block = tool_result_count == 1;
+    let mut spilled = Vec::new();
+    for block in blocks {
+        if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+            continue;
+        }
+        let Some(tool_use_id) = block
+            .get("tool_use_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let full = tool_result_full_text(block, tool_use_result.as_ref(), single_block);
+        if full.len() > MAX_RESULT_TEXT {
+            let redacted = dc_redact::redact_secrets(&full);
+            let total_bytes = redacted.len();
+            if let Some(obj) = block.as_object_mut() {
+                obj.insert("mavi_output_bytes".into(), json!(total_bytes));
+            }
+            spilled.push(SpilledToolOutput {
+                tool_use_id,
+                text: redacted,
+            });
+        }
+    }
+    spilled
+}
+
 /// One line from the agent, made ready for the page.
 pub(crate) struct Prepared {
     pub signal: Signal,
@@ -1302,6 +1389,8 @@ pub(crate) struct Prepared {
     /// tool runs exactly what the agent asked for, never a page copy with a
     /// `[REDACTED]` marker or a trimmed body in it.
     pub raw: Option<Value>,
+    /// Full redacted tool outputs trimmed by [`slim`] for on-demand paging.
+    pub spilled: Vec<SpilledToolOutput>,
 }
 
 /// The page copy of a permission request whose input is too large or could
@@ -1333,18 +1422,36 @@ pub(crate) fn prepare(line: String) -> Prepared {
             keep: true,
             value: None,
             raw: None,
+            spilled: Vec::new(),
         };
     };
-    if value.get("type").and_then(Value::as_str) == Some("stream_event") {
+    let line_type = value.get("type").and_then(Value::as_str);
+    if line_type == Some("stream_event") {
         return Prepared {
             signal,
             text: capped(line),
             keep: false,
             value: Some(value),
             raw: None,
+            spilled: Vec::new(),
+        };
+    }
+    if line_type == Some("mavi_tool_output_delta") {
+        if let Some(Value::String(delta)) = value.get_mut("delta") {
+            *delta = dc_redact::redact_secrets(delta);
+        }
+        let text = value.to_string();
+        return Prepared {
+            signal,
+            text: capped(text),
+            keep: false,
+            value: Some(value),
+            raw: None,
+            spilled: Vec::new(),
         };
     }
     let raw = matches!(signal, Signal::PermissionRequest { .. }).then(|| value.clone());
+    let spilled = extract_spilled_tool_outputs(&mut value);
     slim(&mut value);
     let text = value.to_string();
     if raw.is_some() && text.len() > MAX_LINE_BYTES {
@@ -1356,6 +1463,7 @@ pub(crate) fn prepare(line: String) -> Prepared {
             keep: true,
             value,
             raw,
+            spilled,
         };
     }
     let redacted = dc_redact::redact_secrets(&text);
@@ -1375,6 +1483,7 @@ pub(crate) fn prepare(line: String) -> Prepared {
                     keep: true,
                     value,
                     raw,
+                    spilled,
                 };
             }
             Err(_) => {
@@ -1387,6 +1496,7 @@ pub(crate) fn prepare(line: String) -> Prepared {
                     keep: true,
                     value: parsed,
                     raw: None,
+                    spilled,
                 };
             }
         }
@@ -1397,6 +1507,7 @@ pub(crate) fn prepare(line: String) -> Prepared {
         keep: true,
         value: Some(value),
         raw,
+        spilled,
     }
 }
 
@@ -1996,5 +2107,65 @@ mod tests {
             classify(r#"{"type":"control_response","response":{"subtype":"success"}}"#).0,
             Signal::None
         );
+    }
+
+    #[test]
+    fn redacts_live_tool_output_delta_and_marks_keep_false() {
+        let token = format!("ghp_{}", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
+        let line = synthetic(
+            "mavi_tool_output_delta",
+            json!({
+                "tool_use_id": "cmd-1",
+                "delta": format!("token={token}\n"),
+                "stream": "stdout"
+            }),
+        );
+        let prep = prepare(line);
+        assert!(
+            !prep.keep,
+            "live tool output deltas must not enter replay ring"
+        );
+        assert!(
+            !prep.text.contains(&token),
+            "secret leaked in delta: {}",
+            prep.text
+        );
+        let parsed: Value = serde_json::from_str(&prep.text).unwrap();
+        assert_eq!(parsed["type"], "mavi_tool_output_delta");
+        assert_eq!(parsed["tool_use_id"], "cmd-1");
+    }
+
+    #[test]
+    fn spills_and_redacts_oversized_tool_result_while_slimming_ring_copy() {
+        let token = format!("ghp_{}", "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2");
+        let body = format!("{}secret={token}\n", "a".repeat(MAX_RESULT_TEXT + 512));
+        let line = json!({
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_big",
+                    "content": body
+                }]
+            }
+        })
+        .to_string();
+        let prep = prepare(line);
+        assert!(prep.keep);
+        assert_eq!(prep.spilled.len(), 1);
+        assert_eq!(prep.spilled[0].tool_use_id, "toolu_big");
+        assert!(prep.spilled[0].text.len() > MAX_RESULT_TEXT);
+        assert!(!prep.spilled[0].text.contains(&token));
+        let parsed: Value = serde_json::from_str(&prep.text).unwrap();
+        let block = &parsed["message"]["content"][0];
+        assert_eq!(
+            block["mavi_output_bytes"].as_u64(),
+            Some(prep.spilled[0].text.len() as u64)
+        );
+        assert!(block["content"]
+            .as_str()
+            .unwrap()
+            .contains("more bytes not shown"));
     }
 }

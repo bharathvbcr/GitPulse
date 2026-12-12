@@ -840,6 +840,24 @@ pub struct MaviFileDiff {
     truncated: bool,
 }
 
+/// One UTF-8-safe byte-offset page of redacted full tool output from the
+/// session's bounded memory-only spillover store.
+#[tauri::command(async)]
+pub async fn cmd_mavi_tool_output(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+    tool_use_id: String,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> Result<session::MaviToolOutputPage, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || {
+        let session = state.get(&id)?;
+        Ok(session.tool_output(&tool_use_id, offset.unwrap_or(0), limit.unwrap_or(0))?)
+    })
+    .await
+}
+
 /// One file's patch against `HEAD` in a thread's worktree, local or remote.
 #[tauri::command(async)]
 pub async fn cmd_mavi_file_diff(

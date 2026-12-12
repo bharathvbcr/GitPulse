@@ -26,6 +26,13 @@ export interface MaviSummary {
   readonly pending: number;
   readonly turns: number;
   readonly cost_usd: number;
+  readonly context_used_tokens?: number | null;
+  readonly context_window_tokens?: number | null;
+  readonly autocompact_threshold_tokens?: number | null;
+  readonly input_tokens?: number;
+  readonly cache_read_tokens?: number;
+  readonly cache_creation_tokens?: number;
+  readonly output_tokens?: number;
   readonly touched: string[];
   readonly background_tasks: number;
   readonly started_at_ms: number;
@@ -55,6 +62,16 @@ export interface MaviReplay {
 export interface MaviFileDiff {
   readonly patch: string;
   readonly truncated: boolean;
+}
+
+/** `MaviToolOutputPage` in session.rs (`cmd_mavi_tool_output`). */
+export interface MaviToolOutputPage {
+  readonly tool_use_id: string;
+  readonly chunk: string;
+  readonly offset: number;
+  readonly next_offset: number;
+  readonly total_bytes: number;
+  readonly has_more: boolean;
 }
 
 /** `MaviProbeKind` in src-tauri/src/mavi/ssh.rs. */
@@ -186,6 +203,14 @@ export interface ToolItem {
   partialInput: string;
   status: ToolStatus;
   result: string;
+  /** Rolling tail of live stdout/stderr deltas while a tool runs. */
+  liveOutput?: string;
+  /** Total bytes received via live output deltas. */
+  liveOutputBytes?: number;
+  /** True when the host or reducer trimmed the inline result preview. */
+  outputTruncated?: boolean;
+  /** Total redacted byte length when known from the host. */
+  outputTotalBytes?: number | null;
   /** Exact hunks for an edit, from `tool_use_result.structuredPatch`. */
   patch: MaviHunk[] | null;
   /** Subagent tool calls name the tool call they belong to. */
@@ -239,6 +264,14 @@ export interface TurnEndItem {
   readonly durationMs: number | null;
   /** This turn's cost: the cumulative total minus the previous total. */
   readonly costUsd: number | null;
+  /** Per-turn uncached input tokens when reported. */
+  readonly inputTokens?: number | null;
+  /** Per-turn cache-read input tokens when reported. */
+  readonly cacheReadTokens?: number | null;
+  /** Per-turn cache-creation input tokens when reported. */
+  readonly cacheCreationTokens?: number | null;
+  /** Per-turn output tokens when reported. */
+  readonly outputTokens?: number | null;
   summary: TurnSummary | null;
   /** An earlier turn read from the transcript: no duration or cost is known. */
   readonly history: boolean;
@@ -272,6 +305,20 @@ export interface ThreadState {
   activity: string | null;
   /** Cumulative cost the agent last reported. */
   costUsd: number;
+  /** Latest main-thread context fill in tokens (`input + cache_read + cache_creation`). */
+  contextUsedTokens?: number | null;
+  /** Effective context window size in tokens. */
+  contextWindowTokens?: number | null;
+  /** Autocompact trigger threshold in tokens when reported. */
+  autocompactThresholdTokens?: number | null;
+  /** Cumulative uncached input tokens. */
+  inputTokens?: number;
+  /** Cumulative cache-read input tokens. */
+  cacheReadTokens?: number;
+  /** Cumulative cache-creation input tokens. */
+  cacheCreationTokens?: number;
+  /** Cumulative output tokens. */
+  outputTokens?: number;
   /** What Claude Code last listed as running in the background (`background_tasks_changed`). */
   backgroundTasks: BackgroundTask[];
   /** The host's receive time of the line being applied; null when unknown. Read while applying only. */
