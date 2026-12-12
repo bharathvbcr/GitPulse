@@ -14,12 +14,13 @@
   import { ShieldQuestion, Check, X, Copy, LoaderCircle } from "@lucide/svelte";
   import type { ToolItem } from "../../mavi/types";
   import { hunksFromInput } from "../../mavi/changes";
-  import { describeTool, isEditTool } from "../../mavi/rows";
+  import { adaptMaviHunks } from "../../mavi/diffAdapter";
+  import { describeTool, isEditTool, toolPath } from "../../mavi/rows";
   import { createCopyFlash } from "../../desktop/clipboard";
   import { hostPlatform } from "../../stores/platformStore";
   import { KEYMAP_ACTION_EVENT } from "../../stores/keymapStore";
   import { shortcutTextLabel } from "../../ui/platformCopy";
-  import MaviHunks from "./MaviHunks.svelte";
+  import CoreDiffView from "../CoreDiffView.svelte";
 
   let {
     tool,
@@ -48,6 +49,9 @@
   onDestroy(commandCopy.dispose);
 
   let hunks = $derived(isEditTool(tool.name) ? hunksFromInput(tool) : []);
+  let proposedDiff = $derived(
+    hunks.length > 0 ? adaptMaviHunks(toolPath(tool) ?? subject, hunks, { numbered: false, readOnly: true }) : null,
+  );
   let subject = $derived(describeTool(tool, root));
   let command = $derived(tool.name === "Bash" && typeof tool.input.command === "string" ? tool.input.command : null);
   let why = $derived(
@@ -184,9 +188,19 @@
           </button>
         </span>
       </div>
-    {:else if hunks.length}
-      <div class="mavi-proposed" class:mavi-proposed-compact={compact}>
-        <MaviHunks {hunks} numbered={false} maxLines={compact ? 40 : 200} />
+    {:else if proposedDiff}
+      <div class="mavi-proposed flex flex-col min-h-0" class:mavi-proposed-compact={compact}>
+        <CoreDiffView
+          diff={proposedDiff.diff}
+          filePath={proposedDiff.filePath}
+          numbered={false}
+          compact={true}
+          readOnly={true}
+          showToolbar={false}
+          showMinimap={false}
+          showNotices={false}
+          commentsEnabled={false}
+        />
       </div>
     {:else if !isEditTool(tool.name)}
       <pre class="mavi-command font-mono text-meta select-text">{JSON.stringify(tool.input, null, 2).slice(0, 2000)}</pre>
@@ -271,10 +285,14 @@
     right: 4px;
   }
   .mavi-proposed {
+    height: 18rem;
     max-height: 22rem;
-    overflow: auto;
+    border: 1px solid var(--gp-edge);
+    border-radius: var(--gp-r-sm);
+    overflow: hidden;
   }
   .mavi-proposed-compact {
+    height: 9rem;
     max-height: 9rem;
   }
 </style>

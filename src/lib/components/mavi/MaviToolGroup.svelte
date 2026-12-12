@@ -9,8 +9,9 @@
   import { ChevronRight, LoaderCircle, TriangleAlert, FileCode2, Ban, Copy, Check } from "@lucide/svelte";
   import type { ToolItem } from "../../mavi/types";
   import { describeTool, isEditTool, toolPath, shortPath } from "../../mavi/rows";
+  import { adaptMaviHunks } from "../../mavi/diffAdapter";
   import { copyText } from "../../desktop/clipboard";
-  import MaviHunks from "./MaviHunks.svelte";
+  import CoreDiffView from "../CoreDiffView.svelte";
 
   let {
     tools,
@@ -142,7 +143,20 @@
           {#if openCall === tool.id}
             <div class="mavi-call-body">
               {#if isEditTool(tool.name) && tool.patch}
-                <MaviHunks hunks={tool.patch} maxLines={200} />
+                {@const adapted = adaptMaviHunks(path ? shortPath(path, root) : tool.name, tool.patch, { numbered: true, readOnly: true })}
+                <div class="mavi-tool-diff flex flex-col min-h-0">
+                  <CoreDiffView
+                    diff={adapted.diff}
+                    filePath={adapted.filePath}
+                    numbered={adapted.numbered}
+                    compact={true}
+                    readOnly={true}
+                    showToolbar={false}
+                    showMinimap={false}
+                    showNotices={false}
+                    commentsEnabled={false}
+                  />
+                </div>
                 {#if path}
                   <button class="gp-btn mt-1.5" data-variant="ghost" onclick={() => onOpenFile(shortPath(path, root))}>Show in changes</button>
                 {/if}
@@ -215,6 +229,13 @@
   }
   .mavi-call-body {
     margin: 4px 0 8px 18px;
+  }
+  .mavi-tool-diff {
+    height: 14rem;
+    max-height: 16rem;
+    border: 1px solid var(--gp-edge);
+    border-radius: var(--gp-r-sm);
+    overflow: hidden;
   }
   .mavi-output {
     max-height: 16rem;

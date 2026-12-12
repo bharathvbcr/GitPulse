@@ -7,10 +7,9 @@ import { parseUnifiedDiff } from "../diff/wordDiff";
 import { buildFilePatchForHunk } from "../diff/patchBuilder";
 import { expandDiffLinesWithContext } from "./DiffViewer.svelte";
 
-const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "DiffViewer.svelte"),
-  "utf8"
-);
+const here = dirname(fileURLToPath(import.meta.url));
+const source = readFileSync(join(here, "DiffViewer.svelte"), "utf8");
+const coreSource = readFileSync(join(here, "CoreDiffView.svelte"), "utf8");
 
 /**
  * What the diff pane does is checked by rendering it: `harness/diff.html`
@@ -72,13 +71,13 @@ describe("DiffViewer source contracts", () => {
   });
 
   it("turns hunk and line staging off in whitespace mode, from one derived flag", () => {
-    expect(source).toContain("let stagingBlocked = $derived(truncatedSource || whitespaceView);");
+    expect(coreSource).toContain("let stagingBlocked = $derived(truncatedSource || whitespaceView || readOnly);");
     // Every staging control reads the one flag; none re-derives it from truncation alone.
-    expect(source).not.toContain("disabled={truncatedSource}");
-    expect(source.split("disabled={stagingBlocked}").length - 1).toBe(4); // two hunk buttons, two selection buttons
+    expect(coreSource).not.toContain("disabled={truncatedSource}");
+    expect(coreSource.split("disabled={stagingBlocked}").length - 1).toBe(4); // two hunk buttons, two selection buttons
     // The functions refuse too, so no path but the buttons can send a -w patch.
-    expect(source).toContain("if (stagingBlocked || !$repoStore.selectedFilePath) return;");
-    expect(source).toContain("if (whitespaceView || !lineSelectable(index)) return;");
+    expect(coreSource).toContain("if (stagingBlocked || !targetPath || !onStageHunk) return;");
+    expect(coreSource).toContain("if (whitespaceView || !lineSelectable(index)) return;");
   });
 
   it("words a failed read through describeFailure and offers Try again, not a spinner or a raw message", () => {
@@ -103,8 +102,9 @@ describe("DiffViewer source contracts", () => {
     // A scroll frame must not re-parse the diff or re-tokenize a visible line;
     // a render check sees the same rows either way and cannot tell.
     expect(source).toContain("const parseCache = createParseCache();");
+    expect(coreSource).toContain("const parseCache = createParseCache();");
     expect(source).not.toContain("parseUnifiedDiff($repoStore.selectedDiff || \"\")");
-    expect(source).toContain("const spanCache = new WeakMap<");
+    expect(coreSource).toContain("const spanCache = new WeakMap<");
   });
 
   it("keeps the codeintel query effects off the whole repo store", () => {
@@ -127,9 +127,9 @@ describe("DiffViewer source contracts", () => {
 
   it("supports Viewed file toggle checkboxes and non-overlapping hunk context expansion", () => {
     expect(source).toContain('data-testid="diff-viewed-toggle"');
-    expect(source).toContain('data-testid="diff-file-viewed-toggle"');
-    expect(source).toContain('data-testid="diff-expand-above"');
-    expect(source).toContain('data-testid="diff-expand-below"');
+    expect(coreSource).toContain('data-testid="diff-file-viewed-toggle"');
+    expect(coreSource).toContain('data-testid="diff-expand-above"');
+    expect(coreSource).toContain('data-testid="diff-expand-below"');
 
     const raw = [
       "diff --git a/a.ts b/a.ts",

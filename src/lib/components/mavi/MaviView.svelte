@@ -37,6 +37,7 @@
 
   const RAIL_KEY = "gitpulse.mavi.rail";
   const CHANGES_KEY = "gitpulse.mavi.changes";
+  const CHANGES_WIDE_KEY = "gitpulse.mavi.changesWide";
 
   function readFlag(key: string, fallback: boolean): boolean {
     try {
@@ -56,6 +57,7 @@
 
   let railOpen = $state(readFlag(RAIL_KEY, true));
   let changesOpen = $state(readFlag(CHANGES_KEY, true));
+  let changesWide = $state(readFlag(CHANGES_WIDE_KEY, false));
   let customizeOpen = $state(false);
   let focusPath = $state<string | null>(null);
   let focusTurn = $state<number | null>(null);
@@ -271,6 +273,7 @@
 
   $effect(() => writeFlag(RAIL_KEY, railOpen));
   $effect(() => writeFlag(CHANGES_KEY, changesOpen));
+  $effect(() => writeFlag(CHANGES_WIDE_KEY, changesWide));
 
   function showFile(path: string) {
     focusPath = path;
@@ -384,7 +387,11 @@
   {/snippet}
 
   {#if changesOpen && record && thread && !focusedComposing}
-    <div class="mavi-changes-col relative shrink-0" style:width="{maviPrefs.changesWidth}px">
+    <div
+      class="mavi-changes-col relative shrink-0"
+      class:mavi-changes-col-wide={changesWide}
+      style:width={changesWide ? undefined : `${maviPrefs.changesWidth}px`}
+    >
       <!-- Justified: WAI-ARIA window-splitter pattern — a focusable `separator` with aria-valuenow/min/max is interactive by spec, though the linter treats every `separator` as non-interactive. -->
       <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
       <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
@@ -413,8 +420,11 @@
           {thread}
           {root}
           sessionId={record.sessionId}
+          threadKey={record.key}
           bind:focus={focusPath}
           bind:turn={focusTurn}
+          wide={changesWide}
+          onToggleWide={() => (changesWide = !changesWide)}
           onHide={hideChanges}
         />
       {/key}
@@ -450,5 +460,10 @@
     max-width: 52cqi;
     min-height: 0;
     border-left: 1px solid var(--gp-edge-soft);
+  }
+  .mavi-changes-col-wide {
+    width: min(760px, 68cqi);
+    min-width: 480px;
+    max-width: 72cqi;
   }
 </style>
