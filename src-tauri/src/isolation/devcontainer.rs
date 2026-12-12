@@ -261,6 +261,21 @@ fn has_git_admin_segment(source: &str) -> bool {
         .any(|segment| segment.trim() == ".git")
 }
 
+fn normalize_absolute_posix_path(path: &str) -> Option<String> {
+    if !path.starts_with('/') {
+        return None;
+    }
+    let segments: Vec<&str> = path
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect();
+    if segments.is_empty() {
+        Some("/".to_owned())
+    } else {
+        Some(format!("/{}", segments.join("/")))
+    }
+}
+
 fn extract_mount_source(mount: &MountSpec) -> Option<(String, Option<String>)> {
     match mount {
         MountSpec::Str(s) => {
@@ -343,28 +358,30 @@ fn classify_mount_source(
             ));
         }
     }
-    if lower == "/"
-        || lower == "/etc"
-        || lower.starts_with("/etc/")
-        || lower == "/private/etc"
-        || lower.starts_with("/private/etc/")
-        || lower == "/var/run"
-        || lower.starts_with("/var/run/")
-        || lower == "/private/var/run"
-        || lower.starts_with("/private/var/run/")
-        || lower == "/run"
-        || lower.starts_with("/run/")
-        || lower == "/proc"
-        || lower.starts_with("/proc/")
-        || lower == "/sys"
-        || lower.starts_with("/sys/")
-        || lower == "/dev"
-        || lower.starts_with("/dev/")
-    {
-        return Some((
-            FindingSeverity::Block,
-            "mount exposes sensitive host root or runtime directory",
-        ));
+    if let Some(norm) = normalize_absolute_posix_path(&lower) {
+        if norm == "/"
+            || norm == "/etc"
+            || norm.starts_with("/etc/")
+            || norm == "/private/etc"
+            || norm.starts_with("/private/etc/")
+            || norm == "/var/run"
+            || norm.starts_with("/var/run/")
+            || norm == "/private/var/run"
+            || norm.starts_with("/private/var/run/")
+            || norm == "/run"
+            || norm.starts_with("/run/")
+            || norm == "/proc"
+            || norm.starts_with("/proc/")
+            || norm == "/sys"
+            || norm.starts_with("/sys/")
+            || norm == "/dev"
+            || norm.starts_with("/dev/")
+        {
+            return Some((
+                FindingSeverity::Block,
+                "mount exposes sensitive host root or runtime directory",
+            ));
+        }
     }
     if mount_type == Some("volume") {
         return None;
@@ -533,9 +550,13 @@ fn audit_container_flags(
                         reason: reason.into(),
                     });
                 }
-            } else if strict {
+            } else {
                 findings.push(DevcontainerFinding {
-                    severity: FindingSeverity::Block,
+                    severity: if strict {
+                        FindingSeverity::Block
+                    } else {
+                        FindingSeverity::Warn
+                    },
                     field: field.into(),
                     value: vol_val,
                     reason: "unparseable container mount flag blocked in strict mode".into(),
@@ -922,6 +943,10 @@ mod tests {
             r#"{"image":"ubuntu:24.04","mounts":["source=/private/etc/passwd,target=/tmp/passwd,type=bind"]}"#,
             r#"{"image":"ubuntu:24.04","mounts":["source=/private/var/run,target=/tmp/var-run,type=bind"]}"#,
             r#"{"image":"ubuntu:24.04","mounts":["source=/private/var/run/syslog,target=/tmp/syslog,type=bind"]}"#,
+            r#"{"image":"ubuntu:24.04","mounts":["source=/private//etc/passwd,target=/tmp/passwd,type=bind"]}"#,
+            r#"{"image":"ubuntu:24.04","mounts":["source=/./run/user/1000/bus,target=/tmp/bus,type=bind"]}"#,
+            r#"{"image":"ubuntu:24.04","mounts":["source=///etc/.,target=/tmp/etc,type=bind"]}"#,
+            r#"{"image":"ubuntu:24.04","mounts":["source=/./,target=/tmp/root,type=bind"]}"#,
             r#"{"image":"ubuntu:24.04","mounts":["source=/proc/1/environ,target=/tmp/environ,type=bind"]}"#,
             r#"{"image":"ubuntu:24.04","mounts":["source=/sys/fs/cgroup,target=/tmp/cgroup,type=bind"]}"#,
             r#"{"image":"ubuntu:24.04","mounts":["source=/dev/sda,target=/tmp/sda,type=bind"]}"#,
@@ -954,6 +979,8 @@ mod tests {
             r#"{"image":"ubuntu:24.04","mounts":["type=bind,target=/tmp/x"]}"#,
             r#"{"image":"ubuntu:24.04","mounts":[{"source":"","type":"volume","target":"/data"}]}"#,
             r#"{"image":"ubuntu:24.04","workspaceMount":"type=bind,target=/workspace"}"#,
+            r#"{"image":"ubuntu:24.04","runArgs":["--mount=type=bind,source=,target=/tmp"]}"#,
+            r#"{"image":"ubuntu:24.04","build":{"options":["--mount=type=bind,source=,target=/tmp"]}}"#,
         ];
 
         for fixture in unparseable_fixtures {
