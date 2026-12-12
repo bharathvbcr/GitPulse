@@ -99,9 +99,7 @@ describe("permission launchers", () => {
       expect(strip, `${launcher} is not a launcher the strip offers`).toContain(launcher);
     }
     expect(PERMISSION_LAUNCHERS).not.toContain("shell");
-    // manvi is a launcher with no policy. Offering it a mode would produce a
-    // refusal at spawn rather than a setting, which is why the two lists differ.
-    expect(PERMISSION_LAUNCHERS).not.toContain("manvi");
+    expect(PERMISSION_LAUNCHERS).toContain("manvi");
     expect(PERMISSION_LAUNCHERS.length).toBeLessThan(strip.length);
   });
 });

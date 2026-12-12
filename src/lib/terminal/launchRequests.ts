@@ -9,7 +9,7 @@ import { formatError } from "../ui/formatError";
 import { AGENT_MESSAGE_MAX_BYTES } from "../workbench/sendToAgent";
 import { requestRepositoryTrust } from "../repos/repositoryTrust";
 
-export type PromptLauncher = Extract<LauncherKind, "claude" | "codex" | "grok" | "agy">;
+export type PromptLauncher = Extract<LauncherKind, "claude" | "codex" | "grok" | "agy" | "manvi">;
 
 /** The one text a canceled terminal start carries, so a caller that passes it on and a test that checks it cannot drift. */
 export const TERMINAL_SESSION_CANCELED = "Terminal session canceled";
@@ -24,7 +24,7 @@ export const TERMINAL_NOT_TRUSTED = "Not trusted, so nothing was started.";
  */
 export type LaunchPurpose = "commit";
 
-export const PROMPT_LAUNCHERS: readonly PromptLauncher[] = ["claude", "codex", "grok", "agy"];
+export const PROMPT_LAUNCHERS: readonly PromptLauncher[] = ["claude", "codex", "grok", "agy", "manvi"];
 
 export function isPromptLauncher(value: unknown): value is PromptLauncher {
   return PROMPT_LAUNCHERS.some((launcher) => launcher === value);
@@ -42,13 +42,15 @@ export function isPromptLauncher(value: unknown): value is PromptLauncher {
 export function agentPromptArgs(launcher: SessionKind, prompt?: string): string[] | null {
   if (prompt === undefined) return null;
   if (!isPromptLauncher(launcher)) {
-    throw new Error("Initial prompts require Claude Code, Codex, Grok, or Antigravity");
+    throw new Error("Initial prompts require Claude Code, Codex, Grok, Antigravity, or Manvi");
   }
   if (!prompt.trim() || prompt.includes("\0") || new TextEncoder().encode(prompt).length > AGENT_PROMPT_MAX_BYTES) {
     throw new Error("Agent prompt must be nonempty, contain no NUL, and fit within 16000 bytes");
   }
   // Antigravity reads prompts only from `--prompt-interactive` / `--print`, never positionally.
   if (launcher === "agy") return ["--prompt-interactive", prompt];
+  // Manvi reads opening prompts via `--prompt` so arbitrary text is never parsed as a subcommand.
+  if (launcher === "manvi") return ["--prompt", prompt];
   return ["--", prompt];
 }
 
@@ -57,9 +59,9 @@ export function agentPromptArgs(launcher: SessionKind, prompt?: string): string[
  * request to `cmd_terminal_spawn` (`S2-07`: the Rust owner `terminal_command::resume`
  * builds `--resume` / `--conversation` / `--continue`, never the frontend).
  */
-export function resumeArgs(sessionId: string, prompt?: string, provider: "claude" | "agy" = "claude"): string[] {
+export function resumeArgs(sessionId: string, prompt?: string, provider: "claude" | "agy" | "manvi" = "claude"): string[] {
   if (!isResumableSessionRef(sessionId, provider)) {
-    throw new Error("Only a Claude Code or Antigravity conversation with a valid session id can be resumed.");
+    throw new Error("Only a Claude Code, Antigravity, or Manvi conversation with a valid session id can be resumed.");
   }
   return [...(agentPromptArgs(provider, prompt) ?? [])];
 }
@@ -207,10 +209,10 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
             throw new Error("Forking a conversation requires Claude Code with a valid session UUID.");
           }
         } else if (
-          (launcher !== "claude" && launcher !== "agy")
+          (launcher !== "claude" && launcher !== "agy" && launcher !== "manvi")
           || !isResumableSessionRef(options.resume.sessionId, launcher)
         ) {
-          throw new Error("Only a Claude Code or Antigravity conversation with a valid session id can be resumed.");
+          throw new Error("Only a Claude Code, Antigravity, or Manvi conversation with a valid session id can be resumed.");
         }
       }
       // The one place every session start passes (palette, shortcuts, the pill,

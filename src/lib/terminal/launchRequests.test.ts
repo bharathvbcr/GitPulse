@@ -135,9 +135,9 @@ describe("terminal agent launch requests", () => {
     expect(agentPromptArgs("claude", prompt)).toEqual(["--", prompt]);
     expect(agentPromptArgs("grok", prompt)).toEqual(["--", prompt]);
     expect(agentPromptArgs("agy", prompt)).toEqual(["--prompt-interactive", prompt]);
+    expect(agentPromptArgs("manvi", prompt)).toEqual(["--prompt", prompt]);
     expect(agentPromptArgs("shell")).toBeNull();
-    expect(() => agentPromptArgs("shell", prompt)).toThrow("Claude Code, Codex, Grok, or Antigravity");
-    expect(() => agentPromptArgs("manvi", prompt)).toThrow("Claude Code, Codex, Grok, or Antigravity");
+    expect(() => agentPromptArgs("shell", prompt)).toThrow("Claude Code, Codex, Grok, Antigravity, or Manvi");
   });
 
   it("refuses empty, NUL and oversized inputs before publishing a request", async () => {
@@ -265,7 +265,7 @@ it("validates fork resume options fail-closed and delivers resume and custom nam
   ).rejects.toThrow("Claude Code");
   await expect(
     requests.request("/repo", "codex", undefined, undefined, { resume: { sessionId: ID, mode: null, fork: false } }),
-  ).rejects.toThrow("Claude Code or Antigravity");
+  ).rejects.toThrow("Claude Code, Antigravity, or Manvi");
 
   const pending = requests.request("/repo-fork", "claude", undefined, undefined, {
     resume: { sessionId: ID, mode: "edit", fork: true },
