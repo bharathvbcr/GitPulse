@@ -40,7 +40,7 @@ export function hostLoadStatusFixture(): HostLoadStatus {
       basis: "memory",
       memory_bytes: 36 * 2 ** 30,
       logical_cores: 12,
-      budgets: { gpu_contexts: 8, gpu_hide_grace_ms: 300_000, graph_cache_repositories: 6 },
+      budgets: { gpu_contexts: 8, gpu_hide_grace_ms: 300_000, graph_cache_repositories: 6, session_cache_repositories: 16 },
     },
     snapshot_path: "/Users/fixture/Library/Application Support/GitPulse/host-load.v1",
     writer,

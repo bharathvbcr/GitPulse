@@ -261,7 +261,12 @@ function projectTab(
       familyRoot: family?.root ?? null,
       isActive,
       isBare: session?.isBare ?? false,
-      isDirty: statuses.some((file) => hasUnstagedChanges(file) || file.is_conflicted),
+      isDirty:
+        session?.hasHydrated === true
+          ? statuses.some((file) => hasUnstagedChanges(file) || file.is_conflicted)
+          : statuses.length > 0
+            ? statuses.some((file) => hasUnstagedChanges(file) || file.is_conflicted)
+            : session?.lastKnownDirty === true,
       isLoading: session?.isLoading ?? false,
       error: session?.error ?? null,
       trustRequired: session?.trustRequired === true,
@@ -271,8 +276,14 @@ function projectTab(
       changedCount: new Set(statuses.map((file) => file.path)).size,
       watch: session?.watch.status ?? "unknown",
       countsKnown: session?.hasHydrated === true,
-      sync: session?.hasHydrated === true ? syncOf(session) : null,
-      fetchedAt: session?.hasHydrated === true ? session.fetchedAt : undefined,
+      sync:
+        session?.hasHydrated === true
+          ? syncOf(session)
+          : session?.lastKnownSync ?? null,
+      fetchedAt:
+        session?.hasHydrated === true || session?.lastKnownSync !== undefined
+          ? session.fetchedAt
+          : undefined,
     };
 }
 

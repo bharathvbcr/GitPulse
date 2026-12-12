@@ -90,6 +90,8 @@ pub struct ResourceBudgets {
     pub gpu_hide_grace_ms: u64,
     /// Repositories whose commit-graph rows stay in memory.
     pub graph_cache_repositories: u32,
+    /// Repositories whose hydrated session payloads stay in memory.
+    pub session_cache_repositories: u32,
 }
 
 impl ProfileTier {
@@ -99,17 +101,20 @@ impl ProfileTier {
                 gpu_contexts: 2,
                 gpu_hide_grace_ms: 15_000,
                 graph_cache_repositories: 2,
+                session_cache_repositories: 4,
             },
             Self::Standard => ResourceBudgets {
                 gpu_contexts: 4,
                 gpu_hide_grace_ms: 60_000,
                 graph_cache_repositories: 4,
+                session_cache_repositories: 8,
             },
             // What GitPulse did before it had a profile.
             Self::Roomy => ResourceBudgets {
                 gpu_contexts: 8,
                 gpu_hide_grace_ms: 5 * 60_000,
                 graph_cache_repositories: 6,
+                session_cache_repositories: 16,
             },
         }
     }
@@ -290,6 +295,7 @@ mod tests {
         assert_eq!(roomy.gpu_contexts, 8);
         assert_eq!(roomy.gpu_hide_grace_ms, 300_000);
         assert_eq!(roomy.graph_cache_repositories, 6);
+        assert_eq!(roomy.session_cache_repositories, 16);
     }
 
     #[test]
@@ -306,6 +312,10 @@ mod tests {
         assert!(
             c.graph_cache_repositories < s.graph_cache_repositories
                 && s.graph_cache_repositories < r.graph_cache_repositories
+        );
+        assert!(
+            c.session_cache_repositories < s.session_cache_repositories
+                && s.session_cache_repositories < r.session_cache_repositories
         );
     }
 
@@ -330,5 +340,6 @@ mod tests {
         assert_eq!(json["budgets"]["gpu_contexts"], 2);
         assert_eq!(json["budgets"]["gpu_hide_grace_ms"], 15_000);
         assert_eq!(json["budgets"]["graph_cache_repositories"], 2);
+        assert_eq!(json["budgets"]["session_cache_repositories"], 4);
     }
 }

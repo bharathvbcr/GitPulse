@@ -15,9 +15,15 @@ import { MAX_VISIBLE_SESSIONS } from "./terminal/attendance";
 import { GPU_HIDE_GRACE_MS, gpuPolicy, gpuSlots } from "./terminal/gpuRenderer";
 import { GRAPH_CACHE_LIMIT } from "./stores/graphLimits";
 import { graphStore } from "./stores/graphStore";
+import { repoStore } from "./stores/repoStore";
 
 function targets() {
-  const calls = { cap: [] as number[], grace: [] as number[], limit: [] as number[] };
+  const calls = {
+    cap: [] as number[],
+    grace: [] as number[],
+    limit: [] as number[],
+    sessions: [] as number[],
+  };
   const policy = {
     _grace: 123,
     get hideGraceMs() {
@@ -32,18 +38,30 @@ function targets() {
     slots: { setCap: (n) => void calls.cap.push(n) },
     policy,
     graph: { setCacheLimit: (n) => void calls.limit.push(n) },
+    sessions: { setSessionCacheLimit: (n) => void calls.sessions.push(n) },
   };
   return { t, calls, policy };
 }
 
-const roomy: ResourceBudgets = { gpu_contexts: 8, gpu_hide_grace_ms: 300_000, graph_cache_repositories: 6 };
+const roomy: ResourceBudgets = {
+  gpu_contexts: 8,
+  gpu_hide_grace_ms: 300_000,
+  graph_cache_repositories: 6,
+  session_cache_repositories: 16,
+};
 
 describe("the singletons start at the compact budgets", () => {
   it("never allocate roomy-sized pools before a profile arrives", () => {
-    expect(COMPACT_BUDGETS).toEqual({ gpu_contexts: 2, gpu_hide_grace_ms: 15_000, graph_cache_repositories: 2 });
+    expect(COMPACT_BUDGETS).toEqual({
+      gpu_contexts: 2,
+      gpu_hide_grace_ms: 15_000,
+      graph_cache_repositories: 2,
+      session_cache_repositories: 4,
+    });
     expect(gpuSlots.cap()).toBe(COMPACT_BUDGETS.gpu_contexts);
     expect(gpuPolicy.hideGraceMs).toBe(COMPACT_BUDGETS.gpu_hide_grace_ms);
     expect(graphStore.cacheLimit()).toBe(COMPACT_BUDGETS.graph_cache_repositories);
+    expect(repoStore.sessionCacheLimit()).toBe(COMPACT_BUDGETS.session_cache_repositories);
   });
 });
 
@@ -51,28 +69,49 @@ describe("applyResourceBudgets", () => {
   it("hands each consumer its own budget", () => {
     const { t, calls } = targets();
     applyResourceBudgets(roomy, t);
-    expect(calls).toEqual({ cap: [8], grace: [300_000], limit: [6] });
+    expect(calls).toEqual({ cap: [8], grace: [300_000], limit: [6], sessions: [16] });
   });
 
   it("ignores a field that is not a usable number and applies the rest", () => {
     const { t, calls } = targets();
     applyResourceBudgets(
-      { gpu_contexts: Number.NaN, gpu_hide_grace_ms: Number.POSITIVE_INFINITY, graph_cache_repositories: 3 },
+      {
+        gpu_contexts: Number.NaN,
+        gpu_hide_grace_ms: Number.POSITIVE_INFINITY,
+        graph_cache_repositories: 3,
+        session_cache_repositories: 5,
+      },
       t,
     );
-    expect(calls).toEqual({ cap: [], grace: [], limit: [3] });
+    expect(calls).toEqual({ cap: [], grace: [], limit: [3], sessions: [5] });
   });
 
   it("floors fractions and never goes below one context or one repository", () => {
     const { t, calls } = targets();
-    applyResourceBudgets({ gpu_contexts: 0, gpu_hide_grace_ms: -5, graph_cache_repositories: 2.9 }, t);
-    expect(calls).toEqual({ cap: [1], grace: [0], limit: [2] });
+    applyResourceBudgets(
+      {
+        gpu_contexts: 0,
+        gpu_hide_grace_ms: -5,
+        graph_cache_repositories: 2.9,
+        session_cache_repositories: 0.4,
+      },
+      t,
+    );
+    expect(calls).toEqual({ cap: [1], grace: [0], limit: [2], sessions: [1] });
   });
 
   it("takes an absurdly large budget at face value without overflowing", () => {
     const { t, calls } = targets();
-    applyResourceBudgets({ gpu_contexts: 1e9, gpu_hide_grace_ms: 1e12, graph_cache_repositories: 1e9 }, t);
-    expect(calls).toEqual({ cap: [1e9], grace: [1e12], limit: [1e9] });
+    applyResourceBudgets(
+      {
+        gpu_contexts: 1e9,
+        gpu_hide_grace_ms: 1e12,
+        graph_cache_repositories: 1e9,
+        session_cache_repositories: 1e9,
+      },
+      t,
+    );
+    expect(calls).toEqual({ cap: [1e9], grace: [1e12], limit: [1e9], sessions: [1e9] });
   });
 });
 
@@ -81,11 +120,12 @@ describe("bindResourceBudgets", () => {
     const { t, calls } = targets();
     const profile = writable<{ budgets: ResourceBudgets } | null>(null);
     const stop = bindResourceBudgets(profile, t);
-    expect(calls).toEqual({ cap: [2], grace: [15_000], limit: [2] });
+    expect(calls).toEqual({ cap: [2], grace: [15_000], limit: [2], sessions: [4] });
     profile.set({ budgets: roomy });
     expect(calls.cap).toEqual([2, 8]);
     expect(calls.grace).toEqual([15_000, 300_000]);
     expect(calls.limit).toEqual([2, 6]);
+    expect(calls.sessions).toEqual([4, 16]);
     stop();
     profile.set({ budgets: COMPACT_BUDGETS });
     expect(calls.cap).toEqual([2, 8]);
@@ -135,6 +175,7 @@ describe("the budgets the page carries are the Rust table's rows", () => {
       gpu_contexts: number("gpu_contexts"),
       gpu_hide_grace_ms: number("gpu_hide_grace_ms"),
       graph_cache_repositories: number("graph_cache_repositories"),
+      session_cache_repositories: number("session_cache_repositories"),
     };
   };
 
@@ -148,7 +189,12 @@ describe("the budgets the page carries are the Rust table's rows", () => {
 
   it("the three rows ascend, so a smaller machine never holds more", () => {
     const [c, s, r] = [row("Compact"), row("Standard"), row("Roomy")];
-    for (const field of ["gpu_contexts", "gpu_hide_grace_ms", "graph_cache_repositories"] as const) {
+    for (const field of [
+      "gpu_contexts",
+      "gpu_hide_grace_ms",
+      "graph_cache_repositories",
+      "session_cache_repositories",
+    ] as const) {
       expect(c[field], field).toBeLessThan(s[field]);
       expect(s[field], field).toBeLessThan(r[field]);
     }

@@ -158,6 +158,7 @@ describe("idleShedderWiring", () => {
         gpu_contexts: 6,
         gpu_hide_grace_ms: 120_000,
         graph_cache_repositories: 4,
+        session_cache_repositories: 8,
       },
     });
     const stages: IdleStage[] = [];
@@ -177,6 +178,11 @@ describe("idleShedderWiring", () => {
       shedAll: vi.fn(() => 2),
       showRepo: vi.fn(),
       loadGraph: vi.fn(async () => undefined),
+    };
+    const sessions = {
+      setSessionCacheLimit: vi.fn(),
+      shedAllPayloads: vi.fn(() => 2),
+      rehydrateActive: vi.fn(async () => undefined),
     };
     const evictHarness = vi.fn(() => 1);
     const flush = vi.fn();
@@ -213,6 +219,7 @@ describe("idleShedderWiring", () => {
       }),
       gpu,
       graph,
+      sessions,
       invalidateListing: (path) => invalidated.push(path),
       evictHarness,
       publishStage: (s) => stages.push(s),
@@ -225,6 +232,7 @@ describe("idleShedderWiring", () => {
     expect(gpu.policy.hideGraceMs).toBe(0);
     expect(gpu.slots.releaseIdle).toHaveBeenCalledTimes(1);
     expect(graph.setCacheLimit).toHaveBeenCalledWith(1);
+    expect(sessions.setSessionCacheLimit).toHaveBeenCalledWith(1);
     expect(invalidated).toEqual(["/work/repo-b"]);
     expect(evictHarness).toHaveBeenCalledTimes(1);
     expect(stages).toEqual(["soft_shed"]);
@@ -234,21 +242,24 @@ describe("idleShedderWiring", () => {
     advance(IDLE_MEMORY_SCHEDULES.balanced.deepShedMs);
     expect(gpu.slots.setSuspended).toHaveBeenCalledWith(true);
     expect(graph.shedAll).toHaveBeenCalledTimes(1);
+    expect(sessions.shedAllPayloads).toHaveBeenCalledTimes(1);
     expect(invalidated).toEqual(["/work/repo-b", undefined]);
     expect(invokeSpy).toHaveBeenCalledWith("cmd_webview_idle_hint", { lowMemory: true });
     expect(stages).toEqual(["soft_shed", "deep_shed"]);
 
-    // Resume from deep_shed restores profile budgets and reloads active graph
+    // Resume from deep_shed restores profile budgets and reloads active graph and session
     host.show();
     expect(gpu.slots.setCap).toHaveBeenCalledWith(6);
     expect(gpu.policy.hideGraceMs).toBe(120_000);
     expect(graph.setCacheLimit).toHaveBeenCalledWith(4);
+    expect(sessions.setSessionCacheLimit).toHaveBeenCalledWith(8);
     expect(gpu.slots.setSuspended).toHaveBeenCalledWith(false);
     expect(invokeSpy).toHaveBeenCalledWith("cmd_webview_idle_hint", { lowMemory: false });
     expect(graph.showRepo).toHaveBeenCalledWith("/work/repo-a");
     expect(graph.loadGraph).toHaveBeenCalledWith("/work/repo-a", "fix", "main", {
       refScope: "all",
     });
+    expect(sessions.rehydrateActive).toHaveBeenCalledTimes(1);
     expect(stages).toEqual(["soft_shed", "deep_shed", "active"]);
 
     // Stage 2 hibernation after full hibernate timeout
@@ -307,6 +318,11 @@ describe("idleShedderWiring", () => {
         shedAll: vi.fn(() => 0),
         showRepo: vi.fn(),
         loadGraph: vi.fn(async () => undefined),
+      },
+      sessions: {
+        setSessionCacheLimit: vi.fn(),
+        shedAllPayloads: vi.fn(() => 0),
+        rehydrateActive: vi.fn(async () => undefined),
       },
       invalidateListing: vi.fn(),
       evictHarness: vi.fn(() => 0),
