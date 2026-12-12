@@ -106,13 +106,14 @@
         if (scenario === "failed") {
           for (const command of ["cmd_task_view", "cmd_list_worktrees", "cmd_github_context", "cmd_ledger_tail", "cmd_grants_view", "cmd_collision_risk"]) fixtures[command] = () => { throw new Error("Fixture source unavailable"); };
         }
+        const { withBatchedRepoInvoke } = await import("./tauriMocks.ts");
         window.__TAURI_INTERNALS__ = {
-          invoke: async (cmd, args) => {
+          invoke: withBatchedRepoInvoke(async (cmd, args) => {
             if (cmd.startsWith("plugin:event|")) return 1;
             if (fixtures[cmd]) return fixtures[cmd](args);
             unexpected.push(cmd);
             throw new Error(`Unconfigured Overview command: ${cmd}`);
-          }, transformCallback: cb => cb,
+          }), transformCallback: cb => cb,
         };
         window.addEventListener("error", e => crashes.push(e.message));
         window.addEventListener("unhandledrejection", e => crashes.push(String(e.reason)));

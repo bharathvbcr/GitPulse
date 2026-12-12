@@ -85,7 +85,8 @@ const fixtures={
  cmd_harness_status:()=>null,
  cmd_ai_status:()=>({harness:{available:false,binary:"",protocol:0,posture:"",ops:[],error:"",error_code:""},endpoints:[],selected:null,model_info:null,model_detail:"",ready:false,detail:"No local model in this fixture."}),
 };
-window.__TAURI_INTERNALS__={invoke:async(cmd,args)=>{if(cmd.startsWith("plugin:event|"))return 1;if(fixtures[cmd])return fixtures[cmd](args);unexpected.push(cmd);throw Error(`Unconfigured preview command: ${cmd}`);},transformCallback:cb=>cb};
+const { withBatchedRepoInvoke } = await import("./tauriMocks.ts");
+window.__TAURI_INTERNALS__={invoke:withBatchedRepoInvoke(async(cmd,args)=>{if(cmd.startsWith("plugin:event|"))return 1;if(fixtures[cmd])return fixtures[cmd](args);unexpected.push(cmd);throw Error(`Unconfigured preview command: ${cmd}`);}),transformCallback:cb=>cb};
 const {mount,unmount,tick}=await import("svelte");
 const {get}=await import("svelte/store");
 const {repoStore}=await import("../src/lib/stores/repoStore.ts");

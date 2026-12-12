@@ -532,6 +532,34 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     applyToSession(session.id, generation, {
       isLoading: !session.hasHydrated,
     });
+    const wantsGraph =
+      internal.workspace.activeId === session.id &&
+      (facet === "all" || facet === "branches");
+    if (wantsGraph && graph.prepareBundleLoad && graph.applyBundleResult) {
+      const prepared = graph.prepareBundleLoad(
+        session.path,
+        session.searchQuery,
+        session.selectedBranch,
+      );
+      if (prepared) {
+        let graphOutcome: Parameters<NonNullable<typeof graph.applyBundleResult>>[1] | null = null;
+        try {
+          await hydration.hydrate(session.id, session.path, generation, facet, {
+            graph: prepared.request,
+            graphSignal: prepared.controller.signal,
+            onGraphResult: (outcome) => {
+              graphOutcome = outcome;
+            },
+          });
+        } finally {
+          prepared.olderLoad?.abort();
+        }
+        if (graphOutcome) {
+          void graph.applyBundleResult(prepared, graphOutcome);
+        }
+        return;
+      }
+    }
     await hydration.hydrate(session.id, session.path, generation, facet);
     const latest = internal.sessions[session.id];
     if (

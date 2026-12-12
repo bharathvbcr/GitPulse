@@ -153,6 +153,47 @@ export function createWatchCoordinator(deps: WatchCoordinatorDeps) {
     });
   }
 
+  function watchScopeArg(): "whole" | undefined {
+    return deps.watchScope?.() === "whole" ? "whole" : undefined;
+  }
+
+  function applyWatchOutcome(
+    id: string,
+    outcome: { watch_path: string | null; watch_error: unknown | null },
+  ): void {
+    if (!watchPool.has(id)) return;
+    if (outcome.watch_error != null) {
+      setWatch(
+        id,
+        watchFailed(
+          repositoryTrustRefused(outcome.watch_error)
+            ? WATCH_NOT_TRUSTED
+            : outcome.watch_error,
+        ),
+      );
+      return;
+    }
+    setWatch(id, WATCH_ACTIVE);
+  }
+
+  async function runAdmittedWatch(
+    id: string,
+    foreground: boolean,
+    run: (admitted: boolean) => Promise<void>,
+  ): Promise<void> {
+    const { admitted, evicted } = admitWatch(id, foreground);
+    if (!admitted) {
+      setWatch(id, WATCH_PARKED);
+      await run(false);
+      return;
+    }
+    const admission = serialWatch(id, async () => {
+      await run(watchPool.has(id));
+    });
+    if (evicted) void parkWatch(evicted);
+    await admission;
+  }
+
   async function acquireWatch(id: string, path: string, foreground: boolean): Promise<void> {
     const { admitted, evicted } = admitWatch(id, foreground);
     if (!admitted) {
@@ -257,6 +298,9 @@ export function createWatchCoordinator(deps: WatchCoordinatorDeps) {
 
   return {
     watch,
+    watchScopeArg,
+    applyWatchOutcome,
+    runAdmittedWatch,
     reassertWatches,
     noteTabActivated,
     admitWatch,

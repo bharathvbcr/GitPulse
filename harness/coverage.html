@@ -8,7 +8,7 @@
     <script src="./hostOverrides.js"></script>
     <script type="module">
       import { mockIPC } from "@tauri-apps/api/mocks";
-import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
+import { adoptOutput, pushOutput, emitExit , withBatchedRepoInvoke } from "./tauriMocks";
       import { agentPromptArgs } from "../src/lib/terminal/launchRequests";
       import "../src/app.css";
       // `?mode=ojas` (or any fixture mode) opens on that fixture, for looking at it.
@@ -69,7 +69,7 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
       };
       addEventListener("error", event => errors.push(event.message));
       addEventListener("unhandledrejection", event => errors.push(String(event.reason)));
-      mockIPC((cmd, args) => {
+      mockIPC(withBatchedRepoInvoke((cmd, args) => {
         ipcLog.push({ cmd, args });
         switch (cmd) {
           case "cmd_resolve_repo": return { path: args.repoPath, name: args.repoPath.split("/").pop(), is_bare: false };
@@ -119,7 +119,7 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
           case "cmd_repo_operation": case "cmd_workspace_sync": return null;
           default: throw new Error(`Unimplemented fixture: ${cmd}`);
         }
-      }, { shouldMockEvents: true });
+      }), { shouldMockEvents: true });
       const { mount, tick } = await import("svelte");
       const { repoStore } = await import("../src/lib/stores/repoStore");
       const { interfaceStore } = await import("../src/lib/stores/interfaceStore");

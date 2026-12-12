@@ -125,14 +125,15 @@
         },
         cmd_storage_scan: () => { throw new Error("the disk walk was refused"); },
       };
+      const { withBatchedRepoInvoke } = await import("./tauriMocks.ts");
       window.__TAURI_INTERNALS__ = {
-        invoke: async (cmd, args) => {
+        invoke: withBatchedRepoInvoke(async (cmd, args) => {
           if (cmd.startsWith("plugin:")) return 1;
           calls.push({ cmd, args: args ?? {} });
           if (fixtures[cmd]) return fixtures[cmd](args ?? {});
           unexpected.push(cmd);
           return null;
-        },
+        }),
         transformCallback: (cb) => cb,
       };
 

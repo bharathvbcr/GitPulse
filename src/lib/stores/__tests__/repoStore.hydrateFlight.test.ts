@@ -6,6 +6,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { get, writable } from "svelte/store";
 import { createRepoStore, ACTIVATION_FRESH_MS, type BranchInfo, type InvokeFn } from "../repoStore";
+import { withBatchedRepoInvoke } from "./batchedInvokeShim";
 import { memoryStorage } from "../../repos/persist";
 
 type Counters = {
@@ -86,7 +87,7 @@ function harness(options: { statusMs?: number | ((path: string) => number); tips
     }
   };
   const store = createRepoStore({
-    invoke,
+    invoke: withBatchedRepoInvoke(invoke),
     storage: memoryStorage(),
     caseInsensitive: true,
     graph: { showRepo: () => {}, loadGraph: async () => {}, evict: () => {} },

@@ -118,7 +118,8 @@ fixtures.cmd_get_file_blob=async a=>{blobCalls.push({path:a.filePath,commitId:a.
  }
  return {path:a.filePath,is_binary:true,is_image:true,mime:b.mime??"image/png",base64:b.base64??"AAAA",invalid_utf8_bytes:0};};
 files=[status(FILE),status("src/other.ts")];
-window.__TAURI_INTERNALS__={invoke:async(cmd,args)=>{if(cmd.startsWith("plugin:event|"))return 1;if(fixtures[cmd])return fixtures[cmd](args);unexpected.push(cmd);throw Error(`Unconfigured command: ${cmd}`);},transformCallback:cb=>cb};
+const { withBatchedRepoInvoke } = await import("./tauriMocks.ts");
+window.__TAURI_INTERNALS__={invoke:withBatchedRepoInvoke(async(cmd,args)=>{if(cmd.startsWith("plugin:event|"))return 1;if(fixtures[cmd])return fixtures[cmd](args);unexpected.push(cmd);throw Error(`Unconfigured command: ${cmd}`);}),transformCallback:cb=>cb};
 const {mount,unmount,tick}=await import("svelte");
 const {get}=await import("svelte/store");
 const {repoStore}=await import("../src/lib/stores/repoStore.ts");

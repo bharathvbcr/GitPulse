@@ -1,3 +1,5 @@
+export { withBatchedRepoInvoke } from "../src/lib/stores/__tests__/batchedInvokeShim";
+
 /** What a page's `Channel` looks like to the fixture standing in for the host. */
 interface OutputChannel {
   onmessage: (message: ArrayBuffer | string) => void;

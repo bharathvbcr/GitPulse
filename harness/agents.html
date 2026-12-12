@@ -16,6 +16,7 @@
     <script type="module">
       import "../src/app.css";
       import { mockIPC } from "@tauri-apps/api/mocks";
+import { withBatchedRepoInvoke } from "./tauriMocks";
 
       const errors = [];
       const unexpected = [];
@@ -216,12 +217,12 @@
         ]));
         fixtures.cmd_mavi_list = () => [summary("mavi-1-0", "approval"), summary("mavi-1-1", "working", { touched: [] })];
       }
-      mockIPC((cmd, args) => {
+      mockIPC(withBatchedRepoInvoke((cmd, args) => {
         if (cmd.startsWith("plugin:")) return null;
         if (fixtures[cmd]) return fixtures[cmd](args ?? {});
         unexpected.push(cmd);
         return null;
-      }, { shouldMockEvents: true });
+      }), { shouldMockEvents: true });
 
       const { mount, tick, unmount } = await import("svelte");
       const { get } = await import("svelte/store");

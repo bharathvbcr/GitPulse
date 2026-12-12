@@ -32,6 +32,7 @@
 import { describe, expect, it } from "vitest";
 import { get, writable } from "svelte/store";
 import { createRepoStore, type InvokeFn } from "../repoStore";
+import { withBatchedRepoInvoke } from "./batchedInvokeShim";
 import { memoryStorage, savePersistedWorkspace, WORKSPACE_VERSION } from "../../repos/persist";
 import { STRESS_TIMEOUT_MS } from "../../__tests__/perfBudget";
 
@@ -81,7 +82,7 @@ function storeWith(count: number) {
     lastClosed: [],
   });
   return createRepoStore({
-    invoke,
+    invoke: withBatchedRepoInvoke(invoke),
     storage,
     caseInsensitive: true,
     graph: { showRepo: () => {}, loadGraph: async () => {}, evict: () => {} },

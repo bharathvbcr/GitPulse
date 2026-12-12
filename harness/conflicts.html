@@ -103,7 +103,8 @@ const fixture={
   return finish();
  },
 };
-window.__TAURI_INTERNALS__={invoke:async(cmd,args)=>{calls.push(cmd);if(fixture[cmd])return fixture[cmd](args);if(cmd.startsWith("plugin:event|"))return 1;unexpected.push(cmd);throw Error(`Unconfigured command: ${cmd}`);},transformCallback:cb=>cb};
+const { withBatchedRepoInvoke } = await import("./tauriMocks.ts");
+window.__TAURI_INTERNALS__={invoke:withBatchedRepoInvoke(async(cmd,args)=>{calls.push(cmd);if(fixture[cmd])return fixture[cmd](args);if(cmd.startsWith("plugin:event|"))return 1;unexpected.push(cmd);throw Error(`Unconfigured command: ${cmd}`);}),transformCallback:cb=>cb};
 window.addEventListener("error",event=>crashes.push(event.message));
 window.addEventListener("unhandledrejection",event=>crashes.push(String(event.reason)));
 const root=document.getElementById("app");

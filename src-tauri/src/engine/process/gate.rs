@@ -1862,6 +1862,15 @@ pub(super) fn spawn_limit() -> usize {
         .clamp(SPAWN_LIMIT_FLOOR, SPAWN_LIMIT_CEILING)
 }
 
+/// Maximum worker threads a batched IPC command may fan out at once.
+///
+/// Bounded by [`spawn_limit`] and capped at 8 so a large workspace restore
+/// overlaps filesystem/git work without queuing dozens of threads against
+/// `RLIMIT_NOFILE` or starving interactive commands on the blocking pool.
+pub(crate) fn batch_worker_limit() -> usize {
+    spawn_limit().clamp(1, 8)
+}
+
 /// Sustained git spawns per second, and the burst that may start immediately.
 ///
 /// The measured storm on 2026-10-02 was 40–80 short-lived `git` processes per

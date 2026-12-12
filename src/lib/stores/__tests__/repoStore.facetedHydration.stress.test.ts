@@ -10,6 +10,7 @@
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { get, writable } from "svelte/store";
+import { withBatchedRepoInvoke } from "./batchedInvokeShim";
 import {
   createRepoStore,
   facetForChange,
@@ -156,7 +157,7 @@ function makeHarness(config: {
   };
 
   const store = createRepoStore({
-    invoke,
+    invoke: withBatchedRepoInvoke(invoke),
     storage: memoryStorage(),
     caseInsensitive: true,
     graph: { showRepo: () => {}, loadGraph: async () => {}, evict: () => {} },

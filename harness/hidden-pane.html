@@ -58,13 +58,14 @@
     cmd_collision_risk: () => ({ ok: true, error: "", overlapping_files: 0, worktrees_involved: 0, scanned_worktrees: 1, unscanned_worktrees: 0, failed_worktrees: 0, truncated: false, items: [], shared_worktree_files: 0, shared_worktrees: [], sessions_ok: true, sessions_error: "" }),
   };
   const unexpected = [];
+  const { withBatchedRepoInvoke } = await import("./tauriMocks.ts");
   window.__TAURI_INTERNALS__ = {
-    invoke: async (cmd, args) => {
+    invoke: withBatchedRepoInvoke(async (cmd, args) => {
       if (cmd.startsWith("plugin:event|")) return 1;
       if (fixtures[cmd]) return fixtures[cmd](args);
       unexpected.push(cmd);
       return null;
-    },
+    }),
     transformCallback: (cb) => cb,
   };
 

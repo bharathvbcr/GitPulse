@@ -6,6 +6,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { get, writable } from "svelte/store";
 import { createRepoStore, type BranchInfo, type InvokeFn } from "../repoStore";
+import { withBatchedRepoInvoke } from "./batchedInvokeShim";
 import { memoryStorage } from "../../repos/persist";
 import { diagnostics } from "../../diagnostics/diagnostics";
 
@@ -73,7 +74,7 @@ function harness() {
     }
   };
   const store = createRepoStore({
-    invoke,
+    invoke: withBatchedRepoInvoke(invoke),
     storage: memoryStorage(),
     caseInsensitive: true,
     graph: { showRepo: () => {}, loadGraph: async () => {}, evict: () => {} },

@@ -45,13 +45,14 @@
     cmd_markdown_render: args => { renders.push(args); return answer(args); },
     "plugin:opener|open_url": args => { opened.push(args.url); return null; },
   };
+  const { withBatchedRepoInvoke } = await import("./tauriMocks.ts");
   window.__TAURI_INTERNALS__ = {
-    invoke: async (cmd, args) => {
+    invoke: withBatchedRepoInvoke(async (cmd, args) => {
       if (fixture[cmd]) return fixture[cmd](args);
       if (cmd.startsWith("plugin:event|")) return 1;
       unexpected.add(cmd);
       throw new Error(`Unconfigured harness command: ${cmd}`);
-    },
+    }),
     transformCallback: cb => cb,
   };
   window.__gpStubs.set("clipboard", { writeText: async text => { copied.push(text); } });

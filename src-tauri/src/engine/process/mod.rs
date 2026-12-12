@@ -69,7 +69,7 @@ pub(crate) use gate::with_disk_only_answer;
 #[cfg(any(not(unix), test))]
 pub(in crate::engine::process) use gate::SpawnPermit;
 pub(crate) use gate::{
-    background_deferral_cause, check_in_process_admission, current_admission,
+    background_deferral_cause, batch_worker_limit, check_in_process_admission, current_admission,
     deferred_under_load_error, grant_post_action_credit_now, is_deferred_under_load,
     is_slot_wait_timeout, load_warning, mark_user_action, production_spawn_rate, run_command_scope,
     with_admission, with_background_processes, with_disk_relief, with_spawn_source,

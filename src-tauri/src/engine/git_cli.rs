@@ -208,7 +208,7 @@ pub fn resolve_repo_git_safe(repo_path: &str) -> Result<ResolvedRepo, CommandErr
     describe_repo(validate_repo_git_safe(repo_path)?)
 }
 
-fn describe_repo(canonical: PathBuf) -> Result<ResolvedRepo, CommandError> {
+pub(crate) fn describe_repo(canonical: PathBuf) -> Result<ResolvedRepo, CommandError> {
     let is_bare = is_bare_with(&canonical, &rev_parse_is_bare)?;
     let name = canonical
         .file_name()
@@ -1590,8 +1590,14 @@ fn subcommand_index(args: &[&str]) -> Option<usize> {
 /// [`POST_ACTION_CREDIT_WINDOW`], and only in that one repository.
 pub(crate) fn note_tab_activated(repo_path: &str) -> Result<(), CommandError> {
     let repo = validate_repo_git_safe(repo_path)?;
-    grant_post_action_credit_now(&repo);
+    note_tab_activated_validated(&repo);
     Ok(())
+}
+
+/// [`note_tab_activated`] when the caller has already validated and
+/// canonicalized the repository via [`validate_repo_git_safe`].
+pub(crate) fn note_tab_activated_validated(repo: &Path) {
+    grant_post_action_credit_now(repo);
 }
 
 thread_local! {

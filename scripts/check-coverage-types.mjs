@@ -13,8 +13,8 @@
  *   (c) a shared field whose normalized wire type or backend-required
  *       presence no longer agrees.
  *
- * SCOPE: see CONTRACTS below for exactly what is checked — 178 contracts over
- * 460 structs, spanning both wire surfaces: command returns and event payloads.
+ * SCOPE: see CONTRACTS below for exactly what is checked — 179 contracts over
+ * 464 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -221,6 +221,7 @@ export const CONTRACTS = Object.freeze([
   { label: "fleet-metrics", rustPath: rust("ledger", "mod.rs"), tsPath: ts("fleet", "types.ts"), structs: ["FleetMetrics", "FleetMetricsInput", "FleetLanguageStat"] },
   { label: "languages", rustPath: rust("engine", "git_reader.rs"), tsPath: ts("language", "barStats.ts"), structs: ["LanguageStatsReport", "RepoLanguageStat"] },
   { label: "repo", rustPath: rust("engine", "git_cli.rs"), tsPath: ts("repos", "storeTypes.ts"), structs: ["ResolvedRepo"] },
+  { label: "repo-batch", rustPath: rust("commands", "repo.rs"), tsPath: ts("repos", "hydration.ts"), structs: ["RepoMetadataBundle", "RepoSnapshotBundle", "OpenOrActivateRepoPayload", "RefreshRepoBundlePayload"] },
   // On-device drafting availability. The tagged `state` union is what keeps an
   // ineligible Mac, a switched-off setting and a bridge-less build apart, so a
   // drift here would collapse three different answers into one message.

@@ -21,6 +21,7 @@
 </script>
 <script type="module">
   await import("../src/app.css");
+  const { withBatchedRepoInvoke } = await import("./tauriMocks.ts");
   const results = [], crashes = [], reports = [], unexpected = new Set();
   const genuineShapes = [];
   const calls = new Map();
@@ -80,13 +81,13 @@
     cmd_diagnostic_reveal_logs: () => null,
   };
   window.__TAURI_INTERNALS__ = {
-    invoke: async (cmd,args) => {
+    invoke: withBatchedRepoInvoke(async (cmd,args) => {
       calls.set(cmd,(calls.get(cmd)??0)+1);
       if (fixture[cmd]) return fixture[cmd](args);
       if(cmd.startsWith("plugin:event|")) return 1;
       unexpected.add(cmd);
       throw new Error(`Unconfigured harness command: ${cmd}`);
-    }, transformCallback: cb => cb,
+    }), transformCallback: cb => cb,
   };
   window.addEventListener("error", e => {
     if (/^ResizeObserver loop (?:limit exceeded|completed with undelivered notifications)\.?$/.test(String(e.message || "").trim())) return;

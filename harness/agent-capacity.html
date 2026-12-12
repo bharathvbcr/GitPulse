@@ -19,7 +19,7 @@
       // limit counted ended tabs, so a repository whose agents had run that many
       // times could start no more.
       import { mockIPC } from "@tauri-apps/api/mocks";
-import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
+import { adoptOutput, pushOutput, emitExit , withBatchedRepoInvoke } from "./tauriMocks";
       import { spendSummaryFixture } from "./spendFixture";
       import "../src/app.css";
       import { holdForeground } from "./foreground";
@@ -78,10 +78,10 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
           unexpected.push(`workbench:${method}`); return JSON.stringify({ ok: false });
         },
       };
-      mockIPC(async (cmd, args) => {
+      mockIPC(withBatchedRepoInvoke(async (cmd, args) => {
         if (fixtures[cmd]) return fixtures[cmd](args ?? {});
         unexpected.push(cmd); return null;
-      }, { shouldMockEvents: true });
+      }), { shouldMockEvents: true });
 
       const { mount } = await import("svelte");
       const { get } = await import("svelte/store");
