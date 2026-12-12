@@ -28,9 +28,12 @@ use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::procguard::{self, Ownership, Registration};
 
 /// Canonical protocol identifier advertised during handshake.
 pub const PROTOCOL_NAME: &str = "dc-stdio-rpc";
@@ -319,8 +322,9 @@ fn decode_err_frame(payload: &[u8], requested_version: Option<u32>) -> RpcError 
             ));
         }
     };
+    let clean_code = sanitize_error_text(&env.error.code);
     let clean_msg = sanitize_error_text(&env.error.message);
-    if env.error.code == "unsupported_version" {
+    if clean_code == "unsupported_version" {
         let supported = env
             .error
             .details
@@ -349,7 +353,7 @@ fn decode_err_frame(payload: &[u8], requested_version: Option<u32>) -> RpcError 
         };
     }
     RpcError::Remote {
-        code: env.error.code,
+        code: clean_code,
         message: clean_msg,
         exit_code: env.error.exit_code,
         retryable: env.error.retryable,
@@ -369,7 +373,7 @@ pub fn sanitize_error_text(raw: &str) -> String {
         })
         .collect::<String>();
     let mut sanitized = collapsed.trim().to_string();
-    // Redact common bearer/token/secret assignments if present.
+    // Redact every occurrence of common bearer/token/secret prefixes.
     for marker in [
         "Bearer ",
         "bearer ",
@@ -379,13 +383,17 @@ pub fn sanitize_error_text(raw: &str) -> String {
         "sk-",
         "AKIA",
     ] {
-        if let Some(idx) = sanitized.find(marker) {
+        let mut search_from = 0;
+        while let Some(rel_idx) = sanitized[search_from..].find(marker) {
+            let idx = search_from + rel_idx;
             let prefix = &sanitized[..idx];
             let tail = &sanitized[idx + marker.len()..];
             let end = tail
                 .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';'))
                 .unwrap_or(tail.len());
+            let next_search = prefix.len() + "[REDACTED]".len();
             sanitized = format!("{prefix}[REDACTED]{}", &tail[end..]);
+            search_from = next_search;
         }
     }
     const MAX_ERR_LEN: usize = 512;
@@ -429,6 +437,7 @@ pub fn encode_base64(input: &[u8]) -> String {
 /// component (`devmap`, `dcstore`, `dcverify`, or `dcgrep`).
 pub struct StdioRpcClient {
     child: Child,
+    registration: Registration,
     writer: BufWriter<ChildStdin>,
     reader: BufReader<ChildStdout>,
     stderr_buf: Arc<Mutex<Vec<u8>>>,
@@ -457,21 +466,26 @@ impl StdioRpcClient {
         client_name: Option<&str>,
         version: u32,
     ) -> Result<Self, RpcError> {
-        let mut child = Command::new(program.as_ref())
-            .args(args)
+        let mut cmd = Command::new(program.as_ref());
+        cmd.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
+            .stderr(Stdio::piped());
 
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| RpcError::Transport("failed to acquire child stdin".to_string()))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| RpcError::Transport("failed to acquire child stdout".to_string()))?;
+        let (mut child, registration) = procguard::spawn(&mut cmd, "stdio-rpc", Ownership::Owned)?;
+
+        let Some(stdin) = child.stdin.take() else {
+            let _ = registration.stop_and_reap(&mut child, Duration::ZERO);
+            return Err(RpcError::Transport(
+                "failed to acquire child stdin".to_string(),
+            ));
+        };
+        let Some(stdout) = child.stdout.take() else {
+            let _ = registration.stop_and_reap(&mut child, Duration::ZERO);
+            return Err(RpcError::Transport(
+                "failed to acquire child stdout".to_string(),
+            ));
+        };
         let stderr = child.stderr.take();
 
         let stderr_buf = Arc::new(Mutex::new(Vec::new()));
@@ -507,16 +521,17 @@ impl StdioRpcClient {
         .map_err(|e| RpcError::Protocol(format!("serialize HELLO: {e}")))?;
 
         if let Err(err) = write_frame(&mut writer, version, FrameKind::Hello, &hello_bytes) {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = registration.stop_and_reap(&mut child, Duration::ZERO);
+            if let Some(handle) = stderr_thread {
+                let _ = handle.join();
+            }
             return Err(err);
         }
 
         let reply = match read_frame(&mut reader) {
             Ok(frame) => frame,
             Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                let _ = registration.stop_and_reap(&mut child, Duration::ZERO);
                 if let Some(handle) = stderr_thread {
                     let _ = handle.join();
                 }
@@ -527,21 +542,32 @@ impl StdioRpcClient {
 
         match reply.kind {
             FrameKind::Ready => {
-                let ready: ReadyInfo = serde_json::from_slice(&reply.payload).map_err(|e| {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    RpcError::Protocol(format!("malformed READY payload: {e}"))
-                })?;
-                if ready.protocol != PROTOCOL_NAME {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                let ready: ReadyInfo = match serde_json::from_slice(&reply.payload) {
+                    Ok(info) => info,
+                    Err(e) => {
+                        let _ = registration.stop_and_reap(&mut child, Duration::ZERO);
+                        if let Some(handle) = stderr_thread {
+                            let _ = handle.join();
+                        }
+                        return Err(RpcError::Protocol(format!(
+                            "malformed READY payload: {}",
+                            sanitize_error_text(&e.to_string())
+                        )));
+                    }
+                };
+                if ready.protocol != PROTOCOL_NAME || ready.version != version {
+                    let _ = registration.stop_and_reap(&mut child, Duration::ZERO);
+                    if let Some(handle) = stderr_thread {
+                        let _ = handle.join();
+                    }
                     return Err(RpcError::Protocol(format!(
-                        "unexpected protocol {:?} (want {:?})",
-                        ready.protocol, PROTOCOL_NAME
+                        "unexpected protocol {:?} version {} (want {:?} version {})",
+                        ready.protocol, ready.version, PROTOCOL_NAME, version
                     )));
                 }
                 Ok(Self {
                     child,
+                    registration,
                     writer,
                     reader,
                     stderr_buf,
@@ -552,16 +578,17 @@ impl StdioRpcClient {
                 })
             }
             FrameKind::Err => {
-                let _ = child.kill();
-                let _ = child.wait();
+                let _ = registration.stop_and_reap(&mut child, Duration::ZERO);
                 if let Some(handle) = stderr_thread {
                     let _ = handle.join();
                 }
                 Err(decode_err_frame(&reply.payload, Some(version)))
             }
             other => {
-                let _ = child.kill();
-                let _ = child.wait();
+                let _ = registration.stop_and_reap(&mut child, Duration::ZERO);
+                if let Some(handle) = stderr_thread {
+                    let _ = handle.join();
+                }
                 Err(RpcError::Protocol(format!(
                     "expected READY or ERR during handshake, got {}",
                     other.as_str()
@@ -658,8 +685,9 @@ impl StdioRpcClient {
         }
         self.closed = true;
         let _ = self.writer.flush();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _ = self
+            .registration
+            .stop_and_reap(&mut self.child, Duration::ZERO);
         if let Some(handle) = self.stderr_thread.take() {
             let _ = handle.join();
         }
@@ -777,6 +805,19 @@ mod tests {
     }
 
     #[test]
+    fn sanitize_error_text_redacts_multiple_occurrences_of_same_prefix() {
+        let tok_a = format!("ghp_{}", "A".repeat(36));
+        let tok_b = format!("ghp_{}", "B".repeat(36));
+        let raw = format!("first={tok_a} second={tok_b} third=Bearer alpha Bearer beta");
+        let clean = sanitize_error_text(&raw);
+        assert!(!clean.contains(&tok_a));
+        assert!(!clean.contains(&tok_b));
+        assert!(!clean.contains("alpha"));
+        assert!(!clean.contains("beta"));
+        assert_eq!(clean.matches("[REDACTED]").count(), 4);
+    }
+
+    #[test]
     fn base64_encodes_rfc4648_vectors() {
         assert_eq!(encode_base64(b""), "");
         assert_eq!(encode_base64(b"f"), "Zg==");
@@ -843,6 +884,33 @@ done
                 assert_eq!(supported, vec![1]);
             }
             other => panic!("expected VersionMismatch, got {other:?}"),
+        }
+
+        // 3. READY frame advertising a mismatched protocol version is rejected
+        let mismatch_script_path = dir.join("mock-rpc-ready-mismatch.sh");
+        let mismatch_script = r#"#!/bin/sh
+IFS= read -r header || exit 0
+IFS= read -r length || exit 0
+dd bs=1 count="$length" 2>/dev/null >/dev/null
+ready='{"protocol":"dc-stdio-rpc","version":2,"component":"mock","methods":["ping"]}'
+printf 'DC-RPC/1 READY\n%d\n%s' "${#ready}" "$ready"
+"#;
+        std::fs::write(&mismatch_script_path, mismatch_script).unwrap();
+        let mut perms = std::fs::metadata(&mismatch_script_path)
+            .unwrap()
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&mismatch_script_path, perms).unwrap();
+
+        let err = StdioRpcClient::spawn(&mismatch_script_path, &[], Some("gitpulse-test"))
+            .err()
+            .expect("expected protocol error for mismatched READY version");
+        match err {
+            RpcError::Protocol(msg) => {
+                assert!(msg.contains("version 2"), "unexpected error: {msg}");
+                assert!(msg.contains("version 1"), "unexpected error: {msg}");
+            }
+            other => panic!("expected Protocol error, got {other:?}"),
         }
 
         let _ = std::fs::remove_dir_all(&dir);

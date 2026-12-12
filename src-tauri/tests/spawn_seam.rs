@@ -159,6 +159,14 @@ const ALLOWED: &[(&str, &str)] = &[
         "the canonical SSH seam: scrubs GITPULSE_* env vars and hands every \
          Command to process::run_bounded_capped with strict timeouts and output caps",
     ),
+    (
+        "src/stdio_rpc.rs",
+        "long-lived `dc-stdio-rpc/1` DevCouncil component child (`devmap`, `dcstore`, \
+         `dcverify`, `dcgrep` `serve-rpc`). Holding a descriptor-gate permit for the \
+         session's lifetime would starve git calls behind it. The file only builds the \
+         `Command`; `procguard::spawn` starts it under the inheritance lock (its own \
+         process group and quit sweep) and `Registration::stop_and_reap` stops it. Not git",
+    ),
 ];
 
 #[test]
