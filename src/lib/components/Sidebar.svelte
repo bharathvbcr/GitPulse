@@ -641,7 +641,7 @@
                   </span>
                 {/if}
               </button>
-              <LazyMount load={loadAgentCommitMenu} props={{ compact: true, align: "right" }} />
+              <LazyMount load={loadAgentCommitMenu} name="Agent commit menu" props={{ compact: true, align: "right" }} />
             </div>
           {/if}
           <div
@@ -1025,7 +1025,7 @@
           {dirtyCount}
         </button>
         {#if dirtyCount > 0}
-          <LazyMount load={loadAgentCommitMenu} props={{ compact: true, iconOnly: true, align: "left" }} />
+          <LazyMount load={loadAgentCommitMenu} name="Agent commit menu" props={{ compact: true, iconOnly: true, align: "left" }} />
         {/if}
         <button
           type="button"

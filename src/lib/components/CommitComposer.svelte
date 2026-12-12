@@ -126,7 +126,7 @@
       }
       const guard = createAsyncGuard();
       let cancelToken: string | null = null;
-      let cancelQuery: ((token: string) => Promise<void>) | null = null;
+      let cancelQuery: ((token: string) => Promise<unknown>) | null = null;
       blastGuard = {
         isLive: () => guard.isLive(),
         cancel: () => {
@@ -537,6 +537,7 @@
       </div>
       <LazyMount
         load={loadMarkdownBody}
+        name="Verdict detail"
         props={{
           source: verdictDetail(lastVerdict),
           class: "text-micro text-textMuted pl-4",

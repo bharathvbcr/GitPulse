@@ -49,7 +49,7 @@ const generation = beginGeneration();
  * stops it before its next file.
  */
 let inflightCancelToken: string | null = null;
-let cancelInflight: ((token: string) => Promise<void>) | null = null;
+let cancelInflight: ((token: string) => Promise<unknown>) | null = null;
 
 function abandonInflightPreview(): void {
   const token = inflightCancelToken;

@@ -2031,6 +2031,7 @@
     <!-- First-run coach mark onboarding tip -->
     <LazyMount
       load={loadCoachMark}
+      name="Coach mark"
       props={{
         id: "coach-palette",
         title: "Command palette",
@@ -2140,7 +2141,7 @@
   {/if}
 
   {#if dropActive}
-    <LazyMount load={loadDropOverlay} />
+    <LazyMount load={loadDropOverlay} name="Drop overlay" />
   {/if}
 
   <!-- Overlay widgets: repo views stay in the pane boundaries above. Prompt

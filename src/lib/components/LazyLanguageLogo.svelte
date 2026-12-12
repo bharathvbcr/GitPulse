@@ -13,4 +13,4 @@
   } = $props();
 </script>
 
-<LazyMount load={loadLanguageLogo} props={{ filePath, size, class: className }} />
+<LazyMount load={loadLanguageLogo} name="Language logo" props={{ filePath, size, class: className }} />
