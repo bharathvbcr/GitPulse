@@ -58,9 +58,13 @@ export async function submitDevicePushTokenToRelay(params: {
   readonly fetchImpl?: RelayFetchImpl;
   readonly now?: () => number;
   readonly path?: string;
+  readonly shouldCommit?: () => boolean;
 }): Promise<boolean> {
   const trimmedToken = params.token.trim();
   if (!trimmedToken) {
+    return false;
+  }
+  if (params.shouldCommit && !params.shouldCommit()) {
     return false;
   }
 
@@ -80,6 +84,11 @@ export async function submitDevicePushTokenToRelay(params: {
   const now = params.now ?? (() => Date.now());
   const signedHeaders = await crypto.signRelayRequest("PUT", normalizedPath, now(), bodyB64);
   assertNoRawKeyMaterial(signedHeaders, "signRelayRequest");
+
+  // Re-check generation guard after async Ed25519 signing so a stale lookup never sends.
+  if (params.shouldCommit && !params.shouldCommit()) {
+    return false;
+  }
 
   const fetchFn =
     params.fetchImpl ??
@@ -140,6 +149,7 @@ export async function registerDevicePushToken(
     fetchImpl: options.fetchImpl,
     now: options.now,
     path: options.path,
+    shouldCommit: options.shouldCommit,
   });
 
   if (!ok) {

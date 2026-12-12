@@ -155,35 +155,88 @@ export function ControlPlaneProvider({
     }
   }, [pairedHost?.hostId, pairedHost?.remoteCertJson]);
 
+  const inFlightDenialsRef = useRef(new Set<string>());
+  const deferredResponsesRef = useRef<Map<string, NotificationResponseLike>>(new Map());
+
   // Request notification permissions, retrieve native APNs/FCM token, and register with relay
   // using Ed25519 headers from WaylodeCrypto.signRelayRequest once device keys are ready.
+  // Serializes initial registration and token refreshes so an older lookup cannot overwrite a newer token,
+  // and retries transient relay/network failures with bounded exponential backoff.
   useEffect(() => {
     if (!deviceKeys) return;
     let active = true;
     let registrationGen = 0;
+    let registrationChain: Promise<void> = Promise.resolve();
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let tokenSubRemove: (() => void) | undefined;
+
+    const enqueue = (task: () => Promise<void>) => {
+      registrationChain = registrationChain.then(task, task);
+    };
 
     try {
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       const Notifications = require("expo-notifications") as PushNotificationsPermissionsModule;
 
-      const initialGen = ++registrationGen;
-      void registerDevicePushToken({
-        notifications: Notifications,
-        relayWsBaseUrl,
-        shouldCommit: () => active && registrationGen === initialGen,
-      }).catch(() => {});
+      const scheduleInitialRegistration = (attempt: number) => {
+        const myGen = ++registrationGen;
+        enqueue(async () => {
+          if (!active || registrationGen !== myGen) return;
+          try {
+            const res = await registerDevicePushToken({
+              notifications: Notifications,
+              relayWsBaseUrl,
+              shouldCommit: () => active && registrationGen === myGen,
+            });
+            if (!res.registered && res.reason === "relay_error" && active && registrationGen === myGen) {
+              if (attempt < 3) {
+                const delayMs = 2000 * 2 ** attempt;
+                retryTimer = setTimeout(() => scheduleInitialRegistration(attempt + 1), delayMs);
+              } else {
+                console.warn("[Waylode] Push token registration failed after retries (relay_error).");
+              }
+            }
+          } catch (err) {
+            if (!active || registrationGen !== myGen) return;
+            if (attempt < 3) {
+              const delayMs = 2000 * 2 ** attempt;
+              retryTimer = setTimeout(() => scheduleInitialRegistration(attempt + 1), delayMs);
+            } else {
+              console.warn("[Waylode] Push token registration failed after retries:", err);
+            }
+          }
+        });
+      };
+
+      scheduleInitialRegistration(0);
 
       const tokenSub = Notifications.addPushTokenListener?.((refreshed) => {
         const token = typeof refreshed?.data === "string" ? refreshed.data.trim() : "";
         if (!token) return;
+        if (retryTimer !== null) {
+          clearTimeout(retryTimer);
+          retryTimer = null;
+        }
         const refreshGen = ++registrationGen;
-        if (!active || registrationGen !== refreshGen) return;
-        void submitDevicePushTokenToRelay({
-          relayWsBaseUrl,
-          platform: normalizePushPlatform(String(refreshed.type ?? "")),
-          token,
-        }).catch(() => {});
+        const platform = normalizePushPlatform(String(refreshed.type ?? ""));
+        enqueue(async () => {
+          if (!active || registrationGen !== refreshGen) return;
+          try {
+            const ok = await submitDevicePushTokenToRelay({
+              relayWsBaseUrl,
+              platform,
+              token,
+              shouldCommit: () => active && registrationGen === refreshGen,
+            });
+            if (!ok && active && registrationGen === refreshGen) {
+              console.warn("[Waylode] Refreshed push token registration returned non-OK from relay.");
+            }
+          } catch (err) {
+            if (active && registrationGen === refreshGen) {
+              console.warn("[Waylode] Refreshed push token registration failed:", err);
+            }
+          }
+        });
       });
       tokenSubRemove = () => tokenSub?.remove();
     } catch {
@@ -193,15 +246,38 @@ export function ControlPlaneProvider({
     return () => {
       active = false;
       registrationGen += 1;
+      if (retryTimer !== null) {
+        clearTimeout(retryTimer);
+      }
       tokenSubRemove?.();
     };
   }, [deviceKeys, relayWsBaseUrl]);
 
-  // Drain queued Android pending denials once the encrypted tunnel connects.
+  // Drain queued Android pending denials and any deferred foreground notification denials
+  // once the encrypted tunnel connects.
   useEffect(() => {
     if (state.connectionState !== "connected") return;
-    void drainPendingDenials({ client }).catch(() => {});
-  }, [client, state.connectionState]);
+    void drainPendingDenials({
+      client,
+      inFlightTicketIds: inFlightDenialsRef.current,
+    }).catch(() => {});
+
+    if (deferredResponsesRef.current.size > 0) {
+      const pending = Array.from(deferredResponsesRef.current.entries());
+      for (const [key, deferredResponse] of pending) {
+        void handleApprovalNotificationResponse({
+          response: deferredResponse,
+          client,
+        })
+          .then((outcome) => {
+            if (outcome !== "deferred") {
+              deferredResponsesRef.current.delete(key);
+            }
+          })
+          .catch(() => {});
+      }
+    }
+  }, [client, state.connectionState, state.openTickets.length]);
 
   // Register lock-screen notification categories (Opus M1: Deny & Deny+Stop ONLY — NEVER Approve),
   // handle warm & cold notification tap deep-linking to /approvals/[ticketId], and drain Android
@@ -211,7 +287,6 @@ export function ControlPlaneProvider({
     let subRemove: (() => void) | undefined;
     let appStateRemove: (() => void) | undefined;
     const handledResponseKeys = new Set<string>();
-    const inFlightDenials = new Set<string>();
 
     const resolveRouter = (): ApprovalRouterLike | null => {
       try {
@@ -226,7 +301,7 @@ export function ControlPlaneProvider({
     const runDrainPendingDenials = () => {
       void drainPendingDenials({
         client,
-        inFlightTicketIds: inFlightDenials,
+        inFlightTicketIds: inFlightDenialsRef.current,
       }).catch(() => {});
     };
 
@@ -257,7 +332,16 @@ export function ControlPlaneProvider({
           client,
           router: resolveRouter(),
           defaultActionIdentifier: defaultActionId,
-        }).catch(() => {});
+        })
+          .then((outcome) => {
+            if (outcome === "deferred") {
+              handledResponseKeys.delete(responseKey);
+              deferredResponsesRef.current.set(responseKey, response);
+            }
+          })
+          .catch(() => {
+            handledResponseKeys.delete(responseKey);
+          });
       };
 
       // Warm launch / background resume tap or lock-screen Deny response

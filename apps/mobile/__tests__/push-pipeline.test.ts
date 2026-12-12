@@ -508,7 +508,10 @@ describe("Requirement 3 & 7: Notification tap deep linking and lock-screen Deny 
     const processed = await drainPendingDenials({
       client: {
         getState: () => ({ openTickets: [], connectionState: "connected" }),
-        submitApprovalDecision: (signed) => submitted.push(signed),
+        submitApprovalDecision: (signed) => {
+          submitted.push(signed);
+          return true;
+        },
       },
       nowSec: () => 1_800_000_100,
     });
@@ -520,36 +523,43 @@ describe("Requirement 3 & 7: Notification tap deep linking and lock-screen Deny 
     expect(cleared).toEqual(["host-1:tkt-55"]);
   });
 
-  it("rejects unverified notification Deny actions and allows authenticated previews", async () => {
-    const submitApprovalDecision = vi.fn();
+  it("rejects unverified notification Deny actions (including forged preview_authenticated) and allows trusted openTickets or verified previews", async () => {
+    const submitApprovalDecision = vi.fn(() => true);
+    const requestInboxSnapshot = vi.fn();
     __setWaylodeCryptoBindingForTests(makeMockBinding());
 
-    const unverifiedOutcome = await handleApprovalNotificationResponse({
+    // Even if an attacker injects preview_authenticated: true into push data, it must be ignored
+    // without a trusted openTickets match or independently verified preview.
+    const forgedOutcome = await handleApprovalNotificationResponse({
       response: {
         actionIdentifier: ACTION_DENY_ID,
         notification: {
           request: {
-            identifier: "notif-unverified",
+            identifier: "notif-forged",
             content: {
               data: {
                 ticket_id: "host-1:tkt-spoofed",
                 host_id: "host-1",
                 input_sha256: "f".repeat(64),
                 expires_at: 1_800_000_900,
+                preview_authenticated: true,
               },
             },
           },
         },
       },
       client: {
-        getState: () => ({ openTickets: [] }),
-        requestInboxSnapshot: vi.fn(),
+        getState: () => ({ openTickets: [], connectionState: "connected" }),
+        requestInboxSnapshot,
         submitApprovalDecision,
       },
+      nowSec: () => 1_800_000_100,
     });
-    expect(unverifiedOutcome).toBe("ignored");
+    expect(forgedOutcome).toBe("ignored");
+    expect(requestInboxSnapshot).toHaveBeenCalledTimes(1);
     expect(submitApprovalDecision).not.toHaveBeenCalled();
 
+    // Independently verified preview metadata is accepted when connected
     const verifiedOutcome = await handleApprovalNotificationResponse({
       response: {
         actionIdentifier: ACTION_DENY_ID,
@@ -559,23 +569,93 @@ describe("Requirement 3 & 7: Notification tap deep linking and lock-screen Deny 
             content: {
               data: {
                 ticket_id: "host-1:tkt-auth",
-                host_id: "host-1",
-                input_sha256: "e".repeat(64),
-                expires_at: 1_800_000_900,
-                preview_authenticated: true,
               },
             },
           },
         },
       },
       client: {
-        getState: () => ({ openTickets: [] }),
-        requestInboxSnapshot: vi.fn(),
+        getState: () => ({ openTickets: [], connectionState: "connected" }),
+        requestInboxSnapshot,
         submitApprovalDecision,
       },
+      resolveAuthenticatedPreview: async (ticketId) => ({
+        ticket_id: ticketId,
+        host_id: "host-1",
+        input_sha256: "e".repeat(64),
+        expires_at: 1_800_000_900,
+      }),
+      nowSec: () => 1_800_000_100,
     });
     expect(verifiedOutcome).toBe("denied");
     expect(submitApprovalDecision).toHaveBeenCalledTimes(1);
+
+    // Returns "deferred" when tunnel is disconnected so caller retains and retries on reconnect
+    const deferredOutcome = await handleApprovalNotificationResponse({
+      response: {
+        actionIdentifier: ACTION_DENY_ID,
+        notification: {
+          request: {
+            identifier: "notif-deferred",
+            content: {
+              data: {
+                ticket_id: "host-1:tkt-auth",
+              },
+            },
+          },
+        },
+      },
+      client: {
+        getState: () => ({ openTickets: [], connectionState: "disconnected" }),
+        requestInboxSnapshot,
+        submitApprovalDecision,
+      },
+      resolveAuthenticatedPreview: async (ticketId) => ({
+        ticket_id: ticketId,
+        host_id: "host-1",
+        input_sha256: "e".repeat(64),
+        expires_at: 1_800_000_900,
+      }),
+      nowSec: () => 1_800_000_100,
+    });
+    expect(deferredOutcome).toBe("deferred");
+    expect(submitApprovalDecision).toHaveBeenCalledTimes(1);
+  });
+
+  it("retains queued pending denial when submitApprovalDecision returns false (disconnect during signing)", async () => {
+    const queue: PendingDenialEntry[] = [
+      {
+        ticket_id: "host-1:tkt-race",
+        host_id: "host-1",
+        input_sha256: "a".repeat(64),
+        decision: "deny",
+        expires_at: 1_800_000_900,
+        created_at_ms: 1_800_000_000_000,
+      },
+    ];
+    const cleared: string[] = [];
+
+    __setWaylodeCryptoBindingForTests(
+      makeMockBinding({
+        async getPendingDenials() {
+          return [...queue];
+        },
+        async clearPendingDenial(ticketId) {
+          cleared.push(ticketId);
+        },
+      }),
+    );
+
+    const processed = await drainPendingDenials({
+      client: {
+        getState: () => ({ openTickets: [], connectionState: "connected" }),
+        submitApprovalDecision: () => false,
+      },
+      nowSec: () => 1_800_000_100,
+    });
+
+    expect(processed).toHaveLength(0);
+    expect(cleared).toEqual([]);
   });
 
   it("discards expired pending denials without signing and preserves queued denials while disconnected", async () => {
@@ -614,7 +694,10 @@ describe("Requirement 3 & 7: Notification tap deep linking and lock-screen Deny 
     const processedWhileDisconnected = await drainPendingDenials({
       client: {
         getState: () => ({ openTickets: [], connectionState: "disconnected" }),
-        submitApprovalDecision: (signed) => submitted.push(signed),
+        submitApprovalDecision: (signed) => {
+          submitted.push(signed);
+          return true;
+        },
       },
       nowSec: () => 1_800_000_000,
     });
@@ -689,14 +772,20 @@ describe("Requirement 4: Expo prebuild wiring for iOS Xcode NSE target and Andro
           v?.name?.replace(/^"|"$/g, "") === "WaylodeNotificationService",
       );
       expect(nseTargets).toHaveLength(1);
+      // Verify single CopyFiles embed phase and single PBXTargetDependency (no duplicate .appex embed)
+      const copyPhases = writtenPbx.match(/isa = PBXCopyFilesBuildPhase;/g) ?? [];
+      const targetDeps = writtenPbx.match(/isa = PBXTargetDependency;/g) ?? [];
+      expect(copyPhases).toHaveLength(1);
+      expect(targetDeps).toHaveLength(1);
       expect(writtenPbx).toContain("WaylodeNotificationService.appex");
-      expect(writtenPbx).toContain("Embed App Extensions");
-      expect(writtenPbx).toContain("PBXTargetDependency");
       expect(writtenPbx).toContain("WaylodeProtocol.xcframework");
       expect(writtenPbx).toContain("WaylodeNotificationService/WaylodeNotificationService.entitlements");
       expect(writtenPbx).toContain("WaylodeNotificationService/Info.plist");
       expect(writtenPbx).toContain("com.gitpulse.mobile.NotificationService");
       expect(writtenPbx).not.toMatch(/hermes\.xcframework|ReactNative/i);
+      expect((modded as unknown as { ios?: { infoPlist?: Record<string, unknown> } }).ios?.infoPlist?.WaylodeAppGroup).toBe(
+        WAYLODE_IOS_APP_GROUP,
+      );
 
       await modded.mods!.android!.dangerous!({
         modRequest: { projectRoot: tmpRoot, platformProjectRoot: androidRoot },
@@ -764,6 +853,7 @@ describe("Requirement 5 & 6: Pinned host key persistence and bounded Android JNI
     expect(swiftModule).toContain('AsyncFunction("pinHostEd25519PubKey")');
     expect(swiftModule).toContain("gitpulse.host.\\(trimmedHost).ed25519_pub");
     expect(swiftModule).toContain("kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly");
+    expect(swiftModule).toContain("WaylodeAppGroup");
 
     const kotlinModule = fs.readFileSync(
       path.join(

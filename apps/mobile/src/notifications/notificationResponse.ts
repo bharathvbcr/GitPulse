@@ -34,7 +34,14 @@ export interface ApprovalResponseClientLike {
     readonly connectionState?: string;
   };
   requestInboxSnapshot: () => void;
-  submitApprovalDecision: (signed: SignedApprovalDecision) => void;
+  submitApprovalDecision: (signed: SignedApprovalDecision) => boolean | void;
+}
+
+export interface VerifiedPreviewMetadata {
+  readonly ticket_id: string;
+  readonly host_id: string;
+  readonly input_sha256: string;
+  readonly expires_at?: number;
 }
 
 export interface NotificationCryptoLike {
@@ -71,9 +78,12 @@ export function extractTicketIdFromNotificationData(
  * Handles both default tap actions (warm and cold launch) and lock-screen Deny / Deny & Stop
  * actions from `expo-notifications`.
  *
- * Security invariant (Opus M1): NEVER signs `allow_once` from a notification response.
- * Default taps open `/approvals/[ticketId]` (and request a snapshot if not yet loaded)
- * where the user reviews the full canonical bytes in the native confirmation sheet.
+ * Security invariants:
+ * - Opus M1: NEVER signs `allow_once` from a notification response.
+ * - Never trusts a raw `data.preview_authenticated` flag from the push payload; requires either
+ *   a trusted `openTickets` match or an independently verified preview from `resolveAuthenticatedPreview`.
+ * - Returns `"deferred"` (without claiming `"denied"`) if the control-plane tunnel is disconnected
+ *   or `submitApprovalDecision` reports `false`, so callers can retain and retry on reconnect.
  */
 export async function handleApprovalNotificationResponse(params: {
   readonly response: NotificationResponseLike;
@@ -81,11 +91,17 @@ export async function handleApprovalNotificationResponse(params: {
   readonly router?: ApprovalRouterLike | null;
   readonly crypto?: Pick<NotificationCryptoLike, "signDenyWithoutApprove">;
   readonly defaultActionIdentifier?: string;
-}): Promise<"navigated" | "denied" | "ignored"> {
+  readonly resolveAuthenticatedPreview?: (
+    ticketId: string,
+    data: Record<string, unknown>,
+  ) => Promise<VerifiedPreviewMetadata | null> | VerifiedPreviewMetadata | null;
+  readonly nowSec?: () => number;
+}): Promise<"navigated" | "denied" | "deferred" | "ignored"> {
   const { response, client, router } = params;
   const actionId = response.actionIdentifier;
   const defaultId = params.defaultActionIdentifier ?? DEFAULT_NOTIFICATION_ACTION_ID;
   const data = response.notification.request.content.data ?? {};
+  const nowSec = params.nowSec ?? (() => Math.floor(Date.now() / 1000));
 
   if (actionId === defaultId) {
     const ticketId = extractTicketIdFromNotificationData(data);
@@ -111,11 +127,15 @@ export async function handleApprovalNotificationResponse(params: {
     return "ignored";
   }
 
-  // Only allow Deny signing if the ticket matches trusted openTickets state or was
-  // explicitly authenticated by the native NSE after Ed25519 + X25519 preview decryption.
-  const trustedTicket = client.getState().openTickets.find((t) => t.ticket_id === ticketId);
-  const previewAuthenticated = data.preview_authenticated === true;
-  if (!trustedTicket && !previewAuthenticated) {
+  // Only accept Deny metadata from trusted `openTickets` state or an independently verified
+  // local preview source (never from a push-supplied `preview_authenticated` boolean).
+  const state = client.getState();
+  const trustedTicket = state.openTickets.find((t) => t.ticket_id === ticketId);
+  const verifiedPreview = trustedTicket
+    ? null
+    : await params.resolveAuthenticatedPreview?.(ticketId, data);
+  if (!trustedTicket && !verifiedPreview) {
+    client.requestInboxSnapshot();
     return "ignored";
   }
 
@@ -127,24 +147,30 @@ export async function handleApprovalNotificationResponse(params: {
         : "";
   const rawInputSha256 = typeof data.input_sha256 === "string" ? data.input_sha256.trim() : "";
 
-  if (trustedTicket) {
-    if (rawHostId && rawHostId !== trustedTicket.host_id) {
-      return "ignored";
-    }
-    if (rawInputSha256 && rawInputSha256 !== trustedTicket.input_sha256) {
-      return "ignored";
-    }
+  const trustedSource = trustedTicket ?? verifiedPreview!;
+  if (rawHostId && rawHostId !== trustedSource.host_id) {
+    return "ignored";
+  }
+  if (rawInputSha256 && rawInputSha256 !== trustedSource.input_sha256) {
+    return "ignored";
   }
 
-  const hostId = trustedTicket ? trustedTicket.host_id : rawHostId;
-  const inputSha256 = trustedTicket ? trustedTicket.input_sha256 : rawInputSha256;
-  const expiresAt = trustedTicket
-    ? trustedTicket.expires_at
-    : typeof data.expires_at === "number" && Number.isFinite(data.expires_at)
-      ? data.expires_at
-      : Math.floor(Date.now() / 1000) + 300;
+  const hostId = trustedSource.host_id;
+  const inputSha256 = trustedSource.input_sha256;
+  const expiresAt =
+    typeof trustedSource.expires_at === "number" && Number.isFinite(trustedSource.expires_at)
+      ? trustedSource.expires_at
+      : nowSec() + 300;
   if (!hostId || !inputSha256) {
     return "ignored";
+  }
+  if (expiresAt > 0 && expiresAt <= nowSec()) {
+    return "ignored";
+  }
+
+  // Defer signing & dispatch if the encrypted tunnel is not currently connected.
+  if (state.connectionState && state.connectionState !== "connected") {
+    return "deferred";
   }
 
   const decision = actionId === ACTION_DENY_AND_INTERRUPT_ID ? "deny_and_interrupt" : "deny";
@@ -156,7 +182,16 @@ export async function handleApprovalNotificationResponse(params: {
     decision,
     expires_at: expiresAt,
   });
-  client.submitApprovalDecision(signed);
+
+  // Re-check connection state after biometric await and verify tunnel accepted the frame.
+  const postSignState = client.getState().connectionState;
+  if (postSignState && postSignState !== "connected") {
+    return "deferred";
+  }
+  const accepted = client.submitApprovalDecision(signed);
+  if (accepted === false) {
+    return "deferred";
+  }
   return "denied";
 }
 
@@ -164,7 +199,8 @@ export async function handleApprovalNotificationResponse(params: {
  * Drains queued Android lock-screen Deny actions persisted by
  * `WaylodeNotificationActionReceiver` in `gitpulse_pending_denials`, signs each
  * with hardware P-256 (`signDenyWithoutApprove`), transmits `approval_decide`
- * over the encrypted tunnel, and clears the persisted entry.
+ * over the encrypted tunnel, and clears the persisted entry ONLY after the
+ * tunnel accepts the decision.
  */
 export async function drainPendingDenials(params: {
   readonly client: Pick<ApprovalResponseClientLike, "submitApprovalDecision"> &
@@ -209,7 +245,15 @@ export async function drainPendingDenials(params: {
         decision: entry.decision,
         expires_at: entry.expires_at,
       });
-      params.client.submitApprovalDecision(signed);
+      // Re-check connection state after biometric signing; keep entry queued if disconnected.
+      const postSignState = params.client.getState?.().connectionState;
+      if (postSignState && postSignState !== "connected") {
+        continue;
+      }
+      const accepted = params.client.submitApprovalDecision(signed);
+      if (accepted === false) {
+        continue;
+      }
       await crypto.clearPendingDenial(entry.ticket_id);
       processed.push(entry);
     } finally {

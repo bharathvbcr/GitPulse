@@ -137,7 +137,7 @@ export const WaylodeCrypto = {
   async getPendingDenials(): Promise<PendingDenialEntry[]> {
     const binding = resolveNativeBinding();
     if (typeof binding.getPendingDenials !== "function") {
-      return [];
+      throw new Error("Fail-closed: Native getPendingDenials unavailable in this build.");
     }
     const entries = await binding.getPendingDenials();
     assertNoRawKeyMaterial(entries, "getPendingDenials");
@@ -156,7 +156,7 @@ export const WaylodeCrypto = {
     if (!ticketId.trim()) return;
     const binding = resolveNativeBinding();
     if (typeof binding.clearPendingDenial !== "function") {
-      return;
+      throw new Error("Fail-closed: Native clearPendingDenial unavailable in this build.");
     }
     await binding.clearPendingDenial(ticketId);
   },

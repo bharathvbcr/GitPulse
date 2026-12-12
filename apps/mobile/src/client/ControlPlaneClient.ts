@@ -258,10 +258,11 @@ export class ControlPlaneClient {
   /**
    * Sends a hardware-signed P-256 `approval_decide` event over the tunnel.
    * Enforces Opus P0-4 before serialization (rejects `updatedInput`/`updatedPermissions`).
+   * Returns `true` if the encrypted frame was handed to an active tunnel, or `false` if disconnected.
    */
-  submitApprovalDecision(signedDecision: SignedApprovalDecision): void {
+  submitApprovalDecision(signedDecision: SignedApprovalDecision): boolean {
     assertValidSignedApprovalDecision(signedDecision);
-    this.sendControlFrame({
+    return this.sendControlFrame({
       type: "approval_decide",
       decision: signedDecision,
     });
@@ -611,11 +612,12 @@ export class ControlPlaneClient {
     });
   }
 
-  private sendControlFrame(payload: Record<string, unknown>): void {
+  private sendControlFrame(payload: Record<string, unknown>): boolean {
     if (!this.tunnel) {
-      return;
+      return false;
     }
     this.tunnel.sendEncryptedEvent(payload);
+    return true;
   }
 
   private scheduleReconnect(): void {

@@ -180,6 +180,10 @@ export function withWaylodePushExtensions<T extends ExpoConfig>(
     ios: {
       ...config.ios,
       entitlements: iosEntitlements,
+      infoPlist: {
+        ...(config.ios?.infoPlist ?? {}),
+        WaylodeAppGroup: plan.iosAppGroup,
+      },
     },
     extra: {
       ...(config.extra ?? {}),
@@ -322,25 +326,15 @@ export function withWaylodePushExtensions<T extends ExpoConfig>(
           xcodeProject.addBuildPhase?.([], "PBXFrameworksBuildPhase", "Frameworks", targetUuid);
 
           // Link pure Rust WaylodeProtocol.xcframework into the NSE target (NEVER React Native / Hermes).
+          // Note: `xcode@4.0.0`'s `addTarget(extName, "app_extension", ...)` already creates
+          // the CopyFiles embed phase for `WaylodeNotificationService.appex` and adds the
+          // PBXTargetDependency on the main app target, so we must not duplicate them here.
           xcodeProject.addFramework?.(xcframeworkRelPath, {
             target: targetUuid,
             customFramework: true,
             embed: false,
             link: true,
           });
-
-          // Establish target dependency and embed the .appex in the main app target.
-          const mainTargetUuid = xcodeProject.getFirstTarget?.()?.uuid;
-          if (mainTargetUuid && mainTargetUuid !== targetUuid) {
-            xcodeProject.addTargetDependency?.(mainTargetUuid, [targetUuid]);
-            xcodeProject.addBuildPhase?.(
-              [`${extName}.appex`],
-              "PBXCopyFilesBuildPhase",
-              "Embed App Extensions",
-              mainTargetUuid,
-              "app_extension",
-            );
-          }
         }
 
         // Apply App Group entitlements, Info.plist, bundle ID, and framework search paths to NSE build configs.

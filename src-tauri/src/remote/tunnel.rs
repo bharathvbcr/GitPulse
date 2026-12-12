@@ -993,7 +993,42 @@ pub async fn run_host_tunnel_once_with_tickets(
                             }
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // Recover missed ticket-opened broadcasts by emitting wake pushes for
+                        // currently open approval tickets from the authoritative snapshot provider.
+                        for open_ticket in snapshot_provider.open_approvals() {
+                            let summary = ApprovalTicketSummary {
+                                ticket_id: open_ticket.ticket_id,
+                                host_id: open_ticket.host_id,
+                                session_id: open_ticket.session_id,
+                                dedup_key: open_ticket.dedup_key,
+                                tool_name: open_ticket.tool_name,
+                                tool_summary: open_ticket.summary.unwrap_or_default(),
+                                cwd: open_ticket.cwd,
+                                input_sha256: open_ticket.input_sha256,
+                                canonical_input: String::new(),
+                                waiter_count: 1,
+                                issued_at: open_ticket.issued_at,
+                                expires_at: open_ticket.expires_at,
+                            };
+                            snapshot_seq = snapshot_seq.saturating_add(1);
+                            let wake_frames = {
+                                let mgr = noise_mgr
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                mgr.build_approval_wake_frames(&seed, &summary, snapshot_seq)
+                            };
+                            for wake_msg in wake_frames {
+                                if let Ok(json) = serde_json::to_string(&wake_msg) {
+                                    if let Err(e) = ws_sink.send(Message::Text(json.into())).await {
+                                        return TunnelSessionEnd::TransportError(format!(
+                                            "ws send wake_push (lag recovery): {e}"
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
                     Err(broadcast::error::RecvError::Closed) => {
                         ticket_opened_rx = None;
                     }

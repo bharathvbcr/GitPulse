@@ -19,7 +19,15 @@ import UIKit
 ///
 /// Invariant: Raw private key bytes NEVER cross the JS bridge.
 public final class WaylodeCryptoModule: Module {
-    static let appGroup = "group.com.gitpulse.mobile"
+    static var appGroup: String {
+        if let configured = Bundle.main.object(forInfoDictionaryKey: "WaylodeAppGroup") as? String {
+            let trimmed = configured.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return "group.com.gitpulse.mobile"
+    }
     static let approvalP256Tag = "com.gitpulse.mobile.approval.p256.v1"
     static let ed25519KeyAccount = "gitpulse.identity.ed25519.v1"
     static let x25519KeyAccount = "gitpulse.identity.x25519.v1"
