@@ -1175,3 +1175,80 @@ fn mavi_branch_attempts_are_watched_and_matched_for_ci() {
         "failed CI on mavi/ branch should emit native failure notice"
     );
 }
+
+#[test]
+fn mavi_sibling_worktree_run_is_matched_by_common_dir() {
+    const MAVI_BRANCH: &str = "mavi/sibling-wt-1234";
+    let world = world();
+    let repo = crate::test_support::git_repo();
+    let local = intake::resolve(repo.path().to_str().unwrap()).unwrap();
+    let repository = intake::register(&world.store, &local, "repo-sib", "register-sib").unwrap()
+        ["repository"]
+        .clone();
+    let repository_id = repository["id"].as_str().unwrap().to_owned();
+    query(
+        &world.store,
+        "items.put",
+        &json!({
+            "id": "task-sib",
+            "request_id": "task-sib",
+            "expected_revision": 0,
+            "title": "Task sib",
+            "repository_ids": [repository_id],
+            "primary_repository_id": repository_id,
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Create a sibling worktree directory outside `repo.path()` and record a run whose
+    // cwd is the sibling worktree while git_common_dir points to `repo.path()/.git`.
+    let sibling = tempfile::tempdir().unwrap();
+    let wt_path = sibling.path().join("app.wt-sibling");
+    crate::test_support::git_in(
+        repo.path(),
+        &[
+            "worktree",
+            "add",
+            "-b",
+            MAVI_BRANCH,
+            wt_path.to_str().unwrap(),
+        ],
+    );
+    let root = repo.path().canonicalize().unwrap();
+    let common_dir = root.join(".git");
+    let wt_canon = wt_path.canonicalize().unwrap();
+    let input = json!({
+        "id": "run-sib-wt",
+        "request_id": "prepare-sib-wt",
+        "expected_revision": 0,
+        "task_id": "task-sib",
+        "source_revision": 1,
+        "repository_id": repository_id,
+        "repository_revision": repository["revision"],
+        "provider": "claude",
+        "permission_mode": "ask",
+        "cwd": wt_canon,
+        "git_dir": common_dir,
+        "git_common_dir": common_dir,
+        "head_ref": format!("refs/heads/{MAVI_BRANCH}"),
+        "head_oid": sha('b'),
+        "max_active_runs": 64,
+    });
+    query(&world.store, "runs.prepare", &input.to_string()).unwrap();
+
+    // Matching from the main checkout should still find the sibling worktree run via git_common_dir.
+    let found = attempt_in(&world.store, repo.path(), MAVI_BRANCH)
+        .unwrap()
+        .expect("sibling Mavi worktree should match from main checkout");
+    assert_eq!(found.run_id, "run-sib-wt");
+    assert_eq!(found.task_id, "task-sib");
+    assert_eq!(found.branch, MAVI_BRANCH);
+
+    // An unrelated repository must not match.
+    let other = world.attempt("other", Some("gitpulse/other-1"));
+    assert_eq!(
+        attempt_in(&world.store, other.path(), MAVI_BRANCH).unwrap(),
+        None
+    );
+}

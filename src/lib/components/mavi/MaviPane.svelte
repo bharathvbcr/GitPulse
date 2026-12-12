@@ -212,12 +212,12 @@
 
   async function refreshWorktreeBar(targetRoot: string | null) {
     const token = worktreeGen.next();
-    if (!targetRoot) {
+    if (!targetRoot || (worktreeState && worktreeState.root !== targetRoot)) {
       worktreeState = null;
       branchCi = { available: false, summary: null };
       landConfirm = false;
-      return;
     }
+    if (!targetRoot) return;
     try {
       const wt = await inspectMaviWorktree(targetRoot);
       if (!worktreeGen.isCurrent(token)) return;
@@ -535,6 +535,27 @@
     void $repoStore.generation;
     void thread?.turn;
     void refreshWorktreeBar(targetRoot);
+  });
+
+  // Periodically refresh GitHub Actions CI status while a local worktree bar is visible.
+  $effect(() => {
+    if (showNew || !worktreeState || !branchCi.available) return;
+    const { root, branch } = worktreeState;
+    const periodMs = branchCi.summary?.outcome === "in_flight" ? 15_000 : 60_000;
+    let cancelled = false;
+    const timer = setInterval(() => {
+      void loadMaviBranchCi(root, branch)
+        .then((ci) => {
+          if (!cancelled && worktreeState?.root === root && worktreeState?.branch === branch) {
+            branchCi = ci;
+          }
+        })
+        .catch(() => {});
+    }, periodMs);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
   });
 
   // Which open requests are on screen in this pane. The composer's "waiting

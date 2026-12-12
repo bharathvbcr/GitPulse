@@ -167,7 +167,7 @@ describe("MaviWorktreeBar rendering", () => {
     expect(body).not.toContain('data-testid="mavi-wt-dirty-prompt"');
   });
 
-  it("hides Land and shows a commit prompt when the worktree has uncommitted changes", () => {
+  it("hides Land, disables Create PR, and shows a commit prompt when the worktree has uncommitted changes", () => {
     const { body } = render(MaviWorktreeBar, {
       props: {
         worktree: DIRTY_WT,
@@ -179,6 +179,8 @@ describe("MaviWorktreeBar rendering", () => {
     expect(body).toContain('data-testid="mavi-wt-dirty-prompt"');
     expect(body).toContain("3 uncommitted files");
     expect(body).toContain('data-testid="mavi-wt-commit-btn"');
+    expect(body).toContain('data-testid="mavi-wt-pr-btn"');
+    expect(body).toContain("Commit uncommitted changes before creating a pull request");
     expect(body).not.toContain('data-testid="mavi-wt-land-btn"');
   });
 
@@ -290,22 +292,29 @@ describe("Mavi worktree IPC wiring", () => {
     });
   });
 
-  it("stages unstaged files and invokes cmd_commit", async () => {
+  it("stages unstaged and partially staged files and invokes cmd_commit", async () => {
     const calls: Array<{ cmd: string; args: unknown }> = [];
     const invokeMock = vi.fn(async (cmd: string, args: unknown) => {
       calls.push({ cmd, args });
       if (cmd === "cmd_get_status") {
         return [
           { path: "src/retry.ts", status_code: " M", is_staged: false, is_conflicted: false, additions: 10, deletions: 2 },
+          { path: "src/partial.ts", status_code: "MM", is_staged: true, is_conflicted: false, additions: 4, deletions: 1 },
+          { path: "src/alreadyStaged.ts", status_code: "M ", is_staged: true, is_conflicted: false, additions: 2, deletions: 0 },
         ];
       }
-      if (cmd === "cmd_change_index") return { policy: null, output: 1 };
+      if (cmd === "cmd_change_index") return { policy: null, output: 2 };
       if (cmd === "cmd_commit") return { policy: null, output: "committed" };
       throw new Error(`unexpected ${cmd}`);
     });
 
     await commitMaviWorktree(CLEAN_WT.root, "fix: retry backoff", invokeMock as never);
     expect(calls.map((c) => c.cmd)).toEqual(["cmd_get_status", "cmd_change_index", "cmd_commit"]);
+    expect(calls[1]?.args).toEqual({
+      repoPath: CLEAN_WT.root,
+      filePaths: ["src/retry.ts", "src/partial.ts"],
+      action: "stage",
+    });
     expect(calls[2]?.args).toEqual({
       repoPath: CLEAN_WT.root,
       message: "fix: retry backoff",
@@ -331,13 +340,14 @@ describe("Mavi worktree IPC wiring", () => {
     expect(calls.map((c) => c.cmd)).toEqual(["cmd_push", "cmd_github_pr_action"]);
   });
 
-  it("lands clean Mavi worktree via cmd_worktree_merge_batch with squash: true", async () => {
+  it("lands clean Mavi worktree via cmd_worktree_merge_batch with targetBranch and squash: true", async () => {
     const trustSpy = vi.spyOn(repoStore, "trustRepo").mockResolvedValue(true);
     const invokeMock = vi.fn(async (cmd: string, args: unknown) => {
+      if (cmd === "cmd_get_status") return [];
       expect(cmd).toBe("cmd_worktree_merge_batch");
       expect(args).toMatchObject({
         repoPath: CLEAN_WT.mainRoot,
-        targetBranch: null,
+        targetBranch: CLEAN_WT.targetBranch,
         removeWorktrees: true,
         lanes: [{ branch: CLEAN_WT.branch, worktree_path: CLEAN_WT.root, squash: true }],
       });
@@ -349,6 +359,20 @@ describe("Mavi worktree IPC wiring", () => {
 
     const res = await landMaviWorktree(CLEAN_WT, invokeMock as never);
     expect(res?.outcomes[0]?.ok).toBe(true);
+    trustSpy.mockRestore();
+  });
+
+  it("refuses to land if worktree became dirty before cmd_worktree_merge_batch", async () => {
+    const trustSpy = vi.spyOn(repoStore, "trustRepo").mockResolvedValue(true);
+    const invokeMock = vi.fn(async (cmd: string) => {
+      if (cmd === "cmd_get_status") {
+        return [{ path: "src/dirty.ts", status_code: " M", is_staged: false, is_conflicted: false, additions: 1, deletions: 0 }];
+      }
+      throw new Error(`unexpected ${cmd}`);
+    });
+
+    await expect(landMaviWorktree(CLEAN_WT, invokeMock as never)).rejects.toThrow("uncommitted changes");
+    expect(invokeMock).toHaveBeenCalledTimes(1);
     trustSpy.mockRestore();
   });
 });

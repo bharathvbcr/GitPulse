@@ -59,6 +59,9 @@
     lastRoot = key;
     landConfirm = false;
     actionError = null;
+    if (activeForm === "pr" && controls.hasUncommittedChanges) {
+      activeForm = null;
+    }
   });
 
   export function openCommitForm() {
@@ -71,6 +74,7 @@
   }
 
   export function openPrForm() {
+    if (controls.hasUncommittedChanges) return;
     landConfirm = false;
     actionError = null;
     prTitle = prTitle.trim() || threadTitle;
@@ -232,7 +236,10 @@
           data-variant={activeForm === "pr" ? "secondary" : "ghost"}
           data-size="sm"
           data-testid="mavi-wt-pr-btn"
-          disabled={busy !== null}
+          disabled={busy !== null || controls.hasUncommittedChanges}
+          title={controls.hasUncommittedChanges
+            ? "Commit uncommitted changes before creating a pull request"
+            : `Create pull request from ${worktree.branch}`}
           onclick={() => (activeForm === "pr" ? closeForm() : openPrForm())}
         >
           <GitPullRequest size={11} aria-hidden="true" />

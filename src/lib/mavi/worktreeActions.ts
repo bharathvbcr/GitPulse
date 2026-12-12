@@ -207,7 +207,13 @@ export async function commitMaviWorktree(
     throw new Error("Enter a commit message.");
   }
   const statuses = await invokeFn<FileStatus[]>("cmd_get_status", { repoPath: root });
-  const unstaged = [...new Set(statuses.filter((file) => !file.is_staged).map((file) => file.path))];
+  const unstaged = [
+    ...new Set(
+      statuses
+        .filter((file) => !file.is_staged || (file.status_code.length >= 2 && file.status_code[1] !== " "))
+        .map((file) => file.path),
+    ),
+  ];
   if (unstaged.length > 0) {
     const staged = await invokeFn<Guarded<number>>("cmd_change_index", {
       repoPath: root,
@@ -292,10 +298,14 @@ export async function landMaviWorktree(
 ): Promise<WorktreeMergeBatchResult | null> {
   const trusted = await repoStore.trustRepo(state.root);
   if (!trusted) return null;
+  const statuses = await invokeFn<FileStatus[]>("cmd_get_status", { repoPath: state.root });
+  if (statuses.length > 0) {
+    throw new Error("Worktree has uncommitted changes — commit before landing.");
+  }
   const lane = buildMaviLandLane(state);
   const res = await invokeFn<WorktreeMergeBatchResult>("cmd_worktree_merge_batch", {
     repoPath: state.mainRoot,
-    targetBranch: null,
+    targetBranch: state.targetBranch || null,
     lanes: [lane],
     removeWorktrees: true,
   });

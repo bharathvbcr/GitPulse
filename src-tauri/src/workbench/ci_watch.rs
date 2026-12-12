@@ -793,6 +793,15 @@ pub(crate) fn attempt_in(
     let root = checkout
         .canonicalize()
         .unwrap_or_else(|_| checkout.to_path_buf());
+    let checkout_common = crate::engine::git_cli::git_text(
+        checkout,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .ok()
+    .map(|raw| {
+        let path = Path::new(raw.trim());
+        path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+    });
     let mut cursor: Option<String> = None;
     for _ in 0..MAX_PAGES {
         let mut input = json!({"newest": true, "limit": 200});
@@ -811,9 +820,20 @@ pub(crate) fn attempt_in(
             ) else {
                 continue;
             };
+            if run["head_ref"].as_str() != Some(head_ref.as_str()) {
+                continue;
+            }
             let cwd = Path::new(cwd);
             let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
-            if run["head_ref"].as_str() == Some(head_ref.as_str()) && cwd.starts_with(&root) {
+            let same_checkout = cwd.starts_with(&root)
+                || checkout_common.as_ref().is_some_and(|expected| {
+                    run["git_common_dir"].as_str().is_some_and(|raw| {
+                        let path = Path::new(raw);
+                        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+                        &canonical == expected
+                    })
+                });
+            if same_checkout {
                 return Ok(Some(Attempt {
                     task_id: task.to_owned(),
                     run_id: id.to_owned(),
