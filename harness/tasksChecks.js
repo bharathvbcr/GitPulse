@@ -119,7 +119,7 @@ const verdicts = new Map(), verdictReads = [];
 const parentOf = new Map(), lineageReads = [];
 let failLineage = false;
 const readinessReads = [];
-let failReadiness = false, truncateReadiness = false;
+let failReadiness = false, truncateReadiness = false, omitReadinessId = "";
 let verifyOptIn = false;
 const verifyPosts = [];
 const verifySaveCalls = [];
@@ -338,7 +338,7 @@ mockIPC(async (cmd, args) => {
         return JSON.stringify({ok: true, item: readiness(input.id)});
       }
       if (truncateReadiness) return JSON.stringify({ok: true, items: [], truncated: true});
-      return JSON.stringify({ok: true, items: [...new Set(input.ids)].filter(live).map(readiness), truncated: false});
+      return JSON.stringify({ok: true, items: [...new Set(input.ids)].filter(id => live(id) && id !== omitReadinessId).map(readiness), truncated: false});
     }
     case "enhancements.configuration": {
       if(failConfiguration) throw {code:"worker_error",message:"Manvi temporarily unavailable"};
@@ -1132,7 +1132,10 @@ if (params.has("check")) {
       failReadiness = false; truncateReadiness = true;
       await click("Manvi fixture"); await settle(400); await click("Global fixture"); await settle(400);
       check("a truncated readiness batch says so in board-read-notes and clears blocker badges", Boolean(root.querySelector('[data-testid="board-read-notes"] [data-testid="board-readiness-error"]')?.textContent.includes("truncated")) && root.querySelectorAll('[data-testid="card-blocked"]').length === 0);
-      truncateReadiness = false;
+      truncateReadiness = false; omitReadinessId = "task-2";
+      await click("Manvi fixture"); await settle(400); await click("Global fixture"); await settle(400);
+      check("a partially incomplete readiness batch reports the error while preserving valid blocker badges", Boolean(root.querySelector('[data-testid="board-read-notes"] [data-testid="board-readiness-error"]')) && Boolean(card("task-1")?.querySelector('[data-testid="card-blocked"]')));
+      omitReadinessId = "";
       await click("Manvi fixture"); await settle(400); await click("Global fixture"); await settle(400);
       check("the next healthy readiness read clears the error and restores blocker badges", !root.querySelector('[data-testid="board-readiness-error"]') && Boolean(card("task-1")?.querySelector('[data-testid="card-blocked"]')));
       if (blockerTask) blockerTask.links = prevLinks;

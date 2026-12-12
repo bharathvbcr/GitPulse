@@ -93,5 +93,7 @@ describe("TaskBoard source contracts", () => {
     expect(source).toContain("held.readiness");
     expect(source).toContain("sameReadiness(readiness, read)");
     expect(source).toContain('data-testid="board-readiness-error"');
+    expect(source).toContain("const ticket = ++cardReadToken;");
+    expect(source.match(/ticket !== cardReadToken/g)?.length).toBeGreaterThanOrEqual(6);
   });
 });

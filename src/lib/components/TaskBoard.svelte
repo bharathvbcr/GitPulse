@@ -1032,12 +1032,14 @@
    * shown, never drawn as "no verdicts": a card that was verified and failed
    * must not look like one nobody checked.
    */
-  async function loadVerdicts(ids: string[], generation: number) {
+  async function loadVerdicts(ids: string[], generation: number, ticket: number) {
     try {
       const read = await getBoardVerdicts(ids);
-      if (generation === revision && !disposed) { if (!sameVerdicts(verdicts, read)) verdicts = read; verdictError = ""; verdictGrace.succeeded(); held.verdicts = null; }
+      if (generation !== revision || ticket !== cardReadToken || disposed) return;
+      if (!sameVerdicts(verdicts, read)) verdicts = read;
+      verdictError = ""; verdictGrace.succeeded(); held.verdicts = null;
     } catch (cause) {
-      if (generation !== revision || disposed) return;
+      if (generation !== revision || ticket !== cardReadToken || disposed) return;
       // A busy refusal keeps the chips on screen for a bounded grace (`busyGrace.ts`); anything else clears them and says so.
       const holding = verdictGrace.failed(cause);
       held.verdicts = verdictGrace.held();
@@ -1050,27 +1052,29 @@
    * failure is shown, never drawn as "no subtasks": a parent with open
    * subtasks must not look like a task with none.
    */
-  async function loadLineage(ids: string[], generation: number) {
+  async function loadLineage(ids: string[], generation: number, ticket: number) {
     try {
       const read = await getBoardLineage(ids);
-      if (generation === revision && !disposed) { if (!sameLineage(lineage, read)) lineage = read; lineageError = ""; lineageGrace.succeeded(); held.lineage = null; }
+      if (generation !== revision || ticket !== cardReadToken || disposed) return;
+      if (!sameLineage(lineage, read)) lineage = read;
+      lineageError = ""; lineageGrace.succeeded(); held.lineage = null;
     } catch (cause) {
-      if (generation !== revision || disposed) return;
+      if (generation !== revision || ticket !== cardReadToken || disposed) return;
       const holding = lineageGrace.failed(cause);
       held.lineage = lineageGrace.held();
       if (holding) background.schedule();
       else { lineage = new Map(); lineageError = explainError(cause); }
     }
   }
-  async function loadReadiness(ids: string[], generation: number) {
+  async function loadReadiness(ids: string[], generation: number, ticket: number) {
     try {
       const read = await checkTasksReadiness(ids);
-      if (generation !== revision || disposed) return;
+      if (generation !== revision || ticket !== cardReadToken || disposed) return;
       const incomplete = readinessFailureMessage(read);
       if (incomplete) {
         readinessGrace.forget();
         held.readiness = null;
-        if (readiness.size > 0) readiness = new Map();
+        if (!sameReadiness(readiness, read)) readiness = read;
         readinessError = incomplete;
         return;
       }
@@ -1079,7 +1083,7 @@
       readinessGrace.succeeded();
       held.readiness = null;
     } catch (cause) {
-      if (generation !== revision || disposed) return;
+      if (generation !== revision || ticket !== cardReadToken || disposed) return;
       const holding = readinessGrace.failed(cause);
       held.readiness = readinessGrace.held();
       if (holding) background.schedule();
@@ -1088,10 +1092,11 @@
   }
   /** Everything a card shows that the card list does not carry: its verdict and its place in a task tree. */
   function loadCardReads(ids: string[], generation: number) {
+    const ticket = ++cardReadToken;
     cardRun = Promise.all([
-      loadVerdicts(ids, generation),
-      loadLineage(ids, generation),
-      loadReadiness(ids, generation),
+      loadVerdicts(ids, generation, ticket),
+      loadLineage(ids, generation, ticket),
+      loadReadiness(ids, generation, ticket),
     ]).then(() => undefined);
   }
   /**
@@ -1100,6 +1105,7 @@
    * the live loader asks again with backoff; a read held from anywhere else
    * (after a write, Load more, the fill) asks the loader for that read.
    */
+  let cardReadToken = 0;
   let cardRun: Promise<void> = Promise.resolve();
   /**
    * A task write finished; tell the archive dock to reload.
@@ -3397,7 +3403,7 @@
              claim agents nobody checked. -->
         {#if verdictError}<li class="agents-unread" role="status" data-testid="board-verdicts-error"><CircleAlert size={12} aria-hidden="true" /><span>{readNote("verification verdicts", verdictError, "Cards show none.")}</span></li>{/if}
         {#if lineageError}<li class="agents-unread" role="status" data-testid="board-lineage-error"><CircleAlert size={12} aria-hidden="true" /><span>{readNote("subtask progress", lineageError, "Cards show none.")}</span></li>{/if}
-        {#if readinessError}<li class="agents-unread" role="status" data-testid="board-readiness-error"><CircleAlert size={12} aria-hidden="true" /><span>{readNote("dependency readiness", readinessError, "Cards show none.")}</span></li>{/if}
+        {#if readinessError}<li class="agents-unread" role="status" data-testid="board-readiness-error"><CircleAlert size={12} aria-hidden="true" /><span>{readNote("dependency readiness", readinessError, [...readiness.values()].some((check) => check.ok) ? "Affected cards show none." : "Cards show none.")}</span></li>{/if}
         {#if $boardAgents.error}<li class="agents-unread" role="status" data-testid="board-agents-error"><CircleAlert size={12} aria-hidden="true" /><span>{readNote("which agents are working on these tasks", $boardAgents.error, "")}</span></li>{/if}
       </ul>
     {/if}
