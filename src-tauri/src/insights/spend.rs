@@ -21,6 +21,7 @@ const LEDGER_PAGE_SIZE: u32 = 1000;
 const MAX_LEDGER_PAGES: usize = 500;
 const MAX_CAP_USD: f64 = 100_000.0;
 const NANO_PER_USD: f64 = 1_000_000_000.0;
+const MAX_SPEND_POST_NANO_USD: u64 = 10_000_000_000_000;
 
 /// Resolves the per-user configuration directory, honouring
 /// `WAYLODE_TOOL_CONFIG` / `GITPULSE_TOOL_CONFIG` overrides in tests.
@@ -97,7 +98,71 @@ pub struct ModelPricing {
 /// Embedded baseline `models.dev` pricing catalog (Claude / OpenAI / Gemini / Mavi).
 pub fn baseline_pricing_catalog() -> Vec<ModelPricing> {
     vec![
-        // Anthropic Claude
+        // Anthropic Claude (Claude 5 / 5.5 / Fable + 4.x / 3.x)
+        ModelPricing {
+            model_id: "claude-fable-5-1".into(),
+            provider: "anthropic".into(),
+            input_per_m_usd: 10.0,
+            output_per_m_usd: 50.0,
+            cache_read_per_m_usd: 0.25,
+            cache_write_per_m_usd: 12.5,
+        },
+        ModelPricing {
+            model_id: "claude-fable-5".into(),
+            provider: "anthropic".into(),
+            input_per_m_usd: 10.0,
+            output_per_m_usd: 50.0,
+            cache_read_per_m_usd: 1.0,
+            cache_write_per_m_usd: 12.5,
+        },
+        ModelPricing {
+            model_id: "claude-opus-5-5".into(),
+            provider: "anthropic".into(),
+            input_per_m_usd: 4.0,
+            output_per_m_usd: 20.0,
+            cache_read_per_m_usd: 0.2,
+            cache_write_per_m_usd: 5.0,
+        },
+        ModelPricing {
+            model_id: "claude-opus-5".into(),
+            provider: "anthropic".into(),
+            input_per_m_usd: 5.0,
+            output_per_m_usd: 25.0,
+            cache_read_per_m_usd: 0.5,
+            cache_write_per_m_usd: 6.25,
+        },
+        ModelPricing {
+            model_id: "claude-opus-4-8".into(),
+            provider: "anthropic".into(),
+            input_per_m_usd: 5.0,
+            output_per_m_usd: 25.0,
+            cache_read_per_m_usd: 0.5,
+            cache_write_per_m_usd: 6.25,
+        },
+        ModelPricing {
+            model_id: "claude-sonnet-5-5".into(),
+            provider: "anthropic".into(),
+            input_per_m_usd: 2.0,
+            output_per_m_usd: 10.0,
+            cache_read_per_m_usd: 0.1,
+            cache_write_per_m_usd: 2.5,
+        },
+        ModelPricing {
+            model_id: "claude-sonnet-5".into(),
+            provider: "anthropic".into(),
+            input_per_m_usd: 2.0,
+            output_per_m_usd: 10.0,
+            cache_read_per_m_usd: 0.2,
+            cache_write_per_m_usd: 2.5,
+        },
+        ModelPricing {
+            model_id: "claude-haiku-5-5".into(),
+            provider: "anthropic".into(),
+            input_per_m_usd: 0.1,
+            output_per_m_usd: 0.5,
+            cache_read_per_m_usd: 0.01,
+            cache_write_per_m_usd: 0.125,
+        },
         ModelPricing {
             model_id: "claude-opus-4-6".into(),
             provider: "anthropic".into(),
@@ -149,10 +214,10 @@ pub fn baseline_pricing_catalog() -> Vec<ModelPricing> {
         ModelPricing {
             model_id: "claude-haiku-4-5".into(),
             provider: "anthropic".into(),
-            input_per_m_usd: 0.8,
-            output_per_m_usd: 4.0,
-            cache_read_per_m_usd: 0.08,
-            cache_write_per_m_usd: 1.0,
+            input_per_m_usd: 1.0,
+            output_per_m_usd: 5.0,
+            cache_read_per_m_usd: 0.1,
+            cache_write_per_m_usd: 1.25,
         },
         ModelPricing {
             model_id: "claude-3-5-haiku".into(),
@@ -348,8 +413,16 @@ pub fn resolve_model_pricing<'a>(
         {
             return best_sub;
         }
-        if lower.contains("opus") {
-            if let Some(m) = catalog.iter().find(|m| m.model_id == "claude-opus-4-6") {
+        if lower.contains("fable") {
+            if let Some(m) = catalog.iter().find(|m| m.model_id == "claude-fable-5-1") {
+                return m;
+            }
+        } else if lower.contains("opus") {
+            if let Some(m) = catalog.iter().find(|m| m.model_id == "claude-opus-5-5") {
+                return m;
+            }
+        } else if lower.contains("sonnet") {
+            if let Some(m) = catalog.iter().find(|m| m.model_id == "claude-sonnet-5-5") {
                 return m;
             }
         } else if lower.contains("haiku") {
@@ -581,17 +654,69 @@ fn json_token_u64(v: &serde_json::Value) -> u64 {
     0
 }
 
-fn parse_usage_detail(detail_json: Option<&str>) -> Option<(TokenUsage, Option<String>)> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedUsageDetail {
+    usage: TokenUsage,
+    model: Option<String>,
+    settled_cost_nano_usd: Option<u64>,
+}
+
+fn parse_settled_cost_nano_usd(val: &serde_json::Value, u: &serde_json::Value) -> Option<u64> {
+    let pricing_source = val
+        .get("pricing_source")
+        .or_else(|| u.get("pricing_source"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(src) = pricing_source {
+        if src != "manvi_budget" {
+            return None;
+        }
+    }
+    let raw = val
+        .get("settled_cost_nano_usd")
+        .or_else(|| u.get("settled_cost_nano_usd"))?;
+    let nano = raw.as_u64()?;
+    if nano <= MAX_SPEND_POST_NANO_USD {
+        Some(nano)
+    } else {
+        None
+    }
+}
+
+fn parse_usage_detail(detail_json: Option<&str>) -> Option<ParsedUsageDetail> {
     let raw = detail_json?;
     let val: serde_json::Value = serde_json::from_str(raw).ok()?;
     let u = val.get("usage")?;
     let usage = TokenUsage {
-        input: u.get("input").map(json_token_u64).unwrap_or(0),
-        output: u.get("output").map(json_token_u64).unwrap_or(0),
-        cache_read: u.get("cache_read").map(json_token_u64).unwrap_or(0),
-        cache_creation: u.get("cache_creation").map(json_token_u64).unwrap_or(0),
+        input: u
+            .get("input")
+            .or_else(|| u.get("input_tokens"))
+            .map(json_token_u64)
+            .unwrap_or(0),
+        output: u
+            .get("output")
+            .or_else(|| u.get("output_tokens"))
+            .map(json_token_u64)
+            .unwrap_or(0),
+        cache_read: u
+            .get("cache_read")
+            .or_else(|| u.get("cache_read_tokens"))
+            .map(json_token_u64)
+            .unwrap_or(0),
+        cache_creation: u
+            .get("cache_creation")
+            .or_else(|| u.get("cache_write_tokens"))
+            .map(json_token_u64)
+            .unwrap_or(0),
     };
-    if usage.input == 0 && usage.output == 0 && usage.cache_read == 0 && usage.cache_creation == 0 {
+    let settled_cost_nano_usd = parse_settled_cost_nano_usd(&val, u);
+    if usage.input == 0
+        && usage.output == 0
+        && usage.cache_read == 0
+        && usage.cache_creation == 0
+        && settled_cost_nano_usd.is_none_or(|c| c == 0)
+    {
         return None;
     }
     let model = val
@@ -600,7 +725,11 @@ fn parse_usage_detail(detail_json: Option<&str>) -> Option<(TokenUsage, Option<S
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    Some((usage, model))
+    Some(ParsedUsageDetail {
+        usage,
+        model,
+        settled_cost_nano_usd,
+    })
 }
 
 /// Evaluates solo daily/session runaway circuit breakers (100% local & free in Primary).
@@ -721,12 +850,20 @@ pub fn spend_summary_in_dir(
             if !ev.ts_utc.starts_with(&period_ym) {
                 continue;
             }
-            let Some((usage, model_opt)) = parse_usage_detail(ev.detail_json.as_deref()) else {
+            let Some(parsed) = parse_usage_detail(ev.detail_json.as_deref()) else {
                 continue;
             };
+            let usage = parsed.usage;
             let agent_kind = sanitize_agent_kind(ev.actor_id.as_deref().unwrap_or(&ev.actor_kind));
-            let pricing = resolve_model_pricing(&catalog, model_opt.as_deref(), &agent_kind);
-            let nano = compute_cost_nano_usd(usage, pricing);
+            let (nano, resolved_model) = if let Some(settled) = parsed.settled_cost_nano_usd {
+                (settled, parsed.model)
+            } else {
+                let pricing = resolve_model_pricing(&catalog, parsed.model.as_deref(), &agent_kind);
+                (
+                    compute_cost_nano_usd(usage, pricing),
+                    Some(parsed.model.unwrap_or_else(|| pricing.model_id.clone())),
+                )
+            };
 
             month_nano = month_nano.saturating_add(nano);
             if ev.ts_utc.starts_with(today_prefix) {
@@ -749,7 +886,7 @@ pub fn spend_summary_in_dir(
                 entry.agent_kind = agent_kind;
             }
             if entry.model.is_empty() {
-                entry.model = model_opt.unwrap_or_else(|| pricing.model_id.clone());
+                entry.model = resolved_model.unwrap_or_else(|| "unknown".to_string());
             }
             entry.usage.input = entry.usage.input.saturating_add(usage.input);
             entry.usage.output = entry.usage.output.saturating_add(usage.output);
@@ -1167,6 +1304,138 @@ mod tests {
             },
         ] {
             assert!(validate_breaker_config(&bad).is_err());
+        }
+    }
+
+    #[test]
+    fn manvi_pre_priced_passthrough_matches_ledger_with_zero_drift_and_trips_breakers() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        crate::test_support::git_in(repo.path(), &["init", "-q"]);
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        save_breaker_config_in_dir(
+            dir.path(),
+            &SpendBreakerConfig {
+                enabled: true,
+                daily_cap_usd: Some(0.05),
+                session_cap_usd: Some(0.05),
+            },
+        )
+        .unwrap();
+
+        let (today, period) = utc_today_and_period();
+        // Haiku 5.5 long prompt (>100k) + 2 web searches: Manvi settled charge is 77_750_000 nano-USD ($0.07775).
+        let manvi_settled: u64 = 77_750_000;
+        append(Draft {
+            repo_path: repo_str.clone(),
+            action: "session.usage".into(),
+            actor_kind: Some(ActorKind::Agent),
+            actor_id: Some("manvi".into()),
+            session_id: Some("sess-manvi-haiku55".into()),
+            outcome: Some(Outcome::Ok),
+            detail_json: Some(
+                serde_json::json!({
+                    "model": "claude-haiku-5-5",
+                    "pricing_source": "manvi_budget",
+                    "settled_cost_nano_usd": manvi_settled,
+                    "web_search_requests": 2,
+                    "task_id": "task-123",
+                    "usage": {
+                        "input": 120_000,
+                        "output": 4_000,
+                        "cache_read": 30_000,
+                        "cache_creation": 10_000
+                    }
+                })
+                .to_string(),
+            ),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let summary =
+            spend_summary_in_dir(&repo_str, Some(dir.path()), Some(&today), Some(&period)).unwrap();
+        assert_eq!(summary.today_cost_nano_usd, manvi_settled);
+        assert_eq!(summary.month_cost_nano_usd, manvi_settled);
+        assert_eq!(summary.sessions[0].cost_nano_usd, manvi_settled);
+        assert!(summary.breaker_status.tripped);
+        let refusal = hook_refusal_in_dir(&repo_str, "sess-manvi-haiku55", Some(dir.path()))
+            .expect("settled Manvi total must trip solo circuit breaker without network");
+        assert!(refusal.contains("spend_breaker_tripped"), "{refusal}");
+    }
+
+    #[test]
+    fn corrupt_or_out_of_bounds_settled_cost_falls_back_to_patched_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        crate::test_support::git_in(repo.path(), &["init", "-q"]);
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let (today, period) = utc_today_and_period();
+
+        // Out-of-bounds (> MAX_SPEND_POST_NANO_USD) and corrupt negative values fall back to local catalog.
+        for (sid, bad_settled) in [
+            ("sess-oob", serde_json::json!(MAX_SPEND_POST_NANO_USD + 1)),
+            ("sess-neg", serde_json::json!(-50)),
+            ("sess-str", serde_json::json!("not-a-number")),
+        ] {
+            append(Draft {
+                repo_path: repo_str.clone(),
+                action: "session.usage".into(),
+                actor_kind: Some(ActorKind::Agent),
+                actor_id: Some("claude".into()),
+                session_id: Some(sid.into()),
+                outcome: Some(Outcome::Ok),
+                detail_json: Some(
+                    serde_json::json!({
+                        "model": "claude-haiku-4-5",
+                        "settled_cost_nano_usd": bad_settled,
+                        "usage": { "input": 1_000_000, "output": 1_000_000, "cache_read": 0, "cache_creation": 0 }
+                    })
+                    .to_string(),
+                ),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+
+        let summary =
+            spend_summary_in_dir(&repo_str, Some(dir.path()), Some(&today), Some(&period)).unwrap();
+        // Patched claude-haiku-4-5 is $1/M input + $5/M output = $6.00 per session = 6_000_000_000 nano-USD.
+        for row in &summary.sessions {
+            assert_eq!(row.cost_nano_usd, 6_000_000_000);
+        }
+
+        // Verify Claude 5 / 5.5 / Fable resolve accurately and never fall back to gemini-2.5-pro.
+        let (catalog, _) = load_pricing_catalog(Some(dir.path()));
+        for (model, want_in, want_out) in [
+            ("claude-fable-5-1", 10.0, 50.0),
+            ("claude-fable-5", 10.0, 50.0),
+            ("claude-opus-5-5", 4.0, 20.0),
+            ("claude-opus-5", 5.0, 25.0),
+            ("claude-opus-4-8", 5.0, 25.0),
+            ("claude-sonnet-5-5", 2.0, 10.0),
+            ("claude-sonnet-5", 2.0, 10.0),
+            ("claude-haiku-5-5", 0.1, 0.5),
+            ("claude-haiku-4-5", 1.0, 5.0),
+        ] {
+            let p = resolve_model_pricing(&catalog, Some(model), "manvi");
+            assert_eq!(p.model_id, model);
+            assert_ne!(p.model_id, "gemini-2.5-pro");
+            assert_eq!(p.input_per_m_usd, want_in);
+            assert_eq!(p.output_per_m_usd, want_out);
         }
     }
 }
