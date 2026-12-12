@@ -325,8 +325,27 @@ describe("check:workflows", () => {
       expect(line).toContain("--no-run");
     }
 
+    // Split the coverage job's steps so cache, upload, and summary assertions
+    // inspect the actual step definitions rather than matching anywhere in the file.
+    const stepsSection = coverage.split(/\n {4}steps:\n/)[1];
+    expect(stepsSection, "missing steps section in coverage.yml").toBeDefined();
+    const steps = stepsSection!.split(/\n(?= {6}- )/);
+
+    const rustCacheStep = steps.find((step) => /^\s+uses:\s*Swatinem\/rust-cache@/m.test(step));
+    expect(rustCacheStep, "missing Swatinem/rust-cache step").toBeDefined();
+    const workspacesMatch = /workspaces:\s*\|\n((?: {12}\S.*\n?)+)/.exec(rustCacheStep!);
+    expect(workspacesMatch, "missing workspaces block in Rust Cache step").not.toBeNull();
+    const cachedWorkspaces = workspacesMatch![1]
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0 && !line.startsWith("#"));
+
+    const uploadSteps = steps.filter((step) => /^\s+uses:\s*actions\/upload-artifact@/m.test(step));
+    const summaryStep = steps.find((step) => /name:\s*Report Coverage Summary/.test(step));
+    expect(summaryStep, "missing Report Coverage Summary step").toBeDefined();
+
     for (const crate of companions) {
-      expect(coverage, `rust-cache includes ${crate.workspace}`).toContain(`            ${crate.workspace}`);
+      expect(cachedWorkspaces, `rust-cache workspaces includes ${crate.workspace}`).toContain(crate.workspace);
 
       const lcovLine = lines.find(
         (line) =>
@@ -362,8 +381,16 @@ describe("check:workflows", () => {
       expect(floorMatch, `missing --rust-lines threshold for ${crate.workspace}`).not.toBeNull();
       expect(Number(floorMatch![1]), `floor for ${crate.workspace} must be > 0`).toBeGreaterThan(0);
 
-      expect(coverage, `artifact upload for ${crate.artifact}`).toContain(`name: ${crate.artifact}`);
-      expect(coverage, `step summary includes ${crate.summary}`).toContain(`cat ${crate.summary}`);
+      const uploadStep = uploadSteps.find(
+        (step) =>
+          new RegExp(`^\\s+name:\\s*${crate.artifact}\\s*$`, "m").test(step) &&
+          new RegExp(`^\\s+path:\\s*${crate.lcov.replaceAll(".", "\\.")}\\s*$`, "m").test(step),
+      );
+      expect(
+        uploadStep,
+        `missing actions/upload-artifact step pairing name: ${crate.artifact} with path: ${crate.lcov}`,
+      ).toBeDefined();
+      expect(summaryStep, `step summary includes ${crate.summary}`).toContain(`cat ${crate.summary}`);
     }
   });
 

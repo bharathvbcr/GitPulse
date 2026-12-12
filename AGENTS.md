@@ -102,7 +102,7 @@ Do not add DevMap's whole-file ownership marker to this mixed, maintained guide.
 
 ## Companion Rust crate coverage
 
-`.github/workflows/coverage.yml` measures line and branch coverage (`cargo llvm-cov --branch` on the pinned nightly toolchain `nightly-2026-10-05` with `llvm-tools-preview`) and enforces non-zero line floors for all three standalone companion crates. Run them locally after generating `coverage/lcov.info` (`bun run coverage`):
+`.github/workflows/coverage.yml` measures line and branch coverage (`cargo llvm-cov --branch` on the pinned nightly toolchain `nightly-2026-10-05` with `llvm-tools-preview`) and enforces non-zero line floors for all three standalone companion crates. Run them locally after generating `coverage/lcov.info` (`bun run coverage`). The `crates/waylode-worktree` command runs the full test suite including `cli_e2e.rs`, which requires a resolvable `devmap` binary to be installed first (see [docs/INSTALLATION.md](docs/INSTALLATION.md#setting-up-devcouncil-and-manvi)):
 
 ```bash
 # crates/waylode-worktree (floor: 70% lines)
