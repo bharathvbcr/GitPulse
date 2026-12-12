@@ -97,9 +97,10 @@ export interface InsertionSlot {
 }
 
 /**
- * Resolve where the insertion line sits in a cell drawing `drawn`, in a single
- * zero-allocation pass. `local` counts remaining cards (excluding `draggedId`),
- * matching `insertIndexFromY`.
+ * Resolve where the insertion line sits in a cell drawing `drawn` in a single
+ * pass without intermediate array allocations, returning an `InsertionSlot`
+ * object. `local` counts remaining cards (excluding `draggedId`), matching
+ * `insertIndexFromY`.
  */
 export function insertionSlot(
   drawn: readonly { id: string }[],

@@ -82,7 +82,7 @@ describe("insertionPosition", () => {
     expect(insertIndexFromY([], 0)).toBe(0);
   });
 
-  it("resolves insertionSlot in a single pass across empty, single, same-column, negative, and cross-column drags", () => {
+  it("resolves insertionSlot across empty, single, same-column, negative, and cross-column drags", () => {
     // Empty list
     expect(insertionSlot([], "a", 0)).toEqual({ beforeId: null, atEnd: true });
     expect(insertionSlot([], "a", 2)).toEqual({ beforeId: null, atEnd: true });
@@ -112,6 +112,34 @@ describe("insertionPosition", () => {
     expect(insertionSlot(items, "x", 2)).toEqual({ beforeId: "c", atEnd: false });
     expect(insertionSlot(items, "x", 4)).toEqual({ beforeId: null, atEnd: true });
     expect(insertionSlot(items, "x", -1)).toEqual({ beforeId: null, atEnd: false });
+  });
+
+  it("scans drawn in a single pass and stops once the target slot is reached", () => {
+    const makeTracked = (ids: string[]) => {
+      const reads = new Array<number>(ids.length).fill(0);
+      const items = ids.map((id, i) => ({
+        get id() {
+          reads[i]++;
+          return id;
+        },
+      }));
+      return { items, reads };
+    };
+
+    // Negative local exits before reading any element.
+    const neg = makeTracked(["a", "b", "c", "d"]);
+    expect(insertionSlot(neg.items, "b", -1)).toEqual({ beforeId: null, atEnd: false });
+    expect(neg.reads).toEqual([0, 0, 0, 0]);
+
+    // Early match stops at the target card without reading trailing elements.
+    const mid = makeTracked(["a", "b", "c", "d"]);
+    expect(insertionSlot(mid.items, "b", 1)).toEqual({ beforeId: "c", atEnd: false });
+    expect(mid.reads).toEqual([1, 1, 1, 0]);
+
+    // End-of-list match visits each element at most once.
+    const end = makeTracked(["a", "b", "c", "d"]);
+    expect(insertionSlot(end.items, "b", 3)).toEqual({ beforeId: null, atEnd: true });
+    expect(end.reads).toEqual([1, 1, 1, 1]);
   });
 
   it("commits a same-column drop only when the insert index actually moved", () => {
