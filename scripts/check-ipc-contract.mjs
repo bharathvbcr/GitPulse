@@ -581,13 +581,14 @@ export function scanHostRequestConsumerReachability(files, invoked) {
   const byResolved = new Map(files.map((file) => [path.resolve(file), file]));
   /** @type {Set<string>} */
   const importedModules = new Set();
-  const importRe = /(?:from|import)\s+(['"])(\.[^'"\n]+)\1/g;
+  const importRe =
+    /(?:(?:^|[^\w.$])(?:from|import)\s+(['"])(\.[^'"\n]+)\1|(?:^|[^\w.$])import\s*\(\s*(['"])(\.[^'"\n]+)\3\s*\))/g;
 
   for (const importer of files) {
     const content = readFileSync(importer, "utf8");
     const dir = path.dirname(importer);
     for (const match of content.matchAll(importRe)) {
-      const spec = match[2];
+      const spec = match[2] ?? match[4];
       const base = path.resolve(dir, spec);
       for (const candidate of [
         base,
@@ -609,10 +610,12 @@ export function scanHostRequestConsumerReachability(files, invoked) {
   const unwiredModules = new Set();
   for (const method of [...invoked.keys()].sort()) {
     const sites = invoked.get(method) ?? [];
-    const hasWiredSite = sites.some((site) => importedModules.has(site.file));
-    if (!hasWiredSite && sites.length > 0) {
-      unwiredConsumerMethods.push({ method, file: sites[0].file });
-      for (const site of sites) unwiredModules.add(site.file);
+    const uniqueFiles = [...new Set(sites.map((site) => site.file))].sort();
+    for (const file of uniqueFiles) {
+      if (!importedModules.has(file)) {
+        unwiredConsumerMethods.push({ method, file });
+        unwiredModules.add(file);
+      }
     }
   }
   return {

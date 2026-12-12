@@ -625,4 +625,59 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     expect(text).toContain("unimplemented workbench methods:");
     expect(text).toContain("unwired workbench methods:");
   });
+
+  it("checks hostRequest wiring per consumer module and recognizes dynamic imports", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "gp-workbench-reachability-"));
+    tempDirs.push(dir);
+    const srcDir = path.join(dir, "src-tauri", "src");
+    const workbenchDir = path.join(dir, "src", "lib", "workbench");
+    await mkdir(srcDir, { recursive: true });
+    await mkdir(workbenchDir, { recursive: true });
+    await writeFile(
+      path.join(srcDir, "lib.rs"),
+      "fn main() {\n  tauri::generate_handler![commands::cmd_workbench_request];\n}\n",
+    );
+    await writeFile(
+      path.join(srcDir, "workbench.rs"),
+      '#[tauri::command]\npub fn cmd_workbench_request() {}\nfn dispatch(m: &str) { if m == "items.readiness" {} }\n',
+    );
+    await writeFile(
+      path.join(workbenchDir, "hostRequest.ts"),
+      'import { invoke } from "@tauri-apps/api/core";\nexport type HostWorkbenchMethod = "items.readiness";\nexport async function hostRequest(m: HostWorkbenchMethod) { return invoke("cmd_workbench_request", { method: m }); }\n',
+    );
+    await writeFile(
+      path.join(workbenchDir, "activeCaller.ts"),
+      'import { hostRequest } from "./hostRequest";\nexport async function loadActive() { return hostRequest("items.readiness"); }\n',
+    );
+    await writeFile(
+      path.join(dir, "src", "app.ts"),
+      'export function boot() { return import("./lib/workbench/activeCaller").then((m) => m.loadActive()); }\n',
+    );
+
+    const lazyOk = runContractCheck({
+      libPath: path.join(srcDir, "lib.rs"),
+      srcDirs: [path.join(dir, "src")],
+    });
+    expect(lazyOk.ok).toBe(true);
+    expect(lazyOk.hostWorkbench?.unwiredConsumerModules).toEqual([]);
+    expect(lazyOk.hostWorkbench?.unwiredConsumerMethods).toEqual([]);
+
+    // Adding an unimported consumer calling the same method must still fail
+    // for that module without suppressing the violation via activeCaller.ts.
+    await writeFile(
+      path.join(workbenchDir, "orphanCaller.ts"),
+      'import { hostRequest } from "./hostRequest";\nexport async function loadOrphan() { return hostRequest("items.readiness"); }\n',
+    );
+    const mixed = runContractCheck({
+      libPath: path.join(srcDir, "lib.rs"),
+      srcDirs: [path.join(dir, "src")],
+    });
+    expect(mixed.ok).toBe(false);
+    expect(mixed.hostWorkbench?.unwiredConsumerModules).toHaveLength(1);
+    expect(mixed.hostWorkbench?.unwiredConsumerModules[0]).toContain("orphanCaller.ts");
+    expect(mixed.hostWorkbench?.unwiredConsumerMethods).toHaveLength(1);
+    expect(mixed.hostWorkbench?.unwiredConsumerMethods[0].file).toContain("orphanCaller.ts");
+    expect(mixed.violations.some((v) => v.startsWith("workbench-unwired:") && v.includes("orphanCaller.ts"))).toBe(true);
+    expect(mixed.violations.some((v) => v.includes("activeCaller.ts"))).toBe(false);
+  });
 });
