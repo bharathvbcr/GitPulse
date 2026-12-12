@@ -67,7 +67,9 @@ struct View {
     received: Arc<AtomicUsize>,
     /// Acknowledgements refused as stale (only ever after a detach).
     stale: Arc<AtomicUsize>,
+    #[cfg_attr(not(unix), allow(dead_code))]
     record: Arc<AtomicBool>,
+    #[cfg_attr(not(unix), allow(dead_code))]
     recorded: Arc<Mutex<Vec<u8>>>,
     losses: Arc<Mutex<Vec<serde_json::Value>>>,
     exits: mpsc::Receiver<serde_json::Value>,

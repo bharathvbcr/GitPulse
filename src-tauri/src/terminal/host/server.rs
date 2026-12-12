@@ -382,8 +382,12 @@ struct Host {
     /// Test-only master holds (`Request::Hold`), released by `Release` or
     /// when the connection that took them ends.
     holds: Mutex<HashMap<String, engine::MasterHold>>,
-    /// Set by a granted `Retire`: the accept loop ends.
+    /// Set by a granted `Retire` under `link`: concurrent `Hello` requests are
+    /// immediately refused with `RETIRING`.
     retire: AtomicBool,
+    /// Set only after the granted `Retire` reply has been written, so the
+    /// accept loop cannot exit before the caller receives `retired: true`.
+    retire_exit: AtomicBool,
     /// Wakes the accept loop when `retire` is set, when an introduction ends
     /// and when an app leaves, which it would otherwise find only at its next
     /// look.
@@ -818,10 +822,11 @@ fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<IpcStrea
                 host.retire.store(true, Ordering::Release);
             }
             drop(state);
+            conn.reply(id, json(Retired { retired, sessions }));
             if retired {
+                host.retire_exit.store(true, Ordering::Release);
                 host.wake.notify();
             }
-            conn.reply(id, json(Retired { retired, sessions }));
             false
         }
         _ => {
@@ -907,6 +912,7 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
         transcripts,
         holds: Mutex::default(),
         retire: AtomicBool::new(false),
+        retire_exit: AtomicBool::new(false),
         wake,
         signalled: Arc::new(AtomicBool::new(false)),
     });
@@ -936,7 +942,7 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
         if let Some(wakeups) = &config.wakeups {
             wakeups.fetch_add(1, Ordering::Relaxed);
         }
-        if host.retire.load(Ordering::Acquire) {
+        if host.retire_exit.load(Ordering::Acquire) {
             log::info!(target: "terminal_host", "retired by a newer app");
             break exit_code::IDLE;
         }
@@ -1203,6 +1209,7 @@ mod tests {
     /// `ACTIVE_LOOK` late, which a host with a long idle limit never shows.
     #[test]
     fn an_app_leaving_makes_the_accept_loop_look_at_once() {
+        use super::HostTransport;
         use crate::test_support::env::wait_until;
         use std::sync::atomic::{AtomicU64, Ordering};
         use std::sync::Arc;

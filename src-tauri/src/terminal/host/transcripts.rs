@@ -1575,6 +1575,7 @@ fn windows_file_id(handle: std::os::windows::io::RawHandle) -> std::io::Result<F
         file_index_high: u32,
         file_index_low: u32,
     }
+    #[allow(clashing_extern_declarations)]
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetFileInformationByHandle(

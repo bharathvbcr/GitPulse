@@ -529,6 +529,40 @@ describe("remote release lifecycle", () => {
     expect(() => runReleaseStage({...options, stage: "ready"}, run)).toThrow(/Checkout differs/);
     expect(calls.filter(call => call[0] === "gh")).toHaveLength(0);
   });
+  it("ignores pending or failed tag-triggered push runs when selecting branch push provenance", () => {
+    const base = fixture({release: null});
+    const withPendingTagRun: Runner = (program, args, input) => {
+      const endpoint = String(args[4] ?? "");
+      if (program === "gh" && endpoint.includes("actions/workflows/")) {
+        const wfMatch = /actions\/workflows\/([^/]+)\/runs/.exec(endpoint);
+        const wf = wfMatch?.[1] ?? "ci.yml";
+        const runId = wf === "coverage.yml" ? 101 : 100;
+        const payload = {
+          workflow_runs: [
+            {id: runId + 500, head_sha: commit, head_branch: tag, event: "push", status: "in_progress", conclusion: null},
+            {id: runId, head_sha: commit, head_branch: "main", event: "push", status: "completed", conclusion: "success"},
+          ],
+        };
+        return {status: 0, failed: false, stdout: `HTTP/2.0 200 OK\nContent-Type: application/json\r\n\r\n${JSON.stringify(payload)}`};
+      }
+      return base.run(program, args, input);
+    };
+    expect(runReleaseStage(options, withPendingTagRun).release_id).toBe("42");
+
+    const onlyTagRun: Runner = (program, args, input) => {
+      const endpoint = String(args[4] ?? "");
+      if (program === "gh" && endpoint.includes("actions/workflows/")) {
+        const payload = {
+          workflow_runs: [
+            {id: 700, head_sha: commit, head_branch: tag, event: "push", status: "in_progress", conclusion: null},
+          ],
+        };
+        return {status: 0, failed: false, stdout: `HTTP/2.0 200 OK\nContent-Type: application/json\r\n\r\n${JSON.stringify(payload)}`};
+      }
+      return base.run(program, args, input);
+    };
+    expect(() => runReleaseStage({...options, stage: "ready"}, onlyTagRun)).toThrow(/no branch push run/);
+  });
   it.each(["releases/tags/", "actions/workflows/", "releases"])("does not treat an incomplete API response as an absent release: %s", fail => {
     const {run, calls} = fixture({fail});
     expect(() => runReleaseStage(options, run)).toThrow(/incomplete response/);

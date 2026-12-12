@@ -585,7 +585,7 @@ pub(crate) fn token_hash_hex(token: &str) -> Result<String, String> {
     Ok(out)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn decode_token_hash_hex(hex: &str) -> Option<[u8; 32]> {
     if hex.len() != 64 {
         return None;
@@ -1342,7 +1342,7 @@ impl OrchestrationRegistry {
     /// Resets an orchestrated child's `vt100` screen right before `gitpulse-ptyd`
     /// streams its ring replay on `Attach`, `AttachTracked`, or reconnect so
     /// replayed bytes never duplicate onto an already-populated grid.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn reset_parser_for_attach_replay(&self, session_id: &str, rows: u16, cols: u16) {
         let size = bounded_pty_size(rows, cols);
         let mut inner = self.lock();
@@ -1369,7 +1369,7 @@ impl OrchestrationRegistry {
     /// Restores parent/child lineage, RAM-only caller capability token digests,
     /// and OSC telemetry from `gitpulse-ptyd` across app restarts or socket
     /// reconnects.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn adopt_hosted_sessions(&self, snapshots: &[crate::terminal::HostedSessionMeta]) {
         if snapshots.is_empty() {
             return;
@@ -1509,7 +1509,7 @@ impl OrchestrationRegistry {
     /// for both the child's `vt100` screen and its OSC telemetry scanner so
     /// `gitpulse-ptyd` and in-process sessions expose identical `Wait`/`Read`
     /// telemetry. Returns at once, like [`Self::observe_output`].
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn observe_output_from_host(&self, session_id: &str, bytes: &[u8]) {
         self.feed.push(session_id, bytes, true);
     }
@@ -1808,8 +1808,8 @@ impl OrchestrationRegistry {
     }
 
     /// Records the agent's canonical conversation UUID (e.g. Claude/Agy session
-    /// UUID) when emitted via hook/meta. Only the Unix terminal host records it.
-    #[cfg(unix)]
+    /// UUID) when emitted via hook/meta.
+    #[cfg(any(unix, windows))]
     pub(crate) fn note_agent_meta(
         &self,
         session_id: &str,

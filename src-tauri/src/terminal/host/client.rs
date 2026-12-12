@@ -1007,6 +1007,7 @@ impl HostClient {
     /// `HostClient::ack` sent without waiting for the host's answer: the
     /// price of the one-way form, for `terminal/tests/ack_cost.rs` to read.
     #[cfg(test)]
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(in crate::terminal) fn ack_one_way(
         &self,
         session: &str,
@@ -2416,15 +2417,22 @@ impl Inner {
                 });
             }
         }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-            command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
-        }
         // Under the inheritance lock, and not registered with procguard: its
-        // quit sweep must never reach the host.
+        // quit sweep must never reach the host. On Windows, pass
+        // `CREATE_NEW_PROCESS_GROUP` through `spawn_locked_with_flags` so it is
+        // preserved alongside `CREATE_NO_WINDOW`.
+        #[cfg(windows)]
+        let mut child = {
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            crate::procguard::spawn_locked_with_flags(&mut command, CREATE_NEW_PROCESS_GROUP)
+                .map_err(|e| {
+                    format!(
+                        "The terminal host ({}) could not start: {e}",
+                        binary.display()
+                    )
+                })?
+        };
+        #[cfg(not(windows))]
         let mut child = crate::procguard::LockedSpawn::spawn_locked(&mut command).map_err(|e| {
             format!(
                 "The terminal host ({}) could not start: {e}",
@@ -2453,7 +2461,7 @@ impl Inner {
     fn wait_for_socket(&self, socket: &std::path::Path) -> Result<IpcStream, String> {
         let deadline = Instant::now() + START_DEADLINE;
         loop {
-            match PlatformTransport::connect(socket) {
+            match PlatformTransport::connect_until(socket, deadline) {
                 Ok(stream) => return Ok(stream),
                 Err(error) if Instant::now() >= deadline => {
                     let log = std::fs::read_to_string(self.config.dir.join("ptyd.log"))
@@ -2642,7 +2650,7 @@ impl HelloFailure {
 fn wait_for_socket_gone(socket: &std::path::Path) {
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
-        if PlatformTransport::connect(socket).is_err() {
+        if PlatformTransport::connect_until(socket, deadline).is_err() {
             break;
         }
         std::thread::sleep(Duration::from_millis(25));

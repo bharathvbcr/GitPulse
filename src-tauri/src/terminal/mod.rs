@@ -501,7 +501,7 @@ impl OutputMessageCounters {
         self.buckets[bucket].fetch_add(1, Ordering::Relaxed);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn snapshot(&self) -> OutputMessageStats {
         OutputMessageStats {
             messages: self.messages.load(Ordering::Relaxed),
@@ -5071,7 +5071,7 @@ fn launch_gate(
 /// Starts one session in `engine`. Everything here runs where the PTY will live
 /// — the repository and trust checks, the fork, the reader — so the checks hold
 /// for the process that forks.
-#[cfg_attr(unix, allow(dead_code))]
+#[cfg_attr(any(unix, windows), allow(dead_code))]
 pub(in crate::terminal) fn engine_start_session(
     engine: &Engine,
     request: SpawnRequest,
@@ -6295,7 +6295,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             cwd: start.to_string_lossy().into_owned(),
             isolation: effective_isolation,
         },
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         process: identity,
     })
 }
@@ -6305,7 +6305,7 @@ pub(crate) struct Started {
     pub spawned: TerminalSpawned,
     /// The process's id and creation identity (`process_birth`), or why they
     /// could not be read.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub process: Result<(u32, String), String>,
 }
 
@@ -7155,6 +7155,7 @@ pub(in crate::terminal) fn engine_acknowledge_output(
 #[cfg_attr(not(any(unix, windows)), allow(unused_imports))]
 pub(in crate::terminal) mod engine {
     #[cfg(any(not(any(unix, windows)), test))]
+    #[allow(unused_imports)]
     pub(in crate::terminal) use super::engine_start_session as start_session;
     pub(in crate::terminal) use super::{
         default_shell, engine_acknowledge_output as acknowledge_output,
@@ -10549,21 +10550,10 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let asked_cursor = seen.windows(4).any(|w| w == b"\x1b[6n");
-        // The handles are cloned out and the registry lock let go before either
-        // is taken, and each is taken within a budget: a reader or console
-        // watcher that holds one must make this answer "busy", never hang the
-        // test it is explaining.
-        let handles = state
-            .engine
-            .lock_sessions()
-            .get(id)
-            .map(|session| (session.child.clone(), session.master.clone()));
-        let state_of = handles.map(|(child, master)| {
-            let budget = Duration::from_secs(1);
-            let shell = lock_within(&*child, budget).map(|mut child| child.try_wait());
-            let console_open = lock_within(&*master, budget).map(|master| master.is_some());
-            format!("shell exit status {shell:?}, console open {console_open:?}")
-        });
+        let state_of = list_sessions(state)
+            .ok()
+            .and_then(|list| list.into_iter().find(|session| session.id == id))
+            .map(|session| format!("listed (shell={}, cwd={})", session.shell, session.cwd));
         format!(
             "session still listed: {}; cursor position requested {asked_cursor}; output {:?}",
             state_of.unwrap_or_else(|| "gone by the time it was inspected".into()),

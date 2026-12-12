@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use tauri::Listener;
 use waylode_lib::procguard::LockedSpawn;
 use waylode_lib::terminal::host::client::HostConfig;
+use waylode_lib::terminal::host::transport::HostListener;
 use waylode_lib::terminal::{
     attach_session, kill_session, list_sessions, spawn_session, write_to_session, KillOrigin,
     OutputSink, TerminalSessions,
