@@ -127,6 +127,18 @@ describe("filterPullRequests", () => {
   it("treats a whitespace query as no query", () => {
     expect(filterPullRequests(rows, "all", "  ")).toHaveLength(2);
   });
+
+  it("matches author logins and label names when present", () => {
+    const enriched = [
+      pr(10, { author: "octocat", labels: ["ux", "priority:high"] }),
+      pr(11, { author: "grace", labels: ["bug"] }),
+      pr(12),
+    ];
+    expect(filterPullRequests(enriched, "all", "octocat").map((p) => p.number)).toEqual([10]);
+    expect(filterPullRequests(enriched, "all", "PRIORITY:HIGH").map((p) => p.number)).toEqual([10]);
+    expect(filterPullRequests(enriched, "all", "bug").map((p) => p.number)).toEqual([11]);
+    expect(prSearchText(enriched[2])).toContain("#12");
+  });
 });
 
 describe("filterIssues", () => {

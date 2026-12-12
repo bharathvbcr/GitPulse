@@ -114,6 +114,15 @@
   import type { GitHubRunsReport } from "../github/types";
   import LazyMount from "./LazyMount.svelte";
   import { discoverForgeRemote, forgeKindLabel, type ForgeRepoRef } from "../forge/client";
+  import { portal } from "../dom/portal";
+  import { LAYERS } from "../ui/layers";
+  import { popover, popoverExit, type PopoverOptions } from "../ui/popover";
+  import {
+    hasPrDiffStats,
+    prCheckRollupCounts,
+    reviewDecisionDisplay,
+    slicePreviewLabels,
+  } from "../github/prPreview";
 
   const loadForgeImportModal = () => import("./forge/ForgeImportModal.svelte");
   let forgeModalOpen = $state(false);
@@ -206,6 +215,9 @@
   let actionNotice = $state<string | null>(null);
   /** The pull request whose detail (view, review, merge) is open, if any. */
   let expandedPr = $state<number | null>(null);
+  /** Pull request number whose instant local hover/focus preview popover is open. */
+  let previewPrNumber = $state<number | null>(null);
+  let previewAnchorEl = $state<HTMLElement | null>(null);
   let creatingPr = $state(false);
   const currentBranch = $derived($repoStore.branches.find((b) => b.is_current)?.name ?? null);
   let actionError = $state<string | null>(null);
@@ -242,6 +254,77 @@
 
   const prCounts = $derived(prFacetCounts(ctx?.pull_requests ?? []));
   const visiblePrs = $derived(filterPullRequests(ctx?.pull_requests ?? [], prFacet, prQuery));
+  const previewPr = $derived(
+    previewPrNumber !== null && expandedPr !== previewPrNumber
+      ? (visiblePrs.find((p) => p.number === previewPrNumber) ?? null)
+      : null,
+  );
+  const previewPopoverConfig = $derived<PopoverOptions>({
+    anchor: {
+      kind: "element",
+      element: previewAnchorEl,
+      gap: 6,
+      place: "below",
+      align: "start",
+    },
+    onDismiss: () => closePrPreview(),
+    dismiss: {
+      pointer: "none",
+      contextmenu: true,
+      scroll: true,
+      resize: true,
+      escape: "capture",
+    },
+  });
+
+  function openPrPreview(number: number, anchor: HTMLElement | null) {
+    if (expandedPr === number) {
+      previewPrNumber = null;
+      previewAnchorEl = null;
+      return;
+    }
+    previewPrNumber = number;
+    previewAnchorEl = anchor;
+  }
+
+  function closePrPreview(number?: number) {
+    if (number !== undefined && previewPrNumber !== number) return;
+    previewPrNumber = null;
+    previewAnchorEl = null;
+  }
+
+  function togglePrDetail(number: number) {
+    const next = expandedPr === number ? null : number;
+    expandedPr = next;
+    if (next === number && previewPrNumber === number) {
+      closePrPreview(number);
+    }
+  }
+
+  function reviewToneClass(tone: "ok" | "danger" | "warn" | "muted"): string {
+    if (tone === "ok") return "text-ok";
+    if (tone === "danger") return "text-danger";
+    if (tone === "warn") return "text-warn";
+    return "text-textMuted";
+  }
+
+  /** Attaches hover preview listeners to a PR summary block without making a container interactive. */
+  function prRowHoverPreview(node: HTMLElement, number: number) {
+    let current = number;
+    const onEnter = () => openPrPreview(current, node);
+    const onLeave = () => closePrPreview(current);
+    node.addEventListener("mouseenter", onEnter);
+    node.addEventListener("mouseleave", onLeave);
+    return {
+      update(next: number) {
+        current = next;
+      },
+      destroy() {
+        node.removeEventListener("mouseenter", onEnter);
+        node.removeEventListener("mouseleave", onLeave);
+      },
+    };
+  }
   const visibleIssues = $derived(filterIssues(ctx?.issues ?? [], issueQuery));
   /**
    * The canonical run list for everything on screen.
@@ -1252,7 +1335,7 @@
                 <input
                   class="gp-field w-full pl-7!"
                   type="search"
-                  placeholder="Filter by number, title or branch"
+                  placeholder="Filter by number, title, branch, author or label"
                   aria-label="Filter pull requests"
                   bind:value={prQuery}
                 />
@@ -1277,36 +1360,65 @@
             {:else}
               <div class="space-y-2">
                 {#each visiblePrs as pr (pr.number)}
-                  <div class="gp-card p-3.5 transition-colors hover:border-accent/35">
+                  <div class="gp-card p-3.5 transition-colors hover:border-accent/35" data-pr-row={pr.number}>
                   <div class="flex items-start justify-between gap-3">
-                    <div class="min-w-0">
+                    <div class="min-w-0 flex-1" use:prRowHoverPreview={pr.number}>
                       <div class="flex items-center gap-2 text-textPrimary font-medium flex-wrap">
-                        <GitPullRequest size={14} class="text-accent shrink-0" />
-                        <span class="truncate">#{pr.number} {pr.title}</span>
+                        <button
+                          type="button"
+                          data-pr-preview-trigger={pr.number}
+                          class="inline-flex items-center gap-2 min-w-0 max-w-full text-left text-textPrimary font-medium hover:text-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent rounded-sm transition-colors"
+                          aria-expanded={expandedPr === pr.number}
+                          aria-describedby={previewPr?.number === pr.number ? `pr-preview-${pr.number}` : undefined}
+                          onclick={() => togglePrDetail(pr.number)}
+                          onfocus={(e) => openPrPreview(pr.number, e.currentTarget)}
+                          onblur={() => closePrPreview(pr.number)}
+                          onkeydown={(e) => {
+                            if (e.key === "Escape") {
+                              e.stopPropagation();
+                              closePrPreview(pr.number);
+                            }
+                          }}
+                        >
+                          <GitPullRequest size={14} class="text-accent shrink-0" />
+                          <span class="truncate">#{pr.number} {pr.title}</span>
+                        </button>
                         <FreshnessBadge freshness={prHeadFreshness($freshnessStore.byRevision, pr)} />
                         {#if pr.is_draft}
                           <span class="gp-chip" data-tone="neutral">draft</span>
                         {/if}
                       </div>
-                      <div class="mt-1 text-meta text-textMuted font-mono">
-                        {pr.head_ref} → {pr.base_ref}
-                        <span class="{ciClass(pr.ci_status)} ml-2">CI {pr.ci_status}</span>
-                        <span class="ml-2" title="Open for {formatAge(openHours(pr, velocityNow))}">
+                      <div class="mt-1 text-meta text-textMuted font-mono flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                        <span>{pr.head_ref} → {pr.base_ref}</span>
+                        {#if pr.author}
+                          <span data-pr-author>by {pr.author}</span>
+                        {/if}
+                        {#if hasPrDiffStats(pr)}
+                          <span data-pr-diffstat>
+                            {#if pr.additions !== undefined}<span class="text-ok">+{pr.additions}</span>{/if}
+                            {#if pr.deletions !== undefined}<span class="text-danger">{pr.additions !== undefined ? " " : ""}-{pr.deletions}</span>{/if}
+                            {#if pr.changed_files !== undefined}
+                              <span class="ml-1">{pr.changed_files} {pr.changed_files === 1 ? "file" : "files"}</span>
+                            {/if}
+                          </span>
+                        {/if}
+                        <span class={ciClass(pr.ci_status)}>CI {pr.ci_status}</span>
+                        <span title="Open for {formatAge(openHours(pr, velocityNow))}">
                           open {formatAge(openHours(pr, velocityNow))}
                         </span>
                         {#if hoursToFirstReview(pr) !== null}
-                          <span class="ml-2 text-ok" title="First review came {formatAge(hoursToFirstReview(pr))} after opening">
+                          <span class="text-ok" title="First review came {formatAge(hoursToFirstReview(pr))} after opening">
                             reviewed +{formatAge(hoursToFirstReview(pr))}
                           </span>
                         {:else if !pr.is_draft}
-                          <span class="ml-2 text-warn" title="No review submitted yet">awaiting review</span>
+                          <span class="text-warn" title="No review submitted yet">awaiting review</span>
                         {/if}
                       </div>
                     </div>
                     <div class="flex items-center gap-1 shrink-0">
                       <button
                         type="button"
-                        onclick={() => (expandedPr = expandedPr === pr.number ? null : pr.number)}
+                        onclick={() => togglePrDetail(pr.number)}
                         class="gp-icon-btn hover:text-accent"
                         aria-expanded={expandedPr === pr.number}
                         title={expandedPr === pr.number ? "Hide details" : "Details, review and merge"}
@@ -1778,6 +1890,76 @@
     </div>
   {/if}
   </PageBody>
+  {#if previewPr && previewAnchorEl}
+    {@const verdict = reviewDecisionDisplay(previewPr.review_decision)}
+    {@const labelSlice = slicePreviewLabels(previewPr.labels)}
+    {@const checks = prCheckRollupCounts(previewPr)}
+    <div
+      use:portal={"body"}
+      use:popover={previewPopoverConfig}
+      out:popoverExit
+      id={`pr-preview-${previewPr.number}`}
+      data-pr-preview={previewPr.number}
+      data-width-cap="floating PR preview popover"
+      role="tooltip"
+      class="fixed w-80 max-w-[calc(100vw-1rem)] gp-menu gp-pop pointer-events-none p-3 text-meta text-textPrimary shadow-float space-y-2"
+      style="z-index: {LAYERS.MENU}"
+    >
+      <div class="flex items-start justify-between gap-2">
+        <div class="min-w-0 font-medium text-textPrimary leading-snug line-clamp-2">
+          #{previewPr.number} {previewPr.title}
+        </div>
+        {#if previewPr.is_draft}
+          <span class="gp-chip shrink-0" data-tone="neutral">draft</span>
+        {/if}
+      </div>
+      <div class="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-micro text-textMuted">
+        {#if previewPr.author}
+          <span data-pr-preview-author>by {previewPr.author}</span>
+        {/if}
+        {#if hasPrDiffStats(previewPr)}
+          <span data-pr-preview-diffstat>
+            {#if previewPr.additions !== undefined}<span class="text-ok">+{previewPr.additions}</span>{/if}
+            {#if previewPr.deletions !== undefined}<span class="text-danger">{previewPr.additions !== undefined ? " " : ""}-{previewPr.deletions}</span>{/if}
+            {#if previewPr.changed_files !== undefined}<span class="ml-1">{previewPr.changed_files} {previewPr.changed_files === 1 ? "file" : "files"}</span>{/if}
+          </span>
+        {/if}
+        {#if previewPr.comment_count !== undefined}
+          <span data-pr-preview-comments>
+            {previewPr.comment_count} {previewPr.comment_count === 1 ? "comment" : "comments"}
+          </span>
+        {/if}
+      </div>
+      <div class="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-micro">
+        {#if verdict}
+          <span data-pr-preview-review class={reviewToneClass(verdict.tone)}>{verdict.label}</span>
+        {/if}
+        {#if checks}
+          <span data-pr-preview-checks class="inline-flex items-center gap-2 text-textMuted">
+            {#if checks.total === 0}
+              <span>No CI checks</span>
+            {:else}
+              <span class="text-ok">{checks.passed} passed</span>
+              <span class={checks.failed > 0 ? "text-danger" : "text-textMuted"}>{checks.failed} failed</span>
+              <span class={checks.pending > 0 ? "text-warn" : "text-textMuted"}>{checks.pending} pending</span>
+            {/if}
+          </span>
+        {:else if previewPr.ci_status}
+          <span class={ciClass(previewPr.ci_status)}>CI {previewPr.ci_status}</span>
+        {/if}
+      </div>
+      {#if labelSlice.visible.length > 0}
+        <div data-pr-preview-labels class="flex flex-wrap items-center gap-1 pt-0.5">
+          {#each labelSlice.visible as label (label)}
+            <span class="gp-chip" data-tone="neutral">{label}</span>
+          {/each}
+          {#if labelSlice.overflow > 0}
+            <span class="text-micro text-textMuted font-mono">+{labelSlice.overflow}</span>
+          {/if}
+        </div>
+      {/if}
+    </div>
+  {/if}
   {#if forgeModalMounted}
     <LazyMount
       load={loadForgeImportModal}

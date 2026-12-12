@@ -94,11 +94,35 @@
         [A]: {
           available: true, cli_present: true, host: "github.com", owner: "acme", repo: "app", html_url: "https://github.com/acme/app",
           pull_requests: [
-            pr(1, { review_decision: "", first_review_at: "" }),
-            pr(2, { ci_status: "failure" }),
-            pr(3, { is_draft: true }),
+            pr(1, {
+              review_decision: "",
+              first_review_at: "",
+              author: "ada",
+              additions: 48,
+              deletions: 12,
+              changed_files: 3,
+              comment_count: 4,
+              labels: ["ux", "frontend", "triage", "fast-track", "extra-hidden"],
+              checks_passed: 5,
+              checks_failed: 0,
+              checks_pending: 1,
+            }),
+            pr(2, {
+              ci_status: "failure",
+              review_decision: "CHANGES_REQUESTED",
+              author: "grace",
+              additions: 210,
+              deletions: 85,
+              changed_files: 9,
+              comment_count: 1,
+              labels: ["bug", "ci"],
+              checks_passed: 3,
+              checks_failed: 2,
+              checks_pending: 0,
+            }),
+            pr(3, { is_draft: true, author: "linus", additions: 5, deletions: 0, changed_files: 1 }),
             pr(4),
-            pr(5, { ci_status: "failure" }),
+            pr(5, { ci_status: "failure", author: "ada", labels: ["infra"] }),
           ],
           prs_truncated: true,
           issues: [issue(11), issue(12), issue(13), issue(14), issue(15)], issues_truncated: true, issues_error: null,
@@ -417,6 +441,62 @@
           button("Clear filter").click();
           await settle();
           check("Clear filter brings every pull request back", () => prCards() === 5);
+
+          // ---- inline diff stats, author, author/label filter, and instant local hover popover ----
+          const row1 = $('[data-pr-row="1"]', stage);
+          const row4 = $('[data-pr-row="4"]', stage);
+          check("PR rows show inline diff stats and author when present, and omit them cleanly when absent", () =>
+            !!row1 && !!row4 &&
+            words($('[data-pr-author]', row1)) === "by ada" &&
+            words($('[data-pr-diffstat]', row1)) === "+48 -12 3 files" &&
+            !$('[data-pr-author]', row4) &&
+            !$('[data-pr-diffstat]', row4));
+
+          await input($('input[aria-label="Filter pull requests"]', stage), "grace");
+          check("PR filter matches author login", () => prCards() === 1 && text().includes("#2 PR 2"));
+          await input($('input[aria-label="Filter pull requests"]', stage), "fast-track");
+          check("PR filter matches label name", () => prCards() === 1 && text().includes("#1 PR 1"));
+          button("Clear").click();
+          await settle();
+          check("clearing author/label filter restores all pull requests", () => prCards() === 5);
+
+          const prViewsBeforeHover = count("cmd_github_pr_view");
+          const trigger1 = $('[data-pr-preview-trigger="1"]', stage);
+          const hoverStart = performance.now();
+          trigger1.focus();
+          await tick();
+          const popoverEl = $('[data-pr-preview="1"]');
+          const hoverElapsedMs = performance.now() - hoverStart;
+          check("focusing a PR row opens the local summary popover immediately with zero IPC calls", () =>
+            !!popoverEl &&
+            count("cmd_github_pr_view") === prViewsBeforeHover &&
+            hoverElapsedMs < 50 &&
+            words(popoverEl).includes("by ada") &&
+            words(popoverEl).includes("+48 -12 3 files") &&
+            words(popoverEl).includes("4 comments") &&
+            words(popoverEl).includes("5 passed") &&
+            words(popoverEl).includes("1 pending") &&
+            $$('[data-pr-preview-labels] .gp-chip', popoverEl).length === 4 &&
+            words(popoverEl).includes("+1"));
+          trigger1.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+          await until(() => !$('[data-pr-preview="1"]'), 1000);
+          check("pressing Escape dismisses the PR preview popover", () => !$('[data-pr-preview="1"]'));
+
+          const summary2 = $('[data-pr-row="2"] .min-w-0', stage);
+          summary2.dispatchEvent(new MouseEvent("mouseenter", { bubbles: false }));
+          await tick();
+          const popover2 = $('[data-pr-preview="2"]');
+          check("hovering a PR row shows review verdict and failed check counts with zero IPC calls", () =>
+            !!popover2 &&
+            count("cmd_github_pr_view") === prViewsBeforeHover &&
+            words(popover2).includes("Changes requested") &&
+            words(popover2).includes("2 failed"));
+          buttonLabelled("Show details for pull request #2").click();
+          await until(() => !$('[data-pr-preview="2"]') && !!$('[data-pr-detail="2"]', stage), 1000);
+          check("expanding PullRequestDetail automatically hides the hover popover", () =>
+            !$('[data-pr-preview="2"]') && !!$('[data-pr-detail="2"]', stage));
+          buttonLabelled("Hide details for pull request #2").click();
+          await settle();
           await input($('input[aria-label="Filter issues"]', stage), "zzz");
           check("an issue filter matching nothing says so instead of 'No open issues'", () =>
             text().includes("No issue matches this filter") && !text().includes("No open issues"));

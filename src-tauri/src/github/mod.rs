@@ -64,6 +64,33 @@ pub struct PullRequestInfo {
     /// Login of the head repository's owner; empty when gh did not say.
     #[serde(default)]
     pub head_owner: String,
+    /// Login of the pull request author; empty when gh did not report it.
+    #[serde(default)]
+    pub author: String,
+    /// Label names attached to the pull request.
+    #[serde(default)]
+    pub labels: Vec<String>,
+    /// Lines added across the pull request; omitted when unreported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub additions: Option<u64>,
+    /// Lines deleted across the pull request; omitted when unreported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deletions: Option<u64>,
+    /// Number of changed files; omitted when unreported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_files: Option<u64>,
+    /// Number of conversation comments on the pull request; omitted when unreported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment_count: Option<u64>,
+    /// Passing CI check count from `statusCheckRollup`; omitted when no rollup was returned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks_passed: Option<u64>,
+    /// Failing CI check count from `statusCheckRollup`; omitted when no rollup was returned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks_failed: Option<u64>,
+    /// Pending or in-flight CI check count from `statusCheckRollup`; omitted when no rollup was returned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks_pending: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -745,6 +772,18 @@ struct GhPullRequest {
     review_decision: Option<String>,
     #[serde(default)]
     reviews: Option<Vec<GhReview>>,
+    #[serde(default)]
+    additions: Option<u64>,
+    #[serde(default)]
+    deletions: Option<u64>,
+    #[serde(rename = "changedFiles", default)]
+    changed_files: Option<u64>,
+    #[serde(default)]
+    author: Option<GhAuthor>,
+    #[serde(default)]
+    labels: Option<Vec<GhLabel>>,
+    #[serde(default)]
+    comments: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -811,21 +850,31 @@ fn check_state_is_pending(state: &str) -> bool {
     )
 }
 
-fn summarize_checks(value: &Option<serde_json::Value>) -> String {
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct CheckRollupCounts {
+    passed: u64,
+    failed: u64,
+    pending: u64,
+}
+
+/// Computes both the single-word `ci_status` verdict and structured
+/// passed/failed/pending counts from `statusCheckRollup` in a single pass.
+fn summarize_check_rollup(
+    value: &Option<serde_json::Value>,
+) -> (String, Option<CheckRollupCounts>) {
     let Some(v) = value else {
-        return "unknown".into();
+        return ("unknown".into(), None);
     };
     let checks = match v {
-        serde_json::Value::Array(items) => items.clone(),
-        other => vec![other.clone()],
+        serde_json::Value::Array(items) => items.as_slice(),
+        other => std::slice::from_ref(other),
     };
     if checks.is_empty() {
-        return "none".into();
+        return ("none".into(), Some(CheckRollupCounts::default()));
     }
-    let mut pending = false;
-    let mut failed = false;
+    let mut counts = CheckRollupCounts::default();
     let mut unknown = false;
-    for check in &checks {
+    for check in checks {
         let state = check
             .get("state")
             .or_else(|| check.get("conclusion"))
@@ -838,21 +887,39 @@ fn summarize_checks(value: &Option<serde_json::Value>) -> String {
             // our logic on — it must never count as a pass.
             unknown = true;
         } else if check_state_is_failure(&state) {
-            failed = true;
+            counts.failed += 1;
         } else if check_state_is_pending(&state) {
-            pending = true;
+            counts.pending += 1;
+        } else {
+            // SUCCESS / NEUTRAL / SKIPPED / COMPLETED fall through as passing:
+            // a rollup of only those genuinely has nothing red or in flight.
+            counts.passed += 1;
         }
-        // SUCCESS / NEUTRAL / SKIPPED / COMPLETED fall through as passing:
-        // a rollup of only those genuinely has nothing red or in flight.
     }
-    if failed {
-        "failure".into()
-    } else if pending {
-        "pending".into()
+    let status = if counts.failed > 0 {
+        "failure"
+    } else if counts.pending > 0 {
+        "pending"
     } else if unknown {
-        "unknown".into()
+        "unknown"
     } else {
-        "success".into()
+        "success"
+    };
+    (status.into(), Some(counts))
+}
+
+fn summarize_checks(value: &Option<serde_json::Value>) -> String {
+    summarize_check_rollup(value).0
+}
+
+/// Extracts the comment count from `gh pr list --json comments`, accepting
+/// both the standard array of comment objects and `{ totalCount: N }` shapes.
+fn count_gh_comments(value: &Option<serde_json::Value>) -> Option<u64> {
+    match value.as_ref()? {
+        serde_json::Value::Array(items) => Some(items.len() as u64),
+        serde_json::Value::Object(map) => map.get("totalCount").and_then(serde_json::Value::as_u64),
+        serde_json::Value::Number(n) => n.as_u64(),
+        _ => None,
     }
 }
 
@@ -888,11 +955,13 @@ fn run_gh(
 
 #[derive(Debug, Deserialize)]
 struct GhLabel {
+    #[serde(default)]
     name: String,
 }
 
 #[derive(Debug, Deserialize)]
 struct GhAuthor {
+    #[serde(default)]
     login: String,
 }
 
@@ -1146,7 +1215,7 @@ fn list_pull_requests(
             // Every name here is verified against `gh pr list --json` with no
             // arguments, which prints the valid set. A field gh does not know
             // fails the WHOLE listing, not just that column.
-            "number,title,state,headRefName,baseRefName,url,isDraft,statusCheckRollup,createdAt,updatedAt,reviewDecision,reviews,isCrossRepository,headRepositoryOwner",
+            "number,title,state,headRefName,baseRefName,url,isDraft,statusCheckRollup,createdAt,updatedAt,reviewDecision,reviews,isCrossRepository,headRepositoryOwner,additions,deletions,changedFiles,author,labels,comments",
         ],
         Duration::from_secs(45),
         None,
@@ -1215,24 +1284,44 @@ fn parse_pr_list(
     prs.truncate(display_limit);
     let prs = prs
         .into_iter()
-        .map(|pr| PullRequestInfo {
-            number: pr.number,
-            title: sanitize_gh_title(&pr.title),
-            state: pr.state,
-            head_ref: pr.head_ref_name,
-            base_ref: pr.base_ref_name,
-            url: pr.url,
-            is_draft: pr.is_draft,
-            ci_status: summarize_checks(&pr.status_check_rollup),
-            first_review_at: earliest_review(&pr.reviews),
-            created_at: pr.created_at.unwrap_or_default(),
-            updated_at: pr.updated_at.unwrap_or_default(),
-            review_decision: pr.review_decision.unwrap_or_default(),
-            is_cross_repository: pr.is_cross_repository,
-            head_owner: pr
-                .head_repository_owner
-                .map(|o| o.login)
-                .unwrap_or_default(),
+        .map(|pr| {
+            let (ci_status, check_counts) = summarize_check_rollup(&pr.status_check_rollup);
+            let comment_count = count_gh_comments(&pr.comments);
+            let labels = pr
+                .labels
+                .unwrap_or_default()
+                .into_iter()
+                .map(|label| label.name)
+                .filter(|name| !name.is_empty())
+                .collect();
+            PullRequestInfo {
+                number: pr.number,
+                title: sanitize_gh_title(&pr.title),
+                state: pr.state,
+                head_ref: pr.head_ref_name,
+                base_ref: pr.base_ref_name,
+                url: pr.url,
+                is_draft: pr.is_draft,
+                ci_status,
+                first_review_at: earliest_review(&pr.reviews),
+                created_at: pr.created_at.unwrap_or_default(),
+                updated_at: pr.updated_at.unwrap_or_default(),
+                review_decision: pr.review_decision.unwrap_or_default(),
+                is_cross_repository: pr.is_cross_repository,
+                head_owner: pr
+                    .head_repository_owner
+                    .map(|o| o.login)
+                    .unwrap_or_default(),
+                author: pr.author.map(|a| a.login).unwrap_or_default(),
+                labels,
+                additions: pr.additions,
+                deletions: pr.deletions,
+                changed_files: pr.changed_files,
+                comment_count,
+                checks_passed: check_counts.map(|c| c.passed),
+                checks_failed: check_counts.map(|c| c.failed),
+                checks_pending: check_counts.map(|c| c.pending),
+            }
         })
         .collect();
     Ok((prs, truncated))
@@ -4061,6 +4150,112 @@ mod tests {
             {"conclusion": "SUCCESS"}, {"weird": 1}
         ]));
         assert_eq!(summarize_checks(&mixed), "unknown");
+    }
+
+    #[test]
+    fn test_summarize_check_rollup_counts_states_without_counting_unknown_as_pass() {
+        let mixed = Some(serde_json::json!([
+            {"state": "SUCCESS"},
+            {"conclusion": "NEUTRAL"},
+            {"conclusion": "FAILURE"},
+            {"status": "IN_PROGRESS"},
+            {"state": "QUEUED"},
+            {"unrelated": true}
+        ]));
+        let (status, counts) = summarize_check_rollup(&mixed);
+        assert_eq!(status, "failure");
+        assert_eq!(
+            counts,
+            Some(CheckRollupCounts {
+                passed: 2,
+                failed: 1,
+                pending: 2,
+            })
+        );
+
+        let empty = Some(serde_json::json!([]));
+        assert_eq!(
+            summarize_check_rollup(&empty),
+            ("none".into(), Some(CheckRollupCounts::default()))
+        );
+        assert_eq!(summarize_check_rollup(&None), ("unknown".into(), None));
+    }
+
+    #[test]
+    fn test_parse_pr_list_enriches_summary_and_handles_nulls_or_omissions() {
+        let payload = serde_json::json!([
+            {
+                "number": 42,
+                "title": "Enrich PR rows",
+                "state": "OPEN",
+                "headRefName": "feat/pr-popover",
+                "baseRefName": "main",
+                "url": "https://github.com/acme/app/pull/42",
+                "isDraft": false,
+                "additions": 120,
+                "deletions": 18,
+                "changedFiles": 5,
+                "author": { "login": "ada" },
+                "labels": [{ "name": "ux" }, { "name": "frontend" }],
+                "comments": [{ "id": "c1" }, { "id": "c2" }, { "id": "c3" }],
+                "reviewDecision": "APPROVED",
+                "statusCheckRollup": [
+                    { "conclusion": "SUCCESS" },
+                    { "conclusion": "SUCCESS" },
+                    { "status": "IN_PROGRESS" }
+                ]
+            },
+            {
+                "number": 43,
+                "title": "Minimal payload with nulls",
+                "state": "OPEN",
+                "headRefName": "fix/nulls",
+                "baseRefName": "main",
+                "url": "https://github.com/acme/app/pull/43",
+                "additions": null,
+                "deletions": null,
+                "changedFiles": null,
+                "author": null,
+                "labels": null,
+                "comments": null,
+                "statusCheckRollup": null
+            },
+            {
+                "number": 44,
+                "title": "GraphQL totalCount comments",
+                "state": "OPEN",
+                "headRefName": "chore/count",
+                "baseRefName": "main",
+                "url": "https://github.com/acme/app/pull/44",
+                "comments": { "totalCount": 7 }
+            }
+        ]);
+        let (prs, truncated) = parse_pr_list(payload.to_string().as_bytes(), 10).unwrap();
+        assert!(!truncated);
+        assert_eq!(prs.len(), 3);
+
+        assert_eq!(prs[0].author, "ada");
+        assert_eq!(prs[0].labels, vec!["ux", "frontend"]);
+        assert_eq!(prs[0].additions, Some(120));
+        assert_eq!(prs[0].deletions, Some(18));
+        assert_eq!(prs[0].changed_files, Some(5));
+        assert_eq!(prs[0].comment_count, Some(3));
+        assert_eq!(prs[0].ci_status, "pending");
+        assert_eq!(prs[0].checks_passed, Some(2));
+        assert_eq!(prs[0].checks_failed, Some(0));
+        assert_eq!(prs[0].checks_pending, Some(1));
+
+        assert_eq!(prs[1].author, "");
+        assert!(prs[1].labels.is_empty());
+        assert_eq!(prs[1].additions, None);
+        assert_eq!(prs[1].deletions, None);
+        assert_eq!(prs[1].changed_files, None);
+        assert_eq!(prs[1].comment_count, None);
+        assert_eq!(prs[1].checks_passed, None);
+        assert_eq!(prs[1].checks_failed, None);
+        assert_eq!(prs[1].checks_pending, None);
+
+        assert_eq!(prs[2].comment_count, Some(7));
     }
 
     #[test]

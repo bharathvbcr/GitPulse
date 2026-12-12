@@ -117,7 +117,16 @@ impl From<ForgePullRequest> for PullRequestInfo {
             review_decision: String::new(),
             first_review_at: String::new(),
             is_cross_repository: false,
-            head_owner: pr.author,
+            head_owner: pr.author.clone(),
+            author: pr.author,
+            labels: Vec::new(),
+            additions: None,
+            deletions: None,
+            changed_files: None,
+            comment_count: None,
+            checks_passed: None,
+            checks_failed: None,
+            checks_pending: None,
         }
     }
 }

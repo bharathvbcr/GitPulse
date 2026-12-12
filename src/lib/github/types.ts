@@ -202,6 +202,24 @@ export interface PullRequestInfo {
   is_cross_repository?: boolean;
   /** Login of the head repository's owner; empty when gh did not report it. */
   head_owner?: string;
+  /** Login of the pull request author; empty when gh did not report it. */
+  author?: string;
+  /** Label names attached to the pull request. */
+  labels?: string[];
+  /** Lines added across the pull request; omitted when unreported. */
+  additions?: number;
+  /** Lines deleted across the pull request; omitted when unreported. */
+  deletions?: number;
+  /** Number of changed files; omitted when unreported. */
+  changed_files?: number;
+  /** Number of conversation comments on the pull request; omitted when unreported. */
+  comment_count?: number;
+  /** Passing CI check count from `statusCheckRollup`; omitted when no rollup was returned. */
+  checks_passed?: number;
+  /** Failing CI check count from `statusCheckRollup`; omitted when no rollup was returned. */
+  checks_failed?: number;
+  /** Pending or in-flight CI check count from `statusCheckRollup`; omitted when no rollup was returned. */
+  checks_pending?: number;
 }
 
 /** Mirrors `PullRequestDetail` in src-tauri/src/github/mod.rs (`gh pr view`). */
