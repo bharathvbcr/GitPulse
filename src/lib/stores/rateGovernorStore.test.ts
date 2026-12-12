@@ -132,4 +132,16 @@ describe("rateGovernorStore helpers", () => {
     rateGovernorStore.applySnapshot({ generatedAtMs: 0, providers: [] });
     expect(rateGovernorStore.hasActiveCooldownOrQueue).toBe(false);
   });
+
+  it("ignores null or malformed snapshots without breaking derived getters", () => {
+    rateGovernorStore.applySnapshot({ generatedAtMs: 0, providers: [] });
+    rateGovernorStore.applySnapshot(null);
+    rateGovernorStore.applySnapshot(undefined);
+    rateGovernorStore.applySnapshot({} as RateGovernorSnapshot);
+
+    expect(rateGovernorStore.providers).toEqual([]);
+    expect(rateGovernorStore.hasActiveCooldownOrQueue).toBe(false);
+    expect(rateGovernorStore.primaryProvider).toBeNull();
+    expect(rateGovernorStore.totalQueued).toBe(0);
+  });
 });

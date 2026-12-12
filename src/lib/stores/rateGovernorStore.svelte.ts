@@ -181,7 +181,8 @@ class RateGovernorStore {
     return null;
   }
 
-  applySnapshot(next: RateGovernorSnapshot): void {
+  applySnapshot(next: RateGovernorSnapshot | null | undefined): void {
+    if (!next || !Array.isArray(next.providers)) return;
     this.snapshot = next;
     this.nowMs = Date.now();
   }
@@ -271,9 +272,9 @@ class RateGovernorStore {
   async refresh(): Promise<RateGovernorSnapshot> {
     if (!isTauri()) return this.snapshot;
     try {
-      const snap = await invoke<RateGovernorSnapshot>("cmd_rate_governor_snapshot");
+      const snap = await invoke<RateGovernorSnapshot | null>("cmd_rate_governor_snapshot");
       this.applySnapshot(snap);
-      return snap;
+      return this.snapshot;
     } catch {
       return this.snapshot;
     }
