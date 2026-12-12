@@ -976,10 +976,13 @@ jobs:
         run: echo "RUST_CACHE_PREFIX=${ImageOS:-unknown}-${ImageVersion:-unknown}-cli-gp3" >> "$GITHUB_ENV"
 
       - name: Rust Cache
+        if: github.event_name == 'push'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: crates/waylode-radar-core
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
+          # A manual dispatch runs in the default branch's cache scope while building
+          # a tagged commit; only a tag push (cache scoped to its own ref) may run/save.
           save-if: ${{ github.event_name == 'push' }}
           cache-on-failure: true
 
