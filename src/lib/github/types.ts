@@ -90,6 +90,68 @@ export interface WorkflowInfo {
   state: string;
 }
 
+/** Mirrors `WorkflowJobStep` in src-tauri/src/github/actions.rs. */
+export interface WorkflowJobStep {
+  name: string;
+  status: string;
+  conclusion: string;
+  number: number;
+  started_at: string;
+  completed_at: string;
+}
+
+/** Mirrors `WorkflowJobInfo` in src-tauri/src/github/actions.rs. */
+export interface WorkflowJobInfo {
+  id: number;
+  run_id: number;
+  name: string;
+  status: string;
+  conclusion: string;
+  started_at: string;
+  completed_at: string;
+  url: string;
+  steps: WorkflowJobStep[];
+}
+
+/** Wire shape of `cmd_github_run_jobs`. */
+export interface WorkflowRunJobsReport {
+  available: boolean;
+  run_id: number;
+  jobs: WorkflowJobInfo[];
+  error: string | null;
+}
+
+/** Mirrors `CiLogLine` in src-tauri/src/github/ci_log.rs. */
+export interface CiLogLine {
+  line_number: number;
+  timestamp: string;
+  text: string;
+  is_error: boolean;
+  is_warning: boolean;
+}
+
+/** Mirrors `CiLogStep` in src-tauri/src/github/ci_log.rs. */
+export interface CiLogStep {
+  index: number;
+  name: string;
+  start_line: number;
+  end_line: number;
+  error_count: number;
+  lines: CiLogLine[];
+}
+
+/** Wire shape of `cmd_github_run_log`. */
+export interface CiJobLogReport {
+  run_id: number;
+  job_id: number;
+  from_cache: boolean;
+  truncated: boolean;
+  total_lines: number;
+  error_line_numbers: number[];
+  steps: CiLogStep[];
+  error: string | null;
+}
+
 /** Wire shape of `cmd_github_workflows`. */
 export interface WorkflowsReport {
   available: boolean;
@@ -204,6 +266,20 @@ export interface PullRequestInfo {
   head_owner?: string;
 }
 
+/** Mirrors `PullRequestCheckEntry` in src-tauri/src/github/mod.rs. */
+export interface PullRequestCheckEntry {
+  name: string;
+  workflow_name: string;
+  status: string;
+  conclusion: string;
+  state: string;
+  details_url: string;
+  started_at: string;
+  completed_at: string;
+  run_id: number | null;
+  job_id: number | null;
+}
+
 /** Mirrors `PullRequestDetail` in src-tauri/src/github/mod.rs (`gh pr view`). */
 export interface PullRequestDetail {
   number: number;
@@ -225,6 +301,7 @@ export interface PullRequestDetail {
   merge_state: string;
   review_decision: string;
   ci_status: string;
+  checks: PullRequestCheckEntry[];
 }
 
 /** Mirrors `PullRequestDiff` in src-tauri/src/github/mod.rs (`gh pr diff`). */

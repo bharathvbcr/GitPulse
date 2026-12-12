@@ -50,6 +50,7 @@
   import { openExternal as openExternalUrl } from "../desktop/openExternal";
   import PullRequestDetail from "./github/PullRequestDetail.svelte";
   import PullRequestCreate from "./github/PullRequestCreate.svelte";
+  import CiDiagnosisDrawer from "./github/CiDiagnosisDrawer.svelte";
   import FreshnessBadge from "./FreshnessBadge.svelte";
   import FirebasePanel from "./FirebasePanel.svelte";
   import OutgoingCommitReview from "./OutgoingCommitReview.svelte";
@@ -118,6 +119,7 @@
   const loadForgeImportModal = () => import("./forge/ForgeImportModal.svelte");
   let forgeModalOpen = $state(false);
   let forgeModalMounted = $state(false);
+  let diagnosedRun = $state<WorkflowRunInfo | null>(null);
   let discoveredForge = $state<ForgeRepoRef | null>(null);
   $effect(() => {
     if (forgeModalOpen) forgeModalMounted = true;
@@ -1617,7 +1619,13 @@
             <div class={compactRunRows ? "space-y-1" : "space-y-2"}>
               {#each previewedRuns as run (run.id)}
                 <div class="{compactRunRows ? 'px-2.5 py-1.5 rounded-xl' : 'p-3 rounded-2xl'} bg-surface border border-edge shadow-card flex items-start justify-between gap-3 transition-colors hover:border-accent/35">
-                  <div class="min-w-0">
+                  <button
+                    type="button"
+                    onclick={() => (diagnosedRun = run)}
+                    class="min-w-0 flex-1 text-left cursor-pointer bg-transparent border-0 p-0"
+                    data-testid="actions-run-inspect"
+                    title="Inspect workflow run jobs and logs"
+                  >
                     <div class="flex items-center gap-2 text-textPrimary font-medium {compactRunRows ? 'text-sm leading-tight' : ''}">
                       <Play size={14} class="text-accent shrink-0" />
                       <span class="truncate">{run.title || run.name}</span>
@@ -1632,7 +1640,7 @@
                       {/if}
                       <span class="{ciClass(runLabel(run))} ml-2">{runLabel(run)}</span>
                     </div>
-                  </div>
+                  </button>
                   <div class="flex items-center gap-1 shrink-0">
                     {#if canCancelRun(run)}
                       <button
@@ -1683,6 +1691,20 @@
           {/if}
           {#if runsTruncated}
             <div class="mt-2 text-warn text-meta">Showing the {runs.length} most recent runs; older runs exist.</div>
+          {/if}
+          {#if $repoStore.currentPath && diagnosedRun}
+            <CiDiagnosisDrawer
+              open={true}
+              repoPath={$repoStore.currentPath}
+              mode="run"
+              title={`${diagnosedRun.name || diagnosedRun.title}${diagnosedRun.head_branch ? ` · ${diagnosedRun.head_branch}` : ""}`}
+              branch={diagnosedRun.head_branch}
+              headSha={diagnosedRun.head_sha}
+              externalUrl={diagnosedRun.url}
+              runId={diagnosedRun.id}
+              onRerun={() => (diagnosedRun ? rerunRun(diagnosedRun) : undefined)}
+              onClose={() => (diagnosedRun = null)}
+            />
           {/if}
         </section>
 

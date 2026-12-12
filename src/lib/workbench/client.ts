@@ -97,6 +97,8 @@ export interface TaskRun extends RecordVersion {
   claimed_at?: number | null; started_at?: number | null; finished_at?: number | null;
   /** The checkout's Git directories as preparation observed them; the store's key for "this checkout is taken". */
   git_dir?: string; git_common_dir?: string;
+  /** The branch ref this attempt works on (e.g. `refs/heads/gitpulse/...`), when recorded by the store. */
+  head_ref?: string | null;
   /** The model fields this attempt was launched with; null when it used the launcher's own default. */
   model_choice?: RecordedModelChoice | null;
 }
@@ -627,7 +629,8 @@ export function taskRun(value: unknown): TaskRun {
     ...(raw.started_at == null ? {} : { started_at: integer(raw.started_at) }),
     ...(raw.finished_at === undefined ? {} : { finished_at: raw.finished_at === null ? null : integer(raw.finished_at) }),
     ...(raw.git_dir === undefined ? {} : { git_dir: text(raw.git_dir) }),
-    ...(raw.git_common_dir === undefined ? {} : { git_common_dir: text(raw.git_common_dir) }) };
+    ...(raw.git_common_dir === undefined ? {} : { git_common_dir: text(raw.git_common_dir) }),
+    ...(raw.head_ref === undefined ? {} : { head_ref: nullableText(raw.head_ref) }) };
 }
 /** A run's recorded model fields. Absent on attempts stored before schema 11. */
 function modelChoice(value: unknown): RecordedModelChoice | null {
@@ -699,6 +702,14 @@ export async function listTaskRuns(taskID: string, cursor?: string): Promise<Pag
 export async function listRecentExitedRuns(): Promise<{ runs: TaskRun[]; complete: boolean }> {
   const result = page(await request("runs.list", { state: "exited", limit: 100, newest: true }), taskRun);
   return result.items.every((run) => run.state === "exited") ? { runs: result.items, complete: !result.has_more } : invalid();
+}
+/**
+ * Recent attempts across tasks (any state), newest first. Used to resolve a
+ * Git branch to the tracked workbench run that owns it for CI diagnosis dispatch.
+ */
+export async function listRecentTaskRuns(limit = 100): Promise<TaskRun[]> {
+  const result = page(await request("runs.list", { limit, newest: true }), taskRun);
+  return result.items;
 }
 /**
  * Every attempt in one repository, across tasks, in a state that can hold a

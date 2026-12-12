@@ -19,13 +19,15 @@
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { hostPlatform } from "../stores/platformStore";
 
-  let { runId, taskTitle, signal, label = "Send to agent" }: {
+  let { runId, taskTitle, signal, extraContext, label = "Send to agent" }: {
     /** The attempt whose agent hears it. */
     runId: string;
     /** The task's title, for a resumed conversation's tab. Read from the attempt when absent. */
     taskTitle?: string;
     /** The CI result to compose the message from. Without one the message is the note alone. */
     signal?: AttentionSignal;
+    /** Optional pre-sanitized context (e.g. selected CI log lines) included in the previewed message. */
+    extraContext?: string;
     label?: string;
   } = $props();
 
@@ -67,13 +69,29 @@
   let timer: ReturnType<typeof setTimeout> | null = null;
   let disposed = false;
 
-  const text = $derived(composeAgentMessage(signal, note));
+  const combinedNote = $derived([extraContext?.trim() ?? "", note.trim()].filter(Boolean).join("\n\n"));
+  const text = $derived(composeAgentMessage(signal, combinedNote));
   const problem = $derived(messageProblem(text));
   const confirm = $derived(preview ? confirmLabel(preview.route) : null);
   /** The text the displayed route was computed for; Confirm waits until it is the text on screen. */
   let previewedText = $state<string | null>(null);
   const settled = $derived(preview !== null && previewedText === text && !checking);
   const canConfirm = $derived(settled && !!confirm && !problem && !sending && !done && !closed);
+
+  let lastExtraContext = untrack(() => extraContext ?? "");
+  $effect(() => {
+    const nextContext = extraContext ?? "";
+    if (nextContext !== lastExtraContext) {
+      lastExtraContext = nextContext;
+      untrack(() => {
+        requestId = newID();
+        outcome = null;
+        done = false;
+        closed = false;
+        askAgain = false;
+      });
+    }
+  });
 
   function onNoteKeydown(event: KeyboardEvent) {
     if (
