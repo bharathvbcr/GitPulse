@@ -731,6 +731,7 @@ impl ReactorState {
         match msg {
             ControlMsg::Register(spec) => {
                 let id = spec.session_id;
+                let emit_path = spec.emit_path.clone();
                 if spec.stop.is_stopped() {
                     let entry = SessionEntry::from_spec(*spec, now);
                     finish_session(entry, WatchLoopExit::Stopped, None);
@@ -749,7 +750,7 @@ impl ReactorState {
                         crate::supervisor::note_stopped("file watcher", &*panic);
                         log::error!(
                             target: "watcher",
-                            "watcher session {id} panicked during registration: {}",
+                            "watcher session panicked during registration for {emit_path}: {}",
                             panic_payload_text(&*panic)
                         );
                     }

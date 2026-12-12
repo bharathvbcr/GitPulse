@@ -400,7 +400,7 @@ impl PollSkip {
         self.trust.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    #[cfg(all(test, any(unix, windows)))]
+    #[cfg(all(test, unix))]
     pub(crate) fn set_timings(&self, max_age: Duration, grace: Duration) {
         self.max_age_ms
             .store(max_age.as_millis() as u64, Ordering::Release);
