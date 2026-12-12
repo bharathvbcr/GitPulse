@@ -6,8 +6,10 @@ import HostReliefPanel from "../components/health/HostReliefPanel.svelte";
 import {
   endRequestOutcome,
   hostRelief,
+  hostReliefActionStore,
   loadHostRelief,
   pausedRows,
+  refreshHostRelief,
   reliefChipInput,
   reliefHeadline,
   reliefIsCalm,
@@ -15,6 +17,9 @@ import {
   requestEndTree,
   requestPauseTree,
   requestResumeAll,
+  resetHostReliefActionForTests,
+  triggerReliefTreeAction,
+  triggerResumeAll,
   type FrozenTree,
   type ReliefOutcome,
   type ReliefStatus,
@@ -31,6 +36,7 @@ vi.mock("../platform", async (importOriginal) => {
 
 afterEach(() => {
   vi.mocked(invoke).mockReset();
+  resetHostReliefActionForTests();
 });
 
 const NOW = 1_000_000;
@@ -497,5 +503,85 @@ describe("reading and resuming", () => {
     await vi.waitFor(() => expect(seen.at(-1)?.state).toBe("unreadable"));
     stopAgain();
     expect(seen.at(-1)).toMatchObject({ state: "unreadable", reason: "ipc down" });
+  });
+
+  describe("shared relief action store and refreshHostRelief", () => {
+    it("triggerResumeAll updates shared requestedAgainst, guards re-entrancy, and surfaces errors", async () => {
+      let resolveInvoke!: () => void;
+      vi.mocked(invoke).mockImplementationOnce(
+        () => new Promise<void>((resolve) => { resolveInvoke = resolve; }),
+      );
+      const outcome = fresh();
+      const pending = triggerResumeAll(outcome);
+      expect(get(hostReliefActionStore).requesting).toBe(true);
+      // Concurrent trigger while requesting is ignored.
+      expect(await triggerResumeAll(outcome)).toBe(false);
+
+      resolveInvoke();
+      expect(await pending).toBe(true);
+      expect(get(hostReliefActionStore).requesting).toBe(false);
+      expect(get(hostReliefActionStore).requestedAgainst).toBe(reliefStatusKey(outcome));
+      expect(get(hostReliefActionStore).error).toBe("");
+
+      // Rejection records error and returns false.
+      vi.mocked(invoke).mockRejectedValueOnce(new Error("permission denied"));
+      expect(await triggerResumeAll(outcome)).toBe(false);
+      expect(get(hostReliefActionStore).requesting).toBe(false);
+      expect(get(hostReliefActionStore).error).toContain("permission denied");
+    });
+
+    it("triggerReliefTreeAction handles end, pause note, decline, re-entrancy, and errors", async () => {
+      const target = tree();
+      // Declined confirmation leaves state clean.
+      expect(await triggerReliefTreeAction(target, vi.fn().mockResolvedValue(false), null)).toBe(false);
+      expect(get(hostReliefActionStore).endRequest).toBeNull();
+      expect(get(hostReliefActionStore).note).toBe("");
+
+      // Accepted end request (sent === null) sets endRequest.
+      let resolveAsk!: (ok: boolean) => void;
+      const pending = triggerReliefTreeAction(
+        target,
+        () => new Promise<boolean>((resolve) => { resolveAsk = resolve; }),
+        null,
+      );
+      expect(get(hostReliefActionStore).requesting).toBe(true);
+      expect(await triggerReliefTreeAction(target, vi.fn(), "ignored")).toBe(false);
+      resolveAsk(true);
+      expect(await pending).toBe(true);
+      expect(get(hostReliefActionStore).endRequest?.tree.pid).toBe(target.pid);
+
+      // Accepted pause request (sent string) sets note.
+      expect(await triggerReliefTreeAction(target, vi.fn().mockResolvedValue(true), "Pause requested.")).toBe(true);
+      expect(get(hostReliefActionStore).note).toBe("Pause requested.");
+      expect(get(hostReliefActionStore).endRequest).toBeNull();
+
+      // Rejected ask records error.
+      expect(
+        await triggerReliefTreeAction(target, vi.fn().mockRejectedValue(new Error("write failed")), null),
+      ).toBe(false);
+      expect(get(hostReliefActionStore).error).toContain("write failed");
+    });
+
+    it("refreshHostRelief pushes fresh and unreadable outcomes into active subscribers", async () => {
+      const seen: Array<ReliefOutcome | null> = [];
+      vi.mocked(invoke).mockResolvedValueOnce({ state: "absent" });
+      const stop = hostRelief.subscribe((value) => seen.push(value));
+      await vi.waitFor(() => expect(seen.at(-1)).toEqual({ state: "absent" }));
+
+      const next = fresh();
+      vi.mocked(invoke).mockResolvedValueOnce(next);
+      expect(await refreshHostRelief()).toEqual(next);
+      expect(seen.at(-1)).toEqual(next);
+
+      vi.mocked(invoke).mockRejectedValueOnce(new Error("socket closed"));
+      const errOutcome = await refreshHostRelief();
+      expect(errOutcome).toEqual({ state: "unreadable", reason: "socket closed" });
+      expect(seen.at(-1)).toEqual(errOutcome);
+
+      vi.mocked(invoke).mockRejectedValueOnce("raw string failure");
+      const rawOutcome = await refreshHostRelief();
+      expect(rawOutcome).toEqual({ state: "unreadable", reason: "raw string failure" });
+      stop();
+    });
   });
 });

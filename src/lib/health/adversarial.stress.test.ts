@@ -493,7 +493,7 @@ describe("the verdict stays total and stays honest", () => {
       const summary = summarizeHealth(input);
       expect(typeof summary.headline).toBe("string");
       expect(summary.headline.length).toBeGreaterThan(0);
-      expect(summary.facets).toHaveLength(7);
+      expect(summary.facets).toHaveLength(9);
       for (const caveat of summary.caveats) expect(typeof caveat).toBe("string");
       // An error *is* the error branch, so the feed can never read as clear.
       expect(summary.clearClaimable).toBe(false);

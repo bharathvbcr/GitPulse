@@ -11,6 +11,7 @@
     <script src="./hostOverrides.js"></script>
     <script type="module">
       import { mockIPC } from "@tauri-apps/api/mocks";
+      import { hostLoadStatusFixture, idleReportFixture, leaseStatusFixture } from "./hostLoadFixture.ts";
       import "../src/app.css";
 
       const errors = [];
@@ -40,7 +41,7 @@
       let githubMode = "alerts";
       // Knobs for healthChecks.js; all null/zero outside its scenarios.
       const ipcLog = [], aiCalls = [], runs = [];
-      const knobs = { scanDelay: 0, deps: null, dead: null, secrets: null, fixHandler: null, runHandler: null, runDelay: 0, openFail: false, severity: "HIGH", hostLoad: null, hostLoadLeases: null, hostLoadIdle: null, manviSteward: null };
+      const knobs = { scanDelay: 0, deps: null, dead: null, secrets: null, fixHandler: null, runHandler: null, runDelay: 0, openFail: false, severity: "HIGH", hostLoad: null, hostLoadLeases: null, hostLoadIdle: null, hostRelief: null, manviSteward: null, terminalIncidents: null, sessionLedger: null, sessionLedgerReopenCheck: null };
       // Health's secrets section scans on open. A complete, empty scan that
       // Kingfisher's second opinion corroborated by default, so every other
       // check reads a verdict secrets does not move. Only a corroborated scan
@@ -216,11 +217,19 @@
           case "cmd_codeintel_dead_symbols": return knobs.dead ? knobs.dead() : deadSymbols();
           case "cmd_codeintel_status": return codeintelStatus();
           case "cmd_scan_secrets": return knobs.secrets ? knobs.secrets() : secretsReport();
-          // The host-load card reads its own status. Unset, it is unimplemented
-          // exactly as before, so no other check reads a verdict it moved; the
-          // host-load checks set `knobs.hostLoad` to a typed status fixture.
+          // The host-load card reads its own status. Calm by default so other
+          // checks see a verified clear runtime verdict; host-load and runtime
+          // escalation checks override `knobs.hostLoad`.
           case "cmd_host_load_status":
             if (knobs.hostLoad) return knobs.hostLoad();
+            return { ...hostLoadStatusFixture(), previous_boot: null, problems: [] };
+          case "cmd_terminal_incidents":
+            return knobs.terminalIncidents ? knobs.terminalIncidents() : [];
+          case "cmd_terminal_session_ledger":
+          case "cmd_terminal_session_ledger_dismiss":
+            return knobs.sessionLedger ? knobs.sessionLedger() : { offers: [], reopenable_count: 0, unreadable_count: 0 };
+          case "cmd_terminal_session_ledger_reopen_check":
+            if (knobs.sessionLedgerReopenCheck) return knobs.sessionLedgerReopenCheck(args);
             throw new Error(`Unimplemented fixture: ${cmd}`);
           // The memory-protection row: nothing published unless a check sets it.
           case "cmd_host_relief_status":
@@ -230,11 +239,9 @@
           case "cmd_host_relief_request_pause":
             return null;
           case "cmd_host_load_leases":
-            if (knobs.hostLoadLeases) return knobs.hostLoadLeases();
-            throw new Error(`Unimplemented fixture: ${cmd}`);
+            return knobs.hostLoadLeases ? knobs.hostLoadLeases() : leaseStatusFixture();
           case "cmd_host_load_idle":
-            if (knobs.hostLoadIdle) return knobs.hostLoadIdle();
-            throw new Error(`Unimplemented fixture: ${cmd}`);
+            return knobs.hostLoadIdle ? knobs.hostLoadIdle() : idleReportFixture();
           case "cmd_manvi_steward_status":
           case "cmd_manvi_steward_run_now":
             return knobs.manviSteward ? knobs.manviSteward(cmd, args) : null;
@@ -702,8 +709,12 @@
             ipcLog, aiCalls, runs, knobs, tick, healthReport, secretsReport, remount, detach, attach, setAutoScanSettleMsForTest, AUTO_SCAN_SETTLE_MS,
             setMode: next => { mode = next; }, setGithub: next => { githubMode = next; },
           });
-          const { runHostLoadChecks } = await import("./healthChecks.js");
+          const { runHostLoadChecks, runRuntimeEscalationChecks } = await import("./healthChecks.js");
           await runHostLoadChecks({ check, root, section, has, flat, wait, until, tick, knobs, remount });
+          await runRuntimeEscalationChecks({
+            check, root, section, has, flat, wait, until, tick, knobs, scroller, ipcLog, rescan,
+            setMode: next => { mode = next; }, setGithub: next => { githubMode = next; },
+          });
           check("no unhandled runtime errors", () => errors.length === 0);
           checksButton.textContent = `${results.length}/${results.length} health checks passed`;
         } catch (error) {

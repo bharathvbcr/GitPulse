@@ -5,12 +5,13 @@
  * The rule they share: a status that is stale or could not be read is never
  * shown as "nothing is paused". It says it could not be checked.
  */
-import { readable, type Readable } from "svelte/store";
+import { get, readable, writable, type Readable } from "svelte/store";
 import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
 import { invoke } from "../ipc/invoke";
 import { isTauri } from "../platform";
 import { humanBytes } from "../storage/format";
 import { askConfirm } from "../stores/modalStore";
+import { explainError } from "../workbench/client";
 
 export type ReliefMode = "off" | "advise" | "act";
 export type ReliefRung = "none" | "slow" | "freeze";
@@ -443,10 +444,116 @@ export async function requestResumeAll(): Promise<void> {
   await invoke<void>("cmd_host_relief_request_resume");
 }
 
+/** Shared reactive state for memory-protection recovery actions. */
+export interface HostReliefActionState {
+  requesting: boolean;
+  /** The status key `Resume all` was requested against; clears once the supervisor moves on. */
+  requestedAgainst: string | null;
+  error: string;
+  note: string;
+  endRequest: { tree: FrozenTree; at: number } | null;
+}
+
+const INITIAL_RELIEF_ACTION_STATE: HostReliefActionState = {
+  requesting: false,
+  requestedAgainst: null,
+  error: "",
+  note: "",
+  endRequest: null,
+};
+
+const reliefActionState = writable<HostReliefActionState>({ ...INITIAL_RELIEF_ACTION_STATE });
+
+export const hostReliefActionStore: Readable<HostReliefActionState> = {
+  subscribe: reliefActionState.subscribe,
+};
+
+/**
+ * Shared "Resume all" action for both the top runtime escalation strip and the
+ * bottom `HostReliefSection`, keeping in-flight, requested, and error states aligned.
+ */
+export async function triggerResumeAll(outcome: ReliefOutcome | null): Promise<boolean> {
+  if (get(reliefActionState).requesting) return false;
+  reliefActionState.update((current) => ({ ...current, requesting: true, error: "" }));
+  try {
+    const against = reliefStatusKey(outcome);
+    await requestResumeAll();
+    // The list keeps showing what the supervisor publishes; this only says
+    // the request was left for it.
+    reliefActionState.update((current) => ({ ...current, requestedAgainst: against }));
+    return true;
+  } catch (cause) {
+    reliefActionState.update((current) => ({ ...current, error: explainError(cause) }));
+    return false;
+  } finally {
+    reliefActionState.update((current) => ({ ...current, requesting: false }));
+  }
+}
+
+/**
+ * Shared End or Pause one tree action: confirmation comes first (inside
+ * `requestEndTree` / `requestPauseTree`), and state updates only after acceptance.
+ */
+export async function triggerReliefTreeAction(
+  tree: FrozenTree,
+  ask: (tree: FrozenTree) => Promise<boolean>,
+  sent: string | null,
+): Promise<boolean> {
+  if (get(reliefActionState).requesting) return false;
+  reliefActionState.update((current) => ({
+    ...current,
+    requesting: true,
+    error: "",
+    note: "",
+    endRequest: null,
+  }));
+  try {
+    const at = Date.now();
+    if (await ask(tree)) {
+      reliefActionState.update((current) =>
+        sent === null
+          ? { ...current, endRequest: { tree, at } }
+          : { ...current, note: sent },
+      );
+      return true;
+    }
+    return false;
+  } catch (cause) {
+    reliefActionState.update((current) => ({ ...current, error: explainError(cause) }));
+    return false;
+  } finally {
+    reliefActionState.update((current) => ({ ...current, requesting: false }));
+  }
+}
+
+/** Test-only helper to reset shared relief action state. */
+export function resetHostReliefActionForTests(): void {
+  reliefActionState.set({ ...INITIAL_RELIEF_ACTION_STATE });
+}
+
 /** One read of the status. Outside the app there is nothing to read. */
 export async function loadHostRelief(): Promise<ReliefOutcome | null> {
   if (!isTauri()) return null;
   return invoke<ReliefOutcome>("cmd_host_relief_status");
+}
+
+let reliefSetters = new Set<(value: ReliefOutcome | null) => void>();
+
+/** Forces an immediate poll of `cmd_host_relief_status` into active `hostRelief` subscribers. */
+export async function refreshHostRelief(): Promise<ReliefOutcome | null> {
+  if (!isTauri()) return null;
+  try {
+    const outcome = await loadHostRelief();
+    for (const set of reliefSetters) set(outcome);
+    return outcome;
+  } catch (cause: unknown) {
+    const unreadable: ReliefOutcome = {
+      state: "unreadable",
+      reason: cause instanceof Error ? cause.message : String(cause),
+    };
+    for (const set of reliefSetters) set(unreadable);
+    return unreadable;
+  }
 }
 
 /**
@@ -459,24 +566,27 @@ export const hostRelief: Readable<ReliefOutcome | null> = readable<ReliefOutcome
   (set) => {
     if (!isTauri()) return () => {};
     let live = true;
+    const apply = (outcome: ReliefOutcome | null) => {
+      if (live) set(outcome);
+    };
+    reliefSetters.add(apply);
     const read = () => {
       void loadHostRelief()
         .then((outcome) => {
-          if (live) set(outcome);
+          apply(outcome);
         })
         .catch((cause: unknown) => {
-          if (live) {
-            set({
-              state: "unreadable",
-              reason: cause instanceof Error ? cause.message : String(cause),
-            });
-          }
+          apply({
+            state: "unreadable",
+            reason: cause instanceof Error ? cause.message : String(cause),
+          });
         });
     };
     read();
     const stop = createAdaptiveTimer(read, HOST_RELIEF_POLL_MS);
     return () => {
       live = false;
+      reliefSetters.delete(apply);
       stop();
     };
   },

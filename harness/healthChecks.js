@@ -22,7 +22,10 @@ import { formatSectionCount } from "../src/lib/health/counts";
 import { formatDeadCodeStatus, coverageGap } from "../src/lib/health/report";
 import { hostLoadStatusFixture, idleReportFixture, leaseStatusFixture, previousBootFixture, procViewFixture } from "./hostLoadFixture.ts";
 import { refreshHostLoad } from "../src/lib/stores/hostLoadStore";
-import { DEFAULT_MANVI_STEWARD_SETTINGS, refreshManviSteward, resolveEffectiveStewardPolicy } from "../src/lib/stores/stewardStore";
+import { refreshHostRelief, resetHostReliefActionForTests } from "../src/lib/health/hostRelief";
+import { refreshTerminalIncidents, resetTerminalIncidentsForTests } from "../src/lib/health/terminalIncidents";
+import { refreshSessionLedger } from "../src/lib/terminal/sessionLedger";
+import { DEFAULT_MANVI_STEWARD_SETTINGS, EMPTY_MANVI_STEWARD_STATUS, refreshManviSteward, resolveEffectiveStewardPolicy } from "../src/lib/stores/stewardStore";
 import { manviFocusRequest, takeManviFocus } from "../src/lib/ui/manviFocus";
 import { formatAuditCoverage, dependabotBadgeClass } from "../src/lib/health/format";
 
@@ -134,7 +137,7 @@ export async function runHealthChecks(ctx) {
     button("Fix with Manvi").click();
     await until(() => !!section("plan") && has(section("plan"), "Rescan health"));
     repoStore.setTerminalOpen(false);
-    button("Terminal").click(); await tick();
+    [...section("plan").querySelectorAll("button")].find(node => node.textContent.trim() === "Terminal").click(); await tick();
     check("the plan opens the terminal beside it, not instead of it", () =>
       get(repoStore).terminalOpen === true && !!section("plan") && has(section("plan"), "Run all steps"));
     const scansBeforeRescan = scanCalls(REPO);
@@ -810,5 +813,162 @@ export async function runHostLoadChecks(ctx) {
     knobs.hostLoadLeases = null;
     knobs.hostLoadIdle = null;
     knobs.manviSteward = null;
+  }
+}
+
+export async function runRuntimeEscalationChecks(ctx) {
+  const { check, root, section, has, wait, until, tick, knobs, scroller, ipcLog, rescan, setMode, setGithub } = ctx;
+  const banner = () => root.querySelector('[data-testid="runtime-escalation-banner"]');
+  const calmLoad = () => ({ ...hostLoadStatusFixture(), previous_boot: null, problems: [] });
+
+  try {
+    // 1. Calm baseline: no escalation banner, clean repository claims all-clear.
+    knobs.hostLoad = calmLoad;
+    knobs.hostRelief = () => ({ state: "absent" });
+    knobs.manviSteward = () => EMPTY_MANVI_STEWARD_STATUS;
+    knobs.terminalIncidents = () => [];
+    knobs.sessionLedger = () => ({ offers: [], reopenable_count: 0, unreadable_count: 0 });
+    resetTerminalIncidentsForTests();
+    resetHostReliefActionForTests();
+    await Promise.all([refreshHostLoad(), refreshHostRelief(), refreshManviSteward(null), refreshTerminalIncidents(), refreshSessionLedger()]);
+    setGithub("clear");
+    setMode("empty");
+    await rescan("empty");
+    await tick();
+    await wait(80);
+    check("calm runtime renders no escalation banner above the fold", () => !banner());
+
+    // 2. Active memory protection pause blocks all-clear, renders compact banner
+    //    directly below HealthSummaryCard (<72px), keeps Vulnerabilities above 800px,
+    //    and shares Resume all state with the bottom HostReliefSection.
+    knobs.hostRelief = () => ({
+      state: "fresh",
+      status: {
+        version: 1,
+        written_at_ms: Date.now(),
+        writer_pid: 999,
+        writer_start_us: 100,
+        mode: "act",
+        rung: "freeze",
+        binding: "memory_pressure",
+        slowed: 0,
+        would_slow: 0,
+        frozen: [{
+          pid: 4242,
+          start_us: 1000,
+          agent_root_pid: 4200,
+          terminal_session_id: null,
+          repo_path: REPO,
+          command: "cargo test",
+          footprint_bytes: 1_500_000_000,
+          since_ms: Date.now() - 5000,
+          advised_only: false,
+        }],
+        last_action: null,
+        failures: [],
+        cap_hits: 0,
+      },
+    });
+    await refreshHostRelief();
+    await tick();
+    await wait(80);
+
+    check("active memory protection pause blocks all-clear in HealthSummaryCard", () =>
+      has(section("summary"), "Action needed") && has(section("summary"), "Host load"));
+    check("runtime escalation banner renders directly below HealthSummaryCard inside summary", () => {
+      const node = banner();
+      const cardNode = section("summary")?.querySelector(".gp-notice");
+      return !!node && !!cardNode && section("summary").contains(node)
+        && node.getBoundingClientRect().top >= cardNode.getBoundingClientRect().bottom - 1;
+    });
+    check("runtime escalation banner stays compact (<72px tall) when active", () => {
+      const rect = banner()?.getBoundingClientRect();
+      return !!rect && rect.height > 0 && rect.height < 72;
+    });
+    check("Vulnerabilities still starts above the 800px fold when escalation banner is active", () => {
+      const box = scroller().getBoundingClientRect();
+      const vulnTop = section("vulnerabilities").getBoundingClientRect().top - box.top;
+      return vulnTop < 800;
+    });
+
+    const resumeBefore = ipcLog.filter(entry => entry.cmd === "cmd_host_relief_request_resume").length;
+    root.querySelector('[data-testid="runtime-escalation-resume-all"]')?.click();
+    await until(() => ipcLog.filter(entry => entry.cmd === "cmd_host_relief_request_resume").length > resumeBefore);
+    await tick();
+    await wait(80);
+    check("Resume all in escalation banner invokes cmd_host_relief_request_resume and syncs with bottom panel", () =>
+      !!root.querySelector('[data-testid="runtime-escalation-requested"]')
+        && !!root.querySelector('[data-testid="host-relief-requested"]'));
+
+    // Jump to Host load moves scroll and keyboard focus to the host-load section.
+    root.querySelector('[data-testid="runtime-escalation-jump"]')?.click();
+    await tick();
+    await wait(80);
+    check("Inspect Host load moves keyboard focus to the host-load section", () =>
+      document.activeElement === section("host-load"));
+
+    // 3. Active externally killed terminal session + reopenable ledger offer.
+    scroller().scrollTop = 0;
+    knobs.hostRelief = () => ({ state: "absent" });
+    resetHostReliefActionForTests();
+    knobs.terminalIncidents = () => [{
+      id: "inc-escalation-1",
+      signal: "SIGKILL",
+      at_ms: Date.now() - 2000,
+      session_ids: ["term-1"],
+      sender: { pid: 1, name: "kernel" },
+      sender_note: "",
+    }];
+    knobs.sessionLedger = () => ({
+      offers: [{
+        row_id: "row-escalation-1",
+        terminal_id: "term-1",
+        launcher: "claude",
+        native_id: "sess-escalation-1",
+        repo_path: REPO,
+        start_dir: REPO,
+        cwd: REPO,
+        mode: "default",
+        started_at: Date.now() - 60_000,
+        ended_at: Date.now() - 2000,
+        end_state: "exited_signal",
+        signal: "SIGKILL",
+        resumable: true,
+        reason: "Killed by SIGKILL",
+        last_error: null,
+        title: "Claude session",
+      }],
+      reopenable_count: 1,
+      unreadable_count: 0,
+    });
+    await Promise.all([refreshHostRelief(), refreshTerminalIncidents(), refreshSessionLedger()]);
+    await tick();
+    await wait(80);
+
+    check("externally killed session shows terminal escalation banner with Reopen all", () =>
+      !!banner()
+        && has(banner(), "1 terminal session killed")
+        && !!root.querySelector('[data-testid="runtime-escalation-reopen-all"]'));
+    check("terminal escalation banner stays compact (<72px tall)", () => {
+      const rect = banner()?.getBoundingClientRect();
+      return !!rect && rect.height > 0 && rect.height < 72;
+    });
+
+    root.querySelector('[data-testid="runtime-escalation-jump"]')?.click();
+    await tick();
+    await wait(80);
+    check("Jump to Terminal incidents moves keyboard focus to terminal-incidents section", () =>
+      document.activeElement === section("terminal-incidents"));
+  } finally {
+    knobs.hostLoad = null;
+    knobs.hostRelief = null;
+    knobs.manviSteward = () => EMPTY_MANVI_STEWARD_STATUS;
+    knobs.terminalIncidents = null;
+    knobs.sessionLedger = null;
+    resetTerminalIncidentsForTests();
+    resetHostReliefActionForTests();
+    await Promise.all([refreshHostLoad(), refreshHostRelief(), refreshManviSteward(null), refreshTerminalIncidents(), refreshSessionLedger()]);
+    knobs.manviSteward = null;
+    scroller().scrollTop = 0;
   }
 }
