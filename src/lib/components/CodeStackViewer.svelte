@@ -26,6 +26,7 @@
   import { reportFailure } from "../stores/mutationOutcome";
   import { harnessStore, type Guarded } from "../stores/harnessStore";
   import { askConfirm } from "../stores/modalStore";
+  import { resolveBranchRemote } from "../branches/pushTarget";
   import Checkbox from "./Checkbox.svelte";
   import { invoke } from "../ipc/invoke";
   import {
@@ -126,6 +127,7 @@
   let stackPrTitles = $state<Record<string, string>>({});
   let stackPrDraft = $state(false);
   let pushBeforeCreate = $state(true);
+  let forcePushWithLease = $state(false);
 
   const hasSubmittableStack = $derived(
     stackNodes.some((node) => node.parent_branch_name !== null),
@@ -138,6 +140,7 @@
     submitLoading = true;
     submitError = null;
     submitNotice = null;
+    forcePushWithLease = false;
     try {
       let existingPrs: GitHubContext["pull_requests"] = [];
       try {
@@ -169,8 +172,22 @@
     const repoPath = $repoStore.currentPath;
     const plan = stackPrPlan;
     if (!repoPath || !plan || submitSyncing) return;
+    // Snapshot options at submit start so toggling checkboxes while a push is
+    // pending cannot switch subsequent branches into unconfirmed force pushes.
+    const shouldPush = pushBeforeCreate;
+    const forcePush = forcePushWithLease;
     // Pushes go to the repository this started on, even if the tab changes mid-run.
     const target = repoStore.captureTarget() ?? undefined;
+    if (shouldPush && forcePush && plan.items.some((item) => item.needsPush)) {
+      const ok = await askConfirm({
+        title: "Force push stack branches",
+        message:
+          "Force-push rewritten stack branches using --force-with-lease --force-if-includes?\n\nThis overwrites remote history only if no unseen commits were pushed to those branches.",
+        confirmLabel: "Force Push with Lease",
+        destructive: true,
+      });
+      if (!ok) return;
+    }
     submitSyncing = true;
     submitError = null;
     submitNotice = null;
@@ -180,11 +197,12 @@
 
     try {
       for (const item of plan.items) {
-        if (pushBeforeCreate && item.needsPush) {
+        if (shouldPush && item.needsPush) {
           submitProgress = `Pushing ${item.branch}…`;
+          const remote = resolveBranchRemote(item.branch, $repoStore.branches);
           // Through the store, which files the policy verdict and the action
           // with the harness and offers a push past a secret-scan refusal.
-          const pushed = await repoStore.push(undefined, item.branch, false, target);
+          const pushed = await repoStore.push(remote, item.branch, forcePush, target);
           if (!pushed.ok) throw pushed.cause ?? new Error(pushed.error ?? `Failed to push ${item.branch}.`);
           pushedCount += 1;
         }
@@ -742,7 +760,15 @@
           <Checkbox
             checked={pushBeforeCreate}
             onchange={(next) => (pushBeforeCreate = next)}
+            disabled={submitSyncing}
             label="Push unpushed branches first"
+          />
+          <Checkbox
+            checked={forcePushWithLease}
+            onchange={(next) => (forcePushWithLease = next)}
+            disabled={submitSyncing || !pushBeforeCreate}
+            testId="stack-submit-force-push-checkbox"
+            label="Force-push rewritten branches (--force-with-lease)"
           />
           <Checkbox
             checked={stackPrDraft}

@@ -3361,7 +3361,19 @@ Unset the local override with `git config --local --unset-all user.name` and \
         }
         guard_pushed_secrets(&repo, repository, PushRefs::Branch(branch), secrets)?;
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        git_text_network(&repo, &refs)
+        git_text_network(&repo, &refs).map_err(|err| {
+            // Only plain pushes classify as non-fast-forward so the frontend
+            // can offer inline recovery. Forced pushes (including `(stale info)`
+            // lease failures) stay unclassified and surface directly.
+            if !forced[0] && is_non_fast_forward_push_rejection(err.message()) {
+                CommandError::typed(
+                    crate::ipc_error::IpcErrorKind::PushRejectedNonFastForward,
+                    err.into_message(),
+                )
+            } else {
+                err
+            }
+        })
     }
 
     /// Pushes exactly one tag ref. Using a fully-qualified refspec avoids an
@@ -4944,6 +4956,17 @@ fn unpublished_push_remote(repo: &Path) -> Result<String, CommandError> {
 /// branch contain that ref's tip, so the lease cannot be satisfied by a fetch.
 const FORCE_PUSH_FLAGS: [&str; 2] = ["--force-with-lease", "--force-if-includes"];
 
+/// True when git's push stderr reports a non-fast-forward rejection
+/// (`[rejected]` alongside `non-fast-forward` or `fetch first`).
+///
+/// Lease failures (`(stale info)`), remote hook rejections (`(remote rejected)`),
+/// auth failures, and network errors return false so only genuine divergence
+/// triggers inline non-fast-forward recovery.
+pub(crate) fn is_non_fast_forward_push_rejection(stderr: &str) -> bool {
+    stderr.contains("[rejected]")
+        && (stderr.contains("non-fast-forward") || stderr.contains("fetch first"))
+}
+
 /// Fails closed: a force push without `--force-if-includes` is the unsafe
 /// shape, so a git that lacks it, or could not be probed, refuses the push.
 ///
@@ -5055,7 +5078,7 @@ fn plan_push_argv(
             // would turn any caller-supplied word into a push target. The
             // remote is resolved explicitly, from a configured name.
             validate_push_branch(branch)?;
-            let remote = implicit_push_remote(repo)?;
+            let remote = implicit_push_remote(repo, Some(branch))?;
             validate_agent_ref_name(&remote)?;
             args.push(remote);
             args.push(branch.to_string());
@@ -5064,17 +5087,41 @@ fn plan_push_argv(
     Ok(args)
 }
 
-/// The configured remote a push with no named remote goes to: the current
-/// branch's own `branch.<name>.remote` when it names a configured remote,
-/// else the same choice an unpublished branch makes.
-fn implicit_push_remote(repo: &Path) -> Result<String, CommandError> {
+/// The configured remote a push with no named remote goes to: the target
+/// branch's own `branch.<name>.pushRemote` or `branch.<name>.remote` when it
+/// names a configured remote, then `remote.pushDefault`, then the checked-out
+/// branch's configured remote, else the same choice an unpublished branch makes.
+fn implicit_push_remote(repo: &Path, target_branch: Option<&str>) -> Result<String, CommandError> {
+    let remotes = crate::engine::remotes::list_names(repo)?;
+    let resolve_for_branch = |branch: &str| -> Result<Option<String>, CommandError> {
+        for key in [
+            format!("branch.{branch}.pushRemote"),
+            format!("branch.{branch}.remote"),
+        ] {
+            if let Some(configured) = config_get_exact(repo, &key)? {
+                if remotes.contains(&configured) {
+                    return Ok(Some(configured));
+                }
+            }
+        }
+        Ok(None)
+    };
+    if let Some(branch) = target_branch {
+        if let Some(remote) = resolve_for_branch(branch)? {
+            return Ok(remote);
+        }
+    }
+    if let Some(configured) = config_get_exact(repo, "remote.pushDefault")? {
+        if remotes.contains(&configured) {
+            return Ok(configured);
+        }
+    }
     // Detached HEAD is an answer (no branch, so no branch remote); a HEAD or
     // config read that failed is not, and must not fall through to a default.
-    if let Some(branch) = read_head_branch(repo)? {
-        let key = format!("branch.{branch}.remote");
-        if let Some(configured) = config_get_exact(repo, &key)? {
-            if crate::engine::remotes::list_names(repo)?.contains(&configured) {
-                return Ok(configured);
+    if let Some(head) = read_head_branch(repo)? {
+        if target_branch != Some(head.as_str()) {
+            if let Some(remote) = resolve_for_branch(&head)? {
+                return Ok(remote);
             }
         }
     }
@@ -10054,6 +10101,24 @@ mod tests {
         git_in(repo.path(), &["config", "--unset", "branch.main.remote"]);
         let argv = GitWriter::plan_push(&repo_path(&repo), None, Some("feat"), false).unwrap();
         assert_eq!(argv, vec!["push", "origin", "feat"]);
+    }
+
+    #[test]
+    fn a_named_non_current_branch_prefers_its_own_configured_remote_over_head() {
+        let (repo, _origin, _team) = two_remote_repo();
+        git_in(repo.path(), &["config", "branch.main.remote", "origin"]);
+        git_in(repo.path(), &["config", "branch.feat.remote", "team"]);
+        let argv = GitWriter::plan_push(&repo_path(&repo), None, Some("feat"), true).unwrap();
+        assert_eq!(
+            argv,
+            vec![
+                "push",
+                "--force-with-lease",
+                "--force-if-includes",
+                "team",
+                "feat"
+            ]
+        );
     }
 
     #[test]

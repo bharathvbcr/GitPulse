@@ -8,6 +8,9 @@ import { formatErrorRaw } from "../ui/formatError";
 import { describeError, mirrorUserFacingError } from "../ui/copy/describeFailure";
 import { diagnostics } from "../diagnostics/diagnostics";
 import { harnessStore } from "./harnessStore";
+import { askChoice, askConfirm, isPromptOpen } from "./modalStore";
+import { reportFailure } from "./mutationOutcome";
+import { formatPushTarget, resolveBranchRemote } from "../branches/pushTarget";
 import { toastStore } from "./toastStore";
 import {
   type BranchInfo,
@@ -692,6 +695,10 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
   /** The secret scan refused the push: the one failure "Push anyway" answers. */
   const secretScanRefused = (err: unknown) => ipcErrorKind(err) === "secret_scan_blocked";
 
+  /** A plain push was rejected by the remote as non-fast-forward. */
+  const pushNonFastForward = (err: unknown) =>
+    ipcErrorKind(err) === "push_rejected_non_fast_forward";
+
   /**
    * A push the secret scan refused, offered once more past the scan. The
    * toast carries the refusal (shape, commit, path and line, never a value);
@@ -1338,8 +1345,78 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       const session = target === undefined ? activeSession() : undefined;
       const refused: MutationTarget | null =
         target !== undefined ? target : session ? { tabId: session.id, path: session.path } : null;
-      const run = (allowSecrets: boolean, at: MutationTarget | null | undefined) =>
-        runMutating(
+      const offerNonFastForwardRecovery = (outcome: MutationOutcome): MutationOutcome => {
+        if (force || outcome.ok || !pushNonFastForward(outcome.cause)) return outcome;
+        const resolved = refused ? resolveTarget(refused) : session;
+        const branchName = branch ?? resolved?.currentBranch ?? undefined;
+        const resolvedRemote = remote ?? resolveBranchRemote(branchName, resolved?.branches);
+        const refLabel = formatPushTarget(resolvedRemote, branchName);
+        const isCurrentBranch = !branch || branch === resolved?.currentBranch;
+
+        // Avoid clobbering an already-open modal prompt (modalStore.begin
+        // cancels the active prompt). Fall back to an error toast so neither
+        // prompt is silently lost.
+        if (isPromptOpen()) {
+          toastStore.error(`Push to ${refLabel} was rejected (non-fast-forward).`, undefined, 0);
+          return { ...outcome, surfaced: true };
+        }
+
+        const runPullRebase = async () => {
+          const current = refused ? resolveTarget(refused) : activeSession();
+          if (branchName && current?.currentBranch !== branchName) {
+            toastStore.error(
+              `Skipped Pull & Rebase: checked-out branch changed from ${branchName} to ${current?.currentBranch ?? "detached HEAD"}.`,
+            );
+            return;
+          }
+          const res = await store.pull(resolvedRemote, branchName, true, refused);
+          reportFailure(res, "Couldn't pull and rebase");
+        };
+
+        const runForcePush = async () => {
+          if (!branch) {
+            const current = refused ? resolveTarget(refused) : activeSession();
+            if (branchName && current?.currentBranch !== branchName) {
+              toastStore.error(
+                `Skipped Force Push with Lease: checked-out branch changed from ${branchName} to ${current?.currentBranch ?? "detached HEAD"}.`,
+              );
+              return;
+            }
+          }
+          const res = await store.push(resolvedRemote, branchName, true, refused);
+          reportFailure(res, "Couldn't force-push with lease");
+        };
+
+        // Launch non-blockingly so `await repoStore.push()` resolves immediately
+        // instead of hanging callers while the user decides how to recover.
+        if (isCurrentBranch) {
+          void askChoice({
+            title: "Push rejected (non-fast-forward)",
+            message:
+              `Remote ${refLabel} has diverged from your local branch. Pull and rebase your commits onto upstream, or safely overwrite remote history with --force-with-lease.\n\nUses --force-with-lease --force-if-includes to protect unseen remote commits.`,
+            confirmLabel: "Pull & Rebase",
+            alternateLabel: "Force Push with Lease",
+            cancelLabel: "Cancel",
+          }).then((choice) => {
+            if (choice === "confirm") void runPullRebase();
+            else if (choice === "alternate") void runForcePush();
+          });
+        } else {
+          void askConfirm({
+            title: "Push rejected (non-fast-forward)",
+            message:
+              `Remote ${refLabel} has diverged from ${branchName ?? "this branch"}. Check out ${branchName ?? "this branch"} to pull and rebase, or safely overwrite remote history with --force-with-lease.\n\nUses --force-with-lease --force-if-includes to protect unseen remote commits.`,
+            confirmLabel: "Force Push with Lease",
+            cancelLabel: "Cancel",
+            destructive: true,
+          }).then((ok) => {
+            if (ok) void runForcePush();
+          });
+        }
+        return { ...outcome, surfaced: true };
+      };
+      const run = async (allowSecrets: boolean, at: MutationTarget | null | undefined) => {
+        const res = await runMutating(
           force ? "push-force" : "push",
           [remote, branch].filter(Boolean).join(" ") || "upstream",
           (path) =>
@@ -1350,8 +1427,14 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
               force,
               ...(allowSecrets ? { allowSecrets } : {}),
             }),
-          { target: at, expected: allowSecrets ? undefined : secretScanRefused },
+          {
+            target: at,
+            expected: (err) =>
+              (!allowSecrets && secretScanRefused(err)) || (!force && pushNonFastForward(err)),
+          },
         );
+        return offerNonFastForwardRecovery(res);
+      };
       return offerPushPastSecretScan(await run(false, target), () => run(true, refused));
     },
     reportIssue: async (

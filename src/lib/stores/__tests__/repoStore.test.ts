@@ -11,7 +11,7 @@ import type { FilterState } from "../filterStore";
 import { interfaceStore } from "../interfaceStore";
 import { diagnostics } from "../../diagnostics/diagnostics";
 import { INTERNAL_ERROR_COPY } from "../../ui/copy/describeFailure";
-import { promptState, completePrompt, cancelPrompt } from "../modalStore";
+import { ALTERNATE_ANSWER, promptState, completePrompt, cancelPrompt } from "../modalStore";
 import { autoInit } from "../../codeintel/autoInit";
 import * as workspaceSync from "../../codeintel/workspaceSync";
 import { withDeferralRetry } from "../../ipc/invoke";
@@ -5733,5 +5733,292 @@ describe("a push the secret scan refused", () => {
     const offer = source.slice(source.indexOf("function offerPushPastSecretScan"), source.indexOf("function repoFacts"));
     expect(offer).toContain('label: "Push anyway"');
     expect(offer).toContain('{ label: "Push anyway", onClick: async () => (await again()).ok }');
+  });
+
+  it("opens non-blocking recovery modal on push_rejected_non_fast_forward and runs Pull & Rebase", async () => {
+    const pulls: unknown[] = [];
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_push: async () => {
+          throw new IpcError(
+            "push_rejected_non_fast_forward",
+            "! [rejected] /r/a-main -> /r/a-main (non-fast-forward)",
+          );
+        },
+        cmd_pull: async (_cmd, args) => {
+          pulls.push(args);
+          return "" as never;
+        },
+      }),
+    );
+    await store.openRepo("/r/a");
+    const outcome = await store.push("origin", "/r/a-main", false);
+    expect(outcome.ok).toBe(false);
+    expect(outcome.surfaced).toBe(true);
+
+    const prompt = get(promptState);
+    expect(prompt?.options.title).toBe("Push rejected (non-fast-forward)");
+    expect(prompt?.options.confirmLabel).toBe("Pull & Rebase");
+    expect(prompt?.options.mode === "confirm" ? prompt.options.alternateLabel : undefined).toBe(
+      "Force Push with Lease",
+    );
+
+    // Move to another tab before confirming — recovery must still target /r/a.
+    await store.openRepo("/r/b");
+    completePrompt(true);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(pulls).toEqual([
+      { repoPath: "/r/a", remote: "origin", branch: "/r/a-main", rebase: true },
+    ]);
+  });
+
+  it("runs Force Push with Lease from the non-fast-forward recovery modal", async () => {
+    const pushes: unknown[] = [];
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_push: async (_cmd, args) => {
+          pushes.push(args);
+          if (!(args as { force?: boolean }).force) {
+            throw new IpcError(
+              "push_rejected_non_fast_forward",
+              "! [rejected] /r/a-main -> /r/a-main (fetch first)",
+            );
+          }
+          return "" as never;
+        },
+      }),
+    );
+    await store.openRepo("/r/a");
+    const outcome = await store.push("origin", "/r/a-main", false);
+    expect(outcome.ok).toBe(false);
+    expect(outcome.surfaced).toBe(true);
+    expect(get(promptState)?.options.title).toBe("Push rejected (non-fast-forward)");
+
+    completePrompt(ALTERNATE_ANSWER);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(pushes).toHaveLength(2);
+    expect(pushes[1]).toEqual({
+      repoPath: "/r/a",
+      remote: "origin",
+      branch: "/r/a-main",
+      force: true,
+    });
+  });
+
+  it("offers only Force Push with Lease (not Pull & Rebase) when a non-current branch push is rejected", async () => {
+    const pushes: unknown[] = [];
+    const pulls: unknown[] = [];
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_list_branches: async () =>
+          [
+            branchFor("main", "111", { is_current: true, is_default: true, upstream: "origin/main" }),
+            branchFor("feat/stack", "222", { is_current: false, upstream: "fork/feat/stack" }),
+          ] as never,
+        cmd_push: async (_cmd, args) => {
+          pushes.push(args);
+          if (!(args as { force?: boolean }).force) {
+            throw new IpcError(
+              "push_rejected_non_fast_forward",
+              "! [rejected] feat/stack -> feat/stack (non-fast-forward)",
+            );
+          }
+          return "" as never;
+        },
+        cmd_pull: async (_cmd, args) => {
+          pulls.push(args);
+          return "" as never;
+        },
+      }),
+    );
+    await store.openRepo("/r/a");
+    const outcome = await store.push(undefined, "feat/stack", false);
+    expect(outcome.ok).toBe(false);
+    expect(outcome.surfaced).toBe(true);
+
+    const prompt = get(promptState);
+    expect(prompt?.options.title).toBe("Push rejected (non-fast-forward)");
+    expect(prompt?.options.confirmLabel).toBe("Force Push with Lease");
+    expect(prompt?.options.message).toContain("fork/feat/stack");
+    expect(prompt?.options.mode === "confirm" ? prompt.options.alternateLabel : undefined).toBeUndefined();
+
+    completePrompt(true);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(pulls).toHaveLength(0);
+    expect(pushes).toHaveLength(2);
+    expect(pushes[1]).toEqual({
+      repoPath: "/r/a",
+      remote: "fork",
+      branch: "feat/stack",
+      force: true,
+    });
+  });
+
+  it("refuses recovery and reports a toast when HEAD changes while the recovery modal is open", async () => {
+    let checkedOut = "main";
+    const pulls: unknown[] = [];
+    const pushes: unknown[] = [];
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_list_branches: async () =>
+          [
+            branchFor("main", "111", { is_current: checkedOut === "main", upstream: "origin/main" }),
+            branchFor("other", "222", { is_current: checkedOut === "other", upstream: "origin/other" }),
+          ] as never,
+        cmd_push: async (_cmd, args) => {
+          pushes.push(args);
+          throw new IpcError(
+            "push_rejected_non_fast_forward",
+            "! [rejected] main -> main (non-fast-forward)",
+          );
+        },
+        cmd_pull: async (_cmd, args) => {
+          pulls.push(args);
+          return "" as never;
+        },
+        cmd_checkout_branch: async (_cmd, args) => {
+          checkedOut = (args as { branchName: string }).branchName;
+          return "" as never;
+        },
+      }),
+    );
+    await store.openRepo("/r/a");
+    await store.push();
+    expect(get(promptState)?.options.title).toBe("Push rejected (non-fast-forward)");
+
+    // Simulate checking out another branch while the modal is open.
+    await store.checkoutBranch("other");
+    completePrompt(ALTERNATE_ANSWER);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(pushes).toHaveLength(1);
+    expect(pulls).toHaveLength(0);
+    expect(get(toastStore).some((t) => t.message.includes("Skipped Force Push with Lease"))).toBe(true);
+  });
+
+  it("reports background-tab recovery failures via toastStore", async () => {
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_push: async () => {
+          throw new IpcError(
+            "push_rejected_non_fast_forward",
+            "! [rejected] /r/a-main -> /r/a-main (non-fast-forward)",
+          );
+        },
+        cmd_pull: async () => {
+          throw new Error("rebase conflict");
+        },
+      }),
+    );
+    await store.openRepo("/r/a");
+    await store.push("origin", "/r/a-main", false);
+    await store.openRepo("/r/b");
+    completePrompt(true);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(get(toastStore).some((t) => t.message.includes("Couldn't pull and rebase"))).toBe(true);
+  });
+
+  it("offers non-fast-forward recovery if a secret-scan retry is rejected as non-fast-forward", async () => {
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_push: async (_cmd, args) => {
+          if (!(args as { allowSecrets?: boolean }).allowSecrets) {
+            throw new IpcError("secret_scan_blocked", "Push blocked by secret scan");
+          }
+          throw new IpcError(
+            "push_rejected_non_fast_forward",
+            "! [rejected] main -> main (non-fast-forward)",
+          );
+        },
+      }),
+    );
+    await store.openRepo("/r/a");
+    await store.push("origin", "main", false);
+    const pushAnyway = get(toastStore).find((t) => t.action?.label === "Push anyway");
+    expect(pushAnyway).toBeDefined();
+
+    await pushAnyway?.action?.onClick();
+    expect(get(promptState)?.options.title).toBe("Push rejected (non-fast-forward)");
+    cancelPrompt();
+  });
+
+  it("does not clobber an already-open prompt when non-fast-forward rejection arrives", async () => {
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_push: async () => {
+          throw new IpcError(
+            "push_rejected_non_fast_forward",
+            "! [rejected] main -> main (non-fast-forward)",
+          );
+        },
+      }),
+    );
+    await store.openRepo("/r/a");
+    // Open an unrelated prompt first.
+    const { askConfirm } = await import("../modalStore");
+    const existing = askConfirm({ title: "Existing prompt" });
+    await store.push("origin", "main", false);
+    expect(get(promptState)?.options.title).toBe("Existing prompt");
+    expect(
+      get(toastStore).some((t) => t.message.includes("rejected (non-fast-forward)")),
+    ).toBe(true);
+    cancelPrompt();
+    await existing;
+  });
+
+  it("does nothing when the non-fast-forward recovery modal is cancelled", async () => {
+    const pushes: unknown[] = [];
+    const pulls: unknown[] = [];
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_push: async (_cmd, args) => {
+          pushes.push(args);
+          throw new IpcError(
+            "push_rejected_non_fast_forward",
+            "! [rejected] main -> main (non-fast-forward)",
+          );
+        },
+        cmd_pull: async (_cmd, args) => {
+          pulls.push(args);
+          return "" as never;
+        },
+      }),
+    );
+    await store.openRepo("/r/a");
+    await store.push();
+    expect(get(promptState)?.options.title).toBe("Push rejected (non-fast-forward)");
+    cancelPrompt();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(pushes).toHaveLength(1);
+    expect(pulls).toHaveLength(0);
+  });
+
+  it("does not reopen recovery modal when force=true fails or on secret_scan_blocked", async () => {
+    cancelPrompt();
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_push: async () => {
+          throw new IpcError(
+            "push_rejected_non_fast_forward",
+            "! [rejected] main -> main (stale info)",
+          );
+        },
+      }),
+    );
+    await store.openRepo("/r/a");
+    const forced = await store.push("origin", "main", true);
+    expect(forced.ok).toBe(false);
+    expect(get(promptState)).toBeNull();
+
+    const { store: secretStore } = makeStore(
+      makeInvoke({
+        cmd_push: async () => {
+          throw new IpcError("secret_scan_blocked", "Push blocked by secret scan");
+        },
+      }),
+    );
+    await secretStore.openRepo("/r/a");
+    const blocked = await secretStore.push();
+    expect(blocked.ok).toBe(false);
+    expect(get(promptState)).toBeNull();
   });
 });

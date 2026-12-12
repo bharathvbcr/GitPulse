@@ -33,6 +33,7 @@
   } from "../branches/flattenRows";
   import type { BranchFilterTab, BranchSection } from "../branches/types";
   import { escalateDeleteDecision } from "../branches/deleteEscalation";
+  import { formatPushTarget, resolveRemoteFromUpstream } from "../branches/pushTarget";
   import { branchTooltip, tagTooltip } from "../branches/branchTooltip";
   import { interfaceStore } from "../stores/interfaceStore";
   import { LAYERS } from "../ui/layers";
@@ -761,6 +762,22 @@
     closeMenu();
     const from = $repoStore.currentBranch || $repoStore.defaultBranch || "main";
     await repoStore.selectRangeDiff(from, localNameFor(branch));
+  }
+
+  async function runForcePush(branch: BranchInfo) {
+    closeMenu();
+    const target = repoStore.captureTarget();
+    const remote = resolveRemoteFromUpstream(branch.upstream, $repoStore.branches);
+    const destLabel = formatPushTarget(remote, branch.name);
+    const ok = await askConfirm({
+      title: "Force push with lease",
+      message: `Force-push ${destLabel} using --force-with-lease --force-if-includes?\n\nThis overwrites remote history only if no unseen commits were pushed to the remote.`,
+      confirmLabel: "Force Push with Lease",
+      destructive: true,
+    });
+    if (!ok) return;
+    const outcome = await repoStore.push(remote, branch.name, true, target);
+    reportFailure(outcome, "Couldn't force-push the branch");
   }
 
   // Which items the open menu renders. A background refresh can flip
@@ -1594,6 +1611,9 @@
         </button>
         <button role="menuitem" class="gp-menu-item" onclick={() => { const name = b.name; closeMenu(); void repoStore.push(undefined, name); }}>
           <Upload size={12} /> Push
+        </button>
+        <button role="menuitem" class="gp-menu-item text-warn" onclick={() => void runForcePush(b)}>
+          <Upload size={12} /> Force Push with Lease…
         </button>
         <button role="menuitem" class="gp-menu-item" onclick={() => { const name = b.name; closeMenu(); void repoStore.pull(undefined, name); }}>
           <Download size={12} /> Pull
