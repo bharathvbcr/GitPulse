@@ -233,12 +233,17 @@ const CANONICAL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 /** The only session id shape Claude Code's `--resume` and `--session-id` take. */
 export function isSessionId(value: string): boolean { return CANONICAL_UUID.test(value); }
 
+const VALID_MANVI_SESSION_REF = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
 /**
- * True for canonical UUIDs or the Antigravity `--continue` sentinel produced
- * when an `agy` session ends before reporting a UUID.
+ * True for canonical UUIDs, the Antigravity `--continue` sentinel produced
+ * when an `agy` session ends before reporting a UUID, or a valid Manvi session id.
  */
 export function isResumableSessionRef(value: string, provider?: string): boolean {
-  return isSessionId(value) || (provider === "agy" && value === "__agy_continue__");
+  if (isSessionId(value)) return true;
+  if (provider === "agy" && value === "__agy_continue__") return true;
+  if (provider === "manvi") return VALID_MANVI_SESSION_REF.test(value) && !value.includes("..");
+  return false;
 }
 
 /** The tab already showing this launch, if one is. */
@@ -591,7 +596,7 @@ export function openTab(state: TabState, launcher: TabKind, launch?: string | Ta
         tab.launchName = launchLabel;
       }
     } else {
-      if ((launcher !== "claude" && launcher !== "agy") || !isResumableSessionRef(task.resume.sessionId, launcher)) return state;
+      if ((launcher !== "claude" && launcher !== "agy" && launcher !== "manvi") || !isResumableSessionRef(task.resume.sessionId, launcher)) return state;
       const suffix = task.resume.ledgerRowId ? "(reopened)" : "(resumed)";
       const launchLabel = cleanTabName(`${task.title} ${suffix}`, 120) || undefined;
       tab.resume = { ...task.resume, ...(task.runId ? { runId: task.runId } : {}) };

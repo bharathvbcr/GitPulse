@@ -939,7 +939,7 @@ pub fn session_id_args(provider: &str, session_id: &str) -> Result<Vec<String>, 
             }
             Ok(vec!["--session-id".into(), sid.to_ascii_lowercase()])
         }
-        "agy" | "codex" | "grok" => Ok(Vec::new()),
+        "agy" | "codex" | "grok" | "manvi" => Ok(Vec::new()),
         _ => Err(format!(
             "Provider {provider:?} does not accept an explicit session id."
         )),
@@ -993,6 +993,21 @@ pub fn resume(provider: &str, session_id: &str, checkout: &Path) -> Result<Vec<S
                 ));
             }
             Ok(vec!["--conversation".into(), sid.to_ascii_lowercase()])
+        }
+        "manvi" => {
+            if sid.is_empty()
+                || sid.len() > 128
+                || sid.contains("..")
+                || !sid
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+                || !sid.as_bytes()[0].is_ascii_alphanumeric()
+            {
+                return Err(format!(
+                    "Manvi resume requires a valid session id, got {sid:?}."
+                ));
+            }
+            Ok(vec!["--resume".into(), sid.to_owned()])
         }
         _ => Err(format!(
             "Provider {provider:?} does not support resuming conversations from Waylode."
@@ -1137,10 +1152,7 @@ fn is_shell_program(program: Option<&str>) -> bool {
 pub(crate) fn prompt_args(launcher: &str, text: &str) -> Result<Vec<String>, String> {
     match launcher {
         "claude" | "grok" | "codex" => Ok(vec!["--".to_owned(), text.to_owned()]),
-        "manvi" => Err(
-            "manvi takes no opening prompt: launch it without one and type the prompt in its terminal"
-                .to_owned(),
-        ),
+        "manvi" => Ok(vec!["--prompt".to_owned(), text.to_owned()]),
         "agy" => Ok(vec!["--prompt-interactive".to_owned(), text.to_owned()]),
         _ if text.trim_start().starts_with('-') => Err(format!(
             "{launcher} prompt must not start with '-': it would be read as a command-line option"
@@ -1175,7 +1187,9 @@ pub fn refuse_raw_session_args(
         if arg == "--" {
             break;
         }
-        if provider == "agy" && arg == "--prompt-interactive" {
+        if (provider == "agy" && arg == "--prompt-interactive")
+            || (provider == "manvi" && (arg == "--prompt" || arg == "-p"))
+        {
             i += 2;
             continue;
         }
@@ -1303,7 +1317,7 @@ fn error(code: &str, message: impl Into<String>) -> WorkbenchError {
 }
 
 pub(super) fn is_terminal_provider(provider: &str) -> bool {
-    matches!(provider, "codex" | "claude" | "grok" | "agy")
+    matches!(provider, "codex" | "claude" | "grok" | "agy" | "manvi")
 }
 
 /// Providers GitPulse can run in the **managed** lane, where the harness hosts
@@ -1418,6 +1432,7 @@ fn advertises(
         // Antigravity writes that banner to stderr, which `command_text` prefers
         // only when stdout is empty.
         "agy" => help.contains("Usage of agy:") && help.contains("--prompt-interactive"),
+        "manvi" => version.starts_with("manvi ") || help.contains("manvi —"),
         _ => false,
     };
     let (flags, _) = policy(provider, mode)?;
@@ -1441,6 +1456,7 @@ fn advertises(
             "--prompt-interactive",
             "--dangerously-skip-permissions",
         ],
+        "manvi" => &["--prompt", "--resume", "--yolo"],
         _ => &[],
     };
     let chosen =
@@ -1709,6 +1725,12 @@ fn policy(provider: &str, mode: &str) -> Result<(Vec<&'static str>, bool), Workb
         ("agy", "auto_review") => vec!["--sandbox"],
         ("agy", "preapproved") => vec!["--mode", "accept-edits", "--sandbox"],
         ("agy", "bypass") => vec!["--dangerously-skip-permissions"],
+        ("manvi", "inspect") => vec![],
+        ("manvi", "ask") => vec![],
+        ("manvi", "edit") => vec![],
+        ("manvi", "auto_review") => vec![],
+        ("manvi", "preapproved") => vec![],
+        ("manvi", "bypass") => vec!["--yolo"],
         _ => {
             return Err(error(
                 "unsupported_capability",
@@ -1800,6 +1822,9 @@ pub(super) fn arguments(
             // `--add-dir` takes any number of values, so without the separator
             // it would swallow the prompt as a second directory.
             args.push("--".into());
+        }
+        "manvi" => {
+            args.push("--prompt".into());
         }
         _ => {}
     }
@@ -1930,7 +1955,7 @@ mod permission_default_tests {
     /// run with the CLI's own default.
     #[test]
     fn a_launcher_with_no_policy_refuses_a_mode_rather_than_dropping_it() {
-        for launcher in [None, Some(""), Some("shell"), Some("manvi"), Some("bash")] {
+        for launcher in [None, Some(""), Some("shell"), Some("bash")] {
             let refused = apply_permission_mode(launcher, Some("inspect"), false, None);
             assert!(
                 refused.is_err(),
@@ -2039,10 +2064,10 @@ mod permission_default_tests {
     fn permission_launchers_are_the_terminal_providers_and_not_the_tab_strip() {
         let mut launchers = permission_launchers();
         launchers.sort();
-        assert_eq!(launchers, vec!["agy", "claude", "codex", "grok"]);
+        assert_eq!(launchers, vec!["agy", "claude", "codex", "grok", "manvi"]);
         assert!(
-            !launchers.contains(&"manvi".to_owned()),
-            "manvi has no policy; offering it a mode would refuse at spawn"
+            !launchers.contains(&"shell".to_owned()),
+            "shell has no policy; offering it a mode would refuse at spawn"
         );
     }
 
@@ -2140,8 +2165,9 @@ mod permission_default_tests {
     #[test]
     fn stored_defaults_are_validated_against_the_policy_table() {
         assert!(validate_permission_default("claude", "edit").is_ok());
+        assert!(validate_permission_default("manvi", "edit").is_ok());
+        assert!(validate_permission_default("manvi", "bypass").is_ok());
         for (launcher, mode) in [
-            ("manvi", "edit"),
             ("shell", "edit"),
             ("claude", "yolo"),
             ("", "edit"),
@@ -3922,14 +3948,40 @@ mod prompt_args_tests {
         }
     }
 
-    /// Before: manvi got the bare text as argv[1], which its CLI reads as a
-    /// subcommand ("unknown command"), so every prompt launch failed inside it.
+    /// Manvi accepts an opening prompt via `--prompt <text>` so option-like
+    /// text or subcommand names cannot be misparsed as CLI subcommands.
     #[test]
-    fn manvi_refuses_any_prompt() {
+    fn manvi_passes_prompt_via_prompt_flag() {
         for text in ["fix the build", "-c x=y", "tui"] {
-            let err = prompt_args("manvi", text).unwrap_err();
-            assert!(err.contains("manvi takes no opening prompt"), "{err}");
+            assert_eq!(
+                prompt_args("manvi", text).unwrap(),
+                ["--prompt", text],
+                "manvi prompt {text:?}"
+            );
         }
+    }
+
+    #[test]
+    fn manvi_resume_and_policy_enforce_bypass_ack_symmetry() {
+        assert_eq!(
+            super::resume("manvi", "sess_abc-123", std::path::Path::new("/tmp")).unwrap(),
+            vec!["--resume", "sess_abc-123"]
+        );
+        assert!(super::resume("manvi", "../bad", std::path::Path::new("/tmp")).is_err());
+        assert_eq!(
+            super::apply_permission_mode(Some("manvi"), Some("ask"), false, None)
+                .unwrap()
+                .unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            super::apply_permission_mode(Some("manvi"), Some("bypass"), true, None)
+                .unwrap()
+                .unwrap(),
+            vec!["--yolo"]
+        );
+        assert!(super::apply_permission_mode(Some("manvi"), Some("bypass"), false, None).is_err());
+        assert!(super::apply_permission_mode(Some("manvi"), Some("ask"), true, None).is_err());
     }
 
     #[test]

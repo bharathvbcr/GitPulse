@@ -75,7 +75,7 @@ describe("effectiveMode", () => {
   it("ignores a stored mode for a launcher the backend has no policy for", () => {
     const stored = { permission: { shell: "edit", manvi: BYPASS_MODE } } as unknown as AgentDefaults;
     expect(effectiveMode(stored, "shell")).toBeNull();
-    expect(effectiveMode(stored, "manvi")).toBeNull();
+    expect(effectiveMode(stored, "manvi")).toBe(BYPASS_MODE);
   });
 
   it("honours a narrowed supported list, as a downlevel backend would send", () => {
@@ -121,7 +121,7 @@ describe("sanitizeAgentDefaults", () => {
       sanitizeAgentDefaults({
         permission: { claude: "edit", shell: "edit", manvi: "ask", codex: "yolo", nope: "ask" },
       }),
-    ).toEqual({ permission: { claude: "edit" } });
+    ).toEqual({ permission: { claude: "edit", manvi: "ask" } });
   });
 
   /**

@@ -56,7 +56,7 @@ export type PermissionMode = (typeof PERMISSION_MODES)[number];
  *
  * A managed run is a narrower thing than a handoff — see `MANAGED_PROVIDERS`.
  */
-export const AGENT_PROVIDERS = ["claude", "codex", "grok", "agy"] as const;
+export const AGENT_PROVIDERS = ["claude", "codex", "grok", "agy", "manvi"] as const;
 export type AgentProvider = (typeof AGENT_PROVIDERS)[number];
 
 /**
@@ -72,6 +72,7 @@ export const PROVIDER_LABELS: Record<AgentProvider, string> = {
   codex: "Codex",
   grok: "Grok",
   agy: "Antigravity",
+  manvi: "Manvi",
 };
 
 /**

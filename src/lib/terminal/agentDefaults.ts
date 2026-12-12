@@ -55,7 +55,7 @@ export const BYPASS_MODE: PermissionMode = "bypass";
  * sends it with the settings; this is the fallback used before it answers and
  * in a browser preview, and the contract test binds the two.
  */
-export const PERMISSION_LAUNCHERS: readonly LauncherKind[] = ["claude", "codex", "grok", "agy"];
+export const PERMISSION_LAUNCHERS: readonly LauncherKind[] = ["claude", "codex", "grok", "agy", "manvi"];
 
 /**
  * How each mode is described to a reader.
