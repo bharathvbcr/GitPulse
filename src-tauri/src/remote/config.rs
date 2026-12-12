@@ -220,6 +220,7 @@ pub const MAX_ADMISSION_LEASE_TTL_SECS: u64 = 15 * 60;
 pub struct RelayAdmission {
     pub tier: Tier,
     pub signed_in: bool,
+    pub remote_control_entitled: bool,
     pub pty_input_entitled: bool,
     pub lease_ttl_secs: u64,
 }
@@ -229,6 +230,7 @@ impl RelayAdmission {
         Self {
             tier: Tier::Free,
             signed_in: false,
+            remote_control_entitled: false,
             pty_input_entitled: false,
             lease_ttl_secs: MAX_ADMISSION_LEASE_TTL_SECS,
         }
@@ -238,9 +240,16 @@ impl RelayAdmission {
         Self {
             tier,
             signed_in: tier != Tier::Free,
+            remote_control_entitled: tier.allows_remote_control(),
             pty_input_entitled: false,
             lease_ttl_secs: MAX_ADMISSION_LEASE_TTL_SECS,
         }
+    }
+
+    /// Returns `true` only when both the live tier and feature entitlements
+    /// permit `wayloded --relay`.
+    pub fn allows_remote_control(&self) -> bool {
+        self.tier.allows_remote_control() && self.remote_control_entitled
     }
 }
 
@@ -257,6 +266,9 @@ pub struct RemoteControlConfig {
     pub remote_control_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_url: Option<String>,
+    /// Enrolled host device ID assigned during relay device registration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_device_id: Option<String>,
     #[serde(default = "default_keychain_access_group")]
     pub keychain_access_group: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -265,7 +277,7 @@ pub struct RemoteControlConfig {
     /// dynamically by `wayloded --relay`.
     #[serde(default)]
     pub workspace_roots: Vec<PathBuf>,
-    /// Loopback `ws://` override strictly for local/unit tests; never enabled
+    /// Loopback plaintext override strictly for local/unit tests; never enabled
     /// for non-loopback URLs.
     #[serde(default)]
     pub allow_insecure_loopback: bool,
@@ -281,6 +293,7 @@ impl Default for RemoteControlConfig {
             version: REMOTE_CONFIG_SCHEMA_VERSION,
             remote_control_enabled: false,
             relay_url: None,
+            host_device_id: None,
             keychain_access_group: default_keychain_access_group(),
             org_policy_bundle: None,
             workspace_roots: Vec::new(),
@@ -355,24 +368,78 @@ impl RemoteControlConfig {
         Ok(parsed)
     }
 
-    /// Candidate relay URL used to perform the initial live admission check.
-    pub fn candidate_relay_url(&self) -> String {
-        if let Some(bundle) = &self.org_policy_bundle {
+    /// Resolves and validates the relay URL BEFORE any credentials or live
+    /// admission requests are sent.
+    ///
+    /// - If `org_policy_bundle` is present, its Ed25519 signature and validity
+    ///   window are verified against `pinned_org_key` first so an unverified
+    ///   bundle can never redirect admission to an attacker-controlled host.
+    /// - Without a verified org policy bundle, non-default custom relay URLs
+    ///   are refused unless `allow_insecure_loopback` is set and the host is
+    ///   loopback.
+    /// - Non-loopback plaintext schemes are always refused before egress.
+    pub fn resolve_admission_relay_url(
+        &self,
+        pinned_org_key: Option<&VerifyingKey>,
+        now_secs: i64,
+    ) -> Result<String, RelayGateError> {
+        let candidate = if let Some(bundle) = &self.org_policy_bundle {
+            let org_key = pinned_org_key.ok_or_else(|| {
+                RelayGateError::InvalidEnterpriseBundle(
+                    "enterprise policy bundle present but no pinned org verifying key was supplied"
+                        .into(),
+                )
+            })?;
+            bundle
+                .verify(org_key, now_secs)
+                .map_err(RelayGateError::InvalidEnterpriseBundle)?;
             if let Some(url) = bundle
                 .relay_url
                 .as_deref()
                 .map(str::trim)
                 .filter(|u| !u.is_empty())
             {
-                return url.to_string();
+                url.to_string()
+            } else {
+                self.relay_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| DEFAULT_CLOUD_RELAY_URL.to_string())
             }
-        }
-        self.relay_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|u| !u.is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| DEFAULT_CLOUD_RELAY_URL.to_string())
+        } else {
+            let configured = self
+                .relay_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty());
+            match configured {
+                None => DEFAULT_CLOUD_RELAY_URL.to_string(),
+                Some(url) if url == DEFAULT_CLOUD_RELAY_URL => url.to_string(),
+                Some(url) => {
+                    if !self.allow_insecure_loopback {
+                        return Err(RelayGateError::InvalidRelayUrl(
+                            "custom BYOC relay_url requires a verified enterprise policy bundle"
+                                .into(),
+                        ));
+                    }
+                    let parsed = url::Url::parse(url).map_err(|e| {
+                        RelayGateError::InvalidRelayUrl(format!("invalid relay_url {url:?}: {e}"))
+                    })?;
+                    if !is_loopback_host(parsed.host_str()) {
+                        return Err(RelayGateError::InvalidRelayUrl(
+                            "custom non-loopback relay_url requires a verified enterprise policy bundle"
+                                .into(),
+                        ));
+                    }
+                    url.to_string()
+                }
+            }
+        };
+
+        validate_relay_url(&candidate, self.allow_insecure_loopback)?;
+        Ok(candidate)
     }
 }
 
@@ -438,9 +505,9 @@ pub fn evaluate_relay_gate(
                 .into(),
         ));
     }
-    if !admission.tier.allows_remote_control() {
+    if !admission.allows_remote_control() {
         return Err(RelayGateError::FreeOrDisabled(
-            "remote control relay is disabled on the free tier; refusing to open any socket or network connection"
+            "remote control relay is disabled on the free tier or missing remote_control entitlement; refusing to open any socket or network connection"
                 .into(),
         ));
     }
@@ -485,16 +552,39 @@ pub fn evaluate_relay_gate(
                     .into(),
             ));
         }
-    } else if cfg
-        .relay_url
-        .as_deref()
-        .is_some_and(|u| !u.trim().is_empty() && u.trim() != DEFAULT_CLOUD_RELAY_URL)
-        && !cfg.allow_insecure_loopback
-    {
-        return Err(RelayGateError::InvalidRelayUrl(format!(
-            "custom BYOC relay_url is only permitted on enterprise tier (got tier '{}')",
-            admission.tier.as_str()
-        )));
+    } else {
+        if let Some(bundle) = &cfg.org_policy_bundle {
+            let org_key = pinned_org_key.ok_or_else(|| {
+                RelayGateError::InvalidEnterpriseBundle(
+                    "enterprise policy bundle present but no pinned org verifying key was supplied"
+                        .into(),
+                )
+            })?;
+            bundle
+                .verify(org_key, now_secs)
+                .map_err(RelayGateError::InvalidEnterpriseBundle)?;
+            if bundle
+                .relay_url
+                .as_deref()
+                .is_some_and(|u| !u.trim().is_empty() && u.trim() != DEFAULT_CLOUD_RELAY_URL)
+            {
+                return Err(RelayGateError::InvalidRelayUrl(format!(
+                    "custom BYOC relay_url is only permitted on enterprise tier (got tier '{}')",
+                    admission.tier.as_str()
+                )));
+            }
+        }
+        if cfg
+            .relay_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty() && u.trim() != DEFAULT_CLOUD_RELAY_URL)
+            && !cfg.allow_insecure_loopback
+        {
+            return Err(RelayGateError::InvalidRelayUrl(format!(
+                "custom BYOC relay_url is only permitted on enterprise tier (got tier '{}')",
+                admission.tier.as_str()
+            )));
+        }
     }
 
     validate_relay_url(&relay_url, cfg.allow_insecure_loopback)?;
@@ -510,6 +600,13 @@ pub fn evaluate_relay_gate(
     })
 }
 
+pub(crate) fn is_loopback_host(host: Option<&str>) -> bool {
+    matches!(
+        host,
+        Some("127.0.0.1") | Some("localhost") | Some("[::1]") | Some("::1")
+    )
+}
+
 fn validate_relay_url(raw: &str, allow_insecure_loopback: bool) -> Result<(), RelayGateError> {
     let parsed = url::Url::parse(raw)
         .map_err(|e| RelayGateError::InvalidRelayUrl(format!("invalid relay_url {raw:?}: {e}")))?;
@@ -523,13 +620,9 @@ fn validate_relay_url(raw: &str, allow_insecure_loopback: bool) -> Result<(), Re
             Ok(())
         }
         "ws" if allow_insecure_loopback => {
-            let is_loopback = matches!(
-                parsed.host_str(),
-                Some("127.0.0.1") | Some("localhost") | Some("[::1]") | Some("::1")
-            );
-            if !is_loopback {
+            if !is_loopback_host(parsed.host_str()) {
                 return Err(RelayGateError::InvalidRelayUrl(
-                    "plaintext ws:// is refused for non-loopback hosts".into(),
+                    "plaintext ws is refused for non-loopback hosts".into(),
                 ));
             }
             Ok(())

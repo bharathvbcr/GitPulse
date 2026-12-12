@@ -21,7 +21,7 @@
 
 ## 3. Persisted And Effective Configuration
 
-- **`RemoteControlConfig`** (file `remote-control.json`, `REMOTE_CONFIG_FILE`): `tier`, `signed_in`, `remote_control_enabled`, `allow_unreviewed_crypto`, `allow_teammate_auto_wake`, `relay_url`, `keychain_access_group`, `space_bindings`. The default is `free`, signed out, disabled.
+- **`RemoteControlConfig`** (file `remote-control.json`, `REMOTE_CONFIG_FILE`): persists only non-authoritative user opt-in intent and connection settings (`remote_control_enabled`, `relay_url`, `host_device_id`, `keychain_access_group`, `org_policy_bundle`, `workspace_roots`, `allow_insecure_loopback`). Legacy `tier` / `pty_input_entitled` keys are ignored on load; `tier`, `signed_in`, `remote_control_entitled`, and `pty_input_entitled` come exclusively from live `RelayAdmission` (`GET /v1/entitlements`). The default is disabled (`remote_control_enabled = false`).
 - **`EffectiveRelayConfig`**: the result of a passed gate, carrying the resolved relay URL, approval policy, `pty_input_entitled`, `org_id` and `workspace_roots`.
 - **`SpaceRepoBinding`**: `{ space_id, repo_root, canonical_remote?, opt_in_share }`. `opt_in_share` defaults to false and `repo_root` is never sent to the relay.
 - **`RelayGateError`**: `FreeOrDisabled` and `CryptoAuditGateActive` (exit `4`), `InvalidEnterpriseBundle` and `InvalidRelayUrl` (exit `1`).

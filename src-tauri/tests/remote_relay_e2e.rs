@@ -613,6 +613,21 @@ async fn live_relay_free_gate_pro_noise_ik_approvals_steering_and_4003_revocatio
         !free_features.iter().any(|f| f == "remote_control"),
         "free tier must not include remote_control under enforced paywall"
     );
+    // Explicitly exercise the live Free-tier admission gate (independent of
+    // platform Keychain availability on non-macOS test hosts).
+    let live_free_admission = waylode_lib::remote::config::RelayAdmission::free();
+    let free_gate_err = waylode_lib::remote::config::evaluate_relay_gate(
+        &free_cfg,
+        &live_free_admission,
+        None,
+        now_unix_secs(),
+    )
+    .expect_err("live Free admission must be refused by evaluate_relay_gate");
+    assert_eq!(
+        free_gate_err.exit_code(),
+        EXIT_CODE_FREE_OR_DISABLED,
+        "live Free admission must refuse with exit 4"
+    );
 
     // Deterministic cryptographic keys for Account IdentityKey, Desktop host, Mobile client.
     let identity_seed = [0xA1u8; 32];

@@ -1026,9 +1026,17 @@ mod tests {
             "exit 4 refusal must happen before acquiring lock or opening any socket"
         );
 
+        let sentinel = std::net::TcpListener::bind("127.0.0.1:0").expect("bind network sentinel");
+        sentinel
+            .set_nonblocking(true)
+            .expect("set nonblocking sentinel");
+        let sentinel_addr = sentinel.local_addr().expect("sentinel addr");
+
         let opt_out_dir = tempfile::tempdir().expect("opt-out config dir");
         let opt_out = waylode_lib::remote::config::RemoteControlConfig {
             remote_control_enabled: false,
+            relay_url: Some(format!("ws://{sentinel_addr}")),
+            allow_insecure_loopback: true,
             ..Default::default()
         };
         std::fs::write(
@@ -1042,6 +1050,10 @@ mod tests {
             waylode_lib::remote::run_relay_mode(opt_out_dir.path(), true, None),
             4,
             "remote_control_enabled=false must exit 4"
+        );
+        assert!(
+            matches!(sentinel.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "opt-out refusal must make zero outbound network connections"
         );
         assert!(
             !opt_out_dir

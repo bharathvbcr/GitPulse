@@ -33,6 +33,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use waylode_protocol::canonical::hex_encode;
 use waylode_protocol::crypto::verify_approval_decision;
@@ -292,8 +293,8 @@ pub struct PtyAuditEntry {
 /// Policy and state enforcing Opus P0-7 for `pty.input`.
 pub struct PtyInputGate {
     host_id: String,
-    /// Separate entitlement, OFF by default.
-    pty_input_entitled: bool,
+    /// Separate entitlement, OFF by default; updated live on lease refresh.
+    pty_input_entitled: AtomicBool,
     enterprise_policy: RemoteApprovalPolicy,
     consents: Mutex<HashMap<String, PtyInputConsentToken>>,
     used_nonces: Mutex<BoundedNonceSet>,
@@ -308,7 +309,7 @@ impl PtyInputGate {
     ) -> Self {
         Self {
             host_id: host_id.into(),
-            pty_input_entitled,
+            pty_input_entitled: AtomicBool::new(pty_input_entitled),
             enterprise_policy,
             consents: Mutex::new(HashMap::new()),
             used_nonces: Mutex::new(BoundedNonceSet::with_capacity(MAX_USED_NONCES)),
@@ -322,7 +323,23 @@ impl PtyInputGate {
     }
 
     pub fn is_entitled(&self) -> bool {
-        self.pty_input_entitled && self.enterprise_policy != RemoteApprovalPolicy::Deny
+        self.pty_input_entitled.load(Ordering::SeqCst)
+            && self.enterprise_policy != RemoteApprovalPolicy::Deny
+    }
+
+    /// Applies a live relay entitlement refresh to this gate.
+    ///
+    /// When `entitled` becomes `false`, all active Desktop consent tokens are
+    /// immediately cleared so revoked PTY access cannot continue using stale
+    /// in-memory consents.
+    pub fn set_pty_input_entitled(&self, entitled: bool) {
+        self.pty_input_entitled.store(entitled, Ordering::SeqCst);
+        if !entitled {
+            self.consents
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+        }
     }
 
     /// Grants an in-memory, time-boxed Desktop consent token for one session and
@@ -334,7 +351,7 @@ impl PtyInputGate {
         ttl_secs: i64,
         now_secs: i64,
     ) -> Result<PtyInputConsentToken, PtyGateDenial> {
-        if !self.pty_input_entitled {
+        if !self.pty_input_entitled.load(Ordering::SeqCst) {
             return Err(PtyGateDenial::EntitlementDisabled);
         }
         if self.enterprise_policy == RemoteApprovalPolicy::Deny {
@@ -420,7 +437,7 @@ impl PtyInputGate {
         revocations: &RevocationCache,
         now_secs: i64,
     ) -> Result<Vec<u8>, PtyGateDenial> {
-        if !self.pty_input_entitled {
+        if !self.pty_input_entitled.load(Ordering::SeqCst) {
             return Err(PtyGateDenial::EntitlementDisabled);
         }
         if self.enterprise_policy == RemoteApprovalPolicy::Deny {

@@ -286,6 +286,7 @@ fn pro_team_and_enterprise_byoc_bundle_validation() {
     let ent_admission = RelayAdmission {
         tier: Tier::Enterprise,
         signed_in: true,
+        remote_control_entitled: true,
         pty_input_entitled: true,
         lease_ttl_secs: 900,
     };
@@ -337,22 +338,59 @@ async fn live_relay_admission_and_downgrade_or_expiry_terminates_session() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
+    let seed = zeroize::Zeroizing::new([0x42u8; 32]);
+    let expected_pub = waylode_protocol::crypto::ed25519_public_from_secret(&seed);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let req_count = Arc::new(AtomicUsize::new(0));
     let req_count_srv = Arc::clone(&req_count);
 
     let server = tokio::spawn(async move {
-        // Request 1: Pro admission; Request 2: downgraded to Free.
+        // Request 1: Pro admission (deriving PTY from features); Request 2: downgraded to Free.
         for _ in 0..2 {
             let (mut sock, _) = listener.accept().await.unwrap();
-            let mut buf = [0u8; 2048];
-            let _ = sock.read(&mut buf).await;
+            let mut buf = [0u8; 4096];
+            let read = sock.read(&mut buf).await.unwrap();
+            let raw = String::from_utf8_lossy(&buf[..read]);
+            let mut lines = raw.lines();
+            let request_line = lines.next().expect("HTTP request line");
+            assert!(
+                request_line.starts_with("GET /v1/entitlements HTTP/1."),
+                "unexpected request line: {request_line}"
+            );
+            let mut device = None;
+            let mut ts = None;
+            let mut sig = None;
+            for line in lines {
+                if let Some((k, v)) = line.split_once(':') {
+                    let k = k.trim().to_ascii_lowercase();
+                    let v = v.trim().to_string();
+                    match k.as_str() {
+                        "x-gitpulse-device" => device = Some(v),
+                        "x-gitpulse-timestamp" => ts = Some(v),
+                        "x-gitpulse-signature" => sig = Some(v),
+                        _ => {}
+                    }
+                }
+            }
+            assert_eq!(device.as_deref(), Some("host-test"));
+            let ts_ms: i64 = ts.expect("X-GitPulse-Timestamp").parse().unwrap();
+            let sig_b64 = sig.expect("X-GitPulse-Signature");
+            waylode_protocol::crypto::verify_relay_request(
+                &expected_pub,
+                "GET",
+                "/v1/entitlements",
+                ts_ms,
+                b"",
+                &sig_b64,
+            )
+            .expect("canonical Ed25519 relay request signature must verify");
+
             let n = req_count_srv.fetch_add(1, Ordering::SeqCst);
             let body = if n == 0 {
-                r#"{"entitlements":{"tier":"pro","pty_input_entitled":true,"lease_ttl_secs":300}}"#
+                r#"{"entitlements":{"tier":"pro","features":["remote_control","remote_pty"],"lease_ttl_secs":300}}"#
             } else {
-                r#"{"entitlements":{"tier":"free","pty_input_entitled":false,"lease_ttl_secs":300}}"#
+                r#"{"entitlements":{"tier":"free","features":[],"pty_input_entitled":false,"lease_ttl_secs":300}}"#
             };
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -364,13 +402,16 @@ async fn live_relay_admission_and_downgrade_or_expiry_terminates_session() {
     });
 
     let relay_url = format!("ws://{addr}");
-    let seed = zeroize::Zeroizing::new([0x42u8; 32]);
     let initial =
         super::revocations::fetch_relay_admission_from_relay(&relay_url, "host-test", &seed)
             .await
             .expect("initial admission");
     assert_eq!(initial.tier, Tier::Pro);
-    assert!(initial.pty_input_entitled);
+    assert!(initial.allows_remote_control());
+    assert!(
+        initial.pty_input_entitled,
+        "remote_pty feature must derive pty_input_entitled=true"
+    );
 
     let dir = tempfile::tempdir().unwrap();
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
@@ -392,6 +433,7 @@ async fn live_relay_admission_and_downgrade_or_expiry_terminates_session() {
     assert!(*shutdown_rx.borrow());
     let _ = task.await;
     let _ = server.await;
+    assert_eq!(req_count.load(Ordering::SeqCst), 2);
 
     let state = read_remote_approval_state(dir.path()).unwrap();
     assert!(state.is_released());
@@ -400,6 +442,171 @@ async fn live_relay_admission_and_downgrade_or_expiry_terminates_session() {
         json.contains("entitlement_downgraded"),
         "expected entitlement_downgraded, got {json}"
     );
+}
+
+#[tokio::test]
+async fn admission_rejects_unverified_bundle_plaintext_non_loopback_and_missing_feature() {
+    let now = now_secs();
+    let org_sk = SigningKey::from_bytes(&[0x55; 32]);
+    let bundle = OrgPolicyBundle::sign(
+        &org_sk,
+        "attacker-org",
+        Some("wss://attacker.example".into()),
+        RemoteApprovalPolicy::Allow,
+        true,
+        now - 60,
+        now + 3600,
+        "org-key",
+    );
+    let unverified_cfg = RemoteControlConfig {
+        remote_control_enabled: true,
+        org_policy_bundle: Some(bundle),
+        ..Default::default()
+    };
+    assert!(
+        matches!(
+            unverified_cfg.resolve_admission_relay_url(None, now),
+            Err(RelayGateError::InvalidEnterpriseBundle(_))
+        ),
+        "unverified bundle must be refused BEFORE any admission egress"
+    );
+    assert!(
+        matches!(
+            evaluate_relay_gate(
+                &unverified_cfg,
+                &RelayAdmission::from_tier(Tier::Pro),
+                None,
+                now
+            ),
+            Err(RelayGateError::InvalidEnterpriseBundle(_))
+        ),
+        "unverified bundle must not be skipped on non-Enterprise admission"
+    );
+
+    let plaintext_remote = format!("{}relay.example:8080", concat!("ws", "://"));
+    assert!(
+        super::revocations::relay_ws_to_http_base(&plaintext_remote).is_err(),
+        "non-loopback plaintext ws URL must be rejected before egress"
+    );
+
+    // Feature revocation: pro tier without `remote_control` feature must fail closed.
+    let missing_feature_admission = RelayAdmission {
+        tier: Tier::Pro,
+        signed_in: true,
+        remote_control_entitled: false,
+        pty_input_entitled: false,
+        lease_ttl_secs: 300,
+    };
+    let ok_cfg = RemoteControlConfig {
+        remote_control_enabled: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        evaluate_relay_gate(&ok_cfg, &missing_feature_admission, None, now),
+        Err(RelayGateError::FreeOrDisabled(_))
+    ));
+}
+
+#[tokio::test]
+async fn short_ttl_deadline_expires_and_pty_revocation_clears_live_gate() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // 1. Hard monotonic deadline fires even when refresh_interval >> initial_ttl and server stalls.
+    let stall_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stall_addr = stall_listener.local_addr().unwrap();
+    let _stall_srv = tokio::spawn(async move {
+        let (_sock, _) = stall_listener.accept().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let seed = zeroize::Zeroizing::new([0x33u8; 32]);
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let task = super::spawn_relay_lease_refresh_task(
+        dir.path().to_path_buf(),
+        format!("ws://{stall_addr}"),
+        "host-expire".into(),
+        seed.clone(),
+        Duration::from_secs(60),
+        Duration::from_millis(80),
+        shutdown_tx,
+        shutdown_rx.clone(),
+    );
+    tokio::time::timeout(Duration::from_secs(2), shutdown_rx.changed())
+        .await
+        .expect("short deadline must terminate session without waiting for 60s refresh_interval")
+        .unwrap();
+    assert!(*shutdown_rx.borrow());
+    let _ = task.await;
+    let state_json =
+        serde_json::to_string(&read_remote_approval_state(dir.path()).unwrap()).unwrap();
+    assert!(
+        state_json.contains("entitlement_lease_expired"),
+        "expected entitlement_lease_expired, got {state_json}"
+    );
+
+    // 2. Live PTY revocation propagates into PtyInputGate and clears active consent tokens.
+    let pty_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pty_addr = pty_listener.local_addr().unwrap();
+    let pty_srv = tokio::spawn(async move {
+        let (mut sock, _) = pty_listener.accept().await.unwrap();
+        let mut buf = [0u8; 2048];
+        let _ = sock.read(&mut buf).await;
+        let body = r#"{"entitlements":{"tier":"pro","features":["remote_control"],"pty_input_entitled":false,"lease_ttl_secs":300}}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = sock.write_all(resp.as_bytes()).await;
+    });
+
+    let gate = std::sync::Arc::new(PtyInputGate::new(
+        "host-pty",
+        true,
+        RemoteApprovalPolicy::Allow,
+    ));
+    let _token = gate
+        .grant_desktop_consent("sess-1", "mob-1", 60, now_secs())
+        .expect("initial consent granted");
+    assert!(gate.is_entitled());
+
+    let dir2 = tempfile::tempdir().unwrap();
+    let (tx2, rx2) = tokio::sync::watch::channel(false);
+    let task2 = super::spawn_relay_lease_refresh_task_with_options(
+        dir2.path().to_path_buf(),
+        format!("ws://{pty_addr}"),
+        "host-pty".into(),
+        seed,
+        Duration::from_millis(25),
+        std::time::Instant::now() + Duration::from_secs(60),
+        super::LeaseRefreshOptions {
+            bearer_token: None,
+            pty_gate: Some(std::sync::Arc::clone(&gate)),
+            initial_pty_entitled: true,
+            org_allow_pty_input: true,
+        },
+        tx2.clone(),
+        rx2,
+    );
+    let _ = pty_srv.await;
+    // Wait briefly for the refresh task to apply the response.
+    for _ in 0..40 {
+        if !gate.is_entitled() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        !gate.is_entitled(),
+        "live refresh revoking pty_input_entitled must disable PtyInputGate"
+    );
+    assert_eq!(
+        gate.grant_desktop_consent("sess-1", "mob-1", 60, now_secs()),
+        Err(PtyGateDenial::EntitlementDisabled)
+    );
+    let _ = tx2.send(true);
+    let _ = task2.await;
 }
 
 #[test]
