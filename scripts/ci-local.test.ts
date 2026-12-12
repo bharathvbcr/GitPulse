@@ -88,16 +88,63 @@ function npmScripts(text: string): Set<string> {
 const PUSH_WORKFLOWS = ["ci.yml", "coverage.yml"];
 const ALL_WORKFLOWS = ["ci.yml", "coverage.yml", "release.yml", "e2e-desktop.yml"];
 
+type GateLike = {
+  id: string;
+  program: string;
+  args: string[];
+  covers?: string[];
+};
+
+/**
+ * Bun gate commands a gate actually executes (from its `program` and `args`),
+ * separate from any additional commands declared only in `gate.covers`.
+ */
+function actualGateCommands(gate: GateLike): Set<string> {
+  return gate.program === "bun" ? npmScripts(commandLine(gate as (typeof GATES)[number])) : new Set();
+}
+
+/** Bun gate commands a gate claims to cover via `gate.covers`. */
+function coveredGateCommands(gate: GateLike): Set<string> {
+  const found = new Set<string>();
+  for (const covered of gate.covers ?? []) {
+    for (const cmd of npmScripts(covered)) found.add(cmd);
+  }
+  return found;
+}
+
+/**
+ * Find gates whose declared Bun `covers` do not match what the gate actually
+ * executes. Prevents a stale `covers` entry from hiding removed or drifted
+ * `args` during workflow parity checks.
+ */
+function findMismatchedBunGateCovers(gates: ReadonlyArray<GateLike>): string[] {
+  const mismatches: string[] = [];
+  for (const gate of gates) {
+    const covered = coveredGateCommands(gate);
+    if (covered.size === 0) continue;
+    const actual = actualGateCommands(gate);
+    if (actual.size === 0) {
+      mismatches.push(
+        `${gate.id}: covers ${[...covered].join(", ")} but runs "${commandLine(gate as (typeof GATES)[number])}"`,
+      );
+      continue;
+    }
+    const unexpected = [...actual].filter((cmd) => !covered.has(cmd));
+    if (unexpected.length > 0) {
+      mismatches.push(
+        `${gate.id}: runs ${unexpected.join(", ")} which is not in covers (${[...covered].join(", ")})`,
+      );
+    }
+  }
+  return mismatches;
+}
+
 /** Every Bun gate command this runner would invoke, directly or by declared cover. */
 function gateScripts(): Set<string> {
   const found = new Set<string>();
   for (const gate of GATES) {
-    if (gate.program === "bun") {
-      for (const cmd of npmScripts(commandLine(gate))) found.add(cmd);
-    }
-    for (const covered of gate.covers ?? []) {
-      for (const cmd of npmScripts(covered)) found.add(cmd);
-    }
+    for (const cmd of actualGateCommands(gate)) found.add(cmd);
+    for (const cmd of coveredGateCommands(gate)) found.add(cmd);
   }
   return found;
 }
@@ -122,11 +169,47 @@ describe("ci:local mirrors the workflows it stands in for", () => {
       ),
     ).toBe(true);
 
+    expect(findMismatchedBunGateCovers(GATES)).toEqual([]);
     const local = gateScripts();
     expect(local.has("--cwd")).toBe(false);
     expect(local.has("x")).toBe(false);
     const missing = [...remote].filter((script) => !local.has(script)).sort();
     expect(missing).toEqual([]);
+  });
+
+  it("fails when a Bun gate's args diverge from the Bun commands it claims to cover", () => {
+    expect(findMismatchedBunGateCovers(GATES)).toEqual([]);
+    expect(
+      findMismatchedBunGateCovers([
+        {
+          id: "broken-empty",
+          program: "bun",
+          args: [],
+          covers: ["bun --cwd packages/waylode-core typecheck"],
+        },
+      ]),
+    ).toHaveLength(1);
+    expect(
+      findMismatchedBunGateCovers([
+        {
+          id: "broken-drift",
+          program: "bun",
+          args: ["--cwd", "packages/waylode-core", "lint"],
+          covers: ["bun --cwd packages/waylode-core typecheck"],
+        },
+      ]),
+    ).toHaveLength(1);
+    // Intentional superset alias (e.g. `bun run coverage` standing in for both `bun run test` and `bun run coverage`).
+    expect(
+      findMismatchedBunGateCovers([
+        {
+          id: "unit-tests",
+          program: "bun",
+          args: ["run", "coverage"],
+          covers: ["bun run test", "bun run coverage"],
+        },
+      ]),
+    ).toEqual([]);
   });
 
   it("parses bun run, bun --cwd, and backslash-continued bun x commands without misclassifying installs", () => {
