@@ -265,6 +265,7 @@ export interface PullRequestReviewThread {
 export interface PullRequestReviewThreads {
   number: number;
   threads: PullRequestReviewThread[];
+  truncated: boolean;
 }
 
 /** Mirrors `PrThreadAction` in src-tauri/src/github/mod.rs. */

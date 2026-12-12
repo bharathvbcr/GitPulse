@@ -187,6 +187,7 @@
   let diffGuard: AsyncGuard | null = null;
   let loadedDiffKey = "";
   let reviewThreads = $state<PullRequestReviewThread[]>([]);
+  let threadsTruncated = $state(false);
   let threadsLoading = $state(false);
   let threadsError = $state<string | null>(null);
   let threadsGuard: AsyncGuard | null = null;
@@ -212,27 +213,36 @@
     if (!detail.head_oid) return;
     busy = true;
     actionError = null;
+    const capturedScopeKey = reviewScopeKey;
+    const submittedComments = [...prComments];
+    const submittedIds = submittedComments.map((c) => c.id);
+    const submittedSummary = inlineReviewSummary;
     try {
       const action = {
         kind: "review" as const,
         number,
         verdict: inlineReviewVerdict,
-        body: inlineReviewSummary,
+        body: submittedSummary,
         head_oid: detail.head_oid,
-        comments: reviewCommentsToInlinePayload(prComments),
+        comments: reviewCommentsToInlinePayload(submittedComments),
       };
       const result = await confirmAndRunPrAction(repoPath, action, slug, { pr: detail });
       if (!result) return;
-      const publishedCount = prComments.length;
-      reviewCommentsStore.clearScope(reviewScopeKey);
-      inlineReviewSummary = "";
+      for (const id of submittedIds) {
+        reviewCommentsStore.remove(capturedScopeKey, id);
+      }
+      if (inlineReviewSummary === submittedSummary) {
+        inlineReviewSummary = "";
+      }
+      const publishedCount = submittedComments.length;
       onChanged(
         withVerdict(
           `Published review with ${publishedCount} inline comment${publishedCount === 1 ? "" : "s"}.`,
           result.policy,
         ),
       );
-      await Promise.all([load(), loadReviewThreads(true)]);
+      await load();
+      await loadReviewThreads(true);
     } catch (error) {
       actionError = failure("publish", "the review", error);
     } finally {
@@ -240,16 +250,18 @@
     }
   }
 
-  async function handleReplyThread(threadId: string, body: string) {
-    if (threadBusyId || busy || locked) return;
+  async function handleReplyThread(threadId: string, body: string): Promise<boolean> {
+    if (threadBusyId || busy || locked) return false;
     threadBusyId = threadId;
     actionError = null;
     try {
       const result = await runPrThreadAction(repoPath, { kind: "reply", thread_id: threadId, body });
       toastStore.success(withVerdict("Posted reply to review thread.", result.policy));
       await loadReviewThreads(true);
+      return true;
     } catch (error) {
       actionError = failure("reply to", "the review thread", error);
+      return false;
     } finally {
       threadBusyId = null;
     }
@@ -335,7 +347,8 @@
       });
       if (guard.isLive()) {
         reviewThreads = next.threads;
-        loadedThreadsKey = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+        threadsTruncated = Boolean(next.truncated);
+        loadedThreadsKey = key;
       }
     } catch (error) {
       if (guard.isLive()) threadsError = failure("load", `#${number} review threads`, error);
@@ -362,6 +375,7 @@
     diffError = null;
     loadedDiffKey = "";
     reviewThreads = [];
+    threadsTruncated = false;
     threadsLoading = false;
     threadsError = null;
     loadedThreadsKey = "";
@@ -453,6 +467,10 @@
           <div class="gp-notice flex items-center justify-between gap-2" data-tone="warn" role="status" data-testid="pr-review-threads-degraded">
             <span class="min-w-0 flex-1">{threadsError}</span>
             <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadReviewThreads(true)}>Try again</button>
+          </div>
+        {:else if threadsTruncated}
+          <div class="gp-notice flex items-center justify-between gap-2" data-tone="warn" role="status" data-testid="pr-review-threads-truncated">
+            <span class="min-w-0 flex-1">Some review threads or comments exceeded the preview cap; open the pull request on GitHub for the full discussion.</span>
           </div>
         {/if}
         {#if prComments.length > 0}

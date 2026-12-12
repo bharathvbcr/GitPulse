@@ -1724,15 +1724,28 @@ fn capture_gh_api(
     capture_gh_args(&args, timeout)
 }
 
-/// Argv of a read-only `gh api graphql` call for this remote. Variables go in
-/// as `-f` (raw strings), never `-F`, which reads `@file` and guesses types.
+/// Argv of a read-only `gh api graphql` call for this remote with optional extra
+/// string variables. Variables go in as `-f` (raw strings), never `-F`, which
+/// reads `@file` and guesses types.
 pub(crate) fn gh_graphql_args(remote: &GitHubRepoRef, query: &str) -> Vec<String> {
+    gh_graphql_args_with_vars(remote, query, &[])
+}
+
+fn gh_graphql_args_with_vars(
+    remote: &GitHubRepoRef,
+    query: &str,
+    extra_vars: &[(&str, &str)],
+) -> Vec<String> {
     let mut args: Vec<String> = vec!["api".to_string(), "graphql".to_string()];
     for (key, value) in [
         ("owner", remote.owner.as_str()),
         ("name", remote.name.as_str()),
         ("query", query),
     ] {
+        args.push("-f".to_string());
+        args.push(format!("{key}={value}"));
+    }
+    for (key, value) in extra_vars {
         args.push("-f".to_string());
         args.push(format!("{key}={value}"));
     }
@@ -1747,6 +1760,18 @@ fn capture_gh_graphql(
     timeout: Duration,
 ) -> Result<CapturedOutput, CommandError> {
     capture_gh_args(&gh_graphql_args(remote, query), timeout)
+}
+
+fn capture_gh_graphql_with_vars(
+    remote: &GitHubRepoRef,
+    query: &str,
+    extra_vars: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<CapturedOutput, CommandError> {
+    capture_gh_args(
+        &gh_graphql_args_with_vars(remote, query, extra_vars),
+        timeout,
+    )
 }
 
 fn capture_gh_args(args: &[String], timeout: Duration) -> Result<CapturedOutput, CommandError> {
@@ -3029,6 +3054,18 @@ pub struct PullRequestReviewThread {
 pub struct PullRequestReviewThreads {
     pub number: u64,
     pub threads: Vec<PullRequestReviewThread>,
+    /// True when GitHub reported additional review threads or comments beyond
+    /// the bounded pagination cap.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+#[derive(Deserialize, Default)]
+struct GhPageInfo {
+    #[serde(rename = "hasNextPage", default)]
+    has_next_page: bool,
+    #[serde(rename = "endCursor")]
+    end_cursor: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -3065,6 +3102,8 @@ struct GhReviewThreadsPr {
 struct GhReviewThreadsConnection {
     #[serde(default)]
     nodes: Vec<Option<GhReviewThreadNode>>,
+    #[serde(rename = "pageInfo", default)]
+    page_info: GhPageInfo,
 }
 
 #[derive(Deserialize)]
@@ -3089,6 +3128,25 @@ struct GhReviewThreadNode {
 struct GhReviewCommentsConnection {
     #[serde(default)]
     nodes: Vec<Option<GhReviewCommentNode>>,
+    #[serde(rename = "pageInfo", default)]
+    page_info: GhPageInfo,
+}
+
+#[derive(Deserialize)]
+struct GhThreadCommentsPageResponse {
+    data: Option<GhThreadCommentsNodeData>,
+    #[serde(default)]
+    errors: Vec<GhGraphqlError>,
+}
+
+#[derive(Deserialize)]
+struct GhThreadCommentsNodeData {
+    node: Option<GhThreadCommentsNode>,
+}
+
+#[derive(Deserialize)]
+struct GhThreadCommentsNode {
+    comments: Option<GhReviewCommentsConnection>,
 }
 
 #[derive(Deserialize)]
@@ -3114,15 +3172,21 @@ struct GhReviewCommentAuthor {
     avatar_url: String,
 }
 
+/// Bounded page caps for review-thread and per-thread comment pagination so a
+/// pathological pull request cannot stall the Files tab indefinitely.
+const MAX_REVIEW_THREAD_PAGES: usize = 10;
+const MAX_REVIEW_COMMENT_PAGES: usize = 5;
+
 /// GraphQL query for lazily loading pull request review threads.
-/// `number` is a validated positive integer; `$owner` and `$name` are bound
-/// through [`gh_graphql_args`].
+/// `number` is a validated positive integer; `$owner`, `$name`, and optional
+/// `$after` are bound through [`gh_graphql_args`].
 pub fn pr_review_threads_query(number: u64) -> String {
     format!(
-        "query($owner: String!, $name: String!) {{\
+        "query($owner: String!, $name: String!, $after: String) {{\
           repository(owner: $owner, name: $name) {{\
             pullRequest(number: {number}) {{\
-              reviewThreads(first: 100) {{\
+              reviewThreads(first: 100, after: $after) {{\
+                pageInfo {{ hasNextPage endCursor }}\
                 nodes {{\
                   id\
                   isResolved\
@@ -3132,6 +3196,7 @@ pub fn pr_review_threads_query(number: u64) -> String {
                   originalLine\
                   diffSide\
                   comments(first: 50) {{\
+                    pageInfo {{ hasNextPage endCursor }}\
                     nodes {{\
                       id\
                       databaseId\
@@ -3149,36 +3214,87 @@ pub fn pr_review_threads_query(number: u64) -> String {
     )
 }
 
-/// Parses a GitHub GraphQL `reviewThreads` response into normalized threads.
-pub fn parse_pr_review_threads(
-    number: u64,
-    stdout: &[u8],
-) -> Result<PullRequestReviewThreads, String> {
+fn pr_review_thread_comments_query() -> &'static str {
+    "query($threadId: ID!, $after: String) {\
+      node(id: $threadId) {\
+        ... on PullRequestReviewThread {\
+          comments(first: 100, after: $after) {\
+            pageInfo { hasNextPage endCursor }\
+            nodes {\
+              id\
+              databaseId\
+              body\
+              createdAt\
+              url\
+              author { login avatarUrl }\
+            }\
+          }\
+        }\
+      }\
+    }"
+}
+
+fn format_graphql_errors(errors: Vec<GhGraphqlError>) -> String {
+    let msg = errors
+        .into_iter()
+        .map(|e| e.message)
+        .filter(|m| !m.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("; ");
+    if msg.is_empty() {
+        "GitHub GraphQL returned an error while loading review threads".into()
+    } else {
+        msg
+    }
+}
+
+fn normalize_review_comment(c: GhReviewCommentNode) -> PullRequestReviewComment {
+    PullRequestReviewComment {
+        id: c.id,
+        database_id: c.database_id,
+        author: c
+            .author
+            .as_ref()
+            .map(|a| a.login.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "ghost".to_string()),
+        avatar_url: c.author.map(|a| a.avatar_url).unwrap_or_default(),
+        body: sanitize_gh_body(&c.body),
+        created_at: c.created_at,
+        url: c.url,
+    }
+}
+
+struct ParsedReviewThreadsPage {
+    threads: Vec<PullRequestReviewThread>,
+    next_threads_cursor: Option<String>,
+    threads_has_next_page: bool,
+    pending_comment_cursors: Vec<(usize, String)>,
+    comments_truncated_without_cursor: bool,
+}
+
+fn parse_pr_review_threads_page(stdout: &[u8]) -> Result<ParsedReviewThreadsPage, String> {
     let parsed: GhReviewThreadsResponse = serde_json::from_slice(stdout)
         .map_err(|e| format!("could not parse GitHub review threads: {e}"))?;
-    if !parsed.errors.is_empty() && parsed.data.is_none() {
-        let msg = parsed
-            .errors
-            .into_iter()
-            .map(|e| e.message)
-            .filter(|m| !m.trim().is_empty())
-            .collect::<Vec<_>>()
-            .join("; ");
-        return Err(if msg.is_empty() {
-            "GitHub GraphQL returned an error while loading review threads".into()
-        } else {
-            msg
-        });
+    // Never silently accept partial or null data when GraphQL reports errors.
+    if !parsed.errors.is_empty() {
+        return Err(format_graphql_errors(parsed.errors));
     }
-    let nodes = parsed
+    let connection = parsed
         .data
         .and_then(|d| d.repository)
         .and_then(|r| r.pull_request)
-        .and_then(|p| p.review_threads)
-        .map(|c| c.nodes)
-        .unwrap_or_default();
+        .and_then(|p| p.review_threads);
+
+    let (nodes, page_info) = match connection {
+        Some(c) => (c.nodes, c.page_info),
+        None => (Vec::new(), GhPageInfo::default()),
+    };
 
     let mut threads = Vec::with_capacity(nodes.len());
+    let mut pending_comment_cursors = Vec::new();
+    let mut comments_truncated_without_cursor = false;
+
     for node in nodes.into_iter().flatten() {
         if node.id.trim().is_empty() {
             continue;
@@ -3187,27 +3303,23 @@ pub fn parse_pr_review_threads(
             Some("LEFT") => PrReviewCommentSide::Left,
             _ => PrReviewCommentSide::Right,
         };
-        let comments = node
-            .comments
-            .map(|c| c.nodes)
-            .unwrap_or_default()
+        let (comment_nodes, comment_page_info) = match node.comments {
+            Some(c) => (c.nodes, c.page_info),
+            None => (Vec::new(), GhPageInfo::default()),
+        };
+        let comments = comment_nodes
             .into_iter()
             .flatten()
-            .map(|c| PullRequestReviewComment {
-                id: c.id,
-                database_id: c.database_id,
-                author: c
-                    .author
-                    .as_ref()
-                    .map(|a| a.login.clone())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "ghost".to_string()),
-                avatar_url: c.author.map(|a| a.avatar_url).unwrap_or_default(),
-                body: sanitize_gh_body(&c.body),
-                created_at: c.created_at,
-                url: c.url,
-            })
+            .map(normalize_review_comment)
             .collect();
+        let thread_idx = threads.len();
+        if comment_page_info.has_next_page {
+            if let Some(cursor) = comment_page_info.end_cursor.filter(|c| !c.is_empty()) {
+                pending_comment_cursors.push((thread_idx, cursor));
+            } else {
+                comments_truncated_without_cursor = true;
+            }
+        }
         threads.push(PullRequestReviewThread {
             id: node.id,
             path: node.path,
@@ -3219,10 +3331,82 @@ pub fn parse_pr_review_threads(
             comments,
         });
     }
-    Ok(PullRequestReviewThreads { number, threads })
+    let next_threads_cursor = if page_info.has_next_page {
+        page_info.end_cursor.filter(|c| !c.is_empty())
+    } else {
+        None
+    };
+    Ok(ParsedReviewThreadsPage {
+        threads,
+        next_threads_cursor,
+        threads_has_next_page: page_info.has_next_page,
+        pending_comment_cursors,
+        comments_truncated_without_cursor,
+    })
 }
 
-/// Fetches pull request review threads lazily via `gh api graphql`. Read-only.
+fn parse_pr_review_thread_comments_page(
+    stdout: &[u8],
+) -> Result<(Vec<PullRequestReviewComment>, bool, Option<String>), String> {
+    let parsed: GhThreadCommentsPageResponse = serde_json::from_slice(stdout)
+        .map_err(|e| format!("could not parse GitHub review thread comments: {e}"))?;
+    if !parsed.errors.is_empty() {
+        return Err(format_graphql_errors(parsed.errors));
+    }
+    let connection = parsed.data.and_then(|d| d.node).and_then(|n| n.comments);
+    let (nodes, page_info) = match connection {
+        Some(c) => (c.nodes, c.page_info),
+        None => (Vec::new(), GhPageInfo::default()),
+    };
+    let comments = nodes
+        .into_iter()
+        .flatten()
+        .map(normalize_review_comment)
+        .collect();
+    let next_cursor = if page_info.has_next_page {
+        page_info.end_cursor.filter(|c| !c.is_empty())
+    } else {
+        None
+    };
+    Ok((comments, page_info.has_next_page, next_cursor))
+}
+
+/// Parses a GitHub GraphQL `reviewThreads` response into normalized threads.
+pub fn parse_pr_review_threads(
+    number: u64,
+    stdout: &[u8],
+) -> Result<PullRequestReviewThreads, String> {
+    let page = parse_pr_review_threads_page(stdout)?;
+    let truncated = page.threads_has_next_page
+        || !page.pending_comment_cursors.is_empty()
+        || page.comments_truncated_without_cursor;
+    Ok(PullRequestReviewThreads {
+        number,
+        threads: page.threads,
+        truncated,
+    })
+}
+
+fn graphql_failure_error(out: &CapturedOutput) -> CommandError {
+    let stdout = out.stdout_text();
+    if let Ok(val) = serde_json::from_str::<Value>(stdout.trim()) {
+        if let Some(errors) = val.get("errors").and_then(Value::as_array) {
+            let msg = errors
+                .iter()
+                .filter_map(|e| e.get("message").and_then(Value::as_str))
+                .filter(|m| !m.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join("; ");
+            if !msg.is_empty() {
+                return bounded_error(msg).into();
+            }
+        }
+    }
+    bounded_error(gh_api_error_message(out)).into()
+}
+
+/// Fetches pull request review threads lazily via `gh api graphql`, following
+/// pagination cursors up to bounded caps. Read-only.
 pub fn fetch_pull_request_review_threads(
     repo_path: &str,
     number: u64,
@@ -3237,18 +3421,90 @@ pub fn fetch_pull_request_review_threads(
     let remote = discover_github_remote(repo_path)?
         .ok_or_else(|| "No GitHub remote configured".to_string())?;
     let query = pr_review_threads_query(number);
-    let out = capture_gh_graphql(&remote, &query, Duration::from_secs(45))?;
-    if !out.success {
-        let stdout = out.stdout_text();
-        if let Ok(val) = serde_json::from_str::<Value>(stdout.trim()) {
-            if val.get("errors").is_some() {
-                return parse_pr_review_threads(number, stdout.as_bytes())
-                    .map_err(CommandError::from);
+
+    let mut all_threads: Vec<PullRequestReviewThread> = Vec::new();
+    let mut pending_comments: Vec<(usize, String)> = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut truncated = false;
+
+    for page_idx in 0..MAX_REVIEW_THREAD_PAGES {
+        let out = match cursor.as_deref() {
+            Some(after) => capture_gh_graphql_with_vars(
+                &remote,
+                &query,
+                &[("after", after)],
+                Duration::from_secs(45),
+            )?,
+            None => capture_gh_graphql(&remote, &query, Duration::from_secs(45))?,
+        };
+        if !out.success {
+            return Err(graphql_failure_error(&out));
+        }
+        let page = parse_pr_review_threads_page(&out.stdout).map_err(CommandError::from)?;
+        let base_idx = all_threads.len();
+        all_threads.extend(page.threads);
+        for (rel_idx, comment_cursor) in page.pending_comment_cursors {
+            pending_comments.push((base_idx + rel_idx, comment_cursor));
+        }
+        if page.comments_truncated_without_cursor {
+            truncated = true;
+        }
+        if !page.threads_has_next_page {
+            break;
+        }
+        match page.next_threads_cursor {
+            Some(next) if page_idx + 1 < MAX_REVIEW_THREAD_PAGES => {
+                cursor = Some(next);
+            }
+            _ => {
+                truncated = true;
+                break;
             }
         }
-        return Err(bounded_error(gh_api_error_message(&out)).into());
     }
-    parse_pr_review_threads(number, &out.stdout).map_err(CommandError::from)
+
+    let comments_query = pr_review_thread_comments_query();
+    for (thread_idx, mut comment_cursor) in pending_comments {
+        let thread_id = all_threads[thread_idx].id.clone();
+        for page_idx in 0..MAX_REVIEW_COMMENT_PAGES {
+            let mut args: Vec<String> = vec![
+                "api".into(),
+                "graphql".into(),
+                "-f".into(),
+                format!("query={comments_query}"),
+                "-f".into(),
+                format!("threadId={thread_id}"),
+                "-f".into(),
+                format!("after={comment_cursor}"),
+            ];
+            args.extend(api_host_flags(&remote));
+            let out = capture_gh_args(&args, Duration::from_secs(45))?;
+            if !out.success {
+                return Err(graphql_failure_error(&out));
+            }
+            let (more_comments, has_next, next_cursor) =
+                parse_pr_review_thread_comments_page(&out.stdout).map_err(CommandError::from)?;
+            all_threads[thread_idx].comments.extend(more_comments);
+            if !has_next {
+                break;
+            }
+            match next_cursor {
+                Some(next) if page_idx + 1 < MAX_REVIEW_COMMENT_PAGES => {
+                    comment_cursor = next;
+                }
+                _ => {
+                    truncated = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(PullRequestReviewThreads {
+        number,
+        threads: all_threads,
+        truncated,
+    })
 }
 
 /// An outward-facing action on an existing GitHub pull request review thread.
@@ -3445,13 +3701,19 @@ pub enum PrAction {
     },
 }
 
+/// GitHub's REST review endpoint accepts at most 100 inline comments per review.
+pub const MAX_INLINE_REVIEW_COMMENTS: usize = 100;
+
 fn is_valid_commit_oid(oid: &str) -> bool {
     matches!(oid.len(), 40 | 64) && oid.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 fn validate_inline_comment(comment: &PrReviewInlineComment) -> Result<(), CommandError> {
-    let path = comment.path.trim();
+    // Preserve exact file path identity (e.g. tracked files with leading spaces);
+    // validate the raw path rather than trimming it.
+    let path = comment.path.as_str();
     if path.is_empty()
+        || path.trim().is_empty()
         || path.starts_with('/')
         || path.contains('\0')
         || path.chars().any(|c| c.is_control())
@@ -3498,6 +3760,13 @@ pub fn pr_action_request(
             if *number == 0 {
                 return Err("Invalid pull request number".into());
             }
+            if comments.len() > MAX_INLINE_REVIEW_COMMENTS {
+                return Err(format!(
+                    "GitHub allows at most {MAX_INLINE_REVIEW_COMMENTS} inline comments per review (got {})",
+                    comments.len()
+                )
+                .into());
+            }
             let commit_id = head_oid
                 .as_deref()
                 .filter(|oid| is_valid_commit_oid(oid))
@@ -3533,7 +3802,7 @@ pub fn pr_action_request(
                         PrReviewCommentSide::Right => "RIGHT",
                     };
                     let mut obj = serde_json::Map::new();
-                    obj.insert("path".into(), Value::String(c.path.trim().to_string()));
+                    obj.insert("path".into(), Value::String(c.path.clone()));
                     obj.insert("line".into(), Value::Number(c.line.into()));
                     obj.insert("side".into(), Value::String(side.into()));
                     if let Some(start_line) = c.start_line {
@@ -3661,12 +3930,23 @@ pub fn pr_action_request(
 /// The exact argv a [`PrAction`] runs, program name included — the single
 /// value both the command gate judges and [`run_pr_action`] executes.
 /// `head_branch` is the current branch, needed only by `Create`.
+///
+/// Rejects actions that require a stdin payload (such as inline reviews) so
+/// callers cannot accidentally invoke `gh api --input -` with empty stdin;
+/// use [`pr_action_request`] + [`run_pr_action_with_stdin`] instead.
 pub fn pr_action_argv(
     remote: &GitHubRepoRef,
     action: &PrAction,
     head_branch: Option<&str>,
 ) -> Result<Vec<String>, CommandError> {
-    pr_action_request(remote, action, head_branch).map(|(argv, _)| argv)
+    let (argv, stdin) = pr_action_request(remote, action, head_branch)?;
+    if stdin.is_some() {
+        return Err(
+            "Inline reviews require a stdin payload; use pr_action_request and run_pr_action_with_stdin"
+                .into(),
+        );
+    }
+    Ok(argv)
 }
 
 /// Runs an argv [`pr_action_request`] built — the same value the gate judged,
@@ -4997,7 +5277,7 @@ mod tests {
             number: 7,
             verdict: PrReviewVerdict::Comment,
             body: String::new(),
-            head_oid: valid_oid,
+            head_oid: valid_oid.clone(),
             comments: vec![PrReviewInlineComment {
                 path: "src/a.ts".into(),
                 line: 10,
@@ -5008,6 +5288,47 @@ mod tests {
             }],
         };
         assert!(pr_action_request(&acme(), &bad_range, None).is_err());
+
+        // Reject batches over GitHub's 100-comment-per-review limit.
+        let too_many = PrAction::Review {
+            number: 7,
+            verdict: PrReviewVerdict::Comment,
+            body: String::new(),
+            head_oid: valid_oid.clone(),
+            comments: (0..=MAX_INLINE_REVIEW_COMMENTS)
+                .map(|i| PrReviewInlineComment {
+                    path: "src/a.ts".into(),
+                    line: (i + 1) as u32,
+                    side: PrReviewCommentSide::Right,
+                    start_line: None,
+                    start_side: None,
+                    body: "note".into(),
+                })
+                .collect(),
+        };
+        assert!(pr_action_request(&acme(), &too_many, None).is_err());
+
+        // Preserve exact file path including leading whitespace.
+        let leading_space = PrAction::Review {
+            number: 7,
+            verdict: PrReviewVerdict::Comment,
+            body: String::new(),
+            head_oid: valid_oid,
+            comments: vec![PrReviewInlineComment {
+                path: " file.ts".into(),
+                line: 3,
+                side: PrReviewCommentSide::Right,
+                start_line: None,
+                start_side: None,
+                body: "note".into(),
+            }],
+        };
+        let (_, stdin) = pr_action_request(&acme(), &leading_space, None).unwrap();
+        let payload: Value = serde_json::from_str(&stdin.unwrap()).unwrap();
+        assert_eq!(payload["comments"][0]["path"], " file.ts");
+
+        // argv-only helper must reject inline reviews rather than dropping stdin.
+        assert!(pr_action_argv(&acme(), &leading_space, None).is_err());
     }
 
     #[test]
@@ -5093,6 +5414,34 @@ mod tests {
                 .unwrap_err()
                 .contains("Resource not accessible")
         );
+
+        // Partial data accompanied by GraphQL errors must still fail.
+        let partial_err_payload = serde_json::json!({
+            "data": { "repository": { "pullRequest": null } },
+            "errors": [{ "message": "Could not resolve to a PullRequest" }]
+        });
+        assert!(
+            parse_pr_review_threads(184, partial_err_payload.to_string().as_bytes())
+                .unwrap_err()
+                .contains("Could not resolve to a PullRequest")
+        );
+
+        // Pagination metadata flags truncation when more threads remain.
+        let truncated_payload = serde_json::json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "reviewThreads": {
+                            "pageInfo": { "hasNextPage": true, "endCursor": "Y3Vyc29y" },
+                            "nodes": []
+                        }
+                    }
+                }
+            }
+        });
+        let truncated_parsed =
+            parse_pr_review_threads(184, truncated_payload.to_string().as_bytes()).unwrap();
+        assert!(truncated_parsed.truncated);
     }
 
     #[test]

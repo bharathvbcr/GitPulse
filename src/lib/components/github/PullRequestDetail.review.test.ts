@@ -150,4 +150,74 @@ describe("PullRequestDetail & UnifiedPatchView inline review comments", () => {
     expect(body).toContain('data-testid="unified-outdated-threads"');
     expect(body).toContain("Outdated threads (1)");
   });
+
+  it("places threads beyond the 2000-line render cap in the drawer and disables all thread actions when any thread is busy", () => {
+    const bigLines = Array.from({ length: 2010 }, (_, idx) => `+const line_${idx + 1} = ${idx + 1};`);
+    const bigPatch = [
+      "diff --git a/src/big.ts b/src/big.ts",
+      "index 1111111..2222222 100644",
+      "--- a/src/big.ts",
+      "+++ b/src/big.ts",
+      `@@ -0,0 +1,${bigLines.length} @@`,
+      ...bigLines,
+    ].join("\n");
+
+    const { body } = render(UnifiedPatchView, {
+      props: {
+        patch: bigPatch,
+        threadBusyId: "PRRT_other",
+        reviewThreads: [
+          {
+            id: "PRRT_visible",
+            path: "src/big.ts",
+            line: 2,
+            original_line: 2,
+            side: "RIGHT",
+            is_resolved: false,
+            is_outdated: false,
+            comments: [
+              {
+                id: "PRRC_vis",
+                database_id: 10,
+                author: "reviewer",
+                avatar_url: "",
+                body: "Visible thread",
+                created_at: "2026-12-09T15:58:00Z",
+                url: "",
+              },
+            ],
+          },
+          {
+            id: "PRRT_beyond_cap",
+            path: "src/big.ts",
+            line: 2005,
+            original_line: 2005,
+            side: "RIGHT",
+            is_resolved: false,
+            is_outdated: false,
+            comments: [
+              {
+                id: "PRRC_cap",
+                database_id: 11,
+                author: "reviewer",
+                avatar_url: "",
+                body: "Thread past 2000-line cap",
+                created_at: "2026-12-09T15:59:00Z",
+                url: "",
+              },
+            ],
+          },
+        ],
+        onReplyThread: () => true,
+        onToggleThreadResolved: () => {},
+      },
+    });
+
+    // Thread beyond line 2000 falls into the drawer so it remains accessible.
+    expect(body).toContain('data-testid="unified-outdated-threads"');
+    expect(body).toContain("Outdated threads (1)");
+    // Visible thread's Reply/Resolve controls are disabled while another thread is busy.
+    expect(body).toMatch(/disabled[^>]*data-testid="unified-github-thread-reply-btn"/);
+    expect(body).toMatch(/disabled[^>]*data-testid="unified-github-thread-resolve-btn"/);
+  });
 });

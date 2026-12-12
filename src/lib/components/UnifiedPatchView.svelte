@@ -17,7 +17,7 @@
     threadBusyId?: string | null;
     onAddComment?: (input: Omit<AddReviewCommentInput, "scopeKey">) => void;
     onRemoveComment?: (id: string) => void;
-    onReplyThread?: (threadId: string, body: string) => Promise<void> | void;
+    onReplyThread?: (threadId: string, body: string) => Promise<boolean | void> | boolean | void;
     onToggleThreadResolved?: (threadId: string, resolved: boolean) => Promise<void> | void;
   }
 
@@ -56,11 +56,14 @@
   }
 
   async function submitThreadReply(threadId: string) {
-    const body = replyDraft.trim();
-    if (!body || !onReplyThread) return;
-    await onReplyThread(threadId, body);
-    replyingThreadId = null;
-    replyDraft = "";
+    const submittedDraft = replyDraft;
+    const body = submittedDraft.trim();
+    if (!body || !onReplyThread || threadBusyId !== null) return;
+    const ok = await onReplyThread(threadId, body);
+    if (ok !== false && replyingThreadId === threadId && replyDraft === submittedDraft) {
+      replyingThreadId = null;
+      replyDraft = "";
+    }
   }
 
   function submitDraftComment() {
@@ -83,13 +86,21 @@
     );
   }
 
+  const MAX_LINES_PER_FILE = 400;
+  const LINE_CHUNK_SIZE = 400;
+  const MAX_RENDERED_LINES_PER_FILE = 2000;
+
   const files = $derived(splitUnifiedPatch(patch));
 
   const anchoredLineIndex = $derived.by(() => {
     const present = new Set<string>();
     for (const file of files) {
+      let renderedLines = 0;
       for (const hunk of file.hunks) {
+        if (renderedLines >= MAX_RENDERED_LINES_PER_FILE) break;
         for (const line of hunk.lines) {
+          if (renderedLines >= MAX_RENDERED_LINES_PER_FILE) break;
+          renderedLines += 1;
           if (line.kind === "del" && line.oldLine) {
             present.add(`${file.path}:LEFT:${line.oldLine}`);
           } else if (line.kind === "add" && line.newLine) {
@@ -176,10 +187,6 @@
 
   let expandedMap = $state<Record<string, boolean>>({});
   let lineLimits = $state<Record<string, number>>({});
-
-  const MAX_LINES_PER_FILE = 400;
-  const LINE_CHUNK_SIZE = 400;
-  const MAX_RENDERED_LINES_PER_FILE = 2000;
 
   function formatByteCount(bytes: number): string {
     if (bytes < 1024) return `${bytes} B`;
@@ -269,7 +276,7 @@
         <div class="px-2 pb-2 space-y-2">
           {#each partitionedThreads.outdated as thread (thread.id)}
             {@const firstComment = thread.comments[0]}
-            {@const busyThread = threadBusyId === thread.id}
+            {@const busyThread = threadBusyId !== null}
             <div class="rounded-lg border border-border bg-surface p-2.5 font-sans text-micro text-textPrimary space-y-2" data-testid="unified-github-thread-outdated">
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <div class="flex flex-wrap items-center gap-1.5 min-w-0">
@@ -499,7 +506,7 @@
                       </div>
                       {#each lineThreads as thread (thread.id)}
                         {@const firstComment = thread.comments[0]}
-                        {@const busyThread = threadBusyId === thread.id}
+                        {@const busyThread = threadBusyId !== null}
                         <div class="mx-4 my-1.5 max-w-3xl rounded-lg border border-border bg-surface p-2.5 font-sans text-micro text-textPrimary space-y-2" data-testid="unified-github-thread">
                           <div class="flex flex-wrap items-center justify-between gap-2">
                             <div class="flex items-center gap-1.5 min-w-0">
