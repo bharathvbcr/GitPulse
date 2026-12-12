@@ -83,7 +83,8 @@ fn repo_with_plants() -> TempDir {
 #[test]
 fn without_kingfisher_the_scan_still_completes_with_the_in_house_engine() {
     let dir = repo_with_plants();
-    let report = scan_working_tree_with(&path_of(&dir), false, || None).expect("scan runs");
+    let report =
+        scan_working_tree_with(&path_of(&dir), false, false, false, || None).expect("scan runs");
     assert!(report.ok, "{report:?}");
     assert_eq!(report.error, None);
     assert_eq!(report.engine, ENGINE);
@@ -114,8 +115,10 @@ fn an_automatic_scan_never_starts_kingfisher_but_reports_that_it_is_installed() 
     let dir = repo_with_plants();
     let bin = TempDir::new().unwrap();
     let kingfisher = stub(bin.path());
-    let report = scan_working_tree_with(&path_of(&dir), false, || Some(kingfisher.clone()))
-        .expect("scan runs");
+    let report = scan_working_tree_with(&path_of(&dir), false, false, false, || {
+        Some(kingfisher.clone())
+    })
+    .expect("scan runs");
     assert_eq!(report.engine, ENGINE);
     assert!(report.kingfisher_present);
     assert_eq!(report.second_opinion, SecondOpinion::NotRun);
@@ -135,6 +138,7 @@ fn a_scan_with_skips_is_partial_and_names_what_it_skipped() {
             ..WorktreeLimits::DEFAULT
         },
         false,
+        false,
     );
     assert!(report.ok, "{report:?}");
     assert_eq!(report.findings_total, 0);
@@ -148,7 +152,7 @@ fn a_scan_with_skips_is_partial_and_names_what_it_skipped() {
 fn a_listing_failure_is_a_failed_scan_not_a_clean_one() {
     // Not a repository: git cannot list it, so there is no verdict to give.
     let dir = TempDir::new().unwrap();
-    let report = scan_primary(dir.path(), WorktreeLimits::DEFAULT, false);
+    let report = scan_primary(dir.path(), WorktreeLimits::DEFAULT, false, false);
     assert!(!report.ok, "{report:?}");
     assert!(report.error.is_some());
     assert_eq!(report.completeness, ScanCompleteness::Unverified);
@@ -161,8 +165,10 @@ fn an_explicit_scan_runs_kingfisher_after_the_in_process_scan_and_keeps_both() {
     let dir = repo_with_plants();
     let bin = TempDir::new().unwrap();
     let kingfisher = stub(bin.path());
-    let report = scan_working_tree_with(&path_of(&dir), true, || Some(kingfisher.clone()))
-        .expect("scan runs");
+    let report = scan_working_tree_with(&path_of(&dir), true, false, false, || {
+        Some(kingfisher.clone())
+    })
+    .expect("scan runs");
     assert!(
         bin.path().join("ran").exists(),
         "the stub was never started: {report:?}"
@@ -201,8 +207,10 @@ fn kingfisher_rows_are_the_union_and_a_shared_path_and_line_is_one_row() {
     ]
     .join(",");
     let kingfisher = stub_with(bin.path(), &rows, "exit 200");
-    let report = scan_working_tree_with(&path_of(&dir), true, || Some(kingfisher.clone()))
-        .expect("scan runs");
+    let report = scan_working_tree_with(&path_of(&dir), true, false, false, || {
+        Some(kingfisher.clone())
+    })
+    .expect("scan runs");
     assert!(report.ok, "{report:?}");
     assert_eq!(report.findings_total, 4, "{report:?}");
     assert_eq!(report.findings.len(), 4, "{report:?}");
@@ -237,15 +245,18 @@ fn kingfisher_rows_are_the_union_and_a_shared_path_and_line_is_one_row() {
 fn a_failed_kingfisher_never_changes_the_primary_result() {
     let _turn = kingfisher_turn();
     let dir = repo_with_plants();
-    let clean = scan_working_tree_with(&path_of(&dir), false, || None).expect("scan runs");
+    let clean =
+        scan_working_tree_with(&path_of(&dir), false, false, false, || None).expect("scan runs");
     // Exit 1 is not a success exit; a signal death and a missing envelope are
     // the other shapes of a Kingfisher that did not finish.
     for ending in ["exit 1", "kill -9 $$", "exit 0"] {
         let bin = TempDir::new().unwrap();
         let findings = if ending == "exit 0" { "not json" } else { "" };
         let kingfisher = stub_with(bin.path(), findings, ending);
-        let report = scan_working_tree_with(&path_of(&dir), true, || Some(kingfisher.clone()))
-            .expect("scan runs");
+        let report = scan_working_tree_with(&path_of(&dir), true, false, false, || {
+            Some(kingfisher.clone())
+        })
+        .expect("scan runs");
         assert!(bin.path().join("ran").exists(), "{ending}: stub never ran");
         assert!(report.ok, "{ending}: {report:?}");
         assert_eq!(report.error, None, "{ending}");
@@ -264,7 +275,8 @@ fn a_failed_kingfisher_never_changes_the_primary_result() {
 #[test]
 fn every_way_kingfisher_can_fail_leaves_the_primary_findings_alone() {
     let dir = repo_with_plants();
-    let base = scan_working_tree_with(&path_of(&dir), false, || None).expect("scan runs");
+    let base =
+        scan_working_tree_with(&path_of(&dir), false, false, false, || None).expect("scan runs");
     for reason in [
         "kingfisher did not finish within 300s",
         "kingfisher output was truncated",
@@ -289,7 +301,8 @@ fn every_way_kingfisher_can_fail_leaves_the_primary_findings_alone() {
 #[test]
 fn an_explicit_scan_without_kingfisher_is_the_primary_result_and_not_installed() {
     let dir = repo_with_plants();
-    let report = scan_working_tree_with(&path_of(&dir), true, || None).expect("scan runs");
+    let report =
+        scan_working_tree_with(&path_of(&dir), true, false, false, || None).expect("scan runs");
     assert!(report.ok, "{report:?}");
     assert_eq!(report.engine, ENGINE);
     assert_eq!(report.findings_total, 2);
@@ -306,7 +319,7 @@ fn a_scan_that_left_a_nested_repository_unread_is_partial_and_names_it() {
     git_in(&inner, &["init", "-q", "-b", "main"]);
     write(&inner, "k.txt", &format!("{}\n", token()));
     let repo = std::fs::canonicalize(dir.path()).unwrap();
-    let report = scan_primary(&repo, WorktreeLimits::DEFAULT, false);
+    let report = scan_primary(&repo, WorktreeLimits::DEFAULT, false, false);
     assert!(report.ok, "{report:?}");
     assert_eq!(report.findings_total, 0, "the nested file was not read");
     assert_eq!(report.skipped_total, 0, "it is named, not a skip");
@@ -327,6 +340,7 @@ fn synthetic_finding(path: String, line: u32) -> SecretFinding {
         confidence: String::new(),
         location: SecretLocation::Tracked,
         secret_group: 0,
+        commit_oid: None,
     }
 }
 
@@ -334,7 +348,7 @@ fn synthetic_finding(path: String, line: u32) -> SecretFinding {
 fn clean_report() -> SecretsReport {
     let dir = git_repo();
     let repo = std::fs::canonicalize(dir.path()).unwrap();
-    scan_primary(&repo, WorktreeLimits::DEFAULT, true)
+    scan_primary(&repo, WorktreeLimits::DEFAULT, true, false)
 }
 
 #[test]
@@ -347,7 +361,7 @@ fn a_scan_past_the_hit_cap_lists_the_cap_and_says_the_list_is_cut() {
         &format!("{}\n", token()).repeat(lines),
     );
     let repo = std::fs::canonicalize(dir.path()).unwrap();
-    let report = scan_primary(&repo, WorktreeLimits::DEFAULT, false);
+    let report = scan_primary(&repo, WorktreeLimits::DEFAULT, false, false);
     assert!(report.ok, "{report:?}");
     assert_eq!(report.findings.len(), MAX_REPORTED_HITS);
     assert_eq!(
@@ -364,7 +378,7 @@ fn a_scan_past_the_hit_cap_lists_the_cap_and_says_the_list_is_cut() {
 fn a_scan_under_the_hit_cap_is_not_marked_cut() {
     let dir = repo_with_plants();
     let repo = std::fs::canonicalize(dir.path()).unwrap();
-    let report = scan_primary(&repo, WorktreeLimits::DEFAULT, false);
+    let report = scan_primary(&repo, WorktreeLimits::DEFAULT, false, false);
     assert_eq!(report.findings_total, 2);
     assert!(!report.findings_truncated);
 }
@@ -449,8 +463,10 @@ fn the_unavailable_reason_is_fixed_wording_never_kingfisher_output() {
             text.replacen("ROOT=", &format!("T={secret}\nROOT="), 1),
         )
         .unwrap();
-        let report = scan_working_tree_with(&path_of(&dir), true, || Some(kingfisher.clone()))
-            .expect("scan runs");
+        let report = scan_working_tree_with(&path_of(&dir), true, false, false, || {
+            Some(kingfisher.clone())
+        })
+        .expect("scan runs");
         let SecondOpinion::Unavailable { reason } = &report.second_opinion else {
             panic!("{label}: {:?}", report.second_opinion);
         };
@@ -459,4 +475,85 @@ fn the_unavailable_reason_is_fixed_wording_never_kingfisher_output() {
         let wire = serde_json::to_string(&report).unwrap();
         assert!(!wire.contains(&secret[..12]), "{label}: {wire}");
     }
+}
+
+#[test]
+fn requesting_history_without_kingfisher_keeps_primary_report_and_marks_history_not_scanned() {
+    let dir = repo_with_plants();
+    let report =
+        scan_working_tree_with(&path_of(&dir), false, true, false, || None).expect("scan runs");
+    assert!(report.ok, "{report:?}");
+    assert_eq!(report.engine, ENGINE);
+    assert_eq!(report.findings_total, 2);
+    assert_eq!(report.second_opinion, SecondOpinion::NotInstalled);
+    assert!(!report.kingfisher_present);
+    assert!(report.history_requested);
+    assert!(!report.history_scanned);
+}
+
+#[test]
+fn include_env_files_tags_gitignored_env_hits_as_ignored() {
+    let dir = git_repo();
+    write(dir.path(), ".gitignore", ".env.local\n");
+    write(
+        dir.path(),
+        ".env.local",
+        &format!("API_TOKEN={}\n", token()),
+    );
+    let report =
+        scan_working_tree_with(&path_of(&dir), false, false, true, || None).expect("scan runs");
+    assert!(report.ok, "{report:?}");
+    assert!(report.env_files_scanned);
+    assert_eq!(report.findings_total, 1);
+    assert_eq!(report.findings[0].path, ".env.local");
+    assert_eq!(report.findings[0].location, SecretLocation::Ignored);
+}
+
+#[test]
+fn merge_preserves_history_findings_even_at_same_path_and_line_as_working_tree() {
+    let mut primary = clean_report();
+    primary.findings = vec![synthetic_finding("src/app.rs".into(), 1)];
+    primary.findings_total = 1;
+    primary.history_requested = true;
+
+    let mut second = clean_report();
+    second.history_scanned = true;
+    let mut hist = synthetic_finding("src/app.rs".into(), 1);
+    hist.location = SecretLocation::History;
+    hist.commit_oid = Some("deadbeef12345678".into());
+    second.findings = vec![synthetic_finding("src/app.rs".into(), 1), hist];
+    second.findings_total = 2;
+
+    merge_second_opinion(&mut primary, second);
+    assert!(primary.history_scanned);
+    assert_eq!(primary.findings.len(), 2, "{:?}", primary.findings);
+    assert_eq!(primary.findings_total, 2);
+    assert!(primary
+        .findings
+        .iter()
+        .any(|f| f.location == SecretLocation::Tracked && f.commit_oid.is_none()));
+    assert!(primary.findings.iter().any(|f| {
+        f.location == SecretLocation::History && f.commit_oid.as_deref() == Some("deadbeef12345678")
+    }));
+    match &primary.second_opinion {
+        SecondOpinion::Ran {
+            confirmed, added, ..
+        } => assert_eq!((*confirmed, *added), (1, 1)),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn failed_history_kingfisher_never_marks_history_scanned() {
+    let mut primary = clean_report();
+    primary.history_requested = true;
+    merge_second_opinion(
+        &mut primary,
+        failed_report("kingfisher output was truncated", Some("2.7.0".into())),
+    );
+    assert!(!primary.history_scanned);
+    assert!(matches!(
+        primary.second_opinion,
+        SecondOpinion::Unavailable { .. }
+    ));
 }

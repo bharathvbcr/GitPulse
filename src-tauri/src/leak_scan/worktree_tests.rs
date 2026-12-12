@@ -35,7 +35,7 @@ fn a_planted_credential_is_found_in_a_tracked_and_an_untracked_file() {
         &format!("\n{}\n", github_pat()),
     );
     let before = scans_completed();
-    let scan = scan_worktree(dir.path(), limits()).expect("scan runs");
+    let scan = scan_worktree(dir.path(), limits(), false).expect("scan runs");
     assert_eq!(scan.tally.hits_total, 2, "{:?}", scan.tally);
     let hit = |p: &str| scan.tally.hits.iter().find(|h| h.path == p).expect(p);
     assert_eq!(hit("src/app.rs").line, 1);
@@ -52,12 +52,76 @@ fn a_planted_credential_is_found_in_a_tracked_and_an_untracked_file() {
 #[test]
 fn a_gitignored_file_is_not_read() {
     let dir = repo();
-    write(dir.path(), ".gitignore", "secret.env\n");
+    write(dir.path(), ".gitignore", "secret.env\n.env.local\n");
     write(dir.path(), "secret.env", &format!("{}\n", github_pat()));
+    write(dir.path(), ".env.local", &format!("{}\n", github_pat()));
     write(dir.path(), "ok.txt", "fine\n");
-    let scan = scan_worktree(dir.path(), limits()).expect("scan runs");
+    let scan = scan_worktree(dir.path(), limits(), false).expect("scan runs");
     assert_eq!(scan.tally.hits_total, 0, "{:?}", scan.tally);
     assert!(scan.tally.is_clean(), "{:?}", scan.tally);
+}
+
+#[test]
+fn include_env_files_reads_gitignored_env_and_skips_other_ignored_and_bulk_dirs() {
+    let dir = repo();
+    write(
+        dir.path(),
+        ".gitignore",
+        ".env\n.env.*\nother.log\ntarget/\nnode_modules/\ntmp/\nlocal-cfg/\n",
+    );
+    write(
+        dir.path(),
+        ".env.local",
+        &format!("GITHUB_TOKEN={}\n", github_pat()),
+    );
+    write(
+        dir.path(),
+        "local-cfg/.env",
+        &format!("TOKEN={}\n", github_pat()),
+    );
+    // Non-.env ignored file must be skipped.
+    write(dir.path(), "other.log", &format!("{}\n", github_pat()));
+    write(
+        dir.path(),
+        "local-cfg/notes.txt",
+        &format!("{}\n", github_pat()),
+    );
+    // Bulk ignored directories must never be walked even if they contain .env files.
+    write(
+        dir.path(),
+        "target/.env.local",
+        &format!("{}\n", github_pat()),
+    );
+    write(
+        dir.path(),
+        "node_modules/pkg/.env",
+        &format!("{}\n", github_pat()),
+    );
+    write(dir.path(), "tmp/.env.prod", &format!("{}\n", github_pat()));
+
+    let scan = scan_worktree(dir.path(), limits(), true).expect("scan runs");
+    let hit_paths: Vec<&str> = scan.tally.hits.iter().map(|h| h.path.as_str()).collect();
+    assert_eq!(scan.tally.hits_total, 2, "{hit_paths:?}");
+    assert!(hit_paths.contains(&".env.local"), "{hit_paths:?}");
+    assert!(hit_paths.contains(&"local-cfg/.env"), "{hit_paths:?}");
+    assert!(scan.ignored.contains(".env.local"));
+    assert!(scan.ignored.contains("local-cfg/.env"));
+    assert!(!scan.untracked.contains(".env.local"));
+    assert!(!scan.untracked.contains("local-cfg/.env"));
+}
+
+#[cfg(unix)]
+#[test]
+fn include_env_files_never_follows_symlinks() {
+    let dir = repo();
+    let outside = TempDir::new().unwrap();
+    let secret_outside = outside.path().join("secret.txt");
+    std::fs::write(&secret_outside, format!("{}\n", github_pat())).unwrap();
+    write(dir.path(), ".gitignore", ".env.local\n");
+    std::os::unix::fs::symlink(&secret_outside, dir.path().join(".env.local")).unwrap();
+
+    let scan = scan_worktree(dir.path(), limits(), true).expect("scan runs");
+    assert_eq!(scan.tally.hits_total, 0, "symlinked .env.local was read");
 }
 
 #[test]
@@ -71,6 +135,7 @@ fn an_oversized_file_is_a_skip_and_not_clean() {
             file_bytes: 1_000,
             ..limits()
         },
+        false,
     )
     .expect("scan runs");
     assert_eq!(scan.tally.skipped_total, 1, "{:?}", scan.tally);
@@ -91,6 +156,7 @@ fn a_file_past_the_byte_budget_is_a_skip_and_not_clean() {
             total_bytes: 1_000,
             ..limits()
         },
+        false,
     )
     .expect("scan runs");
     assert_eq!(scan.tally.skipped_total, 1, "{:?}", scan.tally);
@@ -108,7 +174,7 @@ fn a_binary_file_is_read_through_the_same_scan_not_skipped() {
     let mut bytes = vec![0u8, 1, 2, 0, 255];
     bytes.extend_from_slice(format!("\nkey={}\n", github_pat()).as_bytes());
     std::fs::write(dir.path().join("blob.bin"), bytes).unwrap();
-    let scan = scan_worktree(dir.path(), limits()).expect("scan runs");
+    let scan = scan_worktree(dir.path(), limits(), false).expect("scan runs");
     assert_eq!(scan.tally.hits_total, 1, "{:?}", scan.tally);
     assert_eq!(scan.tally.skipped_total, 0);
 }
@@ -125,6 +191,7 @@ fn the_time_limit_is_a_counted_skip_of_what_was_not_reached() {
             time: Duration::ZERO,
             ..limits()
         },
+        false,
     )
     .expect("scan runs");
     assert_eq!(scan.tally.skipped_total, 3, "{:?}", scan.tally);
@@ -140,7 +207,7 @@ fn a_tracked_file_deleted_from_disk_is_not_a_hole() {
     write(dir.path(), "kept.txt", "fine\n");
     git_in(dir.path(), &["add", "."]);
     std::fs::remove_file(dir.path().join("gone.txt")).unwrap();
-    let scan = scan_worktree(dir.path(), limits()).expect("scan runs");
+    let scan = scan_worktree(dir.path(), limits(), false).expect("scan runs");
     assert!(scan.tally.is_clean(), "{:?}", scan.tally);
     assert_eq!(scan.tally.inputs_scanned, 1);
 }
@@ -157,7 +224,7 @@ fn an_unreadable_file_is_reported_as_unreadable() {
     if std::fs::File::open(&path).is_ok() {
         return;
     }
-    let scan = scan_worktree(dir.path(), limits()).expect("scan runs");
+    let scan = scan_worktree(dir.path(), limits(), false).expect("scan runs");
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert_eq!(scan.tally.skipped_total, 1, "{:?}", scan.tally);
     assert_eq!(scan.tally.skipped[0].reason, SkipReason::Unreadable);
@@ -171,7 +238,7 @@ fn a_nested_repository_is_named_and_left_out() {
     std::fs::create_dir_all(&inner).unwrap();
     git_in(&inner, &["init", "-q", "-b", "main"]);
     write(&inner, "k.txt", &format!("{}\n", github_pat()));
-    let scan = scan_worktree(dir.path(), limits()).expect("scan runs");
+    let scan = scan_worktree(dir.path(), limits(), false).expect("scan runs");
     assert_eq!(scan.nested_repos, vec!["vendor/inner/".to_string()]);
     assert_eq!(scan.tally.hits_total, 0);
 }
@@ -181,7 +248,7 @@ fn the_report_never_carries_the_secret() {
     let dir = repo();
     let token = github_pat();
     write(dir.path(), "a.txt", &format!("{token}\n"));
-    let scan = scan_worktree(dir.path(), limits()).expect("scan runs");
+    let scan = scan_worktree(dir.path(), limits(), false).expect("scan runs");
     let wire = serde_json::to_string(&scan.tally).unwrap();
     assert!(
         !wire.contains(&token) && !wire.contains(&token[..12]),
@@ -236,7 +303,7 @@ fn a_conflicted_file_is_listed_scanned_and_counted_once() {
         "a.txt listed more than once"
     );
     assert!(listed.iter().all(|l| l.tracked));
-    let scan = scan_worktree(dir.path(), limits()).expect("scan runs");
+    let scan = scan_worktree(dir.path(), limits(), false).expect("scan runs");
     assert_eq!(scan.tally.hits_total, 1, "{:?}", scan.tally);
     assert_eq!(scan.tally.hits.len(), 1, "{:?}", scan.tally);
 }

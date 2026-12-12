@@ -137,11 +137,12 @@ pub(super) fn rank(location: SecretLocation) -> u8 {
     match location {
         SecretLocation::GitMetadata => 0,
         SecretLocation::Tracked => 1,
-        SecretLocation::Unknown => 2,
-        SecretLocation::Untracked => 3,
-        SecretLocation::NestedRepo => 4,
-        SecretLocation::Ignored => 5,
-        SecretLocation::Outside => 6,
+        SecretLocation::History => 2,
+        SecretLocation::Unknown => 3,
+        SecretLocation::Untracked => 4,
+        SecretLocation::NestedRepo => 5,
+        SecretLocation::Ignored => 6,
+        SecretLocation::Outside => 7,
     }
 }
 
@@ -160,7 +161,7 @@ fn confidence_rank(confidence: &str) -> u8 {
 /// GitPulse checkout a 50 GB `target/` and `tmp/` made scans miss their 300 s
 /// deadline. Kingfisher skips `node_modules` on its own; it is named here so
 /// the report says so.
-pub(crate) const BULK_IGNORED_DIRS: [&str; 3] = ["node_modules", "target", "tmp"];
+pub(crate) const BULK_IGNORED_DIRS: [&str; 3] = crate::leak_scan::worktree::BULK_IGNORED_DIRS;
 
 /// At most this many trees are left out. Past it the rest are scanned, which
 /// costs time but never coverage.
@@ -235,6 +236,8 @@ pub(crate) struct RunFacts {
     pub max_file_size_mb: u32,
     /// What [`scan_exclusions`] left out of this run.
     pub excluded_paths: Vec<String>,
+    /// True when this Kingfisher invocation ran with `--git-history full`.
+    pub history_scanned: bool,
 }
 
 /// Assemble the IPC report. `view` is `Err` when the Git listings could not
@@ -257,12 +260,18 @@ pub(crate) fn assemble(
         .findings
         .into_iter()
         .map(|raw: RawFinding| {
-            let (path, location) = match relativize(root, &raw.path) {
-                Some(rel) => {
-                    let location = locate(root, &rel, view.as_ref(), &mut nested);
-                    (rel, location)
+            let (path, location) = if raw.commit_oid.is_some() {
+                let rel = relativize(root, &raw.path)
+                    .unwrap_or_else(|| raw.path.trim_start_matches("./").to_string());
+                (rel, SecretLocation::History)
+            } else {
+                match relativize(root, &raw.path) {
+                    Some(rel) => {
+                        let location = locate(root, &rel, view.as_ref(), &mut nested);
+                        (rel, location)
+                    }
+                    None => (raw.path, SecretLocation::Outside),
                 }
-                None => (raw.path, SecretLocation::Outside),
             };
             // Ordinals follow first appearance in Kingfisher's own order, so
             // the same output always groups the same way.
@@ -281,6 +290,7 @@ pub(crate) fn assemble(
                 confidence: raw.confidence,
                 location,
                 secret_group,
+                commit_oid: raw.commit_oid,
             }
         })
         .collect();
@@ -293,6 +303,7 @@ pub(crate) fn assemble(
             .then_with(|| a.path.cmp(&b.path))
             .then_with(|| a.line.cmp(&b.line))
             .then_with(|| a.rule_id.cmp(&b.rule_id))
+            .then_with(|| a.commit_oid.cmp(&b.commit_oid))
     });
     rows.truncate(MAX_FINDINGS);
 
@@ -331,5 +342,8 @@ pub(crate) fn assemble(
         skipped_total: 0,
         skipped: Vec::new(),
         second_opinion: SecondOpinion::NotRun,
+        history_requested: facts.history_scanned,
+        history_scanned: facts.history_scanned && ok,
+        env_files_scanned: false,
     }
 }

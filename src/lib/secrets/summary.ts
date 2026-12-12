@@ -31,15 +31,22 @@ export function secondOpinionNote(report: SecretsReport): string | null {
   const second = report.second_opinion;
   switch (second.state) {
     case "not_installed":
-      return "Kingfisher isn't installed. It recognises more credential shapes and gives a second opinion on Rescan.";
+      return report.history_requested
+        ? "Kingfisher isn't installed, so commit history was not scanned. Install Kingfisher to run a history deep scan."
+        : "Kingfisher isn't installed. It recognises more credential shapes and gives a second opinion on Rescan.";
     case "not_run":
       return report.kingfisher_present
         ? "Rescan also runs Kingfisher for a second opinion."
         : "Kingfisher isn't installed. It recognises more credential shapes and gives a second opinion on Rescan.";
-    case "unavailable":
-      return `Kingfisher's second opinion was unavailable: ${second.reason.replace(/[.\s]+$/, "")}. Rescan to try again.`;
+    case "unavailable": {
+      const reason = second.reason.replace(/[.\s]+$/, "");
+      return report.history_requested
+        ? `Kingfisher's commit history scan was unavailable: ${reason}. Commit history was not scanned; try again.`
+        : `Kingfisher's second opinion was unavailable: ${reason}. Rescan to try again.`;
+    }
     case "ran": {
-      const base = `Kingfisher${second.version ? ` ${second.version}` : ""} reported ${plural(second.findings_total, "finding")}: ${second.confirmed.toLocaleString("en-US")} already listed here, ${second.added.toLocaleString("en-US")} added.`;
+      const scope = report.history_scanned ? " (including Git history)" : "";
+      const base = `Kingfisher${second.version ? ` ${second.version}` : ""}${scope} reported ${plural(second.findings_total, "finding")}: ${second.confirmed.toLocaleString("en-US")} already listed here, ${second.added.toLocaleString("en-US")} added.`;
       if (second.completeness === "complete") return base;
       return second.completeness === "partial"
         ? `${base} It didn't read every file.`
@@ -70,6 +77,7 @@ export function skippedNote(report: SecretsReport): string | null {
 export const LOCATION_ORDER: readonly SecretLocation[] = [
   "git_metadata",
   "tracked",
+  "history",
   "unknown",
   "untracked",
   "nested_repo",
@@ -91,6 +99,11 @@ export const LOCATION_COPY: Record<
   tracked: {
     label: "Tracked",
     hint: "In the index: already in history, or will be with the next commit.",
+    tone: "danger",
+  },
+  history: {
+    label: "History",
+    hint: "Found in Git commit history: rotate the credential even if it is no longer in the working tree.",
     tone: "danger",
   },
   unknown: {
@@ -281,9 +294,19 @@ export function capNote(report: SecretsReport): string | null {
  * measured with GitPulse's argv, and appears only once it has run.
  */
 export function scopeNotes(report: SecretsReport): string[] {
+  const historyNote = report.history_scanned
+    ? "Includes full Git commit history via Kingfisher's deep scan."
+    : report.history_requested && report.second_opinion.state === "unavailable"
+      ? "Working tree only: the requested Kingfisher commit history scan did not finish, so commit history was not scanned."
+      : report.history_requested && report.second_opinion.state === "not_installed"
+        ? "Working tree only: commit history requires Kingfisher, which is not installed."
+        : "Working tree only: commit history is not scanned.";
+  const envNote = report.env_files_scanned
+    ? "Reads every tracked file, every untracked file git does not ignore, and gitignored .env / .env.* files (outside bulk ignored directories). Other ignored files (build output, caches) are not read by this scan."
+    : "Reads every tracked file and every untracked file git does not ignore. Ignored files (build output, local .env files) are not read by this scan.";
   const notes = [
-    "Working tree only: commit history is not scanned.",
-    "Reads every tracked file and every untracked file git does not ignore. Ignored files (build output, local .env files) are not read by this scan.",
+    historyNote,
+    envNote,
     "Values are matched locally and never validated against a provider.",
     "Symbolic links are not followed.",
     "Recognises far fewer credential shapes than Kingfisher (recall is measured in docs/PERFORMANCE.md), so a clean result from this scan alone is weak.",
@@ -371,5 +394,5 @@ export function locationLabel(finding: SecretFinding): string {
 
 /** Row key; `keyedList` disambiguates exact duplicates. */
 export function findingKey(finding: SecretFinding): string {
-  return `${finding.location}:${finding.path}:${finding.line ?? ""}:${finding.rule_id}:${finding.secret_group}`;
+  return `${finding.location}:${finding.path}:${finding.line ?? ""}:${finding.rule_id}:${finding.secret_group}:${finding.commit_oid ?? ""}`;
 }

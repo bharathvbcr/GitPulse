@@ -10,6 +10,7 @@ import { redactDiagnosticText } from "../diagnostics/diagnostics";
 export type SecretLocation =
   | "git_metadata"
   | "tracked"
+  | "history"
   | "untracked"
   | "nested_repo"
   | "ignored"
@@ -34,6 +35,8 @@ export interface SecretFinding {
   location: SecretLocation;
   /** Shared by rows holding the same value in this scan; 0 = unknown. */
   secret_group: number;
+  /** Commit OID when `location` is `history`; null for working-tree findings. */
+  commit_oid?: string | null;
 }
 
 /** One input the in-process scan did not read; a hole, never a clean file. */
@@ -104,6 +107,12 @@ export interface SecretsReport {
   skipped_total: number;
   skipped: SecretSkip[];
   second_opinion: SecondOpinion;
+  /** True when the caller explicitly requested a Kingfisher Git history scan. */
+  history_requested: boolean;
+  /** True only when a Kingfisher Git history scan ran and completed. */
+  history_scanned: boolean;
+  /** True when the in-process scan also enumerated gitignored `.env` / `.env.*` files. */
+  env_files_scanned: boolean;
 }
 
 /** `report::MAX_EXCLUSIONS` in the backend. */
@@ -114,6 +123,7 @@ const MAX_SKIPPED = 200;
 const LOCATIONS: ReadonlySet<string> = new Set<SecretLocation>([
   "git_metadata",
   "tracked",
+  "history",
   "untracked",
   "nested_repo",
   "ignored",
@@ -170,6 +180,12 @@ function parseSecondOpinion(value: unknown): SecondOpinion {
   return { state: "unavailable", reason: "Kingfisher's result couldn't be read." };
 }
 
+function parseCommitOid(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return /^[0-9a-f]{7,64}$/i.test(trimmed) ? trimmed.toLowerCase() : null;
+}
+
 function count(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0
     ? Math.floor(value)
@@ -214,6 +230,7 @@ export function parseSecretsReport(value: unknown): SecretsReport {
       confidence: typeof f.confidence === "string" ? f.confidence : "",
       location,
       secret_group: count(f.secret_group),
+      commit_oid: parseCommitOid(f.commit_oid),
     });
   }
   const skipped: SecretSkip[] = [];
@@ -238,6 +255,7 @@ export function parseSecretsReport(value: unknown): SecretsReport {
     declared === "complete" && (skipped.length > 0 || count(raw.skipped_total) > 0)
       ? "partial"
       : declared;
+  const second_opinion = parseSecondOpinion(raw.second_opinion);
   return {
     // A report that claims success with no findings array is not a scan
     // that found nothing; it is a payload this build cannot read.
@@ -272,6 +290,9 @@ export function parseSecretsReport(value: unknown): SecretsReport {
     duration_ms: count(raw.duration_ms),
     skipped_total: Math.max(count(raw.skipped_total), skipped.length),
     skipped,
-    second_opinion: parseSecondOpinion(raw.second_opinion),
+    second_opinion,
+    history_requested: raw.history_requested === true,
+    history_scanned: raw.history_scanned === true && second_opinion.state === "ran",
+    env_files_scanned: raw.env_files_scanned === true,
   };
 }

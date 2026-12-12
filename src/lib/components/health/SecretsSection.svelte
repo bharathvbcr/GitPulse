@@ -22,15 +22,29 @@
    */
   const inflightScans = createScanJoin<SecretsReport>();
 
-  // A click on Rescan also asks Kingfisher for a second opinion, which is a
-  // different request from the automatic in-process scan, so it is joined
-  // under its own key: a click must not attach itself to an automatic scan
-  // that never starts Kingfisher.
-  const SECOND_OPINION_KEY = "\0second-opinion";
+  interface ScanOptions {
+    secondOpinion?: boolean;
+    includeHistory?: boolean;
+    includeEnvFiles?: boolean;
+  }
 
-  function scanRepository(repoPath: string, secondOpinion: boolean): Promise<SecretsReport> {
-    return inflightScans.run(secondOpinion ? repoPath + SECOND_OPINION_KEY : repoPath, () =>
-      invoke<unknown>("cmd_scan_secrets", secondOpinion ? { repoPath, secondOpinion: true } : { repoPath }).then((payload) => {
+  // A click on Rescan or Scan history asks for different scope than an
+  // automatic in-process scan, so each combination is joined under its own key.
+  function scanJoinKey(repoPath: string, opts: ScanOptions): string {
+    const parts = [repoPath];
+    if (opts.secondOpinion) parts.push("second-opinion");
+    if (opts.includeHistory) parts.push("history");
+    if (opts.includeEnvFiles) parts.push("env");
+    return parts.join("\0");
+  }
+
+  function scanRepository(repoPath: string, opts: ScanOptions = {}): Promise<SecretsReport> {
+    const args: Record<string, unknown> = { repoPath };
+    if (opts.secondOpinion) args.secondOpinion = true;
+    if (opts.includeHistory) args.includeHistory = true;
+    if (opts.includeEnvFiles) args.includeEnvFiles = true;
+    return inflightScans.run(scanJoinKey(repoPath, opts), () =>
+      invoke<unknown>("cmd_scan_secrets", args).then((payload) => {
         const next = parseSecretsReport(payload);
         if (shouldCache(secretsCache.get(repoPath), next)) secretsCache.set(repoPath, next);
         return next;
@@ -52,11 +66,13 @@
     Clipboard,
     Check,
     Terminal,
+    History,
   } from "@lucide/svelte";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
   import { keyedList } from "../../ui/eachKeys";
   import { LIST_PREVIEW_ROWS, previewSlice } from "../../ui/previewList";
   import EmptyState from "../EmptyState.svelte";
+  import Checkbox from "../Checkbox.svelte";
   import HealthSection from "./HealthSection.svelte";
   import ListPreviewToggle from "../ListPreviewToggle.svelte";
   import HealthTable from "./HealthTable.svelte";
@@ -129,6 +145,8 @@
   } = $props();
 
   let loading = $state(false);
+  let scanningHistory = $state(false);
+  let includeEnvFiles = $state(false);
   let errorMsg = $state<string | null>(null);
   let filter = $state<LocationFilter>("all");
   let expanded = $state(false);
@@ -194,8 +212,8 @@
     pending = false;
   }
 
-  /** `secondOpinion` is true only for a click: an automatic scan never starts Kingfisher. */
-  async function scan(path?: string, secondOpinion = false) {
+  /** `secondOpinion` and `includeHistory` are true only for explicit user clicks. */
+  async function scan(path?: string, opts: ScanOptions = {}) {
     const repoPath = path ?? $repoStore.currentPath;
     if (!repoPath) return;
     stopPending();
@@ -203,11 +221,12 @@
     const guard = createAsyncGuard();
     inflight = guard;
     loading = true;
+    scanningHistory = opts.includeHistory === true;
     errorMsg = null;
     held = null;
     const failureKey = `secrets:${repoPath}`;
     try {
-      const next = await scanRepository(repoPath, secondOpinion);
+      const next = await scanRepository(repoPath, opts);
       if (!next.ok) recordFailure(scanFailureCopy(next));
       // Per repository, not per pane: it must be recorded even when this pane
       // was left before the scan returned. A scan a newer one replaced is
@@ -231,6 +250,7 @@
       // has taken over; otherwise a closed-then-reopened path spins forever.
       if (inflight === guard) {
         loading = false;
+        scanningHistory = false;
       }
     }
   }
@@ -393,16 +413,53 @@
           Fix with agent
         </button>
       {/if}
+      <span
+        class="inline-flex items-center"
+        title="Also scan gitignored .env and .env.* files in-process (outside bulk ignored directories)"
+      >
+        <Checkbox
+          label="Include .env files"
+          checked={includeEnvFiles}
+          disabled={loading || !$repoStore.currentPath}
+          testId="secrets-include-env"
+          onchange={(next) => (includeEnvFiles = next)}
+        />
+      </span>
       <button
         type="button"
         class="gp-btn"
         data-size="sm"
-        onclick={() => scan(undefined, true)}
+        data-testid="secrets-scan-history"
+        onclick={() => scan(undefined, { secondOpinion: true, includeHistory: true, includeEnvFiles })}
+        title={report && !report.kingfisher_present
+          ? "Requires Kingfisher to scan Git commit history"
+          : "Run an opt-in full Git commit history scan with Kingfisher"}
+        disabled={loading || !$repoStore.currentPath || !report?.kingfisher_present}
+        aria-label="Scan history (Kingfisher)"
+      >
+        {#if loading && scanningHistory}
+          <LoaderCircle size={13} class="animate-spin" />
+          Scanning history…
+        {:else}
+          <History size={13} />
+          Scan history (Kingfisher)
+        {/if}
+      </button>
+      {#if report && !report.kingfisher_present}
+        <span class="text-meta text-textMuted" data-testid="secrets-history-requires-kingfisher">
+          History scan requires Kingfisher
+        </span>
+      {/if}
+      <button
+        type="button"
+        class="gp-btn"
+        data-size="sm"
+        onclick={() => scan(undefined, { secondOpinion: true, includeEnvFiles })}
         title="Rescan the working tree, then ask Kingfisher (when installed) for a second opinion"
         disabled={loading || !$repoStore.currentPath}
         aria-label="Rescan secrets"
       >
-        {#if loading}
+        {#if loading && !scanningHistory}
           <LoaderCircle size={13} class="animate-spin" />
           {report ? "Rescanning…" : "Scanning…"}
         {:else}
@@ -519,6 +576,10 @@
             <td class="px-3 py-1.5 font-mono text-textPrimary break-all">
               <span title={finding.path}>{finding.path}</span>{#if finding.line !== null}<span
                   class="text-textMuted">:{finding.line}</span
+                >{/if}{#if finding.commit_oid}<span
+                  class="ml-1 font-mono text-micro text-textMuted whitespace-nowrap"
+                  title="Commit {finding.commit_oid}"
+                  data-testid="secrets-commit-oid">@{finding.commit_oid.slice(0, 7)}</span
                 >{/if}
               {#if sameValue > 1}
                 <span
@@ -538,7 +599,7 @@
             </td>
             <td class="px-3 py-1.5 text-textMuted capitalize">{finding.confidence || "—"}</td>
             <td class="px-2 py-1.5 text-right">
-              {#if finding.location !== "outside"}
+              {#if finding.location !== "outside" && finding.location !== "history"}
                 <button
                   type="button"
                   class="gp-icon-btn"

@@ -51,6 +51,9 @@ function report(overrides: Partial<SecretsReport> = {}): SecretsReport {
     skipped_total: 0,
     skipped: [],
     second_opinion: { state: "ran", completeness: "complete", version: "2.7.0", findings_total: 0, confirmed: 0, added: 0 },
+    history_requested: false,
+    history_scanned: false,
+    env_files_scanned: false,
     ...overrides,
   };
 }
@@ -64,6 +67,7 @@ function row(overrides: Partial<SecretFinding> = {}): SecretFinding {
     confidence: "high",
     location: "tracked",
     secret_group: 1,
+    commit_oid: null,
     ...overrides,
   };
 }
@@ -505,5 +509,79 @@ describe("the in-process engine", () => {
     expect(parsed.engine).toBe(IN_HOUSE);
     expect(parsed.skipped).toEqual([{ path: "a", reason: "could not be read", bytes: null }]);
     expect(verdict(parsed).tone).toBe("warn");
+  });
+});
+
+describe("history deep scan and targeted .env scan", () => {
+  it("parses history location and strictly allowlists hex commit_oid", () => {
+    const oid = "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678";
+    const parsed = parseSecretsReport({
+      ...report({ history_requested: true, history_scanned: true }),
+      findings: [
+        { ...row({ location: "history", path: "old.env", line: 4 }), commit_oid: oid },
+        { ...row({ location: "history", path: "bad.env", line: 2 }), commit_oid: "ghp_NotACommitOid!" },
+      ],
+      findings_total: 2,
+    });
+    expect(parsed.history_requested).toBe(true);
+    expect(parsed.history_scanned).toBe(true);
+    expect(parsed.findings[0].location).toBe("history");
+    expect(parsed.findings[0].commit_oid).toBe(oid.toLowerCase());
+    expect(parsed.findings[1].commit_oid).toBeNull();
+    expect(LOCATION_COPY.history.label).toBe("History");
+    expect(locationChips(parsed.findings)).toEqual([{ location: "history", count: 2 }]);
+  });
+
+  it("never marks history_scanned true when second_opinion did not run", () => {
+    const parsed = parseSecretsReport({
+      ...report({
+        history_requested: true,
+        history_scanned: true,
+        second_opinion: { state: "unavailable", reason: "kingfisher output was truncated" },
+      }),
+    });
+    expect(parsed.history_requested).toBe(true);
+    expect(parsed.history_scanned).toBe(false);
+  });
+
+  it("updates scopeNotes for active history scan and .env file inclusion", () => {
+    const histNotes = scopeNotes(report({ history_requested: true, history_scanned: true })).join("\n");
+    expect(histNotes).toContain("Includes full Git commit history via Kingfisher's deep scan.");
+    expect(histNotes).not.toContain("commit history is not scanned");
+
+    const envNotes = scopeNotes(inHouse({ env_files_scanned: true })).join("\n");
+    expect(envNotes).toContain("gitignored .env / .env.* files");
+    expect(envNotes).not.toContain("Ignored files (build output, local .env files) are not read");
+  });
+
+  it("reports unavailable-history messaging when Kingfisher times out or exceeds STDOUT_CAP", () => {
+    for (const reason of [
+      "kingfisher did not finish within 300s",
+      "kingfisher output was truncated",
+    ]) {
+      const r = inHouse({
+        kingfisher_present: true,
+        history_requested: true,
+        history_scanned: false,
+        second_opinion: { state: "unavailable", reason },
+      });
+      const v = verdict(r);
+      expect(v.tone).toBe("neutral");
+      expect(v.detail).toContain(`Kingfisher's commit history scan was unavailable: ${reason}`);
+      expect(v.detail).toContain("Commit history was not scanned");
+      const notes = scopeNotes(r).join("\n");
+      expect(notes).toContain("requested Kingfisher commit history scan did not finish");
+    }
+  });
+
+  it("reports missing Kingfisher when history scan was requested without it", () => {
+    const r = inHouse({
+      kingfisher_present: false,
+      history_requested: true,
+      history_scanned: false,
+      second_opinion: { state: "not_installed" },
+    });
+    expect(secondOpinionNote(r)).toContain("Kingfisher isn't installed, so commit history was not scanned");
+    expect(scopeNotes(r).join("\n")).toContain("commit history requires Kingfisher, which is not installed");
   });
 });
