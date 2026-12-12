@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::ipc_error::CommandError;
+use tauri::Manager as _;
 
 /// Checks whether a newer Waylode release has been published.
 ///
@@ -630,11 +631,20 @@ pub async fn cmd_features_save(
 /// one the view never mentioned is shown at full rate.
 #[tauri::command(async)]
 pub async fn cmd_session_alerts_visible(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
     terminals: State<'_, crate::terminal::TerminalSessions>,
     session_ids: Vec<String>,
     background_ids: Option<Vec<String>>,
 ) -> Result<(), IpcError> {
-    crate::alerts::set_visible_sessions(session_ids);
+    if let Some(desktop) = app.try_state::<crate::desktop::DesktopState>() {
+        let aggregate = desktop
+            .windows
+            .set_visible_alert_sessions(window.label(), session_ids);
+        crate::alerts::set_visible_sessions(aggregate);
+    } else {
+        crate::alerts::set_visible_sessions(session_ids);
+    }
     crate::terminal::set_background_sessions(&terminals, &background_ids.unwrap_or_default());
     Ok(())
 }

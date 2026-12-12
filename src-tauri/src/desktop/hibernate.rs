@@ -275,6 +275,7 @@ pub struct HibernationState {
     lifecycle: AtomicU8,
     main_ready: AtomicBool,
     closing_to_quit: AtomicBool,
+    deferred_idle_trim: AtomicBool,
     inner: Mutex<HibernationInner>,
 }
 
@@ -284,6 +285,7 @@ impl Default for HibernationState {
             lifecycle: AtomicU8::new(MainWindowLifecycle::Visible.to_u8()),
             main_ready: AtomicBool::new(false),
             closing_to_quit: AtomicBool::new(false),
+            deferred_idle_trim: AtomicBool::new(false),
             inner: Mutex::new(HibernationInner::default()),
         }
     }
@@ -335,6 +337,28 @@ impl HibernationState {
 
     pub fn is_closing_to_quit(&self) -> bool {
         self.closing_to_quit.load(Ordering::Acquire)
+    }
+
+    /// Marks that an app-wide `idle_trim` pass is waiting for all popout
+    /// workspace windows to close before running.
+    pub fn mark_deferred_idle_trim(&self) {
+        self.deferred_idle_trim.store(true, Ordering::Release);
+    }
+
+    /// Consumes a pending deferred `idle_trim` flag, returning `true` if a
+    /// pass was deferred.
+    pub fn take_deferred_idle_trim(&self) -> bool {
+        self.deferred_idle_trim.swap(false, Ordering::AcqRel)
+    }
+
+    /// Cancels any deferred `idle_trim` pass (e.g., when `"main"` wakes).
+    pub fn clear_deferred_idle_trim(&self) {
+        self.deferred_idle_trim.store(false, Ordering::Release);
+    }
+
+    /// Returns whether an `idle_trim` pass is currently deferred.
+    pub fn has_deferred_idle_trim(&self) -> bool {
+        self.deferred_idle_trim.load(Ordering::Acquire)
     }
 
     /// Starts a cancellable hibernation teardown and returns its episode token.
@@ -748,18 +772,22 @@ pub fn build_main_window_with_visibility<R: Runtime>(
                 log::warn!(target: "desktop", "Could not show built main window: {err}");
             }
         }
-        if !wake_from_hibernation {
-            if let Some(desktop) = app.try_state::<super::DesktopState>() {
+        if let Some(desktop) = app.try_state::<super::DesktopState>() {
+            desktop.windows.register_main(true, false);
+            desktop.hibernation.clear_deferred_idle_trim();
+            if !wake_from_hibernation {
                 desktop
                     .hibernation
                     .set_lifecycle(MainWindowLifecycle::Visible);
             }
         }
     } else if let Some(desktop) = app.try_state::<super::DesktopState>() {
+        desktop.windows.register_main(false, false);
         desktop
             .hibernation
             .set_lifecycle(MainWindowLifecycle::Hidden);
     }
+    let _ = super::reconcile_workspace_windows(app);
     Ok(window)
 }
 
@@ -873,15 +901,16 @@ pub fn finalize_hibernate_destroy<R: Runtime>(
         return Ok(false);
     }
 
-    if let Some(sessions) = app.try_state::<crate::terminal::TerminalSessions>() {
-        let detached = crate::terminal::detach_all(&sessions);
-        if detached > 0 {
-            log::info!(
-                target: "terminal",
-                "main window hibernating; {detached} terminal session(s) detached and still running"
-            );
-        }
-    }
+    let (main_sessions, visible_alerts) = desktop
+        .windows
+        .take_terminal_sessions(super::window_registry::MAIN_LABEL);
+    crate::alerts::set_visible_sessions(visible_alerts);
+    let _ = super::window_registry::detach_window_sessions(
+        app,
+        super::window_registry::MAIN_LABEL,
+        main_sessions,
+        "hibernating",
+    );
     #[cfg(target_os = "macos")]
     match crate::browser::close_all() {
         Ok(0) => {}
@@ -899,7 +928,8 @@ pub fn finalize_hibernate_destroy<R: Runtime>(
         }
     }
 
-    crate::workbench::external_changes::note_main_window_on_screen(false);
+    let _ = desktop.windows.on_hide(super::window_registry::MAIN_LABEL);
+    let _ = super::reconcile_workspace_windows(app);
     desktop.hibernation.set_main_ready(false);
     super::exit::disarm(app, "the main window is hibernating");
 
@@ -916,19 +946,9 @@ pub fn finalize_hibernate_destroy<R: Runtime>(
     Ok(true)
 }
 
-/// Marks `"main"` as `Hibernated`, notifies the App Nap sampler, and runs a
-/// background `idle_trim` pass. Idempotent when invoked from both
-/// `WindowEvent::Destroyed` and [`finalize_hibernate_destroy`].
-pub fn complete_hibernated_transition<R: Runtime>(app: &AppHandle<R>) {
-    let Some(desktop) = app.try_state::<super::DesktopState>() else {
-        return;
-    };
-    if !desktop.hibernation.record_hibernate(now_ms()) {
-        return;
-    }
-    crate::workbench::external_changes::note_main_window_on_screen(false);
-    crate::sysload::sampler::set_app_hibernated(true);
-
+/// Spawns a background `idle_trim` pass and records its report in
+/// [`HibernationState`].
+pub(crate) fn spawn_idle_trim<R: Runtime>(app: &AppHandle<R>) {
     let trim_app = app.clone();
     if let Err(error) = crate::supervisor::spawn_once("idle-trim", "idle memory trim", move || {
         let report = crate::idle_trim::run_idle_trim(&trim_app);
@@ -938,6 +958,38 @@ pub fn complete_hibernated_transition<R: Runtime>(app: &AppHandle<R>) {
     }) {
         log::warn!(target: "desktop", "idle trim did not start: {error}");
     }
+}
+
+/// Marks `"main"` as `Hibernated`, reconciles workspace-wide hibernation and
+/// polling, and runs (or defers, while popouts remain visible) a background
+/// `idle_trim` pass. Idempotent when invoked from both `WindowEvent::Destroyed`
+/// and [`finalize_hibernate_destroy`].
+pub fn complete_hibernated_transition<R: Runtime>(app: &AppHandle<R>) {
+    let Some(desktop) = app.try_state::<super::DesktopState>() else {
+        return;
+    };
+    if !desktop.hibernation.record_hibernate(now_ms()) {
+        return;
+    }
+    if let Some((detached_sessions, _, visible_alerts)) = desktop
+        .windows
+        .on_destroy(super::window_registry::MAIN_LABEL)
+    {
+        crate::alerts::set_visible_sessions(visible_alerts);
+        let _ = super::window_registry::detach_window_sessions(
+            app,
+            super::window_registry::MAIN_LABEL,
+            detached_sessions,
+            "hibernated",
+        );
+    }
+
+    // Mark deferred before reconciling: if no popout is visible,
+    // `reconcile_workspace_windows` consumes the flag immediately and starts
+    // `idle_trim`; if a popout is visible, it stays pending until the last
+    // popout closes.
+    desktop.hibernation.mark_deferred_idle_trim();
+    let _ = super::reconcile_workspace_windows(app);
 }
 
 /// Synchronous helper used by tests to run prepare + destroy in one step.
@@ -1026,13 +1078,15 @@ pub fn main_ready<R: Runtime>(app: &AppHandle<R>) -> WakePayload {
     // `Hidden`; minimized windows stay `Visible` so hibernation never drops
     // their Dock thumbnail.
     let tray_hidden = !visible && !minimized;
-    let on_screen = visible && !minimized;
     let (payload, drained) = app
         .try_state::<super::DesktopState>()
-        .map(|desktop| desktop.hibernation.finish_wake(!tray_hidden))
+        .map(|desktop| {
+            desktop.windows.register_main(visible, minimized);
+            desktop.hibernation.clear_deferred_idle_trim();
+            desktop.hibernation.finish_wake(!tray_hidden)
+        })
         .unwrap_or_default();
-    crate::sysload::sampler::set_app_hibernated(false);
-    crate::workbench::external_changes::note_main_window_on_screen(on_screen);
+    let _ = super::reconcile_workspace_windows(app);
 
     if !drained.is_empty() {
         let replay_app = app.clone();
