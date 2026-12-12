@@ -29,7 +29,7 @@ describe("every modal with an in-flight operation uses this owner", () => {
     const read = (name: string) =>
       readFileSync(new URL(`./${name}.svelte`, import.meta.url), "utf8");
     for (const [name, busy] of [
-      ["CloneModal", "isCloning"],
+      ["WorkspaceSetupModal", "isBusy"],
       ["RebaseModal", "isExecuting"],
     ] as const) {
       const source = read(name);

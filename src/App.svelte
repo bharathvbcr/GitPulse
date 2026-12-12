@@ -164,7 +164,7 @@
   // second open costs nothing. Module scope for the same reason as above:
   // LazyMount keys its cache on the loader's identity.
   const loadRebaseModal = () => import("./lib/components/RebaseModal.svelte");
-  const loadCloneModal = () => import("./lib/components/CloneModal.svelte");
+  const loadWorkspaceSetupModal = () => import("./lib/components/WorkspaceSetupModal.svelte");
   const loadSettingsModal = () => import("./lib/components/SettingsModal.svelte");
   const loadShortcutsModal = () => import("./lib/components/ShortcutsModal.svelte");
   const loadCommandPalette = () => import("./lib/components/CommandPalette.svelte");
@@ -178,10 +178,12 @@
   import PromptModal from "./lib/components/PromptModal.svelte";
   import {
     FolderOpen,
+    FolderPlus,
     Download,
     Clock,
     Bug,
   } from "@lucide/svelte";
+  import type { WorkspaceSetupMode } from "./lib/repos/workspaceSetup";
   import {
     GRAPH_FETCH_DEBOUNCE_MS,
     createGraphFetchScheduler,
@@ -246,7 +248,8 @@
     typeof window !== "undefined" && /[?&]popout=(diff|terminal)\b/.test(window.location.search);
 
   let isRebaseModalOpen = $state(false);
-  let isCloneModalOpen = $state(false);
+  let isWorkspaceSetupOpen = $state(false);
+  let workspaceSetupMode = $state<WorkspaceSetupMode>("open");
   let isSettingsModalOpen = $state(false);
   let requestedSettingsSection = $state<SettingsSectionId | null>(null);
   let isShortcutsOpen = $state(false);
@@ -266,7 +269,7 @@
   // (the chunk is cached) while re-running the component's own setup, so the
   // cheaper and better-behaved rule is mount-once.
   let rebaseMounted = $state(false);
-  let cloneMounted = $state(false);
+  let workspaceSetupMounted = $state(false);
   let settingsMounted = $state(false);
   let shortcutsMounted = $state(false);
   let diagnosticsMounted = $state(false);
@@ -277,7 +280,11 @@
   let paletteMounted = $state(false);
   let paletteOpenSignal = $state(0);
 
-  function openCloneDialog() { isCloneModalOpen = true; }
+  function openWorkspaceSetup(mode: WorkspaceSetupMode = "open") {
+    workspaceSetupMode = mode;
+    isWorkspaceSetupOpen = true;
+  }
+  function openCloneDialog() { openWorkspaceSetup("clone"); }
   function openRebaseDialog() { isRebaseModalOpen = true; }
   function openBranchCleanupDialog() { isBranchCleanupOpen = true; }
 
@@ -297,7 +304,7 @@
   }
   $effect(() => {
     if (isRebaseModalOpen) rebaseMounted = true;
-    if (isCloneModalOpen) cloneMounted = true;
+    if (isWorkspaceSetupOpen) workspaceSetupMounted = true;
     if (isSettingsModalOpen) settingsMounted = true;
     if (isShortcutsOpen) shortcutsMounted = true;
     if (isDiagnosticsOpen) diagnosticsMounted = true;
@@ -729,7 +736,7 @@
     startIdleShedder({
       hasOpenModal: () =>
         isRebaseModalOpen ||
-        isCloneModalOpen ||
+        isWorkspaceSetupOpen ||
         isSettingsModalOpen ||
         isShortcutsOpen ||
         isDiagnosticsOpen ||
@@ -1892,17 +1899,30 @@
           <p class="text-xs text-textMuted mt-1">High-performance, native Git client built with Rust & Svelte</p>
         </div>
 
-        <div class="w-full flex gap-3">
+        <div class="w-full grid grid-cols-3 gap-2.5">
           <button
-            onclick={() => repoStore.pickAndOpenRepo()}
-            class="gp-btn-primary flex-1 py-2.5! px-4! text-xs!"
+            type="button"
+            onclick={() => openWorkspaceSetup("open")}
+            class="gp-btn-primary py-2.5! px-3! text-xs! justify-center"
           >
             <FolderOpen size={15} />
-            <span>Open repository</span>
+            <span>Open local</span>
           </button>
-          <button onclick={openCloneDialog} class="gp-btn flex-1 py-2.5! px-4!">
+          <button
+            type="button"
+            onclick={() => openWorkspaceSetup("init")}
+            class="gp-btn py-2.5! px-3! justify-center"
+          >
+            <FolderPlus size={15} />
+            <span>Initialize new</span>
+          </button>
+          <button
+            type="button"
+            onclick={openCloneDialog}
+            class="gp-btn py-2.5! px-3! justify-center"
+          >
             <Download size={15} />
-            <span>Clone repository</span>
+            <span>Clone remote</span>
           </button>
         </div>
 
@@ -2131,8 +2151,16 @@
     {#if rebaseMounted}
       <LazyMount load={loadRebaseModal} name="The rebase planner" props={{ isOpen: isRebaseModalOpen, onClose: () => (isRebaseModalOpen = false) }} />
     {/if}
-    {#if cloneMounted}
-      <LazyMount load={loadCloneModal} name="The clone dialog" props={{ isOpen: isCloneModalOpen, onClose: () => (isCloneModalOpen = false) }} />
+    {#if workspaceSetupMounted}
+      <LazyMount
+        load={loadWorkspaceSetupModal}
+        name="Workspace setup"
+        props={{
+          isOpen: isWorkspaceSetupOpen,
+          initialMode: workspaceSetupMode,
+          onClose: () => (isWorkspaceSetupOpen = false),
+        }}
+      />
     {/if}
     {#if settingsMounted}
       <LazyMount load={loadSettingsModal} name="Settings" props={{ isOpen: isSettingsModalOpen, requestedSection: requestedSettingsSection, onClose: () => { isSettingsModalOpen = false; requestedSettingsSection = null; } }} />

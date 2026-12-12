@@ -10,6 +10,30 @@ pub async fn cmd_resolve_repo(repo_path: String) -> Result<ResolvedRepo, IpcErro
 }
 
 #[tauri::command(async)]
+pub async fn cmd_inspect_workspace_target(
+    mode: crate::engine::workspace_setup::WorkspaceSetupMode,
+    path: Option<String>,
+    url: Option<String>,
+) -> Result<crate::engine::workspace_setup::WorkspaceTargetInspection, IpcError> {
+    off_thread(move || {
+        crate::engine::workspace_setup::inspect_workspace_target(
+            mode,
+            path.as_deref(),
+            url.as_deref(),
+        )
+    })
+    .await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_init_repo(
+    path: String,
+    initial_branch: Option<String>,
+) -> Result<String, IpcError> {
+    off_thread(move || GitWriter::init_repo(&path, initial_branch.as_deref())).await
+}
+
+#[tauri::command(async)]
 pub async fn cmd_repository_trust(
     repo_path: String,
 ) -> Result<crate::repository_trust::TrustPreview, IpcError> {

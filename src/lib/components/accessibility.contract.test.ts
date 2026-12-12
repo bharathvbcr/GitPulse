@@ -8,7 +8,7 @@ const source = (path: string) => readFileSync(join(here, path), "utf8");
 
 describe("modal accessible-name contract", () => {
   it.each([
-    ["CloneModal.svelte", "clone-modal-title"],
+    ["WorkspaceSetupModal.svelte", "workspace-setup-title"],
     ["RebaseModal.svelte", "rebase-modal-title"],
     ["CommandPalette.svelte", "command-palette-title"],
     ["SettingsModal.svelte", "settings-modal-title"],

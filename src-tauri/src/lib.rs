@@ -845,6 +845,8 @@ pub fn run() {
             cmd_watch_repo,
             cmd_unwatch_repo,
             cmd_resolve_repo,
+            cmd_inspect_workspace_target,
+            cmd_init_repo,
             cmd_repository_trust,
             cmd_grant_repository_trust,
             cmd_revoke_repository_trust,

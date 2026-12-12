@@ -4312,6 +4312,43 @@ Unset the local override with `git config --local --unset-all user.name` and \
         }
         Ok(clone_str)
     }
+
+    /// Initializes a new Git repository at `path` (which must be an absolute
+    /// non-Git directory, or a not-yet-created child of an existing directory),
+    /// optionally specifying an initial branch name (`git init -b <branch>`).
+    pub fn init_repo(path: &str, initial_branch: Option<&str>) -> Result<String, CommandError> {
+        let trimmed_path = path.trim();
+        if trimmed_path.is_empty() || trimmed_path.contains('\0') {
+            return Err("Target directory path is required".into());
+        }
+        let requested = Path::new(trimmed_path);
+        let dest = resolve_clone_destination(requested)?;
+        if dest.join(".git").exists() {
+            return Err("Directory is already a Git repository".into());
+        }
+        if dest.exists() && !dest.is_dir() {
+            return Err("Target path exists and is not a directory".into());
+        }
+        let branch = initial_branch
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        if let Some(name) = branch {
+            if name.starts_with('-') {
+                return Err("Initial branch name must not start with '-'".into());
+            }
+            validate_ref_name(name)?;
+        }
+        let dest_str = dest.to_string_lossy().into_owned();
+        let mut args: Vec<&str> = vec!["init"];
+        if let Some(name) = branch {
+            args.push("-b");
+            args.push(name);
+        }
+        args.push(&dest_str);
+        crate::engine::git_cli::git_global(&args)?;
+        let canonical = crate::engine::process::canonicalize_plain(&dest).unwrap_or(dest);
+        Ok(canonical.to_string_lossy().into_owned())
+    }
 }
 
 fn allocate_clone_staging(parent: &Path) -> Result<PathBuf, CommandError> {
@@ -4532,7 +4569,7 @@ fn combine_step_failure_with_recovery(
 /// must stay under the canonical parent. The returned path is what git is told
 /// to create, so a symlinked destination can no longer redirect a clone past
 /// the directory the caller picked.
-fn resolve_clone_destination(dest: &Path) -> Result<PathBuf, CommandError> {
+pub(crate) fn resolve_clone_destination(dest: &Path) -> Result<PathBuf, CommandError> {
     if !dest.is_absolute() {
         return Err("Clone destination must be an absolute path".into());
     }

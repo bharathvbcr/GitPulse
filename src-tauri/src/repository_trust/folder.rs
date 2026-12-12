@@ -593,6 +593,48 @@ pub(super) fn covering(
     Ok(Cover::Uncovered)
 }
 
+/// Returns the canonical trusted folder that covers `path` (or its nearest
+/// existing ancestor directory, for a clone/init destination that does not
+/// exist yet), if any live, private trusted-folder record matches.
+///
+/// Read-only preflight helper: does not grant trust or run Git.
+pub fn covering_path(path: &Path) -> Result<Option<PathBuf>, CommandError> {
+    covering_path_in(&super::persistent_root()?, path)
+}
+
+pub(crate) fn covering_path_in(root: &Path, path: &Path) -> Result<Option<PathBuf>, CommandError> {
+    let mut existing = path;
+    while !existing.exists() {
+        let Some(parent) = existing.parent() else {
+            return Ok(None);
+        };
+        existing = parent;
+    }
+    let Ok(canonical) = crate::engine::process::canonicalize_plain(existing) else {
+        return Ok(None);
+    };
+    for ancestor in canonical.ancestors() {
+        if ancestor.parent().is_none() {
+            break;
+        }
+        let record = match stored::<Record>(&record_path(root, ancestor)) {
+            Ok(Some(record)) => record,
+            Ok(None) | Err(_) => continue,
+        };
+        if record.kind != KIND || record.schema != SCHEMA {
+            continue;
+        }
+        let Ok(now) = directory(ancestor) else {
+            continue;
+        };
+        if record.folder.same_persisted_object(&now) && ownership_refusal_here(&now.path).is_none()
+        {
+            return Ok(Some(now.path));
+        }
+    }
+    Ok(None)
+}
+
 /// Whether a folder trusted at some point still admits this repository now: the
 /// folder, and the repository's own directories, belong to this user and no one
 /// else can write them. A folder approved when it was private that has since

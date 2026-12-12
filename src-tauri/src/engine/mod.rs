@@ -34,6 +34,7 @@ pub mod submodules;
 pub mod text_shape;
 pub mod tuning_apply;
 pub mod turn_checkpoint;
+pub mod workspace_setup;
 pub mod worktree;
 #[cfg(all(test, unix))]
 mod worktree_family_adversarial_tests;

@@ -74,10 +74,11 @@ describe("one mapping for terminals, one sweep", () => {
   });
 });
 
-describe("CloneModal copy", () => {
-  it("says Clone repository in sentence case", () => {
-    const modal = source("../components/CloneModal.svelte");
-    expect(modal).toContain('"Clone repository"');
+describe("WorkspaceSetupModal copy", () => {
+  it("uses sentence case for workspace setup actions", () => {
+    const modal = source("../components/WorkspaceSetupModal.svelte");
+    expect(modal).toContain('"Clone and open"');
+    expect(modal).toContain('"Open repository"');
     expect(modal).not.toContain("Clone Repository");
   });
 });

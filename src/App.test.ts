@@ -130,7 +130,7 @@ describe("App view code splitting", () => {
  */
 const DEFERRED_OVERLAYS = [
   "RebaseModal",
-  "CloneModal",
+  "WorkspaceSetupModal",
   "SettingsModal",
   "ShortcutsModal",
   "CommandPalette",
@@ -161,7 +161,7 @@ describe("App overlay code splitting", () => {
     // invisible rather than a new flicker.
     for (const latch of [
       "rebaseMounted",
-      "cloneMounted",
+      "workspaceSetupMounted",
       "settingsMounted",
       "shortcutsMounted",
       "diagnosticsMounted",
