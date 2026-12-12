@@ -1887,20 +1887,33 @@ Unset the local override with `git config --local --unset-all user.name` and \
         message: &str,
         secrets: SecretPolicy,
     ) -> Result<String, CommandError> {
+        Self::quick_commit_with_policy_and_amend(repo_path, message, false, secrets)
+    }
+
+    /// [`Self::quick_commit_with_policy`] with optional `--amend` support under
+    /// one mutation-lock acquisition. Refuses unmerged paths and parked
+    /// repository operations before running `git add --all`.
+    pub fn quick_commit_with_policy_and_amend(
+        repo_path: &str,
+        message: &str,
+        amend: bool,
+        secrets: SecretPolicy,
+    ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
-        if message.trim().is_empty() {
+        if message.trim().is_empty() && !(amend && message.is_empty()) {
             return Err("Commit message must not be empty".into());
         }
         let _repo_lock = repo_mutation_lock(&repo);
         let _guard = _repo_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Self::quick_commit_inner(&repo, message, secrets)
+        Self::quick_commit_inner(&repo, message, amend, secrets)
     }
 
     fn quick_commit_inner(
         repo: &Path,
         message: &str,
+        amend: bool,
         secrets: SecretPolicy,
     ) -> Result<String, CommandError> {
         Self::require_commit_identity(repo)?;
@@ -1908,9 +1921,17 @@ Unset the local override with `git config --local --unset-all user.name` and \
         if !unmerged.trim().is_empty() {
             return Err("Resolve merge conflicts before committing.".into());
         }
+        Self::refuse_if_parked(
+            repo,
+            if amend {
+                "amend commit"
+            } else {
+                "quick commit"
+            },
+        )?;
         git_text(repo, Self::QUICK_COMMIT_ADD_ARGV)?;
         guard_staged_secrets(repo, &[], secrets)?;
-        Self::commit_inner(repo, message, false)
+        Self::commit_inner(repo, message, amend)
     }
 
     /// Commit exactly `files`, preserving unrelated staged and unstaged work,
@@ -1927,8 +1948,20 @@ Unset the local override with `git config --local --unset-all user.name` and \
         message: &str,
         files: &[String],
     ) -> Result<String, CommandError> {
+        Self::commit_files_with_amend(repo_path, message, files, false)
+    }
+
+    /// [`Self::commit_files`] with optional `--amend` support under a single
+    /// mutation-lock acquisition. Refuses unmerged paths and parked repository
+    /// operations before staging or committing.
+    pub fn commit_files_with_amend(
+        repo_path: &str,
+        message: &str,
+        files: &[String],
+        amend: bool,
+    ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
-        if message.trim().is_empty() {
+        if message.trim().is_empty() && !(amend && message.is_empty()) {
             return Err("Commit message must not be empty".into());
         }
         let paths = literal_paths(&repo, files)?;
@@ -1937,7 +1970,19 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let _guard = _repo_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Self::refuse_if_parked(&repo, "commit selected files")?;
+        let unmerged = git_text(&repo, &["ls-files", "--unmerged"])?;
+        if !unmerged.trim().is_empty() {
+            return Err("Resolve merge conflicts before committing.".into());
+        }
+        Self::refuse_if_parked(
+            &repo,
+            if amend {
+                "amend selected files"
+            } else {
+                "commit selected files"
+            },
+        )?;
+        Self::refuse_fixture_identity(&repo, amend)?;
         let mut input = Vec::new();
         for path in &paths {
             input.extend_from_slice(path.as_bytes());
@@ -1953,19 +1998,20 @@ Unset the local override with `git config --local --unset-all user.name` and \
         // is handed, so the two cannot match different files. Programmatic
         // callers have no person to override a refusal.
         guard_staged_secrets(&repo, &paths, SecretPolicy::Enforce)?;
-        git_with_stdin(
-            &repo,
-            &[
-                "commit",
-                "--only",
-                "-m",
-                message,
-                "--pathspec-from-file=-",
-                "--pathspec-file-nul",
-            ],
-            &input,
-        )
-        .map(crate::engine::process::text_from_bytes)
+        let mut args = vec!["commit", "--only"];
+        if amend && message.is_empty() {
+            args.push("--amend");
+            args.push("--no-edit");
+        } else {
+            args.push("-m");
+            args.push(message);
+            if amend {
+                args.push("--amend");
+            }
+        }
+        args.push("--pathspec-from-file=-");
+        args.push("--pathspec-file-nul");
+        git_with_stdin(&repo, &args, &input).map(crate::engine::process::text_from_bytes)
     }
 
     /// The one argv [`Self::checkout_branch`] runs for `branch_name`, with the

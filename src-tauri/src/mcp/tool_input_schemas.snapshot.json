@@ -3646,6 +3646,12 @@
   "waylode_worktree_commit": {
     "additionalProperties": false,
     "properties": {
+      "agent_id": {
+        "description": "Optional agent lane identifier used to distinguish self vs foreign declared lane claims (at most 128 bytes, UTF-8)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
       "allow_secrets": {
         "description": "Reserved flag; secret-scan overrides require explicit human confirmation in the Waylode desktop UI and are refused over MCP (default false)",
         "type": "boolean"
@@ -3672,6 +3678,12 @@
       "repo_path": {
         "description": "Absolute path to a git repository (at most 4096 characters)",
         "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "session_id": {
+        "description": "Optional agent session identifier recorded in a Git session note and used to distinguish self vs foreign file claims (at most 128 bytes, UTF-8)",
+        "maxLength": 128,
         "minLength": 1,
         "type": "string"
       },

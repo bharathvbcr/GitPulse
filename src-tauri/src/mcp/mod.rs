@@ -2402,6 +2402,16 @@ tool_args! {
         allow_secrets: Option<bool> = Spec::flag(
             "Reserved flag; secret-scan overrides require explicit human confirmation in the Waylode desktop UI and are refused over MCP (default false)",
         ),
+        session_id: Option<String> = Spec::bytes(
+            "Optional agent session identifier recorded in a Git session note and used to distinguish self vs foreign file claims",
+            1,
+            128,
+        ),
+        agent_id: Option<String> = Spec::bytes(
+            "Optional agent lane identifier used to distinguish self vs foreign declared lane claims",
+            1,
+            128,
+        ),
     }
 }
 
@@ -4967,7 +4977,7 @@ fn build_tools() -> Vec<Value> {
         mutating_tool(
             "waylode_worktree_commit",
             "Create a scoped, secret-scanned commit inside a worktree",
-            "Policy-gated, secret-scanned git commit inside repo_path or a registered worktree in the same repository family: stages explicit repo-relative `paths` or all non-ignored changes (`stage_all: true`), checks harness::guard_command, scans staged diffs for secrets (unless allow_secrets: true), and commits via GitWriter",
+            "Policy-gated, secret-scanned git commit inside repo_path or a registered worktree in the same repository family: enforces unified lane/file claims, records a pre-op snapshot under refs/gitpulse/ops/*, commits explicit repo-relative `paths` (--only) or all non-ignored changes (`stage_all: true`) atomically via GitWriter, and attaches a Git session note under refs/notes/gitpulse/sessions when `session_id` is provided",
             WorktreeCommitArgs::properties(),
             &WorktreeCommitArgs::required(),
             json!({
@@ -4978,7 +4988,25 @@ fn build_tools() -> Vec<Value> {
                     "worktree_path": { "type": "string" },
                     "commit_sha": { "type": "string" },
                     "staged_paths": { "type": "array", "items": { "type": "string" } },
-                    "output": { "type": "string" }
+                    "output": { "type": "string" },
+                    "claim_warnings": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string" },
+                                "claimed_path": { "type": "string" },
+                                "source": { "type": "string" },
+                                "session_id": { "type": ["string", "null"] },
+                                "worktree": { "type": "string" },
+                                "ts_ms": { "type": "integer" }
+                            },
+                            "required": ["path", "claimed_path", "source", "worktree", "ts_ms"]
+                        }
+                    },
+                    "op_snapshot_ref": { "type": "string" },
+                    "op_snapshot_warning": { "type": "string" },
+                    "note_warning": { "type": "string" }
                 },
                 "required": ["ok", "repo_path", "worktree_path", "commit_sha", "staged_paths", "output"]
             }),
@@ -8584,6 +8612,45 @@ fn handle_checkpoint_restore(a: CheckpointRestoreArgs) -> Result<Value, String> 
     }))
 }
 
+fn parse_porcelain_z_paths(raw: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut iter = raw.split(|&b| b == 0);
+    while let Some(entry) = iter.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let x = entry[0];
+        let y = entry[1];
+        if let Ok(path) = std::str::from_utf8(&entry[3..]) {
+            if !path.is_empty() {
+                out.push(path.to_string());
+            }
+        }
+        if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+            if let Some(orig) = iter.next() {
+                if let Ok(orig_path) = std::str::from_utf8(orig) {
+                    if !orig_path.is_empty() {
+                        out.push(orig_path.to_string());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_nul_paths(raw: &[u8]) -> Vec<String> {
+    raw.split(|&b| b == 0)
+        .filter(|entry| !entry.is_empty())
+        .filter_map(|entry| std::str::from_utf8(entry).ok())
+        .map(str::to_string)
+        .collect()
+}
+
+fn commit_paths_overlap(a: &str, b: &str) -> bool {
+    a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"))
+}
+
 fn handle_worktree_commit(a: WorktreeCommitArgs) -> Result<Value, String> {
     crate::repository_trust::require(std::path::Path::new(&a.repo_path))
         .map_err(CommandError::into_message)?;
@@ -8607,33 +8674,194 @@ fn handle_worktree_commit(a: WorktreeCommitArgs) -> Result<Value, String> {
         );
     }
     let secret_policy = crate::engine::git_writer::SecretPolicy::Enforce;
+    let caller_session = a
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let caller_agent = a
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
-    let output = if stage_all && !amend {
-        crate::harness::guard_command(wt_str, &["git", "add", "--all"])?;
-        crate::harness::guard_command(wt_str, &["git", "commit", "-m", &a.message])?;
-        crate::engine::GitWriter::quick_commit_with_policy(wt_str, &a.message, secret_policy)
-            .map_err(CommandError::into_message)?
+    // Resolve target paths before staging so unified claim guards run prior to
+    // any index mutation.
+    let raw_target_paths: Vec<String> = if let Some(ref paths) = a.paths {
+        if !paths.is_empty() {
+            paths.clone()
+        } else {
+            let raw = crate::engine::git_cli::git(
+                &family.worktree,
+                &["diff", "--cached", "--name-only", "-z"],
+            )
+            .map_err(CommandError::into_message)?;
+            parse_nul_paths(&raw)
+        }
+    } else if stage_all {
+        let raw = crate::engine::git_cli::git(
+            &family.worktree,
+            &["status", "--porcelain=v1", "-z", "-uall"],
+        )
+        .map_err(CommandError::into_message)?;
+        parse_porcelain_z_paths(&raw)
     } else {
-        if stage_all {
-            crate::harness::guard_command(wt_str, &["git", "add", "--all"])?;
-            crate::engine::git_cli::git_text(&family.worktree, &["add", "--all"])
-                .map_err(CommandError::into_message)?;
-        } else if let Some(ref paths) = a.paths {
-            if !paths.is_empty() {
-                crate::harness::guard_command(wt_str, &["git", "add", "--"])?;
-                let outcomes = crate::engine::GitWriter::stage_files_attributed(wt_str, paths);
-                for (path, outcome) in paths.iter().zip(outcomes) {
-                    if let Err(err) = outcome {
-                        return Err(format!("failed to stage {path:?}: {}", err.into_message()));
+        let raw = crate::engine::git_cli::git(
+            &family.worktree,
+            &["diff", "--cached", "--name-only", "-z"],
+        )
+        .map_err(CommandError::into_message)?;
+        parse_nul_paths(&raw)
+    };
+    let normalized_targets: Vec<String> = raw_target_paths
+        .iter()
+        .map(|p| crate::insights::claims::normalize_rel(p).unwrap_or_else(|_| p.clone()))
+        .collect();
+
+    let mut claim_warnings: Vec<Value> = Vec::new();
+    if !normalized_targets.is_empty() {
+        let unified = crate::insights::claims::read_unified(
+            &family.worktree,
+            crate::insights::claims::now_ms(),
+        )
+        .map_err(|err| format!("failed to read unified claims: {err}"))?;
+        if !unified.untrusted {
+            let mut declared_conflicts: Vec<String> = Vec::new();
+            let mut seen_declared: std::collections::HashSet<(String, String)> =
+                std::collections::HashSet::new();
+            let mut seen_observed: std::collections::HashSet<(String, String, Option<String>)> =
+                std::collections::HashSet::new();
+
+            for claim in unified.rows.iter().rev() {
+                for target in &normalized_targets {
+                    if !commit_paths_overlap(target, &claim.path) {
+                        continue;
+                    }
+                    match claim.source {
+                        crate::insights::claims::ClaimSource::Declared => {
+                            let Some(owner_agent) = claim
+                                .run_id
+                                .as_deref()
+                                .and_then(|r| r.strip_prefix("lane:"))
+                            else {
+                                continue;
+                            };
+                            let owned_by_agent = caller_agent == Some(owner_agent);
+                            let owned_by_session = caller_session.is_some()
+                                && claim.session_id.as_deref() == caller_session;
+                            if owned_by_agent || owned_by_session {
+                                continue;
+                            }
+                            if seen_declared.insert((target.clone(), owner_agent.to_string())) {
+                                declared_conflicts.push(format!(
+                                    "{target} (claimed by lane:{owner_agent} via {})",
+                                    claim.path
+                                ));
+                            }
+                        }
+                        crate::insights::claims::ClaimSource::Observed => {
+                            let holder_sid = claim
+                                .session_id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
+                            if holder_sid.is_none() || holder_sid == caller_session {
+                                continue;
+                            }
+                            let key = (
+                                target.clone(),
+                                claim.path.clone(),
+                                holder_sid.map(str::to_string),
+                            );
+                            if seen_observed.insert(key) {
+                                claim_warnings.push(json!({
+                                    "path": target,
+                                    "claimed_path": claim.path,
+                                    "source": "observed",
+                                    "session_id": holder_sid,
+                                    "worktree": claim.worktree,
+                                    "ts_ms": claim.ts_ms,
+                                }));
+                            }
+                        }
                     }
                 }
             }
+            if !declared_conflicts.is_empty() {
+                return Err(format!(
+                    "claim_conflict: target path(s) overlap foreign declared lane claim(s): {}",
+                    declared_conflicts.join(", ")
+                ));
+            }
         }
-        let mut commit_argv = vec!["git", "commit", "-m", &a.message];
-        if amend {
-            commit_argv.push("--amend");
-        }
+    }
+
+    let mut commit_argv = vec!["git", "commit", "-m", &a.message];
+    if amend {
+        commit_argv.push("--amend");
+    }
+    if stage_all {
+        crate::harness::guard_command(wt_str, &["git", "add", "--all"])?;
         crate::harness::guard_command(wt_str, &commit_argv)?;
+    } else if a.paths.as_ref().is_some_and(|paths| !paths.is_empty()) {
+        crate::harness::guard_command(wt_str, &["git", "add", "--"])?;
+        crate::harness::guard_command(wt_str, &commit_argv)?;
+    } else {
+        crate::harness::guard_command(wt_str, &commit_argv)?;
+    }
+
+    let op_command = if amend {
+        "waylode_worktree_commit --amend"
+    } else {
+        "waylode_worktree_commit"
+    };
+    let mut op_snapshot_ref: Option<String> = None;
+    let mut op_snapshot_warning: Option<String> = None;
+    match crate::engine::GitWriter::record_op_snapshot(
+        wt_str,
+        op_command,
+        caller_session,
+        None,
+        &crate::engine::git_writer::OpAsk::default(),
+    ) {
+        Ok(summary) => {
+            op_snapshot_ref = Some(summary.op_ref);
+        }
+        Err(err) => {
+            let err_msg = err.into_message();
+            crate::ledger::record_unsnapshotted_git_op(
+                wt_str,
+                op_command,
+                caller_session,
+                None,
+                None,
+                &err_msg,
+                None,
+                crate::ledger::ids::now_millis(),
+            );
+            op_snapshot_warning = Some(format!(
+                "pre-op snapshot failed (recorded as unsnapshotted): {err_msg}"
+            ));
+        }
+    }
+
+    let output = if stage_all {
+        crate::engine::GitWriter::quick_commit_with_policy_and_amend(
+            wt_str,
+            &a.message,
+            amend,
+            secret_policy,
+        )
+        .map_err(CommandError::into_message)?
+    } else if let Some(ref paths) = a.paths {
+        if !paths.is_empty() {
+            crate::engine::GitWriter::commit_files_with_amend(wt_str, &a.message, paths, amend)
+                .map_err(CommandError::into_message)?
+        } else {
+            crate::engine::GitWriter::commit_with_policy(wt_str, &a.message, amend, secret_policy)
+                .map_err(CommandError::into_message)?
+        }
+    } else {
         crate::engine::GitWriter::commit_with_policy(wt_str, &a.message, amend, secret_policy)
             .map_err(CommandError::into_message)?
     };
@@ -8646,6 +8874,7 @@ fn handle_worktree_commit(a: WorktreeCommitArgs) -> Result<Value, String> {
         &family.worktree,
         &[
             "diff-tree",
+            "--root",
             "--no-commit-id",
             "--name-only",
             "-r",
@@ -8662,14 +8891,56 @@ fn handle_worktree_commit(a: WorktreeCommitArgs) -> Result<Value, String> {
     })
     .unwrap_or_default();
 
-    Ok(json!({
+    let mut note_warning: Option<String> = None;
+    if let Some(sid) = caller_session {
+        let summary = a
+            .message
+            .lines()
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(120).collect());
+        let created_at = i64::try_from(crate::ledger::ids::now_millis() / 1000).unwrap_or(0);
+        let note = crate::engine::provenance::SessionEpisodeNote {
+            session_id: sid.to_string(),
+            actor_kind: "agent".to_string(),
+            transcript_path: None,
+            created_at,
+            summary,
+            attribution: Some("recorded".to_string()),
+            window_ms: None,
+        };
+        if let Err(err) = crate::engine::provenance::write_session_note(wt_str, &commit_sha, &note)
+        {
+            note_warning = Some(format!(
+                "commit created, but failed to write session note: {}",
+                err.into_message()
+            ));
+        }
+    }
+
+    let mut payload = json!({
         "ok": true,
         "repo_path": a.repo_path,
         "worktree_path": wt_str,
         "commit_sha": commit_sha,
         "staged_paths": staged_paths,
         "output": output,
-    }))
+        "claim_warnings": claim_warnings,
+    });
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(ref_name) = op_snapshot_ref {
+            obj.insert("op_snapshot_ref".to_string(), Value::String(ref_name));
+        }
+        if let Some(warn) = op_snapshot_warning {
+            obj.insert("op_snapshot_warning".to_string(), Value::String(warn));
+        }
+        if let Some(warn) = note_warning {
+            obj.insert("note_warning".to_string(), Value::String(warn));
+        }
+    }
+
+    Ok(payload)
 }
 
 fn meta_object(params: &Value) -> Option<&Value> {
@@ -10640,10 +10911,6 @@ mod tests {
         (
             "waylode_land_proposals",
             "no fixture repository holds a conflict resolution proposal; bounds are held by land_proposals engine tests",
-        ),
-        (
-            "waylode_checkpoint_restore",
-            "no fixture repository holds an op snapshot unless recorded; op snapshot bounds are held by git_writer tests",
         ),
         (
             "waylode_import_tasks",
@@ -18403,6 +18670,328 @@ mod deferral_retry_tests {
         )
         .expect("decide held");
         assert_eq!(held["decision"]["allowed"], false, "{held}");
+    }
+
+    #[test]
+    fn worktree_commit_paths_commits_only_requested_files_and_preserves_unrelated_staged() {
+        let repo = crate::test_support::git_repo();
+        let repo_p = repo.path();
+        let repo_path = repo_p.to_str().unwrap();
+
+        // Stage an unrelated file in the index before calling waylode_worktree_commit.
+        std::fs::write(repo_p.join("unrelated.txt"), "staged by human\n").unwrap();
+        crate::engine::git_cli::git_text(repo_p, &["add", "unrelated.txt"]).unwrap();
+
+        // Create a target file for the scoped commit.
+        std::fs::write(repo_p.join("scoped.txt"), "agent change\n").unwrap();
+
+        let res = handle_tool_call(
+            "waylode_worktree_commit",
+            &json!({
+                "repo_path": repo_path,
+                "paths": ["scoped.txt"],
+                "message": "feat: scoped commit only",
+            }),
+        )
+        .expect("scoped commit succeeds");
+        assert_eq!(res["ok"], true, "{res}");
+        let committed_files: Vec<String> = res["staged_paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(committed_files, vec!["scoped.txt"]);
+
+        // The unrelated staged file must still be staged in the index, not absorbed.
+        let still_staged =
+            crate::engine::git_cli::git_text(repo_p, &["diff", "--cached", "--name-only"]).unwrap();
+        assert_eq!(
+            still_staged.trim(),
+            "unrelated.txt",
+            "unrelated staged entry must be preserved in the index"
+        );
+
+        // Scoped amend must also preserve unrelated staged index entries.
+        std::fs::write(repo_p.join("scoped.txt"), "agent change v2\n").unwrap();
+        let amend_res = handle_tool_call(
+            "waylode_worktree_commit",
+            &json!({
+                "repo_path": repo_path,
+                "paths": ["scoped.txt"],
+                "amend": true,
+                "message": "feat: scoped commit amended",
+            }),
+        )
+        .expect("scoped amend succeeds");
+        assert_eq!(amend_res["ok"], true, "{amend_res}");
+        let still_staged_after_amend =
+            crate::engine::git_cli::git_text(repo_p, &["diff", "--cached", "--name-only"]).unwrap();
+        assert_eq!(
+            still_staged_after_amend.trim(),
+            "unrelated.txt",
+            "unrelated staged entry must remain in index after scoped amend"
+        );
+    }
+
+    #[test]
+    fn worktree_commit_stage_all_amend_refuses_unmerged_files() {
+        let repo = crate::test_support::git_repo();
+        let repo_p = repo.path();
+        let repo_path = repo_p.to_str().unwrap();
+
+        // Create a conflicting merge so conflict.txt is unmerged in the index.
+        std::fs::write(repo_p.join("conflict.txt"), "base\n").unwrap();
+        crate::engine::git_cli::git_text(repo_p, &["add", "conflict.txt"]).unwrap();
+        crate::engine::git_cli::git_text(repo_p, &["commit", "-m", "base"]).unwrap();
+
+        crate::engine::git_cli::git_text(repo_p, &["checkout", "-b", "branch-a"]).unwrap();
+        std::fs::write(repo_p.join("conflict.txt"), "from branch-a\n").unwrap();
+        crate::engine::git_cli::git_text(repo_p, &["add", "conflict.txt"]).unwrap();
+        crate::engine::git_cli::git_text(repo_p, &["commit", "-m", "branch-a"]).unwrap();
+
+        crate::engine::git_cli::git_text(repo_p, &["checkout", "main"]).unwrap();
+        std::fs::write(repo_p.join("conflict.txt"), "from main\n").unwrap();
+        crate::engine::git_cli::git_text(repo_p, &["add", "conflict.txt"]).unwrap();
+        crate::engine::git_cli::git_text(repo_p, &["commit", "-m", "main"]).unwrap();
+
+        let head_before = crate::engine::git_cli::git_text(repo_p, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Trigger a merge conflict; git merge exits non-zero.
+        let _ = crate::engine::git_cli::git_text(repo_p, &["merge", "branch-a"]);
+        let unmerged_before =
+            crate::engine::git_cli::git_text(repo_p, &["ls-files", "--unmerged"]).unwrap();
+        assert!(
+            !unmerged_before.trim().is_empty(),
+            "test setup must produce an unmerged entry"
+        );
+
+        let err = handle_tool_call(
+            "waylode_worktree_commit",
+            &json!({
+                "repo_path": repo_path,
+                "stage_all": true,
+                "amend": true,
+                "message": "must refuse unmerged amend",
+            }),
+        )
+        .expect_err("stage_all + amend must refuse unmerged files");
+        assert!(
+            err.to_ascii_lowercase().contains("merge conflict"),
+            "expected merge conflict refusal, got: {err}"
+        );
+
+        let head_after = crate::engine::git_cli::git_text(repo_p, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(head_after, head_before, "HEAD must not be rewritten");
+
+        let unmerged_after =
+            crate::engine::git_cli::git_text(repo_p, &["ls-files", "--unmerged"]).unwrap();
+        assert!(
+            !unmerged_after.trim().is_empty(),
+            "unmerged entry must not have been staged over by git add --all"
+        );
+    }
+
+    #[test]
+    fn worktree_commit_refuses_foreign_declared_lane_claims_and_warns_on_observed_claims() {
+        let repo = crate::test_support::git_repo();
+        let repo_p = repo.path();
+        let repo_path = repo_p.to_str().unwrap();
+
+        std::fs::write(repo_p.join("declared.txt"), "owned by other lane\n").unwrap();
+        std::fs::write(repo_p.join("observed.txt"), "edited by other session\n").unwrap();
+
+        // Register a foreign declared lane claim in lanes/claims.json.
+        crate::engine::agent_bus::register_or_update_lane(
+            repo_path,
+            "agent-other",
+            "feat/other",
+            Some(repo_path),
+            &[],
+            &["declared.txt".to_string()],
+            &[],
+        )
+        .expect("register foreign lane claim");
+
+        // Record a foreign observed claim in file-claims.jsonl.
+        crate::insights::claims::record_observed(
+            repo_p,
+            "sess-foreign",
+            "observed.txt",
+            repo_path,
+            crate::insights::claims::now_ms(),
+        )
+        .expect("record observed claim");
+
+        // 1. Foreign declared lane claim must refuse the commit.
+        let err = handle_tool_call(
+            "waylode_worktree_commit",
+            &json!({
+                "repo_path": repo_path,
+                "paths": ["declared.txt"],
+                "message": "should be refused by lane claim",
+                "agent_id": "agent-self",
+                "session_id": "sess-self",
+            }),
+        )
+        .expect_err("foreign declared lane claim must be refused");
+        assert!(err.contains("claim_conflict"), "{err}");
+        assert!(err.contains("agent-other"), "{err}");
+
+        // 2. Self-owned declared lane claim (matching agent_id) must succeed.
+        let self_ok = handle_tool_call(
+            "waylode_worktree_commit",
+            &json!({
+                "repo_path": repo_path,
+                "paths": ["declared.txt"],
+                "message": "self lane commit",
+                "agent_id": "agent-other",
+            }),
+        )
+        .expect("self-owned declared lane claim succeeds");
+        assert_eq!(self_ok["ok"], true, "{self_ok}");
+
+        // 3. Foreign observed claim must succeed with structured claim_warnings.
+        let obs_ok = handle_tool_call(
+            "waylode_worktree_commit",
+            &json!({
+                "repo_path": repo_path,
+                "paths": ["observed.txt"],
+                "message": "commit with observed claim warning",
+                "session_id": "sess-self",
+            }),
+        )
+        .expect("observed claim emits advisory warning instead of refusing");
+        assert_eq!(obs_ok["ok"], true, "{obs_ok}");
+        let warnings = obs_ok["claim_warnings"]
+            .as_array()
+            .expect("claim_warnings array");
+        assert_eq!(warnings.len(), 1, "{obs_ok}");
+        assert_eq!(warnings[0]["path"], "observed.txt");
+        assert_eq!(warnings[0]["source"], "observed");
+        assert_eq!(warnings[0]["session_id"], "sess-foreign");
+    }
+
+    #[test]
+    fn worktree_commit_records_op_snapshots_before_commit_and_amend() {
+        let repo = crate::test_support::git_repo();
+        let repo_p = repo.path();
+        let repo_path = repo_p.to_str().unwrap();
+
+        std::fs::write(repo_p.join("snap.txt"), "v1\n").unwrap();
+        let first = handle_tool_call(
+            "waylode_worktree_commit",
+            &json!({
+                "repo_path": repo_path,
+                "paths": ["snap.txt"],
+                "message": "feat: first snapshotted commit",
+            }),
+        )
+        .expect("first commit succeeds");
+        let first_ref = first["op_snapshot_ref"]
+            .as_str()
+            .expect("op_snapshot_ref recorded for commit");
+        assert!(
+            first_ref.starts_with("refs/gitpulse/ops/"),
+            "unexpected op snapshot ref: {first_ref}"
+        );
+
+        std::fs::write(repo_p.join("snap.txt"), "v2\n").unwrap();
+        let second = handle_tool_call(
+            "waylode_worktree_commit",
+            &json!({
+                "repo_path": repo_path,
+                "paths": ["snap.txt"],
+                "amend": true,
+                "message": "feat: amended snapshotted commit",
+            }),
+        )
+        .expect("amend succeeds");
+        let second_ref = second["op_snapshot_ref"]
+            .as_str()
+            .expect("op_snapshot_ref recorded for amend");
+        assert!(
+            second_ref.starts_with("refs/gitpulse/ops/"),
+            "unexpected amend op snapshot ref: {second_ref}"
+        );
+        assert_ne!(first_ref, second_ref, "amend must record a new op snapshot");
+
+        let refs_out = crate::engine::git_cli::git_text(
+            repo_p,
+            &["for-each-ref", "--format=%(refname)", "refs/gitpulse/ops/"],
+        )
+        .unwrap();
+        let op_refs: Vec<&str> = refs_out.lines().filter(|l| !l.is_empty()).collect();
+        assert!(
+            op_refs.len() >= 2,
+            "expected at least 2 refs/gitpulse/ops/* snapshots, got {op_refs:?}"
+        );
+    }
+
+    #[test]
+    fn worktree_commit_writes_session_git_note_resolved_without_sqlite_ledger() {
+        let repo = crate::test_support::git_repo();
+        let repo_p = repo.path();
+        let repo_path = repo_p.to_str().unwrap();
+
+        std::fs::write(repo_p.join("noted.txt"), "portable provenance\n").unwrap();
+        let res = handle_tool_call(
+            "waylode_worktree_commit",
+            &json!({
+                "repo_path": repo_path,
+                "paths": ["noted.txt"],
+                "message": "feat: attributed via git notes",
+                "session_id": "sess-123",
+            }),
+        )
+        .expect("commit with session_id succeeds");
+        assert_eq!(res["ok"], true, "{res}");
+        assert!(
+            res.get("note_warning").is_none(),
+            "session note should write cleanly: {res}"
+        );
+
+        let commit_sha = res["commit_sha"].as_str().unwrap().to_string();
+
+        // Remove any local SQLite ledger directory to prove attribution is
+        // portable via Git notes alone.
+        let devcouncil_dir = repo_p.join(".devcouncil");
+        if devcouncil_dir.exists() {
+            std::fs::remove_dir_all(&devcouncil_dir).unwrap();
+        }
+        assert!(!devcouncil_dir.exists(), "SQLite ledger must be absent");
+
+        // Verify the raw Git note exists under refs/notes/gitpulse/sessions.
+        let raw_note = crate::engine::git_cli::git_text(
+            repo_p,
+            &[
+                "notes",
+                "--ref=refs/notes/gitpulse/sessions",
+                "show",
+                &commit_sha,
+            ],
+        )
+        .expect("session note must exist under refs/notes/gitpulse/sessions");
+        assert!(raw_note.contains("sess-123"), "{raw_note}");
+
+        // Verify engine::provenance::freshness_batch (which calls attach_sessions)
+        // resolves session_basis == "recorded_note" without a SQLite ledger.
+        let rows = crate::engine::provenance::freshness_batch(
+            repo_path,
+            std::slice::from_ref(&commit_sha),
+            Some("main"),
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].session_basis, "recorded_note");
+        let session = rows[0].session.as_ref().expect("recorded session note");
+        assert_eq!(session.session_id, "sess-123");
+        assert_eq!(session.attribution.as_deref(), Some("recorded"));
     }
 }
 

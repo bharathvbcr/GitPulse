@@ -333,6 +333,23 @@ pub fn write_verification_note(
     write_note(&repo, VERIFICATION_NOTES_REF, commit_sha, &payload)
 }
 
+/// Appends or replaces a session provenance note for a commit under
+/// [`SESSION_NOTES_REF`], serialized under `repo_mutation_lock` so concurrent
+/// commits in the same repository family do not race on the notes ref.
+pub fn write_session_note(
+    repo_path: &str,
+    commit_sha: &str,
+    note: &SessionEpisodeNote,
+) -> Result<(), CommandError> {
+    let repo = validate_repo(repo_path)?;
+    let payload = serde_json::to_string(note).map_err(|e| e.to_string())?;
+    let _repo_lock = crate::engine::git_writer::repo_mutation_lock(&repo);
+    let _guard = _repo_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    write_note(&repo, SESSION_NOTES_REF, commit_sha, &payload)
+}
+
 /// Reads a verification note for a commit. See [`read_note`] for what each
 /// outcome means — in particular, why a failed read is not `Ok(None)`.
 pub fn read_verification_note(
