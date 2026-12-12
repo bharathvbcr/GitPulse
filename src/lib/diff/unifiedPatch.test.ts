@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { splitUnifiedPatch } from "./unifiedPatch";
+import {
+  applyPrFilePatchEntry,
+  normalizeGitHubFileStatus,
+  splitUnifiedPatch,
+  unifiedPatchFileFromSummary,
+} from "./unifiedPatch";
 
 describe("splitUnifiedPatch", () => {
   it("returns empty array for blank patches", () => {
@@ -144,5 +149,106 @@ describe("splitUnifiedPatch", () => {
     ]);
     expect(parsed[1]).toMatchObject({ path: "plain-one.txt", status: "deleted", deletions: 1 });
     expect(parsed[2]).toMatchObject({ path: "plain-two.txt", status: "added", additions: 2 });
+  });
+});
+
+describe("PR file summary and paginated entry helpers", () => {
+  it("normalizes GraphQL and REST GitHub file statuses", () => {
+    expect(normalizeGitHubFileStatus("ADDED")).toBe("added");
+    expect(normalizeGitHubFileStatus("removed")).toBe("deleted");
+    expect(normalizeGitHubFileStatus("DELETED")).toBe("deleted");
+    expect(normalizeGitHubFileStatus("RENAMED")).toBe("renamed");
+    expect(normalizeGitHubFileStatus("MODIFIED")).toBe("modified");
+    expect(normalizeGitHubFileStatus("CHANGED")).toBe("modified");
+  });
+
+  it("builds an unloaded file entry from gh pr view summary", () => {
+    const file = unifiedPatchFileFromSummary(
+      { path: "src/late.ts", additions: 12, deletions: 3, change_type: "ADDED" },
+      "https://github.com/acme/gitpulse/pull/9",
+    );
+    expect(file).toMatchObject({
+      path: "src/late.ts",
+      status: "added",
+      additions: 12,
+      deletions: 3,
+      patchState: "unloaded",
+      hunks: [],
+      externalUrl: "https://github.com/acme/gitpulse/pull/9/files",
+    });
+  });
+
+  it("parses hunk-only REST patches, truncated patches, omitted patches, and binary entries", () => {
+    const loaded = applyPrFilePatchEntry(
+      null,
+      {
+        filename: "src/auth.ts",
+        previous_filename: null,
+        status: "modified",
+        additions: 1,
+        deletions: 0,
+        changes: 1,
+        patch: "@@ -10,2 +10,3 @@\n const a = 1;\n+const b = 2;\n return a;",
+        patch_truncated: false,
+        patch_omitted: false,
+        patch_bytes: 55,
+        blob_url: "https://github.com/acme/gitpulse/blob/sha/src/auth.ts",
+      },
+      "https://github.com/acme/gitpulse/pull/9",
+    );
+    expect(loaded.patchState).toBe("loaded");
+    expect(loaded.hunks).toHaveLength(1);
+    expect(loaded.hunks[0].lines[1]).toMatchObject({ kind: "add", newLine: 11, text: "const b = 2;" });
+
+    const truncated = applyPrFilePatchEntry(null, {
+      filename: "package-lock.json",
+      previous_filename: null,
+      status: "modified",
+      additions: 5000,
+      deletions: 200,
+      changes: 5200,
+      patch: "@@ -1,1 +1,2 @@\n line1\n+line2",
+      patch_truncated: true,
+      patch_omitted: false,
+      patch_bytes: 120000,
+      blob_url: "https://github.com/acme/gitpulse/blob/sha/package-lock.json",
+    });
+    expect(truncated.patchState).toBe("truncated");
+    expect(truncated.patchTruncated).toBe(true);
+    expect(truncated.patchTotalBytes).toBe(120000);
+    expect(truncated.hunks).toHaveLength(1);
+
+    const omittedLarge = applyPrFilePatchEntry(null, {
+      filename: "dist/bundle.js",
+      previous_filename: null,
+      status: "modified",
+      additions: 9000,
+      deletions: 0,
+      changes: 9000,
+      patch: null,
+      patch_truncated: false,
+      patch_omitted: true,
+      patch_bytes: 0,
+      blob_url: "https://github.com/acme/gitpulse/blob/sha/dist/bundle.js",
+    });
+    expect(omittedLarge.patchState).toBe("truncated");
+    expect(omittedLarge.patchOmitted).toBe(true);
+    expect(omittedLarge.binary).toBe(false);
+
+    const binary = applyPrFilePatchEntry(null, {
+      filename: "assets/icon.png",
+      previous_filename: null,
+      status: "added",
+      additions: 0,
+      deletions: 0,
+      changes: 0,
+      patch: null,
+      patch_truncated: false,
+      patch_omitted: true,
+      patch_bytes: 0,
+      blob_url: "https://github.com/acme/gitpulse/blob/sha/assets/icon.png",
+    });
+    expect(binary.patchState).toBe("binary");
+    expect(binary.binary).toBe(true);
   });
 });

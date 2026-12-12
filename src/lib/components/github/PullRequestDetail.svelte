@@ -22,9 +22,19 @@
     openPullRequestWorktree,
     withVerdict,
   } from "../../github/prActions";
-  import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
+  import type {
+    PrMergeMethod,
+    PrReviewVerdict,
+    PullRequestDetail,
+    PullRequestFilesPage,
+  } from "../../github/types";
   import { shortHash } from "../../format";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
+  import {
+    applyPrFilePatchEntry,
+    unifiedPatchFileFromSummary,
+    type UnifiedPatchFile,
+  } from "../../diff/unifiedPatch";
   import {
     dispatchReviewCommentsToAgent,
     reviewCommentsStore,
@@ -171,16 +181,61 @@
       `Merged #${number}.`,
     );
   }
+  const GITHUB_PR_FILES_REST_CEILING = 3000;
+  const PR_FILES_PER_PAGE = 30;
+
   let activeTab = $state<"overview" | "files">("overview");
-  let diff = $state<PullRequestDiff | null>(null);
-  let diffLoading = $state(false);
-  let diffError = $state<string | null>(null);
-  let diffGuard: AsyncGuard | null = null;
-  let loadedDiffKey = "";
+  let loadedFilePatches = $state<Record<string, UnifiedPatchFile>>({});
+  let extraFilePaths = $state<string[]>([]);
+  let loadingFilePaths = $state<Record<string, boolean>>({});
+  let filePatchErrors = $state<Record<string, string>>({});
+  let loadedPages = $state<number[]>([]);
+  let nextPageToFetch = $state(1);
+  let hasNextPage = $state(false);
+  let pageLoading = $state(false);
+  let pageError = $state<string | null>(null);
+  let pageGuard: AsyncGuard | null = null;
+  let activeFileGuards = new Set<AsyncGuard>();
+  let loadedFilesKey = "";
   let sendingComments = $state(false);
 
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
+
+  const prFiles = $derived.by<UnifiedPatchFile[]>(() => {
+    const prUrl = detail?.url;
+    const summaries = detail?.files ?? [];
+    const seen = new Set<string>();
+    const out: UnifiedPatchFile[] = [];
+
+    for (const summary of summaries) {
+      seen.add(summary.path);
+      const loaded = loadedFilePatches[summary.path];
+      if (loaded) {
+        out.push(loaded);
+        continue;
+      }
+      const base = unifiedPatchFileFromSummary(summary, prUrl);
+      if (loadingFilePaths[summary.path]) {
+        out.push({ ...base, patchState: "loading" });
+      } else if (filePatchErrors[summary.path]) {
+        out.push({ ...base, patchState: "error", patchError: filePatchErrors[summary.path] });
+      } else {
+        out.push(base);
+      }
+    }
+
+    for (const path of extraFilePaths) {
+      if (seen.has(path)) continue;
+      seen.add(path);
+      const loaded = loadedFilePatches[path];
+      if (loaded) out.push(loaded);
+    }
+
+    return out;
+  });
+
+  const loadedPatchCount = $derived(Object.keys(loadedFilePatches).length);
 
   function addPrComment(input: Omit<AddReviewCommentInput, "scopeKey">) {
     reviewCommentsStore.add({ ...input, scopeKey: reviewScopeKey });
@@ -214,49 +269,164 @@
     }
   }
 
-  async function loadDiff(force = false) {
+  function resetFilesState() {
+    pageGuard?.cancel();
+    for (const guard of activeFileGuards) guard.cancel();
+    activeFileGuards.clear();
+    loadedFilePatches = {};
+    extraFilePaths = [];
+    loadingFilePaths = {};
+    filePatchErrors = {};
+    loadedPages = [];
+    nextPageToFetch = 1;
+    hasNextPage = false;
+    pageLoading = false;
+    pageError = null;
+    loadedFilesKey = "";
+  }
+
+  function mergePageResponse(pageData: PullRequestFilesPage) {
+    const prUrl = detail?.url;
+    const summaryPaths = new Set((detail?.files ?? []).map((f) => f.path));
+    const nextMap = { ...loadedFilePatches };
+    const nextExtra = [...extraFilePaths];
+    const nextLoading = { ...loadingFilePaths };
+    const nextErrors = { ...filePatchErrors };
+
+    for (const entry of pageData.files) {
+      nextMap[entry.filename] = applyPrFilePatchEntry(nextMap[entry.filename] ?? null, entry, prUrl);
+      if (!summaryPaths.has(entry.filename) && !nextExtra.includes(entry.filename)) {
+        nextExtra.push(entry.filename);
+      }
+      delete nextLoading[entry.filename];
+      delete nextErrors[entry.filename];
+    }
+
+    loadedFilePatches = nextMap;
+    extraFilePaths = nextExtra;
+    loadingFilePaths = nextLoading;
+    filePatchErrors = nextErrors;
+    if (!loadedPages.includes(pageData.page)) {
+      loadedPages = [...loadedPages, pageData.page].sort((a, b) => a - b);
+    }
+    hasNextPage = pageData.has_next_page;
+    nextPageToFetch = Math.max(nextPageToFetch, pageData.page + 1);
+  }
+
+  async function loadFilesPage(page: number, force = false): Promise<PullRequestFilesPage | null> {
     const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
-    if (!force && loadedDiffKey === key && diff !== null) return;
-    diffGuard?.cancel();
+    if (!force && loadedFilesKey === key && loadedPages.includes(page)) return null;
+    if (loadedFilesKey !== "" && loadedFilesKey !== key) {
+      resetFilesState();
+    }
     const guard = createAsyncGuard();
-    diffGuard = guard;
-    diffLoading = true;
-    diffError = null;
+    pageGuard = guard;
+    pageLoading = true;
+    pageError = null;
     try {
-      const next = await invoke<PullRequestDiff>("cmd_github_pr_diff", { repoPath, number });
-      if (guard.isLive()) {
-        diff = next;
-        loadedDiffKey = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+      const pageData = await invoke<PullRequestFilesPage>("cmd_github_pr_files_page", {
+        repoPath,
+        number,
+        page,
+      });
+      if (!guard.isLive()) return null;
+      loadedFilesKey = key;
+      mergePageResponse(pageData);
+      return pageData;
+    } catch (error) {
+      if (guard.isLive()) pageError = failure("load", `#${number} files (page ${page})`, error);
+      return null;
+    } finally {
+      if (guard.isLive()) pageLoading = false;
+    }
+  }
+
+  async function requestFilePatch(filePath: string) {
+    if (loadedFilePatches[filePath]) return;
+    loadingFilePaths = { ...loadingFilePaths, [filePath]: true };
+    const clearedErrors = { ...filePatchErrors };
+    delete clearedErrors[filePath];
+    filePatchErrors = clearedErrors;
+
+    const guard = createAsyncGuard();
+    activeFileGuards.add(guard);
+    const index = prFiles.findIndex((f) => f.path === filePath);
+    const estimatedPage = index >= 0 ? Math.floor(index / PR_FILES_PER_PAGE) + 1 : nextPageToFetch;
+
+    try {
+      const candidatePages: number[] = [];
+      if (!loadedPages.includes(estimatedPage)) {
+        candidatePages.push(estimatedPage);
+      }
+      const maxPages = Math.min(
+        Math.ceil(GITHUB_PR_FILES_REST_CEILING / PR_FILES_PER_PAGE),
+        Math.max(1, Math.ceil((detail?.changed_files ?? prFiles.length) / PR_FILES_PER_PAGE)),
+      );
+      for (let p = 1; p <= maxPages; p += 1) {
+        if (!loadedPages.includes(p) && !candidatePages.includes(p)) {
+          candidatePages.push(p);
+        }
+      }
+
+      for (const page of candidatePages) {
+        const res = await invoke<PullRequestFilesPage>("cmd_github_pr_files_page", {
+          repoPath,
+          number,
+          page,
+        });
+        if (!guard.isLive()) return;
+        loadedFilesKey = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+        mergePageResponse(res);
+        if (loadedFilePatches[filePath]) return;
+        if (!res.has_next_page && page >= estimatedPage) break;
+      }
+
+      if (!loadedFilePatches[filePath] && guard.isLive()) {
+        filePatchErrors = {
+          ...filePatchErrors,
+          [filePath]: "This file was not returned by GitHub's paginated files API.",
+        };
       }
     } catch (error) {
-      if (guard.isLive()) diffError = failure("load", `#${number} files`, error);
+      if (guard.isLive()) {
+        filePatchErrors = {
+          ...filePatchErrors,
+          [filePath]: failure("load", filePath, error),
+        };
+      }
     } finally {
-      if (guard.isLive()) diffLoading = false;
+      activeFileGuards.delete(guard);
+      if (guard.isLive()) {
+        const nextLoading = { ...loadingFilePaths };
+        delete nextLoading[filePath];
+        loadingFilePaths = nextLoading;
+      }
     }
   }
 
   function selectTab(tab: "overview" | "files") {
     activeTab = tab;
-    if (tab === "files") void loadDiff();
+    if (tab === "files" && loadedPages.length === 0 && !pageLoading) {
+      void loadFilesPage(1);
+    }
   }
 
   $effect(() => {
     void `${repoPath}:${number}`;
-    diffGuard?.cancel();
     activeTab = "overview";
-    diff = null;
-    diffLoading = false;
-    diffError = null;
-    loadedDiffKey = "";
+    resetFilesState();
     return () => {
-      diffGuard?.cancel();
+      pageGuard?.cancel();
+      for (const guard of activeFileGuards) guard.cancel();
+      activeFileGuards.clear();
     };
   });
 
   $effect(() => {
     const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
-    if (activeTab === "files" && detail && loadedDiffKey !== "" && loadedDiffKey !== key && !diffLoading && !diffError) {
-      void loadDiff();
+    if (activeTab === "files" && detail && loadedFilesKey !== "" && loadedFilesKey !== key && !pageLoading && !pageError) {
+      resetFilesState();
+      void loadFilesPage(1, true);
     }
   });
 </script>
@@ -318,60 +488,100 @@
       </button>
     </div>
     {#if activeTab === "files"}
-      {#if diffLoading && !diff}
-        <Skeleton variant="text" count={4} />
-      {:else if diffError}
-        <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert">
-          <span>{diffError}</span>
-          <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadDiff(true)}>Try again</button>
+      {#if detail.changed_files > GITHUB_PR_FILES_REST_CEILING}
+        <div class="gp-notice flex flex-wrap items-center justify-between gap-2" data-tone="warn" data-testid="pr-files-api-ceiling-notice">
+          <span>
+            This pull request changes {detail.changed_files} files. GitHub's REST API lists up to {GITHUB_PR_FILES_REST_CEILING} files per pull request.
+          </span>
+          <a
+            href={`${detail.url}/files`}
+            target="_blank"
+            rel="noopener noreferrer"
+            class="font-mono text-accent hover:underline shrink-0"
+          >
+            View all on GitHub
+          </a>
         </div>
-      {:else if diff}
-        {#if prComments.length > 0}
-          <div class="flex flex-wrap items-center gap-2 rounded-lg border border-accent/35 bg-accent/10 px-2.5 py-1.5 text-micro" data-testid="pr-review-comments-bar">
-            <span class="gp-chip" data-tone="accent" data-testid="pr-review-comments-count">
-              {prComments.length} comment{prComments.length === 1 ? "" : "s"} anchored
-            </span>
-            <button
-              type="button"
-              class="gp-btn"
-              data-variant="primary"
-              data-size="sm"
-              disabled={sendingComments}
-              data-testid="pr-send-review-comments"
-              onclick={() => void sendPrCommentsToAgent("terminal")}
-            >
-              Send {prComments.length} review comment{prComments.length === 1 ? "" : "s"} to agent
-            </button>
-            <button
-              type="button"
-              class="gp-btn"
-              data-size="sm"
-              disabled={sendingComments}
-              data-testid="pr-send-review-comments-mavi"
-              onclick={() => void sendPrCommentsToAgent("mavi")}
-            >
-              Send to Mavi
-            </button>
-            <button
-              type="button"
-              class="gp-btn ml-auto"
-              data-variant="ghost"
-              data-size="sm"
-              onclick={() => reviewCommentsStore.clearScope(reviewScopeKey)}
-            >
-              Clear
-            </button>
-          </div>
-        {/if}
+      {/if}
+      {#if pageError}
+        <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert">
+          <span>{pageError}</span>
+          <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadFilesPage(nextPageToFetch, true)}>Try again</button>
+        </div>
+      {/if}
+      {#if prComments.length > 0}
+        <div class="flex flex-wrap items-center gap-2 rounded-lg border border-accent/35 bg-accent/10 px-2.5 py-1.5 text-micro" data-testid="pr-review-comments-bar">
+          <span class="gp-chip" data-tone="accent" data-testid="pr-review-comments-count">
+            {prComments.length} comment{prComments.length === 1 ? "" : "s"} anchored
+          </span>
+          <button
+            type="button"
+            class="gp-btn"
+            data-variant="primary"
+            data-size="sm"
+            disabled={sendingComments}
+            data-testid="pr-send-review-comments"
+            onclick={() => void sendPrCommentsToAgent("terminal")}
+          >
+            Send {prComments.length} review comment{prComments.length === 1 ? "" : "s"} to agent
+          </button>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            disabled={sendingComments}
+            data-testid="pr-send-review-comments-mavi"
+            onclick={() => void sendPrCommentsToAgent("mavi")}
+          >
+            Send to Mavi
+          </button>
+          <button
+            type="button"
+            class="gp-btn ml-auto"
+            data-variant="ghost"
+            data-size="sm"
+            onclick={() => reviewCommentsStore.clearScope(reviewScopeKey)}
+          >
+            Clear
+          </button>
+        </div>
+      {/if}
+      {#if prFiles.length === 0 && pageLoading}
+        <Skeleton variant="text" count={4} />
+      {:else}
         <UnifiedPatchView
-          patch={diff.patch}
-          truncated={diff.truncated}
-          totalBytes={diff.total_bytes}
+          files={prFiles}
+          resetKey={reviewScopeKey}
           emptyMessage="No textual file changes in this pull request."
           comments={prComments}
           onAddComment={addPrComment}
           onRemoveComment={removePrComment}
+          onRequestFilePatch={(filePath) => void requestFilePatch(filePath)}
         />
+        {#if hasNextPage || pageLoading}
+          <div class="flex flex-wrap items-center justify-between gap-2 pt-1 text-micro font-mono text-textMuted" data-testid="pr-files-pagination-bar">
+            <span>
+              Loaded patches for {loadedPatchCount} of {detail.changed_files} files
+              {#if loadedPages.length > 0}
+                ({loadedPages.length} {loadedPages.length === 1 ? "page" : "pages"})
+              {/if}
+            </span>
+            {#if hasNextPage}
+              <button
+                type="button"
+                class="gp-btn shrink-0"
+                data-size="sm"
+                disabled={pageLoading}
+                data-testid="pr-load-next-files-page"
+                onclick={() => void loadFilesPage(nextPageToFetch)}
+              >
+                {pageLoading ? "Loading page…" : `Load page ${nextPageToFetch}`}
+              </button>
+            {:else if pageLoading}
+              <span>Loading patches…</span>
+            {/if}
+          </div>
+        {/if}
       {/if}
     {:else}
       {#if detail.body.trim()}

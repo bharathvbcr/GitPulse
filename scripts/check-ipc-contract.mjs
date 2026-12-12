@@ -99,7 +99,10 @@ export function ungrantedCommands(capabilitiesPath, registered, invoked) {
  * quietly grow. Stale entries (handler removed from the registry) also fail,
  * keeping the list honest.
  */
-export const ORPHAN_ALLOWLIST = Object.freeze({});
+export const ORPHAN_ALLOWLIST = Object.freeze({
+  cmd_github_pr_diff:
+    "Kept registered for backwards compatibility while PullRequestDetail uses paginated cmd_github_pr_files_page.",
+});
 
 // "coverage" is deliberately absent: src/lib/coverage holds production invoke
 // sites, while vitest's coverage/ output lives at the repo root, which is

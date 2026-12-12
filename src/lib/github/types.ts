@@ -204,6 +204,14 @@ export interface PullRequestInfo {
   head_owner?: string;
 }
 
+/** Mirrors `PullRequestFileSummary` in src-tauri/src/github/mod.rs (`gh pr view --json files`). */
+export interface PullRequestFileSummary {
+  path: string;
+  additions: number;
+  deletions: number;
+  change_type: string;
+}
+
 /** Mirrors `PullRequestDetail` in src-tauri/src/github/mod.rs (`gh pr view`). */
 export interface PullRequestDetail {
   number: number;
@@ -225,6 +233,7 @@ export interface PullRequestDetail {
   merge_state: string;
   review_decision: string;
   ci_status: string;
+  files: PullRequestFileSummary[];
 }
 
 /** Mirrors `PullRequestDiff` in src-tauri/src/github/mod.rs (`gh pr diff`). */
@@ -233,6 +242,31 @@ export interface PullRequestDiff {
   patch: string;
   truncated: boolean;
   total_bytes: number;
+}
+
+/** Mirrors `PullRequestFilePatchEntry` in src-tauri/src/github/mod.rs. */
+export interface PullRequestFilePatchEntry {
+  filename: string;
+  previous_filename: string | null;
+  status: string;
+  additions: number;
+  deletions: number;
+  changes: number;
+  patch: string | null;
+  patch_truncated: boolean;
+  patch_omitted: boolean;
+  patch_bytes: number;
+  blob_url: string | null;
+}
+
+/** Mirrors `PullRequestFilesPage` in src-tauri/src/github/mod.rs. */
+export interface PullRequestFilesPage {
+  number: number;
+  page: number;
+  per_page: number;
+  files: PullRequestFilePatchEntry[];
+  has_next_page: boolean;
+  page_budget_truncated: boolean;
 }
 
 export type PrReviewVerdict = "approve" | "request_changes" | "comment";

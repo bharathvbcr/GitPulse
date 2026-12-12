@@ -24,4 +24,78 @@ describe("UnifiedPatchView", () => {
     expect(body).toContain("Show 400 more");
     expect(body).not.toContain("const line401");
   });
+
+  it("renders lazy per-file states (unloaded, loading, loaded, truncated, binary, error) and GitHub links", () => {
+    const { body } = render(UnifiedPatchView, {
+      props: {
+        resetKey: "pr:/repo:42:abc",
+        files: [
+          {
+            path: "package-lock.json",
+            oldPath: null,
+            status: "modified",
+            additions: 1200,
+            deletions: 400,
+            binary: false,
+            hunks: [],
+            patchState: "truncated",
+            patchTruncated: true,
+            patchOmitted: true,
+            patchTotalBytes: 0,
+            externalUrl: "https://github.com/acme/gitpulse/blob/abc/package-lock.json",
+          },
+          {
+            path: "assets/logo.png",
+            oldPath: null,
+            status: "binary",
+            additions: 0,
+            deletions: 0,
+            binary: true,
+            hunks: [],
+            patchState: "binary",
+            externalUrl: "https://github.com/acme/gitpulse/blob/abc/assets/logo.png",
+          },
+          {
+            path: "src/app.ts",
+            oldPath: null,
+            status: "modified",
+            additions: 1,
+            deletions: 0,
+            binary: false,
+            hunks: [
+              {
+                header: "@@ -1,1 +1,2 @@",
+                oldStart: 1,
+                newStart: 1,
+                lines: [
+                  { kind: "ctx", oldLine: 1, newLine: 1, text: "export const a = 1;" },
+                  { kind: "add", oldLine: null, newLine: 2, text: "export const b = 2;" },
+                ],
+              },
+            ],
+            patchState: "loaded",
+          },
+          {
+            path: "src/later.ts",
+            oldPath: null,
+            status: "added",
+            additions: 15,
+            deletions: 0,
+            binary: false,
+            hunks: [],
+            patchState: "unloaded",
+          },
+        ],
+        onRequestFilePatch: () => {},
+      },
+    });
+
+    expect(body).toContain("package-lock.json");
+    expect(body).toContain("GitHub omitted this file's inline patch");
+    expect(body).toContain("https://github.com/acme/gitpulse/blob/abc/package-lock.json");
+    expect(body).toContain("Binary file differs — inline patch unavailable.");
+    expect(body).toContain("export const b = 2;");
+    expect(body).toContain("src/later.ts");
+    expect(body).toContain('data-patch-state="unloaded"');
+  });
 });

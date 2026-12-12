@@ -2795,6 +2795,16 @@ pub fn execute_outbox_update_issue(
     }
 }
 
+/// Per-file summary returned by `gh pr view --json files`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestFileSummary {
+    pub path: String,
+    pub additions: u64,
+    pub deletions: u64,
+    /// GitHub GraphQL change type (e.g. `ADDED`, `MODIFIED`, `DELETED`, `RENAMED`, `COPIED`, `CHANGED`).
+    pub change_type: String,
+}
+
 /// One pull request in detail, from `gh pr view`: what a reader needs before
 /// reviewing or merging it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2823,10 +2833,26 @@ pub struct PullRequestDetail {
     pub merge_state: String,
     pub review_decision: String,
     pub ci_status: String,
+    /// Per-file summary list returned by `gh pr view --json files` so the Files
+    /// tab can render all changed file paths and line stats before patches load.
+    #[serde(default)]
+    pub files: Vec<PullRequestFileSummary>,
 }
 
 /// How much of a pull request's description the detail view carries.
 pub const PR_BODY_DISPLAY_BYTES: usize = 16 * 1024;
+
+#[derive(Debug, Deserialize)]
+struct GhPullRequestFileSummary {
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    additions: u64,
+    #[serde(default)]
+    deletions: u64,
+    #[serde(rename = "changeType", default)]
+    change_type: String,
+}
 
 #[derive(Debug, Deserialize)]
 struct GhPullRequestDetail {
@@ -2859,6 +2885,8 @@ struct GhPullRequestDetail {
     review_decision: Option<String>,
     #[serde(rename = "statusCheckRollup")]
     status_check_rollup: Option<Value>,
+    #[serde(default)]
+    files: Vec<GhPullRequestFileSummary>,
 }
 
 /// The `gh pr view` arguments for one pull request. Every field name is from
@@ -2870,7 +2898,7 @@ fn pr_view_leading_args(number: &str) -> Vec<&str> {
         "view",
         number,
         "--json",
-        "number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,body,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup",
+        "number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,body,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,files",
     ]
 }
 
@@ -2888,6 +2916,21 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
     } else {
         clean_body
     };
+    let files = pr
+        .files
+        .into_iter()
+        .filter(|entry| !entry.path.trim().is_empty())
+        .map(|entry| PullRequestFileSummary {
+            path: entry.path,
+            additions: entry.additions,
+            deletions: entry.deletions,
+            change_type: if entry.change_type.trim().is_empty() {
+                "MODIFIED".to_string()
+            } else {
+                entry.change_type
+            },
+        })
+        .collect();
     Ok(PullRequestDetail {
         number: pr.number,
         title: sanitize_gh_title(&pr.title),
@@ -2907,6 +2950,7 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
         merge_state: pr.merge_state_status,
         review_decision: pr.review_decision.unwrap_or_default(),
         ci_status: summarize_checks(&pr.status_check_rollup),
+        files,
     })
 }
 
@@ -2995,6 +3039,191 @@ pub fn fetch_pull_request_diff(
     )?;
     let patch = String::from_utf8_lossy(&stdout);
     Ok(parse_pr_diff(number, &patch))
+}
+
+/// Number of files fetched per page from GitHub's `/pulls/{number}/files` REST endpoint.
+pub const PR_FILES_PER_PAGE: u32 = 30;
+
+/// GitHub REST API ceiling for `/pulls/{number}/files` listings per pull request.
+pub const MAX_GITHUB_PR_FILES: usize = 3_000;
+
+/// Per-file inline patch byte ceiling enforced on a UTF-8 line boundary (64 KiB).
+pub const MAX_PR_FILE_PATCH_BYTES: usize = 64 * 1024;
+
+/// Total patch byte budget across one IPC page (240 KiB) so serialized JSON
+/// responses always remain strictly below 512 KiB even with JSON escaping.
+pub const MAX_PR_FILES_PAGE_PATCH_BYTES: usize = 240 * 1024;
+
+/// One changed file entry returned by GitHub's paginated `/pulls/{number}/files` endpoint.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestFilePatchEntry {
+    pub filename: String,
+    pub previous_filename: Option<String>,
+    pub status: String,
+    pub additions: u64,
+    pub deletions: u64,
+    pub changes: u64,
+    /// Inline hunk patch bounded on a UTF-8 line boundary; `None` when omitted
+    /// by GitHub (binary/oversized) or when the per-page byte budget is exhausted.
+    pub patch: Option<String>,
+    /// True when the inline patch was cut to fit per-file or per-page byte limits.
+    pub patch_truncated: bool,
+    /// True when GitHub omitted `patch` (typically binary or oversized generated files).
+    pub patch_omitted: bool,
+    /// Observed UTF-8 byte length of the raw `patch` returned by GitHub (0 when omitted).
+    pub patch_bytes: usize,
+    /// Direct GitHub web URL for this file in the pull request (`blob_url`).
+    pub blob_url: Option<String>,
+}
+
+/// One paginated response from GitHub's `/pulls/{number}/files` REST endpoint.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestFilesPage {
+    pub number: u64,
+    pub page: u32,
+    pub per_page: u32,
+    pub files: Vec<PullRequestFilePatchEntry>,
+    pub has_next_page: bool,
+    /// True when the page's aggregate patch byte budget capped at least one file.
+    pub page_budget_truncated: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhPrFileWire {
+    filename: String,
+    #[serde(default)]
+    previous_filename: Option<String>,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    additions: u64,
+    #[serde(default)]
+    deletions: u64,
+    #[serde(default)]
+    changes: u64,
+    #[serde(default)]
+    patch: Option<String>,
+    #[serde(default)]
+    blob_url: Option<String>,
+}
+
+/// Pure REST endpoint builder for one page of pull request files (`per_page=30`).
+pub fn pr_files_page_endpoint(remote: &GitHubRepoRef, number: u64, page: u32) -> String {
+    let page = page.max(1);
+    format!(
+        "repos/{}/{}/pulls/{number}/files?per_page={PR_FILES_PER_PAGE}&page={page}",
+        remote.owner, remote.name
+    )
+}
+
+/// Bounds a UTF-8 patch string to `max_bytes` on a newline boundary so inline
+/// patches never split multibyte characters or mid-line hunks.
+fn bound_patch_str(raw: &str, max_bytes: usize) -> (String, bool) {
+    if raw.len() <= max_bytes {
+        return (raw.to_string(), false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    let line_cut = raw[..end].rfind('\n').filter(|pos| *pos > 0).unwrap_or(end);
+    (raw[..line_cut].to_string(), true)
+}
+
+/// Parses one JSON page from `repos/{owner}/{repo}/pulls/{number}/files`,
+/// enforcing per-file and per-page UTF-8 line-boundary byte limits.
+pub fn parse_pr_files_page(
+    number: u64,
+    page: u32,
+    raw_json: &str,
+) -> Result<PullRequestFilesPage, String> {
+    let page = page.max(1);
+    let wire: Vec<GhPrFileWire> = serde_json::from_str(raw_json.trim())
+        .map_err(|e| format!("Failed to parse pull request files page: {e}"))?;
+
+    let mut remaining_page_budget = MAX_PR_FILES_PAGE_PATCH_BYTES;
+    let mut page_budget_truncated = false;
+
+    let files: Vec<PullRequestFilePatchEntry> = wire
+        .into_iter()
+        .map(|item| {
+            let status = if item.status.trim().is_empty() {
+                "modified".to_string()
+            } else {
+                item.status
+            };
+            let (patch, patch_truncated, patch_omitted, patch_bytes) = match item.patch {
+                None => (None, false, true, 0),
+                Some(raw) => {
+                    let raw_bytes = raw.len();
+                    let allowed = MAX_PR_FILE_PATCH_BYTES.min(remaining_page_budget);
+                    if allowed == 0 {
+                        page_budget_truncated = true;
+                        (None, true, false, raw_bytes)
+                    } else {
+                        let (bounded, was_truncated) = bound_patch_str(&raw, allowed);
+                        remaining_page_budget = remaining_page_budget.saturating_sub(bounded.len());
+                        if was_truncated && raw_bytes <= MAX_PR_FILE_PATCH_BYTES {
+                            page_budget_truncated = true;
+                        }
+                        (Some(bounded), was_truncated, false, raw_bytes)
+                    }
+                }
+            };
+            PullRequestFilePatchEntry {
+                filename: item.filename,
+                previous_filename: item.previous_filename,
+                status,
+                additions: item.additions,
+                deletions: item.deletions,
+                changes: item.changes,
+                patch,
+                patch_truncated,
+                patch_omitted,
+                patch_bytes,
+                blob_url: item.blob_url,
+            }
+        })
+        .collect();
+
+    let seen_so_far = (page as usize).saturating_mul(PR_FILES_PER_PAGE as usize);
+    let has_next_page =
+        files.len() >= PR_FILES_PER_PAGE as usize && seen_so_far < MAX_GITHUB_PR_FILES;
+
+    Ok(PullRequestFilesPage {
+        number,
+        page,
+        per_page: PR_FILES_PER_PAGE,
+        files,
+        has_next_page,
+        page_budget_truncated,
+    })
+}
+
+/// Fetches one paginated page of pull request file entries and bounded patches
+/// via `gh api`. Strictly read-only; uses [`capture_gh_api`] so GitHub Enterprise
+/// host flags from [`api_host_flags`] are always passed.
+pub fn fetch_pull_request_files_page(
+    repo_path: &str,
+    number: u64,
+    page: u32,
+) -> Result<PullRequestFilesPage, CommandError> {
+    if number == 0 {
+        return Err("Invalid pull request number".into());
+    }
+    let _repo = validate_repo(repo_path)?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let norm_page = page.max(1);
+    let endpoint = pr_files_page_endpoint(&remote, number, norm_page);
+    let out = capture_gh_api(&remote, &endpoint, Duration::from_secs(45))?;
+    if !out.success {
+        return Err(gh_api_error_message(&out).into());
+    }
+    parse_pr_files_page(number, norm_page, &out.stdout_text()).map_err(CommandError::from)
 }
 
 /// What a review says.
@@ -6430,5 +6659,176 @@ mod non_ascii_tail_tests {
         assert_eq!(capped.total_bytes, huge.len());
         assert!(capped.patch.len() <= MAX_PR_DIFF_BYTES);
         assert!(capped.patch.ends_with('é'));
+    }
+
+    #[test]
+    fn parse_pr_view_reads_per_file_summaries() {
+        let json = serde_json::json!({
+            "number": 12,
+            "title": "Large PR",
+            "state": "OPEN",
+            "url": "https://github.com/acme/gitpulse/pull/12",
+            "isDraft": false,
+            "author": {"login": "ada"},
+            "headRefName": "feat/big",
+            "baseRefName": "main",
+            "headRefOid": "a".repeat(40),
+            "body": "Summary",
+            "additions": 1005,
+            "deletions": 20,
+            "changedFiles": 2,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "reviewDecision": null,
+            "statusCheckRollup": [],
+            "files": [
+                {"path": "package-lock.json", "additions": 1000, "deletions": 18, "changeType": "MODIFIED"},
+                {"path": "src/main.rs", "additions": 5, "deletions": 2, "changeType": "ADDED"}
+            ]
+        });
+        let detail = parse_pr_view(json.to_string().as_bytes()).unwrap();
+        assert_eq!(detail.files.len(), 2);
+        assert_eq!(
+            detail.files[0],
+            PullRequestFileSummary {
+                path: "package-lock.json".to_string(),
+                additions: 1000,
+                deletions: 18,
+                change_type: "MODIFIED".to_string(),
+            }
+        );
+        assert_eq!(detail.files[1].path, "src/main.rs");
+        assert_eq!(detail.files[1].change_type, "ADDED");
+        assert!(pr_view_leading_args("12").last().unwrap().contains("files"));
+    }
+
+    #[test]
+    fn pr_files_page_endpoint_normalizes_page_and_uses_per_page_30() {
+        let remote = GitHubRepoRef {
+            host: "ghe.acme.internal".to_string(),
+            owner: "acme".to_string(),
+            name: "gitpulse".to_string(),
+        };
+        assert_eq!(
+            pr_files_page_endpoint(&remote, 42, 0),
+            "repos/acme/gitpulse/pulls/42/files?per_page=30&page=1"
+        );
+        assert_eq!(
+            pr_files_page_endpoint(&remote, 42, 3),
+            "repos/acme/gitpulse/pulls/42/files?per_page=30&page=3"
+        );
+        assert_eq!(
+            api_host_flags(&remote),
+            vec!["--hostname".to_string(), "ghe.acme.internal".to_string()]
+        );
+    }
+
+    #[test]
+    fn parse_pr_files_page_bounds_per_file_and_page_and_handles_missing_patches() {
+        let big_line = format!("+{}\n", "é".repeat(400));
+        let mut oversized_patch = String::from("@@ -1,1 +1,200 @@\n");
+        while oversized_patch.len() <= MAX_PR_FILE_PATCH_BYTES + 2048 {
+            oversized_patch.push_str(&big_line);
+        }
+
+        let raw = serde_json::json!([
+            {
+                "filename": "src/generated.ts",
+                "status": "modified",
+                "additions": 200,
+                "deletions": 0,
+                "changes": 200,
+                "patch": oversized_patch,
+                "blob_url": "https://github.com/acme/gitpulse/blob/abc/src/generated.ts"
+            },
+            {
+                "filename": "assets/logo.png",
+                "status": "added",
+                "additions": 0,
+                "deletions": 0,
+                "changes": 0,
+                "blob_url": "https://github.com/acme/gitpulse/blob/abc/assets/logo.png"
+            },
+            {
+                "filename": "src/new_name.rs",
+                "previous_filename": "src/old_name.rs",
+                "status": "renamed",
+                "additions": 1,
+                "deletions": 1,
+                "changes": 2,
+                "patch": "@@ -1,1 +1,1 @@\n-old\n+new"
+            }
+        ])
+        .to_string();
+
+        let page = parse_pr_files_page(77, 1, &raw).unwrap();
+        assert_eq!(page.number, 77);
+        assert_eq!(page.page, 1);
+        assert_eq!(page.per_page, PR_FILES_PER_PAGE);
+        assert!(!page.has_next_page);
+        assert!(!page.page_budget_truncated);
+        assert_eq!(page.files.len(), 3);
+
+        // Oversized file truncated on a UTF-8 line boundary.
+        let gen = &page.files[0];
+        assert!(gen.patch_truncated);
+        assert!(!gen.patch_omitted);
+        assert_eq!(gen.patch_bytes, oversized_patch.len());
+        let gen_patch = gen.patch.as_ref().unwrap();
+        assert!(gen_patch.len() <= MAX_PR_FILE_PATCH_BYTES);
+        assert!(gen_patch.ends_with('é'));
+
+        // Binary / missing patch handled safely.
+        let bin = &page.files[1];
+        assert!(bin.patch.is_none());
+        assert!(bin.patch_omitted);
+        assert!(!bin.patch_truncated);
+        assert_eq!(bin.patch_bytes, 0);
+        assert_eq!(
+            bin.blob_url.as_deref(),
+            Some("https://github.com/acme/gitpulse/blob/abc/assets/logo.png")
+        );
+
+        // Renamed file preserved cleanly.
+        let renamed = &page.files[2];
+        assert_eq!(
+            renamed.previous_filename.as_deref(),
+            Some("src/old_name.rs")
+        );
+        assert!(!renamed.patch_truncated);
+        assert!(!renamed.patch_omitted);
+        assert!(renamed.patch.as_deref().unwrap().contains("+new"));
+    }
+
+    #[test]
+    fn parse_pr_files_page_enforces_page_byte_budget_and_pagination_ceiling() {
+        // 30 files each with a ~40 KiB patch would total ~1.2 MiB without the page budget.
+        let medium_patch = format!("@@ -1,1 +1,400 @@\n{}", "+x".repeat(20_000));
+        let entries: Vec<serde_json::Value> = (0..PR_FILES_PER_PAGE)
+            .map(|i| {
+                serde_json::json!({
+                    "filename": format!("src/file_{i}.ts"),
+                    "status": "modified",
+                    "additions": 400,
+                    "deletions": 0,
+                    "changes": 400,
+                    "patch": medium_patch,
+                })
+            })
+            .collect();
+        let raw = serde_json::Value::Array(entries).to_string();
+
+        let page1 = parse_pr_files_page(88, 1, &raw).unwrap();
+        assert!(page1.has_next_page);
+        assert!(page1.page_budget_truncated);
+        let serialized_bytes = serde_json::to_vec(&page1).unwrap().len();
+        assert!(
+            serialized_bytes < MAX_PR_DIFF_BYTES,
+            "IPC page payload ({serialized_bytes} bytes) must stay below 512 KiB"
+        );
+
+        // At page 100 (100 * 30 = 3000 files), GitHub's REST ceiling is reached.
+        let last_page = parse_pr_files_page(88, 100, &raw).unwrap();
+        assert!(!last_page.has_next_page);
     }
 }

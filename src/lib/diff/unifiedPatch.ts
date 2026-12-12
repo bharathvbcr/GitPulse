@@ -21,6 +21,14 @@ export interface UnifiedDiffHunk {
 
 export type UnifiedFileStatus = "added" | "deleted" | "renamed" | "binary" | "modified";
 
+export type UnifiedFilePatchState =
+  | "unloaded"
+  | "loading"
+  | "loaded"
+  | "truncated"
+  | "binary"
+  | "error";
+
 export interface UnifiedPatchFile {
   path: string;
   oldPath: string | null;
@@ -29,6 +37,18 @@ export interface UnifiedPatchFile {
   deletions: number;
   binary: boolean;
   hunks: UnifiedDiffHunk[];
+  /** Lazy patch lifecycle state for paginated PR files (defaults to `"loaded"` / `"binary"`). */
+  patchState?: UnifiedFilePatchState;
+  /** True when the patch was truncated to enforce per-file or per-page byte limits. */
+  patchTruncated?: boolean;
+  /** True when GitHub omitted the inline patch (binary or oversized generated file). */
+  patchOmitted?: boolean;
+  /** Observed raw byte size of the patch when bounded or truncated. */
+  patchTotalBytes?: number;
+  /** Error message when an on-demand patch load failed. */
+  patchError?: string | null;
+  /** Direct GitHub web URL for inspecting the file externally. */
+  externalUrl?: string | null;
 }
 
 const utf8Encoder = new TextEncoder();
@@ -342,4 +362,145 @@ export function splitUnifiedPatch(patch: string): UnifiedPatchFile[] {
 
   finalizeFile();
   return files;
+}
+
+export interface PrFileSummaryLike {
+  path: string;
+  additions: number;
+  deletions: number;
+  change_type: string;
+}
+
+export interface PrFilePatchEntryLike {
+  filename: string;
+  previous_filename?: string | null;
+  status: string;
+  additions: number;
+  deletions: number;
+  changes: number;
+  patch: string | null;
+  patch_truncated: boolean;
+  patch_omitted: boolean;
+  patch_bytes: number;
+  blob_url?: string | null;
+}
+
+/** Normalizes GitHub GraphQL (`ADDED`, `DELETED`) and REST (`added`, `removed`) file statuses. */
+export function normalizeGitHubFileStatus(status: string): UnifiedFileStatus {
+  switch (status.trim().toLowerCase()) {
+    case "added":
+      return "added";
+    case "removed":
+    case "deleted":
+      return "deleted";
+    case "renamed":
+      return "renamed";
+    case "binary":
+      return "binary";
+    default:
+      return "modified";
+  }
+}
+
+/**
+ * Builds an unloaded [`UnifiedPatchFile`] placeholder from a `gh pr view --json files`
+ * summary entry so the Files tab can render every changed file immediately.
+ */
+export function unifiedPatchFileFromSummary(
+  summary: PrFileSummaryLike,
+  prUrl?: string,
+): UnifiedPatchFile {
+  return {
+    path: summary.path,
+    oldPath: null,
+    status: normalizeGitHubFileStatus(summary.change_type),
+    additions: summary.additions,
+    deletions: summary.deletions,
+    binary: false,
+    hunks: [],
+    patchState: "unloaded",
+    patchTruncated: false,
+    patchOmitted: false,
+    patchTotalBytes: 0,
+    patchError: null,
+    externalUrl: prUrl ? `${prUrl}/files` : null,
+  };
+}
+
+/**
+ * Converts one paginated GitHub REST `/pulls/{number}/files` entry into a
+ * [`UnifiedPatchFile`], preserving authoritative metadata and lazy patch state.
+ */
+export function applyPrFilePatchEntry(
+  base: UnifiedPatchFile | null,
+  entry: PrFilePatchEntryLike,
+  prUrl?: string,
+): UnifiedPatchFile {
+  const status = normalizeGitHubFileStatus(entry.status);
+  const oldPath = entry.previous_filename ?? base?.oldPath ?? null;
+  const externalUrl = entry.blob_url ?? base?.externalUrl ?? (prUrl ? `${prUrl}/files` : null);
+
+  if (entry.patch_omitted) {
+    const isBinary =
+      entry.additions === 0 &&
+      entry.deletions === 0 &&
+      entry.changes === 0 &&
+      status !== "renamed";
+    return {
+      path: entry.filename,
+      oldPath,
+      status: isBinary ? "binary" : status,
+      additions: entry.additions,
+      deletions: entry.deletions,
+      binary: isBinary,
+      hunks: [],
+      patchState: isBinary ? "binary" : "truncated",
+      patchTruncated: !isBinary,
+      patchOmitted: !isBinary,
+      patchTotalBytes: entry.patch_bytes,
+      patchError: null,
+      externalUrl,
+    };
+  }
+
+  if (entry.patch === null) {
+    return {
+      path: entry.filename,
+      oldPath,
+      status,
+      additions: entry.additions,
+      deletions: entry.deletions,
+      binary: false,
+      hunks: [],
+      patchState: entry.patch_truncated ? "truncated" : "loaded",
+      patchTruncated: entry.patch_truncated,
+      patchOmitted: false,
+      patchTotalBytes: entry.patch_bytes,
+      patchError: null,
+      externalUrl,
+    };
+  }
+
+  const trimmed = entry.patch.trim();
+  const normalized = trimmed.startsWith("diff --git ")
+    ? entry.patch
+    : `diff --git a/${oldPath ?? entry.filename} b/${entry.filename}\n--- a/${oldPath ?? entry.filename}\n+++ b/${entry.filename}\n${entry.patch}`;
+  const parsed = trimmed ? splitUnifiedPatch(normalized)[0] : undefined;
+  const isBinary = parsed?.binary ?? false;
+
+  return {
+    path: entry.filename,
+    oldPath,
+    status: isBinary ? "binary" : status,
+    additions: entry.additions,
+    deletions: entry.deletions,
+    binary: isBinary,
+    hunks: parsed?.hunks ?? [],
+    patchState: isBinary ? "binary" : entry.patch_truncated ? "truncated" : "loaded",
+    patchTruncated: entry.patch_truncated,
+    patchOmitted: false,
+    patchTotalBytes: entry.patch_bytes,
+    patchError: null,
+    externalUrl,
+  };
 }

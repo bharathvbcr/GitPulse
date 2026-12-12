@@ -1,10 +1,18 @@
 <script lang="ts">
-  import { ChevronDown, ChevronRight, FileDiff, Filter, MessageSquarePlus, Trash2 } from "@lucide/svelte";
-  import { splitUnifiedPatch, type UnifiedFileStatus } from "../diff/unifiedPatch";
+  import { ChevronDown, ChevronRight, ExternalLink, FileDiff, Filter, Loader2, MessageSquarePlus, Trash2 } from "@lucide/svelte";
+  import {
+    splitUnifiedPatch,
+    type UnifiedFilePatchState,
+    type UnifiedFileStatus,
+    type UnifiedPatchFile,
+  } from "../diff/unifiedPatch";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
 
   interface Props {
-    patch: string;
+    patch?: string;
+    files?: readonly UnifiedPatchFile[];
+    /** Identity key for resetting expand/filter state in incremental `files` mode. */
+    resetKey?: string;
     truncated?: boolean;
     redacted?: boolean;
     totalBytes?: number;
@@ -13,10 +21,13 @@
     comments?: readonly ReviewComment[];
     onAddComment?: (input: Omit<AddReviewCommentInput, "scopeKey">) => void;
     onRemoveComment?: (id: string) => void;
+    onRequestFilePatch?: (filePath: string) => void;
   }
 
   let {
-    patch,
+    patch = "",
+    files: filesProp,
+    resetKey,
     truncated = false,
     redacted = false,
     totalBytes,
@@ -25,6 +36,7 @@
     comments = [],
     onAddComment,
     onRemoveComment,
+    onRequestFilePatch,
   }: Props = $props();
 
   let draftAnchor = $state<{
@@ -60,12 +72,12 @@
     return comments.filter((c) => c.filePath === filePath).length;
   }
 
-  const files = $derived(splitUnifiedPatch(patch));
+  const files = $derived(filesProp ?? splitUnifiedPatch(patch));
   let fileFilter = $state("");
   const indexedFiles = $derived.by(() => {
     const query = fileFilter.trim().toLowerCase();
     return files
-      .map((file, idx) => ({ file, key: `${idx}:${file.path}` }))
+      .map((file, idx) => ({ file, key: filesProp !== undefined ? file.path : `${idx}:${file.path}` }))
       .filter(({ file }) => {
         if (!query) return true;
         return (
@@ -87,6 +99,7 @@
 
   let expandedMap = $state<Record<string, boolean>>({});
   let lineLimits = $state<Record<string, number>>({});
+  let lastResetToken: string | undefined = undefined;
 
   const MAX_LINES_PER_FILE = 400;
   const LINE_CHUNK_SIZE = 400;
@@ -98,32 +111,60 @@
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   }
 
+  function effectivePatchState(file: UnifiedPatchFile): UnifiedFilePatchState {
+    if (file.patchState) return file.patchState;
+    return file.binary ? "binary" : "loaded";
+  }
+
   $effect(() => {
+    const token = resetKey !== undefined ? `key:${resetKey}` : `patch:${patch}`;
+    if (token === lastResetToken) return;
+    lastResetToken = token;
     const initial: Record<string, boolean> = {};
     const expandAll = files.length <= defaultExpandLimit;
     for (let i = 0; i < files.length; i += 1) {
-      initial[`${i}:${files[i].path}`] = expandAll || i < 2;
+      const file = files[i];
+      const key = filesProp !== undefined ? file.path : `${i}:${file.path}`;
+      const state = effectivePatchState(file);
+      if (filesProp !== undefined && (state === "unloaded" || state === "loading" || state === "error")) {
+        initial[key] = false;
+      } else {
+        initial[key] = expandAll || i < 2;
+      }
     }
     expandedMap = initial;
     lineLimits = {};
     fileFilter = "";
   });
 
-  function isExpanded(key: string): boolean {
+  function isExpanded(key: string, file: UnifiedPatchFile): boolean {
     if (key in expandedMap) return expandedMap[key];
+    const state = effectivePatchState(file);
+    if (filesProp !== undefined && (state === "unloaded" || state === "loading" || state === "error")) {
+      return false;
+    }
     const sep = key.indexOf(":");
     const index = sep > 0 ? Number(key.slice(0, sep)) : -1;
     return files.length <= defaultExpandLimit || (index >= 0 && index < 2);
   }
 
-  function toggleFile(key: string) {
-    expandedMap = { ...expandedMap, [key]: !isExpanded(key) };
+  function toggleFile(key: string, file: UnifiedPatchFile) {
+    const nextOpen = !isExpanded(key, file);
+    expandedMap = { ...expandedMap, [key]: nextOpen };
+    if (nextOpen) {
+      const state = effectivePatchState(file);
+      if (state === "unloaded" || state === "error") {
+        onRequestFilePatch?.(file.path);
+      }
+    }
   }
 
   function setAllExpanded(open: boolean) {
     const next: Record<string, boolean> = {};
     for (let i = 0; i < files.length; i += 1) {
-      next[`${i}:${files[i].path}`] = open;
+      const file = files[i];
+      const key = filesProp !== undefined ? file.path : `${i}:${file.path}`;
+      next[key] = open;
     }
     expandedMap = next;
   }
@@ -200,13 +241,14 @@
 
     <div class="space-y-1.5">
       {#each indexedFiles as { file, key } (key)}
-        {@const open = isExpanded(key)}
-        <div class="rounded border border-border bg-background overflow-hidden">
+        {@const open = isExpanded(key, file)}
+        {@const state = effectivePatchState(file)}
+        <div class="rounded border border-border bg-background overflow-hidden" data-patch-state={state}>
           <button
             type="button"
             class="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 text-left hover:bg-background/80 transition-colors"
             aria-expanded={open}
-            onclick={() => toggleFile(key)}
+            onclick={() => toggleFile(key, file)}
           >
             <span class="flex items-center gap-1.5 min-w-0 font-mono text-micro text-text">
               {#if open}
@@ -228,6 +270,13 @@
                   {fileCommentCount(file.path)} note{fileCommentCount(file.path) === 1 ? "" : "s"}
                 </span>
               {/if}
+              {#if state === "loading"}
+                <span class="gp-chip" data-tone="neutral">loading</span>
+              {:else if state === "truncated"}
+                <span class="gp-chip" data-tone="warn">truncated</span>
+              {:else if state === "error"}
+                <span class="gp-chip" data-tone="danger">error</span>
+              {/if}
               {#if file.status !== "modified"}
                 <span class="gp-chip" data-tone={statusTone(file.status)}>{file.status}</span>
               {/if}
@@ -239,15 +288,98 @@
           </button>
 
           {#if open}
-            {#if file.binary}
-              <div class="px-3 py-2 text-micro font-mono text-textMuted">
-                Binary file differs.
+            {#if state === "unloaded"}
+              <div class="px-3 py-2 flex items-center justify-between gap-2 text-micro font-mono text-textMuted" data-testid="unified-file-unloaded">
+                <span>Patch not loaded yet.</span>
+                {#if onRequestFilePatch}
+                  <button
+                    type="button"
+                    class="gp-btn shrink-0"
+                    data-size="sm"
+                    onclick={() => onRequestFilePatch?.(file.path)}
+                  >
+                    Load patch
+                  </button>
+                {/if}
+              </div>
+            {:else if state === "loading"}
+              <div class="px-3 py-2 flex items-center gap-1.5 text-micro font-mono text-textMuted" data-testid="unified-file-loading">
+                <Loader2 size={12} class="animate-spin shrink-0" />
+                <span>Loading patch…</span>
+              </div>
+            {:else if state === "error"}
+              <div class="px-3 py-2 flex items-center justify-between gap-2 text-micro text-danger" data-testid="unified-file-error" role="alert">
+                <span class="min-w-0 flex-1">{file.patchError || "Couldn't load patch for this file."}</span>
+                {#if onRequestFilePatch}
+                  <button
+                    type="button"
+                    class="gp-btn shrink-0"
+                    data-size="sm"
+                    onclick={() => onRequestFilePatch?.(file.path)}
+                  >
+                    Try again
+                  </button>
+                {/if}
+              </div>
+            {:else if state === "binary" || file.binary}
+              <div class="px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-micro font-mono text-textMuted" data-testid="unified-file-binary">
+                <span>Binary file differs — inline patch unavailable.</span>
+                {#if file.externalUrl}
+                  <a
+                    href={file.externalUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="inline-flex items-center gap-1 text-accent hover:underline"
+                  >
+                    <span>Open on GitHub</span>
+                    <ExternalLink size={11} />
+                  </a>
+                {/if}
+              </div>
+            {:else if state === "truncated" && file.hunks.length === 0}
+              <div class="px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-micro text-textMuted" data-testid="unified-file-truncated-empty">
+                <span>
+                  {#if file.patchOmitted}
+                    GitHub omitted this file's inline patch ({file.status}, +{file.additions} / −{file.deletions}).
+                  {:else}
+                    Inline patch exceeded the safe page byte cap{#if file.patchTotalBytes && file.patchTotalBytes > 0} ({formatByteCount(file.patchTotalBytes)}){/if}.
+                  {/if}
+                </span>
+                {#if file.externalUrl}
+                  <a
+                    href={file.externalUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="inline-flex items-center gap-1 font-mono text-accent hover:underline"
+                  >
+                    <span>Open on GitHub</span>
+                    <ExternalLink size={11} />
+                  </a>
+                {/if}
               </div>
             {:else if file.hunks.length === 0}
               <div class="px-3 py-2 text-micro font-mono text-textMuted">
                 No line hunks (mode/rename change only).
               </div>
             {:else}
+              {#if state === "truncated"}
+                <div class="flex flex-wrap items-center justify-between gap-2 bg-warn/10 px-2.5 py-1.5 text-micro text-text" data-testid="unified-file-truncated-banner">
+                  <span>
+                    Inline patch bounded to stay responsive{#if file.patchTotalBytes && file.patchTotalBytes > 0} (full patch {formatByteCount(file.patchTotalBytes)}){/if}.
+                  </span>
+                  {#if file.externalUrl}
+                    <a
+                      href={file.externalUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="inline-flex items-center gap-1 font-mono text-accent hover:underline"
+                    >
+                      <span>Open on GitHub</span>
+                      <ExternalLink size={11} />
+                    </a>
+                  {/if}
+                </div>
+              {/if}
               {@const requestedLimit = lineLimits[key] ?? MAX_LINES_PER_FILE}
               {@const limit = Math.min(requestedLimit, MAX_RENDERED_LINES_PER_FILE)}
               {@const totalLines = file.hunks.reduce((acc, h) => acc + h.lines.length, 0)}
