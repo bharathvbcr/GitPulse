@@ -186,6 +186,7 @@
     createGraphFetchScheduler,
   } from "./lib/graph/graphFetchScheduler";
   import {
+    completeBootReadiness,
     runBootSequence,
     type NativeShellHandlers,
   } from "./lib/boot/bootSequence";
@@ -1462,9 +1463,10 @@
     // Signal main-window readiness only after every boot/event listener is
     // attached so Rust's emit_to("main", ...) replay never drops an event.
     track(() => repoStore.cancelBackgroundHydration());
-    if (isTauri()) {
-      void Promise.allSettled([
-        bootPromise,
+    void completeBootReadiness({
+      isTauri: isTauri(),
+      bootPromise,
+      readyPromises: [
         waitForBootListeners(),
         exitListenReady,
         incidentsListenReady,
@@ -1473,29 +1475,13 @@
         ledgerListenReady,
         awakeOpenSettingsListenReady,
         tick(),
-      ])
-        .then(() => {
-          if (listeners.disposed) return;
-          return invoke<WakePayload>("cmd_main_ready");
-        })
-        .then(() => {
-          clearWakeSkeletonHint();
-        })
-        .catch((error) => {
-          clearWakeSkeletonHint();
-          diagnostics.warn("boot:main-ready", error);
-        })
-        .finally(() => {
-          if (listeners.disposed) return;
-          void repoStore.hydrateBackgroundTabs();
-        });
-    } else {
-      clearWakeSkeletonHint();
-      void bootPromise.finally(() => {
-        if (listeners.disposed) return;
-        void repoStore.hydrateBackgroundTabs();
-      });
-    }
+      ],
+      isDisposed: () => listeners.disposed,
+      signalMainReady: () => invoke<WakePayload>("cmd_main_ready"),
+      clearWakeSkeletonHint,
+      hydrateBackgroundTabs: () => repoStore.hydrateBackgroundTabs(),
+      onError: (step, error) => diagnostics.warn(`boot:${step}`, error),
+    });
 
     // GitHub Dependabot / code scanning at repository open. Detached from
     // boot the same way as the release check: a slow `gh api` must not delay

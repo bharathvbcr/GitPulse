@@ -1,4 +1,5 @@
 import { get } from "svelte/store";
+import { diagnostics } from "../diagnostics/diagnostics";
 import type { createCommitDraftStore } from "../stores/commitDraftStore";
 import type { InvokeFn } from "../stores/graphStore";
 import { harnessStore } from "../stores/harnessStore";
@@ -239,22 +240,30 @@ export function createTabActions(deps: TabActionsDeps) {
           deps.applyToSession(id, generation, { isLoading: false });
           continue;
         }
-        await watchCoordinator.acquireWatch(id, session.path, false);
-        if (isCancelled()) return;
-        const live = deps.getInternal().sessions[id];
-        if (
-          !live ||
-          live.generation !== generation ||
-          live.hasHydrated ||
-          live.error ||
-          live.trustRequired
-        ) {
-          continue;
-        }
-        if (watchCoordinator.hasWatch(id)) {
-          await hydration.hydrate(id, live.path, generation);
-        } else {
-          deps.applyToSession(id, generation, { isLoading: false });
+        try {
+          await watchCoordinator.acquireWatch(id, session.path, false);
+          if (isCancelled()) {
+            clearUnhydratedLoading([{ id, generation }]);
+            return;
+          }
+          const live = deps.getInternal().sessions[id];
+          if (
+            !live ||
+            live.generation !== generation ||
+            live.hasHydrated ||
+            live.error ||
+            live.trustRequired
+          ) {
+            continue;
+          }
+          if (watchCoordinator.hasWatch(id)) {
+            await hydration.hydrate(id, live.path, generation);
+          } else {
+            deps.applyToSession(id, generation, { isLoading: false });
+          }
+        } catch (err) {
+          clearUnhydratedLoading([{ id, generation }]);
+          diagnostics.warn("repo:background-hydrate", err);
         }
       }
     };
@@ -385,14 +394,41 @@ export function createTabActions(deps: TabActionsDeps) {
       await releaseSession(tab.id, tab.path);
     }
     const revealed = deps.activeSession();
+    let hydrateRevealed: { id: string; path: string; generation: number } | null = null;
     if (revealed) {
-      deps.putSession(deps.bumped(revealed));
+      const bumped = deps.bumped(revealed);
+      const needsHydrate =
+        !revealed.hasHydrated && !revealed.error && !revealed.trustRequired;
+      deps.putSession(needsHydrate ? { ...bumped, isLoading: true } : bumped);
+      if (needsHydrate) {
+        hydrateRevealed = {
+          id: bumped.id,
+          path: bumped.path,
+          generation: bumped.generation,
+        };
+      }
       statusPoller.ensure();
     }
     deps.syncFilterFromSession(deps.activeSession());
     deps.publish();
     deps.revealGraph(deps.activeSession());
     deps.flushPersist();
+    if (hydrateRevealed) {
+      const { id, path, generation } = hydrateRevealed;
+      await watchCoordinator.acquireWatch(id, path, true);
+      watchCoordinator.onActivated(path);
+      const live = deps.getInternal().sessions[id];
+      if (
+        live &&
+        live.generation === generation &&
+        !live.hasHydrated &&
+        !live.error &&
+        !live.trustRequired
+      ) {
+        await hydration.hydrate(id, live.path, generation);
+      }
+      statusPoller.ensure();
+    }
   }
 
   async function grantTrust(id: string): Promise<boolean> {

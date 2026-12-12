@@ -327,6 +327,8 @@ describe("ensureToolsStatus", () => {
 
   const statusCalls = () =>
     vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "cmd_external_tools_status").length;
+  const refreshCalls = () =>
+    vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "cmd_tool_capability_refresh").length;
 
   it("reads once for every concurrent caller without invalidating the capability cache", async () => {
     vi.mocked(invoke).mockImplementation(async (cmd: string) =>
@@ -334,24 +336,25 @@ describe("ensureToolsStatus", () => {
     );
     await Promise.all([ensureToolsStatus(), ensureToolsStatus(), ensureToolsStatus()]);
     expect(statusCalls()).toBe(1);
-    expect(
-      vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "cmd_tool_capability_refresh"),
-    ).toHaveLength(0);
+    expect(refreshCalls()).toBe(0);
     await ensureToolsStatus();
     expect(statusCalls()).toBe(1);
   });
 
   it("does not retry a failed read; refreshToolsStatus invalidates cache and retries", async () => {
-    vi.mocked(invoke).mockRejectedValue(new Error("Unconfigured command"));
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "cmd_tool_capability_refresh") return null;
+      throw new Error("Unconfigured command");
+    });
     expect(await ensureToolsStatus()).toBeNull();
+    expect(statusCalls()).toBe(1);
+    expect(refreshCalls()).toBe(0);
     expect(await ensureToolsStatus()).toBeNull();
-    expect(statusCalls()).toBeLessThanOrEqual(1);
-    const before = vi.mocked(invoke).mock.calls.length;
-    await ensureToolsStatus();
-    expect(vi.mocked(invoke).mock.calls.length).toBe(before);
+    expect(statusCalls()).toBe(1);
+    expect(refreshCalls()).toBe(0);
     await refreshToolsStatus();
-    expect(vi.mocked(invoke).mock.calls.length).toBeGreaterThan(before);
-    expect(vi.mocked(invoke)).toHaveBeenCalledWith("cmd_tool_capability_refresh");
+    expect(refreshCalls()).toBe(1);
+    expect(statusCalls()).toBe(2);
   });
 });
 

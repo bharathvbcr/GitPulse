@@ -430,4 +430,101 @@ describe("post-boot background hydration queue", () => {
     expect(tab1?.watch).toBe("parked");
     expect(tab1?.isLoading).toBe(false);
   });
+
+  it("clears loading on a claimed tab when cancelled while acquireWatch is in flight", async () => {
+    const storage = seedPersisted(4, 0);
+    let releaseWatch: (() => void) | null = null;
+    const base = backend();
+    const invoke: InvokeFn = async (cmd, args) => {
+      if (cmd === "cmd_watch_repo" && String(args?.repoPath ?? "") === repo(1)) {
+        await new Promise<void>((resolve) => {
+          releaseWatch = resolve;
+        });
+      }
+      return base.invoke(cmd, args);
+    };
+    const store = makeStore(invoke, storage);
+    await store.restoreWorkspace();
+
+    const draining = store.hydrateBackgroundTabs({ concurrency: 1 });
+    await vi.waitFor(() => expect(releaseWatch).not.toBeNull());
+
+    store.cancelBackgroundHydration();
+    releaseWatch!();
+    await draining;
+
+    // Both the in-flight claimed tab (repo(1)) and unclaimed tabs (repo(2), repo(3))
+    // must have isLoading cleared after cancellation.
+    for (const i of [1, 2, 3]) {
+      const tab = get(store).openTabs.find((t) => t.path === repo(i));
+      expect(tab?.isLoading).toBe(false);
+    }
+    expect(base.reads).toEqual([repo(0)]);
+  });
+
+  it("recovers from a background acquireWatch rejection without stranding remaining tabs", async () => {
+    const storage = seedPersisted(4, 0);
+    const base = backend();
+    const invoke: InvokeFn = async (cmd, args) => {
+      if (cmd === "cmd_watch_repo" && String(args?.repoPath ?? "") === repo(1)) {
+        throw new Error("watch setup failed");
+      }
+      return base.invoke(cmd, args);
+    };
+    const store = makeStore(invoke, storage);
+    await store.restoreWorkspace();
+
+    await expect(store.hydrateBackgroundTabs({ concurrency: 1 })).resolves.toBeUndefined();
+
+    // Failed tab cleared its loading state instead of spinning forever.
+    const tab1 = get(store).openTabs.find((t) => t.path === repo(1));
+    expect(tab1?.isLoading).toBe(false);
+    // Subsequent queued tabs still hydrated.
+    expect(base.reads).toContain(repo(2));
+    expect(base.reads).toContain(repo(3));
+  });
+
+  it("hydrates the revealed successor when closing the active tab before background hydration reaches it", async () => {
+    // Restore [repo(0), repo(1), repo(2), repo(3), repo(4)] with repo(4) active.
+    // Closing repo(4) reveals repo(3) while workers are busy on repo(0..2).
+    const storage = seedPersisted(5, 4);
+    const statusCalls = new Map<string, number>();
+    const gates: Array<() => void> = [];
+    const base = backend();
+    const invoke: InvokeFn = async (cmd, args) => {
+      const path = String(args?.repoPath ?? "");
+      if (cmd === "cmd_get_status") {
+        statusCalls.set(path, (statusCalls.get(path) ?? 0) + 1);
+        if (path === repo(0) || path === repo(1) || path === repo(2)) {
+          await new Promise<void>((resolve) => {
+            gates.push(resolve);
+          });
+        }
+      }
+      return base.invoke(cmd, args);
+    };
+    const store = makeStore(invoke, storage);
+    await store.restoreWorkspace();
+    expect(get(store).currentPath).toBe(repo(4));
+    expect(statusCalls.get(repo(3))).toBeUndefined();
+
+    const draining = store.hydrateBackgroundTabs({ concurrency: 3 });
+    await vi.waitFor(() => expect(gates).toHaveLength(3));
+
+    // Close active tab repo(4), revealing repo(3) while repo(3) is still queued.
+    const tab4 = get(store).openTabs.find((t) => t.path === repo(4))!;
+    await store.closeTab(tab4.id);
+
+    expect(get(store).currentPath).toBe(repo(3));
+    const tab3 = get(store).openTabs.find((t) => t.path === repo(3));
+    expect(tab3?.isLoading).toBe(false);
+    expect(statusCalls.get(repo(3))).toBe(1);
+
+    // Let background workers finish; repo(3) must not be hydrated a second time.
+    gates.splice(0).forEach((release) => release());
+    await draining;
+
+    expect(statusCalls.get(repo(3))).toBe(1);
+    expect(get(store).openTabs.find((t) => t.path === repo(3))?.isLoading).toBe(false);
+  });
 });

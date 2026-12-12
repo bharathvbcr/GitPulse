@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
-import { runBootSequence, type BootStepDeps, type BootStepName } from "./bootSequence";
+import {
+  completeBootReadiness,
+  runBootSequence,
+  type BootStepDeps,
+  type BootStepName,
+} from "./bootSequence";
 import { createListenerTracker } from "../dom/listenerTracker";
 
 /**
@@ -246,8 +251,7 @@ describe("runBootSequence", () => {
     expect(h2.log).toContain("unlisten-repo-changed");
   });
 
-  it("attaches repo-changed and runs open-pending and recent-menu after foreground restore before background hydration begins", async () => {
-    let backgroundQueued = false;
+  it("runs open-pending, recent-menu, repo-changed-listen, and cmd_main_ready before background hydration", async () => {
     const h = createHarness({
       takePendingOpen: async () => {
         h.log.push("take-pending-open");
@@ -255,19 +259,36 @@ describe("runBootSequence", () => {
       },
       restoreWorkspace: async () => {
         h.log.push("restore-foreground");
-        backgroundQueued = true;
       },
     });
-    await runBootSequence(h.deps, [...RECENTS], {} as never);
-    // Simulate App.svelte invoking cmd_main_ready and then draining background tabs.
-    h.log.push("cmd-main-ready");
-    if (backgroundQueued) {
-      h.log.push("hydrate-background");
-    }
+    const bootPromise = runBootSequence(h.deps, [...RECENTS], {} as never);
+    await completeBootReadiness({
+      isTauri: true,
+      bootPromise,
+      readyPromises: [
+        Promise.resolve().then(() => {
+          h.log.push("ready-listener");
+        }),
+      ],
+      isDisposed: () => false,
+      signalMainReady: async () => {
+        h.log.push("cmd-main-ready");
+      },
+      clearWakeSkeletonHint: () => {
+        h.log.push("clear-wake-skeleton");
+      },
+      hydrateBackgroundTabs: async () => {
+        h.log.push("hydrate-background");
+      },
+      onError: (step, err) => {
+        h.log.push(`error:${step}:${String(err)}`);
+      },
+    });
 
     expect(h.log).toEqual([
       "subscribe-native-shell",
       "track",
+      "ready-listener",
       "take-pending-open",
       "restore-foreground",
       "open-repo:/repos/external",
@@ -275,25 +296,92 @@ describe("runBootSequence", () => {
       "listen-repo-changed",
       "track",
       "cmd-main-ready",
+      "clear-wake-skeleton",
       "hydrate-background",
     ]);
   });
 
-  it("safe mode skips both foreground workspace restore and any queued background hydration", async () => {
-    let backgroundQueued = false;
+  it("safe mode skips foreground restore so background hydration has no restored tabs to drain", async () => {
+    const queuedTabs: string[] = [];
     const h = createHarness({
       safeMode: async () => true,
       restoreWorkspace: async () => {
         h.log.push("restore-foreground");
-        backgroundQueued = true;
+        queuedTabs.push("/repos/a");
       },
     });
-    await runBootSequence(h.deps, [...RECENTS], {} as never);
-    if (backgroundQueued) {
-      h.log.push("hydrate-background");
-    }
+    const bootPromise = runBootSequence(h.deps, [...RECENTS], {} as never);
+    await completeBootReadiness({
+      isTauri: true,
+      bootPromise,
+      readyPromises: [],
+      isDisposed: () => false,
+      signalMainReady: async () => {
+        h.log.push("cmd-main-ready");
+      },
+      clearWakeSkeletonHint: () => {
+        h.log.push("clear-wake-skeleton");
+      },
+      hydrateBackgroundTabs: async () => {
+        for (const path of queuedTabs) {
+          h.log.push(`hydrate-background:${path}`);
+        }
+      },
+      onError: (step, err) => {
+        h.log.push(`error:${step}:${String(err)}`);
+      },
+    });
+
     expect(h.log).not.toContain("restore-foreground");
-    expect(h.log).not.toContain("hydrate-background");
+    expect(h.log.some((entry) => entry.startsWith("hydrate-background:"))).toBe(false);
     expect(h.log).toContain("listen-repo-changed");
+    expect(h.log).toContain("cmd-main-ready");
+  });
+
+  it("skips background hydration when disposed and reports background hydration failures", async () => {
+    const log: string[] = [];
+    const errors: Array<{ step: string; err: unknown }> = [];
+    let disposed = false;
+
+    await completeBootReadiness({
+      isTauri: true,
+      bootPromise: Promise.resolve(),
+      readyPromises: [],
+      isDisposed: () => disposed,
+      signalMainReady: async () => {
+        log.push("cmd-main-ready");
+        disposed = true;
+      },
+      clearWakeSkeletonHint: () => {
+        log.push("clear-wake-skeleton");
+      },
+      hydrateBackgroundTabs: async () => {
+        log.push("hydrate-background");
+      },
+      onError: (step, err) => errors.push({ step, err }),
+    });
+    expect(log).toEqual(["cmd-main-ready", "clear-wake-skeleton"]);
+    expect(errors).toEqual([]);
+
+    const boom = new Error("background failed");
+    await completeBootReadiness({
+      isTauri: false,
+      bootPromise: Promise.resolve(),
+      readyPromises: [],
+      isDisposed: () => false,
+      signalMainReady: async () => {
+        log.push("unexpected-main-ready");
+      },
+      clearWakeSkeletonHint: () => {
+        log.push("non-tauri-clear");
+      },
+      hydrateBackgroundTabs: async () => {
+        throw boom;
+      },
+      onError: (step, err) => errors.push({ step, err }),
+    });
+    expect(log).toContain("non-tauri-clear");
+    expect(log).not.toContain("unexpected-main-ready");
+    expect(errors).toEqual([{ step: "background-hydrate", err: boom }]);
   });
 });
