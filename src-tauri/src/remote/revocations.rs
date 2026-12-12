@@ -174,6 +174,8 @@ mod macos_data_protection {
     };
     use zeroize::Zeroizing;
 
+    type CFStringRef = CFTypeRef;
+    type CFDictionaryRef = CFTypeRef;
     type OSStatus = i32;
 
     const ERR_SEC_SUCCESS: OSStatus = 0;
@@ -183,16 +185,16 @@ mod macos_data_protection {
 
     #[link(name = "Security", kind = "framework")]
     extern "C" {
-        static kSecClass: CFTypeRef;
-        static kSecClassGenericPassword: CFTypeRef;
-        static kSecAttrService: CFTypeRef;
-        static kSecAttrAccount: CFTypeRef;
-        static kSecAttrAccessGroup: CFTypeRef;
-        static kSecUseDataProtectionKeychain: CFTypeRef;
-        static kSecReturnData: CFTypeRef;
-        static kSecMatchLimit: CFTypeRef;
-        static kSecMatchLimitOne: CFTypeRef;
-        fn SecItemCopyMatching(query: CFTypeRef, result: *mut CFTypeRef) -> OSStatus;
+        static kSecClass: CFStringRef;
+        static kSecClassGenericPassword: CFStringRef;
+        static kSecAttrService: CFStringRef;
+        static kSecAttrAccount: CFStringRef;
+        static kSecAttrAccessGroup: CFStringRef;
+        static kSecUseDataProtectionKeychain: CFStringRef;
+        static kSecReturnData: CFStringRef;
+        static kSecMatchLimit: CFStringRef;
+        static kSecMatchLimitOne: CFStringRef;
+        fn SecItemCopyMatching(query: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
     }
 
     fn cf_string(s: &str) -> Result<OwnedCf, TrustAnchorError> {
