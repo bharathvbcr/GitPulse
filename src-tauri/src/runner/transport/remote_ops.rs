@@ -661,6 +661,23 @@ pub fn read_regular_file_fifo_safe(
     Ok(out)
 }
 
+fn normalize_atomic_write_target(path: &Path) -> Result<std::borrow::Cow<'_, Path>, RunnerRefusal> {
+    let Some(parent) = path.parent() else {
+        return Err(RunnerRefusal::new(
+            Code::InvalidConfig,
+            "Target file path has no parent directory.",
+        ));
+    };
+    // A bare relative filename (e.g. `Path::new("notes.txt")`) has an empty
+    // parent; qualify it with `.` so the shared writer stages it in the
+    // current working directory as before.
+    if parent.as_os_str().is_empty() {
+        Ok(std::borrow::Cow::Owned(Path::new(".").join(path)))
+    } else {
+        Ok(std::borrow::Cow::Borrowed(path))
+    }
+}
+
 /// Atomically writes `data` to `path` via a sibling `0600` temp file and
 /// `rename`, refusing FIFOs, symlinks, sockets, devices, and directories at
 /// `path` before touching disk.
@@ -677,21 +694,12 @@ pub fn write_file_atomic_0600(path: &Path, data: &[u8]) -> Result<(), RunnerRefu
     if let Ok(existing) = std::fs::symlink_metadata(path) {
         refuse_non_regular_metadata(&existing, "edit")?;
     }
-    if path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .is_none()
-    {
-        return Err(RunnerRefusal::new(
-            Code::InvalidConfig,
-            "Target file path has no parent directory.",
-        ));
-    }
+    let target = normalize_atomic_write_target(path)?;
     let options = crate::atomic_file::PrivateWriteOptions {
         create_parent_dir: false,
         ..crate::atomic_file::PrivateWriteOptions::DURABLE
     };
-    crate::atomic_file::write_private_atomic(path, data, options).map_err(|err| {
+    crate::atomic_file::write_private_atomic(&target, data, options).map_err(|err| {
         use crate::atomic_file::AtomicWriteError;
         match err {
             AtomicWriteError::MissingParent { .. } => RunnerRefusal::new(
@@ -969,5 +977,38 @@ mod tests {
         let script = build_remote_file_read_script("/srv/app/file.txt", 4096).unwrap();
         assert!(script.contains("[ -p \"$p\" ]"));
         assert!(script.contains("[ -L \"$p\" ]"));
+    }
+
+    #[test]
+    fn write_file_atomic_0600_normalizes_bare_relative_and_handles_long_basenames() {
+        assert_eq!(
+            normalize_atomic_write_target(Path::new(""))
+                .unwrap_err()
+                .code,
+            Code::InvalidConfig
+        );
+        assert_eq!(
+            normalize_atomic_write_target(Path::new("/"))
+                .unwrap_err()
+                .code,
+            Code::InvalidConfig
+        );
+        assert_eq!(
+            normalize_atomic_write_target(Path::new("notes.txt"))
+                .unwrap()
+                .as_ref(),
+            Path::new("./notes.txt")
+        );
+        assert_eq!(
+            normalize_atomic_write_target(Path::new("./notes.txt"))
+                .unwrap()
+                .as_ref(),
+            Path::new("./notes.txt")
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let long_target = dir.path().join("x".repeat(250));
+        write_file_atomic_0600(&long_target, b"long-name-ok").unwrap();
+        assert_eq!(std::fs::read(&long_target).unwrap(), b"long-name-ok");
     }
 }

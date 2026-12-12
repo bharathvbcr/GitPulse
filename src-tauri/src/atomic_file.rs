@@ -14,6 +14,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_TEMP_ATTEMPTS: usize = 16;
 
+/// Maximum UTF-8 byte length of the target-derived stem embedded in the
+/// sibling temporary filename. Combined with the leading `.` and worst-case
+/// `.{u32::MAX}.{u64::MAX}.tmp` suffix (37 bytes), the staging component stays
+/// <= 101 bytes — well within the 255-byte POSIX `NAME_MAX` limit even when
+/// the target basename itself is near 255 bytes.
+const MAX_TEMP_STEM_BYTES: usize = 64;
+
 static FALLBACK_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Options controlling [`write_private_atomic`].
@@ -161,12 +168,28 @@ fn next_temp_nonce() -> u64 {
     }
 }
 
-fn temp_path_for(parent: &Path, target: &Path) -> PathBuf {
-    let stem = target
+fn bounded_temp_stem(target: &Path) -> &str {
+    let raw = target
         .file_name()
         .and_then(|n| n.to_str())
         .filter(|s| !s.is_empty())
         .unwrap_or("state");
+    if raw.len() <= MAX_TEMP_STEM_BYTES {
+        return raw;
+    }
+    let mut end = MAX_TEMP_STEM_BYTES;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    if end == 0 {
+        "state"
+    } else {
+        &raw[..end]
+    }
+}
+
+fn temp_path_for(parent: &Path, target: &Path) -> PathBuf {
+    let stem = bounded_temp_stem(target);
     let pid = std::process::id();
     let nonce = next_temp_nonce();
     // Base-10 `<pid>.<nonce>.tmp` suffix keeps temp names compatible with
@@ -397,5 +420,33 @@ mod tests {
 
         let io_err: io::Error = err.into();
         assert_ne!(io_err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn writes_long_ascii_and_multibyte_utf8_basenames_within_fs_limits() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let long_ascii = "a".repeat(250);
+        let ascii_target = dir.path().join(&long_ascii);
+        let ascii_tmp = temp_path_for(dir.path(), &ascii_target);
+        assert!(
+            ascii_tmp.file_name().unwrap().len() <= 255,
+            "temp basename must stay within 255-byte component limit"
+        );
+        write_private_atomic(&ascii_target, b"long-ascii", PrivateWriteOptions::DURABLE).unwrap();
+        assert_eq!(fs::read(&ascii_target).unwrap(), b"long-ascii");
+
+        // 1 ASCII byte + 62 4-byte emoji = 249 UTF-8 bytes; truncation at
+        // MAX_TEMP_STEM_BYTES lands mid-character and must walk back safely.
+        let long_utf8 = format!("a{}", "🦀".repeat(62));
+        assert_eq!(long_utf8.len(), 249);
+        let utf8_target = dir.path().join(&long_utf8);
+        let utf8_tmp = temp_path_for(dir.path(), &utf8_target);
+        assert!(
+            utf8_tmp.file_name().unwrap().len() <= 255,
+            "UTF-8 temp basename must stay within 255-byte component limit"
+        );
+        write_private_atomic(&utf8_target, b"long-utf8", PrivateWriteOptions::DURABLE).unwrap();
+        assert_eq!(fs::read(&utf8_target).unwrap(), b"long-utf8");
     }
 }
