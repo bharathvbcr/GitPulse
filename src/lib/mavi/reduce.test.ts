@@ -210,6 +210,54 @@ describe("approvals and live changes", () => {
     expect(changes[0]!.edits[0]!.hunks[0]!.newStart).toBe(3);
     expect(allTurnTotals(state, "/repo").get(1)).toEqual({ files: 2, added: 1, removed: 1 });
   });
+
+  it("reduces mavi_turn_checkpoint start and end events into ThreadState.turnCheckpoints", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", turn: 1, text: "fix auth" }));
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "mavi_turn_checkpoint",
+        turn: 1,
+        event: "turn_start",
+        outcome: "captured",
+        id: "0000000001000001",
+        ref_name: "refs/gitpulse/turns/key/0000000001000001",
+        commit: "aaaa",
+        tree: "bbbb",
+        omissions: { untracked_found: 1, untracked_admitted: 0, env_files: 1 },
+        reason: null,
+      }),
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "mavi_turn_checkpoint",
+        turn: 1,
+        event: "turn_end",
+        outcome: "captured",
+        id: "0000000001000002",
+        ref_name: "refs/gitpulse/turns/key/0000000001000002",
+        commit: "cccc",
+        tree: "dddd",
+        omissions: { untracked_found: 0, untracked_admitted: 0, env_files: 0 },
+        reason: null,
+      }),
+    );
+    expect(state.turnCheckpoints[1]?.start).toMatchObject({
+      event: "turn_start",
+      outcome: "captured",
+      id: "0000000001000001",
+      refName: "refs/gitpulse/turns/key/0000000001000001",
+    });
+    expect(state.turnCheckpoints[1]?.start?.omissions?.env_files).toBe(1);
+    expect(state.turnCheckpoints[1]?.end).toMatchObject({
+      event: "turn_end",
+      outcome: "captured",
+      id: "0000000001000002",
+      refName: "refs/gitpulse/turns/key/0000000001000002",
+    });
+  });
 });
 
 describe("rows", () => {

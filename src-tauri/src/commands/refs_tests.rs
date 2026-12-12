@@ -121,3 +121,62 @@ fn restore_turn_checkpoint_and_non_standard_ref_inventory_commands_work() {
         .expect("query turn.checkpoint.restore event");
     assert!(count >= 1, "expected turn.checkpoint.restore ledger event");
 }
+
+#[test]
+fn restore_turn_checkpoint_paths_command_restores_selected_paths_only() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = dir.path();
+    crate::test_support::git_in(repo, &["init", "-b", "main", "."]);
+    crate::test_support::git_in(repo, &["config", "user.name", "Tester"]);
+    crate::test_support::git_in(repo, &["config", "user.email", "test@example.com"]);
+    std::fs::write(repo.join("a.txt"), "a-v1\n").unwrap();
+    std::fs::write(repo.join("b.txt"), "b-v1\n").unwrap();
+    crate::test_support::git_in(repo, &["add", "a.txt", "b.txt"]);
+    crate::test_support::git_in(repo, &["commit", "-m", "init"]);
+    crate::test_support::trust_repo(repo);
+
+    let repo_str = repo.to_str().unwrap().to_string();
+    let capture = crate::engine::turn_checkpoint::capture_turn_checkpoint(
+        &repo_str,
+        &crate::engine::turn_checkpoint::CaptureRequest {
+            event: crate::engine::turn_checkpoint::TurnEvent::TurnEnd,
+            session_id: Some("sess-paths"),
+            label: Some("turn 1"),
+        },
+        &crate::engine::turn_checkpoint::CaptureConfig::production(),
+    );
+    let cp_ref = capture.ref_name.expect("checkpoint ref created");
+
+    std::fs::write(repo.join("a.txt"), "a-v2\n").unwrap();
+    std::fs::write(repo.join("b.txt"), "b-v2\n").unwrap();
+
+    let refused = tauri::async_runtime::block_on(cmd_restore_turn_checkpoint_paths(
+        repo_str.clone(),
+        None,
+        cp_ref.clone(),
+        vec!["a.txt".to_string()],
+        Some(false),
+    ));
+    assert!(refused.is_err());
+
+    let restored = tauri::async_runtime::block_on(cmd_restore_turn_checkpoint_paths(
+        repo_str,
+        None,
+        cp_ref.clone(),
+        vec!["a.txt".to_string()],
+        Some(true),
+    ))
+    .expect("cmd_restore_turn_checkpoint_paths with force");
+
+    assert_eq!(restored.checkpoint_ref, cp_ref);
+    assert_eq!(restored.restored_paths, vec!["a.txt".to_string()]);
+    assert!(restored.removed_paths.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(repo.join("a.txt")).unwrap(),
+        "a-v1\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("b.txt")).unwrap(),
+        "b-v2\n"
+    );
+}

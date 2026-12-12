@@ -19,6 +19,7 @@
     CircleCheck,
     CircleStop,
     CircleX,
+    History,
     Info,
     LoaderCircle,
     TriangleAlert,
@@ -67,6 +68,7 @@
     summaryError = null,
     onAnswer,
     onShowTurn,
+    onRestoreTurn,
     onOpenFile,
     onOpenAttachment,
     onRegenerateSummary,
@@ -86,6 +88,7 @@
     summaryError?: string | null;
     onAnswer: (requestId: string, decision: "allow" | "deny", message?: string) => Promise<void>;
     onShowTurn: (turn: number) => void;
+    onRestoreTurn?: (turn: number) => void;
     onOpenFile: (path: string) => void;
     onOpenAttachment?: (relPath: string) => void;
     onRegenerateSummary?: () => void;
@@ -428,6 +431,8 @@
           {@const end = row.item}
           {@const turnTotal = totals.get(end.turn)}
           {@const files = thread.turnFiles[end.turn]}
+          {@const turnCp = thread.turnCheckpoints[end.turn]}
+          {@const hasCheckpoint = Boolean(root && (turnCp?.end?.refName || turnCp?.start?.refName))}
           <div class="mavi-row mavi-turn-end flex flex-wrap items-center gap-2 text-meta text-textMuted">
             {#if end.interrupted}
               <CircleStop size={12} class="text-warn shrink-0" aria-hidden="true" />
@@ -447,6 +452,21 @@
               </button>
             {:else if files && !files.available}
               <span>· changes outside edit tools not tracked</span>
+            {/if}
+            {#if hasCheckpoint && onRestoreTurn}
+              <button
+                type="button"
+                class="gp-btn ml-auto"
+                data-variant="ghost"
+                data-size="sm"
+                data-testid="mavi-timeline-restore-turn"
+                disabled={working}
+                title={working ? "Wait for the current turn or approval to finish before restoring" : `Preview and restore files to Turn ${end.turn}`}
+                onclick={() => onRestoreTurn(end.turn)}
+              >
+                <History size={12} aria-hidden="true" />
+                <span>Restore turn</span>
+              </button>
             {/if}
             {#if end.summary?.needsAction}
               <div class="mavi-next w-full flex items-start gap-1.5 text-meta">

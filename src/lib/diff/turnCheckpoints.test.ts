@@ -11,9 +11,14 @@ import {
   filterTurnCheckpoints,
   formatOmissionSummary,
   formatRelativeTurnTime,
+  getTurnCheckpointSettings,
   listTurnCheckpoints,
+  parseTurnCheckpointDiff,
   restoreTurnCheckpoint,
+  restoreTurnCheckpointPaths,
+  saveTurnCheckpointSettings,
   totalOmittedFiles,
+  undoOpSnapshotBySeq,
   type Omissions,
   type TurnCheckpointSummary,
 } from "./turnCheckpoints";
@@ -67,6 +72,12 @@ describe("turnCheckpoints IPC wrappers", () => {
       worktreePath: "/tmp/wt",
       force: true,
     });
+    await restoreTurnCheckpointPaths("/tmp/repo", "refs/gitpulse/turns/key/001", ["src/auth.ts"], {
+      worktreePath: "/tmp/wt",
+      force: true,
+    });
+    await getTurnCheckpointSettings();
+    await saveTurnCheckpointSettings({ enabled: true });
     expect(invoke.mock.calls).toEqual([
       ["cmd_list_turn_checkpoints", { repoPath: "/tmp/repo", limit: 25 }],
       ["cmd_diff_turn_checkpoint", { repoPath: "/tmp/repo", id: "turn-001", against: "turn-000" }],
@@ -79,7 +90,86 @@ describe("turnCheckpoints IPC wrappers", () => {
           force: true,
         },
       ],
+      [
+        "cmd_restore_turn_checkpoint_paths",
+        {
+          repoPath: "/tmp/repo",
+          worktreePath: "/tmp/wt",
+          checkpointRef: "refs/gitpulse/turns/key/001",
+          paths: ["src/auth.ts"],
+          force: true,
+        },
+      ],
+      ["cmd_turn_checkpoint_settings"],
+      ["cmd_turn_checkpoint_settings_save", { settings: { enabled: true } }],
     ]);
+  });
+
+  it("undoes an op snapshot by seq using CAS ref expectations", async () => {
+    invoke.mockReset();
+    invoke.mockResolvedValueOnce({
+      entries: [
+        {
+          seq: 7,
+          refs: [{ refname: "refs/heads/main", current_oid: "abc123" }],
+        },
+      ],
+    });
+    invoke.mockResolvedValueOnce({});
+    await undoOpSnapshotBySeq("/tmp/repo", 7);
+    expect(invoke.mock.calls).toEqual([
+      ["cmd_list_op_snapshots", { repoPath: "/tmp/repo", limit: 50 }],
+      [
+        "cmd_undo_op_snapshot",
+        {
+          repoPath: "/tmp/repo",
+          plan: {
+            seq: 7,
+            expected_refs: [{ refname: "refs/heads/main", expected_oid: "abc123" }],
+            confirm_dirty: true,
+          },
+        },
+      ],
+    ]);
+  });
+
+  it("parses multi-file checkpoint diffs into modified and added_after entries", () => {
+    const patch = [
+      "diff --git a/src/lib/auth.ts b/src/lib/auth.ts",
+      "index 111..222 100644",
+      "--- a/src/lib/auth.ts",
+      "+++ b/src/lib/auth.ts",
+      "@@ -41,2 +41,3 @@ export function verifyToken(token: string) {",
+      "   const decoded = jwt.decode(token);",
+      "-  if (!decoded) return null;",
+      "+  if (!decoded || !decoded.exp) return null;",
+      "+  const leeway = 30;",
+      "diff --git a/src/lib/session.ts b/src/lib/session.ts",
+      "new file mode 100644",
+      "index 0000000..3333333",
+      "--- /dev/null",
+      "+++ b/src/lib/session.ts",
+      "@@ -0,0 +1,2 @@",
+      "+export const TTL = 60;",
+      "+export function createSession() {}",
+    ].join("\n");
+    const parsed = parseTurnCheckpointDiff(patch);
+    expect(parsed).toHaveLength(2);
+    expect(parsed[0]).toMatchObject({
+      path: "src/lib/auth.ts",
+      kind: "modified",
+      added: 2,
+      removed: 1,
+      binary: false,
+    });
+    expect(parsed[0]!.hunks).toHaveLength(1);
+    expect(parsed[1]).toMatchObject({
+      path: "src/lib/session.ts",
+      kind: "added_after",
+      added: 2,
+      removed: 0,
+      binary: false,
+    });
   });
 });
 

@@ -1,6 +1,6 @@
 //! Turn checkpoints: the files of a worktree as they stood at an agent turn
-//! boundary, kept as a commit under a hidden ref so they can be listed and
-//! diffed later. Capture, list and diff only: nothing here restores anything.
+//! boundary, kept as a commit under a hidden ref so they can be listed, diffed,
+//! and restored (whole-turn or path-scoped) with pre-restore op snapshots.
 //!
 //! A checkpoint is `commit-tree` over a tree built from a private copy of the
 //! worktree's index (so Git's stat cache is reused and unchanged files are not
@@ -1483,6 +1483,22 @@ pub struct TurnCheckpointRestore {
     pub forced: bool,
 }
 
+/// Result of restoring a selected set of worktree paths to a turn checkpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnCheckpointPathsRestore {
+    pub checkpoint_ref: String,
+    pub commit: String,
+    pub tree: String,
+    pub branch: Option<String>,
+    pub head_before: Option<String>,
+    pub head_after: Option<String>,
+    pub op_snapshot_ref: String,
+    pub op_snapshot_seq: u64,
+    pub forced: bool,
+    pub restored_paths: Vec<String>,
+    pub removed_paths: Vec<String>,
+}
+
 fn validate_turn_checkpoint_ref(checkpoint_ref: &str) -> Result<(), String> {
     if checkpoint_ref.len() > MAX_REFERENCE_NAME_LENGTH {
         return Err(format!(
@@ -1679,6 +1695,239 @@ pub fn restore_turn_checkpoint(
         op_snapshot_ref: op_snapshot.op_ref,
         op_snapshot_seq: op_snapshot.seq,
         forced: force,
+    })
+}
+
+fn ensure_no_symlink_escape(wt_canon: &Path, rel_path: &str) -> Result<(), String> {
+    let mut current = wt_canon.to_path_buf();
+    for component in Path::new(rel_path).components() {
+        match component {
+            std::path::Component::CurDir => continue,
+            std::path::Component::Normal(part) => {
+                if part == ".git" {
+                    return Err(format!("refusing to restore git metadata path: {rel_path}"));
+                }
+                current.push(part);
+                if let Ok(meta) = std::fs::symlink_metadata(&current) {
+                    if meta.file_type().is_symlink() {
+                        let resolved = std::fs::canonicalize(&current).map_err(|_| {
+                            format!(
+                                "refusing to restore through dangling or unreadable symlink: {rel_path}"
+                            )
+                        })?;
+                        if !resolved.starts_with(wt_canon) {
+                            return Err(format!("path escapes worktree via symlink: {rel_path}"));
+                        }
+                    }
+                }
+            }
+            _ => return Err(format!("invalid relative path: {rel_path}")),
+        }
+    }
+    Ok(())
+}
+
+fn validate_restore_paths(wt_canon: &Path, paths: &[String]) -> Result<Vec<String>, String> {
+    if paths.is_empty() {
+        return Err("at least one path is required for path-scoped checkpoint restore".into());
+    }
+    let mut seen = HashSet::with_capacity(paths.len());
+    let mut validated = Vec::with_capacity(paths.len());
+    for raw in paths {
+        let trimmed = raw.trim();
+        if !crate::mavi::worktree::safe_relative(trimmed) {
+            return Err(format!("unsafe restore path rejected: {raw}"));
+        }
+        let normalized = Path::new(trimmed)
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(part) => part.to_str(),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        if normalized.is_empty() || !crate::mavi::worktree::safe_relative(&normalized) {
+            return Err(format!("unsafe restore path rejected: {raw}"));
+        }
+        ensure_no_symlink_escape(wt_canon, &normalized)?;
+        if seen.insert(normalized.clone()) {
+            validated.push(normalized);
+        }
+    }
+    Ok(validated)
+}
+
+fn list_paths_in_tree(
+    worktree: &Path,
+    tree: &str,
+    paths: &[String],
+) -> Result<HashSet<String>, String> {
+    let mut args = vec!["ls-tree", "-r", "-z", "--name-only", tree, "--"];
+    args.extend(paths.iter().map(String::as_str));
+    let finished = run(worktree, &args)?;
+    if !finished.success {
+        return Err(format!("git ls-tree failed: {}", stderr_text(&finished)));
+    }
+    let out = String::from_utf8_lossy(&finished.stdout);
+    Ok(out
+        .split('\0')
+        .filter(|entry| !entry.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+fn list_tracked_paths(worktree: &Path, paths: &[String]) -> Result<HashSet<String>, String> {
+    if paths.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let mut args = vec!["ls-files", "-z", "--"];
+    args.extend(paths.iter().map(String::as_str));
+    let finished = run(worktree, &args)?;
+    if !finished.success {
+        return Err(format!("git ls-files failed: {}", stderr_text(&finished)));
+    }
+    let out = String::from_utf8_lossy(&finished.stdout);
+    Ok(out
+        .split('\0')
+        .filter(|entry| !entry.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+/// Restores a selected set of paths in `worktree_path` to `checkpoint_ref`
+/// while keeping `HEAD` attached to its branch and leaving all other files
+/// untouched.
+///
+/// Paths present in the checkpoint tree are restored via `git checkout <tree> -- <paths>`.
+/// Tracked paths absent from the checkpoint tree are removed via `git rm -f -- <paths>`.
+/// Untracked files absent from the checkpoint tree (such as omitted `.env*` or
+/// secret-flagged files) are never deleted.
+pub fn restore_turn_checkpoint_paths(
+    repo: &Path,
+    worktree_path: &Path,
+    checkpoint_ref: &str,
+    paths: &[String],
+    force: bool,
+) -> Result<TurnCheckpointPathsRestore, String> {
+    validate_turn_checkpoint_ref(checkpoint_ref)?;
+
+    let repo_str = repo
+        .to_str()
+        .ok_or_else(|| "repository path is not valid UTF-8".to_string())?;
+    let wt_str = worktree_path
+        .to_str()
+        .ok_or_else(|| "worktree path is not valid UTF-8".to_string())?;
+    let repo_canon = validate_repo(repo_str).map_err(|e| e.message().to_string())?;
+    let wt_canon = validate_repo(wt_str).map_err(|e| e.message().to_string())?;
+    if !wt_canon.join(".git").exists() {
+        return Err("cannot restore checkpoint into a bare repository".into());
+    }
+    let repo_common = resolve_git_common_dir(&repo_canon).map_err(|e| e.message().to_string())?;
+    let wt_common = resolve_git_common_dir(&wt_canon).map_err(|e| e.message().to_string())?;
+    if repo_common != wt_common {
+        return Err("worktree does not belong to the specified repository".into());
+    }
+
+    let validated_paths = validate_restore_paths(&wt_canon, paths)?;
+
+    // Preflight checks before recording an op snapshot so refused calls do not
+    // pollute `refs/gitpulse/ops/*`.
+    let _ = resolve_exact_turn_ref(&repo_canon, checkpoint_ref)?;
+    ensure_no_parked_op(&wt_canon)?;
+    if !force && working_tree_has_user_changes(&wt_canon)? {
+        return Err(
+            "working tree has uncommitted changes; pass force=true to overwrite them".into(),
+        );
+    }
+
+    let wt_canon_str = wt_canon
+        .to_str()
+        .ok_or_else(|| "worktree path is not valid UTF-8".to_string())?;
+    let op_snapshot = GitWriter::record_op_snapshot_with_limits(
+        wt_canon_str,
+        "turn_checkpoint.restore_paths",
+        None,
+        None,
+        crate::ledger::ids::now_millis(),
+        MAX_OPS,
+        OP_EXPIRY_SECS,
+    )
+    .map_err(|e| e.message().to_string())?;
+
+    let lock = repo_mutation_lock(&repo_canon);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    ensure_no_parked_op(&wt_canon)?;
+    if !force && working_tree_has_user_changes(&wt_canon)? {
+        return Err(
+            "working tree became dirty before restore; pass force=true to overwrite".into(),
+        );
+    }
+    for path in &validated_paths {
+        ensure_no_symlink_escape(&wt_canon, path)?;
+    }
+
+    let commit = resolve_exact_turn_ref(&repo_canon, checkpoint_ref)?;
+    let (tree, _) = commit_tree_and_parent(&repo_canon, &commit)?;
+    validate_oid(&tree).map_err(|e| e.message().to_string())?;
+
+    let branch_before = resolve_branch(&wt_canon)?;
+    let head_before = resolve_head(&wt_canon)?;
+
+    let in_tree = list_paths_in_tree(&wt_canon, &tree, &validated_paths)?;
+    let mut to_restore = Vec::new();
+    let mut absent_from_tree = Vec::new();
+    for path in &validated_paths {
+        if in_tree.contains(path) {
+            to_restore.push(path.clone());
+        } else {
+            absent_from_tree.push(path.clone());
+        }
+    }
+
+    // Only tracked files absent from the checkpoint tree are removed; untracked
+    // files (including omitted .env*, secret-flagged, and oversized files) are
+    // preserved untouched.
+    let tracked_absent = list_tracked_paths(&wt_canon, &absent_from_tree)?;
+    let to_remove: Vec<String> = absent_from_tree
+        .into_iter()
+        .filter(|path| tracked_absent.contains(path))
+        .collect();
+
+    if !to_restore.is_empty() {
+        let mut checkout_args = vec!["checkout", tree.as_str(), "--"];
+        checkout_args.extend(to_restore.iter().map(String::as_str));
+        run_ok(&wt_canon, &checkout_args)?;
+    }
+
+    if !to_remove.is_empty() {
+        let mut rm_args = vec!["rm", "-f", "--"];
+        rm_args.extend(to_remove.iter().map(String::as_str));
+        run_ok(&wt_canon, &rm_args)?;
+    }
+
+    let branch_after = resolve_branch(&wt_canon)?;
+    let head_after = resolve_head(&wt_canon)?;
+    if branch_after != branch_before {
+        return Err(format!(
+            "HEAD branch attachment changed unexpectedly during restore ({branch_before:?} -> {branch_after:?})"
+        ));
+    }
+
+    Ok(TurnCheckpointPathsRestore {
+        checkpoint_ref: checkpoint_ref.to_string(),
+        commit,
+        tree,
+        branch: branch_after,
+        head_before,
+        head_after,
+        op_snapshot_ref: op_snapshot.op_ref,
+        op_snapshot_seq: op_snapshot.seq,
+        forced: force,
+        restored_paths: to_restore,
+        removed_paths: to_remove,
     })
 }
 

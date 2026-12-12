@@ -15,6 +15,7 @@
  * - `result.total_cost_usd` is cumulative; a turn's cost is the difference.
  * - Unknown line types are skipped, never an error.
  */
+import type { Omissions } from "../diff/turnCheckpoints";
 import { MAVI_MODES } from "./client";
 import type {
   AssistantItem,
@@ -22,6 +23,7 @@ import type {
   MaviAttachmentInfo,
   MaviAttachmentKind,
   MaviHunk,
+  MaviTurnCheckpoint,
   ThinkingItem,
   ThreadState,
   TimelineItem,
@@ -48,6 +50,7 @@ export function emptyThread(): ThreadState {
     backgroundTasks: [],
     lineAt: null,
     turnFiles: {},
+    turnCheckpoints: {},
     stderr: [],
     ended: null,
     lastSeq: 0,
@@ -591,6 +594,45 @@ function onMavi(state: ThreadState, line: Json): void {
         reason: str(line.reason),
       };
       break;
+    case "mavi_turn_checkpoint": {
+      const turn = num(line.turn) === null ? state.turn : num(line.turn)! + scratchOf(state).turnBase;
+      const rawEvent = str(line.event);
+      if (rawEvent !== "turn_start" && rawEvent !== "turn_end") break;
+      const rawOmissions = obj(line.omissions);
+      const omissions: Omissions | null = rawOmissions
+        ? {
+            untracked_found: num(rawOmissions.untracked_found) ?? 0,
+            untracked_admitted: num(rawOmissions.untracked_admitted) ?? 0,
+            env_files: num(rawOmissions.env_files) ?? 0,
+            secret_flagged: num(rawOmissions.secret_flagged) ?? 0,
+            unreadable_or_special: num(rawOmissions.unreadable_or_special) ?? 0,
+            too_large: num(rawOmissions.too_large) ?? 0,
+            nested_repos: num(rawOmissions.nested_repos) ?? 0,
+            tool_state: num(rawOmissions.tool_state) ?? 0,
+            wholesale: str(rawOmissions.wholesale),
+            wholesale_detail: str(rawOmissions.wholesale_detail),
+            cap_files: num(rawOmissions.cap_files) ?? 0,
+            cap_bytes: num(rawOmissions.cap_bytes) ?? 0,
+            found_bytes: num(rawOmissions.found_bytes) ?? 0,
+          }
+        : null;
+      const cp: MaviTurnCheckpoint = {
+        event: rawEvent,
+        outcome: str(line.outcome) ?? "unknown",
+        id: str(line.id),
+        refName: str(line.ref_name),
+        commit: str(line.commit),
+        tree: str(line.tree),
+        omissions,
+        reason: str(line.reason),
+      };
+      const existing = state.turnCheckpoints[turn] ?? { start: null, end: null };
+      state.turnCheckpoints[turn] =
+        rawEvent === "turn_start"
+          ? { start: cp, end: existing.end }
+          : { start: existing.start, end: cp };
+      break;
+    }
     case "mavi_stderr": {
       const text = str(line.text);
       if (text) {
