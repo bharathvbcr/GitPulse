@@ -238,6 +238,14 @@ export interface TerminalListing {
    * absent claims nothing.
    */
   isolation?: EffectiveIsolation;
+  /** Daemon-owned workspace identifier when bound to a protocol 7 pane tree. */
+  workspace_id?: string;
+  /** Daemon-owned window identifier when bound to a protocol 7 pane tree. */
+  window_id?: string;
+  /** Daemon-owned leaf pane identifier when bound to a protocol 7 pane tree. */
+  pane_id?: string;
+  /** Daemon-owned layout tree identifier for reconstructing exact split topology. */
+  layout_tree_id?: string;
 }
 
 /**

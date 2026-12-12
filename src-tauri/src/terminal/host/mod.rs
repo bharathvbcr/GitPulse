@@ -10,13 +10,23 @@
 //! the previous protocol through [`compat_v4`], a frozen copy of its frames, so
 //! a protocol bump does not orphan the sessions that host still holds.
 
+#[cfg(unix)]
 pub mod client;
 pub mod compat_v4;
+pub mod layout;
+#[cfg(unix)]
 pub mod legacy;
 pub mod proto;
+#[cfg(unix)]
 mod receipts;
+#[cfg(unix)]
 pub mod server;
+#[cfg(windows)]
+#[path = "server_windows.rs"]
+pub mod server;
+#[cfg(unix)]
 mod transcripts;
+pub mod windows_pipe;
 
 use std::path::PathBuf;
 

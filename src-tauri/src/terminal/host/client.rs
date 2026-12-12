@@ -872,7 +872,13 @@ impl HostClient {
             .starting
             .insert(session.clone(), Instant::now());
         let reply = conn
-            .call(Request::Spawn { request }, &[], SPAWN_DEADLINE)
+            .call(
+                Request::Spawn {
+                    request: Box::new(request),
+                },
+                &[],
+                SPAWN_DEADLINE,
+            )
             .and_then(|value| {
                 serde_json::from_value::<SpawnReply>(value).map_err(|e| {
                     format!("The terminal host answered in a form this app cannot read: {e}")
@@ -956,6 +962,7 @@ impl HostClient {
             .call(
                 Request::Write {
                     session: session.to_owned(),
+                    flags: 0,
                 },
                 bytes,
                 CALL_DEADLINE,
@@ -1146,6 +1153,78 @@ impl HostClient {
             },
             CALL_DEADLINE,
         )
+    }
+
+    /// Creates a daemon-owned window in `workspace_id` bound to `session_id` (protocol 7).
+    pub fn create_window(
+        &self,
+        workspace_id: impl Into<String>,
+        window_id: Option<String>,
+        pane_id: Option<String>,
+        session_id: impl Into<String>,
+        title: Option<String>,
+    ) -> Result<proto::WindowCreated, String> {
+        self.call(
+            Request::CreateWindow {
+                workspace_id: workspace_id.into(),
+                window_id,
+                pane_id,
+                session_id: session_id.into(),
+                title,
+            },
+            CALL_DEADLINE,
+        )
+    }
+
+    /// Splits `target_pane_id` inside `window_id` along `direction` (protocol 7).
+    #[allow(clippy::too_many_arguments)]
+    pub fn split_pane(
+        &self,
+        workspace_id: impl Into<String>,
+        window_id: impl Into<String>,
+        target_pane_id: impl Into<String>,
+        new_pane_id: Option<String>,
+        session_id: impl Into<String>,
+        direction: proto::SplitDirection,
+        ratio_permille: Option<u16>,
+    ) -> Result<proto::PaneSplit, String> {
+        self.call(
+            Request::SplitPane {
+                workspace_id: workspace_id.into(),
+                window_id: window_id.into(),
+                target_pane_id: target_pane_id.into(),
+                new_pane_id,
+                session_id: session_id.into(),
+                direction,
+                ratio_permille,
+            },
+            CALL_DEADLINE,
+        )
+    }
+
+    /// Closes `pane_id` inside `window_id` and collapses its parent split (protocol 7).
+    pub fn close_pane(
+        &self,
+        workspace_id: impl Into<String>,
+        window_id: impl Into<String>,
+        pane_id: impl Into<String>,
+    ) -> Result<proto::PaneClosed, String> {
+        self.call(
+            Request::ClosePane {
+                workspace_id: workspace_id.into(),
+                window_id: window_id.into(),
+                pane_id: pane_id.into(),
+            },
+            CALL_DEADLINE,
+        )
+    }
+
+    /// Fetches the daemon-owned workspace, window, and pane tree snapshot (protocol 7).
+    pub fn get_layout_snapshot(
+        &self,
+        workspace_id: Option<String>,
+    ) -> Result<proto::LayoutSnapshot, String> {
+        self.call(Request::GetLayoutSnapshot { workspace_id }, CALL_DEADLINE)
     }
 
     /// Best-effort mirror of `SessionStart` metadata into `gitpulse-ptyd` so an
@@ -2166,6 +2245,7 @@ impl Inner {
             if !answering {
                 let request = Request::Write {
                     session: session.to_owned(),
+                    flags: 0,
                 };
                 if let Err(error) = conn.send(request, &report, None) {
                     log::warn!(target: "terminal", "a hosted terminal's cursor report was not sent: {error}");

@@ -177,6 +177,26 @@ const NO_TS_MIRROR = new Map<string, string>([
     "part of a terminal host spawn request (app to gitpulse-ptyd); the frontend spawns with repoPath/startDir or a task run id and never sees it",
   ],
   [
+    "ClientRole",
+    "terminal::host::proto wire type (app/CLI to waylode-ptyd over the host socket or pipe); both ends are Rust, and no Tauri IPC command or event carries it",
+  ],
+  [
+    "SplitDirection",
+    "terminal::host::proto wire type for daemon-owned pane split trees (app to waylode-ptyd); both ends are Rust, no Tauri IPC command or event carries it, and the TS SplitDirection union in src/lib/terminal/splitTree.ts is unrelated",
+  ],
+  [
+    "PaneNode",
+    "internally tagged terminal::host::proto enum for daemon-owned pane split trees (waylode-ptyd to app); both ends are Rust, and no Tauri IPC command or event carries it",
+  ],
+  [
+    "MandatoryIntegrityLevel",
+    "terminal::host::windows_pipe transport security enum configuring the Windows Named Pipe SACL; internal to Rust host transport and never crosses the Tauri IPC boundary",
+  ],
+  [
+    "TransportEndpoint",
+    "internally tagged terminal::host::windows_pipe enum describing the daemon's Unix socket or Windows Named Pipe endpoint; internal to Rust host transport and never crosses the Tauri IPC boundary",
+  ],
+  [
     "LaneRole",
     "campaign model (engine/campaign_formal.rs): read by agents over MCP (`waylode_campaign_audit`, waylode://campaign) and by the waylode-worktree CLI; no Tauri command returns it and the frontend has no consumer",
   ],
