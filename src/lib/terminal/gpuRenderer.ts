@@ -618,6 +618,16 @@ export interface GpuRenderer {
   lose(source?: unknown): void;
   /** Rebuilds the glyph atlas for a display-metrics change; a no-op without a context. */
   clearAtlas(): void;
+  /**
+   * Deliberately releases the current WebGL context (if any) without counting
+   * against `GPU_LOSS_BUDGET` or firing `onContextLoss`, runs `onReleased`
+   * while no context is attached (for example to rebuild `XTerm` with a new
+   * `allowTransparency` mode, optionally returning updated `attach`/`refresh`
+   * hooks for the new terminal), and reattaches if the session still wants WebGL.
+   */
+  reconfigure(
+    onReleased?: () => { attach?: () => GpuAddon; refresh?: () => void } | void,
+  ): GpuState;
   state(): GpuState;
   /** The session is closing: release the context without marking it lost. */
   dispose(): void;
@@ -648,6 +658,8 @@ export function createGpuRenderer(deps: {
 }): GpuRenderer {
   const slots = deps.slots ?? gpuSlots;
   const policy = () => deps.policy ?? gpuPolicy;
+  let attachFn = deps.attach;
+  let refreshFn = deps.refresh;
   let state: GpuState = "dom";
   let addon: GpuAddon | null = null;
   let lossListener: { dispose(): void } | null = null;
@@ -743,7 +755,7 @@ export function createGpuRenderer(deps: {
     clearWait();
     let created: GpuAddon;
     try {
-      created = deps.attach();
+      created = attachFn();
     } catch (error) {
       slots.give();
       if (isRecoverableWebglAttachError(error)) {
@@ -767,7 +779,7 @@ export function createGpuRenderer(deps: {
 
   const repaint = () => {
     try {
-      deps.refresh?.();
+      refreshFn?.();
     } catch {
       // A repaint that cannot be requested (the terminal is going away) must
       // not unwind the lifecycle; the next output repaints.
@@ -896,6 +908,23 @@ export function createGpuRenderer(deps: {
       } catch {
         // The atlas is rebuilt on the next draw anyway.
       }
+    },
+    reconfigure(onReleased?: () => { attach?: () => GpuAddon; refresh?: () => void } | void) {
+      if (closed) return state;
+      const shouldReattach = wanted && !final;
+      clearRecover();
+      clearWait();
+      // Deliberate release: drops the old addon, frees its WebGL context, and
+      // returns its pool slot without calling `recordLoss` or `notifyLoss`.
+      release();
+      if (state === "webgl") set("dom");
+      const nextHooks = onReleased?.();
+      if (nextHooks?.attach) attachFn = nextHooks.attach;
+      if (nextHooks?.refresh) refreshFn = nextHooks.refresh;
+      if (!closed && shouldReattach && wanted && !final) {
+        attempt();
+      }
+      return state;
     },
     state: () => state,
     dispose() {

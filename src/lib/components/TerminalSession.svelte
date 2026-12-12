@@ -6,6 +6,7 @@
   import { displayName, sameRepo, type PathIdentityOptions } from "../repos/paths";
   import type { LinkAction } from "../terminal/links";
   import type { ResolvedPathTarget } from "../files/explorerFolder";
+  import { formatHex, oklchToRgb } from "../ui/color/oklch";
 
   interface TermDims {
     cols: number;
@@ -62,17 +63,53 @@
    * Anything already hex, or any form this cannot read, is passed through
    * untouched: xterm's own parser is a better judge of it than a guess is.
    */
+  function parseOklchAngle(token: string): number {
+    const trimmed = token.trim().toLowerCase();
+    if (trimmed === "none") return 0;
+    if (trimmed.endsWith("deg")) return Number.parseFloat(trimmed.slice(0, -3));
+    if (trimmed.endsWith("rad")) return (Number.parseFloat(trimmed.slice(0, -3)) * 180) / Math.PI;
+    if (trimmed.endsWith("grad")) return Number.parseFloat(trimmed.slice(0, -4)) * 0.9;
+    if (trimmed.endsWith("turn")) return Number.parseFloat(trimmed.slice(0, -4)) * 360;
+    return Number(trimmed);
+  }
+
+  function parseOklchAlpha(token: string): number {
+    const trimmed = token.trim().toLowerCase();
+    if (trimmed === "none") return 0;
+    if (trimmed.endsWith("%")) return Number.parseFloat(trimmed.slice(0, -1)) / 100;
+    return Number(trimmed);
+  }
+
   export function hexColor(value: string): string {
     // `transparent` is a keyword, not a function, and it takes the canvas path
     // too -- where it samples alpha 0 and throws just as `rgba(…, 0.5)` does.
     if (value === "transparent") return "#00000000";
+    const byte = (n: number) =>
+      Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, "0");
+    const oklchMatch = value.match(/^oklch\(\s*([^)]+)\s*\)$/i);
+    if (oklchMatch) {
+      const [coordsPart, alphaPart, extra] = oklchMatch[1].split("/");
+      if (extra !== undefined) return value;
+      const coords = coordsPart.trim().split(/\s+/).filter(Boolean);
+      if (coords.length !== 3) return value;
+      const lRaw = coords[0].toLowerCase();
+      const cRaw = coords[1].toLowerCase();
+      const l = lRaw === "none" ? 0 : lRaw.endsWith("%") ? Number.parseFloat(lRaw.slice(0, -1)) / 100 : Number(lRaw);
+      const c = cRaw === "none" ? 0 : cRaw.endsWith("%") ? Number.parseFloat(cRaw.slice(0, -1)) * 0.004 : Number(cRaw);
+      const h = parseOklchAngle(coords[2]);
+      const alpha = alphaPart !== undefined ? parseOklchAlpha(alphaPart) : 1;
+      if (!Number.isFinite(l) || !Number.isFinite(c) || !Number.isFinite(h) || !Number.isFinite(alpha)) {
+        return value;
+      }
+      const hex = formatHex(oklchToRgb({ l, c, h }));
+      const opacity = alpha >= 1 ? "" : byte(alpha * 255);
+      return `${hex}${opacity}`;
+    }
     const channels = value.match(/^rgba?\(([^)]+)\)$/i);
     if (!channels) return value;
     const parts = channels[1].split(/[\s,/]+/).filter(Boolean).map(Number);
     if (parts.length < 3 || parts.slice(0, 3).some((n) => !Number.isFinite(n))) return value;
     const alpha = parts.length > 3 && Number.isFinite(parts[3]) ? parts[3] : 1;
-    const byte = (n: number) =>
-      Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, "0");
     const opacity = alpha >= 1 ? "" : byte(alpha * 255);
     return `#${parts.slice(0, 3).map(byte).join("")}${opacity}`;
   }
@@ -102,40 +139,55 @@
    * `--gp-ansi-*` overrides).
    */
   export function buildTermTheme(v: (name: string, fallback: string) => string): Record<string, string> {
-    const accent = v("--accent-color", "#809eff");
-    const fg = v("--text-primary", "#e9edf8");
+    const accent = hexColor(v("--accent-color", "#809eff"));
+    const fg = hexColor(v("--text-primary", "#e9edf8"));
     const bg = hexColor(v("--bg-terminal", "#141a29"));
-    const muted = v("--text-muted", "#8b949e");
-    const red = v("--gp-ansi-red", v("--color-danger", "#f87171"));
-    const green = v("--gp-ansi-green", v("--color-ok", "#34d399"));
-    const yellow = v("--gp-ansi-yellow", v("--color-warn", "#fbbf24"));
-    const blue = v("--gp-ansi-blue", v("--color-info", "#60a5fa"));
-    const magenta = v("--gp-ansi-magenta", v("--c-syntax-keyword", "#c084fc"));
-    const cyan = v("--gp-ansi-cyan", v("--c-syntax-type", "#22d3ee"));
+    const muted = hexColor(v("--text-muted", "#8b949e"));
+    const red = hexColor(v("--gp-ansi-red", v("--color-danger", "#f87171")));
+    const green = hexColor(v("--gp-ansi-green", v("--color-ok", "#34d399")));
+    const yellow = hexColor(v("--gp-ansi-yellow", v("--color-warn", "#fbbf24")));
+    const blue = hexColor(v("--gp-ansi-blue", v("--color-info", "#60a5fa")));
+    const magenta = hexColor(v("--gp-ansi-magenta", v("--c-syntax-keyword", "#c084fc")));
+    const cyan = hexColor(v("--gp-ansi-cyan", v("--c-syntax-type", "#22d3ee")));
     return {
       background: bg,
       foreground: fg,
       cursor: accent,
       // The glyph drawn INSIDE a block cursor, so it is a foreground and stays
       // opaque even when the surface behind it does not.
-      cursorAccent: v("--bg-surface", "#141a29"),
+      cursorAccent: hexColor(v("--bg-surface", "#141a29")),
       selectionBackground: hexWithAlpha(accent, 0.32),
-      black: v("--gp-ansi-black", v("--bg-surface", "#1e293b")),
+      black: hexColor(v("--gp-ansi-black", v("--bg-surface", "#1e293b"))),
       red,
       green,
       yellow,
       blue,
       magenta,
       cyan,
-      white: v("--gp-ansi-white", fg),
-      brightBlack: v("--gp-ansi-bright-black", muted),
-      brightRed: v("--gp-ansi-bright-red", red),
-      brightGreen: v("--gp-ansi-bright-green", green),
-      brightYellow: v("--gp-ansi-bright-yellow", yellow),
-      brightBlue: v("--gp-ansi-bright-blue", blue),
-      brightMagenta: v("--gp-ansi-bright-magenta", magenta),
-      brightCyan: v("--gp-ansi-bright-cyan", cyan),
-      brightWhite: v("--gp-ansi-bright-white", fg),
+      white: hexColor(v("--gp-ansi-white", fg)),
+      brightBlack: hexColor(v("--gp-ansi-bright-black", muted)),
+      brightRed: hexColor(v("--gp-ansi-bright-red", red)),
+      brightGreen: hexColor(v("--gp-ansi-bright-green", green)),
+      brightYellow: hexColor(v("--gp-ansi-bright-yellow", yellow)),
+      brightBlue: hexColor(v("--gp-ansi-bright-blue", blue)),
+      brightMagenta: hexColor(v("--gp-ansi-bright-magenta", magenta)),
+      brightCyan: hexColor(v("--gp-ansi-bright-cyan", cyan)),
+      brightWhite: hexColor(v("--gp-ansi-bright-white", fg)),
+    };
+  }
+
+  /**
+   * Search highlight decoration colours read from theme tokens and normalised
+   * to hex for xterm's search addon.
+   */
+  export function buildSearchDecorations(v: (name: string, fallback: string) => string) {
+    const match = hexColor(v("--gp-term-search-match", "#b79538"));
+    const active = hexColor(v("--gp-term-search-active", "#809eff"));
+    return {
+      matchBorder: match,
+      matchOverviewRuler: match,
+      activeMatchBorder: active,
+      activeMatchColorOverviewRuler: active,
     };
   }
 
@@ -865,6 +917,123 @@
 
   /** The palette on the terminal now, so an unchanged one is not set again. */
   let appliedTheme: Record<string, string> | null = null;
+  /** The `allowTransparency` mode the active XTerm instance was constructed with. */
+  let termAllowTransparency = false;
+  /** Coalesces rapid transparency toggles (e.g. dragging appearance controls) to prevent WebGL context churn. */
+  const TRANSPARENCY_REBUILD_DEBOUNCE_MS = 120;
+  let transparencyRebuildTimer: ReturnType<typeof setTimeout> | null = null;
+  /** True while swapping the frontend XTerm instance; live PTY chunks queue until restore finishes. */
+  let rebuildingTerm = false;
+  const rebuildOutputQueue: PaintToken[] = [];
+  let bindHelperTextarea: ((t: XTerm, host: HTMLElement) => void) | null = null;
+  let unbindHelperTextarea: (() => void) | null = null;
+
+  function cancelTransparencyRebuild() {
+    if (transparencyRebuildTimer !== null) {
+      clearTimeout(transparencyRebuildTimer);
+      transparencyRebuildTimer = null;
+    }
+  }
+
+  function scheduleTransparencyRebuild() {
+    cancelTransparencyRebuild();
+    transparencyRebuildTimer = setTimeout(() => {
+      transparencyRebuildTimer = null;
+      rebuildTermForTransparency();
+    }, TRANSPARENCY_REBUILD_DEBOUNCE_MS);
+  }
+
+  /**
+   * Rebuilds only the frontend `XTerm` instance when `allowTransparency` flips
+   * (e.g. glass <-> Reduce Transparency), keeping the backend PTY alive and at
+   * the same grid size. Scrollback is serialized and written back synchronously
+   * before any queued PTY output chunks flush, so live bytes are never dropped
+   * or reordered.
+   *
+   * Note: active text selections and alternate-screen TUI state may reset on a
+   * transparency-mode rebuild because `SerializeAddon` captures primary buffer
+   * state.
+   */
+  function rebuildTermForTransparency() {
+    if (disposed || !term || !container || !opened) return;
+    const next = termTheme();
+    const wantTransparency = isTranslucentHexColor(next.background);
+    if (wantTransparency === termAllowTransparency) {
+      if (!sameTheme(appliedTheme, next)) {
+        appliedTheme = next;
+        term.options.theme = next;
+        gpu?.clearAtlas();
+      }
+      return;
+    }
+    const host = container;
+    const oldTerm = term;
+    const prevCols = oldTerm.cols;
+    const prevRows = oldTerm.rows;
+    const wasFocused = Boolean(oldTerm.textarea && document.activeElement === oldTerm.textarea);
+    const prevFindOpen = findOpen;
+    const prevQuery = query;
+    let snapshot = "";
+    try {
+      snapshot = serializeAddon?.serialize() ?? "";
+    } catch {
+      snapshot = "";
+    }
+    rebuildingTerm = true;
+    const swap = () => {
+      unbindHelperTextarea?.();
+      scrollFeel?.detach();
+      scrollFeel = null;
+      linkProvider?.dispose();
+      linkProvider = null;
+      commandDecorations.clear();
+      commandBlocks.clear();
+      hasCompletedBlock = false;
+      hasActiveSelection = false;
+      searchKey = null;
+      oldTerm.dispose();
+      term = null;
+      searchAddon = null;
+      serializeAddon = null;
+      const created = ensureTerm({ cols: prevCols, rows: prevRows });
+      if (!created || disposed) return;
+      created.open(host);
+      host.setAttribute("data-cell-pin", pinCellAdvance(created) ? "on" : "off");
+      host.setAttribute("data-grid", `${created.cols}x${created.rows}`);
+      scrollFeel = createScrollFeel(created, {
+        enabled: () => get(interfaceStore).terminalSmoothWheel,
+        onSample: wheelDiagnostic(),
+      });
+      bindHelperTextarea?.(created, host);
+      if (snapshot) created.write(snapshot);
+      return {
+        attach: () => attachWebglAddon(created, () => new WebglAddon()),
+        refresh: () => created.refresh(0, created.rows - 1),
+      };
+    };
+    try {
+      if (gpu) {
+        revealingGpu = true;
+        try {
+          gpu.reconfigure(swap);
+        } finally {
+          revealingGpu = false;
+        }
+      } else {
+        swap();
+      }
+    } finally {
+      rebuildingTerm = false;
+      if (rebuildOutputQueue.length > 0) {
+        const queued = rebuildOutputQueue.splice(0);
+        for (const token of queued) paintOutput(token);
+      }
+    }
+    if (!disposed && term) {
+      if (prevFindOpen && prevQuery) runFind(false, true);
+      if (wasFocused) term.focus();
+    }
+  }
 
   /**
    * The one place a palette reaches xterm. Called from the store effect and
@@ -888,14 +1057,22 @@
     );
   }
 
+  function syncTransparencyMode(background: string | undefined): boolean {
+    if (isTranslucentHexColor(background) !== termAllowTransparency) {
+      scheduleTransparencyRebuild();
+      return true;
+    }
+    cancelTransparencyRebuild();
+    return false;
+  }
+
   function applyTheme() {
     if (!term) return;
     const nextFont = resolvedTermFontFamily();
     const fontChanged = term.options.fontFamily !== nextFont;
-    if (fontChanged) {
-      term.options.fontFamily = nextFont;
-    }
+    if (fontChanged) term.options.fontFamily = nextFont;
     const next = termTheme();
+    if (syncTransparencyMode(next.background)) return;
     if (sameTheme(appliedTheme, next)) {
       if (fontChanged) gpu?.clearAtlas();
       return;
@@ -1429,9 +1606,10 @@
     return terminalScrollbackFor({ launcher, taskRunId }, get(interfaceStore));
   }
 
-  function ensureTerm(): XTerm | null {
+  function ensureTerm(dims?: { cols: number; rows: number }): XTerm | null {
     if (term) return term;
     const created = new XTerm({
+      ...(dims ? { cols: dims.cols, rows: dims.rows } : {}),
       fontFamily: resolvedTermFontFamily(),
       fontSize,
       lineHeight: 1.15,
@@ -1718,7 +1896,8 @@
     });
     term = created;
     appliedTheme = termTheme();
-    if (!disposed) {
+    termAllowTransparency = isTranslucentHexColor(appliedTheme.background);
+    if (!disposed && !rebuildingTerm) {
       for (const token of credit.flush()) paintOutput(token);
     }
     return term;
@@ -1794,6 +1973,10 @@
   });
 
   function paintOutput(token: PaintToken) {
+    if (rebuildingTerm && !disposed) {
+      rebuildOutputQueue.push(token);
+      return;
+    }
     const termNow = term;
     if (!termNow || disposed) {
       acknowledgeOutput(token.sessionId, token.release());
@@ -2812,12 +2995,10 @@
     // down for the find, which would otherwise be repinned away from its match, and restored if the view did not move.
     const resumePin = revealPin.suspend();
     const viewportBefore = term?.buffer.active.viewportY;
+    const css = getComputedStyle(document.documentElement);
     const options = {
       caseSensitive, incremental,
-      decorations: {
-        matchBorder: "#b79538", matchOverviewRuler: "#b79538",
-        activeMatchBorder: "#809eff", activeMatchColorOverviewRuler: "#809eff",
-      },
+      decorations: buildSearchDecorations((name, fallback) => css.getPropertyValue(name).trim() || fallback),
     };
     let found = false;
     suppressSelectToCopy = true;
@@ -2983,6 +3164,23 @@
     // No keyup arrives for a key held while focus leaves.
     const onHelperBlur = () => eraseGuard.reset();
     let observedHelper: HTMLTextAreaElement | null = null;
+    unbindHelperTextarea = () => {
+      observedHelper?.removeEventListener("keydown", onXtermKeydown, true);
+      observedHelper?.removeEventListener("blur", onHelperBlur);
+      observedHelper = null;
+    };
+    bindHelperTextarea = (t: XTerm, targetHost: HTMLElement) => {
+      unbindHelperTextarea?.();
+      targetHost.querySelectorAll("textarea.xterm-helper-textarea").forEach((node) => {
+        if (node instanceof HTMLTextAreaElement) hardenHelper(node);
+      });
+      const helper = t.textarea ?? null;
+      if (helper) {
+        observedHelper = helper;
+        helper.addEventListener("keydown", onXtermKeydown, true);
+        helper.addEventListener("blur", onHelperBlur);
+      }
+    };
     /**
      * The canvas reports a lost context the moment it happens. The addon's own
      * `onContextLoss` waits three seconds for a restore first, with a blank
@@ -3231,24 +3429,26 @@
         });
         opened = true;
       }
-      host.querySelectorAll("textarea.xterm-helper-textarea").forEach((node) => {
-        if (node instanceof HTMLTextAreaElement) hardenHelper(node);
-      });
-      const helper = t?.textarea ?? null;
-      if (helper) {
-        observedHelper = helper;
-        helper.addEventListener("keydown", onXtermKeydown, true);
-        helper.addEventListener("blur", onHelperBlur);
-      }
+      if (t) bindHelperTextarea?.(t, host);
       stopResize = observeResize(host, () => {
         if (!disposed) fits.observed();
       });
       refitIfResized("spawn");
     }
     // themeStore publishes before a View Transition applies its CSS. Observe
-    // the actual class/style commit too, including accent and glass changes.
+    // the actual class/style/data-transparency commit too, including accent,
+    // glass, and Reduce Transparency changes.
     themeObserver = new MutationObserver(applyTheme);
-    themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["class", "style"] });
+    themeObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["class", "style", "data-transparency"],
+    });
+    const reducedTransparencyMedia =
+      typeof window !== "undefined" && typeof window.matchMedia === "function"
+        ? window.matchMedia("(prefers-reduced-transparency: reduce)")
+        : null;
+    const onReducedTransparencyChange = () => applyTheme();
+    reducedTransparencyMedia?.addEventListener?.("change", onReducedTransparencyChange);
     lifecycle = createLifecycle();
     let unlistenPeerInbox: (() => void) | null = null;
     if (isTauri()) {
@@ -3310,9 +3510,14 @@
         window.removeEventListener("resize", onWindowResize);
         host.removeEventListener("contextmenu", onViewportContextMenu);
       }
-      observedHelper?.removeEventListener("keydown", onXtermKeydown, true);
-      observedHelper?.removeEventListener("blur", onHelperBlur);
-      observedHelper = null;
+      unbindHelperTextarea?.();
+      unbindHelperTextarea = null;
+      bindHelperTextarea = null;
+      cancelTransparencyRebuild();
+      for (const token of rebuildOutputQueue.splice(0)) {
+        acknowledgeOutput(token.sessionId, token.release());
+      }
+      reducedTransparencyMedia?.removeEventListener?.("change", onReducedTransparencyChange);
       for (const timer of armTimers) clearTimeout(timer);
       armTimers.clear();
       unlistenPeerInbox?.();

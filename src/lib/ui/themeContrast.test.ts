@@ -238,5 +238,66 @@ describe("foundation color roles meet the contrast guard in both themes", () => 
         expect(triplet(theme, name).join(" "), `--${name}`).toBe(result.tokens[`--${name}` as TokenKey]);
       }
     });
+
+    describe("terminal ANSI and search highlight tokens", () => {
+      const terminalBg = triplet(theme, "c-surface");
+      const ANSI_PAIRS = [
+        ["black", "bright-black"],
+        ["red", "bright-red"],
+        ["green", "bright-green"],
+        ["yellow", "bright-yellow"],
+        ["blue", "bright-blue"],
+        ["magenta", "bright-magenta"],
+        ["cyan", "bright-cyan"],
+        ["white", "bright-white"],
+      ] as const;
+
+      function resolveTokenRgb(tokenName: string): Rgb {
+        const match = blocks[theme].match(new RegExp(`--${tokenName}:\\s*([^;]+);`));
+        if (!match) throw new Error(`missing --${tokenName} in the ${theme} theme`);
+        const raw = match[1].trim();
+        const hex = raw.match(/^#([0-9a-f]{6})$/i);
+        if (hex) {
+          const n = Number.parseInt(hex[1], 16);
+          return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+        }
+        const rgbVar = raw.match(/^rgb\(var\(--([a-z0-9-]+)\)\)$/);
+        if (rgbVar) return triplet(theme, rgbVar[1]);
+        const varRef = raw.match(/^var\(--([a-z0-9-]+)\)$/);
+        if (varRef) return resolveTokenRgb(varRef[1]);
+        const oklch = raw.match(/^oklch\(([\d.]+)\s+([\d.]+)\s+([\d.]+)\)$/);
+        if (oklch) return oklchToRgb({ l: Number(oklch[1]), c: Number(oklch[2]), h: Number(oklch[3]) });
+        throw new Error(`unrecognized token syntax for --${tokenName}: ${raw}`);
+      }
+
+      it("keeps all 16 ANSI tokens at >= 4.5:1 contrast against --bg-terminal and distinct bright ANSI 8-15", () => {
+        for (const [normal, bright] of ANSI_PAIRS) {
+          const normalRgb = resolveTokenRgb(`gp-ansi-${normal}`);
+          const brightRgb = resolveTokenRgb(`gp-ansi-${bright}`);
+          expect(
+            contrastRatio(normalRgb, terminalBg),
+            `--gp-ansi-${normal} (${formatHex(normalRgb)}) on ${formatHex(terminalBg)}`,
+          ).toBeGreaterThanOrEqual(TEXT_MIN);
+          expect(
+            contrastRatio(brightRgb, terminalBg),
+            `--gp-ansi-${bright} (${formatHex(brightRgb)}) on ${formatHex(terminalBg)}`,
+          ).toBeGreaterThanOrEqual(TEXT_MIN);
+          expect(
+            formatHex(brightRgb),
+            `--gp-ansi-${bright} must differ from --gp-ansi-${normal}`,
+          ).not.toBe(formatHex(normalRgb));
+        }
+      });
+
+      it("keeps terminal search highlight tokens at >= 3.0:1 contrast against --c-surface", () => {
+        for (const token of ["gp-term-search-match", "gp-term-search-active"] as const) {
+          const rgb = resolveTokenRgb(token);
+          expect(
+            contrastRatio(rgb, terminalBg),
+            `--${token} (${formatHex(rgb)}) on ${formatHex(terminalBg)}`,
+          ).toBeGreaterThanOrEqual(3);
+        }
+      });
+    });
   });
 });

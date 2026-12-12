@@ -1138,7 +1138,7 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     --c-syntax-punctuation: oklch(0.76 0.03 265);
 
     /* Terminal ANSI defaults (overridden by `.waylode-theme.json` / mod themes). */
-    --gp-ansi-black: rgb(var(--c-surface));
+    --gp-ansi-black: rgb(var(--c-text-faint));
     --gp-ansi-red: rgb(var(--c-danger));
     --gp-ansi-green: rgb(var(--c-ok));
     --gp-ansi-yellow: rgb(var(--c-warn));
@@ -1147,13 +1147,15 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     --gp-ansi-cyan: var(--c-syntax-type);
     --gp-ansi-white: rgb(var(--c-text));
     --gp-ansi-bright-black: rgb(var(--c-text-muted));
-    --gp-ansi-bright-red: rgb(var(--c-danger));
-    --gp-ansi-bright-green: rgb(var(--c-ok));
-    --gp-ansi-bright-yellow: rgb(var(--c-warn));
-    --gp-ansi-bright-blue: rgb(var(--c-info));
-    --gp-ansi-bright-magenta: var(--c-syntax-keyword);
-    --gp-ansi-bright-cyan: var(--c-syntax-type);
-    --gp-ansi-bright-white: rgb(var(--c-text));
+    --gp-ansi-bright-red: #ffb4b5;
+    --gp-ansi-bright-green: #8ee6a4;
+    --gp-ansi-bright-yellow: #ffca66;
+    --gp-ansi-bright-blue: #91d4ff;
+    --gp-ansi-bright-magenta: #e4c2ff;
+    --gp-ansi-bright-cyan: #9ce8f0;
+    --gp-ansi-bright-white: #ffffff;
+    --gp-term-search-match: #d1a63e;
+    --gp-term-search-active: rgb(var(--c-accent));
 
     /* Elevation. Soft, layered, low-contrast — bubbles, not boxes. */
     /* The drop alone, for a surface whose top edge joins another (the view
@@ -1227,22 +1229,24 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     --c-syntax-punctuation: oklch(0.45 0.03 265);
 
     /* Terminal ANSI defaults (overridden by `.waylode-theme.json` / mod themes). */
-    --gp-ansi-black: rgb(var(--c-surface));
+    --gp-ansi-black: #1e2438;
     --gp-ansi-red: rgb(var(--c-danger));
     --gp-ansi-green: rgb(var(--c-ok));
     --gp-ansi-yellow: rgb(var(--c-warn));
     --gp-ansi-blue: rgb(var(--c-info));
     --gp-ansi-magenta: var(--c-syntax-keyword);
     --gp-ansi-cyan: var(--c-syntax-type);
-    --gp-ansi-white: rgb(var(--c-text));
+    --gp-ansi-white: #4b546e;
     --gp-ansi-bright-black: rgb(var(--c-text-muted));
-    --gp-ansi-bright-red: rgb(var(--c-danger));
-    --gp-ansi-bright-green: rgb(var(--c-ok));
-    --gp-ansi-bright-yellow: rgb(var(--c-warn));
-    --gp-ansi-bright-blue: rgb(var(--c-info));
-    --gp-ansi-bright-magenta: var(--c-syntax-keyword);
-    --gp-ansi-bright-cyan: var(--c-syntax-type);
+    --gp-ansi-bright-red: #c12936;
+    --gp-ansi-bright-green: #007d37;
+    --gp-ansi-bright-yellow: #8f5c00;
+    --gp-ansi-bright-blue: #0b6cb8;
+    --gp-ansi-bright-magenta: #8738b8;
+    --gp-ansi-bright-cyan: #006e7d;
     --gp-ansi-bright-white: rgb(var(--c-text));
+    --gp-term-search-match: #8f6200;
+    --gp-term-search-active: rgb(var(--c-accent));
 
     --shadow-card-drop: 0 1px 2px rgb(38 46 76 / 0.06), 0 12px 32px -20px rgb(38 46 76 / 0.25);
     --shadow-card: inset 0 1px 0 rgb(255 255 255 / 0.8), var(--shadow-card-drop);

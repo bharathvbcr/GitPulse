@@ -563,3 +563,70 @@ describe("renderer notifications for the resize log", () => {
     renderer.dispose();
   });
 });
+
+describe("GpuRenderer.reconfigure", () => {
+  it("releases and reattaches WebGL without incrementing GPU_LOSS_BUDGET or firing onContextLoss", () => {
+    const losses = vi.fn();
+    const slots = createGpuSlots(1, 2);
+    const addons: ReturnType<typeof fakeAddon>[] = [];
+    const refreshed: number[] = [];
+    const renderer = createGpuRenderer({
+      attach: (): GpuAddon => { const addon = fakeAddon(); addons.push(addon); return addon; },
+      refresh: () => refreshed.push(0),
+      slots,
+      policy: { ...gpuPolicy, lossBudget: 2, hideGraceMs: GPU_HIDE_GRACE_MS },
+      onContextLoss: losses,
+    });
+
+    expect(renderer.sync(true)).toBe("webgl");
+    expect(addons).toHaveLength(1);
+
+    // Repeat reconfigure more times than lossBudget; must stay webgl with zero losses.
+    for (let i = 1; i <= 5; i += 1) {
+      let stateDuringCallback: GpuState | null = null;
+      const next = renderer.reconfigure(() => {
+        stateDuringCallback = renderer.state();
+        expect(slots.held()).toBe(0);
+        return {
+          attach: (): GpuAddon => { const addon = fakeAddon(); addons.push(addon); return addon; },
+          refresh: () => refreshed.push(i),
+        };
+      });
+      expect(stateDuringCallback).toBe("dom");
+      expect(next).toBe("webgl");
+      expect(addons[i - 1]!.disposed).toBe(1);
+    }
+
+    expect(losses).not.toHaveBeenCalled();
+    expect(renderer.state()).toBe("webgl");
+    expect(slots.held()).toBe(1);
+    expect(refreshed).toEqual([0, 1, 2, 3, 4, 5]);
+    renderer.dispose();
+  });
+
+  it("releases a warm held context without reattaching while hidden", () => {
+    const slots = createGpuSlots(2, 2);
+    const addons: ReturnType<typeof fakeAddon>[] = [];
+    const renderer = createGpuRenderer({
+      attach: (): GpuAddon => { const addon = fakeAddon(); addons.push(addon); return addon; },
+      slots,
+      policy: { ...gpuPolicy, hideGraceMs: GPU_HIDE_GRACE_MS },
+    });
+
+    renderer.sync(true);
+    renderer.sync(false); // holding warm context
+    expect(slots.held()).toBe(1);
+
+    let rebuilt = false;
+    expect(renderer.reconfigure(() => { rebuilt = true; })).toBe("dom");
+    expect(rebuilt).toBe(true);
+    expect(addons[0]!.disposed).toBe(1);
+    expect(slots.held()).toBe(0);
+    expect(addons).toHaveLength(1);
+
+    // Next reveal attaches cleanly.
+    expect(renderer.sync(true)).toBe("webgl");
+    expect(addons).toHaveLength(2);
+    renderer.dispose();
+  });
+});

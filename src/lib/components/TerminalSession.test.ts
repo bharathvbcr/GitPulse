@@ -5,6 +5,8 @@ import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import TerminalSession, {
   MAX_CROSS_REPO_PROBES,
+  buildSearchDecorations,
+  buildTermTheme,
   formatTerminalLinkTitle,
   hexColor,
   isTranslucentHexColor,
@@ -321,6 +323,64 @@ describe("TerminalSession surface colour", () => {
     expect(hexColor("rgb(20, 26)")).toBe("rgb(20, 26)");
   });
 
+  it("converts oklch(...) strings to sRGB #rrggbb or #rrggbbaa", () => {
+    expect(hexColor("oklch(0.8 0.125 305)")).toMatch(/^#[0-9a-f]{6}$/);
+    expect(hexColor("oklch(80% 0.125 305deg)")).toBe(hexColor("oklch(0.8 0.125 305)"));
+    expect(hexColor("oklch(0.8 0.11 205 / 0.5)")).toMatch(/^#[0-9a-f]{6}80$/);
+    expect(hexColor("oklch(0.48 0.15 305)")).toMatch(/^#[0-9a-f]{6}$/);
+    expect(hexColor("oklch(0.455 0.075 205)")).toMatch(/^#[0-9a-f]{6}$/);
+    // Malformed oklch passes through untouched rather than guessing.
+    expect(hexColor("oklch(0.8 0.125)")).toBe("oklch(0.8 0.125)");
+  });
+
+  it("outputs valid #rrggbb or #rrggbbaa for every field in buildTermTheme, including oklch tokens", () => {
+    const tokens: Record<string, string> = {
+      "--accent-color": "rgb(128 158 255)",
+      "--text-primary": "rgb(233 237 248)",
+      "--bg-terminal": "rgb(20 26 41)",
+      "--bg-surface": "rgb(20 26 41)",
+      "--text-muted": "rgb(148 161 190)",
+      "--gp-ansi-black": "rgb(130 143 171)",
+      "--gp-ansi-red": "rgb(255 148 149)",
+      "--gp-ansi-green": "rgb(103 210 131)",
+      "--gp-ansi-yellow": "rgb(239 168 49)",
+      "--gp-ansi-blue": "rgb(100 193 255)",
+      "--gp-ansi-magenta": "oklch(0.8 0.125 305)",
+      "--gp-ansi-cyan": "oklch(0.8 0.11 205)",
+      "--gp-ansi-white": "rgb(233 237 248)",
+      "--gp-ansi-bright-black": "rgb(148 161 190)",
+      "--gp-ansi-bright-red": "#ffb4b5",
+      "--gp-ansi-bright-green": "#8ee6a4",
+      "--gp-ansi-bright-yellow": "#ffca66",
+      "--gp-ansi-bright-blue": "#91d4ff",
+      "--gp-ansi-bright-magenta": "#e4c2ff",
+      "--gp-ansi-bright-cyan": "#9ce8f0",
+      "--gp-ansi-bright-white": "#ffffff",
+    };
+    const theme = buildTermTheme((name, fallback) => tokens[name] ?? fallback);
+    for (const [key, value] of Object.entries(theme)) {
+      expect(value, `theme.${key}`).toMatch(/^#[0-9a-f]{6}([0-9a-f]{2})?$/i);
+    }
+    expect(theme.magenta).not.toContain("oklch");
+    expect(theme.cyan).not.toContain("oklch");
+  });
+
+  it("reads search highlight tokens via hexColor instead of hardcoded light-failing colors", () => {
+    const decorations = buildSearchDecorations((name, fallback) =>
+      ({
+        "--gp-term-search-match": "rgb(143 98 0)",
+        "--gp-term-search-active": "rgb(48 64 175)",
+      })[name] ?? fallback,
+    );
+    expect(decorations).toEqual({
+      matchBorder: "#8f6200",
+      matchOverviewRuler: "#8f6200",
+      activeMatchBorder: "#3040af",
+      activeMatchColorOverviewRuler: "#3040af",
+    });
+    expect(source).toContain("buildSearchDecorations(");
+  });
+
   it("reads the terminal's own token, and enables allowTransparency only when the surface is translucent", () => {
     // `--bg-surface` has a second runtime reader — the graph's node stroke —
     // and a stroke is not a fill. `allowTransparency` must be set before
@@ -335,7 +395,14 @@ describe("TerminalSession surface colour", () => {
     expect(isTranslucentHexColor("#00000000")).toBe(true);
     expect(isTranslucentHexColor("#1238")).toBe(true);
     // The block cursor's glyph colour is a foreground and stays opaque.
-    expect(source).toContain('cursorAccent: v("--bg-surface"');
+    expect(source).toContain('cursorAccent: hexColor(v("--bg-surface"');
+  });
+
+  it("observes data-transparency and prefers-reduced-transparency and rebuilds XTerm cleanly on transparency flips", () => {
+    expect(source).toContain('attributeFilter: ["class", "style", "data-transparency"]');
+    expect(source).toContain('"(prefers-reduced-transparency: reduce)"');
+    expect(source).toContain("gpu.reconfigure(");
+    expect(source).toContain("serializeAddon?.serialize()");
   });
 
   it("opens split file links in hosted worktrees with subdir fallbackPath, passes hintArtifactDir, and clears OSC 7501 badges on clear", () => {
