@@ -12,7 +12,7 @@
   import { askConfirm } from "../../stores/modalStore";
   import { maviStore } from "../../mavi/store.svelte";
   import { stepRailThreadKey } from "../../mavi/triageJump";
-  import { STATUS_LABEL, STATUS_PRIORITY, statusTone, targetLabel, type ThreadRecord } from "../../mavi/threads";
+  import { STATUS_LABEL, STATUS_PRIORITY, backendLabel, statusTone, targetLabel, threadBackend, type ThreadRecord } from "../../mavi/threads";
   import { formatAge } from "../../storage/format";
   import { createAdaptiveTimer } from "../../runtime/adaptiveTimer";
 
@@ -116,13 +116,18 @@
   async function remove(record: ThreadRecord) {
     const summary = maviStore.summaryOf(record);
     const live = !!summary && summary.phase !== "ended";
+    const backend = threadBackend(record);
+    const transcriptNote =
+      backend === "claude"
+        ? ". Claude Code keeps the conversation's transcript" +
+          (record.conversationId ? `, so it can still be resumed in a terminal with its id ${record.conversationId}.` : ".")
+        : ".";
     const ok = await askConfirm({
       title: "Remove this thread",
       message:
         `Removes “${record.title}” from Mavi's list` +
         (live ? " and ends its agent" : "") +
-        ". Claude Code keeps the conversation's transcript" +
-        (record.conversationId ? `, so it can still be resumed in a terminal with its id ${record.conversationId}.` : "."),
+        transcriptNote,
       confirmLabel: "Remove",
     });
     if (ok) maviStore.forget(record.key);
@@ -206,6 +211,7 @@
         {#each group.records as record (record.key)}
           {@const status = maviStore.status(record)}
           {@const tone = statusTone(status)}
+          {@const backend = threadBackend(record)}
           <li
             class="mavi-thread"
             class:mavi-thread-open={maviStore.openKey === record.key}
@@ -250,7 +256,7 @@
                 <span class="min-w-0 flex-1">
                   <span class="block truncate text-xs text-textPrimary">{record.title}</span>
                   <span class="block text-micro" class:text-warn={tone === "warn"} class:text-danger={tone === "danger"} class:text-textMuted={tone !== "warn" && tone !== "danger"}>
-                    {STATUS_LABEL[status]}{record.lastActivityAt ? ` · ${age(record.lastActivityAt)}` : ""}
+                    {#if backend !== "claude"}{backendLabel(backend, record.launcherId)} · {/if}{STATUS_LABEL[status]}{record.lastActivityAt ? ` · ${age(record.lastActivityAt)}` : ""}
                   </span>
                 </span>
               </button>

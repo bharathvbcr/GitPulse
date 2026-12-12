@@ -24,6 +24,7 @@ const host = vi.hoisted(() => {
     sent: [] as { id: string; text: string; attachments?: readonly MaviAttachmentInput[] }[],
     sendError: null as Error | null,
     modes: new Map<string, string>(),
+    backends: new Map<string, string>(),
     setModes: [] as { id: string; mode: string; acknowledged: boolean }[],
     setModeError: null as Error | null,
   };
@@ -42,17 +43,26 @@ vi.mock("./client", () => ({
   },
   maviClient: {
     list: vi.fn(async () => host.live),
-    start: vi.fn(async (request: { repoPath?: string; host?: string; dir?: string; mode: string; resume?: string }) => {
+    start: vi.fn(async (request: { repoPath?: string; host?: string; dir?: string; backend?: string; launcherId?: string; mode: string; resume?: string }) => {
       host.started.push(request);
       host.nextId += 1;
       const id = `s${host.nextId}`;
       host.modes.set(id, request.mode);
+      host.backends.set(id, request.backend ?? "claude");
       const target = request.repoPath ? { kind: "local", root: request.repoPath } : { kind: "ssh", host: request.host, dir: request.dir };
-      return summary(id, { target, mode: request.mode, conversation_id: request.resume ?? null });
+      return summary(id, {
+        backend: request.backend ?? "claude",
+        target,
+        mode: request.mode,
+        conversation_id: request.resume ?? null,
+      });
     }),
     events: vi.fn(async (id: string) => ({
       entries: host.replays.get(id)?.entries ?? [],
-      summary: summary(id, { mode: host.modes.get(id) ?? "ask" }),
+      summary: summary(id, {
+        backend: host.backends.get(id) ?? "claude",
+        mode: host.modes.get(id) ?? "ask",
+      }),
     })),
     send: vi.fn(async (id: string, text: string, attachments?: readonly MaviAttachmentInput[]) => {
       if (host.sendError) throw host.sendError;
@@ -64,7 +74,7 @@ vi.mock("./client", () => ({
       if (host.setModeError) throw host.setModeError;
       host.setModes.push({ id, mode, acknowledged });
       host.modes.set(id, mode);
-      return summary(id, { mode, phase: "idle" });
+      return summary(id, { backend: host.backends.get(id) ?? "claude", mode, phase: "idle" });
     }),
     interrupt: vi.fn(async () => {}),
     stop: vi.fn(async () => {}),
@@ -139,6 +149,7 @@ beforeEach(() => {
   host.sent = [];
   host.sendError = null;
   host.modes.clear();
+  host.backends.clear();
   host.setModes = [];
   host.setModeError = null;
 });
@@ -642,6 +653,75 @@ describe("maviStore", () => {
     expect(buildClientTranscript(tl)).toBe(
       "User: [attached: clip.png]\nUser: Check this [attached: a.ts, docs]",
     );
+  });
+
+  it("forwards backend and launcherId on create and resume, persists them, and keeps in-memory turns on non-Claude resume", async () => {
+    const { THREADS_STORAGE_KEY } = await import("./threads");
+    const store = await freshStore();
+
+    const codexKey = await store.create({
+      target: { kind: "local", repoPath: "/repo" },
+      backend: "codex",
+      mode: "edit",
+      model: "gpt-5-codex",
+      firstMessage: "Audit the diff",
+    });
+    expect(host.started[0]).toMatchObject({
+      repoPath: "/repo",
+      backend: "codex",
+      mode: "edit",
+      model: "gpt-5-codex",
+    });
+    expect(store.record(codexKey)).toMatchObject({ backend: "codex", mode: "edit", model: "gpt-5-codex" });
+
+    host.entries!("s1", [{ seq: 1, line: line({ type: "mavi_user", text: "Audit the diff", turn: 1 }) }]);
+    host.status!(summary("s1", { backend: "codex", phase: "ended", conversation_id: "codex-thread-99" }));
+
+    // Stop-and-resume mode change + resume forwards backend and non-UUID conversation id,
+    // and keeps the in-memory timeline turns instead of clearing them.
+    await store.setMode(codexKey, "inspect");
+    await store.resume(codexKey);
+    expect(host.started[1]).toMatchObject({
+      repoPath: "/repo",
+      backend: "codex",
+      mode: "inspect",
+      resume: "codex-thread-99",
+    });
+    host.entries!("s2", [{ seq: 1, line: line({ type: "mavi_user", text: "Continue", turn: 1 }) }]);
+    expect(store.timelines[codexKey]!.items.filter((i) => i.kind === "user").map((i) => i.turn)).toEqual([1, 2]);
+
+    // ACP thread forwards both backend: "acp" and launcherId on create and resume.
+    const acpKey = await store.create({
+      target: { kind: "local", repoPath: "/repo" },
+      backend: "acp",
+      launcherId: "opencode-local",
+      mode: "ask",
+      firstMessage: "Hello ACP",
+    });
+    expect(host.started[2]).toMatchObject({
+      repoPath: "/repo",
+      backend: "acp",
+      launcherId: "opencode-local",
+      mode: "ask",
+    });
+    expect(store.record(acpKey)).toMatchObject({ backend: "acp", launcherId: "opencode-local" });
+
+    host.status!(summary("s3", { backend: "acp", phase: "ended", conversation_id: "acp-session-7" }));
+    await store.resume(acpKey);
+    expect(host.started[3]).toMatchObject({
+      repoPath: "/repo",
+      backend: "acp",
+      launcherId: "opencode-local",
+      resume: "acp-session-7",
+    });
+
+    const persisted = JSON.parse(storage.getItem(THREADS_STORAGE_KEY)!) as Array<Record<string, unknown>>;
+    expect(persisted.find((r) => r.key === codexKey)).toMatchObject({ backend: "codex", conversationId: "codex-thread-99" });
+    expect(persisted.find((r) => r.key === acpKey)).toMatchObject({
+      backend: "acp",
+      launcherId: "opencode-local",
+      conversationId: "acp-session-7",
+    });
   });
 });
 

@@ -21,11 +21,14 @@ export interface SlashCommandItem {
   readonly requiresStartPage?: boolean;
 }
 
+export type ComposerAgentKind = "claude" | "codex" | "acp" | "agy";
+
 export interface AgentModelOption {
   readonly id: string;
-  readonly agent: "claude" | "agy";
+  readonly agent: ComposerAgentKind;
   readonly agentLabel: string;
   readonly model: string | null;
+  readonly launcherId?: string | null;
   readonly label: string;
   readonly detail: string;
   readonly isAgentDefault?: boolean;
@@ -372,11 +375,13 @@ export function filterRepoFiles(
 }
 
 /**
- * Builds the combined agent and model list for `&` completion from Claude Code
- * aliases/catalog and Antigravity's loaded catalog.
+ * Builds the combined agent and model list for `&` completion from Claude Code,
+ * Codex, configured ACP custom launchers, and Antigravity's loaded catalog.
  */
 export function buildAgentModelOptions(catalogs: {
   claude?: readonly { id: string; label: string | null }[];
+  codex?: readonly { id: string; label: string | null }[];
+  acp?: readonly { id: string; label: string }[];
   agy?: readonly { id: string; label: string | null }[];
 }): AgentModelOption[] {
   const options: AgentModelOption[] = [
@@ -390,15 +395,43 @@ export function buildAgentModelOptions(catalogs: {
       isAgentDefault: true,
     },
     {
-      id: "agy",
-      agent: "agy",
-      agentLabel: "Antigravity",
+      id: "codex",
+      agent: "codex",
+      agentLabel: "Codex",
       model: null,
-      label: "Antigravity",
-      detail: "Use Antigravity's default model",
+      label: "Codex",
+      detail: "Local worktree · Use Codex's default model",
       isAgentDefault: true,
     },
   ];
+
+  const seenAcp = new Set<string>();
+  for (const profile of catalogs.acp ?? []) {
+    const id = profile.id.trim();
+    if (!id || seenAcp.has(id)) continue;
+    seenAcp.add(id);
+    const cleanLabel = profile.label.trim() || id;
+    options.push({
+      id: `acp:${id}`,
+      agent: "acp",
+      agentLabel: "ACP",
+      launcherId: id,
+      model: null,
+      label: cleanLabel,
+      detail: `ACP launcher (${id}) · Local worktree`,
+      isAgentDefault: true,
+    });
+  }
+
+  options.push({
+    id: "agy",
+    agent: "agy",
+    agentLabel: "Antigravity (Terminal dock)",
+    model: null,
+    label: "Antigravity",
+    detail: "Terminal dock · Use Antigravity's default model",
+    isAgentDefault: true,
+  });
 
   const claudeLabels = new Map<string, string | null>();
   for (const entry of catalogs.claude ?? []) {
@@ -430,6 +463,21 @@ export function buildAgentModelOptions(catalogs: {
     });
   }
 
+  const seenCodex = new Set<string>();
+  for (const entry of catalogs.codex ?? []) {
+    if (seenCodex.has(entry.id)) continue;
+    seenCodex.add(entry.id);
+    const cleanLabel = entry.label?.trim() || null;
+    options.push({
+      id: `codex:${entry.id}`,
+      agent: "codex",
+      agentLabel: "Codex",
+      model: entry.id,
+      label: cleanLabel ?? entry.id,
+      detail: cleanLabel && cleanLabel !== entry.id ? entry.id : "Codex model",
+    });
+  }
+
   const seenAgy = new Set<string>();
   for (const entry of catalogs.agy ?? []) {
     if (seenAgy.has(entry.id)) continue;
@@ -438,10 +486,10 @@ export function buildAgentModelOptions(catalogs: {
     options.push({
       id: `agy:${entry.id}`,
       agent: "agy",
-      agentLabel: "Antigravity",
+      agentLabel: "Antigravity (Terminal dock)",
       model: entry.id,
       label: cleanLabel ?? entry.id,
-      detail: cleanLabel && cleanLabel !== entry.id ? entry.id : "Antigravity model",
+      detail: cleanLabel && cleanLabel !== entry.id ? entry.id : "Terminal dock · Antigravity model",
     });
   }
 
@@ -450,7 +498,7 @@ export function buildAgentModelOptions(catalogs: {
 
 /**
  * Filters agent/model options against `query`, matching `agent`, `agentLabel`,
- * `model`, `label`, and `detail` (plus `agent:model` id).
+ * `model`, `launcherId`, `label`, and `detail` (plus `agent:model` id).
  */
 export function filterAgentModels(
   options: readonly AgentModelOption[],
@@ -472,6 +520,7 @@ export function filterAgentModels(
       opt.label,
       opt.detail,
       opt.id,
+      opt.launcherId ?? "",
     ].map((value) => value.toLowerCase());
 
     if (!fields.some((value) => value.includes(needle))) continue;
@@ -480,7 +529,8 @@ export function filterAgentModels(
       fields[0].startsWith(needle) ||
       fields[2].startsWith(needle) ||
       fields[3].startsWith(needle) ||
-      fields[5].startsWith(needle)
+      fields[5].startsWith(needle) ||
+      fields[6].startsWith(needle)
     ) {
       prefixHits.push(opt);
     } else {

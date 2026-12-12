@@ -9,10 +9,48 @@
  * transcript. A resumed thread says so instead of pretending to remember.
  */
 import { isPermissionMode } from "../terminal/agentDefaults";
-import type { MaviPhase, MaviSummary, MaviTarget, ThreadState, ThreadWorkSummary, TimelineItem } from "./types";
+import type { MaviBackend, MaviPhase, MaviSummary, MaviTarget, ThreadState, ThreadWorkSummary, TimelineItem } from "./types";
 
 export const THREADS_STORAGE_KEY = "gitpulse.mavi.threads.v1";
 export const MAX_THREAD_RECORDS = 60;
+const MAX_CONVERSATION_ID_LEN = 256;
+const MAX_LAUNCHER_ID_LEN = 64;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const UUID_RE = /^[0-9a-f-]{36}$/i;
+
+export function isMaviBackend(value: unknown): value is MaviBackend {
+  return value === "claude" || value === "codex" || value === "acp";
+}
+
+export function threadBackend(record: Pick<ThreadRecord, "backend"> | null | undefined): MaviBackend {
+  return isMaviBackend(record?.backend) ? record.backend : "claude";
+}
+
+export function backendLabel(backend: MaviBackend, launcherId?: string | null, launcherLabel?: string | null): string {
+  if (backend === "codex") return "Codex";
+  if (backend === "acp") {
+    const cleanLabel = launcherLabel?.trim();
+    if (cleanLabel) return cleanLabel;
+    const cleanId = launcherId?.trim();
+    return cleanId ? `ACP · ${cleanId}` : "ACP";
+  }
+  return "Claude Code";
+}
+
+function parseConversationId(value: unknown, backend: MaviBackend): string | null {
+  if (typeof value !== "string") return null;
+  if (value.length === 0 || value.length > MAX_CONVERSATION_ID_LEN) return null;
+  if (value.trim() !== value || CONTROL_CHAR_RE.test(value)) return null;
+  if (backend === "claude") return UUID_RE.test(value) ? value : null;
+  return value;
+}
+
+function parseLauncherId(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > MAX_LAUNCHER_ID_LEN || CONTROL_CHAR_RE.test(trimmed)) return null;
+  return trimmed;
+}
 
 export interface ThreadRecord {
   /** Stable across resumes; the host's session id changes on each start. */
@@ -20,6 +58,10 @@ export interface ThreadRecord {
   sessionId: string | null;
   title: string;
   readonly target: MaviTarget;
+  /** Backend runtime powering this thread (`"claude"` when omitted on older records). */
+  backend?: MaviBackend;
+  /** Custom ACP launcher profile id in `tools.json` when `backend === "acp"`. */
+  launcherId?: string | null;
   mode: string;
   model: string | null;
   conversationId: string | null;
@@ -80,6 +122,8 @@ export function readThreadRecords(storage: StorageLike | null): ThreadRecord[] {
       if (!item || typeof item !== "object") continue;
       const r = item as Record<string, unknown>;
       if (typeof r.key !== "string" || !isTarget(r.target)) continue;
+      const backend: MaviBackend = isMaviBackend(r.backend) ? r.backend : "claude";
+      const launcherId = backend === "acp" ? parseLauncherId(r.launcherId) : null;
       const workSummary = parseWorkSummary(r.workSummary);
       out.push({
         key: r.key,
@@ -89,9 +133,11 @@ export function readThreadRecords(storage: StorageLike | null): ThreadRecord[] {
         sessionId: typeof r.sessionId === "string" && r.sessionId.startsWith("mavi-") ? r.sessionId : null,
         title: typeof r.title === "string" ? r.title.slice(0, 200) : "Untitled thread",
         target: r.target,
+        backend,
+        ...(launcherId ? { launcherId } : {}),
         mode: typeof r.mode === "string" && isPermissionMode(r.mode) ? r.mode : "ask",
         model: typeof r.model === "string" ? r.model : null,
-        conversationId: typeof r.conversationId === "string" && /^[0-9a-f-]{36}$/i.test(r.conversationId) ? r.conversationId : null,
+        conversationId: parseConversationId(r.conversationId, backend),
         createdAt: typeof r.createdAt === "number" ? r.createdAt : 0,
         lastActivityAt: typeof r.lastActivityAt === "number" ? r.lastActivityAt : 0,
         seenAt: typeof r.seenAt === "number" ? r.seenAt : 0,

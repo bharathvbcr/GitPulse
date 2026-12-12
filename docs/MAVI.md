@@ -286,10 +286,29 @@ opt-in test against a real host
 (`WAYLODE_TEST_MAVI_SSH_HOST=<alias> cargo test --lib -- --ignored a_live_host_fingerprints`);
 CI runs no sshd.
 
+### Codex and ACP backends
+
+Mavi also supports local threads backed by Codex (`codex app-server`) and
+custom BYO ACP launchers (`mode: "acp"` in `tools.json`). Choose **Codex** or
+**ACP** in the new-thread agent picker (or via the `&` inline trigger), select
+a permission mode before starting, and stream tool calls, diffs, and approvals
+into the same timeline.
+
+Current capability limits for Codex and ACP threads (compared with Claude Code):
+
+- **Local worktrees only** — SSH targets are disabled at start.
+- **Permission mode is fixed at start** — stop the thread and resume it in a new
+  mode instead of switching live mid-session.
+- **Text-only turns** — file and image attachments are Claude-only.
+- **No transcript replay on resume** — resuming reconnects the conversation id
+  without replaying earlier turns from disk.
+- **No terminal handoff** — "Continue in terminal" is Claude-only.
+
 ## Not yet
 
-Codex (`codex app-server`), image attachments, restoring files to a turn,
-and a remote daemon that keeps the agent alive across disconnects.
+Restoring files to a turn, live mode switching and attachments for Codex/ACP
+threads, SSH execution for Codex/ACP threads, and a remote daemon that keeps
+the agent alive across disconnects.
 
 ## Design sources
 
