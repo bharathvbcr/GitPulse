@@ -4,7 +4,9 @@
 | --- | --- |
 | Ask how to use Waylode, or why something behaves as it does | [Discussions, Q&A](https://github.com/bharathvbcr/GitPulse/discussions/new?category=q-a) |
 | Propose an idea that is not yet a scoped request | [Discussions, Ideas](https://github.com/bharathvbcr/GitPulse/discussions/new?category=ideas) |
-| Report a bug | A [bug report](https://github.com/bharathvbcr/GitPulse/issues/new?template=bug_report.yml) |
+| Submit a private crash report or diagnostics bundle (Waylode Labs) | **Settings → Diagnostics Bundle → Submit to Support Relay** or **Submit privately via Relay** in the crash dialog (signed-in Labs users; pseudonymous `sup_…` support ID, returns a private ticket reference) |
+| Export diagnostics offline (Waylode Primary / signed-out) | **Settings → Diagnostics Bundle → Copy JSON / Download** (100% local, zero network requests; attach only what you choose to a public issue or private channel) |
+| Report a public bug | A [bug report](https://github.com/bharathvbcr/GitPulse/issues/new?template=bug_report.yml) |
 | Request a scoped feature | A [feature request](https://github.com/bharathvbcr/GitPulse/issues/new?template=feature_request.yml) |
 | Ask for a new language, coverage runner or ecosystem | An [adapter request](https://github.com/bharathvbcr/GitPulse/issues/new?template=adapter_request.yml) |
 | Report a security vulnerability | **Not in public.** Follow [docs/SECURITY.md](docs/SECURITY.md) and use a [private security advisory](https://github.com/bharathvbcr/GitPulse/security/advisories/new) |
