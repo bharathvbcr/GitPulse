@@ -3260,15 +3260,17 @@
        cannot be present on some rows and missing on others. -->
   <span class="gp-diff-text min-w-0 {wrapping ? 'whitespace-pre-wrap wrap-break-word' : 'whitespace-pre'}"
     >{#each rowSpans(line, index) as span}<!-- Justified: Cmd/Ctrl+click navigates to symbol definition without adding thousands of tab stops. --><!-- svelte-ignore a11y_no_static_element_interactions --><!-- svelte-ignore a11y_click_events_have_key_events --><span
-        class="{syntaxActive ? tokenClass(span.token) : ''} {span.changed
-          ? line.type === 'del'
-            ? 'rounded-sm bg-danger/35 font-semibold'
-            : 'rounded-sm bg-ok/35 font-semibold'
-          : ''} {span.match
+        class="{span.match
           ? activeMatch?.lineIndex === index
             ? 'rounded-sm bg-warn text-onWarn'
-            : 'rounded-sm bg-warn/30'
-          : ''} {span.token === 'variable' || span.token === 'property' || span.token === 'type' || span.token === 'function' ? 'hover:underline decoration-accent/50' : ''}"
+            : 'rounded-sm bg-warn/30 text-onMatch'
+          : span.changed
+            ? line.type === 'del'
+              ? 'rounded-sm bg-danger/35 text-onDiffDel font-semibold'
+              : 'rounded-sm bg-ok/35 text-onDiffAdd font-semibold'
+            : syntaxActive
+              ? tokenClass(span.token)
+              : ''} {span.match && span.changed ? 'font-semibold' : ''} {span.token === 'variable' || span.token === 'property' || span.token === 'type' || span.token === 'function' ? 'hover:underline decoration-accent/50' : ''}"
         onclick={(e) => handleDiffTokenClick(e, line, span.text)}>{span.text}</span
       >{/each}</span
   >

@@ -6,6 +6,8 @@
   import { displayName, sameRepo, type PathIdentityOptions } from "../repos/paths";
   import type { LinkAction } from "../terminal/links";
   import type { ResolvedPathTarget } from "../files/explorerFolder";
+  import { TEXT_MIN, ensureContrast } from "../ui/color/guard";
+  import { clampToGamut, contrastRatio, formatHex, oklchToRgb, parseHex, type Rgb } from "../ui/color/oklch";
 
   interface TermDims {
     cols: number;
@@ -93,25 +95,64 @@
     return "#809eff52";
   }
 
+  function parseTermColorRgb(value: string): Rgb | null {
+    const clean = hexColor(value).trim();
+    const directHex = parseHex(clean);
+    if (directHex) return directHex;
+    // Strip alpha channel from #rrggbbaa or #rgba when opaque reference is needed.
+    if (/^#[0-9a-f]{8}$/i.test(clean)) return parseHex(clean.slice(0, 7));
+    if (/^#[0-9a-f]{4}$/i.test(clean)) return parseHex(clean.slice(0, 4));
+    const oklch = clean.match(/^oklch\(\s*([\d.]+)\s+([\d.]+)\s+([\d.]+)\s*\)$/i);
+    if (oklch) {
+      return oklchToRgb(
+        clampToGamut({ l: Number(oklch[1]), c: Number(oklch[2]), h: Number(oklch[3]) }),
+      );
+    }
+    return null;
+  }
+
+  /**
+   * Ensures an ANSI palette colour reaches WCAG AA 4.5:1 against the terminal
+   * background. Returns the input untouched when it already passes so `sameTheme`
+   * equality stays stable and xterm avoids rebuilding its glyph atlas.
+   */
+  function guardTermAnsiColor(value: string, termBg: Rgb | null, fallbackFg: string): string {
+    if (!termBg) return value;
+    const rgb = parseTermColorRgb(value);
+    if (!rgb) return value;
+    if (contrastRatio(rgb, termBg) >= TEXT_MIN) return value;
+    const guarded = ensureContrast(rgb, termBg, TEXT_MIN);
+    return guarded.ok ? formatHex(guarded.color) : fallbackFg;
+  }
+
   /**
    * The palette xterm is given, from a reader of CSS tokens.
    *
    * Every value that can be translucent is spelled in a form xterm parses on
    * its own (`hexColor`). Derives selectionBackground from `--accent-color`
    * and populates all 16 ANSI colors from derived theme tokens (or optional
-   * `--gp-ansi-*` overrides).
+   * `--gp-ansi-*` overrides), guarding each against the terminal background.
    */
   export function buildTermTheme(v: (name: string, fallback: string) => string): Record<string, string> {
     const accent = v("--accent-color", "#809eff");
     const fg = v("--text-primary", "#e9edf8");
+    const surfaceBg = v("--bg-surface", "#141a29");
     const bg = hexColor(v("--bg-terminal", "#141a29"));
+    // When `--bg-terminal` is transparent or translucent (macOS glass), measure
+    // contrast against the underlying opaque `--bg-surface` reference colour.
+    const termBgRgb = isTranslucentHexColor(bg)
+      ? parseTermColorRgb(surfaceBg)
+      : (parseTermColorRgb(bg) ?? parseTermColorRgb(surfaceBg));
+    const ansi = (raw: string): string => guardTermAnsiColor(raw, termBgRgb, fg);
+
     const muted = v("--text-muted", "#8b949e");
-    const red = v("--gp-ansi-red", v("--color-danger", "#f87171"));
-    const green = v("--gp-ansi-green", v("--color-ok", "#34d399"));
-    const yellow = v("--gp-ansi-yellow", v("--color-warn", "#fbbf24"));
-    const blue = v("--gp-ansi-blue", v("--color-info", "#60a5fa"));
-    const magenta = v("--gp-ansi-magenta", v("--c-syntax-keyword", "#c084fc"));
-    const cyan = v("--gp-ansi-cyan", v("--c-syntax-type", "#22d3ee"));
+    const faint = v("--color-faint", muted);
+    const red = ansi(v("--gp-ansi-red", v("--color-danger", "#f87171")));
+    const green = ansi(v("--gp-ansi-green", v("--color-ok", "#34d399")));
+    const yellow = ansi(v("--gp-ansi-yellow", v("--color-warn", "#fbbf24")));
+    const blue = ansi(v("--gp-ansi-blue", v("--color-info", "#60a5fa")));
+    const magenta = ansi(v("--gp-ansi-magenta", v("--c-syntax-keyword", "#c084fc")));
+    const cyan = ansi(v("--gp-ansi-cyan", v("--c-syntax-type", "#22d3ee")));
     return {
       background: bg,
       foreground: fg,
@@ -120,22 +161,22 @@
       // opaque even when the surface behind it does not.
       cursorAccent: v("--bg-surface", "#141a29"),
       selectionBackground: hexWithAlpha(accent, 0.32),
-      black: v("--gp-ansi-black", v("--bg-surface", "#1e293b")),
+      black: ansi(v("--gp-ansi-black", faint)),
       red,
       green,
       yellow,
       blue,
       magenta,
       cyan,
-      white: v("--gp-ansi-white", fg),
-      brightBlack: v("--gp-ansi-bright-black", muted),
-      brightRed: v("--gp-ansi-bright-red", red),
-      brightGreen: v("--gp-ansi-bright-green", green),
-      brightYellow: v("--gp-ansi-bright-yellow", yellow),
-      brightBlue: v("--gp-ansi-bright-blue", blue),
-      brightMagenta: v("--gp-ansi-bright-magenta", magenta),
-      brightCyan: v("--gp-ansi-bright-cyan", cyan),
-      brightWhite: v("--gp-ansi-bright-white", fg),
+      white: ansi(v("--gp-ansi-white", fg)),
+      brightBlack: ansi(v("--gp-ansi-bright-black", muted)),
+      brightRed: ansi(v("--gp-ansi-bright-red", red)),
+      brightGreen: ansi(v("--gp-ansi-bright-green", green)),
+      brightYellow: ansi(v("--gp-ansi-bright-yellow", yellow)),
+      brightBlue: ansi(v("--gp-ansi-bright-blue", blue)),
+      brightMagenta: ansi(v("--gp-ansi-bright-magenta", magenta)),
+      brightCyan: ansi(v("--gp-ansi-bright-cyan", cyan)),
+      brightWhite: ansi(v("--gp-ansi-bright-white", fg)),
     };
   }
 

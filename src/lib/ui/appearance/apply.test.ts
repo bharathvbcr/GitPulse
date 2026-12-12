@@ -11,6 +11,7 @@ import {
   WALLPAPER_INTENSITY_RANGE,
   backdropDim,
   appearanceNotes,
+  guardAppearanceOverrides,
   installAppearance,
   nearestPreset,
   planAppearance,
@@ -62,9 +63,11 @@ afterEach(() => {
 });
 
 describe("planAppearance: defaults", () => {
-  it("changes nothing a fresh install does not already draw", () => {
+  it("changes nothing a fresh install does not already draw (except adaptive translucent faint lift on dark glass)", () => {
+    const opaquePlan = planAppearance(prefs(), elsewhere);
+    expect(opaquePlan.vars).toEqual({});
     const plan = planAppearance(prefs(), mac);
-    expect(plan.vars).toEqual({});
+    expect(Object.keys(plan.vars)).toEqual(["--c-text-faint"]);
     expect(plan.accentOverride).toBeNull();
     expect(plan.transparencyReduced).toBe(false);
     expect(plan.attributes).toEqual({
@@ -300,9 +303,11 @@ describe("writeAppearance", () => {
     expect(root.values.get("--gp-material")).toBe("0.5");
     expect(root.attributes.get("data-density")).toBe("compact");
     writeAppearance(planAppearance(prefs(), mac), root);
-    expect(root.values.size).toBe(0);
+    expect([...root.values.keys()]).toEqual(["--c-text-faint"]);
     expect(root.attributes.has("data-float-blur")).toBe(false);
     expect(root.attributes.get("data-density")).toBe("comfortable");
+    writeAppearance(planAppearance(prefs(), elsewhere), root);
+    expect(root.values.size).toBe(0);
   });
 
   it("only ever touches the properties it declares", () => {
@@ -607,5 +612,100 @@ describe("brand logo style & palette appearance tokens", () => {
 
     const gildedDark = planAppearance(prefs({ logoPalette: "gilded" }), mac);
     expect(gildedDark.vars["--brand-gradient"]).toContain("#fef08a");
+  });
+});
+
+describe("guardAppearanceOverrides", () => {
+  const darkBase = exportTheme({
+    name: "Custom Overrides",
+    appearance: "dark",
+    colors: { base: "#0b0e17", accent: "#809eff", contrast: 0.5 },
+    syntax: {
+      keyword: "#586280",
+      string: "#90e0a8",
+    },
+    ansi: {
+      black: "#141a29",
+      red: "#2a1215",
+      green: "#67d283",
+    },
+  });
+  if (!darkBase.ok) throw new Error("fixture theme invalid");
+
+  it("adjusts failing custom syntax and ANSI hex overrides through ensureContrast and emits notes", () => {
+    const plan = planAppearance(prefs({ customTheme: darkBase.theme }), elsewhere);
+    const surface = plan.vars["--c-surface"].split(" ").map(Number) as [number, number, number];
+    const bg = plan.vars["--c-bg"].split(" ").map(Number) as [number, number, number];
+    const keywordRgb = parseHex(plan.vars["--c-syntax-keyword"])!;
+    const ansiBlackRgb = parseHex(plan.vars["--gp-ansi-black"])!;
+    const ansiRedRgb = parseHex(plan.vars["--gp-ansi-red"])!;
+
+    expect(keywordRgb).not.toBeNull();
+    expect(contrastRatio(keywordRgb, surface)).toBeGreaterThanOrEqual(TEXT_MIN);
+    expect(contrastRatio(ansiBlackRgb, surface)).toBeGreaterThanOrEqual(TEXT_MIN);
+    expect(contrastRatio(ansiBlackRgb, bg)).toBeGreaterThanOrEqual(TEXT_MIN);
+    expect(contrastRatio(ansiRedRgb, surface)).toBeGreaterThanOrEqual(TEXT_MIN);
+    // Passing overrides stay untouched.
+    expect(plan.vars["--gp-ansi-green"]).toBe("#67d283");
+
+    const noteIds = plan.notes.map((n) => n.id);
+    expect(noteIds).toContain("syntax-override-adjusted");
+    expect(noteIds).toContain("ansi-override-adjusted");
+  });
+
+  it("falls back to the guarded derived default when ensureContrast returns ok: false", () => {
+    // A pure black #000000 on a dark surface (#141a29) moves darker toward L=0.05 and cannot reach 4.5:1.
+    const tokens = {
+      "--c-bg": "11 14 23",
+      "--c-surface": "20 26 41",
+      "--c-surface-hover": "31 39 58",
+      "--c-border": "44 54 78",
+      "--c-text": "233 237 248",
+      "--c-text-muted": "148 161 190",
+      "--c-text-faint": "130 143 171",
+      "--c-accent": "128 158 255",
+      "--c-on-accent": "3 3 6",
+      "--c-ok": "103 210 131",
+      "--c-on-ok": "3 3 6",
+      "--c-warn": "239 168 49",
+      "--c-on-warn": "3 3 6",
+      "--c-danger": "255 148 149",
+      "--c-on-danger": "3 3 6",
+      "--c-info": "100 193 255",
+      "--c-on-info": "3 3 6",
+      "--c-unknown": "158 158 158",
+      "--c-on-unknown": "3 3 6",
+      "--c-on-diff-add": "255 255 255",
+      "--c-on-diff-del": "255 255 255",
+      "--c-on-match": "233 237 248",
+    } as const;
+    const derivedSyntax = Object.fromEntries(SYNTAX_KEYS.map((k) => [k, "rgb(200 210 230)"])) as Record<
+      (typeof SYNTAX_KEYS)[number],
+      string
+    >;
+    const guarded = guardAppearanceOverrides(
+      { syntax: { keyword: "#000000" }, ansi: { black: "#000000" } },
+      tokens,
+      derivedSyntax,
+    );
+    expect(guarded.vars["--c-syntax-keyword"]).toBe("rgb(200 210 230)");
+    expect(guarded.vars["--gp-ansi-black"]).toBe("#828fab");
+    expect(guarded.notes.find((n) => n.id === "syntax-override-adjusted")?.tone).toBe("warn");
+    expect(guarded.notes.find((n) => n.id === "ansi-override-adjusted")?.tone).toBe("warn");
+  });
+});
+
+describe("adaptive translucent token lifting", () => {
+  it("lifts dark --c-text-faint at t=0 without raising MATERIAL_FLOOR.dark", () => {
+    const plan = planAppearance(prefs({ materialIntensity: both(0) }), mac);
+    expect(plan.materialFloor).toBe(0);
+    expect(plan.vars["--gp-material"]).toBeUndefined();
+    expect(plan.vars["--c-text-faint"]).toBeDefined();
+    expect(plan.vars["--c-text-faint"]).not.toBe("130 143 171");
+  });
+
+  it("omits --c-text-faint lift once material intensity is opaque", () => {
+    const plan = planAppearance(prefs({ materialIntensity: both(1) }), mac);
+    expect(plan.vars["--c-text-faint"]).toBeUndefined();
   });
 });

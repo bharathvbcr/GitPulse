@@ -50,6 +50,9 @@ export const TOKEN_KEYS = [
   "--c-on-info",
   "--c-unknown",
   "--c-on-unknown",
+  "--c-on-diff-add",
+  "--c-on-diff-del",
+  "--c-on-match",
 ] as const;
 
 export type TokenKey = (typeof TOKEN_KEYS)[number];
@@ -113,6 +116,57 @@ export const SHIPPED_SYNTAX: Readonly<Record<Appearance, Readonly<Record<SyntaxK
 
 /** Alpha of the diff row tints and the selected-line tint that code is read over. */
 export const CODE_TINT_ALPHA = 0.15;
+
+/** Alphas of stacked diff row, hover, word-diff, and non-active search match fills. */
+export const HIGHLIGHT_TINT_ALPHAS = {
+  rowRest: 0.15,
+  rowHover: 0.25,
+  wordDiff: 0.35,
+  searchMatch: 0.3,
+} as const;
+
+function compositeOver(fill: Rgb, background: Rgb, alpha: number): Rgb {
+  return [
+    fill[0] * alpha + background[0] * (1 - alpha),
+    fill[1] * alpha + background[1] * (1 - alpha),
+    fill[2] * alpha + background[2] * (1 - alpha),
+  ];
+}
+
+export interface StackedHighlightBackgrounds {
+  readonly diffAdd: readonly Rgb[];
+  readonly diffDel: readonly Rgb[];
+  readonly searchMatch: readonly Rgb[];
+}
+
+/**
+ * Models every worst-case composite background behind word-diff spans
+ * (`bg-ok/35`, `bg-danger/35` over 15% rest and 25% hovered diff rows) and
+ * non-active search matches (`bg-warn/30` over plain surfaces or diff rows).
+ */
+export function stackedHighlightBackgrounds(
+  surfaces: readonly Rgb[],
+  fills: { readonly ok: Rgb; readonly danger: Rgb; readonly warn: Rgb },
+): StackedHighlightBackgrounds {
+  const diffAdd: Rgb[] = [];
+  const diffDel: Rgb[] = [];
+  const searchMatch: Rgb[] = [];
+  const rowAlphas = [HIGHLIGHT_TINT_ALPHAS.rowRest, HIGHLIGHT_TINT_ALPHAS.rowHover] as const;
+
+  for (const surface of surfaces) {
+    searchMatch.push(compositeOver(fills.warn, surface, HIGHLIGHT_TINT_ALPHAS.searchMatch));
+    for (const rowAlpha of rowAlphas) {
+      const addRow = compositeOver(fills.ok, surface, rowAlpha);
+      const delRow = compositeOver(fills.danger, surface, rowAlpha);
+      diffAdd.push(compositeOver(fills.ok, addRow, HIGHLIGHT_TINT_ALPHAS.wordDiff));
+      diffDel.push(compositeOver(fills.danger, delRow, HIGHLIGHT_TINT_ALPHAS.wordDiff));
+      searchMatch.push(compositeOver(fills.warn, addRow, HIGHLIGHT_TINT_ALPHAS.searchMatch));
+      searchMatch.push(compositeOver(fills.warn, delRow, HIGHLIGHT_TINT_ALPHAS.searchMatch));
+    }
+  }
+
+  return { diffAdd, diffDel, searchMatch };
+}
 
 /** The syntax floor: 4.5:1 plus headroom for the rounding to whole `rgb()` channels. */
 export const SYNTAX_MIN = TEXT_MIN + 0.05;
@@ -432,20 +486,55 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
   // code background cannot strand the syntax colours that were tuned for the
   // shipped one.
   const tintFills = (["--c-ok", "--c-danger", "--c-accent"] as const).map((key) => resolved.get(key));
+  const okRgb = resolved.get("--c-ok");
+  const dangerRgb = resolved.get("--c-danger");
+  const warnRgb = resolved.get("--c-warn");
+  const textRgb = resolved.get("--c-text");
   // A refused status or accent colour has already failed the palette; there is
   // no tint to measure against, and the palette is not applied either way.
-  if (failures.length === 0 && tintFills.every((fill) => fill !== undefined)) {
+  if (failures.length === 0 && tintFills.every((fill) => fill !== undefined) && okRgb && dangerRgb && warnRgb && textRgb) {
     const codeBackgrounds: Rgb[] = [...surfaces];
     for (const surfaceRgb of surfaces) {
       for (const fill of tintFills) {
         if (!fill) continue;
-        const mix = (i: 0 | 1 | 2): number => fill[i] * CODE_TINT_ALPHA + surfaceRgb[i] * (1 - CODE_TINT_ALPHA);
-        codeBackgrounds.push([mix(0), mix(1), mix(2)]);
+        codeBackgrounds.push(compositeOver(fill, surfaceRgb, CODE_TINT_ALPHA));
       }
     }
     for (const key of SYNTAX_KEYS) {
       guard(key, oklchToRgb(clampToGamut(SHIPPED_SYNTAX[appearance][key])), codeBackgrounds, SYNTAX_MIN);
     }
+
+    // Highlight foreground inks for stacked word-diff and non-active search
+    // match fills. Prefer the palette's primary text ink when it clears 4.5:1
+    // across all stacked backgrounds; otherwise pick the highest-contrast ink
+    // among pure white, darkInk, and pure black (the physical sRGB optimum).
+    const BLACK: Rgb = [0, 0, 0];
+    const stacked = stackedHighlightBackgrounds(surfaces, { ok: okRgb, danger: dangerRgb, warn: warnRgb });
+    const pickHighlightInk = (key: TokenKey, backgrounds: readonly Rgb[]): void => {
+      const minRatio = (ink: Rgb): number =>
+        Math.min(...backgrounds.map((bgColor) => contrastRatio(ink, bgColor)));
+      const textRatio = minRatio(textRgb);
+      if (textRatio >= TEXT_MIN) {
+        report.push({ key, requested: textRgb, minimum: TEXT_MIN, ratio: textRatio, adjusted: false });
+        resolved.set(key, textRgb);
+        return;
+      }
+      const candidates: readonly Rgb[] = [WHITE, darkInk, BLACK];
+      let best = candidates[0];
+      let bestRatio = minRatio(best);
+      for (const candidate of candidates.slice(1)) {
+        const ratio = minRatio(candidate);
+        if (ratio > bestRatio) {
+          best = candidate;
+          bestRatio = ratio;
+        }
+      }
+      report.push({ key, requested: textRgb, minimum: TEXT_MIN, ratio: bestRatio, adjusted: true });
+      resolved.set(key, best);
+    };
+    pickHighlightInk("--c-on-diff-add", stacked.diffAdd);
+    pickHighlightInk("--c-on-diff-del", stacked.diffDel);
+    pickHighlightInk("--c-on-match", stacked.searchMatch);
   }
 
   if (failures.length > 0) return { ok: false, failures };
@@ -476,6 +565,9 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
     "--c-on-info": pick("--c-on-info"),
     "--c-unknown": pick("--c-unknown"),
     "--c-on-unknown": pick("--c-on-unknown"),
+    "--c-on-diff-add": pick("--c-on-diff-add"),
+    "--c-on-diff-del": pick("--c-on-diff-del"),
+    "--c-on-match": pick("--c-on-match"),
   };
   const pickSyntax = (key: SyntaxKey): string => {
     const rgb = resolved.get(key);

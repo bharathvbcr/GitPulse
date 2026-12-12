@@ -5,12 +5,16 @@ import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import TerminalSession, {
   MAX_CROSS_REPO_PROBES,
+  buildTermTheme,
   formatTerminalLinkTitle,
   hexColor,
   isTranslucentHexColor,
   probeTerminalLinkTarget,
+  sameTheme,
   shouldRefit,
 } from "./TerminalSession.svelte";
+import { TEXT_MIN } from "../ui/color/guard";
+import { contrastRatio, parseHex } from "../ui/color/oklch";
 import type { ResolvedPathTarget } from "../files/explorerFolder";
 
 /**
@@ -954,5 +958,79 @@ describe("TerminalSession cross-repo, external, and directory links", () => {
         { os: "macos", canSplit: true },
       ),
     ).toBe("/etc/passwd is a protected system path.");
+  });
+});
+
+describe("buildTermTheme ANSI 16 contrast guard", () => {
+  const ANSI_THEME_KEYS = [
+    "black",
+    "red",
+    "green",
+    "yellow",
+    "blue",
+    "magenta",
+    "cyan",
+    "white",
+    "brightBlack",
+    "brightRed",
+    "brightGreen",
+    "brightYellow",
+    "brightBlue",
+    "brightMagenta",
+    "brightCyan",
+    "brightWhite",
+  ] as const;
+
+  function makeReader(vars: Record<string, string>) {
+    return (name: string, fallback: string) => vars[name] ?? fallback;
+  }
+
+  it("guards all 16 ANSI colours against a dark --bg-terminal and preserves sameTheme equality", () => {
+    const reader = makeReader({
+      "--bg-terminal": "#141a29",
+      "--bg-surface": "#141a29",
+      "--text-primary": "#e9edf8",
+      "--text-muted": "#94a1be",
+      "--color-faint": "#828fab",
+      "--gp-ansi-black": "#141a29",
+      "--gp-ansi-red": "#301418",
+      "--gp-ansi-green": "#67d283",
+      "--gp-ansi-bright-blue": "#182440",
+    });
+    const themeA = buildTermTheme(reader);
+    const themeB = buildTermTheme(reader);
+    expect(sameTheme(themeA, themeB)).toBe(true);
+
+    const bg = parseHex("#141a29")!;
+    for (const key of ANSI_THEME_KEYS) {
+      const rgb = parseHex(hexColor(themeA[key]))!;
+      expect(rgb, `${key} should resolve to hex`).not.toBeNull();
+      expect(contrastRatio(rgb, bg), `${key} (${themeA[key]})`).toBeGreaterThanOrEqual(TEXT_MIN);
+    }
+    // Already-passing colour stays untouched.
+    expect(themeA.green).toBe("#67d283");
+  });
+
+  it("guards low-contrast ANSI overrides against a light --bg-terminal and falls back to --bg-surface when transparent", () => {
+    const reader = makeReader({
+      "--bg-terminal": "transparent",
+      "--bg-surface": "#ffffff",
+      "--text-primary": "#22283e",
+      "--text-muted": "#636c86",
+      "--color-faint": "#636c86",
+      "--gp-ansi-black": "#ffffff",
+      "--gp-ansi-yellow": "#fef08a",
+      "--gp-ansi-white": "#f5f5f5",
+      "--gp-ansi-bright-white": "#e5e7eb",
+    });
+    const theme = buildTermTheme(reader);
+    expect(theme.background).toBe("#00000000");
+
+    const surfaceBg = parseHex("#ffffff")!;
+    for (const key of ANSI_THEME_KEYS) {
+      const rgb = parseHex(hexColor(theme[key]))!;
+      expect(rgb, `${key} should resolve to hex`).not.toBeNull();
+      expect(contrastRatio(rgb, surfaceBg), `${key} (${theme[key]})`).toBeGreaterThanOrEqual(TEXT_MIN);
+    }
   });
 });

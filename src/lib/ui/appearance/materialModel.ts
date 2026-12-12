@@ -14,8 +14,17 @@
  * the stylesheet so a drifted constant fails instead of quietly measuring a
  * material the app no longer ships.
  */
-import { SHIPPED_LADDER, type Appearance } from "../color/derive";
-import { contrastRatio, type Rgb } from "../color/oklch";
+import {
+  SHIPPED_BASE_HEX,
+  SHIPPED_CONTRAST,
+  SHIPPED_LADDER,
+  SHIPPED_SYNTAX,
+  SYNTAX_KEYS,
+  deriveTokens,
+  type Appearance,
+  type SyntaxKey,
+} from "../color/derive";
+import { clampToGamut, contrastRatio, oklchToRgb, parseHex, type Rgb } from "../color/oklch";
 import { TEXT_MIN } from "../color/guard";
 
 /** The shipped alpha of one layer, and the alpha it reaches at intensity 1. */
@@ -214,6 +223,17 @@ export interface Worst {
   readonly ground: Ground;
 }
 
+/** The lowest contrast of `ink` over a precomputed list of grounds. */
+export function worstContrastAgainst(ink: Rgb, groundList: readonly Ground[]): Worst {
+  let worst: Worst | null = null;
+  for (const ground of groundList) {
+    const ratio = contrastRatio(ink, ground.color);
+    if (worst === null || ratio < worst.ratio) worst = { ratio, ground };
+  }
+  if (worst === null) throw new Error("no grounds were produced");
+  return worst;
+}
+
 /** The lowest contrast of `ink` over every ground at intensity `t`. */
 export function worstContrast(
   appearance: Appearance,
@@ -221,13 +241,137 @@ export function worstContrast(
   ink: Rgb,
   palette: Palette = shippedPalette(appearance),
 ): Worst {
-  let worst: Worst | null = null;
-  for (const ground of grounds(appearance, t, palette)) {
-    const ratio = contrastRatio(ink, ground.color);
-    if (worst === null || ratio < worst.ratio) worst = { ratio, ground };
+  return worstContrastAgainst(ink, grounds(appearance, t, palette));
+}
+
+export const TRANSLUCENT_STATUS_KEYS = [
+  "--c-ok",
+  "--c-warn",
+  "--c-danger",
+  "--c-info",
+  "--c-unknown",
+] as const;
+
+export type TranslucentStatusKey = (typeof TRANSLUCENT_STATUS_KEYS)[number];
+
+export interface TranslucentRoleInks {
+  readonly faint: Rgb;
+  readonly status: Readonly<Record<TranslucentStatusKey, Rgb>>;
+  readonly syntax: Readonly<Record<SyntaxKey, Rgb>>;
+}
+
+export interface TranslucentRoleWorst {
+  readonly faint: Worst;
+  readonly status: Readonly<Record<TranslucentStatusKey, Worst>>;
+  readonly syntax: Readonly<Record<SyntaxKey, Worst>>;
+}
+
+function parseColorValue(value: string): Rgb | null {
+  const trimmed = value.trim();
+  const hex = parseHex(trimmed);
+  if (hex) return hex;
+  const rgbMatch = trimmed.match(/^rgba?\(\s*([\d.]+)[\s,]+([\d.]+)[\s,]+([\d.]+)/i);
+  if (rgbMatch) {
+    return [Number(rgbMatch[1]), Number(rgbMatch[2]), Number(rgbMatch[3])];
   }
-  if (worst === null) throw new Error("no grounds were produced");
-  return worst;
+  const oklchMatch = trimmed.match(/^oklch\(\s*([\d.]+)\s+([\d.]+)\s+([\d.]+)\s*\)$/i);
+  if (oklchMatch) {
+    return oklchToRgb(
+      clampToGamut({ l: Number(oklchMatch[1]), c: Number(oklchMatch[2]), h: Number(oklchMatch[3]) }),
+    );
+  }
+  const channels = trimmed.split(/\s+/).map(Number);
+  if (channels.length === 3 && channels.every((n) => Number.isFinite(n))) {
+    return [channels[0], channels[1], channels[2]];
+  }
+  return null;
+}
+
+function buildShippedTranslucentRoles(appearance: Appearance): TranslucentRoleInks {
+  const accent = appearance === "dark" ? "#809eff" : "#3040af";
+  const derived = deriveTokens(
+    { base: SHIPPED_BASE_HEX[appearance], accent, contrast: SHIPPED_CONTRAST },
+    appearance,
+  );
+  if (!derived.ok) {
+    throw new Error(`shipped ${appearance} palette failed derivation`);
+  }
+  const status = {} as Record<TranslucentStatusKey, Rgb>;
+  for (const key of TRANSLUCENT_STATUS_KEYS) {
+    status[key] = triplet(derived.tokens[key]);
+  }
+  const syntax = {} as Record<SyntaxKey, Rgb>;
+  for (const key of SYNTAX_KEYS) {
+    syntax[key] = oklchToRgb(clampToGamut(SHIPPED_SYNTAX[appearance][key]));
+  }
+  return {
+    faint: triplet(derived.tokens["--c-text-faint"]),
+    status,
+    syntax,
+  };
+}
+
+const SHIPPED_TRANSLUCENT_ROLES: Readonly<Record<Appearance, TranslucentRoleInks>> = {
+  dark: buildShippedTranslucentRoles("dark"),
+  light: buildShippedTranslucentRoles("light"),
+};
+
+/** Shipped faint, status, and syntax inks for translucent ground measurement. */
+export function shippedTranslucentRoles(appearance: Appearance): TranslucentRoleInks {
+  return SHIPPED_TRANSLUCENT_ROLES[appearance];
+}
+
+/** Extracts faint, status, and syntax RGB inks from derived tokens or inline vars. */
+export function derivedTranslucentRoles(
+  appearance: Appearance,
+  tokens: Readonly<Record<string, string | undefined>>,
+  syntaxVars?: Readonly<Record<string, string | undefined>>,
+): TranslucentRoleInks {
+  const fallback = SHIPPED_TRANSLUCENT_ROLES[appearance];
+  const pick = (key: string, defaultRgb: Rgb): Rgb => {
+    const raw = tokens[key];
+    return raw ? (parseColorValue(raw) ?? defaultRgb) : defaultRgb;
+  };
+  const status = {} as Record<TranslucentStatusKey, Rgb>;
+  for (const key of TRANSLUCENT_STATUS_KEYS) {
+    status[key] = pick(key, fallback.status[key]);
+  }
+  const syntax = {} as Record<SyntaxKey, Rgb>;
+  for (const key of SYNTAX_KEYS) {
+    const raw = syntaxVars?.[key] ?? tokens[key];
+    syntax[key] = raw ? (parseColorValue(raw) ?? fallback.syntax[key]) : fallback.syntax[key];
+  }
+  return {
+    faint: pick("--c-text-faint", fallback.faint),
+    status,
+    syntax,
+  };
+}
+
+/**
+ * Computes worst-case translucent contrast at intensity `t` for `--c-text-faint`,
+ * all status roles, and all `--c-syntax-*` roles in a single pass over `grounds`.
+ */
+export function measureTranslucentRoles(
+  appearance: Appearance,
+  t: number,
+  roles: TranslucentRoleInks = shippedTranslucentRoles(appearance),
+  palette: Palette = shippedPalette(appearance),
+): TranslucentRoleWorst {
+  const groundList = grounds(appearance, t, palette);
+  const status = {} as Record<TranslucentStatusKey, Worst>;
+  for (const key of TRANSLUCENT_STATUS_KEYS) {
+    status[key] = worstContrastAgainst(roles.status[key], groundList);
+  }
+  const syntax = {} as Record<SyntaxKey, Worst>;
+  for (const key of SYNTAX_KEYS) {
+    syntax[key] = worstContrastAgainst(roles.syntax[key], groundList);
+  }
+  return {
+    faint: worstContrastAgainst(roles.faint, groundList),
+    status,
+    syntax,
+  };
 }
 
 /** The two inks the floor is held to: body text and the muted text under it. */

@@ -1266,11 +1266,11 @@
                   {:else if spans}
                     {#each spans as span}
                       <span
-                        class="{tokenClass(span.type)} {span.match === 'active'
+                        class="{span.match === 'active'
                           ? 'rounded-sm bg-warn text-onWarn'
                           : span.match === 'match'
-                            ? 'rounded-sm bg-warn/30'
-                            : ''}"
+                            ? 'rounded-sm bg-warn/30 text-onMatch'
+                            : tokenClass(span.type)}"
                       >
                         {#if showWhitespace}
                           {span.text.replace(/ /g, '·').replace(/\t/g, '→   ')}

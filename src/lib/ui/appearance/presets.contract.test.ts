@@ -1,13 +1,19 @@
 import { describe, expect, it } from "vitest";
-import { deriveTokens, SHIPPED_CONTRAST } from "../color/derive";
+import { deriveTokens, SHIPPED_CONTRAST, SYNTAX_KEYS } from "../color/derive";
 import { TEXT_MIN } from "../color/guard";
-import { contrastRatio } from "../color/oklch";
+import { contrastRatio, parseHex, type Rgb } from "../color/oklch";
 import { APPEARANCE_DEFAULTS, planAppearance, type AppearancePrefs } from "./apply";
 import { isBackdropId } from "./backdrops";
-import { derivedPalette, measureFloor, shippedPalette, worstContrast } from "./materialModel";
+import {
+  TRANSLUCENT_STATUS_KEYS,
+  derivedPalette,
+  derivedTranslucentRoles,
+  measureFloor,
+  shippedPalette,
+  worstContrast,
+} from "./materialModel";
 import { THEME_PRESETS, presetById, presetPatch, sameTheme, themeSelectionPatch } from "./presets";
 import { validateTheme } from "./themeSchema";
-import { parseHex } from "../color/oklch";
 
 /**
  * Every built-in preset, checked the way an imported theme is: it validates,
@@ -113,10 +119,20 @@ describe.each(THEME_PRESETS.map((preset) => [preset.id, preset] as const))("pres
       gain: (preset.theme.appearance === "dark" ? 1 : 0.5) * field.gain,
     });
     const intensity = Math.max(preset.material, plan.materialFloor);
-    for (const ink of [palette.text, palette.textMuted]) {
-      expect(worstContrast(preset.theme.appearance, intensity, ink, palette).ratio).toBeGreaterThanOrEqual(TEXT_MIN);
+    const effectiveRoles = derivedTranslucentRoles(preset.theme.appearance, plan.vars);
+    const effectiveInks: readonly (readonly [string, Rgb])[] = [
+      ["--c-text", palette.text],
+      ["--c-text-muted", palette.textMuted],
+      ["--c-text-faint", effectiveRoles.faint],
+      ...TRANSLUCENT_STATUS_KEYS.map((key) => [key, effectiveRoles.status[key]] as const),
+      ...SYNTAX_KEYS.map((key) => [key, effectiveRoles.syntax[key]] as const),
+    ];
+    for (const [role, ink] of effectiveInks) {
+      expect(worstContrast(preset.theme.appearance, intensity, ink, palette).ratio, role).toBeGreaterThanOrEqual(
+        TEXT_MIN,
+      );
     }
-    expect(measureFloor(preset.theme.appearance, palette).floor).toBe(plan.materialFloor);
+    expect(measureFloor(preset.theme.appearance, palette).floor).toBeLessThanOrEqual(plan.materialFloor);
   });
 });
 
@@ -161,6 +177,14 @@ describe("a wallpaper is any picture under the veil", () => {
       expect(triplet("--c-bg")).toEqual(palette.shell.map(Math.round));
     }
     const p = palette ?? shippedPalette(entry.appearance);
+    const effectiveRoles = derivedTranslucentRoles(entry.appearance, plan.vars);
+    const effectiveInks: readonly Rgb[] = [
+      p.text,
+      p.textMuted,
+      effectiveRoles.faint,
+      ...TRANSLUCENT_STATUS_KEYS.map((key) => effectiveRoles.status[key]),
+      ...SYNTAX_KEYS.map((key) => effectiveRoles.syntax[key]),
+    ];
     const { stack } = p;
     const thick = (a: number) => a + (1 - a) * t;
     const mix = (c: readonly number[], a: number, under: readonly number[]) => c.map((v, i) => v * a + under[i] * (1 - a));
@@ -174,7 +198,7 @@ describe("a wallpaper is any picture under the veil", () => {
         const inset = mix(stack.fillBg.color, thick(stack.fillBg.alpha), plate);
         const hover = mix(stack.hover.color, thick(stack.hover.alpha), panel);
         for (const ground of [panel, inset, hover]) {
-          for (const ink of [p.text, p.textMuted]) {
+          for (const ink of effectiveInks) {
             worst = Math.min(worst, contrastRatio(ink, ground as [number, number, number]));
           }
         }

@@ -3,8 +3,14 @@ import { describe, expect, it } from "vitest";
 import { tokenClass } from "../files/syntaxHighlight";
 import { ACCENTS } from "./accents";
 import { TEXT_MIN } from "./color/guard";
-import { SHIPPED_BASE_HEX, SHIPPED_CONTRAST, deriveTokens, type TokenKey } from "./color/derive";
-import { contrastRatio, formatHex, inSrgbGamut, oklchToRgb, type Rgb } from "./color/oklch";
+import {
+  SHIPPED_BASE_HEX,
+  SHIPPED_CONTRAST,
+  deriveTokens,
+  stackedHighlightBackgrounds,
+  type TokenKey,
+} from "./color/derive";
+import { clampToGamut, contrastRatio, formatHex, inSrgbGamut, oklchToRgb, type Rgb } from "./color/oklch";
 
 const css = readFileSync(new URL("../../app.css", import.meta.url), "utf8");
 const lightCss = css.match(/html\.light\s*\{([\s\S]*?)\n\}/)?.[1] ?? "";
@@ -204,6 +210,36 @@ describe("foundation color roles meet the contrast guard in both themes", () => 
         }
       });
 
+      it("keeps guarded highlight foreground inks at 4.5:1 on stacked diff row, hover, word-diff, and search match fills", () => {
+        const stacked = stackedHighlightBackgrounds(surfaces, {
+          ok: triplet(theme, "c-ok"),
+          danger: triplet(theme, "c-danger"),
+          warn: triplet(theme, "c-warn"),
+        });
+        const diffAddInk = triplet(theme, "c-on-diff-add");
+        const diffDelInk = triplet(theme, "c-on-diff-del");
+        const matchInk = triplet(theme, "c-on-match");
+
+        for (const bg of stacked.diffAdd) {
+          expect(
+            contrastRatio(diffAddInk, bg),
+            `--c-on-diff-add on rgb(${bg.map(Math.round).join(" ")})`,
+          ).toBeGreaterThanOrEqual(TEXT_MIN);
+        }
+        for (const bg of stacked.diffDel) {
+          expect(
+            contrastRatio(diffDelInk, bg),
+            `--c-on-diff-del on rgb(${bg.map(Math.round).join(" ")})`,
+          ).toBeGreaterThanOrEqual(TEXT_MIN);
+        }
+        for (const bg of stacked.searchMatch) {
+          expect(
+            contrastRatio(matchInk, bg),
+            `--c-on-match on rgb(${bg.map(Math.round).join(" ")})`,
+          ).toBeGreaterThanOrEqual(TEXT_MIN);
+        }
+      });
+
       it("resolves every colour class tokenClass returns to a defined role", () => {
         const types = [
           "keyword", "type", "string", "comment", "number", "function", "operator", "tag", "attribute",
@@ -215,6 +251,57 @@ describe("foundation color roles meet the contrast guard in both themes", () => 
           if (role) expect(names, `${type} -> ${colour}`).toContain(role);
           else expect(colour, type).toMatch(/^text-(faint|textPrimary\/90)$/);
         }
+      });
+    });
+
+    describe("terminal ANSI 16 palette", () => {
+      const ANSI_VARS = [
+        "--gp-ansi-black",
+        "--gp-ansi-red",
+        "--gp-ansi-green",
+        "--gp-ansi-yellow",
+        "--gp-ansi-blue",
+        "--gp-ansi-magenta",
+        "--gp-ansi-cyan",
+        "--gp-ansi-white",
+        "--gp-ansi-bright-black",
+        "--gp-ansi-bright-red",
+        "--gp-ansi-bright-green",
+        "--gp-ansi-bright-yellow",
+        "--gp-ansi-bright-blue",
+        "--gp-ansi-bright-magenta",
+        "--gp-ansi-bright-cyan",
+        "--gp-ansi-bright-white",
+      ] as const;
+
+      function resolveAnsiColor(varName: string): Rgb {
+        const match = blocks[theme].match(new RegExp(`${varName}:\\s*([^;]+);`));
+        if (!match) throw new Error(`missing ${varName} in the ${theme} theme`);
+        const raw = match[1].trim();
+        const rgbVar = raw.match(/^rgb\(var\(--([a-z0-9-]+)\)\)$/);
+        if (rgbVar) return triplet(theme, rgbVar[1]);
+        const syntaxVar = raw.match(/^var\(--c-syntax-([a-z]+)\)$/);
+        if (syntaxVar) {
+          const syn = blocks[theme].match(
+            new RegExp(`--c-syntax-${syntaxVar[1]}:\\s*oklch\\(([\\d.]+)\\s+([\\d.]+)\\s+([\\d.]+)\\)`),
+          );
+          if (!syn) throw new Error(`missing --c-syntax-${syntaxVar[1]} in ${theme}`);
+          return oklchToRgb(clampToGamut({ l: Number(syn[1]), c: Number(syn[2]), h: Number(syn[3]) }));
+        }
+        throw new Error(`unrecognised ${varName} value in ${theme}: ${raw}`);
+      }
+
+      it("declares all 16 --gp-ansi-* variables", () => {
+        expect(ANSI_VARS).toHaveLength(16);
+        for (const name of ANSI_VARS) {
+          expect(blocks[theme], name).toContain(`${name}:`);
+        }
+      });
+
+      it.each(ANSI_VARS)("keeps %s at 4.5:1 against the terminal background (--c-surface)", (varName) => {
+        const fg = resolveAnsiColor(varName);
+        const termBg = triplet(theme, "c-surface");
+        expect(contrastRatio(fg, termBg), `${varName} on --c-surface (${theme})`).toBeGreaterThanOrEqual(TEXT_MIN);
       });
     });
 
@@ -232,7 +319,14 @@ describe("foundation color roles meet the contrast guard in both themes", () => 
       );
       expect(result.ok).toBe(true);
       if (!result.ok) return;
-      const names = ["c-text-faint", "c-on-accent", ...ROLES.flatMap((role) => [`c-${role}`, `c-on-${role}`])];
+      const names = [
+        "c-text-faint",
+        "c-on-accent",
+        "c-on-diff-add",
+        "c-on-diff-del",
+        "c-on-match",
+        ...ROLES.flatMap((role) => [`c-${role}`, `c-on-${role}`]),
+      ];
       for (const name of names) {
         // The key is built from a name this test wrote, so a typo fails as undefined.
         expect(triplet(theme, name).join(" "), `--${name}`).toBe(result.tokens[`--${name}` as TokenKey]);

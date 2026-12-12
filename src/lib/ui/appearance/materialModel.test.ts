@@ -2,14 +2,17 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   SHIPPED_STACK,
+  TRANSLUCENT_STATUS_KEYS,
   grounds,
   inks,
   materialIntensityFloor,
   measureFloor,
+  measureTranslucentRoles,
   over,
   thicken,
   worstContrast,
 } from "./materialModel";
+import { SYNTAX_KEYS } from "../color/derive";
 import { MATERIAL_FLOOR } from "./apply";
 import { TEXT_MIN } from "../color/guard";
 
@@ -147,5 +150,32 @@ describe("a derived palette", () => {
     };
     const palette = derivedPalette("dark", tokens, { blobs: stack.blobs, gain: stack.gain });
     expect(measureFloor("dark", palette).floor).toBeGreaterThan(measureFloor("dark").floor);
+  });
+});
+
+describe("translucent role contrast measurement", () => {
+  it("detects dark --c-text-faint falling below 4.5:1 at t=0 while status and syntax roles are measured", () => {
+    const roles = measureTranslucentRoles("dark", 0);
+    expect(roles.faint.ratio).toBeLessThan(TEXT_MIN);
+    expect(roles.faint.ratio).toBeCloseTo(3.93, 1);
+    expect(roles.faint.ground.desktop).toBe("white");
+    for (const key of TRANSLUCENT_STATUS_KEYS) {
+      expect(roles.status[key].ratio).toBeGreaterThanOrEqual(TEXT_MIN);
+    }
+    for (const key of SYNTAX_KEYS) {
+      expect(roles.syntax[key].ratio).toBeGreaterThanOrEqual(TEXT_MIN);
+    }
+  });
+
+  it("measures every faint, status, and syntax role at the light floor", () => {
+    const lightFloor = measureFloor("light").floor;
+    const roles = measureTranslucentRoles("light", lightFloor);
+    expect(roles.faint.ratio).toBeGreaterThanOrEqual(TEXT_MIN);
+    for (const key of TRANSLUCENT_STATUS_KEYS) {
+      expect(roles.status[key].ratio).toBeGreaterThanOrEqual(TEXT_MIN);
+    }
+    for (const key of SYNTAX_KEYS) {
+      expect(roles.syntax[key].ratio).toBeGreaterThanOrEqual(TEXT_MIN);
+    }
   });
 });

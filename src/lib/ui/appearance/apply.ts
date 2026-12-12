@@ -30,6 +30,7 @@ import {
   type AccentId,
 } from "../accents";
 import {
+  CODE_TINT_ALPHA,
   SHIPPED_BASE_HEX,
   SHIPPED_CONTRAST,
   SYNTAX_KEYS,
@@ -38,9 +39,13 @@ import {
   type Appearance,
   type DeriveInputs,
   type GuardReportEntry,
+  type SyntaxKey,
+  type TokenKey,
 } from "../color/derive";
+import { TEXT_MIN, ensureContrast } from "../color/guard";
 import {
   clampToGamut,
+  contrastRatio,
   formatHex,
   formatTriplet,
   normalizeHue,
@@ -51,7 +56,17 @@ import {
 } from "../color/oklch";
 import { setUserTransparencyReduced } from "../transparencyPreference";
 import { DEFAULT_MONO_STACK, DEFAULT_UI_STACK, fontStack, normalizeFamily } from "./fonts";
-import { derivedPalette, measureFloor } from "./materialModel";
+import {
+  INTENSITY_STEP,
+  TRANSLUCENT_STATUS_KEYS,
+  derivedPalette,
+  derivedTranslucentRoles,
+  grounds,
+  measureFloor,
+  over,
+  shippedPalette,
+  type TranslucentStatusKey,
+} from "./materialModel";
 import { ANSI_COLOR_KEYS, RADIUS_SCALE_RANGE, THEME_SYNTAX_KEYS, validateTheme, type AnsiColorKey, type GitPulseTheme } from "./themeSchema";
 import { backdropCssValue, builtinBackdropUrl, isBackdropId, isBuiltinBackdrop, type BackdropId } from "./backdrops";
 import {
@@ -435,6 +450,194 @@ function tripletChannels(triplet: string): Rgb {
   return [r, g, b];
 }
 
+function worstOf(fg: Rgb, surfaces: readonly Rgb[]): { readonly bg: Rgb; readonly ratio: number } {
+  let bg = surfaces[0];
+  let ratio = contrastRatio(fg, bg);
+  for (let i = 1; i < surfaces.length; i += 1) {
+    const next = contrastRatio(fg, surfaces[i]);
+    if (next < ratio) {
+      bg = surfaces[i];
+      ratio = next;
+    }
+  }
+  return { bg, ratio };
+}
+
+function guardAgainstSurfaces(
+  requested: Rgb,
+  surfaces: readonly Rgb[],
+  min: number,
+): { readonly ok: true; readonly color: Rgb; readonly adjusted: boolean } | { readonly ok: false } {
+  const initial = worstOf(requested, surfaces);
+  if (initial.ratio >= min) {
+    return { ok: true, color: requested, adjusted: false };
+  }
+  const first = ensureContrast(requested, initial.bg, min);
+  if (!first.ok) return { ok: false };
+  const check = worstOf(first.color, surfaces);
+  if (check.ratio >= min) {
+    return { ok: true, color: first.color, adjusted: first.adjusted };
+  }
+  const second = ensureContrast(first.color, check.bg, min);
+  if (!second.ok) return { ok: false };
+  if (worstOf(second.color, surfaces).ratio < min) return { ok: false };
+  return { ok: true, color: second.color, adjusted: true };
+}
+
+export interface OverrideGuardResult {
+  readonly vars: Readonly<Record<string, string>>;
+  readonly notes: readonly AppearanceNote[];
+}
+
+function defaultAnsiColor(
+  key: AnsiColorKey,
+  tokens: Readonly<Record<TokenKey, string>>,
+  derivedSyntax: Readonly<Record<SyntaxKey, string>>,
+): string {
+  switch (key) {
+    case "black":
+      return formatHex(tripletChannels(tokens["--c-text-faint"]));
+    case "brightBlack":
+      return formatHex(tripletChannels(tokens["--c-text-muted"]));
+    case "red":
+    case "brightRed":
+      return formatHex(tripletChannels(tokens["--c-danger"]));
+    case "green":
+    case "brightGreen":
+      return formatHex(tripletChannels(tokens["--c-ok"]));
+    case "yellow":
+    case "brightYellow":
+      return formatHex(tripletChannels(tokens["--c-warn"]));
+    case "blue":
+    case "brightBlue":
+      return formatHex(tripletChannels(tokens["--c-info"]));
+    case "magenta":
+    case "brightMagenta":
+      return derivedSyntax["--c-syntax-keyword"];
+    case "cyan":
+    case "brightCyan":
+      return derivedSyntax["--c-syntax-type"];
+    case "white":
+    case "brightWhite":
+      return formatHex(tripletChannels(tokens["--c-text"]));
+  }
+}
+
+/**
+ * Guards custom theme `syntax` and `ansi` hex overrides through `ensureContrast`
+ * against the active code and terminal surfaces. Falls back to the guarded
+ * derived default when `ensureContrast` refuses a colour, and reports every
+ * adjustment or fallback in `notes`.
+ */
+export function guardAppearanceOverrides(
+  customTheme: Pick<GitPulseTheme, "syntax" | "ansi">,
+  tokens: Readonly<Record<TokenKey, string>>,
+  derivedSyntax: Readonly<Record<SyntaxKey, string>>,
+): OverrideGuardResult {
+  const vars: Record<string, string> = {};
+  const notes: AppearanceNote[] = [];
+
+  const bg = tripletChannels(tokens["--c-bg"]);
+  const surface = tripletChannels(tokens["--c-surface"]);
+  const surfaceHover = tripletChannels(tokens["--c-surface-hover"]);
+  const surfaces: readonly Rgb[] = [bg, surface, surfaceHover];
+
+  if (customTheme.syntax) {
+    const tintFills: readonly Rgb[] = [
+      tripletChannels(tokens["--c-ok"]),
+      tripletChannels(tokens["--c-danger"]),
+      tripletChannels(tokens["--c-accent"]),
+    ];
+    const codeBackgrounds: Rgb[] = [...surfaces];
+    for (const surfaceRgb of surfaces) {
+      for (const fill of tintFills) {
+        codeBackgrounds.push(over(fill, CODE_TINT_ALPHA, surfaceRgb));
+      }
+    }
+
+    const adjusted: string[] = [];
+    const fallbacks: string[] = [];
+    for (const key of THEME_SYNTAX_KEYS) {
+      const hex = customTheme.syntax[key];
+      if (!hex) continue;
+      const varName = `--c-syntax-${key}` as SyntaxKey;
+      const rgb = parseHex(hex);
+      if (!rgb) {
+        vars[varName] = derivedSyntax[varName];
+        fallbacks.push(key);
+        continue;
+      }
+      const guarded = guardAgainstSurfaces(rgb, codeBackgrounds, TEXT_MIN);
+      if (!guarded.ok) {
+        vars[varName] = derivedSyntax[varName];
+        fallbacks.push(key);
+      } else if (guarded.adjusted) {
+        vars[varName] = formatHex(guarded.color);
+        adjusted.push(key);
+      } else {
+        vars[varName] = formatHex(rgb);
+      }
+    }
+    if (adjusted.length > 0 || fallbacks.length > 0) {
+      const parts: string[] = [];
+      if (adjusted.length > 0) parts.push(`adjusted ${adjusted.join(", ")}`);
+      if (fallbacks.length > 0) parts.push(`used guarded defaults for ${fallbacks.join(", ")}`);
+      notes.push({
+        id: "syntax-override-adjusted",
+        tone: fallbacks.length > 0 ? "warn" : "info",
+        text: `Custom syntax colours were updated to keep 4.5:1 contrast (${parts.join("; ")}).`,
+      });
+    }
+  }
+
+  if (customTheme.ansi) {
+    const terminalBackgrounds: readonly Rgb[] = [bg, surface];
+    const adjusted: string[] = [];
+    const fallbacks: string[] = [];
+    for (const key of ANSI_COLOR_KEYS) {
+      const hex = customTheme.ansi[key];
+      if (!hex) continue;
+      const varName = ansiVarName(key);
+      const rgb = parseHex(hex);
+      if (!rgb) {
+        vars[varName] = defaultAnsiColor(key, tokens, derivedSyntax);
+        fallbacks.push(key);
+        continue;
+      }
+      const guarded = guardAgainstSurfaces(rgb, terminalBackgrounds, TEXT_MIN);
+      if (!guarded.ok) {
+        vars[varName] = defaultAnsiColor(key, tokens, derivedSyntax);
+        fallbacks.push(key);
+      } else if (guarded.adjusted) {
+        vars[varName] = formatHex(guarded.color);
+        adjusted.push(key);
+      } else {
+        vars[varName] = formatHex(rgb);
+      }
+    }
+    if (adjusted.length > 0 || fallbacks.length > 0) {
+      const parts: string[] = [];
+      if (adjusted.length > 0) parts.push(`adjusted ${adjusted.join(", ")}`);
+      if (fallbacks.length > 0) parts.push(`used guarded defaults for ${fallbacks.join(", ")}`);
+      notes.push({
+        id: "ansi-override-adjusted",
+        tone: fallbacks.length > 0 ? "warn" : "info",
+        text: `Custom terminal ANSI colours were updated to keep 4.5:1 contrast (${parts.join("; ")}).`,
+      });
+    }
+  }
+
+  return { vars, notes };
+}
+
+const STATUS_ON_KEY: Readonly<Record<TranslucentStatusKey, TokenKey>> = {
+  "--c-ok": "--c-on-ok",
+  "--c-warn": "--c-on-warn",
+  "--c-danger": "--c-on-danger",
+  "--c-info": "--c-on-info",
+  "--c-unknown": "--c-on-unknown",
+};
+
 export function planAppearance(prefs: AppearancePrefs, context: AppearanceContext): AppearancePlan {
   const vars: Record<string, string> = {};
   const attributes: Record<string, string | null> = {};
@@ -485,17 +688,10 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
       }
       // The code colours follow the palette: guarded against its own code background.
       for (const key of SYNTAX_KEYS) vars[key] = result.syntax[key];
-      if (customTheme.syntax) {
-        for (const key of THEME_SYNTAX_KEYS) {
-          const hex = customTheme.syntax[key];
-          if (hex) vars[`--c-syntax-${key}`] = hex;
-        }
-      }
-      if (customTheme.ansi) {
-        for (const key of ANSI_COLOR_KEYS) {
-          const hex = customTheme.ansi[key];
-          if (hex) vars[ansiVarName(key)] = hex;
-        }
+      if (customTheme.syntax || customTheme.ansi) {
+        const guardedOverrides = guardAppearanceOverrides(customTheme, result.tokens, result.syntax);
+        Object.assign(vars, guardedOverrides.vars);
+        notes.push(...guardedOverrides.notes);
       }
       const entry = accentEntry(result.report);
       if (entry?.adjusted) {
@@ -564,29 +760,83 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
   const fieldTheme = themeApplied && customTheme?.field ? customTheme.field : null;
   const hues = fieldTheme ? fieldTheme.hues.map((hex) => parseHex(hex) ?? shipped.hues[0]) : shipped.hues;
   const share = fieldTheme ? fieldTheme.gain : FIELD_GAIN[prefs.fieldLevel];
+  const activePalette =
+    appliedTokens === null
+      ? shippedPalette(theme)
+      : derivedPalette(theme, appliedTokens, {
+          blobs: hues.map((hue) => rotateHue(hue as Rgb, prefs.fieldHue)),
+          gain: shipped.gain * share,
+        });
   // The shipped palette's floor is measured once at load. An applied theme
   // changes the veil, the surfaces and the inks, so its floor is measured over
   // its own derived ladder: a theme is never held to a floor computed for a
   // palette it does not draw.
-  const materialFloor =
-    appliedTokens === null
-      ? MATERIAL_FLOOR[theme]
-      : measureFloor(
-          theme,
-          derivedPalette(theme, appliedTokens, {
-            blobs: hues.map((hue) => rotateHue(hue as Rgb, prefs.fieldHue)),
-            gain: shipped.gain * share,
-          }),
-        ).floor;
+  let materialFloor =
+    appliedTokens === null ? MATERIAL_FLOOR[theme] : measureFloor(theme, activePalette).floor;
 
   // Material, float blur, background field: the `html.macos` tokens.
   attributes["data-float-blur"] = null;
   attributes["data-backdrop"] = null;
   attributes["data-backdrop-dim"] = null;
   if (context.nativeMaterial) {
+    const activeRoles = derivedTranslucentRoles(theme, vars);
+    const opaqueSurfaces: readonly Rgb[] = [
+      activePalette.stack.fillBg.color,
+      activePalette.stack.surface.color,
+      activePalette.stack.hover.color,
+    ];
+    const WHITE: Rgb = [255, 255, 255];
+    const darkInk = oklchToRgb({ l: 0.1, c: 0.01, h: rgbToOklch(activePalette.shell).h });
+
+    // Lift faint, status, and syntax token lightness at intensity `t` before
+    // raising `materialFloor`, so translucent windows keep thinner glass while
+    // every role holds 4.5:1 across all desktops, hue blobs, and opaque surfaces.
+    const adaptRolesAt = (
+      t: number,
+    ): { readonly ok: true; readonly lifts: Readonly<Record<string, string>> } | { readonly ok: false } => {
+      const groundColors: Rgb[] = [
+        ...grounds(theme, t, activePalette).map((entry) => entry.color),
+        ...opaqueSurfaces,
+      ];
+      const lifts: Record<string, string> = {};
+
+      const faintResult = guardAgainstSurfaces(activeRoles.faint, groundColors, TEXT_MIN);
+      if (!faintResult.ok) return { ok: false };
+      if (faintResult.adjusted) lifts["--c-text-faint"] = formatTriplet(faintResult.color);
+
+      for (const key of TRANSLUCENT_STATUS_KEYS) {
+        const statusResult = guardAgainstSurfaces(activeRoles.status[key], groundColors, TEXT_MIN);
+        if (!statusResult.ok) return { ok: false };
+        if (statusResult.adjusted) {
+          lifts[key] = formatTriplet(statusResult.color);
+          const onKey = STATUS_ON_KEY[key];
+          const onInk = contrastRatio(WHITE, statusResult.color) >= TEXT_MIN ? WHITE : darkInk;
+          if (contrastRatio(onInk, statusResult.color) >= TEXT_MIN) {
+            lifts[onKey] = formatTriplet(onInk);
+          }
+        }
+      }
+
+      for (const key of SYNTAX_KEYS) {
+        const syntaxResult = guardAgainstSurfaces(activeRoles.syntax[key], groundColors, TEXT_MIN);
+        if (!syntaxResult.ok) return { ok: false };
+        if (syntaxResult.adjusted) lifts[key] = `rgb(${formatTriplet(syntaxResult.color)})`;
+      }
+
+      return { ok: true, lifts };
+    };
+
+    while (materialFloor < 1 && !adaptRolesAt(materialFloor).ok) {
+      materialFloor = Math.round((materialFloor + INTENSITY_STEP) * 100) / 100;
+    }
+
     const floor = materialFloor;
     const wanted = prefs.materialIntensity[theme];
     const intensity = clamp(wanted, floor, 1);
+    const adapted = adaptRolesAt(intensity);
+    if (adapted.ok) {
+      Object.assign(vars, adapted.lifts);
+    }
     if (intensity > 0) vars["--gp-material"] = String(Number(intensity.toFixed(3)));
     if (wanted < floor) {
       notes.push({

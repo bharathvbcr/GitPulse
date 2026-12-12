@@ -35,6 +35,9 @@
   --color-onInfo: rgb(var(--c-on-info));
   --color-unknown: rgb(var(--c-unknown));
   --color-onUnknown: rgb(var(--c-on-unknown));
+  --color-onDiffAdd: rgb(var(--c-on-diff-add));
+  --color-onDiffDel: rgb(var(--c-on-diff-del));
+  --color-onMatch: rgb(var(--c-on-match));
   /* Code colouring: `text-syntax-keyword` and friends, one per token role. */
   --color-syntax-keyword: var(--c-syntax-keyword);
   --color-syntax-type: var(--c-syntax-type);
@@ -1123,6 +1126,9 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
        look and not a success green. */
     --c-unknown: 158 158 158;
     --c-on-unknown: 3 3 6;
+    --c-on-diff-add: 255 255 255;
+    --c-on-diff-del: 255 255 255;
+    --c-on-match: 233 237 248;
 
     /* Syntax roles (see the light block for how they are held). */
     --c-syntax-keyword: oklch(0.8 0.125 305);
@@ -1138,7 +1144,7 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     --c-syntax-punctuation: oklch(0.76 0.03 265);
 
     /* Terminal ANSI defaults (overridden by `.waylode-theme.json` / mod themes). */
-    --gp-ansi-black: rgb(var(--c-surface));
+    --gp-ansi-black: rgb(var(--c-text-faint));
     --gp-ansi-red: rgb(var(--c-danger));
     --gp-ansi-green: rgb(var(--c-ok));
     --gp-ansi-yellow: rgb(var(--c-warn));
@@ -1209,6 +1215,9 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     --c-on-info: 255 255 255;
     --c-unknown: 99 99 99;
     --c-on-unknown: 255 255 255;
+    --c-on-diff-add: 34 40 62;
+    --c-on-diff-del: 34 40 62;
+    --c-on-match: 34 40 62;
 
     /* Syntax roles, in OKLCH so lightness is the one number that was tuned.
        Each holds 4.5:1 against the code background, the diff row tints and
@@ -1227,7 +1236,7 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     --c-syntax-punctuation: oklch(0.45 0.03 265);
 
     /* Terminal ANSI defaults (overridden by `.waylode-theme.json` / mod themes). */
-    --gp-ansi-black: rgb(var(--c-surface));
+    --gp-ansi-black: rgb(var(--c-text-faint));
     --gp-ansi-red: rgb(var(--c-danger));
     --gp-ansi-green: rgb(var(--c-ok));
     --gp-ansi-yellow: rgb(var(--c-warn));
