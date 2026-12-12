@@ -33,7 +33,7 @@
   import { terminalSessionLimit } from "../terminal/sessionLimit";
   import { focusTerminalSession } from "../terminal/sessionFocus";
   import { PERMISSION_LABELS } from "../terminal/agentDefaults";
-  import { attemptStartNote, openAttemptCheckout, queuedTerminalNote, resumeTaskConversation, showAttemptTerminal, startPreparedAttempt, stopWatchingAttempt, trustAttemptCheckout } from "../workbench/taskTerminal";
+  import { attemptStartNote, openAttemptCheckout, queuedTerminalNote, resumeTaskConversation, showAttemptTerminal, startContainerTerminalFallback, stopWatchingAttempt, trustAttemptCheckout } from "../workbench/taskTerminal";
   import { attemptWorktreeOffer, discardAttemptWorktree, mergeAttemptWorktree, mergeTargetLabel, reviewAttemptChanges } from "../workbench/attemptWorktree";
   import { describeCheckout } from "../terminal/checkoutLabel";
   import { asksForReader, attemptStage, checkoutChanges, monitorAttempt, orderMonitored, readPendingRequests, releasedNote, requestsLine, waitingLabel, type MonitorContext, type MonitoredAttempt, type PendingRequests } from "../workbench/taskSessions";
@@ -44,14 +44,11 @@
   import {
     WorkbenchError,
     cancelTaskRun,
-    getRepository,
     getTaskRun,
     launchManagedRun,
     listPendingDecisions,
     listLiveTaskRuns,
     listTaskRuns,
-    newID,
-    prepareTaskRun,
     releaseTaskRun,
     stopManagedRun,
     type Repository,
@@ -428,25 +425,9 @@
 
   async function launchContainerTerminalFallback(run: TaskRun, remediation: WorkbenchRemediation) {
     return act(run, { label: "Launching containerized terminal", mutates: false }, async () => {
-      const repo = await getRepository(run.repository_id);
-      const repoPath = remediation.repo_path || run.cwd;
-      const prepared = await prepareTaskRun({
-        kind: "external_terminal",
-        id: newID(),
-        request_id: newID(),
-        task_id: task.id,
-        source_revision: task.revision,
-        repository_id: repo.id,
-        repository_revision: repo.revision,
-        repo_path: repoPath,
-        provider: run.provider,
-        permission_mode: run.permission_mode,
-        acknowledge_bypass: run.permission_mode === "bypass",
-      });
+      const { prepared, result } = await startContainerTerminalFallback(task, run, remediation);
       if (disposed) return;
       admit(prepared);
-      const result = await startPreparedAttempt(prepared);
-      if (disposed) return;
       if (result.ok) {
         const next = { ...remediations };
         delete next[run.id];

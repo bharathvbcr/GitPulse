@@ -315,7 +315,7 @@
     if (
       !autoOpenedSecurityDrawer &&
       !isPopoutMode &&
-      $repoStore.currentPath &&
+      $currentRepoPath &&
       !$interfaceStore.securityPosturePrompted
     ) {
       autoOpenedSecurityDrawer = true;
