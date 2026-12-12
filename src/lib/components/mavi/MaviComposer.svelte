@@ -10,7 +10,7 @@
    * The text is the thread's draft, held by the store, so switching threads
    * neither carries it to another thread nor loses it.
    */
-  import { tick } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
   import { ArrowUp, Paperclip, Square, X, ShieldAlert } from "@lucide/svelte";
   import { hostPlatform } from "../../stores/platformStore";
   import { isTauri } from "../../platform";
@@ -102,10 +102,8 @@
     onDismissHandoff?: () => void;
   } = $props();
 
-  // Justified: the draft is read once; this composer is keyed by thread, so a
-  // new thread mounts a new composer with its own draft.
-  // svelte-ignore state_referenced_locally
-  let text = $state(draft);
+  let text = $state(untrack(() => draft));
+  let lastSyncedDraft = untrack(() => draft);
   let caret = $state(0);
   let dismissedKey = $state<string | null>(null);
   let selectedIndex = $state(0);
@@ -233,6 +231,24 @@
     field.style.height = "auto";
     field.style.height = `${Math.min(field.scrollHeight, 240)}px`;
   }
+
+  onMount(() => {
+    if (text) fit();
+  });
+
+  // Sync external draft updates (such as recovered failed sends or queued text
+  // moved back on agent exit) without clobbering local edits or caret state.
+  $effect(() => {
+    const next = draft;
+    if (next === lastSyncedDraft) return;
+    lastSyncedDraft = next;
+    if (next !== untrack(() => text)) {
+      text = next;
+      caret = 0;
+      dismissedKey = null;
+      void tick().then(fit);
+    }
+  });
 
   async function applyReplacement(replacement: string) {
     if (!activeTrigger) return;

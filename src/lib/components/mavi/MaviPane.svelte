@@ -161,7 +161,28 @@
     composing = true;
   }
 
-  export function startFreshThread() {
+  /** Whether this pane currently shows a new-thread form with unsent text or attachments. */
+  export function hasUnsentNewThreadDraft(): boolean {
+    return showNew && Boolean(newThreadRef?.hasUnsentDraft());
+  }
+
+  /**
+   * Asks before discarding an unsent new-thread draft in this pane.
+   * Resolves true immediately when the form is not shown or is empty.
+   */
+  export async function confirmDiscardNewThread(): Promise<boolean> {
+    if (!hasUnsentNewThreadDraft()) return true;
+    return askConfirm({
+      title: "Discard unsent prompt?",
+      message: "You have an unsent message or attachments in the new-thread form. Leave without sending?",
+      confirmLabel: "Discard",
+      cancelLabel: "Keep editing",
+      destructive: true,
+    });
+  }
+
+  export async function startFreshThread(): Promise<boolean> {
+    if (!(await confirmDiscardNewThread())) return false;
     composeId += 1;
     prefill = "";
     preferWorktree = false;
@@ -170,6 +191,7 @@
     handoffAttachments = undefined;
     pendingHandoff = null;
     composing = true;
+    return true;
   }
 
   /** Back to the thread view: the page calls this when the rail opens a thread here. */
@@ -258,7 +280,7 @@
   function handleSlashAction(actionId: string) {
     switch (actionId) {
       case "new":
-        startFreshThread();
+        void startFreshThread();
         break;
       case "changes":
         onToggleChanges();

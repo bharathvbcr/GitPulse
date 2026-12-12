@@ -503,6 +503,11 @@
     }
   }
 
+  /** Whether the form holds unsent text or attachments that would be lost if discarded. */
+  export function hasUnsentDraft(): boolean {
+    return message.trim().length > 0 || attachments.length > 0;
+  }
+
   export async function attachPaths(paths: readonly string[]): Promise<void> {
     if (paths.length === 0) return;
     const { toInspect, skipped } = planPathAttachments(attachments, paths);

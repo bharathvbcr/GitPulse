@@ -202,13 +202,16 @@
   });
 
   function startFreshThread() {
-    paneRefs[maviStore.focusedPaneId]?.startFreshThread();
+    void paneRefs[maviStore.focusedPaneId]?.startFreshThread();
   }
 
   async function open(key: string) {
+    const targetPaneId = maviStore.paneShowing(key)?.id ?? maviStore.focusedPaneId;
+    const targetPane = paneRefs[targetPaneId];
+    if (targetPane && !(await targetPane.confirmDiscardNewThread())) return;
     focusPath = null;
     focusTurn = null;
-    await maviStore.open(key);
+    await maviStore.open(key, targetPaneId);
     paneRefs[maviStore.focusedPaneId]?.resetView();
   }
 

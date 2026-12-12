@@ -172,6 +172,80 @@ describe("maviStore", () => {
     expect(store.errors[key]).toBe("The agent has ended.");
   });
 
+  it("defers thread placement until after initial replay and send settle, with fallback draft and error already populated on failure", async () => {
+    const store = await freshStore();
+    const existing = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "First thread" });
+    expect(store.openKey).toBe(existing);
+
+    const { maviClient } = await import("./client");
+    let rejectSend!: (err: Error) => void;
+    vi.mocked(maviClient.send).mockImplementationOnce(
+      () =>
+        new Promise<number>((_resolve, reject) => {
+          rejectSend = reject;
+        }),
+    );
+
+    const attachment: MaviAttachmentDraft = {
+      id: "att-fail",
+      path: "/repo/plan.md",
+      relativePath: "plan.md",
+      name: "plan.md",
+      kind: "file",
+      mimeType: "text/markdown",
+      sizeBytes: 256,
+    };
+
+    const pendingCreate = store.create({
+      target: { kind: "local", repoPath: "/repo" },
+      mode: "ask",
+      firstMessage: "Line 1\nLine 2\nLine 3",
+      attachments: [attachment],
+    });
+
+    // Wait until send() is in flight: the pane must still show the previous
+    // thread so MaviComposer does not mount before the fallback draft exists.
+    await vi.waitFor(() => expect(rejectSend).toBeTypeOf("function"));
+    expect(store.openKey).toBe(existing);
+
+    rejectSend(new Error("Agent exited before accepting first message"));
+    const createdKey = await pendingCreate;
+
+    expect(store.openKey).toBe(createdKey);
+    expect(store.drafts[createdKey]).toBe("Line 1\nLine 2\nLine 3");
+    expect(store.draftAttachments[createdKey]).toEqual([attachment]);
+    expect(store.errors[createdKey]).toBe("Agent exited before accepting first message");
+  });
+
+  it("does not place a thread that was forgotten while its initial send was pending", async () => {
+    const store = await freshStore();
+    const existing = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "Keep me" });
+
+    const { maviClient } = await import("./client");
+    let resolveSend!: (turn: number) => void;
+    vi.mocked(maviClient.send).mockImplementationOnce(
+      () =>
+        new Promise<number>((resolve) => {
+          resolveSend = resolve;
+        }),
+    );
+
+    const pendingCreate = store.create({
+      target: { kind: "local", repoPath: "/repo" },
+      mode: "ask",
+      firstMessage: "Forget mid-flight",
+    });
+
+    await vi.waitFor(() => expect(resolveSend).toBeTypeOf("function"));
+    const pendingRecord = store.records.find((r) => r.key !== existing);
+    expect(pendingRecord).toBeDefined();
+    store.forget(pendingRecord!.key);
+
+    resolveSend(1);
+    await pendingCreate;
+    expect(store.openKey).toBe(existing);
+  });
+
   it("queues while a turn runs, sends the queue as one turn when idle, and restores it if refused", async () => {
     const store = await freshStore();
     const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" });

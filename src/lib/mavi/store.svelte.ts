@@ -603,7 +603,6 @@ class MaviStore {
     this.summaries[summary.id] = summary;
     this.timelines[record.key] = emptyThread();
     this.#persist();
-    this.#place(record.key, paneId);
     // Anything the agent printed before the record existed (a startup hook).
     await this.#load(record);
     try {
@@ -617,6 +616,9 @@ class MaviStore {
       this.#saveUnsent();
       this.errors[record.key] = error instanceof Error ? error.message : String(error);
     }
+    // Placed only after the initial send settles so any fallback draft,
+    // attachments, and error are already recorded before MaviComposer mounts.
+    if (this.record(record.key)) this.#place(record.key, paneId);
     return record.key;
   }
 
