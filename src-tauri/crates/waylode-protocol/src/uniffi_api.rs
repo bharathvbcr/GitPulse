@@ -16,8 +16,8 @@
 //!   silently bypassing revocation checks.
 
 use crate::canonical::{
-    approval_signing_bytes, canonical_tool_input_bytes, input_sha256_hex,
-    parse_canonical_json_value, steering_signing_bytes, steering_text_sha256_hex,
+    approval_signing_bytes, approval_signing_bytes_v2, canonical_tool_input_bytes,
+    input_sha256_hex, parse_canonical_json_value, steering_signing_bytes, steering_text_sha256_hex,
 };
 use crate::crypto::{self, NoiseHandshake, RelayAuthHeaders, RevocationPolicy, TunnelSession};
 use crate::error::{ProtocolError, Result};
@@ -69,6 +69,31 @@ pub fn build_approval_signing_bytes(
     )
 }
 
+/// Builds the exact domain-separated v2 bytes (`gitpulse-approval/v2\n` + canonical JSON)
+/// signed by the mobile hardware P-256 key with bound `step_up_confirmed` assurance.
+#[allow(clippy::too_many_arguments)]
+pub fn build_approval_signing_bytes_v2(
+    host_id: &str,
+    ticket_id: &str,
+    input_sha256: &str,
+    decision: ApprovalDecisionKind,
+    nonce: &str,
+    issued_at: i64,
+    expires_at: i64,
+    step_up_confirmed: bool,
+) -> Result<Vec<u8>> {
+    approval_signing_bytes_v2(
+        host_id,
+        ticket_id,
+        input_sha256,
+        decision,
+        nonce,
+        issued_at,
+        expires_at,
+        step_up_confirmed,
+    )
+}
+
 /// Verifies a JSON-encoded [`SignedApprovalDecision`] against a JSON-encoded
 /// [`DeviceCertificate`], a Keychain-pinned 32-byte Account `IdentityKey` Ed25519
 /// public key, expected ticket binding tuple, a **mandatory** JSON-encoded
@@ -108,6 +133,7 @@ pub fn verify_approval_decision(
         },
         now_sec,
     )
+    .map(|verified| verified.decision)
 }
 
 /// Computes lowercase hex `SHA-256(utf8(text))` for binding steering text in

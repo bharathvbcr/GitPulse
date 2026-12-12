@@ -129,6 +129,8 @@ export interface SignedApprovalDecision {
   expires_at: number;
   device_id: string;
   sig_p256_der_b64: string;
+  /** Cryptographically signed biometric step-up assurance claim (v2). */
+  step_up_confirmed?: boolean;
 }
 
 const ALLOWED_DECISION_KEYS = new Set<string>([
@@ -141,6 +143,7 @@ const ALLOWED_DECISION_KEYS = new Set<string>([
   "expires_at",
   "device_id",
   "sig_p256_der_b64",
+  "step_up_confirmed",
 ]);
 
 export function isValidApprovalDecisionKind(
@@ -171,6 +174,14 @@ export function assertCleanSignedApprovalDecision(
   }
   if (!isValidApprovalDecisionKind(obj.decision)) {
     throw new Error(`Invalid ApprovalDecisionKind: ${String(obj.decision)}`);
+  }
+  if (
+    obj.step_up_confirmed !== undefined &&
+    typeof obj.step_up_confirmed !== "boolean"
+  ) {
+    throw new Error(
+      "Invalid SignedApprovalDecision: step_up_confirmed must be a boolean",
+    );
   }
 }
 

@@ -32,7 +32,14 @@ use waylode_protocol::wire::{ApprovalDecisionKind, DeviceCertificate, SignedAppr
 /// Maximum TTL for a remotely issued Manvi single-use grant (5 minutes).
 pub const MAX_MANVI_GRANT_TTL_SECS: i64 = 5 * 60;
 
-const MANVI_ACTION_DOMAIN: &[u8] = b"gitpulse-manvi-action/v1\0";
+const MANVI_ACTION_DOMAIN: &[u8] = b"gitpulse-manvi-action/v2\0";
+
+fn push_length_prefixed(out: &mut Vec<u8>, field: &str) {
+    let bytes = field.as_bytes();
+    let len = u64::try_from(bytes.len()).expect("usize fits in u64");
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(bytes);
+}
 
 fn rule_severities() -> Result<&'static HashMap<String, String>, String> {
     static SEVERITIES: OnceLock<Result<HashMap<String, String>, String>> = OnceLock::new();
@@ -60,18 +67,27 @@ fn rule_severities() -> Result<&'static HashMap<String, String>, String> {
 }
 
 /// Computes the canonical SHA-256 hash binding a Manvi ticket & single-use grant
-/// to its exact `(repo_root, task_id, rule, target)`.
+/// to its exact `(repo_root, task_id, rule, target)` using unambiguous `u64`
+/// big-endian length-prefixed framing so embedded newlines or delimiter bytes
+/// cannot cause digest collisions across fields.
 pub fn compute_manvi_action_sha256(
     repo_root: &str,
     task_id: &str,
     rule: &str,
     target: &str,
 ) -> String {
-    let mut payload = Vec::with_capacity(256);
+    let total_len = MANVI_ACTION_DOMAIN.len()
+        + 4 * std::mem::size_of::<u64>()
+        + repo_root.len()
+        + task_id.len()
+        + rule.len()
+        + target.len();
+    let mut payload = Vec::with_capacity(total_len);
     payload.extend_from_slice(MANVI_ACTION_DOMAIN);
-    let canonical =
-        format!("repo_root={repo_root}\ntask_id={task_id}\nrule={rule}\ntarget={target}\n");
-    payload.extend_from_slice(canonical.as_bytes());
+    push_length_prefixed(&mut payload, repo_root);
+    push_length_prefixed(&mut payload, task_id);
+    push_length_prefixed(&mut payload, rule);
+    push_length_prefixed(&mut payload, target);
     sha256_hex(&payload)
 }
 
@@ -93,15 +109,18 @@ pub struct ManviPolicyTicket {
 
 /// Mobile decision for a Manvi policy ticket wrapping `waylode-protocol`'s
 /// hardware P-256 [`SignedApprovalDecision`].
+///
+/// Step-up biometric assurance is carried exclusively inside `signed`
+/// (`SignedApprovalDecision::step_up_confirmed`) and authenticated by the P-256
+/// signature; `#[serde(deny_unknown_fields)]` rejects any injected unsigned
+/// wrapper fields.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ManviMobileDecision {
     pub signed: SignedApprovalDecision,
     /// Must always be `false`; mobile is forbidden from caching Manvi grants.
     #[serde(default)]
     pub cache_requested: bool,
-    /// True when the mobile device performed biometric step-up verification.
-    #[serde(default)]
-    pub step_up_confirmed: bool,
 }
 
 /// Single-use, hash-bound, TTL'd Manvi override grant minted from a verified
@@ -394,23 +413,6 @@ impl ManviTicketBridge {
             );
             return Err(ManviTicketError::CachedGrantForbidden);
         }
-        if self.policy == RemoteApprovalPolicy::StepUp
-            && decision.signed.decision == ApprovalDecisionKind::AllowOnce
-            && !decision.step_up_confirmed
-        {
-            self.record_audit(
-                now_secs,
-                "decision_refused",
-                &decision.signed.ticket_id,
-                None,
-                Some(&decision.signed.device_id),
-                "",
-                &decision.signed.input_sha256,
-                "step_up_required",
-            );
-            return Err(ManviTicketError::StepUpRequired);
-        }
-
         // Peek open ticket to get expected hash & expiry before verifying signature.
         let expected_action_sha256 = {
             let guard = self
@@ -433,7 +435,7 @@ impl ManviTicketBridge {
         let rev_policy = revocations
             .enforced_policy(now_secs)
             .map_err(|e| ManviTicketError::ProtocolVerificationFailed(e.to_string()))?;
-        let verified_kind = verify_approval_decision(
+        let verified = verify_approval_decision(
             &decision.signed,
             device_cert,
             revocations.identity_pub_ed25519(),
@@ -444,6 +446,25 @@ impl ManviTicketBridge {
             now_secs,
         )
         .map_err(|e| ManviTicketError::ProtocolVerificationFailed(e.to_string()))?;
+
+        // Enforce RemoteApprovalPolicy::StepUp strictly from the cryptographically
+        // verified output of `verify_approval_decision` (never an unsigned field).
+        if self.policy == RemoteApprovalPolicy::StepUp
+            && verified.decision == ApprovalDecisionKind::AllowOnce
+            && !verified.step_up_confirmed
+        {
+            self.record_audit(
+                now_secs,
+                "decision_refused",
+                &decision.signed.ticket_id,
+                None,
+                Some(&decision.signed.device_id),
+                "",
+                &decision.signed.input_sha256,
+                "step_up_required",
+            );
+            return Err(ManviTicketError::StepUpRequired);
+        }
 
         // Commit nonce to prevent replays.
         {
@@ -467,7 +488,7 @@ impl ManviTicketBridge {
             })?
         };
 
-        match verified_kind {
+        match verified.decision {
             ApprovalDecisionKind::AllowOnce => {
                 let grant_id = mint_id("mvgr_", getrandom::fill)?;
                 let grant_expires = ticket.expires_at.min(now_secs + MAX_MANVI_GRANT_TTL_SECS);
