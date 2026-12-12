@@ -15111,17 +15111,19 @@ mod tests {
                     Some("array") => {
                         path.push(Seg::First);
                         match prop["items"]["type"].as_str() {
-                            Some("string") => out.push(Bounded {
-                                tool: tool.to_string(),
-                                path: path.clone(),
-                                name: name.clone(),
-                                max: prop["items"]["maxLength"].as_u64().expect("maxLength"),
-                                description: prop["description"]
-                                    .as_str()
-                                    .unwrap_or_default()
-                                    .into(),
-                                in_array: true,
-                            }),
+                            Some("string") if prop["items"]["enum"].is_null() => {
+                                out.push(Bounded {
+                                    tool: tool.to_string(),
+                                    path: path.clone(),
+                                    name: name.clone(),
+                                    max: prop["items"]["maxLength"].as_u64().expect("maxLength"),
+                                    description: prop["description"]
+                                        .as_str()
+                                        .unwrap_or_default()
+                                        .into(),
+                                    in_array: true,
+                                })
+                            }
                             Some("object") => walk(tool, &prop["items"], path, out),
                             _ => {}
                         }
@@ -16226,7 +16228,10 @@ mod tests {
                         Some("string") if prop["enum"].is_null() => {
                             out.push((name, extract, field.clone(), prop.clone(), false));
                         }
-                        Some("array") if prop["items"]["type"] == "string" => {
+                        Some("array")
+                            if prop["items"]["type"] == "string"
+                                && prop["items"]["enum"].is_null() =>
+                        {
                             let mut shaped = prop.clone();
                             shaped["maxLength"] = prop["items"]["maxLength"].clone();
                             out.push((name, extract, field.clone(), shaped, true));
