@@ -1549,8 +1549,8 @@
         class="gp-icon-btn text-textMuted"
         data-size="sm"
         data-testid="file-tree-popout-btn"
-        title="Pop out File Explorer into a separate window"
-        aria-label="Pop out File Explorer"
+        title="Pop out Files into a separate window"
+        aria-label="Pop out Files"
         onclick={() => void openPopoutWindow("files", repoPath ?? $currentRepoPath, { filePath: selectedFile })}
       >
         <PictureInPicture2 size={13} />
