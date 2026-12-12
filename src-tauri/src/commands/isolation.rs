@@ -129,6 +129,7 @@ pub(crate) fn describe_policy_weakenings(
         writable_roots,
         allow_devcontainer,
         break_glass_devcontainer,
+        require_enforced_allowlist,
     } = next;
     let EgressPolicy {
         mode,
@@ -144,6 +145,9 @@ pub(crate) fn describe_policy_weakenings(
     } = limits;
 
     let mut reasons = Vec::new();
+    if current.require_enforced_allowlist && !*require_enforced_allowlist {
+        reasons.push("disable required allowlist enforcement".to_owned());
+    }
     if posture.rank() < current.posture.rank() {
         reasons.push(format!(
             "posture {} -> {}",

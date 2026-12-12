@@ -250,6 +250,10 @@ const fn default_true() -> bool {
     true
 }
 
+const fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 pub const DEFAULT_MEMORY_MIB: u64 = 4096;
 pub const DEFAULT_CPUS: u32 = 4;
 pub const DEFAULT_PIDS_LIMIT: u32 = 512;
@@ -339,6 +343,11 @@ pub struct IsolationPolicy {
     pub allow_devcontainer: bool,
     #[serde(default, alias = "allow_break_glass_devcontainer")]
     pub break_glass_devcontainer: bool,
+    /// When true (e.g. subsidized Labs credit guardrail), `EgressMode::Allowlist`
+    /// MUST fail closed if host-level enforcement is unavailable rather than
+    /// degrading to `EgressMode::Open`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub require_enforced_allowlist: bool,
 }
 
 /// Effective isolation state resolved for a running or planned session.
@@ -358,7 +367,7 @@ pub struct EffectiveIsolation {
 /// Wire specification carried inside `terminal::SpawnRequest` (and `host::proto`).
 ///
 /// Backward-compatible via `#[serde(default)]` on `SpawnRequest::isolation`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct IsolationSpawnSpec {
     pub posture: IsolationPosture,
     pub owner: SandboxOwner,
@@ -390,6 +399,104 @@ pub struct IsolationSpawnSpec {
     pub egress_proxy_addr: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub degraded_reason: Option<String>,
+    /// When true, `Allowlist` egress must be enforced or session launch fails closed.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub require_enforced_allowlist: bool,
+    /// True only when verified host-level `nftables` + VPC endpoint confinement is active.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub vm_confined: bool,
+}
+
+/// Root-owned attestation file written by `gitpulse-cloud` cloud-init on
+/// Labs-confined Ubuntu 24.04 VMs after `nftables` and the host Bedrock sidecar
+/// are configured.
+pub const VM_CONFINEMENT_FILE: &str = "vm-confinement.json";
+
+/// Refusal message returned on unmanaged local Linux desktops when a Labs credit
+/// guardrail requires enforced allowlist egress without host `nftables` + VPC
+/// endpoint confinement.
+pub const LINUX_LABS_CONFINEMENT_REFUSAL: &str =
+    "Fail-closed: Labs credit guardrails require host-level nftables and AWS VPC endpoint \
+     confinement, which are not present on this local Linux host. Waylode refused to release \
+     Labs credentials or spawn the sandbox; launch a managed Labs cloud VM instead.";
+
+/// Parsed contents of `/etc/waylode/vm-confinement.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmConfinementAttestation {
+    pub labs_confined: bool,
+    pub sidecar_addr: String,
+    pub nftables_table: String,
+    pub vpc_endpoint_service: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_user: Option<String>,
+}
+
+/// Verifies a VM confinement attestation file inside `dir`. When
+/// `require_admin_ownership` is true (production Linux hosts), the directory
+/// and file must be root-owned and non-writable by group/other so an
+/// unprivileged desktop user or escaped agent cannot forge VM confinement.
+pub fn verify_vm_confinement_in_dir(
+    dir: &Path,
+    require_admin_ownership: bool,
+) -> Result<Option<VmConfinementAttestation>, String> {
+    let path = dir.join(VM_CONFINEMENT_FILE);
+    if !path.exists() {
+        return Ok(None);
+    }
+    if require_admin_ownership {
+        crate::isolation::effective::verify_managed_paths_ownership(
+            dir,
+            &[&path],
+            crate::isolation::effective::is_admin_owned_non_writable,
+        )?;
+    }
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|e| format!("failed to read VM confinement attestation: {e}"))?;
+    let att: VmConfinementAttestation = serde_json::from_str(&raw)
+        .map_err(|e| format!("failed to parse VM confinement attestation: {e}"))?;
+    if !att.labs_confined {
+        return Ok(None);
+    }
+    if att.nftables_table.trim().is_empty() || att.vpc_endpoint_service.trim().is_empty() {
+        return Err("VM confinement attestation missing nftables_table or vpc_endpoint_service".into());
+    }
+    let host_part = att
+        .sidecar_addr
+        .trim()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .trim_end_matches('/');
+    let is_loopback = host_part.starts_with("127.0.0.1:")
+        || host_part.starts_with("[::1]:")
+        || host_part.starts_with("localhost:");
+    if !is_loopback || proxy_port(&att.sidecar_addr).is_none() {
+        return Err(format!(
+            "VM confinement attestation sidecar_addr '{}' is not a valid loopback host:port",
+            att.sidecar_addr
+        ));
+    }
+    Ok(Some(att))
+}
+
+/// Detects verified host-level `nftables` + VPC confinement on this Linux VM.
+/// Returns `None` on unmanaged local desktops without requiring `sudo` or
+/// host firewall inspection.
+pub fn detect_verified_vm_confinement() -> Option<VmConfinementAttestation> {
+    #[cfg(target_os = "linux")]
+    {
+        for dir in crate::isolation::effective::managed_enterprise_dirs() {
+            if let Ok(Some(att)) = verify_vm_confinement_in_dir(&dir, true) {
+                return Some(att);
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 /// Why an `Allowlist` session's egress is not restricted to its allowed
@@ -398,6 +505,7 @@ pub struct IsolationSpawnSpec {
 const EGRESS_OPEN_CONTAINER: &str = "Network allowlist not enforced: the container's oci default bridge network lets a program connect directly, around the egress proxy.";
 const EGRESS_OPEN_BWRAP: &str = "Network allowlist not enforced: the Linux sandbox cuts network access only for deny-all, so a program can connect directly, around the egress proxy.";
 const EGRESS_OPEN_NO_PROXY_PORT: &str = "Network allowlist not enforced: the macOS sandbox has no egress proxy port to confine connections to.";
+const EGRESS_OPEN_VM_NO_SIDECAR: &str = "Network allowlist not enforced: the VM-confined session has no loopback sidecar port configured.";
 const EGRESS_OPEN_UNCONFINED: &str = "Network allowlist not enforced: nothing in this session blocks connections that go around the egress proxy.";
 
 /// The port of an egress proxy address (`127.0.0.1:4555`, `http://host:4555/`),
@@ -425,9 +533,18 @@ impl IsolationSpawnSpec {
     }
 
     /// Why this session's `Allowlist` is not enforced, or `None` when it is.
-    /// Mirrors the spawn path's branch order: a Waylode OS sandbox first, then
-    /// any `Container` posture, then the provider's own sandbox.
+    /// Mirrors the spawn path's branch order: verified VM confinement (host
+    /// `nftables` + VPC endpoint + loopback sidecar) first, then a Waylode OS
+    /// sandbox, then any `Container` posture, then the provider's own sandbox.
     fn allowlist_unenforced(&self) -> Option<&'static str> {
+        if self.vm_confined {
+            return self
+                .egress_proxy_addr
+                .as_deref()
+                .and_then(proxy_port)
+                .is_none()
+                .then_some(EGRESS_OPEN_VM_NO_SIDECAR);
+        }
         match self.owner {
             SandboxOwner::WaylodeSeatbelt => self
                 .egress_proxy_addr
@@ -440,6 +557,24 @@ impl IsolationSpawnSpec {
             SandboxOwner::ProviderClaude => None,
             _ => Some(EGRESS_OPEN_UNCONFINED),
         }
+    }
+
+    /// Returns true when this spec enforces `EgressMode::Allowlist` at a network
+    /// boundary that cannot be bypassed by ignoring proxy env vars.
+    pub fn is_allowlist_enforced(&self) -> bool {
+        self.egress.mode == EgressMode::Allowlist && self.allowlist_unenforced().is_none()
+    }
+
+    /// Fails closed when `require_enforced_allowlist` is enabled (e.g. Labs
+    /// credit guardrail) and `EgressMode::Allowlist` cannot be enforced on this host.
+    pub fn validate_enforced_allowlist(&self) -> Result<(), String> {
+        if self.require_enforced_allowlist
+            && self.egress.mode == EgressMode::Allowlist
+            && self.allowlist_unenforced().is_some()
+        {
+            return Err(LINUX_LABS_CONFINEMENT_REFUSAL.to_owned());
+        }
+        Ok(())
     }
 
     /// The isolation this session actually runs under, judged from the spec
@@ -1338,6 +1473,8 @@ mod tests {
             provider: Some("shell".into()),
             egress_proxy_addr: Some("127.0.0.1:49999".into()),
             degraded_reason: None,
+            require_enforced_allowlist: false,
+            vm_confined: false,
         };
         let eff = spec.effective();
         assert_eq!(eff.egress_mode, EgressMode::Open);
@@ -1375,6 +1512,8 @@ mod tests {
             provider: None,
             egress_proxy_addr: proxy.map(str::to_owned),
             degraded_reason: None,
+            require_enforced_allowlist: false,
+            vm_confined: false,
         }
     }
 
@@ -1526,6 +1665,74 @@ mod tests {
             loaded.posture,
             IsolationPosture::Contained | IsolationPosture::Container
         ));
+    }
+
+    #[test]
+    fn vm_confined_session_recognizes_enforced_allowlist_while_unmanaged_stays_open_or_refused() {
+        let mut vm_spec = egress_spec(
+            SandboxOwner::WaylodeBwrap,
+            IsolationPosture::Contained,
+            EgressMode::Allowlist,
+            Some("127.0.0.1:18443"),
+        );
+        vm_spec.vm_confined = true;
+        vm_spec.require_enforced_allowlist = true;
+        let eff = vm_spec.effective();
+        assert_eq!(eff.egress_mode, EgressMode::Allowlist);
+        assert_eq!(eff.degraded_reason, None);
+        assert!(vm_spec.is_allowlist_enforced());
+        assert!(vm_spec.validate_enforced_allowlist().is_ok());
+
+        // Missing sidecar port even on a VM fails closed.
+        vm_spec.egress_proxy_addr = None;
+        assert_eq!(vm_spec.effective().egress_mode, EgressMode::Open);
+        assert!(vm_spec.validate_enforced_allowlist().is_err());
+
+        // Unmanaged local Linux bwrap and OCI container remain Open and fail closed when required.
+        for (owner, posture) in [
+            (SandboxOwner::WaylodeBwrap, IsolationPosture::Contained),
+            (SandboxOwner::OciContainer, IsolationPosture::Container),
+        ] {
+            let mut local = egress_spec(owner, posture, EgressMode::Allowlist, Some("127.0.0.1:18443"));
+            local.require_enforced_allowlist = true;
+            assert_eq!(local.effective().egress_mode, EgressMode::Open);
+            assert!(!local.is_allowlist_enforced());
+            let err = local.validate_enforced_allowlist().unwrap_err();
+            assert!(err.contains("Fail-closed"), "{err}");
+        }
+    }
+
+    #[test]
+    fn verify_vm_confinement_in_dir_parses_valid_and_rejects_non_loopback() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(VM_CONFINEMENT_FILE),
+            serde_json::json!({
+                "labs_confined": true,
+                "sidecar_addr": "127.0.0.1:18443",
+                "nftables_table": "waylode_labs_egress",
+                "vpc_endpoint_service": "com.amazonaws.us-east-1.bedrock-runtime"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let att = verify_vm_confinement_in_dir(dir.path(), false)
+            .unwrap()
+            .expect("valid attestation");
+        assert_eq!(att.sidecar_addr, "127.0.0.1:18443");
+
+        std::fs::write(
+            dir.path().join(VM_CONFINEMENT_FILE),
+            serde_json::json!({
+                "labs_confined": true,
+                "sidecar_addr": "10.0.0.5:18443",
+                "nftables_table": "waylode_labs_egress",
+                "vpc_endpoint_service": "com.amazonaws.us-east-1.bedrock-runtime"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(verify_vm_confinement_in_dir(dir.path(), false).is_err());
     }
 
     #[test]

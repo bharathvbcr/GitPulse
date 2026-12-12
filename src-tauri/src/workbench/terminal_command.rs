@@ -746,6 +746,7 @@ pub(crate) fn build_container_spawn_spec(
         .filter(|s| !s.is_empty())
         .map(|p| normalize_provider_name(Some(p)));
 
+    let vm_confinement = crate::isolation::policy::detect_verified_vm_confinement();
     IsolationSpawnSpec {
         posture: IsolationPosture::Container,
         owner,
@@ -761,8 +762,10 @@ pub(crate) fn build_container_spawn_spec(
         devcontainer_path: None,
         lane_id: None,
         provider: norm_provider,
-        egress_proxy_addr: None,
+        egress_proxy_addr: vm_confinement.as_ref().map(|att| att.sidecar_addr.clone()),
         degraded_reason: None,
+        require_enforced_allowlist: policy.require_enforced_allowlist,
+        vm_confined: vm_confinement.is_some(),
     }
 }
 
@@ -792,10 +795,9 @@ pub(crate) fn apply_isolation_posture(
             if let Some(ref raw_args) = args {
                 reject_bypass_args(raw_args)?;
             }
-            Ok((
-                args,
-                Some(build_container_spawn_spec(provider, repo_root, policy)),
-            ))
+            let spec = build_container_spawn_spec(provider, repo_root, policy);
+            spec.validate_enforced_allowlist()?;
+            Ok((args, Some(spec)))
         }
         IsolationPosture::Contained => {
             if let Some(ref raw_args) = args {

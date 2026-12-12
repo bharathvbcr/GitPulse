@@ -9040,6 +9040,8 @@ mod tests {
             provider: None,
             egress_proxy_addr: None,
             degraded_reason: None,
+            require_enforced_allowlist: false,
+            vm_confined: false,
         }
     }
 
@@ -14820,6 +14822,8 @@ mod tests {
                 provider: Some("grok".into()),
                 egress_proxy_addr: (mode == EgressMode::Allowlist).then(|| "127.0.0.1:4555".into()),
                 degraded_reason: None,
+                require_enforced_allowlist: false,
+                vm_confined: false,
             };
 
             let proxy_override =
@@ -14939,6 +14943,8 @@ mod tests {
             provider: Some("grok".into()),
             egress_proxy_addr: Some("127.0.0.1:4555".into()),
             degraded_reason: None,
+            require_enforced_allowlist: false,
+            vm_confined: false,
         };
         let cmd = super::prepare_os_sandbox_pty_command(
             "/bin/sh",
