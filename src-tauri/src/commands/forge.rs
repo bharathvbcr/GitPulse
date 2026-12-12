@@ -3,36 +3,137 @@
 use super::*;
 use crate::ipc_error::CommandError;
 
+pub const EVENT_GITHUB_CONTEXT_UPDATED: &str = "github-context-updated";
+pub const EVENT_GITHUB_PR_DETAIL_UPDATED: &str = "github-pr-detail-updated";
+pub const EVENT_GITHUB_PR_DIFF_UPDATED: &str = "github-pr-diff-updated";
+
+#[derive(Clone, Serialize)]
+struct GitHubContextUpdatedEvent {
+    repo_path: String,
+    context: GitHubContext,
+}
+
+#[derive(Clone, Serialize)]
+struct GitHubPrDetailUpdatedEvent {
+    repo_path: String,
+    number: u64,
+    detail: crate::github::PullRequestDetail,
+}
+
+#[derive(Clone, Serialize)]
+struct GitHubPrDiffUpdatedEvent {
+    repo_path: String,
+    number: u64,
+    diff: crate::github::PullRequestDiff,
+}
+
+pub(super) fn trigger_github_repo_revalidation(
+    app: AppHandle,
+    repo_path: String,
+    pr_number: Option<u64>,
+) {
+    use tauri::Emitter;
+
+    let app_ctx = app.clone();
+    let repo_ctx = repo_path.clone();
+    let on_context_update = Some(Box::new(move |context: GitHubContext| {
+        let _ = app_ctx.emit(
+            EVENT_GITHUB_CONTEXT_UPDATED,
+            GitHubContextUpdatedEvent {
+                repo_path: repo_ctx.clone(),
+                context,
+            },
+        );
+    }) as Box<dyn Fn(GitHubContext) + Send + 'static>);
+
+    let on_detail_update = pr_number.map(|number| {
+        let app_d = app.clone();
+        let repo_d = repo_path.clone();
+        Box::new(move |detail: crate::github::PullRequestDetail| {
+            let _ = app_d.emit(
+                EVENT_GITHUB_PR_DETAIL_UPDATED,
+                GitHubPrDetailUpdatedEvent {
+                    repo_path: repo_d.clone(),
+                    number,
+                    detail,
+                },
+            );
+        }) as Box<dyn Fn(crate::github::PullRequestDetail) + Send + 'static>
+    });
+
+    let on_diff_update = pr_number.map(|number| {
+        let app_df = app;
+        let repo_df = repo_path.clone();
+        Box::new(move |diff: crate::github::PullRequestDiff| {
+            let _ = app_df.emit(
+                EVENT_GITHUB_PR_DIFF_UPDATED,
+                GitHubPrDiffUpdatedEvent {
+                    repo_path: repo_df.clone(),
+                    number,
+                    diff,
+                },
+            );
+        }) as Box<dyn Fn(crate::github::PullRequestDiff) + Send + 'static>
+    });
+
+    crate::github::sync::revalidate_repo_in_background(
+        &repo_path,
+        pr_number,
+        on_context_update,
+        on_detail_update,
+        on_diff_update,
+    );
+}
+
 #[tauri::command(async)]
-pub async fn cmd_github_context(repo_path: String) -> GitHubContext {
-    // `load_github_context` shells out to `gh` (up to 45s per call), so it
-    // must not occupy an async worker thread. A pool failure surfaces the
-    // same degraded context a missing CLI would.
-    off_thread(move || Ok::<_, String>(load_github_context(&repo_path)).map_err(CommandError::from))
-        .await
-        .map_err(|e| e.message)
-        .unwrap_or_else(|e| GitHubContext {
-            available: false,
-            cli_present: false,
-            host: String::new(),
-            owner: String::new(),
-            repo: String::new(),
-            html_url: String::new(),
-            pull_requests: Vec::new(),
-            prs_truncated: false,
-            prs_error: None,
-            workflow_runs: Vec::new(),
-            runs_error: None,
-            runs_truncated: false,
-            error: Some(e),
-            issues: Vec::new(),
-            issues_error: None,
-            issues_truncated: false,
-            releases: Vec::new(),
-            releases_error: None,
-            releases_truncated: false,
-            warnings: Vec::new(),
-        })
+pub async fn cmd_github_context(app: AppHandle, repo_path: String) -> GitHubContext {
+    // Serves persisted SQLite context immediately and triggers conditional
+    // If-None-Match revalidation in the background, emitting an update event
+    // when HTTP 200 yields fresher data.
+    off_thread(move || {
+        use tauri::Emitter;
+        let emit_repo = repo_path.clone();
+        let on_update = Some(Box::new(move |context: GitHubContext| {
+            let _ = app.emit(
+                EVENT_GITHUB_CONTEXT_UPDATED,
+                GitHubContextUpdatedEvent {
+                    repo_path: emit_repo.clone(),
+                    context,
+                },
+            );
+        }) as Box<dyn Fn(GitHubContext) + Send + 'static>);
+        Ok::<_, String>(crate::github::sync::load_github_context_with_sync(
+            &repo_path, on_update,
+        ))
+        .map_err(CommandError::from)
+    })
+    .await
+    .map_err(|e| e.message)
+    .unwrap_or_else(|e| GitHubContext {
+        available: false,
+        cli_present: false,
+        host: String::new(),
+        owner: String::new(),
+        repo: String::new(),
+        html_url: String::new(),
+        pull_requests: Vec::new(),
+        prs_truncated: false,
+        prs_error: None,
+        workflow_runs: Vec::new(),
+        runs_error: None,
+        runs_truncated: false,
+        error: Some(e),
+        issues: Vec::new(),
+        issues_error: None,
+        issues_truncated: false,
+        releases: Vec::new(),
+        releases_error: None,
+        releases_truncated: false,
+        warnings: Vec::new(),
+        stale: None,
+        cached_at_ms: None,
+        rate_limit_retry_after_ms: None,
+    })
 }
 
 /// The workflow-run listing alone, for the live delivery poll.
@@ -180,22 +281,56 @@ pub async fn cmd_github_open_pr_worktree(
     .await
 }
 
-/// One pull request in detail (`gh pr view`). Read-only and ungated, like the
-/// listings in [`cmd_github_context`].
+/// One pull request in detail (`gh pr view` / conditional REST + SQLite cache).
+/// Read-only and ungated, like the listings in [`cmd_github_context`].
 #[tauri::command(async)]
 pub async fn cmd_github_pr_view(
+    app: AppHandle,
     repo_path: String,
     number: u64,
 ) -> Result<crate::github::PullRequestDetail, IpcError> {
-    off_thread(move || crate::github::view_pull_request(&repo_path, number)).await
+    off_thread(move || {
+        use tauri::Emitter;
+        let emit_repo = repo_path.clone();
+        let on_update = Some(Box::new(move |detail: crate::github::PullRequestDetail| {
+            let _ = app.emit(
+                EVENT_GITHUB_PR_DETAIL_UPDATED,
+                GitHubPrDetailUpdatedEvent {
+                    repo_path: emit_repo.clone(),
+                    number,
+                    detail,
+                },
+            );
+        })
+            as Box<dyn Fn(crate::github::PullRequestDetail) + Send + 'static>);
+        crate::github::sync::view_pull_request_with_sync(&repo_path, number, on_update)
+    })
+    .await
 }
 
 #[tauri::command(async)]
 pub async fn cmd_github_pr_diff(
+    app: AppHandle,
     repo_path: String,
     number: u64,
 ) -> Result<crate::github::PullRequestDiff, IpcError> {
-    off_thread(move || crate::github::fetch_pull_request_diff(&repo_path, number)).await
+    off_thread(move || {
+        use tauri::Emitter;
+        let emit_repo = repo_path.clone();
+        let on_update = Some(Box::new(move |diff: crate::github::PullRequestDiff| {
+            let _ = app.emit(
+                EVENT_GITHUB_PR_DIFF_UPDATED,
+                GitHubPrDiffUpdatedEvent {
+                    repo_path: emit_repo.clone(),
+                    number,
+                    diff,
+                },
+            );
+        })
+            as Box<dyn Fn(crate::github::PullRequestDiff) + Send + 'static>);
+        crate::github::sync::fetch_pull_request_diff_with_sync(&repo_path, number, on_update)
+    })
+    .await
 }
 
 /// Creates, reviews or merges a pull request through gh. Each is published
@@ -203,12 +338,18 @@ pub async fn cmd_github_pr_diff(
 /// and that same argv is what runs.
 #[tauri::command(async)]
 pub async fn cmd_github_pr_action(
+    app: AppHandle,
     repo_path: String,
     action: crate::github::PrAction,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
         let remote = discover_github_remote(&repo_path)?
             .ok_or_else(|| "No GitHub remote configured".to_string())?;
+        let pr_number = match &action {
+            crate::github::PrAction::Review { number, .. }
+            | crate::github::PrAction::Merge { number, .. } => Some(*number),
+            crate::github::PrAction::Create { .. } => None,
+        };
         let head = match action {
             crate::github::PrAction::Create { .. } => GitReader::current_branch(&repo_path)?,
             _ => None,
@@ -217,6 +358,7 @@ pub async fn cmd_github_pr_action(
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
         let output = crate::github::run_pr_action(&repo_path, &argv)?;
+        trigger_github_repo_revalidation(app, repo_path, pr_number);
         Ok(Guarded { policy, output })
     })
     .await

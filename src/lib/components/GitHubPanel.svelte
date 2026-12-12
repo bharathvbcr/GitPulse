@@ -27,7 +27,7 @@
   import { interfaceStore } from "../stores/interfaceStore";
   import { filterStore } from "../stores/filterStore";
   import { invoke } from "../ipc/invoke";
-  import { readGitHubContext } from "../ipc/githubContext";
+  import { onGitHubContextUpdated, readGitHubContext } from "../ipc/githubContext";
   import {
     FolderGit2,
     GitPullRequest,
@@ -689,9 +689,20 @@
       }
       void loadFor(repo, false);
       void loadWorkflowsFor(repo);
+      const stopBgUpdates = onGitHubContextUpdated<GitHubContext>(repo, (updated) => {
+        notePullRequests(repo, updated);
+        if ($repoStore.currentPath !== repo) return;
+        if (updated.error && ctx && !ctx.error) return;
+        ctx = updated;
+        liveRuns = null;
+        fetchedAt = updated.cached_at_ms ?? Date.now();
+        velocityNow = Date.now();
+        ctxCache.set(repo, updated);
+      });
       const startedCtx = inflight;
       const startedWf = workflowsInflight;
       return () => {
+        stopBgUpdates();
         if (inflight === startedCtx) startedCtx?.cancel();
         if (workflowsInflight === startedWf) startedWf?.cancel();
       };
@@ -946,6 +957,18 @@
            as current however long it has been sitting there. -->
       {#if fetchedAgo}
         <span class="text-micro text-textMuted font-mono">fetched {fetchedAgo}</span>
+      {/if}
+      {#if ctx && (ctx.stale || (ctx.rate_limit_retry_after_ms ?? 0) > 0)}
+        <span
+          class="gp-chip text-micro"
+          data-tone="warn"
+          role="status"
+          title={ctx.rate_limit_retry_after_ms
+            ? `GitHub API rate limit active — serving cached snapshot (sync resumes in ${Math.max(1, Math.ceil(ctx.rate_limit_retry_after_ms / 1000))}s)`
+            : "Serving cached SQLite snapshot while remote sync is deferred"}
+        >
+          {ctx.rate_limit_retry_after_ms ? "cached · rate-limited" : "cached · stale"}
+        </span>
       {/if}
       {#if backgroundError}
         <span class="min-w-0 truncate text-meta text-warn" role="status" title={backgroundError}>{backgroundError}</span>

@@ -1,3 +1,5 @@
+import { listen } from "@tauri-apps/api/event";
+import { isTauri } from "../platform";
 import { invoke } from "./invoke";
 
 /**
@@ -74,21 +76,54 @@ export function invalidateGitHubContext(repoPath?: string): void {
   else entries.delete(repoPath);
 }
 
+type ContextUpdateListener = (payload: unknown) => void;
+const updateListeners = new Map<string, Set<ContextUpdateListener>>();
+let eventListening = false;
+
 /**
- * Sign-in, sign-out and a token change happen outside the app (`gh auth login`
- * in a terminal), so the app is never told. The only signal there is is the
- * person coming back to the window, so a held answer for the previous identity
- * is dropped then, and the next read asks `gh` again.
+ * Applies a backend-pushed GitHub context update (emitted when background
+ * conditional `If-None-Match` validation receives HTTP 200) to the shared
+ * cache for `repoPath` and notifies active subscribers.
  */
-export function invalidateOnReturn(target: Pick<EventTarget, "addEventListener" | "removeEventListener">): () => void {
-  const clear = () => invalidateGitHubContext();
-  target.addEventListener("focus", clear);
-  return () => target.removeEventListener("focus", clear);
+export function applyGitHubContextUpdate(repoPath: string, payload: unknown, now = Date.now): void {
+  if (!githubContextDegraded(payload)) {
+    entries.set(repoPath, { promise: Promise.resolve(payload), keptAt: now() });
+  }
+  const listeners = updateListeners.get(repoPath);
+  if (listeners) {
+    for (const listener of listeners) listener(payload);
+  }
 }
 
-if (typeof window !== "undefined") invalidateOnReturn(window);
+function ensureBackendUpdateListener(): void {
+  if (eventListening || !isTauri()) return;
+  eventListening = true;
+  void listen<{ repo_path: string; context: unknown }>("github-context-updated", (event) => {
+    applyGitHubContextUpdate(event.payload.repo_path, event.payload.context);
+  });
+}
+
+/** Subscribes to background conditional sync updates for `repoPath`. */
+export function onGitHubContextUpdated<T>(
+  repoPath: string,
+  listener: (payload: T) => void,
+): () => void {
+  ensureBackendUpdateListener();
+  let set = updateListeners.get(repoPath);
+  if (!set) {
+    set = new Set();
+    updateListeners.set(repoPath, set);
+  }
+  const wrapped: ContextUpdateListener = (payload) => listener(payload as T);
+  set.add(wrapped);
+  return () => {
+    set?.delete(wrapped);
+    if (set && set.size === 0) updateListeners.delete(repoPath);
+  };
+}
 
 /** The GitHub context for a repository, through the shared read. Read-only. */
 export function readGitHubContext<T>(repoPath: string, options: { force?: boolean } = {}): Promise<T> {
+  ensureBackendUpdateListener();
   return sharedGitHubContext(repoPath, () => invoke<T>("cmd_github_context", { repoPath }), options);
 }

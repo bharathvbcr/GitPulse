@@ -10,7 +10,9 @@
    * this view loaded (`--match-head-commit`), so a push made after the reader
    * looked makes gh refuse instead of merging what was never shown.
    */
+  import { listen } from "@tauri-apps/api/event";
   import { invoke } from "../../ipc/invoke";
+  import { isMacOS, isTauri } from "../../platform";
   import { describeFailure } from "../../ui/copy/describeFailure";
   import Skeleton from "../Skeleton.svelte";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
@@ -34,7 +36,6 @@
   import { composeMaviThread } from "../../mavi/navigate";
   import { toastStore } from "../../stores/toastStore";
   import { crossfade } from "svelte/transition";
-  import { isMacOS } from "../../platform";
   import { liquidSelection } from "../../ui/transitions";
 
   const macos = isMacOS();
@@ -106,7 +107,44 @@
   $effect(() => {
     void number;
     void load();
-    return () => inflight?.cancel();
+    let disposed = false;
+    let unlistenDetail: (() => void) | null = null;
+    let unlistenDiff: (() => void) | null = null;
+    if (isTauri()) {
+      void listen<{ repo_path: string; number: number; detail: PullRequestDetail }>(
+        "github-pr-detail-updated",
+        (event) => {
+          if (disposed) return;
+          if (event.payload.repo_path === repoPath && event.payload.number === number) {
+            detail = event.payload.detail;
+            loadError = null;
+          }
+        },
+      ).then((fn) => {
+        if (disposed) fn();
+        else unlistenDetail = fn;
+      });
+      void listen<{ repo_path: string; number: number; diff: PullRequestDiff }>(
+        "github-pr-diff-updated",
+        (event) => {
+          if (disposed) return;
+          if (event.payload.repo_path === repoPath && event.payload.number === number) {
+            diff = event.payload.diff;
+            diffError = null;
+            loadedDiffKey = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+          }
+        },
+      ).then((fn) => {
+        if (disposed) fn();
+        else unlistenDiff = fn;
+      });
+    }
+    return () => {
+      disposed = true;
+      inflight?.cancel();
+      unlistenDetail?.();
+      unlistenDiff?.();
+    };
   });
 
   const open = $derived(detail?.state === "OPEN");

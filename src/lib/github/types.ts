@@ -180,6 +180,15 @@ export interface GitHubContextBase {
    * PR-listing parse failure). Empty while everything fetched cleanly.
    */
   warnings?: string[];
+  /**
+   * True when this snapshot is served from persistent SQLite cache while
+   * GitHub API rate-limit cooldown is active or remote refresh is deferred.
+   */
+  stale?: boolean;
+  /** Unix epoch milliseconds when this snapshot was persisted in SQLite. */
+  cached_at_ms?: number;
+  /** Remaining RateGovernor cooldown window in milliseconds when rate-limited. */
+  rate_limit_retry_after_ms?: number;
 }
 
 /** Mirrors `PullRequestInfo` in src-tauri/src/github/mod.rs field for field. */

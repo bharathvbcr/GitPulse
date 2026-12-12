@@ -92,6 +92,7 @@ pub async fn cmd_set_git_identity(
 
 #[tauri::command(async)]
 pub async fn cmd_fetch(
+    app: AppHandle,
     repo_path: String,
     remote: Option<String>,
 ) -> Result<Guarded<String>, IpcError> {
@@ -108,6 +109,7 @@ pub async fn cmd_fetch(
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
         let output = GitWriter::fetch(&repo_path, remote.as_deref())?;
+        super::forge::trigger_github_repo_revalidation(app, repo_path, None);
         Ok(Guarded { policy, output })
     })
     .await
@@ -173,6 +175,7 @@ pub async fn cmd_pull(
 /// anyway" after that scan refused (see `secret_policy`).
 #[tauri::command(async)]
 pub async fn cmd_push(
+    app: AppHandle,
     repo_path: String,
     remote: Option<String>,
     branch: Option<String>,
@@ -195,6 +198,7 @@ pub async fn cmd_push(
             &args,
             super::staging::secret_policy(allow_secrets),
         )?;
+        super::forge::trigger_github_repo_revalidation(app, repo_path, None);
         Ok(Guarded { policy, output })
     })
     .await

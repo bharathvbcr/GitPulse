@@ -6,10 +6,13 @@ use crate::engine::process::{
 use crate::ipc_error::CommandError;
 pub mod actions;
 pub mod avatars;
+pub mod cache;
 pub mod ci_watch_playbook;
 pub mod forge;
+pub mod http_client;
 pub mod outcome;
 pub mod pr_worktree;
+pub mod sync;
 /// Used by the crash report's commands, which only the app registers.
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 pub(crate) mod upstream;
@@ -175,6 +178,16 @@ pub struct GitHubContext {
     /// shape change.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// True when this snapshot is served from persistent SQLite cache while
+    /// GitHub API rate-limit cooldown is active or remote refresh is deferred.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale: Option<bool>,
+    /// Unix epoch milliseconds when this snapshot was persisted in SQLite.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_at_ms: Option<u64>,
+    /// Remaining RateGovernor cooldown window in milliseconds when rate-limited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit_retry_after_ms: Option<u64>,
 }
 
 /// Just the workflow-run listing, for the live poll.
@@ -881,9 +894,46 @@ fn run_gh(
     timeout: Duration,
     cwd: Option<&Path>,
 ) -> Result<Vec<u8>, CommandError> {
+    let provider = http_client::rate_provider_key(&remote.host);
+    let governor = crate::workbench::rate_governor::RateGovernor::shared();
+    if let Some(remaining) = governor.backoff_remaining(&provider) {
+        return Err(CommandError::from(format!(
+            "GitHub API rate limit cooldown active for {} (retry in {}s)",
+            remote.host,
+            remaining.as_secs().max(1)
+        )));
+    }
+
     let args = gh_argv(remote, leading);
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    run_command_in("gh", &refs, timeout, cwd).map_err(|e| e.wrap(|e| bounded_error(e.to_string())))
+    match run_command_in("gh", &refs, timeout, cwd) {
+        Ok(stdout) => {
+            governor.record_success(&provider);
+            Ok(stdout)
+        }
+        Err(e) => {
+            let mut captured_msg = String::new();
+            let wrapped = e.wrap(|inner| {
+                let redacted = http_client::redact_token(&bounded_error(inner.to_string()), None);
+                captured_msg = redacted.clone();
+                redacted
+            });
+            if let Some(hint) =
+                crate::workbench::rate_governor::RateGovernor::detect_rate_limit_signal(
+                    &captured_msg,
+                )
+            {
+                let hint_opt = (!hint.is_zero()).then_some(hint);
+                governor.record_rate_limit(&provider, hint_opt);
+            } else if captured_msg
+                .to_ascii_lowercase()
+                .contains("secondary rate limit")
+            {
+                governor.record_rate_limit(&provider, None);
+            }
+            Err(wrapped)
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -3193,6 +3243,9 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
                 releases_error: None,
                 error: Some("No GitHub remote configured".into()),
                 warnings: Vec::new(),
+                stale: None,
+                cached_at_ms: None,
+                rate_limit_retry_after_ms: None,
             };
         }
         Err(e) => {
@@ -3217,6 +3270,9 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
                 releases_error: None,
                 error: Some(e.into_message()),
                 warnings: Vec::new(),
+                stale: None,
+                cached_at_ms: None,
+                rate_limit_retry_after_ms: None,
             };
         }
     };
@@ -3243,6 +3299,9 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
             releases_error: None,
             error: Some(reason),
             warnings: Vec::new(),
+            stale: None,
+            cached_at_ms: None,
+            rate_limit_retry_after_ms: None,
         };
     }
 
@@ -3383,6 +3442,9 @@ fn assemble_github_context(
         releases_error: releases_error.map(CommandError::into_message),
         error: error.map(CommandError::into_message),
         warnings,
+        stale: None,
+        cached_at_ms: None,
+        rate_limit_retry_after_ms: None,
     }
 }
 

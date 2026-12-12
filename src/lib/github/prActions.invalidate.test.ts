@@ -9,7 +9,12 @@ vi.mock("../stores/harnessStore", () => ({
   verdictLabel: () => "",
 }));
 
-import { invalidateGitHubContext, invalidateOnReturn, readGitHubContext } from "../ipc/githubContext";
+import {
+  applyGitHubContextUpdate,
+  invalidateGitHubContext,
+  onGitHubContextUpdated,
+  readGitHubContext,
+} from "../ipc/githubContext";
 import { confirmAndRunPrAction } from "./prActions";
 
 const context = { available: true, owner: "o", repo: "r", workflow_runs: [], releases: [] };
@@ -65,20 +70,23 @@ describe("a pull-request action invalidates the shared GitHub context", () => {
   });
 });
 
-describe("a sign-in, sign-out or token change", () => {
-  it("is picked up when the person returns to the window, because that is the only signal", async () => {
-    const target = new EventTarget();
-    const stop = invalidateOnReturn(target);
+describe("background conditional sync updates", () => {
+  it("updates only the affected repository cache and notifies subscribers without wiping on focus", async () => {
+    const received: unknown[] = [];
+    const stop = onGitHubContextUpdated("/repo", (payload) => received.push(payload));
     await readGitHubContext("/repo");
-    await readGitHubContext("/repo");
-    expect(contextReads()).toBe(1);
-    target.dispatchEvent(new Event("focus")); // `gh auth login` ran in a terminal; the window is back
-    await readGitHubContext("/repo");
+    await readGitHubContext("/other");
     expect(contextReads()).toBe(2);
+
+    const updated = { ...context, owner: "updated-owner" };
+    applyGitHubContextUpdate("/repo", updated);
+    expect(received).toEqual([updated]);
+
+    // Updated cache is served without re-invoking backend; other repo stays intact.
+    await expect(readGitHubContext("/repo")).resolves.toBe(updated);
+    await expect(readGitHubContext("/other")).resolves.toBe(context);
+    expect(contextReads()).toBe(2);
+
     stop();
-    await readGitHubContext("/repo");
-    target.dispatchEvent(new Event("focus"));
-    await readGitHubContext("/repo");
-    expect(contextReads()).toBe(2);
   });
 });
