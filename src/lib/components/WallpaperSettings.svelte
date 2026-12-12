@@ -1,13 +1,17 @@
 <script lang="ts">
-  import { Check, ImagePlus, Trash2 } from "@lucide/svelte";
+  import { Check, ExternalLink, ImagePlus, ShieldCheck, Trash2 } from "@lucide/svelte";
   import { interfaceStore } from "../stores/interfaceStore";
   import { WALLPAPER_INTENSITY_RANGE, appearanceNotes } from "../ui/appearance/apply";
   import { BUILTIN_BACKDROPS, builtinBackdropUrl, type BackdropId } from "../ui/appearance/backdrops";
   import {
     MAX_WALLPAPER_VIDEO_BYTES,
     WALLPAPER_ACCEPT,
+    cachedPackSummaries,
+    clearAllPackAssets,
     clearWallpaper,
     customWallpaper,
+    formatPackBytes,
+    removePackAssets,
     saveWallpaper,
   } from "../ui/appearance/wallpaperStore";
   import { BUSY_LOAD, QUIET_LOAD, motionReasonText, wallpaperMotionState } from "../ui/appearance/wallpaperMotion";
@@ -36,6 +40,8 @@
 
   const prefs = $derived($interfaceStore);
   const custom = $derived($customWallpaper);
+  const cachedPacks = $derived($cachedPackSummaries);
+  const totalPackBytes = $derived(cachedPacks.reduce((sum, pack) => sum + pack.totalBytes, 0));
   const notes = $derived($appearanceNotes.filter((note) => note.id.startsWith("backdrop-")));
   const motion = $derived($wallpaperMotionState);
   const motionLine = $derived(prefs.wallpaperMotion && prefs.backdrop !== "none" ? motionReasonText(motion) : null);
@@ -71,6 +77,18 @@
       return;
     }
     if (prefs.backdrop === "custom") interfaceStore.setBackdrop("none");
+  }
+
+  async function removeCachedPack(packId: string) {
+    failure = "";
+    const result = await removePackAssets(packId);
+    if (!result.ok) failure = result.reason;
+  }
+
+  async function clearCachedPacks() {
+    failure = "";
+    const result = await clearAllPackAssets();
+    if (!result.ok) failure = result.reason;
   }
 </script>
 
@@ -224,6 +242,110 @@
       </p>
     {/if}
   </div>
+
+  <section
+    id="cached-pack-attribution"
+    class="flex flex-col gap-2 rounded-lg border border-edge bg-surface/60 p-3"
+    aria-label="Cached atmosphere packs and attribution"
+    data-cached-packs-section
+  >
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <div class="flex flex-col gap-0.5">
+        <span class="text-meta font-medium text-textPrimary">Cached atmosphere packs &amp; attribution</span>
+        <span class="text-micro text-textMuted">
+          {#if cachedPacks.length > 0}
+            {cachedPacks.length} {cachedPacks.length === 1 ? "pack" : "packs"} cached locally ({formatPackBytes(totalPackBytes)}) · SHA-256 &amp; SPDX verified
+          {:else}
+            No atmosphere pack stills cached locally yet. Download packs from the Atmosphere Studio above.
+          {/if}
+        </span>
+      </div>
+      {#if cachedPacks.length > 0}
+        <button
+          type="button"
+          class="gp-btn"
+          data-variant="ghost"
+          data-size="sm"
+          data-clear-cached-packs
+          onclick={clearCachedPacks}
+        >
+          <Trash2 size={12} />
+          Clear cached packs
+        </button>
+      {/if}
+    </div>
+
+    {#if cachedPacks.length > 0}
+      <div class="flex flex-col gap-2" data-cached-pack-list>
+        {#each cachedPacks as pack (pack.packId)}
+          <div
+            class="flex flex-col gap-2 rounded-md border border-edge bg-bg/60 p-2.5"
+            data-cached-pack-item={pack.packId}
+          >
+            <div class="flex flex-wrap items-start justify-between gap-2">
+              <div class="flex min-w-0 flex-col gap-0.5">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="text-meta font-medium text-textPrimary">{pack.packName}</span>
+                  <span
+                    class="inline-flex items-center gap-1 rounded-sm border border-edge bg-surface px-1.5 py-0.5 text-micro text-textSecondary"
+                    data-pack-license={pack.provenance.license}
+                  >
+                    <ShieldCheck size={10} class="text-accent" />
+                    {pack.provenance.license}
+                  </span>
+                  <span class="text-micro text-textMuted">
+                    {pack.assetCount} {pack.assetCount === 1 ? "phase" : "phases"} · {formatPackBytes(pack.totalBytes)}
+                  </span>
+                </div>
+                <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-micro text-textMuted">
+                  <span>Author: <span class="text-textSecondary">{pack.provenance.author}</span></span>
+                  <span>·</span>
+                  <a
+                    href={pack.provenance.sourceUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="inline-flex items-center gap-0.5 text-accent hover:underline"
+                    data-pack-source-url
+                  >
+                    Source
+                    <ExternalLink size={10} />
+                  </a>
+                </div>
+              </div>
+              <button
+                type="button"
+                class="gp-btn"
+                data-variant="ghost"
+                data-size="sm"
+                data-remove-cached-pack={pack.packId}
+                onclick={() => removeCachedPack(pack.packId)}
+              >
+                <Trash2 size={12} />
+                Remove
+              </button>
+            </div>
+
+            {#if pack.assets.length > 0}
+              <div class="grid grid-cols-4 gap-1.5">
+                {#each pack.assets as asset (asset.assetId)}
+                  <div class="flex flex-col gap-0.5">
+                    <img
+                      src={asset.url}
+                      alt="{pack.packName} {asset.phase}"
+                      class="aspect-[16/10] w-full rounded-sm object-cover border border-edge"
+                      loading="lazy"
+                      decoding="async"
+                    />
+                    <span class="truncate text-center text-micro capitalize text-textMuted">{asset.phase}</span>
+                  </div>
+                {/each}
+              </div>
+            {/if}
+          </div>
+        {/each}
+      </div>
+    {/if}
+  </section>
 
   <p class="text-micro text-textMuted">
     Drawn behind the window in place of the desktop, under the same veil, so text stays as readable as over any

@@ -21,7 +21,14 @@
  * whenever it is not allowed to move. It plays from an object URL
  * (`media-src 'self' blob:`), muted, only when wallpaperMotion.ts says so.
  */
-import { readable, writable, type Readable } from "svelte/store";
+import { derived, readable, writable, type Readable } from "svelte/store";
+import {
+  isAllowedSpdxLicense,
+  isDiurnalPhase,
+  isPackBackdropRef,
+  type DiurnalPhase,
+  type ThemeProvenance,
+} from "./themeSchema";
 
 /** Largest file accepted before decoding. Big photos are fine; this bounds the decode. */
 export const MAX_WALLPAPER_SOURCE_BYTES = 40 * 1024 * 1024;
@@ -45,9 +52,67 @@ export const VIDEO_FIRST_FRAME_TIMEOUT_MS = 15_000;
 export const WALLPAPER_ACCEPT = [...WALLPAPER_TYPES, ...WALLPAPER_VIDEO_TYPES].join(",");
 
 const DB_NAME = "gitpulse-wallpaper";
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE = "images";
+const PACK_STORE = "packs";
 const KEY = "custom";
+
+/** Media types accepted for downloaded on-demand atmosphere pack stills. */
+export const PACK_ASSET_TYPES = ["image/avif", "image/webp"] as const;
+const SHA256_PATTERN = /^[a-f0-9]{64}$/i;
+
+export interface StoredPackAsset {
+  readonly assetId: string;
+  readonly packId: string;
+  readonly packName: string;
+  readonly phase: DiurnalPhase;
+  readonly blob: ArrayBuffer;
+  readonly blobType: string;
+  readonly byteSize: number;
+  readonly width: number;
+  readonly height: number;
+  readonly sha256: string;
+  readonly provenance: ThemeProvenance;
+  readonly savedAt: number;
+}
+
+export interface CachedPackAsset {
+  readonly assetId: string;
+  readonly packId: string;
+  readonly packName: string;
+  readonly phase: DiurnalPhase;
+  readonly url: string;
+  readonly mimeType: string;
+  readonly byteSize: number;
+  readonly width: number;
+  readonly height: number;
+  readonly sha256: string;
+  readonly provenance: ThemeProvenance;
+  readonly savedAt: number;
+}
+
+export interface CachedPackSummary {
+  readonly packId: string;
+  readonly packName: string;
+  readonly totalBytes: number;
+  readonly assetCount: number;
+  readonly provenance: ThemeProvenance;
+  readonly verified: boolean;
+  readonly assets: readonly CachedPackAsset[];
+}
+
+export interface PackAssetInput {
+  readonly assetId: string;
+  readonly packId: string;
+  readonly packName: string;
+  readonly phase: DiurnalPhase;
+  readonly bytes: Uint8Array;
+  readonly mimeType: string;
+  readonly width: number;
+  readonly height: number;
+  readonly sha256: string;
+  readonly provenance: ThemeProvenance;
+}
 
 export interface StoredWallpaper {
   /**
@@ -217,6 +282,9 @@ function openDb(): Promise<IDBDatabase> {
     const request = indexedDB.open(DB_NAME, DB_VERSION);
     request.onupgradeneeded = () => {
       if (!request.result.objectStoreNames.contains(STORE)) request.result.createObjectStore(STORE);
+      if (!request.result.objectStoreNames.contains(PACK_STORE)) {
+        request.result.createObjectStore(PACK_STORE, { keyPath: "assetId" });
+      }
     };
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => {
@@ -392,4 +460,324 @@ export async function clearWallpaper(): Promise<{ readonly ok: true } | Wallpape
   }
   publish(null);
   return { ok: true };
+}
+
+// --- verified on-demand atmosphere pack cache --------------------------------
+
+async function withPackStore<T>(
+  mode: IDBTransactionMode,
+  run: (store: IDBObjectStore) => IDBRequest<T>,
+): Promise<T> {
+  const db = await openDb();
+  try {
+    return await new Promise<T>((resolve, reject) => {
+      const transaction = db.transaction(PACK_STORE, mode);
+      const request = run(transaction.objectStore(PACK_STORE));
+      let value: T;
+      request.onsuccess = () => {
+        value = request.result;
+      };
+      const cause = (fallback: string) => {
+        const error = request.error ?? transaction.error;
+        return error ? new Error(`${fallback} (${error.name}${error.message ? `: ${error.message}` : ""})`) : new Error(fallback);
+      };
+      transaction.oncomplete = () => resolve(value);
+      transaction.onerror = () => reject(cause("IndexedDB refused the pack cache change."));
+      transaction.onabort = () => reject(cause("IndexedDB aborted the pack cache change."));
+    });
+  } finally {
+    db.close();
+  }
+}
+
+/** Computes lowercase SHA-256 hex for `bytes` using Web Crypto. */
+export async function computeSha256Hex(bytes: Uint8Array): Promise<string> {
+  if (typeof globalThis.crypto?.subtle?.digest !== "function") {
+    throw new Error("Web Crypto SHA-256 is unavailable in this environment.");
+  }
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  const digest = await globalThis.crypto.subtle.digest("SHA-256", copy);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+/**
+ * Verifies a pack asset's SPDX license, HTTPS provenance URL, allow-listed asset ID,
+ * media type (AVIF/WebP), and SHA-256 checksum before it may enter `wallpaperStore`.
+ */
+export async function verifyPackAssetIntegrity(
+  input: PackAssetInput,
+): Promise<{ readonly ok: true; readonly sha256: string } | WallpaperRefusal> {
+  if (!isPackBackdropRef(input.assetId)) {
+    return { ok: false, reason: `Invalid pack asset reference “${input.assetId}”.` };
+  }
+  if (!isDiurnalPhase(input.phase)) {
+    return { ok: false, reason: `Unknown diurnal phase “${String(input.phase)}”.` };
+  }
+  if (!(PACK_ASSET_TYPES as readonly string[]).includes(input.mimeType)) {
+    return {
+      ok: false,
+      reason: `Unsupported pack media type “${input.mimeType}”. Only AVIF and WebP stills are allowed.`,
+    };
+  }
+  if (input.bytes.byteLength === 0 || input.bytes.byteLength > MAX_WALLPAPER_SOURCE_BYTES) {
+    return { ok: false, reason: "Pack asset byte size is out of bounds." };
+  }
+  if (!isAllowedSpdxLicense(input.provenance.license)) {
+    return { ok: false, reason: `License “${String(input.provenance.license)}” is not on the SPDX allow-list.` };
+  }
+  if (!input.provenance.author || input.provenance.author.trim() === "") {
+    return { ok: false, reason: "Pack asset provenance is missing an author." };
+  }
+  try {
+    const parsed = new URL(input.provenance.sourceUrl);
+    if (parsed.protocol !== "https:") {
+      return { ok: false, reason: "Pack asset provenance sourceUrl must use https://." };
+    }
+  } catch {
+    return { ok: false, reason: "Pack asset provenance sourceUrl is not a valid URL." };
+  }
+  if (!SHA256_PATTERN.test(input.sha256)) {
+    return { ok: false, reason: "Pack asset is missing a valid 64-character SHA-256 digest." };
+  }
+  const actual = await computeSha256Hex(input.bytes);
+  if (actual !== input.sha256.toLowerCase()) {
+    return {
+      ok: false,
+      reason: `SHA-256 verification failed for ${input.assetId} (expected ${input.sha256.slice(0, 12)}…, got ${actual.slice(0, 12)}…).`,
+    };
+  }
+  return { ok: true, sha256: actual };
+}
+
+function isStoredPackAsset(value: unknown): value is StoredPackAsset {
+  if (typeof value !== "object" || value === null) return false;
+  const r = value as Record<string, unknown>;
+  return (
+    isPackBackdropRef(r.assetId) &&
+    typeof r.packId === "string" &&
+    typeof r.packName === "string" &&
+    isDiurnalPhase(r.phase) &&
+    r.blob instanceof ArrayBuffer &&
+    typeof r.blobType === "string" &&
+    (PACK_ASSET_TYPES as readonly string[]).includes(r.blobType) &&
+    typeof r.byteSize === "number" &&
+    typeof r.sha256 === "string" &&
+    SHA256_PATTERN.test(r.sha256) &&
+    typeof r.provenance === "object" &&
+    r.provenance !== null &&
+    isAllowedSpdxLicense((r.provenance as Record<string, unknown>).license)
+  );
+}
+
+const packAssetsState = writable<readonly CachedPackAsset[]>([]);
+const packUrls = new Map<string, string>();
+let packsLoaded: Promise<void> | null = null;
+
+function publishPackAssets(records: readonly StoredPackAsset[]): void {
+  for (const url of packUrls.values()) URL.revokeObjectURL(url);
+  packUrls.clear();
+  const next: CachedPackAsset[] = [];
+  for (const rec of records) {
+    const url = URL.createObjectURL(new Blob([rec.blob], { type: rec.blobType }));
+    packUrls.set(rec.assetId, url);
+    next.push({
+      assetId: rec.assetId,
+      packId: rec.packId,
+      packName: rec.packName,
+      phase: rec.phase,
+      url,
+      mimeType: rec.blobType,
+      byteSize: rec.byteSize,
+      width: rec.width,
+      height: rec.height,
+      sha256: rec.sha256,
+      provenance: rec.provenance,
+      savedAt: rec.savedAt,
+    });
+  }
+  packAssetsState.set(next);
+}
+
+/** Loads all cached atmosphere pack assets from IndexedDB once per session. */
+export function loadCachedPacks(): Promise<void> {
+  if (packsLoaded) return packsLoaded;
+  if (typeof window === "undefined" || typeof indexedDB === "undefined") {
+    packsLoaded = Promise.resolve();
+    return packsLoaded;
+  }
+  packsLoaded = withPackStore<unknown[]>("readonly", (store) => store.getAll())
+    .then((rows) => {
+      const valid = Array.isArray(rows) ? rows.filter(isStoredPackAsset) : [];
+      publishPackAssets(valid);
+    })
+    .catch(() => {
+      // Offline / unavailable IndexedDB degrades cleanly to procedural fallbacks.
+      packAssetsState.set([]);
+    });
+  return packsLoaded;
+}
+
+/** Reactive list of all cached, verified atmosphere pack assets. */
+export const cachedPackAssets: Readable<readonly CachedPackAsset[]> = readable<readonly CachedPackAsset[]>(
+  [],
+  (set) => {
+    const stop = packAssetsState.subscribe(set);
+    void loadCachedPacks();
+    return stop;
+  },
+);
+
+/** Map from `pack:<id>/<phase>` backdropRef to minted `blob:` URL. */
+export const packBackdropUrls: Readable<Readonly<Record<string, string>>> = derived(
+  cachedPackAssets,
+  ($assets) => {
+    const map: Record<string, string> = {};
+    for (const asset of $assets) map[asset.assetId] = asset.url;
+    return map;
+  },
+);
+
+/** Grouped per-pack summaries for storage and attribution UI. */
+export const cachedPackSummaries: Readable<readonly CachedPackSummary[]> = derived(
+  cachedPackAssets,
+  ($assets) => {
+    const byPack = new Map<string, CachedPackAsset[]>();
+    for (const asset of $assets) {
+      const list = byPack.get(asset.packId) ?? [];
+      list.push(asset);
+      byPack.set(asset.packId, list);
+    }
+    const summaries: CachedPackSummary[] = [];
+    for (const [packId, assets] of byPack) {
+      const first = assets[0];
+      if (!first) continue;
+      summaries.push({
+        packId,
+        packName: first.packName,
+        totalBytes: assets.reduce((sum, item) => sum + item.byteSize, 0),
+        assetCount: assets.length,
+        provenance: first.provenance,
+        verified: assets.every((item) => SHA256_PATTERN.test(item.sha256) && isAllowedSpdxLicense(item.provenance.license)),
+        assets,
+      });
+    }
+    return summaries;
+  },
+);
+
+/**
+ * Verifies SHA-256 and SPDX provenance for every asset in a pack, then stores
+ * them in IndexedDB and mints `blob:` URLs for offline rendering.
+ */
+export async function savePackAssets(
+  inputs: readonly PackAssetInput[],
+): Promise<{ readonly ok: true; readonly count: number } | WallpaperRefusal> {
+  if (inputs.length === 0) return { ok: false, reason: "No pack assets provided." };
+  const records: StoredPackAsset[] = [];
+  const now = Date.now();
+  for (const input of inputs) {
+    const checked = await verifyPackAssetIntegrity(input);
+    if (!checked.ok) return checked;
+    const buffer = input.bytes.buffer.slice(
+      input.bytes.byteOffset,
+      input.bytes.byteOffset + input.bytes.byteLength,
+    ) as ArrayBuffer;
+    records.push({
+      assetId: input.assetId,
+      packId: input.packId,
+      packName: input.packName,
+      phase: input.phase,
+      blob: buffer,
+      blobType: input.mimeType,
+      byteSize: input.bytes.byteLength,
+      width: input.width,
+      height: input.height,
+      sha256: checked.sha256,
+      provenance: { ...input.provenance, sha256: checked.sha256 },
+      savedAt: now,
+    });
+  }
+
+  if (typeof indexedDB !== "undefined") {
+    try {
+      const db = await openDb();
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const tx = db.transaction(PACK_STORE, "readwrite");
+          const store = tx.objectStore(PACK_STORE);
+          for (const rec of records) store.put(rec);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error ?? new Error("IndexedDB failed to store pack assets."));
+          tx.onabort = () => reject(tx.error ?? new Error("IndexedDB aborted pack asset storage."));
+        });
+      } finally {
+        db.close();
+      }
+      const all = await withPackStore<unknown[]>("readonly", (store) => store.getAll());
+      publishPackAssets(Array.isArray(all) ? all.filter(isStoredPackAsset) : records);
+    } catch (error) {
+      return { ok: false, reason: `Couldn't cache pack assets: ${message(error)}` };
+    }
+  } else {
+    publishPackAssets(records);
+  }
+  return { ok: true, count: records.length };
+}
+
+/** Removes all cached assets for a single atmosphere pack. */
+export async function removePackAssets(packId: string): Promise<{ readonly ok: true } | WallpaperRefusal> {
+  if (typeof indexedDB === "undefined") {
+    packAssetsState.update((items) => items.filter((item) => item.packId !== packId));
+    return { ok: true };
+  }
+  try {
+    const existing = await withPackStore<unknown[]>("readonly", (store) => store.getAll());
+    const valid = Array.isArray(existing) ? existing.filter(isStoredPackAsset) : [];
+    const toDelete = valid.filter((item) => item.packId === packId).map((item) => item.assetId);
+    const remaining = valid.filter((item) => item.packId !== packId);
+    if (toDelete.length > 0) {
+      const db = await openDb();
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const tx = db.transaction(PACK_STORE, "readwrite");
+          const store = tx.objectStore(PACK_STORE);
+          for (const id of toDelete) store.delete(id);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error ?? new Error("IndexedDB failed to delete pack assets."));
+          tx.onabort = () => reject(tx.error ?? new Error("IndexedDB aborted pack deletion."));
+        });
+      } finally {
+        db.close();
+      }
+    }
+    publishPackAssets(remaining);
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, reason: `Couldn't remove cached pack: ${message(error)}` };
+  }
+}
+
+/** Clears every cached atmosphere pack from IndexedDB and revokes all pack object URLs. */
+export async function clearAllPackAssets(): Promise<{ readonly ok: true } | WallpaperRefusal> {
+  if (typeof indexedDB === "undefined") {
+    publishPackAssets([]);
+    return { ok: true };
+  }
+  try {
+    await withPackStore("readwrite", (store) => store.clear());
+    publishPackAssets([]);
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, reason: `Couldn't clear cached packs: ${message(error)}` };
+  }
+}
+
+/** Formats byte counts cleanly for storage badges (e.g. `2.4 MB`, `180 KB`). */
+export function formatPackBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 KB";
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }

@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
 import {
   MAX_KEYS_PER_OBJECT,
   THEME_SCHEMA_ID,
+  THEME_SCHEMA_V2_ID,
   exportTheme,
+  resolveThemePhase,
   validateTheme,
   type GitPulseTheme,
 } from "./themeSchema";
@@ -427,5 +429,145 @@ describe("exportTheme", () => {
   it("does not let a caller override the schema id", () => {
     const exported = exportTheme({ ...inputs, schema: "other" } as Omit<GitPulseTheme, "schema">);
     expect(exported.ok && exported.theme.schema).toBe(THEME_SCHEMA_ID);
+  });
+});
+
+describe("waylode-theme/2 multi-phase schema", () => {
+  const validProvenance = {
+    author: "Waylode Studio",
+    license: "CC0-1.0",
+    sourceUrl: "https://packs.waylode.dev/packs/pacific-coast",
+    sha256: "a".repeat(64),
+  };
+
+  const validV2 = {
+    schema: THEME_SCHEMA_V2_ID,
+    name: "Pacific Coast",
+    appearance: "light" as const,
+    category: "diurnal" as const,
+    colors: { base: "#f4f8fc", accent: "#0284c7" },
+    backdropRef: "pack:pacific-coast/day",
+    provenance: validProvenance,
+    festiveWindow: { startMonth: 12, startDay: 15, endMonth: 1, endDay: 5 },
+    phases: {
+      dawn: {
+        appearance: "light" as const,
+        colors: { base: "#fdf2ea", accent: "#c2591a" },
+        backdropRef: "pack:pacific-coast/dawn",
+        provenance: validProvenance,
+      },
+      day: {
+        appearance: "light" as const,
+        colors: { base: "#f4f8fc", accent: "#0284c7" },
+        backdropRef: "pack:pacific-coast/day",
+        provenance: validProvenance,
+      },
+      dusk: {
+        appearance: "dark" as const,
+        colors: { base: "#1b1726", accent: "#e88a5a" },
+        backdropRef: "pack:pacific-coast/dusk",
+        provenance: validProvenance,
+      },
+      night: {
+        appearance: "dark" as const,
+        colors: { base: "#0a1019", accent: "#5ea8ff" },
+        backdropRef: "pack:pacific-coast/night",
+        provenance: validProvenance,
+      },
+    },
+  };
+
+  it("accepts a valid waylode-theme/2 multi-phase pack and round-trips through exportTheme", () => {
+    const checked = validateTheme(validV2);
+    expect(checked.ok).toBe(true);
+    if (!checked.ok) return;
+    expect(checked.theme.schema).toBe(THEME_SCHEMA_V2_ID);
+    expect(checked.theme.category).toBe("diurnal");
+    expect(checked.theme.phases?.night?.colors.base).toBe("#0a1019");
+
+    const exported = exportTheme(checked.theme);
+    expect(exported.ok).toBe(true);
+    if (!exported.ok) return;
+    expect(exported.theme.schema).toBe(THEME_SCHEMA_V2_ID);
+    const rechecked = validateTheme(JSON.parse(exported.json));
+    expect(rechecked.ok).toBe(true);
+  });
+
+  it("requires provenance metadata whenever a pack: backdropRef is used", () => {
+    const missingProv = {
+      ...validV2,
+      provenance: undefined,
+      phases: {
+        ...validV2.phases,
+        dawn: {
+          appearance: "light" as const,
+          colors: { base: "#fdf2ea", accent: "#c2591a" },
+          backdropRef: "pack:pacific-coast/dawn",
+        },
+      },
+    };
+    const checked = validateTheme(missingProv);
+    expect(checked.ok).toBe(false);
+    if (!checked.ok) {
+      expect(checked.errors.some((e) => e.path.includes("provenance"))).toBe(true);
+    }
+  });
+
+  it("rejects arbitrary remote URLs in backdropRef and non-https sourceUrl or disallowed SPDX licenses", () => {
+    const badBackdrop = validateTheme({ ...validV2, backdropRef: "https://evil.example.com/bg.jpg" });
+    expect(badBackdrop.ok).toBe(false);
+
+    const badLicense = validateTheme({
+      ...validV2,
+      provenance: { ...validProvenance, license: "PROPRIETARY" },
+    });
+    expect(badLicense.ok).toBe(false);
+
+    const badSourceUrl = validateTheme({
+      ...validV2,
+      provenance: { ...validProvenance, sourceUrl: "http://packs.waylode.dev/insecure" },
+    });
+    expect(badSourceUrl.ok).toBe(false);
+  });
+
+  it("still refuses FORBIDDEN_KEYS at root and inside phase definitions", () => {
+    expect(validateTheme({ ...validV2, css: "body{}" }).ok).toBe(false);
+    expect(
+      validateTheme({
+        ...validV2,
+        phases: {
+          ...validV2.phases,
+          night: { ...validV2.phases.night, animation: "spin 1s infinite" },
+        },
+      }).ok,
+    ).toBe(false);
+    expect(
+      validateTheme({
+        ...validV2,
+        phases: {
+          ...validV2.phases,
+          dawn: { ...validV2.phases.dawn, backdropFilter: "blur(30px)" },
+        },
+      }).ok,
+    ).toBe(false);
+  });
+
+  it("resolves active phase palettes via resolveThemePhase and falls back to root when phase is absent", () => {
+    const checked = validateTheme(validV2);
+    expect(checked.ok).toBe(true);
+    if (!checked.ok) return;
+
+    const night = resolveThemePhase(checked.theme, "night");
+    expect(night.phase).toBe("night");
+    expect(night.appearance).toBe("dark");
+    expect(night.colors.base).toBe("#0a1019");
+    expect(night.backdropRef).toBe("pack:pacific-coast/night");
+
+    const v1 = validateTheme(MINIMAL);
+    expect(v1.ok).toBe(true);
+    if (!v1.ok) return;
+    const fallback = resolveThemePhase(v1.theme, "dusk");
+    expect(fallback.phase).toBeNull();
+    expect(fallback.colors.base).toBe("#0b0e17");
   });
 });

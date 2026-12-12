@@ -51,7 +51,8 @@ import { clearThemePatch, presetPatch, themeSelectionPatch, type ThemePreset } f
 import type { BrandLogoPalette, BrandLogoStyle } from "../ui/appearance/brandLogo";
 import { syncBrandLogoStore } from "../ui/appearance/brandLogoStore";
 import { withSavedTheme, withoutSavedTheme, type SaveOutcome } from "../ui/appearance/savedThemes";
-import { customWallpaper } from "../ui/appearance/wallpaperStore";
+import { customWallpaper, packBackdropUrls } from "../ui/appearance/wallpaperStore";
+import type { AtmospherePack } from "../ui/appearance/atmospherePacks";
 import { installWallpaperMotion } from "../ui/appearance/wallpaperMotion";
 import { hostLoadPulse, startHostLoad } from "./hostLoadStore";
 import { themeStore } from "./themeStore";
@@ -1194,6 +1195,15 @@ function createInterfaceStore() {
     setWallpaperMotion: (on: boolean) => patch({ wallpaperMotion: on }),
     setLogoStyle: (logoStyle: BrandLogoStyle) => patch({ logoStyle }),
     setLogoPalette: (logoPalette: BrandLogoPalette) => patch({ logoPalette }),
+    setFestiveCalendarEnabled: (enabled: boolean) => patch({ festiveCalendarEnabled: enabled }),
+    /** Applies a multi-phase `waylode-theme/2` atmosphere pack, resetting manual backdrop override so phase backdrops resolve. */
+    applyAtmospherePack: (pack: AtmospherePack) => {
+      patch((prefs) => ({
+        ...themeSelectionPatch(pack.theme, prefs),
+        customThemeByAppearance: { dark: pack.theme, light: pack.theme },
+        backdrop: "none",
+      }));
+    },
     /**
      * Applies a built-in preset: its theme, wallpaper and material, and switches
      * the window to the preset's appearance, because a theme only draws in its own.
@@ -1515,6 +1525,8 @@ installAppearance({
   theme: themeStore,
   platform: hostPlatform,
   customBackdrop: customWallpaper,
+  diurnalPhase: themeStore.effectiveDiurnalPhase,
+  packBackdrops: packBackdropUrls,
 });
 // The moving wallpaper, beside the still: it decides on its own inputs (the
 // host's power and load among them) and owns the one layer that moves.

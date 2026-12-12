@@ -19,6 +19,7 @@ mod agent_mailbox;
 pub mod ai;
 pub mod alerts;
 pub mod analyzer;
+pub mod atmosphere;
 pub mod browser;
 pub mod campaigns;
 pub mod ci_local;
@@ -671,6 +672,7 @@ pub fn run() {
         // page's script runs, so nothing it spawns is caught up in it.
         .on_page_load(desktop::handle_page_load)
         .invoke_handler(tauri::generate_handler![
+            fetch_atmosphere_pack,
             mavi::cmd_mavi_start,
             mavi::cmd_mavi_send,
             mavi::cmd_mavi_pick_files,

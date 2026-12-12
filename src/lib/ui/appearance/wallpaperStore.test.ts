@@ -7,8 +7,11 @@ import {
   WALLPAPER_TYPES,
   WALLPAPER_VIDEO_TYPES,
   checkWallpaperFile,
+  computeSha256Hex,
   fitWithin,
+  formatPackBytes,
   isStored,
+  verifyPackAssetIntegrity,
 } from "./wallpaperStore";
 
 const file = (type: string, size = 1024, name = "photo.png") => ({ type, size, name });
@@ -152,5 +155,59 @@ describe("IndexedDB downgrade safety", () => {
       else Reflect.deleteProperty(globalThis, "indexedDB");
       vi.resetModules();
     }
+  });
+});
+
+describe("atmosphere pack asset integrity verification", () => {
+  it("verifies SHA-256 checksum, SPDX license, AVIF/WebP MIME type, and https sourceUrl", async () => {
+    const bytes = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x10, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50]);
+    const sha256 = await computeSha256Hex(bytes);
+    const baseAsset = {
+      assetId: "pack:pacific-coast/day",
+      packId: "pacific-coast",
+      packName: "Pacific Coast",
+      phase: "day" as const,
+      bytes,
+      mimeType: "image/webp",
+      width: 1920,
+      height: 1080,
+      sha256,
+      provenance: {
+        author: "Waylode Studio",
+        license: "CC0-1.0",
+        sourceUrl: "https://packs.waylode.dev/packs/pacific-coast",
+        sha256,
+      },
+    };
+
+    expect((await verifyPackAssetIntegrity(baseAsset)).ok).toBe(true);
+
+    // Tampered SHA-256 fails
+    const badHash = await verifyPackAssetIntegrity({ ...baseAsset, sha256: "0".repeat(64) });
+    expect(badHash.ok).toBe(false);
+
+    // Disallowed SPDX license fails
+    const badLicense = await verifyPackAssetIntegrity({
+      ...baseAsset,
+      provenance: { ...baseAsset.provenance, license: "GPL-3.0" },
+    });
+    expect(badLicense.ok).toBe(false);
+
+    // SVG / non-AVIF/WebP fails
+    const badMime = await verifyPackAssetIntegrity({ ...baseAsset, mimeType: "image/svg+xml" });
+    expect(badMime.ok).toBe(false);
+
+    // Non-HTTPS source URL fails
+    const badUrl = await verifyPackAssetIntegrity({
+      ...baseAsset,
+      provenance: { ...baseAsset.provenance, sourceUrl: "http://packs.waylode.dev/insecure" },
+    });
+    expect(badUrl.ok).toBe(false);
+  });
+
+  it("formats cached pack byte totals cleanly", () => {
+    expect(formatPackBytes(0)).toBe("0 KB");
+    expect(formatPackBytes(1536)).toBe("2 KB");
+    expect(formatPackBytes(2.5 * 1024 * 1024)).toBe("2.5 MB");
   });
 });

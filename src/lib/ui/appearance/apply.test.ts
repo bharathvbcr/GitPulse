@@ -21,6 +21,7 @@ import {
   type AppearanceTarget,
 } from "./apply";
 import { setAccentOverride } from "../accents";
+import { ATMOSPHERE_PACKS } from "./atmospherePacks";
 import { contrastRatio, parseHex } from "../color/oklch";
 import { SHIPPED_LADDER, SYNTAX_KEYS } from "../color/derive";
 import { TEXT_MIN } from "../color/guard";
@@ -607,5 +608,60 @@ describe("brand logo style & palette appearance tokens", () => {
 
     const gildedDark = planAppearance(prefs({ logoPalette: "gilded" }), mac);
     expect(gildedDark.vars["--brand-gradient"]).toContain("#fef08a");
+  });
+});
+
+describe("waylode-theme/2 multi-phase diurnal resolution in planAppearance", () => {
+  const pacificCoast = ATMOSPHERE_PACKS[0].theme;
+
+  it("resolves phase-specific palettes, data-diurnal-phase, and cached blob: URLs across Dawn/Day/Dusk/Night", () => {
+    const dawn = planAppearance(prefs({ customTheme: pacificCoast }), {
+      ...mac,
+      theme: "light",
+      diurnalPhase: "dawn",
+      packBackdrops: { "pack:pacific-coast/dawn": "blob:http://localhost/pacific-dawn" },
+    });
+    expect(dawn.attributes["data-diurnal-phase"]).toBe("dawn");
+    expect(dawn.vars["--gp-backdrop"]).toBe('url("blob:http://localhost/pacific-dawn")');
+    expect(dawn.attributes["data-backdrop"]).toBe("pack:pacific-coast/dawn");
+
+    const night = planAppearance(prefs({ customTheme: pacificCoast }), {
+      ...mac,
+      theme: "dark",
+      diurnalPhase: "night",
+      packBackdrops: { "pack:pacific-coast/night": "blob:http://localhost/pacific-night" },
+    });
+    expect(night.attributes["data-diurnal-phase"]).toBe("night");
+    expect(night.vars["--gp-backdrop"]).toBe('url("blob:http://localhost/pacific-night")');
+    expect(night.vars["--c-bg"]).not.toBe(dawn.vars["--c-bg"]);
+  });
+
+  it("falls back to static procedural SVG data URL when pack stills are not cached locally (offline safe)", () => {
+    const offline = planAppearance(prefs({ customTheme: pacificCoast }), {
+      ...mac,
+      theme: "dark",
+      diurnalPhase: "dusk",
+      packBackdrops: {},
+    });
+    expect(offline.attributes["data-diurnal-phase"]).toBe("dusk");
+    expect(offline.vars["--gp-backdrop"]).toContain("data:image/svg+xml,");
+    expect(offline.attributes["data-backdrop"]).toBe("pack:pacific-coast/dusk");
+  });
+
+  it("enforces deriveTokens and measureFloor contrast guarantees on every multi-phase pack", () => {
+    const parseTriplet = (val: string): [number, number, number] => {
+      const [r, g, b] = val.trim().split(/\s+/).map(Number);
+      return [r, g, b];
+    };
+    for (const phase of ["dawn", "day", "dusk", "night"] as const) {
+      const plan = planAppearance(prefs({ customTheme: pacificCoast }), {
+        ...mac,
+        theme: phase === "dawn" || phase === "day" ? "light" : "dark",
+        diurnalPhase: phase,
+      });
+      const bg = parseTriplet(plan.vars["--c-bg"]!);
+      const fg = parseTriplet(plan.vars["--c-text"]!);
+      expect(contrastRatio(fg, bg)).toBeGreaterThanOrEqual(4.5);
+    }
   });
 });

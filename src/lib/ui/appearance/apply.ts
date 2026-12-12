@@ -52,7 +52,19 @@ import {
 import { setUserTransparencyReduced } from "../transparencyPreference";
 import { DEFAULT_MONO_STACK, DEFAULT_UI_STACK, fontStack, normalizeFamily } from "./fonts";
 import { derivedPalette, measureFloor } from "./materialModel";
-import { ANSI_COLOR_KEYS, RADIUS_SCALE_RANGE, THEME_SYNTAX_KEYS, validateTheme, type AnsiColorKey, type GitPulseTheme } from "./themeSchema";
+import {
+  ANSI_COLOR_KEYS,
+  RADIUS_SCALE_RANGE,
+  THEME_SYNTAX_KEYS,
+  isPackBackdropRef,
+  resolveThemePhase,
+  validateTheme,
+  type AnsiColorKey,
+  type DiurnalPhase,
+  type GitPulseTheme,
+  type ThemeColors,
+} from "./themeSchema";
+import { fallbackUrlForPackRef } from "./atmospherePacks";
 import { backdropCssValue, builtinBackdropUrl, isBackdropId, isBuiltinBackdrop, type BackdropId } from "./backdrops";
 import {
   DEFAULT_BRAND_LOGO_PALETTE,
@@ -119,6 +131,8 @@ export interface AppearancePrefs {
   readonly logoStyle: BrandLogoStyle;
   /** Brand mark palette and `--brand-gradient` selection. */
   readonly logoPalette: BrandLogoPalette;
+  /** Opt-in festive calendar highlighting for seasonal packs (default false). */
+  readonly festiveCalendarEnabled?: boolean;
 }
 
 export const FLOAT_BLUR_SHIPPED = 34;
@@ -147,6 +161,7 @@ export const APPEARANCE_DEFAULTS: AppearancePrefs = {
   savedThemes: [],
   logoStyle: DEFAULT_BRAND_LOGO_STYLE,
   logoPalette: DEFAULT_BRAND_LOGO_PALETTE,
+  festiveCalendarEnabled: false,
 };
 
 /** Level -> fraction of the theme's shipped field gain. Never above shipped (§11). */
@@ -259,6 +274,7 @@ export function sanitizeAppearance(raw: Readonly<Record<string, unknown>>): Appe
     logoPalette: isBrandLogoPalette(raw.logoPalette)
       ? raw.logoPalette
       : APPEARANCE_DEFAULTS.logoPalette,
+    festiveCalendarEnabled: raw.festiveCalendarEnabled === true,
   };
 }
 
@@ -381,6 +397,10 @@ export interface AppearanceContext {
   readonly customBackdrop?: CustomBackdrop;
   /** Ordered theme layers from enabled Tier 1+ Mods (lowest to highest priority). */
   readonly modThemes?: readonly GitPulseTheme[];
+  /** Active diurnal phase (`dawn`, `day`, `dusk`, `night`) for multi-phase `waylode-theme/2` themes. */
+  readonly diurnalPhase?: DiurnalPhase;
+  /** Verified `blob:` URLs for cached atmosphere pack assets keyed by `pack:<id>/<phase>`. */
+  readonly packBackdrops?: Readonly<Record<string, string>>;
 }
 
 function ansiVarName(key: AnsiColorKey): string {
@@ -413,10 +433,10 @@ export const MANAGED_ATTRIBUTES: readonly string[] = [
   "data-float-blur",
   "data-backdrop",
   "data-backdrop-dim",
+  "data-diurnal-phase",
 ];
 
-function themeInputs(theme: GitPulseTheme, accent: string): DeriveInputs {
-  const { colors } = theme;
+function colorInputs(colors: ThemeColors, accent: string): DeriveInputs {
   return {
     base: colors.base,
     accent,
@@ -447,18 +467,29 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
   }
 
   // Palette and accent. Resolve per-appearance custom theme first, falling back to
-  // single-slot `customTheme` and then to the highest-priority enabled Mod theme
-  // for this appearance.
+  // single-slot `customTheme` (including multi-phase `waylode-theme/2` themes) and
+  // then to the highest-priority enabled Mod theme for this appearance.
   const pairSlot = prefs.customThemeByAppearance?.[theme] ?? null;
   const fallbackSingle = prefs.customTheme;
   const modTheme = [...(context.modThemes ?? [])].reverse().find((t) => t.appearance === theme) ?? null;
+  const multiPhaseSingle = fallbackSingle?.phases ? fallbackSingle : null;
   const customTheme =
-    pairSlot && pairSlot.appearance === theme
+    pairSlot && (pairSlot.appearance === theme || pairSlot.phases !== undefined)
       ? pairSlot
-      : fallbackSingle !== null && fallbackSingle.appearance === theme
-        ? fallbackSingle
-        : modTheme;
-  const themeActive = customTheme !== null && customTheme.appearance === theme;
+      : multiPhaseSingle !== null
+        ? multiPhaseSingle
+        : fallbackSingle !== null && fallbackSingle.appearance === theme
+          ? fallbackSingle
+          : modTheme;
+
+  const resolvedPhase = customTheme !== null ? resolveThemePhase(customTheme, context.diurnalPhase) : null;
+  const isMultiPhase = customTheme !== null && customTheme.phases !== undefined && resolvedPhase?.phase !== null;
+  const effectiveAppearance: Appearance = isMultiPhase && resolvedPhase ? resolvedPhase.appearance : theme;
+  const themeActive = customTheme !== null && (isMultiPhase || customTheme.appearance === theme);
+  if (isMultiPhase && resolvedPhase?.phase) {
+    attributes["data-diurnal-phase"] = resolvedPhase.phase;
+  }
+
   if (customTheme === null && fallbackSingle !== null && fallbackSingle.appearance !== theme) {
     notes.push({
       id: "theme-other-mode",
@@ -470,12 +501,15 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
     prefs.customAccent !== ""
       ? prefs.customAccent
       : prefs.accent !== DEFAULT_ACCENT
-        ? presetHex(prefs.accent, theme)
+        ? presetHex(prefs.accent, effectiveAppearance)
         : null;
   let themeApplied = false;
   let appliedTokens: Readonly<Record<(typeof TOKEN_KEYS)[number], string>> | null = null;
-  if (themeActive && customTheme !== null) {
-    const result = deriveTokens(themeInputs(customTheme, requestedAccent ?? customTheme.colors.accent), theme);
+  if (themeActive && customTheme !== null && resolvedPhase !== null) {
+    const result = deriveTokens(
+      colorInputs(resolvedPhase.colors, requestedAccent ?? resolvedPhase.colors.accent),
+      effectiveAppearance,
+    );
     if (result.ok) {
       themeApplied = true;
       appliedTokens = result.tokens;
@@ -560,8 +594,8 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
   }
 
   // The background field in force, and the material floor measured over it.
-  const shipped = SHIPPED_FIELD[theme];
-  const fieldTheme = themeApplied && customTheme?.field ? customTheme.field : null;
+  const shipped = SHIPPED_FIELD[effectiveAppearance];
+  const fieldTheme = themeApplied && resolvedPhase?.field ? resolvedPhase.field : null;
   const hues = fieldTheme ? fieldTheme.hues.map((hex) => parseHex(hex) ?? shipped.hues[0]) : shipped.hues;
   const share = fieldTheme ? fieldTheme.gain : FIELD_GAIN[prefs.fieldLevel];
   // The shipped palette's floor is measured once at load. An applied theme
@@ -570,10 +604,10 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
   // palette it does not draw.
   const materialFloor =
     appliedTokens === null
-      ? MATERIAL_FLOOR[theme]
+      ? MATERIAL_FLOOR[effectiveAppearance]
       : measureFloor(
-          theme,
-          derivedPalette(theme, appliedTokens, {
+          effectiveAppearance,
+          derivedPalette(effectiveAppearance, appliedTokens, {
             blobs: hues.map((hue) => rotateHue(hue as Rgb, prefs.fieldHue)),
             gain: shipped.gain * share,
           }),
@@ -583,16 +617,17 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
   attributes["data-float-blur"] = null;
   attributes["data-backdrop"] = null;
   attributes["data-backdrop-dim"] = null;
+  const phaseBackdropRef = themeApplied && prefs.backdrop === "none" ? resolvedPhase?.backdropRef : undefined;
   if (context.nativeMaterial) {
     const floor = materialFloor;
-    const wanted = prefs.materialIntensity[theme];
+    const wanted = prefs.materialIntensity[effectiveAppearance];
     const intensity = clamp(wanted, floor, 1);
     if (intensity > 0) vars["--gp-material"] = String(Number(intensity.toFixed(3)));
     if (wanted < floor) {
       notes.push({
         id: "material-floor",
         tone: "info",
-        text: `Held at ${Math.round(floor * 100)}% in ${theme} mode: thinner glass would put text under 4.5:1 over some desktops.`,
+        text: `Held at ${Math.round(floor * 100)}% in ${effectiveAppearance} mode: thinner glass would put text under 4.5:1 over some desktops.`,
       });
     }
 
@@ -610,11 +645,16 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
 
     // Wallpaper. Painted beneath the shell veil (app.css), where the material
     // model's white/black-desktop proof already covers any picture.
-    const url = backdropUrl(prefs.backdrop, context.customBackdrop);
-    const css = url === null ? null : backdropCssValue(url);
-    if (css !== null) {
+    const resolvedBackdrop = resolveBackdropSource(
+      prefs.backdrop,
+      context.customBackdrop,
+      phaseBackdropRef,
+      context.packBackdrops,
+    );
+    const css = resolvedBackdrop === null ? null : backdropCssValue(resolvedBackdrop.url);
+    if (css !== null && resolvedBackdrop !== null) {
       vars["--gp-backdrop"] = css;
-      attributes["data-backdrop"] = prefs.backdrop;
+      attributes["data-backdrop"] = resolvedBackdrop.id;
       // Fades the picture, still or moving, toward the ground colour by the
       // same amount, so a gate flip between the two never changes brightness.
       const dim = backdropDim(prefs.wallpaperIntensity);
@@ -648,7 +688,7 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
         });
       }
     }
-  } else if (prefs.backdrop !== "none") {
+  } else if (prefs.backdrop !== "none" || (phaseBackdropRef !== undefined && phaseBackdropRef !== "none")) {
     notes.push({
       id: "backdrop-host",
       tone: "info",
@@ -676,6 +716,27 @@ export function backdropDim(intensity: number): number {
 export function backdropUrl(backdrop: BackdropId, custom: CustomBackdrop | undefined): string | null {
   if (isBuiltinBackdrop(backdrop)) return builtinBackdropUrl(backdrop);
   if (backdrop === "custom" && custom?.status === "ready") return custom.url;
+  return null;
+}
+
+function resolveBackdropSource(
+  backdrop: BackdropId,
+  custom: CustomBackdrop | undefined,
+  phaseBackdropRef: string | undefined,
+  packBackdrops: Readonly<Record<string, string>> | undefined,
+): { readonly id: string; readonly url: string } | null {
+  const direct = backdropUrl(backdrop, custom);
+  if (direct !== null) return { id: backdrop, url: direct };
+  if (!phaseBackdropRef || phaseBackdropRef === "none") return null;
+  if (isBuiltinBackdrop(phaseBackdropRef)) {
+    return { id: phaseBackdropRef, url: builtinBackdropUrl(phaseBackdropRef) };
+  }
+  if (isPackBackdropRef(phaseBackdropRef)) {
+    const cachedUrl = packBackdrops?.[phaseBackdropRef];
+    if (cachedUrl) return { id: phaseBackdropRef, url: cachedUrl };
+    const fallback = fallbackUrlForPackRef(phaseBackdropRef);
+    if (fallback) return { id: phaseBackdropRef, url: fallback };
+  }
   return null;
 }
 
@@ -713,6 +774,8 @@ const floorStore = writable<number>(0);
 export const appearanceMaterialFloor: Readable<number> = { subscribe: floorStore.subscribe };
 
 const NO_CUSTOM_BACKDROP: Readable<CustomBackdrop> = { subscribe: (run) => (run({ status: "none" }), () => {}) };
+const NO_DIURNAL_PHASE: Readable<DiurnalPhase | undefined> = { subscribe: (run) => (run(undefined), () => {}) };
+const NO_PACK_BACKDROPS: Readable<Readonly<Record<string, string>>> = { subscribe: (run) => (run({}), () => {}) };
 
 export interface AppearanceSources {
   readonly prefs: Readable<AppearancePrefs>;
@@ -720,6 +783,10 @@ export interface AppearanceSources {
   readonly platform: Readable<{ readonly native_material: boolean }>;
   /** The reader's own wallpaper image; omitted where there is none to read. */
   readonly customBackdrop?: Readable<CustomBackdrop>;
+  /** Active diurnal phase (`dawn`, `day`, `dusk`, `night`) for multi-phase themes. */
+  readonly diurnalPhase?: Readable<DiurnalPhase>;
+  /** Verified `blob:` URLs for cached atmosphere pack assets. */
+  readonly packBackdrops?: Readable<Readonly<Record<string, string>>>;
   readonly target?: AppearanceTarget | null;
 }
 
@@ -732,16 +799,31 @@ export function installAppearance(sources: AppearanceSources): () => void {
   const target = sources.target ?? (typeof document === "undefined" ? null : document.documentElement);
   if (!target) return () => {};
   const combined = derived(
-    [sources.prefs, sources.theme, sources.platform, sources.customBackdrop ?? NO_CUSTOM_BACKDROP],
-    ([prefs, theme, platform, customBackdrop]) => ({
+    [
+      sources.prefs,
+      sources.theme,
+      sources.platform,
+      sources.customBackdrop ?? NO_CUSTOM_BACKDROP,
+      sources.diurnalPhase ?? NO_DIURNAL_PHASE,
+      sources.packBackdrops ?? NO_PACK_BACKDROPS,
+    ],
+    ([prefs, theme, platform, customBackdrop, diurnalPhase, packBackdrops]) => ({
       prefs,
       theme,
       nativeMaterial: platform.native_material,
       customBackdrop,
+      diurnalPhase,
+      packBackdrops,
     }),
   );
-  return combined.subscribe(({ prefs, theme, nativeMaterial, customBackdrop }) => {
-    const plan = planAppearance(prefs, { theme, nativeMaterial, customBackdrop });
+  return combined.subscribe(({ prefs, theme, nativeMaterial, customBackdrop, diurnalPhase, packBackdrops }) => {
+    const plan = planAppearance(prefs, {
+      theme,
+      nativeMaterial,
+      customBackdrop,
+      diurnalPhase,
+      packBackdrops,
+    });
     floorStore.set(plan.materialFloor);
     // Order matters: the override first, so the `applyAccent` below (and the one
     // App.svelte runs on every accent change) writes the same value.
