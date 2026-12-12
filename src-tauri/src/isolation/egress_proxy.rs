@@ -13,22 +13,27 @@
 //!     loopback, RFC1918, link-local, CGNAT, ULA, NAT64 (`64:ff9b::/96`), IPv4-compatible
 //!     (`::a.b.c.d`), 6to4 (`2002::/16`), benchmark (`198.18.0.0/15`), IPv4-mapped
 //!     (`::ffff:...`), and cloud metadata SSRF targets, dialing the validated IP directly.
-//! - Credential injection in v1 is strictly bound to exact `http://` (plain HTTP /
-//!   local reverse-proxy) origins: HTTPS `CONNECT` tunnels pass end-to-end encrypted
-//!   without MITM header injection (so HTTPS provider auth inside containers requires
-//!   a TLS reverse-proxy route or container-side login).
+//! - Credential injection applies to exact `http://` origins on plain HTTP requests
+//!   AND selectively to `https://` origins listed in `CredentialBinding.allowed_origins`
+//!   via an in-memory ephemeral session CA during `CONNECT` TLS termination. All other
+//!   allowlisted `CONNECT` hosts remain end-to-end encrypted without MITM.
 //! - Every decision is recorded in a bounded ring buffer (`EgressAuditLog`) with
 //!   secrets redacted.
 
+use crate::isolation::ephemeral_ca::EphemeralSessionCa;
 use crate::isolation::policy::{EgressMode, EgressPolicy};
 use base64::Engine as _;
+use rustls::sign::CertifiedKey;
+use rustls::{ClientConfig, RootCertStore, ServerConfig};
+use rustls_pki_types::ServerName;
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, Semaphore};
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 use url::Url;
 
 pub const DEFAULT_AUDIT_CAPACITY: usize = 1024;
@@ -355,19 +360,18 @@ pub fn evaluate_egress_host(
     }
 }
 
-/// Finds matching [`CredentialBinding`] entries whose `allowed_origins` exactly contain `origin`.
-///
-/// Only injects on `http://` origins (plain HTTP reverse-proxy / local endpoint), never on
-/// plaintext port-443 upgrades.
-pub fn matching_credential_headers<'a>(
-    policy: &'a EgressPolicy,
-    secrets: &'a ProxySecretStore,
+/// Finds matching [`CredentialBinding`] entries whose `allowed_origins` exactly contain `origin`
+/// for the given `expected_scheme` (`"http://"` or `"https://"`).
+fn matching_credential_headers_for_scheme(
+    policy: &EgressPolicy,
+    secrets: &ProxySecretStore,
     origin: &str,
+    expected_scheme: &str,
 ) -> Vec<(String, String)> {
     let Some(norm_origin) = canonical_origin(origin) else {
         return Vec::new();
     };
-    if !norm_origin.starts_with("http://") {
+    if !norm_origin.starts_with(expected_scheme) {
         return Vec::new();
     }
     let mut headers = Vec::new();
@@ -391,6 +395,29 @@ pub fn matching_credential_headers<'a>(
         }
     }
     headers
+}
+
+/// Finds matching [`CredentialBinding`] entries whose `allowed_origins` exactly contain `origin`.
+///
+/// Only injects on `http://` origins (plain HTTP reverse-proxy / local endpoint), never on
+/// plaintext port-443 upgrades. For TLS-terminated `CONNECT` tunnels, see
+/// [`matching_credential_headers_for_https`].
+pub fn matching_credential_headers<'a>(
+    policy: &'a EgressPolicy,
+    secrets: &'a ProxySecretStore,
+    origin: &str,
+) -> Vec<(String, String)> {
+    matching_credential_headers_for_scheme(policy, secrets, origin, "http://")
+}
+
+/// Finds matching [`CredentialBinding`] entries whose `allowed_origins` exactly contain
+/// an `https://` `origin` for selective MITM TLS termination inside the `CONNECT` handler.
+pub fn matching_credential_headers_for_https(
+    policy: &EgressPolicy,
+    secrets: &ProxySecretStore,
+    origin: &str,
+) -> Vec<(String, String)> {
+    matching_credential_headers_for_scheme(policy, secrets, origin, "https://")
 }
 
 /// Builds a sanitized child environment map:
@@ -425,12 +452,18 @@ pub fn sanitized_child_env(
 pub struct EgressProxyHandle {
     pub addr: SocketAddr,
     pub audit: EgressAuditLog,
+    /// Public PEM certificate of the ephemeral in-memory session CA (private key never leaves host memory).
+    pub ca_cert_pem: Option<String>,
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
 
 impl EgressProxyHandle {
     pub fn proxy_url(&self) -> String {
         format!("http://{}", self.addr)
+    }
+
+    pub fn ca_cert_pem(&self) -> Option<&str> {
+        self.ca_cert_pem.as_deref()
     }
 
     pub fn shutdown(mut self) {
@@ -458,6 +491,8 @@ pub struct EgressProxyServer {
     secrets: Arc<ProxySecretStore>,
     audit: EgressAuditLog,
     auth_token: Option<Arc<String>>,
+    session_ca: Option<Arc<EphemeralSessionCa>>,
+    upstream_root_certs: Option<Arc<RootCertStore>>,
     semaphore: Arc<Semaphore>,
     shutdown_rx: oneshot::Receiver<()>,
     allow_loopback_for_test: bool,
@@ -473,6 +508,8 @@ impl EgressProxyServer {
             secrets,
             audit,
             auth_token,
+            session_ca,
+            upstream_root_certs,
             semaphore,
             mut shutdown_rx,
             allow_loopback_for_test,
@@ -498,9 +535,21 @@ impl EgressProxyServer {
                     let secrets = Arc::clone(&secrets);
                     let audit = audit.clone();
                     let auth = auth_token.clone();
+                    let session_ca = session_ca.clone();
+                    let upstream_roots = upstream_root_certs.clone();
                     connections.spawn(async move {
                         let _permit = permit;
-                        let _ = handle_client(stream, policy, secrets, audit, auth, allow_loopback_for_test).await;
+                        let _ = handle_client(
+                            stream,
+                            policy,
+                            secrets,
+                            audit,
+                            auth,
+                            session_ca,
+                            upstream_roots,
+                            allow_loopback_for_test,
+                        )
+                        .await;
                     });
                 }
             }
@@ -514,7 +563,15 @@ pub async fn start_egress_proxy(
     policy: EgressPolicy,
     secrets: ProxySecretStore,
 ) -> Result<(EgressProxyHandle, EgressProxyServer), String> {
-    start_egress_proxy_inner(policy, secrets, EgressAuditLog::default(), None, false).await
+    start_egress_proxy_inner(
+        policy,
+        secrets,
+        EgressAuditLog::default(),
+        None,
+        None,
+        false,
+    )
+    .await
 }
 
 /// Binds the async HTTP/CONNECT egress proxy sharing `audit` (e.g. `commands::isolation::global_egress_audit_log()`)
@@ -526,7 +583,7 @@ pub async fn start_egress_proxy_with_audit(
     audit: EgressAuditLog,
     auth_token: Option<String>,
 ) -> Result<(EgressProxyHandle, EgressProxyServer), String> {
-    start_egress_proxy_inner(policy, secrets, audit, auth_token, false).await
+    start_egress_proxy_inner(policy, secrets, audit, auth_token, None, false).await
 }
 
 async fn start_egress_proxy_inner(
@@ -534,6 +591,7 @@ async fn start_egress_proxy_inner(
     secrets: ProxySecretStore,
     audit: EgressAuditLog,
     auth_token: Option<String>,
+    upstream_root_certs: Option<Arc<RootCertStore>>,
     allow_loopback_for_test: bool,
 ) -> Result<(EgressProxyHandle, EgressProxyServer), String> {
     let listener = TcpListener::bind("127.0.0.1:0")
@@ -542,6 +600,18 @@ async fn start_egress_proxy_inner(
     let addr = listener
         .local_addr()
         .map_err(|e| format!("failed to query proxy local_addr: {e}"))?;
+    let has_https_bindings = policy.credential_bindings.iter().any(|b| {
+        b.allowed_origins
+            .iter()
+            .filter_map(|o| canonical_origin(o))
+            .any(|o| o.starts_with("https://"))
+    });
+    let session_ca = if has_https_bindings {
+        Some(Arc::new(EphemeralSessionCa::generate()?))
+    } else {
+        None
+    };
+    let ca_cert_pem = session_ca.as_ref().map(|ca| ca.ca_cert_pem().to_owned());
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let server = EgressProxyServer {
         listener,
@@ -549,6 +619,8 @@ async fn start_egress_proxy_inner(
         secrets: Arc::new(secrets),
         audit: audit.clone(),
         auth_token: auth_token.map(Arc::new),
+        session_ca,
+        upstream_root_certs,
         semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_PROXY_CONNS)),
         shutdown_rx,
         allow_loopback_for_test,
@@ -556,6 +628,7 @@ async fn start_egress_proxy_inner(
     let handle = EgressProxyHandle {
         addr,
         audit,
+        ca_cert_pem,
         shutdown_tx: Some(shutdown_tx),
     };
     Ok((handle, server))
@@ -583,8 +656,8 @@ async fn write_error_response(
 }
 
 /// Reads a single `\n`-terminated header line without ever allocating more than `remaining_cap` bytes.
-async fn read_bounded_line(
-    reader: &mut BufReader<TcpStream>,
+async fn read_bounded_line<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
     remaining_cap: usize,
 ) -> Result<Option<(String, usize)>, String> {
     let mut line = Vec::new();
@@ -662,12 +735,168 @@ fn check_proxy_authorization(head_lines: &[String], expected_token: Option<&str>
     false
 }
 
+#[derive(Debug)]
+struct StaticCertResolver(Arc<CertifiedKey>);
+
+impl rustls::server::ResolvesServerCert for StaticCertResolver {
+    fn resolve(&self, _client_hello: rustls::server::ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        Some(Arc::clone(&self.0))
+    }
+}
+
+fn build_upstream_tls_connector(
+    upstream_root_certs: Option<Arc<RootCertStore>>,
+) -> Result<TlsConnector, String> {
+    let roots = match upstream_root_certs {
+        Some(custom) => (*custom).clone(),
+        None => {
+            let mut store = RootCertStore::empty();
+            let native = rustls_native_certs::load_native_certs();
+            for cert in native.certs {
+                let _ = store.add(cert);
+            }
+            store
+        }
+    };
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut cfg = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("failed to build upstream TLS config: {e}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(TlsConnector::from(Arc::new(cfg)))
+}
+
+async fn handle_connect_mitm(
+    mut client: TcpStream,
+    host: &str,
+    validated_addrs: &[SocketAddr],
+    injected_headers: &[(String, String)],
+    ca: &EphemeralSessionCa,
+    upstream_root_certs: Option<Arc<RootCertStore>>,
+) -> Result<(), String> {
+    let certified = ca.certified_key_for_host(host)?;
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut server_cfg = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("failed to build MITM TLS server config: {e}"))?
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(StaticCertResolver(certified)));
+    server_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+
+    client
+        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        .await
+        .map_err(|e| format!("failed to write 200 Connection Established: {e}"))?;
+
+    let tls_client = acceptor
+        .accept(client)
+        .await
+        .map_err(|e| format!("MITM client TLS handshake failed: {e}"))?;
+
+    let mut reader = BufReader::new(tls_client);
+    let mut head_lines: Vec<String> = Vec::new();
+    let mut total_bytes = 0usize;
+    let read_result = tokio::time::timeout(PROXY_HEAD_TIMEOUT, async {
+        loop {
+            let remaining = MAX_REQUEST_HEAD_BYTES.saturating_sub(total_bytes);
+            if remaining == 0 {
+                return Err("MITM request header exceeds 64 KiB cap".to_owned());
+            }
+            match read_bounded_line(&mut reader, remaining).await? {
+                None => return Ok(false),
+                Some((line, n)) => {
+                    total_bytes += n;
+                    if line == "\r\n" || line == "\n" {
+                        return Ok(true);
+                    }
+                    head_lines.push(line.trim_end_matches(&['\r', '\n'][..]).to_owned());
+                }
+            }
+        }
+    })
+    .await;
+
+    match read_result {
+        Ok(Ok(true)) => {}
+        Ok(Ok(false)) => return Ok(()),
+        Ok(Err(e)) => return Err(e),
+        Err(_) => return Err("MITM request header read timeout".to_owned()),
+    }
+    let Some(request_line) = head_lines.first() else {
+        return Ok(());
+    };
+
+    let upstream_tcp = TcpStream::connect(validated_addrs)
+        .await
+        .map_err(|e| format!("MITM upstream TCP connect failed: {e}"))?;
+    let connector = build_upstream_tls_connector(upstream_root_certs)?;
+    let server_name = ServerName::try_from(host.to_owned())
+        .map_err(|_| format!("invalid TLS SNI server name '{host}'"))?;
+    let mut tls_upstream = connector
+        .connect(server_name, upstream_tcp)
+        .await
+        .map_err(|e| format!("MITM upstream TLS handshake failed: {e}"))?;
+
+    let mut outbound_req = format!("{request_line}\r\n");
+    let injected_names: Vec<String> = injected_headers
+        .iter()
+        .map(|(k, _)| k.to_ascii_lowercase())
+        .collect();
+    let mut saw_connection = false;
+    for header in head_lines.iter().skip(1) {
+        let lower = header.to_ascii_lowercase();
+        if lower.starts_with("proxy-connection:") || lower.starts_with("proxy-authorization:") {
+            continue;
+        }
+        if let Some((name, _)) = header.split_once(':') {
+            if injected_names.contains(&name.trim().to_ascii_lowercase()) {
+                continue;
+            }
+            if name.trim().eq_ignore_ascii_case("connection") {
+                saw_connection = true;
+            }
+        }
+        outbound_req.push_str(header);
+        outbound_req.push_str("\r\n");
+    }
+    if !saw_connection {
+        outbound_req.push_str("Connection: close\r\n");
+    }
+    for (name, val) in injected_headers {
+        outbound_req.push_str(&format!("{name}: {val}\r\n"));
+    }
+    outbound_req.push_str("\r\n");
+
+    tls_upstream
+        .write_all(outbound_req.as_bytes())
+        .await
+        .map_err(|e| format!("MITM upstream write error: {e}"))?;
+
+    let buffered = reader.buffer().to_vec();
+    let mut tls_client = reader.into_inner();
+    if !buffered.is_empty() {
+        tls_upstream
+            .write_all(&buffered)
+            .await
+            .map_err(|e| format!("MITM upstream body write error: {e}"))?;
+    }
+
+    let _ = tokio::io::copy_bidirectional(&mut tls_client, &mut tls_upstream).await;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_client(
     stream: TcpStream,
     policy: Arc<EgressPolicy>,
     secrets: Arc<ProxySecretStore>,
     audit: EgressAuditLog,
     auth_token: Option<Arc<String>>,
+    session_ca: Option<Arc<EphemeralSessionCa>>,
+    upstream_root_certs: Option<Arc<RootCertStore>>,
     allow_loopback_for_test: bool,
 ) -> Result<(), String> {
     let mut reader = BufReader::new(stream);
@@ -744,7 +973,8 @@ async fn handle_client(
 
     if method.eq_ignore_ascii_case("CONNECT") {
         let (host, port) = split_host_port(&target, 443);
-        let origin = format!("https://{host}:{port}");
+        let raw_origin = format!("https://{host}:{port}");
+        let origin = canonical_origin(&raw_origin).unwrap_or(raw_origin);
         let host_decision = evaluate_egress_host(&policy, &host, allow_loopback_for_test);
         if host_decision != EgressDecision::Allowed {
             audit.record(EgressAuditEntry {
@@ -789,6 +1019,30 @@ async fn handle_client(
                     return Ok(());
                 }
             };
+
+        let injected_headers = matching_credential_headers_for_https(&policy, &secrets, &origin);
+        if !injected_headers.is_empty() {
+            if let Some(ca) = session_ca.as_deref() {
+                audit.record(EgressAuditEntry {
+                    timestamp_secs: now_secs(),
+                    method: method.clone(),
+                    target_host: host.clone(),
+                    target_origin: origin,
+                    decision: EgressDecision::Allowed,
+                    credential_injected: true,
+                    detail: "CONNECT MITM TLS credential injected".into(),
+                });
+                return handle_connect_mitm(
+                    client,
+                    &host,
+                    validated_addrs.as_slice(),
+                    &injected_headers,
+                    ca,
+                    upstream_root_certs,
+                )
+                .await;
+            }
+        }
 
         audit.record(EgressAuditEntry {
             timestamp_secs: now_secs(),
@@ -972,9 +1226,24 @@ mod tests {
         secrets: ProxySecretStore,
         auth_token: Option<String>,
     ) -> Result<EgressProxyHandle, String> {
-        let (handle, server) =
-            start_egress_proxy_inner(policy, secrets, EgressAuditLog::default(), auth_token, true)
-                .await?;
+        start_egress_proxy_for_test_with_roots(policy, secrets, auth_token, None).await
+    }
+
+    async fn start_egress_proxy_for_test_with_roots(
+        policy: EgressPolicy,
+        secrets: ProxySecretStore,
+        auth_token: Option<String>,
+        upstream_roots: Option<Arc<RootCertStore>>,
+    ) -> Result<EgressProxyHandle, String> {
+        let (handle, server) = start_egress_proxy_inner(
+            policy,
+            secrets,
+            EgressAuditLog::default(),
+            auth_token,
+            upstream_roots,
+            true,
+        )
+        .await?;
         tokio::spawn(server.serve());
         Ok(handle)
     }
@@ -1234,6 +1503,187 @@ mod tests {
             .any(|e| e.decision == EgressDecision::BlockedUnauthorized));
 
         let _ = tokio::join!(t1, t2);
+        proxy.shutdown();
+    }
+
+    #[tokio::test]
+    async fn connect_mitm_injects_credentials_strictly_for_bound_https_origins() {
+        use rustls_pki_types::CertificateDer;
+
+        // Stand up two local TLS upstreams using their own test CA:
+        // 1) bound_port -> listed in CredentialBinding.allowed_origins (must get MITM + injected header)
+        // 2) passthrough_port -> allowlisted, NOT bound (must stay end-to-end encrypted, no MITM)
+        let upstream_ca = EphemeralSessionCa::generate().unwrap();
+        let upstream_cert = upstream_ca.certified_key_for_host("127.0.0.1").unwrap();
+        let mut upstream_roots = RootCertStore::empty();
+        upstream_roots
+            .add(CertificateDer::from(upstream_ca.ca_cert_der().to_vec()))
+            .unwrap();
+        let upstream_roots = Arc::new(upstream_roots);
+
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let upstream_server_cfg = Arc::new(
+            ServerConfig::builder_with_provider(Arc::clone(&provider))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_cert_resolver(Arc::new(StaticCertResolver(upstream_cert))),
+        );
+        let upstream_acceptor = TlsAcceptor::from(upstream_server_cfg);
+
+        let spawn_https_echo = |listener: TcpListener, acceptor: TlsAcceptor| {
+            tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut tls = acceptor.accept(tcp).await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = tls.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    req.len(),
+                    req
+                );
+                tls.write_all(resp.as_bytes()).await.unwrap();
+                let _ = tls.shutdown().await;
+            })
+        };
+
+        let bound_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bound_port = bound_listener.local_addr().unwrap().port();
+        let passthrough_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let passthrough_port = passthrough_listener.local_addr().unwrap().port();
+
+        let t_bound = spawn_https_echo(bound_listener, upstream_acceptor.clone());
+        let t_pass = spawn_https_echo(passthrough_listener, upstream_acceptor);
+
+        let bound_origin = format!("https://127.0.0.1:{bound_port}");
+        let policy = EgressPolicy {
+            mode: EgressMode::Allowlist,
+            allowed_domains: vec!["127.0.0.1".into()],
+            deny_raw_ips: true,
+            inject_credential_origins: vec![bound_origin.clone()],
+            credential_bindings: vec![CredentialBinding {
+                env_var: "ANTHROPIC_API_KEY".into(),
+                allowed_origins: vec![bound_origin.clone()],
+                header_name: "x-api-key".into(),
+                header_prefix: None,
+            }],
+        };
+        let mut secrets = ProxySecretStore::default();
+        secrets
+            .secrets_by_env
+            .insert("ANTHROPIC_API_KEY".into(), "mitm-injected-secret".into());
+
+        let proxy = start_egress_proxy_for_test_with_roots(
+            policy,
+            secrets,
+            None,
+            Some(Arc::clone(&upstream_roots)),
+        )
+        .await
+        .unwrap();
+        let ca_pem = proxy
+            .ca_cert_pem()
+            .expect("proxy must generate ephemeral CA for https bindings")
+            .to_owned();
+
+        // Parse the proxy's public CA PEM into a RootCertStore for the client.
+        let ca_b64: String = ca_pem.lines().filter(|l| !l.starts_with("-----")).collect();
+        let ca_der = base64::engine::general_purpose::STANDARD
+            .decode(ca_b64)
+            .unwrap();
+        let mut proxy_roots = RootCertStore::empty();
+        proxy_roots.add(CertificateDer::from(ca_der)).unwrap();
+
+        // 1. CONNECT to bound HTTPS origin -> terminated with proxy CA, header injected, audit records credential_injected=true.
+        let mut tcp1 = TcpStream::connect(proxy.addr).await.unwrap();
+        tcp1.write_all(
+            format!(
+                "CONNECT 127.0.0.1:{bound_port} HTTP/1.1\r\nHost: 127.0.0.1:{bound_port}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut connect_buf = vec![0u8; 64];
+        let n = tcp1.read(&mut connect_buf).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&connect_buf[..n]).starts_with("HTTP/1.1 200"),
+            "expected 200 Connection Established"
+        );
+        let client_cfg_proxy_ca = Arc::new(
+            ClientConfig::builder_with_provider(Arc::clone(&provider))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(proxy_roots)
+                .with_no_client_auth(),
+        );
+        let mut tls1 = TlsConnector::from(client_cfg_proxy_ca)
+            .connect(ServerName::try_from("127.0.0.1".to_owned()).unwrap(), tcp1)
+            .await
+            .unwrap();
+        tls1.write_all(
+            format!(
+                "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:{bound_port}\r\nx-api-key: waylode-proxy-placeholder:ANTHROPIC_API_KEY\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut resp1 = String::new();
+        tls1.read_to_string(&mut resp1).await.unwrap();
+        assert!(resp1.contains("x-api-key: mitm-injected-secret"));
+        assert!(!resp1.contains("waylode-proxy-placeholder"));
+
+        // 2. CONNECT to unbound HTTPS origin -> end-to-end encrypted (client validates upstream CA directly, no injection).
+        let mut tcp2 = TcpStream::connect(proxy.addr).await.unwrap();
+        tcp2.write_all(
+            format!(
+                "CONNECT 127.0.0.1:{passthrough_port} HTTP/1.1\r\nHost: 127.0.0.1:{passthrough_port}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let n2 = tcp2.read(&mut connect_buf).await.unwrap();
+        assert!(String::from_utf8_lossy(&connect_buf[..n2]).starts_with("HTTP/1.1 200"));
+        let client_cfg_upstream_ca = Arc::new(
+            ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates((*upstream_roots).clone())
+                .with_no_client_auth(),
+        );
+        let mut tls2 = TlsConnector::from(client_cfg_upstream_ca)
+            .connect(ServerName::try_from("127.0.0.1".to_owned()).unwrap(), tcp2)
+            .await
+            .unwrap();
+        tls2.write_all(
+            format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{passthrough_port}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut resp2 = String::new();
+        tls2.read_to_string(&mut resp2).await.unwrap();
+        assert!(!resp2.contains("mitm-injected-secret"));
+
+        let audit = proxy.audit.snapshot(10);
+        assert!(
+            audit
+                .iter()
+                .any(|e| e.target_origin == bound_origin && e.credential_injected),
+            "bound HTTPS CONNECT must record credential_injected: true"
+        );
+        assert!(
+            audit.iter().any(|e| {
+                e.target_origin == format!("https://127.0.0.1:{passthrough_port}")
+                    && !e.credential_injected
+            }),
+            "unbound HTTPS CONNECT must record credential_injected: false"
+        );
+
+        let _ = tokio::join!(t_bound, t_pass);
         proxy.shutdown();
     }
 }

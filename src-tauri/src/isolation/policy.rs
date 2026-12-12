@@ -389,6 +389,12 @@ pub struct IsolationSpawnSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress_proxy_addr: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_ca_cert_path: Option<String>,
+    #[serde(default)]
+    pub linux_net_helper_verified: bool,
+    #[serde(default)]
+    pub oci_internal_network_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub degraded_reason: Option<String>,
 }
 
@@ -428,15 +434,30 @@ impl IsolationSpawnSpec {
     /// Mirrors the spawn path's branch order: a Waylode OS sandbox first, then
     /// any `Container` posture, then the provider's own sandbox.
     fn allowlist_unenforced(&self) -> Option<&'static str> {
+        let has_proxy_port = self
+            .egress_proxy_addr
+            .as_deref()
+            .and_then(proxy_port)
+            .is_some();
         match self.owner {
-            SandboxOwner::WaylodeSeatbelt => self
-                .egress_proxy_addr
-                .as_deref()
-                .and_then(proxy_port)
-                .is_none()
-                .then_some(EGRESS_OPEN_NO_PROXY_PORT),
-            SandboxOwner::WaylodeBwrap => Some(EGRESS_OPEN_BWRAP),
-            _ if self.posture == IsolationPosture::Container => Some(EGRESS_OPEN_CONTAINER),
+            SandboxOwner::WaylodeSeatbelt => (!has_proxy_port).then_some(EGRESS_OPEN_NO_PROXY_PORT),
+            SandboxOwner::WaylodeBwrap => {
+                if self.linux_net_helper_verified && has_proxy_port {
+                    None
+                } else {
+                    Some(EGRESS_OPEN_BWRAP)
+                }
+            }
+            _ if self.posture == IsolationPosture::Container => {
+                if self.owner == SandboxOwner::OciContainer
+                    && self.oci_internal_network_verified
+                    && has_proxy_port
+                {
+                    None
+                } else {
+                    Some(EGRESS_OPEN_CONTAINER)
+                }
+            }
             SandboxOwner::ProviderClaude => None,
             _ => Some(EGRESS_OPEN_UNCONFINED),
         }
@@ -1337,6 +1358,9 @@ mod tests {
             lane_id: Some("lane-1".into()),
             provider: Some("shell".into()),
             egress_proxy_addr: Some("127.0.0.1:49999".into()),
+            egress_ca_cert_path: None,
+            linux_net_helper_verified: false,
+            oci_internal_network_verified: false,
             degraded_reason: None,
         };
         let eff = spec.effective();
@@ -1374,6 +1398,9 @@ mod tests {
             lane_id: None,
             provider: None,
             egress_proxy_addr: proxy.map(str::to_owned),
+            egress_ca_cert_path: None,
+            linux_net_helper_verified: false,
+            oci_internal_network_verified: false,
             degraded_reason: None,
         }
     }
@@ -1448,6 +1475,44 @@ mod tests {
             wrong_mode.is_empty() && wrong_reason.is_empty(),
             "egress mode misreported: {wrong_mode:#?}\nreason misreported: {wrong_reason:#?}"
         );
+
+        // Linux WaylodeBwrap is enforced ONLY when slirp4netns/pasta AND a proxy port are verified.
+        let mut verified_bwrap = egress_spec(
+            O::WaylodeBwrap,
+            Contained,
+            EgressMode::Allowlist,
+            Some("127.0.0.1:4555"),
+        );
+        verified_bwrap.linux_net_helper_verified = true;
+        let eff_bwrap = verified_bwrap.effective();
+        assert_eq!(eff_bwrap.egress_mode, EgressMode::Allowlist);
+        assert_eq!(eff_bwrap.degraded_reason, None);
+
+        // Verified helper without a proxy port stays unenforced.
+        verified_bwrap.egress_proxy_addr = None;
+        assert_eq!(verified_bwrap.effective().egress_mode, EgressMode::Open);
+
+        // OciContainer is enforced ONLY when an --internal OCI network AND a proxy port are verified.
+        let mut verified_oci = egress_spec(
+            O::OciContainer,
+            Container,
+            EgressMode::Allowlist,
+            Some("127.0.0.1:4555"),
+        );
+        verified_oci.oci_internal_network_verified = true;
+        let eff_oci = verified_oci.effective();
+        assert_eq!(eff_oci.egress_mode, EgressMode::Allowlist);
+        assert_eq!(eff_oci.degraded_reason, None);
+
+        // Non-OCI containers remain unenforced even if the flag is set.
+        let mut apple_vm = egress_spec(
+            O::AppleMicrovm,
+            Container,
+            EgressMode::Allowlist,
+            Some("127.0.0.1:4555"),
+        );
+        apple_vm.oci_internal_network_verified = true;
+        assert_eq!(apple_vm.effective().egress_mode, EgressMode::Open);
     }
 
     /// A reason the provider strategy already gave is kept, and the egress

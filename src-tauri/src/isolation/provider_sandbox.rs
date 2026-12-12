@@ -494,6 +494,9 @@ pub fn resolve_contained_strategy(
                     lane_id: None,
                     provider: Some(norm),
                     egress_proxy_addr: None,
+                    egress_ca_cert_path: None,
+                    linux_net_helper_verified: false,
+                    oci_internal_network_verified: false,
                     degraded_reason: degraded,
                 },
             })
@@ -535,6 +538,9 @@ pub fn resolve_contained_strategy(
                     lane_id: None,
                     provider: Some(norm),
                     egress_proxy_addr: None,
+                    egress_ca_cert_path: None,
+                    linux_net_helper_verified: false,
+                    oci_internal_network_verified: false,
                     degraded_reason: degraded,
                 },
             })
@@ -576,6 +582,9 @@ pub fn resolve_contained_strategy(
                     lane_id: None,
                     provider: Some(norm),
                     egress_proxy_addr: None,
+                    egress_ca_cert_path: None,
+                    linux_net_helper_verified: false,
+                    oci_internal_network_verified: false,
                     degraded_reason: None,
                 },
             })
@@ -586,6 +595,8 @@ pub fn resolve_contained_strategy(
             let deny_write = collect_deny_write(repo_root, git_common_dir, policy);
             let allow_write = collect_allow_write(repo_root, policy);
             let os_owner = platform_os_sandbox_owner()?;
+            let linux_net_helper_verified = os_owner == SandboxOwner::WaylodeBwrap
+                && crate::isolation::os_sandbox::has_linux_net_helper();
             Ok(ContainedStrategy {
                 owner: os_owner,
                 extra_args: Vec::new(),
@@ -610,6 +621,9 @@ pub fn resolve_contained_strategy(
                     lane_id: None,
                     provider: Some(norm),
                     egress_proxy_addr: None,
+                    egress_ca_cert_path: None,
+                    linux_net_helper_verified,
+                    oci_internal_network_verified: false,
                     degraded_reason: None,
                 },
             })

@@ -762,6 +762,9 @@ pub(crate) fn build_container_spawn_spec(
         lane_id: None,
         provider: norm_provider,
         egress_proxy_addr: None,
+        egress_ca_cert_path: None,
+        linux_net_helper_verified: false,
+        oci_internal_network_verified: false,
         degraded_reason: None,
     }
 }

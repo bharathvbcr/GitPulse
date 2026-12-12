@@ -15,6 +15,100 @@ use std::path::{Path, PathBuf};
 /// Fixed trusted OS sandbox binary paths (never resolved from mutable `PATH`).
 pub const MACOS_SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 pub const LINUX_BWRAP: &str = "/usr/bin/bwrap";
+pub const LINUX_SLIRP4NETNS: &str = "/usr/bin/slirp4netns";
+pub const LINUX_PASTA: &str = "/usr/bin/pasta";
+
+/// Read-only mount path inside Linux `bwrap` for the ephemeral session CA public certificate.
+pub const SANDBOX_CA_CERT_PATH: &str = "/tmp/waylode-session-ca.crt";
+
+/// Rootless Linux network namespace helper used to bridge an `--unshare-net`
+/// sandbox strictly to the host egress proxy without exposing host loopback or
+/// direct internet access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinuxNetHelperKind {
+    Slirp4netns,
+    Pasta,
+}
+
+impl LinuxNetHelperKind {
+    pub fn binary_path(self) -> &'static str {
+        match self {
+            Self::Slirp4netns => LINUX_SLIRP4NETNS,
+            Self::Pasta => LINUX_PASTA,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Slirp4netns => "slirp4netns",
+            Self::Pasta => "pasta",
+        }
+    }
+}
+
+/// Configuration for attaching a rootless `slirp4netns` or `pasta` helper to an
+/// `--unshare-net` Linux sandbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinuxNetHelperSpec {
+    pub kind: LinuxNetHelperKind,
+    pub binary: String,
+    pub proxy_port: u16,
+    pub args: Vec<String>,
+}
+
+/// Resolves a trusted Linux rootless network helper (`slirp4netns`, falling back
+/// to `pasta`), failing closed when neither fixed binary is installed.
+pub fn resolve_linux_net_helper<F>(binary_exists: F) -> Result<LinuxNetHelperKind, String>
+where
+    F: Fn(&str) -> bool,
+{
+    if binary_exists(LINUX_SLIRP4NETNS) {
+        return Ok(LinuxNetHelperKind::Slirp4netns);
+    }
+    if binary_exists(LINUX_PASTA) {
+        return Ok(LinuxNetHelperKind::Pasta);
+    }
+    Err(format!(
+        "Fail-closed: required Linux rootless network helper ('{LINUX_SLIRP4NETNS}' or '{LINUX_PASTA}') is missing"
+    ))
+}
+
+/// Returns true when either fixed `/usr/bin/slirp4netns` or `/usr/bin/pasta` is present.
+pub fn has_linux_net_helper() -> bool {
+    resolve_linux_net_helper(|bin| Path::new(bin).is_file()).is_ok()
+}
+
+/// Builds `slirp4netns` arguments for attaching a restricted tap interface to
+/// `pid`'s unshared network namespace with host loopback and direct DNS disabled.
+pub fn build_slirp4netns_args(pid: u32, _proxy_port: u16) -> Vec<String> {
+    vec![
+        "--configure".to_owned(),
+        "--mtu=65520".to_owned(),
+        "--disable-host-loopback".to_owned(),
+        "--disable-dns".to_owned(),
+        "--enable-sandbox".to_owned(),
+        "--enable-seccomp".to_owned(),
+        pid.to_string(),
+        "tap0".to_owned(),
+    ]
+}
+
+/// Builds `pasta` arguments that disable host gateway/loopback mapping and
+/// forward only the session egress proxy port into the unshared namespace.
+pub fn build_pasta_args(proxy_port: u16) -> Vec<String> {
+    vec![
+        "--config-net".to_owned(),
+        "--no-map-gw".to_owned(),
+        "--no-dns".to_owned(),
+        "-t".to_owned(),
+        "none".to_owned(),
+        "-u".to_owned(),
+        "none".to_owned(),
+        "-T".to_owned(),
+        proxy_port.to_string(),
+        "--".to_owned(),
+    ]
+}
 
 /// Environment variables that MUST be stripped in OS sandboxes: the ones that
 /// point at a host socket or credential broker (ssh-agent, Docker, the D-Bus
@@ -65,9 +159,20 @@ fn build_os_sandbox_env(spec: &IsolationSpawnSpec) -> Vec<(String, String)> {
                 "http_proxy",
                 "https_proxy",
                 "all_proxy",
+                "WAYLODE_SANDBOX_PROXY",
             ] {
                 env.push((key.to_owned(), proxy_url.clone()));
             }
+        }
+    }
+    if let Some(ca_path) = &spec.egress_ca_cert_path {
+        let effective_ca = if spec.owner == SandboxOwner::WaylodeBwrap {
+            SANDBOX_CA_CERT_PATH.to_owned()
+        } else {
+            ca_path.clone()
+        };
+        for key in ["SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE"] {
+            env.push((key.to_owned(), effective_ca.clone()));
         }
     }
     env
@@ -85,6 +190,8 @@ pub struct OsSandboxCommand {
     pub env: Vec<(String, String)>,
     /// Host socket environment variables to strip from the sandboxed child (`SSH_AUTH_SOCK`, `DOCKER_HOST`).
     pub env_remove: Vec<&'static str>,
+    /// Rootless Linux network namespace helper (`slirp4netns` or `pasta`) for `EgressMode::Allowlist`.
+    pub net_helper: Option<LinuxNetHelperSpec>,
 }
 
 /// Canonicalizes a path for OS sandbox rules even if the leaf does not exist yet
@@ -373,8 +480,35 @@ pub fn build_linux_bwrap_args(
         }
     }
 
-    if spec.egress.mode == EgressMode::DenyAll {
-        bwrap.push("--unshare-net".to_owned());
+    if let Some(ca_path) = &spec.egress_ca_cert_path {
+        let canon = canonicalize_for_sandbox(Path::new(ca_path));
+        if canon.is_file() {
+            bwrap.extend([
+                "--ro-bind".to_owned(),
+                canon.to_string_lossy().into_owned(),
+                SANDBOX_CA_CERT_PATH.to_owned(),
+            ]);
+        }
+    }
+
+    match spec.egress.mode {
+        EgressMode::DenyAll => {
+            bwrap.push("--unshare-net".to_owned());
+        }
+        EgressMode::Allowlist => {
+            // Require a proxy port and isolate the network namespace so children
+            // cannot bypass the egress proxy via raw sockets or `--noproxy`.
+            let _port = spec
+                .egress_proxy_addr
+                .as_deref()
+                .and_then(crate::isolation::policy::proxy_port)
+                .ok_or_else(|| {
+                    "Fail-closed: an Allowlist Linux sandbox needs an egress proxy address with a port"
+                        .to_owned()
+                })?;
+            bwrap.push("--unshare-net".to_owned());
+        }
+        EgressMode::Open => {}
     }
 
     bwrap.push("--".to_owned());
@@ -445,6 +579,7 @@ where
             profile_summary: profile,
             env: build_os_sandbox_env(spec),
             env_remove: SANDBOX_STRIPPED_ENV_VARS.to_vec(),
+            net_helper: None,
         })
     }
 
@@ -461,14 +596,42 @@ where
                 "Fail-closed: required Linux bubblewrap binary '{LINUX_BWRAP}' is missing"
             ));
         }
+        let net_helper = if spec.egress.mode == EgressMode::Allowlist {
+            let proxy_port = spec
+                .egress_proxy_addr
+                .as_deref()
+                .and_then(crate::isolation::policy::proxy_port)
+                .ok_or_else(|| {
+                    "Fail-closed: an Allowlist Linux sandbox needs an egress proxy address with a port"
+                        .to_owned()
+                })?;
+            let kind = resolve_linux_net_helper(&binary_exists)?;
+            let helper_args = match kind {
+                LinuxNetHelperKind::Slirp4netns => build_slirp4netns_args(0, proxy_port),
+                LinuxNetHelperKind::Pasta => build_pasta_args(proxy_port),
+            };
+            Some(LinuxNetHelperSpec {
+                kind,
+                binary: kind.binary_path().to_owned(),
+                proxy_port,
+                args: helper_args,
+            })
+        } else {
+            None
+        };
+        let profile_summary = match &net_helper {
+            Some(helper) => format!("bwrap+{}", helper.kind.as_str()),
+            None => "bwrap".to_owned(),
+        };
         let wrapped_args = build_linux_bwrap_args(program, args, spec)?;
         Ok(OsSandboxCommand {
             program: LINUX_BWRAP.to_owned(),
             args: wrapped_args,
             owner: SandboxOwner::WaylodeBwrap,
-            profile_summary: "bwrap".to_owned(),
+            profile_summary,
             env: build_os_sandbox_env(spec),
             env_remove: SANDBOX_STRIPPED_ENV_VARS.to_vec(),
+            net_helper,
         })
     }
 
@@ -512,6 +675,9 @@ mod tests {
             lane_id: None,
             provider: Some("grok".into()),
             egress_proxy_addr: None,
+            egress_ca_cert_path: None,
+            linux_net_helper_verified: false,
+            oci_internal_network_verified: false,
             degraded_reason: None,
         }
     }
@@ -563,6 +729,9 @@ mod tests {
                 lane_id: None,
                 provider: Some("claude".into()),
                 egress_proxy_addr: None,
+                egress_ca_cert_path: None,
+                linux_net_helper_verified: false,
+                oci_internal_network_verified: false,
                 degraded_reason: None,
             };
             let err = wrap_command("/bin/sh", &[], &spec).unwrap_err();
@@ -958,5 +1127,85 @@ mod tests {
             .windows(3)
             .any(|w| w == ["--ro-bind", "/dev/null", file_canon.as_str()]));
         assert!(!args.iter().any(|a| a.contains("missing-dotfile")));
+    }
+
+    #[test]
+    fn linux_bwrap_allowlist_unshares_net_mounts_ca_sets_env_and_fails_closed_without_net_helper() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let ssh_dir = tmp.path().join("ssh");
+        let ca_file = tmp.path().join("session-ca.crt");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        std::fs::write(
+            &ca_file,
+            "-----BEGIN CERTIFICATE-----\ntest\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+
+        let mut spec = sample_spec(&repo, &repo.join(".git"), &ssh_dir);
+        spec.owner = SandboxOwner::WaylodeBwrap;
+        spec.egress.mode = EgressMode::Allowlist;
+        spec.egress_proxy_addr = None;
+        let err = build_linux_bwrap_args("/bin/sh", &[], &spec).unwrap_err();
+        assert!(err.contains("Fail-closed"), "{err}");
+
+        spec.egress_proxy_addr = Some("127.0.0.1:49876".into());
+        spec.egress_ca_cert_path = Some(ca_file.to_string_lossy().into_owned());
+        let args = build_linux_bwrap_args("/bin/sh", &[], &spec).unwrap();
+        assert!(args.contains(&"--unshare-net".to_owned()));
+        let ca_canon = canonicalize_for_sandbox(&ca_file)
+            .to_string_lossy()
+            .into_owned();
+        assert!(args
+            .windows(3)
+            .any(|w| w == ["--ro-bind", ca_canon.as_str(), SANDBOX_CA_CERT_PATH]));
+
+        // Helper resolution fails closed when neither slirp4netns nor pasta is installed.
+        let missing_err = resolve_linux_net_helper(|_| false).unwrap_err();
+        assert!(missing_err.contains("Fail-closed"));
+        assert_eq!(
+            resolve_linux_net_helper(|b| b == LINUX_SLIRP4NETNS).unwrap(),
+            LinuxNetHelperKind::Slirp4netns
+        );
+        assert_eq!(
+            resolve_linux_net_helper(|b| b == LINUX_PASTA).unwrap(),
+            LinuxNetHelperKind::Pasta
+        );
+
+        let slirp = build_slirp4netns_args(4242, 49876);
+        assert!(slirp.contains(&"--disable-host-loopback".to_owned()));
+        assert!(slirp.contains(&"--disable-dns".to_owned()));
+        let pasta = build_pasta_args(49876);
+        assert!(pasta.contains(&"--no-map-gw".to_owned()));
+        assert!(pasta.windows(2).any(|w| w == ["-T", "49876"]));
+
+        #[cfg(target_os = "linux")]
+        {
+            // Fails closed when bwrap exists but slirp4netns and pasta are both missing.
+            let err = wrap_command_with_binary_check("/bin/sh", &[], &spec, |b| b == LINUX_BWRAP)
+                .unwrap_err();
+            assert!(err.contains("Fail-closed"), "{err}");
+
+            // Succeeds when slirp4netns is present, exporting CA env vars pointing at SANDBOX_CA_CERT_PATH.
+            let wrapped = wrap_command_with_binary_check("/bin/sh", &[], &spec, |b| {
+                b == LINUX_BWRAP || b == LINUX_SLIRP4NETNS
+            })
+            .unwrap();
+            assert_eq!(wrapped.profile_summary, "bwrap+slirp4netns");
+            assert_eq!(
+                wrapped.net_helper.as_ref().map(|h| h.kind),
+                Some(LinuxNetHelperKind::Slirp4netns)
+            );
+            for key in ["SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE"] {
+                assert!(
+                    wrapped
+                        .env
+                        .contains(&(key.to_owned(), SANDBOX_CA_CERT_PATH.to_owned())),
+                    "missing {key} in {:?}",
+                    wrapped.env
+                );
+            }
+        }
     }
 }

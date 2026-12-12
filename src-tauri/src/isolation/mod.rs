@@ -8,6 +8,7 @@ pub mod devcontainer;
 pub mod docker_api;
 pub mod effective;
 pub mod egress_proxy;
+pub mod ephemeral_ca;
 pub mod git_boundary;
 pub mod os_sandbox;
 pub mod policy;
