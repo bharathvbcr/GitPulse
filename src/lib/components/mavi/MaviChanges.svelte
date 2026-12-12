@@ -12,19 +12,51 @@
    * shell or editor change was the agent's.
    */
   import { untrack } from "svelte";
-  import { FileCode2, FilePlus2, FileMinus2, ShieldQuestion, Ban, TriangleAlert, LoaderCircle, ExternalLink, GitCompareArrows, Pencil, PanelRightClose } from "@lucide/svelte";
-  import { changedTurns, collectChanges, describeCode, parsePatch, type ChangeScope, type FileChange } from "../../mavi/changes";
+  import {
+    FileCode2,
+    FilePlus2,
+    FileMinus2,
+    ShieldQuestion,
+    Ban,
+    TriangleAlert,
+    LoaderCircle,
+    ExternalLink,
+    GitCompareArrows,
+    Pencil,
+    PanelRightClose,
+    Trash2,
+    ChevronDown,
+    ChevronUp,
+  } from "@lucide/svelte";
+  import {
+    changedTurns,
+    collectChanges,
+    describeCode,
+    parsePatch,
+    type ChangeScope,
+    type FileChange,
+  } from "../../mavi/changes";
   import { maviClient } from "../../mavi/client";
+  import { maviStore } from "../../mavi/store.svelte";
+  import { buildFilePatchFromMaviHunk, canMutateFileChange } from "../../mavi/hunkPatch";
   import type { MaviHunk, ThreadState } from "../../mavi/types";
   import MaviHunks from "./MaviHunks.svelte";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
+  import { askConfirm } from "../../stores/modalStore";
+  import { toastStore } from "../../stores/toastStore";
+  import { hasUnstagedChanges } from "../../files/fileStatus";
   import { requestReveal } from "../../files/revealRequests";
   import { openInPreferredEditor, reportEditorFailure } from "../../desktop/openInEditor";
+  import {
+    dispatchReviewCommentsToAgent,
+    reviewCommentsStore,
+  } from "../../diff/reviewComments";
 
   let {
     thread,
     root,
     sessionId,
+    threadKey = null,
     focus = $bindable(null),
     turn = $bindable(null),
     onHide,
@@ -32,6 +64,8 @@
     thread: ThreadState;
     root: string | null;
     sessionId: string | null;
+    /** Stable key of the active Mavi thread, used to scope review comments and dispatch messages. */
+    threadKey?: string | null;
     /** The file expanded; set from a chip in the timeline. */
     focus?: string | null;
     /** The turn shown; null follows the newest turn that changed anything. */
@@ -40,6 +74,11 @@
   } = $props();
 
   let wholeThread = $state(false);
+  let diffLayout = $state<"unified" | "split">("unified");
+  let reviewListOpen = $state(false);
+  let sendingComments = $state(false);
+  let mutatingPath = $state<string | null>(null);
+
   let turns = $derived(changedTurns(thread));
   let shownTurn = $derived(turn ?? turns[0] ?? thread.turn);
   let scope = $derived<ChangeScope>(wholeThread ? { kind: "thread" } : { kind: "turn", turn: shownTurn });
@@ -50,6 +89,10 @@
   });
   let turnFiles = $derived(wholeThread ? null : thread.turnFiles[shownTurn] ?? null);
   let liveTurn = $derived(!wholeThread && shownTurn === thread.turn && !thread.items.some((i) => i.kind === "turn_end" && i.turn === thread.turn));
+
+  let effectiveThreadKey = $derived(threadKey ?? sessionId ?? thread.conversationId ?? "mavi-active");
+  let reviewScopeKey = $derived(`mavi:${effectiveThreadKey}`);
+  let reviewComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
 
   /**
    * Patches of unattributed files, read on demand. Keyed by session, path and
@@ -71,9 +114,9 @@
     return `${sessionId ?? ""}:${change.path}:${change.turns[change.turns.length - 1] ?? 0}`;
   }
 
-  async function loadPatch(change: FileChange) {
+  async function loadPatch(change: FileChange, force = false) {
     const key = patchKey(change);
-    if (!sessionId || fetched[key] !== undefined) return;
+    if (!sessionId || (!force && fetched[key] !== undefined)) return;
     fetched[key] = "loading";
     try {
       const diff = await maviClient.fileDiff(sessionId, change.path);
@@ -102,6 +145,20 @@
   }
 
   let canOpen = $derived(Boolean(root));
+
+  let sameRepoAsStore = $derived(
+    Boolean(root) &&
+      root!.replace(/\/+$/, "") === ($currentRepoPath ?? "").replace(/\/+$/, ""),
+  );
+
+  function fileIndexStatus(path: string): { isStaged: boolean; isUnstaged: boolean } {
+    if (!sameRepoAsStore) return { isStaged: false, isUnstaged: true };
+    const entries = $repoStore.statuses.filter((s) => s.path === path);
+    if (entries.length === 0) return { isStaged: false, isUnstaged: true };
+    const isStaged = entries.some((s) => s.is_staged);
+    const isUnstaged = entries.some((s) => hasUnstagedChanges(s));
+    return { isStaged, isUnstaged };
+  }
 
   function firstChangedLine(change: FileChange): number | undefined {
     const editHunk = change.edits.flatMap((e) => (e.fromInput ? [] : e.hunks))[0];
@@ -148,6 +205,116 @@
     }
   }
 
+  async function stageFileChange(change: FileChange) {
+    if (mutatingPath) return;
+    const guard = canMutateFileChange(change, root);
+    if (!guard.allowed) return;
+    mutatingPath = change.path;
+    try {
+      if (!(await ensureChangeRepoOpen())) return;
+      const res = await repoStore.stageFile(change.path);
+      if (!res.ok) toastStore.warning(res.error ?? `Couldn't stage ${change.path}`);
+    } finally {
+      mutatingPath = null;
+    }
+  }
+
+  async function unstageFileChange(change: FileChange) {
+    if (mutatingPath) return;
+    const guard = canMutateFileChange(change, root);
+    if (!guard.allowed) return;
+    mutatingPath = change.path;
+    try {
+      if (!(await ensureChangeRepoOpen())) return;
+      const res = await repoStore.unstageFile(change.path);
+      if (!res.ok) toastStore.warning(res.error ?? `Couldn't unstage ${change.path}`);
+    } finally {
+      mutatingPath = null;
+    }
+  }
+
+  async function discardFileChange(change: FileChange) {
+    if (mutatingPath) return;
+    const guard = canMutateFileChange(change, root);
+    if (!guard.allowed) return;
+    const confirmed = await askConfirm({
+      title: "Discard changes",
+      message: `Discard uncommitted worktree changes in ${change.path}? This cannot be undone.`,
+      confirmLabel: "Discard",
+      destructive: true,
+    });
+    if (!confirmed) return;
+    mutatingPath = change.path;
+    try {
+      if (!(await ensureChangeRepoOpen())) return;
+      const res = await repoStore.discardChanges(change.path);
+      if (!res.ok) {
+        toastStore.warning(res.error ?? `Couldn't discard changes in ${change.path}`);
+        return;
+      }
+      if (!change.attributed && sessionId) {
+        await loadPatch(change, true);
+      }
+    } finally {
+      mutatingPath = null;
+    }
+  }
+
+  async function stageHunkChange(change: FileChange, hunk: MaviHunk) {
+    if (mutatingPath) return;
+    const guard = canMutateFileChange(change, root);
+    if (!guard.allowed) return;
+    const patch = buildFilePatchFromMaviHunk(change.path, hunk);
+    if (!patch) {
+      toastStore.warning("This hunk cannot be staged selectively.");
+      return;
+    }
+    mutatingPath = change.path;
+    try {
+      if (!(await ensureChangeRepoOpen())) return;
+      const res = await repoStore.stageSelectivePatch(patch, true);
+      if (!res.ok) toastStore.warning(res.error ?? `Couldn't stage hunk in ${change.path}`);
+    } finally {
+      mutatingPath = null;
+    }
+  }
+
+  async function sendReviewCommentsToThread() {
+    if (reviewComments.length === 0 || sendingComments) return;
+    sendingComments = true;
+    try {
+      let pendingSend: Promise<void> | null = null;
+      const result = await dispatchReviewCommentsToAgent(
+        reviewComments,
+        {
+          target: "mavi",
+          label: wholeThread ? "thread changes" : `turn ${shownTurn}`,
+        },
+        {
+          sendToTerminal: async () => false,
+          sendToMavi: (text) => {
+            if (threadKey && sessionId) {
+              pendingSend = maviStore.send(threadKey, text).catch(() => {
+                maviStore.setDraft(threadKey, text);
+                toastStore.info("Placed review comments in the thread draft.");
+              });
+            } else if (threadKey) {
+              maviStore.setDraft(threadKey, text);
+              toastStore.info("Placed review comments in the thread draft.");
+            }
+          },
+        },
+      );
+      if (pendingSend) await pendingSend;
+      if (result.sent) {
+        reviewCommentsStore.clearScope(reviewScopeKey);
+        reviewListOpen = false;
+      }
+    } finally {
+      sendingComments = false;
+    }
+  }
+
   const STATE_LABEL: Record<FileChange["latestState"], string> = {
     proposed: "Waiting for you",
     applying: "Applying",
@@ -172,6 +339,22 @@
     <div class="gp-segmented" role="group" aria-label="Scope">
       <button class="gp-seg-btn" data-active={!wholeThread} onclick={() => (wholeThread = false)}>Turn</button>
       <button class="gp-seg-btn" data-active={wholeThread} onclick={() => (wholeThread = true)}>Thread</button>
+    </div>
+    <div class="gp-segmented" role="group" aria-label="Diff layout">
+      <button
+        type="button"
+        class="gp-seg-btn"
+        data-active={diffLayout === "unified"}
+        data-testid="mavi-layout-unified"
+        onclick={() => (diffLayout = "unified")}
+      >Unified</button>
+      <button
+        type="button"
+        class="gp-seg-btn"
+        data-active={diffLayout === "split"}
+        data-testid="mavi-layout-split"
+        onclick={() => (diffLayout = "split")}
+      >Split</button>
     </div>
     <button class="gp-icon-btn" aria-label="Hide changes" title="Hide changes" onclick={onHide}>
       <PanelRightClose size={14} aria-hidden="true" />
@@ -208,6 +391,9 @@
       {#each changes as change (change.path)}
         {@const parts = split(change.path)}
         {@const open = focus === change.path}
+        {@const mutationGuard = canMutateFileChange(change, root)}
+        {@const indexStatus = fileIndexStatus(change.path)}
+        {@const busy = mutatingPath === change.path}
         <li class="mavi-file" class:mavi-file-open={open}>
           <button class="mavi-file-row flex items-center gap-2 w-full text-left" data-path={change.path} aria-expanded={open} onclick={() => toggle(change)}>
             {#if change.latestState === "proposed"}
@@ -243,13 +429,24 @@
             <div class="mavi-file-body">
               {#if change.attributed}
                 {#each change.edits as edit (edit.toolId)}
+                  {@const editMutable = canMutateFileChange({ latestState: edit.state }, root)}
                   <div class="text-micro text-textMuted mb-1.5 mt-2.5 flex items-center gap-1.5">
                     <span class="font-medium text-textPrimary">{edit.toolName}</span>
                     {#if wholeThread}<span>· turn {edit.turn}</span>{/if}
                     <span>· {edit.state === "proposed" ? "proposed, waiting for you" : edit.state === "applying" ? "being applied" : edit.state === "not_applied" ? "not applied" : edit.state}</span>
                   </div>
                   {#if edit.hunks.length}
-                    <MaviHunks hunks={edit.hunks} numbered={!edit.fromInput} maxLines={400} />
+                    <MaviHunks
+                      hunks={edit.hunks}
+                      numbered={!edit.fromInput}
+                      maxLines={400}
+                      filePath={change.path}
+                      layout={diffLayout}
+                      {reviewScopeKey}
+                      canStageHunk={mutationGuard.allowed && editMutable.allowed && !busy}
+                      stageDisabledReason={editMutable.reason ?? mutationGuard.reason}
+                      onStageHunk={(hunk) => stageHunkChange(change, hunk)}
+                    />
                   {:else}
                     <p class="text-meta text-textMuted">No line changes were reported for this call.</p>
                   {/if}
@@ -266,50 +463,184 @@
                 {:else if patch.hunks.length === 0}
                   <p class="text-meta text-textMuted">{change.code?.trim() ? "No textual difference against HEAD." : "The file matches HEAD again."}</p>
                 {:else}
-                  <MaviHunks hunks={patch.hunks} maxLines={400} />
-                  {#if patch.truncated}<p class="text-micro text-textMuted mt-1.5">The patch was cut at 256 KiB.</p>{/if}
+                  <MaviHunks
+                    hunks={patch.hunks}
+                    maxLines={400}
+                    filePath={change.path}
+                    layout={diffLayout}
+                    {reviewScopeKey}
+                    canStageHunk={mutationGuard.allowed && !busy}
+                    stageDisabledReason={mutationGuard.reason}
+                    onStageHunk={(hunk) => stageHunkChange(change, hunk)}
+                  />
+                  {#if patch.truncated}
+                    <div class="mt-1.5 flex items-center gap-2 text-micro text-textMuted">
+                      <span>The patch was cut at 256 KiB.</span>
+                      {#if canOpen}
+                        <button
+                          type="button"
+                          class="text-accent hover:underline"
+                          onclick={() => void openInDiff(change)}
+                        >
+                          Open in Diff
+                        </button>
+                      {/if}
+                    </div>
+                  {/if}
                 {/if}
               {/if}
-              {#if canOpen}
-                <div class="mt-2.5 flex flex-wrap items-center gap-1.5">
+
+              <div class="mt-2.5 flex flex-wrap items-center justify-between gap-1.5">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  {#if !indexStatus.isStaged || indexStatus.isUnstaged}
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      data-testid="mavi-change-stage"
+                      disabled={!mutationGuard.allowed || busy}
+                      title={mutationGuard.allowed ? `Stage ${change.path}` : (mutationGuard.reason ?? "Staging unavailable")}
+                      onclick={() => void stageFileChange(change)}
+                    >
+                      Stage file
+                    </button>
+                  {/if}
+                  {#if indexStatus.isStaged}
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      data-testid="mavi-change-unstage"
+                      disabled={!mutationGuard.allowed || busy}
+                      title={mutationGuard.allowed ? `Unstage ${change.path}` : (mutationGuard.reason ?? "Unstaging unavailable")}
+                      onclick={() => void unstageFileChange(change)}
+                    >
+                      Unstage
+                    </button>
+                  {/if}
                   <button
                     type="button"
                     class="gp-btn"
                     data-variant="ghost"
                     data-size="sm"
-                    data-testid="mavi-change-open-explorer"
-                    onclick={() => void openInExplorer(change)}
+                    data-testid="mavi-change-discard"
+                    disabled={!mutationGuard.allowed || busy}
+                    title={mutationGuard.allowed ? `Discard uncommitted changes in ${change.path}` : (mutationGuard.reason ?? "Discard unavailable")}
+                    onclick={() => void discardFileChange(change)}
                   >
-                    <ExternalLink size={11} aria-hidden="true" /> Open in Explorer
-                  </button>
-                  <button
-                    type="button"
-                    class="gp-btn"
-                    data-variant="ghost"
-                    data-size="sm"
-                    data-testid="mavi-change-open-diff"
-                    onclick={() => void openInDiff(change)}
-                  >
-                    <GitCompareArrows size={11} aria-hidden="true" /> Open in Diff
-                  </button>
-                  <button
-                    type="button"
-                    class="gp-btn"
-                    data-variant="ghost"
-                    data-size="sm"
-                    data-testid="mavi-change-open-editor"
-                    onclick={() => void openChangeInEditor(change)}
-                  >
-                    <Pencil size={11} aria-hidden="true" /> Open in editor
+                    <span class="text-danger">Discard</span>
                   </button>
                 </div>
-              {/if}
+
+                {#if canOpen}
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-variant="ghost"
+                      data-size="sm"
+                      data-testid="mavi-change-open-explorer"
+                      onclick={() => void openInExplorer(change)}
+                    >
+                      <ExternalLink size={11} aria-hidden="true" /> Open in Explorer
+                    </button>
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-variant="ghost"
+                      data-size="sm"
+                      data-testid="mavi-change-open-diff"
+                      onclick={() => void openInDiff(change)}
+                    >
+                      <GitCompareArrows size={11} aria-hidden="true" /> Open in Diff
+                    </button>
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-variant="ghost"
+                      data-size="sm"
+                      data-testid="mavi-change-open-editor"
+                      onclick={() => void openChangeInEditor(change)}
+                    >
+                      <Pencil size={11} aria-hidden="true" /> Open in editor
+                    </button>
+                  </div>
+                {/if}
+              </div>
             </div>
           {/if}
         </li>
       {/each}
     </ul>
   </div>
+
+  {#if reviewComments.length > 0}
+    <div class="mavi-review-bar shrink-0" data-testid="mavi-review-bar">
+      {#if reviewListOpen}
+        <div class="mavi-review-list max-h-48 overflow-y-auto px-3 py-2 space-y-1.5">
+          {#each reviewComments as comment (comment.id)}
+            <div class="flex items-start justify-between gap-2 rounded border border-edge bg-surface px-2 py-1.5">
+              <div class="min-w-0 flex-1">
+                <div class="font-mono text-micro text-accent truncate">
+                  {comment.filePath}:{comment.startLine}{comment.endLine > comment.startLine ? `-${comment.endLine}` : ""}
+                </div>
+                <p class="text-meta text-textPrimary whitespace-pre-wrap break-words">{comment.note}</p>
+              </div>
+              <button
+                type="button"
+                class="gp-icon-btn text-textMuted hover:text-danger shrink-0"
+                data-size="sm"
+                aria-label={`Remove comment on ${comment.filePath}:${comment.startLine}`}
+                onclick={() => reviewCommentsStore.remove(reviewScopeKey, comment.id)}
+              >
+                <Trash2 size={11} aria-hidden="true" />
+              </button>
+            </div>
+          {/each}
+        </div>
+      {/if}
+      <div class="mavi-review-footer flex items-center justify-between gap-2 px-3 py-2">
+        <button
+          type="button"
+          class="flex items-center gap-1 text-meta text-textMuted hover:text-textPrimary"
+          aria-expanded={reviewListOpen}
+          onclick={() => (reviewListOpen = !reviewListOpen)}
+        >
+          <span>{reviewComments.length} review comment{reviewComments.length === 1 ? "" : "s"}</span>
+          {#if reviewListOpen}
+            <ChevronDown size={13} aria-hidden="true" />
+          {:else}
+            <ChevronUp size={13} aria-hidden="true" />
+          {/if}
+        </button>
+        <div class="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            class="gp-btn"
+            data-variant="ghost"
+            data-size="sm"
+            data-testid="mavi-review-clear"
+            onclick={() => {
+              reviewCommentsStore.clearScope(reviewScopeKey);
+              reviewListOpen = false;
+            }}
+          >
+            Clear
+          </button>
+          <button
+            type="button"
+            class="gp-btn-primary"
+            data-size="sm"
+            data-testid="mavi-review-send"
+            disabled={sendingComments}
+            onclick={() => void sendReviewCommentsToThread()}
+          >
+            Send to thread
+          </button>
+        </div>
+      </div>
+    </div>
+  {/if}
 </aside>
 
 <style>
@@ -339,6 +670,13 @@
     background: rgb(var(--c-surface-hover) / 0.65);
   }
   .mavi-file-body {
-    padding: 4px 12px 12px 33px;
+    padding: 4px 12px 12px 24px;
+  }
+  .mavi-review-bar {
+    border-top: 1px solid var(--gp-edge-soft);
+    background: rgb(var(--c-surface) / 0.92);
+  }
+  .mavi-review-list {
+    border-bottom: 1px solid var(--gp-edge-soft);
   }
 </style>
