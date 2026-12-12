@@ -47,6 +47,27 @@ import {
 const workflow = (name: string) =>
   readFileSync(new URL(`../.github/workflows/${name}`, import.meta.url), "utf8");
 
+/** Strips YAML/shell comment lines and folds `\` line continuations. */
+function activeWorkflowText(text: string): string {
+  return text
+    .split(/\r?\n/)
+    .filter((line) => !/^\s*#/.test(line))
+    .join("\n")
+    .replace(/\\\r?\n\s*/g, " ");
+}
+
+/** Active `bun install --frozen-lockfile --cwd <dir>` targets in a workflow snippet. */
+function frozenSubpackageInstalls(text: string): Set<string> {
+  const found = new Set<string>();
+  const logical = activeWorkflowText(text);
+  for (const match of logical.matchAll(
+    /(?:^\s*|[;&|]\s*|\brun:\s*)bun\s+install\s+--frozen-lockfile\s+--cwd(?:=|\s+)([^\s'"#;&|]+)/gm,
+  )) {
+    found.add(match[1]);
+  }
+  return found;
+}
+
 /**
  * Gate commands a workflow (or a cover string) invokes through Bun:
  * - `bun run <script>` -> `<script>`
@@ -60,11 +81,7 @@ const workflow = (name: string) =>
  */
 function npmScripts(text: string): Set<string> {
   const found = new Set<string>();
-  const logical = text
-    .split(/\r?\n/)
-    .filter((line) => !/^\s*#/.test(line))
-    .join("\n")
-    .replace(/\\\r?\n\s*/g, " ");
+  const logical = activeWorkflowText(text);
 
   for (const match of logical.matchAll(/\bbun run ([\w:.-]+)/g)) {
     found.add(match[1]);
@@ -167,8 +184,17 @@ describe("ci:local mirrors the workflows it stands in for", () => {
       ? release.slice(testsJobStart)
       : release.slice(testsJobStart, testsJobStart + 1 + nextJobOffset);
 
-    expect(testsJob).toContain("bun install --frozen-lockfile --cwd packages/waylode-core");
-    expect(testsJob).toContain("bun install --frozen-lockfile --cwd apps/mobile");
+    const installs = frozenSubpackageInstalls(testsJob);
+    expect(installs.has("packages/waylode-core")).toBe(true);
+    expect(installs.has("apps/mobile")).toBe(true);
+    expect(
+      frozenSubpackageInstalls(
+        "      - name: Commented installs\n" +
+          "        run: |\n" +
+          "          # bun install --frozen-lockfile --cwd packages/waylode-core\n" +
+          "          echo ok # bun install --frozen-lockfile --cwd apps/mobile\n",
+      ).size,
+    ).toBe(0);
     const releaseScripts = npmScripts(testsJob);
     for (const script of CENTRALIZED_SUITE_SCRIPTS) {
       expect(releaseScripts.has(script), `release.yml tests job is missing bun run ${script}`).toBe(true);
