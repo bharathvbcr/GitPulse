@@ -1724,6 +1724,10 @@
   "waylode_browser_open": {
     "additionalProperties": false,
     "properties": {
+      "headless": {
+        "description": "When true, always open in the headless waylode-browserd daemon (returning a session_id for inspect/snapshot/patch/close) even when the macOS desktop app is running",
+        "type": "boolean"
+      },
       "repo_path": {
         "description": "Absolute path to a git repository (at most 4096 characters)",
         "maxLength": 4096,

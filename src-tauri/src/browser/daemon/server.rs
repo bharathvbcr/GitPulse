@@ -77,12 +77,61 @@ struct SessionRecord {
     session_id: String,
     repo_path: String,
     owner_key: String,
+    owner_pid: Option<u32>,
     backend_handle: String,
     url: String,
     title: String,
     viewport_width: u32,
     viewport_height: u32,
     created_at_ms: u64,
+}
+
+#[derive(Default)]
+struct SessionTable {
+    sessions: HashMap<String, SessionRecord>,
+    /// In-flight `Open` reservations keyed by `repo_path` so concurrent opens
+    /// cannot exceed `max_sessions` or `max_sessions_per_repo`.
+    pending_opens: HashMap<String, usize>,
+}
+
+impl SessionTable {
+    fn total_reserved(&self) -> usize {
+        self.sessions.len() + self.pending_opens.values().sum::<usize>()
+    }
+
+    fn repo_reserved(&self, repo: &str) -> usize {
+        let active = self
+            .sessions
+            .values()
+            .filter(|r| r.repo_path == repo)
+            .count();
+        let pending = self.pending_opens.get(repo).copied().unwrap_or(0);
+        active + pending
+    }
+
+    fn release_pending(&mut self, repo: &str) {
+        if let Some(count) = self.pending_opens.get_mut(repo) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.pending_opens.remove(repo);
+            }
+        }
+    }
+}
+
+struct OpenSlotGuard<'a> {
+    table: &'a Mutex<SessionTable>,
+    repo: String,
+    armed: bool,
+}
+
+impl Drop for OpenSlotGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut tbl = self.table.lock().unwrap_or_else(|e| e.into_inner());
+            tbl.release_pending(&self.repo);
+        }
+    }
 }
 
 impl SessionRecord {
@@ -101,7 +150,7 @@ impl SessionRecord {
 
 struct DaemonState {
     backend: Arc<dyn BrowserBackend>,
-    sessions: Mutex<HashMap<String, SessionRecord>>,
+    table: Mutex<SessionTable>,
     next_seq: AtomicU64,
     last_activity: Mutex<Instant>,
     max_sessions: usize,
@@ -117,7 +166,7 @@ impl DaemonState {
     ) -> Self {
         Self {
             backend,
-            sessions: Mutex::new(HashMap::new()),
+            table: Mutex::new(SessionTable::default()),
             next_seq: AtomicU64::new(1),
             last_activity: Mutex::new(Instant::now()),
             max_sessions,
@@ -153,19 +202,39 @@ impl DaemonState {
         Ok(trimmed.to_string())
     }
 
-    /// Reaps any session whose standalone owner process (`mcp-<pid>` / `ext-<pid>`)
-    /// has exited. Returns the number of reaped sessions.
+    fn record_owner_is_dead(rec: &SessionRecord) -> bool {
+        if owner_is_dead(&rec.owner_key) {
+            return true;
+        }
+        // For terminal-backed sessions (`term:<sid>:<hex>`), `owner_is_dead`
+        // cannot inspect the terminal key directly, so fall back to checking
+        // the originating MCP server process PID when recorded.
+        if rec.owner_key.starts_with("term:") {
+            if let Some(pid) = rec.owner_pid {
+                return owner_is_dead(&format!("mcp-{pid}"));
+            }
+        }
+        false
+    }
+
+    /// Reaps any session whose owner process has exited or whose backend handle
+    /// is no longer alive (e.g. after a Chrome restart). Returns the number of
+    /// reaped sessions.
     fn reap_dead_owners(&self) -> usize {
         let orphaned: Vec<(String, String)> = {
-            let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            let dead_ids: Vec<String> = map
+            let mut tbl = self.table.lock().unwrap_or_else(|e| e.into_inner());
+            let dead_ids: Vec<String> = tbl
+                .sessions
                 .iter()
-                .filter(|(_, rec)| owner_is_dead(&rec.owner_key))
+                .filter(|(_, rec)| {
+                    Self::record_owner_is_dead(rec)
+                        || !self.backend.is_handle_alive(&rec.backend_handle)
+                })
                 .map(|(id, _)| id.clone())
                 .collect();
             let mut removed = Vec::with_capacity(dead_ids.len());
             for id in dead_ids {
-                if let Some(rec) = map.remove(&id) {
+                if let Some(rec) = tbl.sessions.remove(&id) {
                     removed.push((id, rec.backend_handle));
                 }
             }
@@ -181,8 +250,11 @@ impl DaemonState {
 
     fn close_all(&self) {
         let handles: Vec<String> = {
-            let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            map.drain().map(|(_, rec)| rec.backend_handle).collect()
+            let mut tbl = self.table.lock().unwrap_or_else(|e| e.into_inner());
+            tbl.sessions
+                .drain()
+                .map(|(_, rec)| rec.backend_handle)
+                .collect()
         };
         for handle in handles {
             let _ = self.backend.close_context(&handle);
@@ -190,11 +262,10 @@ impl DaemonState {
     }
 
     fn is_idle(&self, idle_exit: Duration) -> bool {
-        let empty = self
-            .sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty();
+        let empty = {
+            let tbl = self.table.lock().unwrap_or_else(|e| e.into_inner());
+            tbl.sessions.is_empty() && tbl.pending_opens.is_empty()
+        };
         if !empty {
             return false;
         }
@@ -211,8 +282,8 @@ impl DaemonState {
         owner_key: &str,
     ) -> Result<SessionRecord, String> {
         validate_id(session_id).map_err(|_| SESSION_NOT_OWNED_REFUSAL.to_string())?;
-        let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(rec) = map.get(session_id) else {
+        let tbl = self.table.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(rec) = tbl.sessions.get(session_id) else {
             return Err(SESSION_NOT_OWNED_REFUSAL.to_string());
         };
         if rec.repo_path != repo_path || rec.owner_key != owner_key {
@@ -246,29 +317,35 @@ impl DaemonState {
                 url,
                 viewport_width,
                 viewport_height,
+                owner_pid,
             } => {
                 let repo = Self::canonicalize_repo(&repo_path)?;
                 let owner = Self::validate_owner(&owner_key)?;
                 let checked_url = policy::check_loopback(url.trim())?.to_string();
 
-                // Reap any dead owners before checking capacity caps.
+                // Reap any dead owners or stale handles before reserving capacity.
                 self.reap_dead_owners();
-                {
-                    let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-                    if map.len() >= self.max_sessions {
+                let mut slot_guard = {
+                    let mut tbl = self.table.lock().unwrap_or_else(|e| e.into_inner());
+                    if tbl.total_reserved() >= self.max_sessions {
                         return Err(format!(
                             "browser daemon session limit reached (max {} concurrent sessions)",
                             self.max_sessions
                         ));
                     }
-                    let repo_count = map.values().filter(|r| r.repo_path == repo).count();
-                    if repo_count >= self.max_sessions_per_repo {
+                    if tbl.repo_reserved(&repo) >= self.max_sessions_per_repo {
                         return Err(format!(
                             "worktree browser session limit reached (max {} per worktree)",
                             self.max_sessions_per_repo
                         ));
                     }
-                }
+                    *tbl.pending_opens.entry(repo.clone()).or_insert(0) += 1;
+                    OpenSlotGuard {
+                        table: &self.table,
+                        repo: repo.clone(),
+                        armed: true,
+                    }
+                };
 
                 let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
                 let session_id = format!("brw-{}-{seq}", std::process::id());
@@ -291,6 +368,7 @@ impl DaemonState {
                     session_id: session_id.clone(),
                     repo_path: repo.clone(),
                     owner_key: owner,
+                    owner_pid,
                     backend_handle: opened.backend_handle,
                     url: opened.url.clone(),
                     title: opened.title.clone(),
@@ -299,10 +377,12 @@ impl DaemonState {
                     created_at_ms,
                 };
                 let summary = record.summary();
-                self.sessions
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(session_id, record);
+                {
+                    let mut tbl = self.table.lock().unwrap_or_else(|e| e.into_inner());
+                    tbl.release_pending(&repo);
+                    tbl.sessions.insert(session_id, record);
+                    slot_guard.armed = false;
+                }
 
                 Ok(json!({
                     "ok": true,
@@ -325,9 +405,10 @@ impl DaemonState {
                 self.reap_dead_owners();
 
                 let mut sessions: Vec<SessionSummary> = self
-                    .sessions
+                    .table
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
+                    .sessions
                     .values()
                     .filter(|r| r.repo_path == repo && r.owner_key == owner)
                     .map(SessionRecord::summary)
@@ -407,11 +488,14 @@ impl DaemonState {
                 let repo = Self::canonicalize_repo(&repo_path)?;
                 let owner = Self::validate_owner(&owner_key)?;
                 let rec = self.lookup_owned(&session_id, &repo, &owner)?;
-                self.sessions
+                // Dispose in the backend before removing the record so a failed
+                // Chrome disposal retains the handle for retry or reaping.
+                self.backend.close_context(&rec.backend_handle)?;
+                self.table
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
+                    .sessions
                     .remove(&rec.session_id);
-                self.backend.close_context(&rec.backend_handle)?;
                 Ok(json!({
                     "ok": true,
                     "closed": true,
@@ -693,6 +777,7 @@ mod tests {
                 url: "http://127.0.0.1:5173/".into(),
                 viewport_width: None,
                 viewport_height: None,
+                owner_pid: Some(std::process::id()),
             },
         )
         .expect("open session");
@@ -731,6 +816,7 @@ mod tests {
                 url: "https://example.com/".into(),
                 viewport_width: None,
                 viewport_height: None,
+                owner_pid: Some(std::process::id()),
             },
         );
         assert!(remote.unwrap_err().contains("loopback"));
@@ -820,9 +906,8 @@ mod tests {
         let repo_str = repo.path().to_string_lossy().into_owned();
 
         // Spawn a short-lived child process so we have a guaranteed dead PID.
-        let mut child = std::process::Command::new("true")
-            .spawn()
-            .expect("spawn true");
+        let mut cmd = std::process::Command::new("true");
+        let mut child = crate::procguard::LockedSpawn::spawn_locked(&mut cmd).expect("spawn true");
         let dead_pid = child.id();
         let _ = child.wait();
         let dead_owner = format!("mcp-{dead_pid}");
@@ -843,18 +928,34 @@ mod tests {
                 url: "http://127.0.0.1:5173/".into(),
                 viewport_width: None,
                 viewport_height: None,
+                owner_pid: Some(dead_pid),
             },
         )
         .expect("open");
         let sid = opened["session_id"].as_str().unwrap().to_string();
 
-        // Wait briefly for the periodic reaper to sweep the dead owner's session.
+        // Also verify terminal-backed (`term:...`) sessions are reaped when their owner_pid exits.
+        let opened_term = client::request_existing(
+            profile.path(),
+            &DaemonRequest::Open {
+                repo_path: repo_str.clone(),
+                owner_key: "term:sess-1:deadbeef01020304".into(),
+                url: "http://127.0.0.1:5173/".into(),
+                viewport_width: None,
+                viewport_height: None,
+                owner_pid: Some(dead_pid),
+            },
+        )
+        .expect("open term session");
+        let term_sid = opened_term["session_id"].as_str().unwrap().to_string();
+
+        // Wait briefly for the periodic reaper to sweep the dead owner's sessions.
         std::thread::sleep(Duration::from_millis(160));
 
         let check = client::request_existing(
             profile.path(),
             &DaemonRequest::Inspect {
-                repo_path: repo_str,
+                repo_path: repo_str.clone(),
                 owner_key: dead_owner,
                 session_id: sid,
                 params: Default::default(),
@@ -863,6 +964,20 @@ mod tests {
         assert!(
             check.is_err(),
             "orphaned session must be reaped automatically"
+        );
+
+        let check_term = client::request_existing(
+            profile.path(),
+            &DaemonRequest::Inspect {
+                repo_path: repo_str,
+                owner_key: "term:sess-1:deadbeef01020304".into(),
+                session_id: term_sid,
+                params: Default::default(),
+            },
+        );
+        assert!(
+            check_term.is_err(),
+            "orphaned terminal-backed session must be reaped automatically"
         );
 
         server.stop();

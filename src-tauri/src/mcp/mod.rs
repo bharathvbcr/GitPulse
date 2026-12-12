@@ -1072,6 +1072,9 @@ tool_args! {
             1,
             crate::browser::MAX_URL_CHARS,
         ),
+        headless: Option<bool> = Spec::flag(
+            "When true, always open in the headless waylode-browserd daemon (returning a session_id for inspect/snapshot/patch/close) even when the macOS desktop app is running",
+        ),
     }
 }
 
@@ -6872,10 +6875,18 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             let profile = crate::browser::profile_dir()
                 .ok_or("Waylode's profile directory is unknown (no HOME)")?;
             // On macOS, route to the running desktop owner when available so
-            // the developer sees the pane in the GUI; otherwise fall back
+            // the developer sees the pane in the GUI (unless `headless: true`
+            // explicitly requests a daemon session); otherwise fall back
             // headlessly to `waylode-browserd` on all Unix hosts.
+            let force_headless = a.headless.unwrap_or(false);
+            #[cfg(not(target_os = "macos"))]
+            let _ = force_headless;
             #[cfg(target_os = "macos")]
-            if crate::desktop::instance::reach_owner(&profile, std::time::Duration::from_secs(2))
+            if !force_headless
+                && crate::desktop::instance::reach_owner(
+                    &profile,
+                    std::time::Duration::from_secs(2),
+                )
                 .is_some()
             {
                 crate::browser::ask_app_to_browse(&profile, &repo, &url)?;
@@ -6899,6 +6910,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     url,
                     viewport_width: None,
                     viewport_height: None,
+                    owner_pid: Some(std::process::id()),
                 },
             )
         }

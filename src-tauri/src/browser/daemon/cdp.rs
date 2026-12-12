@@ -43,6 +43,8 @@ use crate::browser::{
 
 use super::proto::{InspectParams, PatchResult, SnapshotResult};
 use super::CHROME_ENV;
+#[cfg(test)]
+use super::{DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH};
 
 /// Metadata returned by a backend when a new isolated browser session opens.
 #[derive(Clone, Debug)]
@@ -87,6 +89,12 @@ pub trait BrowserBackend: Send + Sync {
     ) -> Result<PatchResult, String>;
 
     fn close_context(&self, backend_handle: &str) -> Result<(), String>;
+
+    /// Returns `false` if the underlying browser process or handle is gone so
+    /// the daemon can evict stale session records and reclaim capacity.
+    fn is_handle_alive(&self, _backend_handle: &str) -> bool {
+        true
+    }
 }
 
 /// Discovers a local Chrome or Chromium executable.
@@ -228,12 +236,28 @@ impl CdpBackend {
             if !existing.cmd_tx.is_closed() {
                 return Ok(Arc::clone(existing));
             }
+            // The previous Chrome process or CDP connection died; drop all
+            // stale session handles tied to that dead instance before launching
+            // a replacement so callers never hit stale CDP session IDs.
+            self.sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
         }
         let chrome_bin = find_chrome_binary(self.chrome_override.as_deref())?;
         let started = self.launch_chrome(&chrome_bin)?;
         let arc = Arc::new(started);
         *guard = Some(Arc::clone(&arc));
         Ok(arc)
+    }
+
+    fn is_linux_sandbox_launch_error(err: &str) -> bool {
+        let lower = err.to_ascii_lowercase();
+        lower.contains("no usable sandbox")
+            || lower.contains("failed to move to new namespace")
+            || lower.contains("setuid_sandbox_host")
+            || lower.contains("zygote_host_impl_linux")
+            || lower.contains("running as root without --no-sandbox")
     }
 
     fn launch_chrome(&self, chrome_bin: &Path) -> Result<LiveChrome, String> {
@@ -244,9 +268,14 @@ impl CdpBackend {
 
         match self.try_launch_chrome(chrome_bin, needs_no_sandbox) {
             Ok(live) => Ok(live),
-            Err(first_err) if cfg!(target_os = "linux") && !needs_no_sandbox => {
-                // Retry once with --no-sandbox on Linux hosts where unprivileged
-                // user namespaces are disabled (common in CI / sandboxed containers).
+            Err(first_err)
+                if cfg!(target_os = "linux")
+                    && !needs_no_sandbox
+                    && Self::is_linux_sandbox_launch_error(&first_err) =>
+            {
+                // Retry once with --no-sandbox only when Chrome explicitly
+                // reports that Linux user-namespace / setuid sandboxing is
+                // unavailable in this environment.
                 self.try_launch_chrome(chrome_bin, true)
                     .map_err(|second_err| {
                         format!("{first_err}; retry with --no-sandbox: {second_err}")
@@ -296,6 +325,7 @@ impl CdpBackend {
             .spawn(move || {
                 let reader = BufReader::new(stderr);
                 let mut sent = false;
+                let mut tail = String::new();
                 for line in reader.lines().map_while(Result::ok) {
                     if !sent {
                         if let Some(pos) = line.find("DevTools listening on ") {
@@ -304,13 +334,23 @@ impl CdpBackend {
                                 .to_string();
                             let _ = ws_tx.send(Ok(url));
                             sent = true;
+                        } else if tail.len() < 2048 {
+                            if !tail.is_empty() {
+                                tail.push_str(" | ");
+                            }
+                            tail.push_str(line.trim());
                         }
                     }
                 }
                 if !sent {
-                    let _ = ws_tx.send(Err(
-                        "Chrome exited before publishing a DevTools WebSocket endpoint".to_string(),
-                    ));
+                    let msg = if tail.is_empty() {
+                        "Chrome exited before publishing a DevTools WebSocket endpoint".to_string()
+                    } else {
+                        format!(
+                            "Chrome exited before publishing a DevTools WebSocket endpoint: {tail}"
+                        )
+                    };
+                    let _ = ws_tx.send(Err(msg));
                 }
             })
             .map_err(|e| {
@@ -522,12 +562,12 @@ impl CdpBackend {
         };
 
         // Enable target discovery so popup targets in managed contexts are caught and closed.
-        let _ = self.cdp_call(
+        self.cdp_call(
             &live,
             None,
             "Target.setDiscoverTargets",
             json!({ "discover": true }),
-        );
+        )?;
 
         Ok(live)
     }
@@ -656,8 +696,19 @@ impl BrowserBackend for CdpBackend {
             st.managed_contexts.insert(browser_context_id.clone());
         }
 
+        // Guard ensures any error after context creation disposes the context
+        // and cleans up tracking maps until ownership moves into `self.sessions`.
+        let mut guard = OpenContextGuard {
+            backend: self,
+            live: &live,
+            browser_context_id: browser_context_id.clone(),
+            target_id: None,
+            cdp_sid: None,
+            armed: true,
+        };
+
         // 2. Deny all downloads in this context.
-        let _ = self.cdp_call(
+        self.cdp_call(
             &live,
             None,
             "Browser.setDownloadBehavior",
@@ -665,7 +716,7 @@ impl BrowserBackend for CdpBackend {
                 "behavior": "deny",
                 "browserContextId": browser_context_id,
             }),
-        );
+        )?;
 
         // 3. Create target on about:blank first so Fetch interception is active before navigating.
         let target_res = self.cdp_call(
@@ -684,6 +735,7 @@ impl BrowserBackend for CdpBackend {
             .and_then(Value::as_str)
             .ok_or("CDP createTarget returned no targetId")?
             .to_string();
+        guard.target_id = Some(target_id.clone());
 
         if let Ok(mut st) = live.shared.lock() {
             st.context_primary_target
@@ -701,6 +753,7 @@ impl BrowserBackend for CdpBackend {
             .and_then(Value::as_str)
             .ok_or("CDP attachToTarget returned no sessionId")?
             .to_string();
+        guard.cdp_sid = Some(cdp_sid.clone());
 
         // 4. Enable domains + Fetch interception for every Document navigation.
         self.cdp_call(&live, Some(&cdp_sid), "Page.enable", json!({}))?;
@@ -746,7 +799,6 @@ impl BrowserBackend for CdpBackend {
             json!({ "url": checked }),
         )?;
         if let Some(err_text) = nav_res.get("errorText").and_then(Value::as_str) {
-            self.cleanup_target(&live, &browser_context_id, &target_id);
             return Err(format!("navigation failed: {err_text}"));
         }
 
@@ -770,7 +822,6 @@ impl BrowserBackend for CdpBackend {
                 || actual.starts_with("chrome-error://")
                 || policy::check_loopback(&actual).is_err()
             {
-                self.cleanup_target(&live, &browser_context_id, &target_id);
                 return Err(format!(
                     "navigation blocked by loopback policy: {first_blocked:?} is not a loopback address"
                 ));
@@ -779,7 +830,6 @@ impl BrowserBackend for CdpBackend {
 
         let final_url = self.current_frame_url(&live, &cdp_sid, &checked);
         if policy::check_loopback(&final_url).is_err() {
-            self.cleanup_target(&live, &browser_context_id, &target_id);
             return Err(format!(
                 "navigation landed on non-loopback URL {final_url:?}; refused"
             ));
@@ -801,6 +851,7 @@ impl BrowserBackend for CdpBackend {
                     current_url: final_url.clone(),
                 },
             );
+        guard.armed = false;
 
         Ok(OpenedContext {
             backend_handle: handle_id,
@@ -1367,39 +1418,104 @@ impl BrowserBackend for CdpBackend {
     }
 
     fn close_context(&self, backend_handle: &str) -> Result<(), String> {
-        let removed = self
-            .sessions
+        let handle_info = {
+            let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            guard.get(backend_handle).map(|h| {
+                (
+                    h.browser_context_id.clone(),
+                    h.target_id.clone(),
+                    h.cdp_session_id.clone(),
+                )
+            })
+        };
+        let Some((browser_context_id, target_id, cdp_sid)) = handle_info else {
+            return Ok(());
+        };
+
+        let existing_live = {
+            let guard = self.live.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().filter(|l| !l.cmd_tx.is_closed()).cloned()
+        };
+
+        if let Some(live) = existing_live {
+            self.cleanup_target_strict(
+                &live,
+                &browser_context_id,
+                Some(&target_id),
+                Some(&cdp_sid),
+            )?;
+        }
+
+        self.sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(backend_handle);
-        let Some(handle) = removed else {
-            return Ok(());
-        };
-        if let Ok(live) = self.ensure_chrome() {
-            self.cleanup_target(&live, &handle.browser_context_id, &handle.target_id);
-        }
         Ok(())
+    }
+
+    fn is_handle_alive(&self, backend_handle: &str) -> bool {
+        let chrome_alive = {
+            let guard = self.live.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().is_some_and(|l| !l.cmd_tx.is_closed())
+        };
+        if !chrome_alive {
+            return false;
+        }
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(backend_handle)
+    }
+}
+
+struct OpenContextGuard<'a> {
+    backend: &'a CdpBackend,
+    live: &'a LiveChrome,
+    browser_context_id: String,
+    target_id: Option<String>,
+    cdp_sid: Option<String>,
+    armed: bool,
+}
+
+impl Drop for OpenContextGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.backend.cleanup_target_strict(
+                self.live,
+                &self.browser_context_id,
+                self.target_id.as_deref(),
+                self.cdp_sid.as_deref(),
+            );
+        }
     }
 }
 
 impl CdpBackend {
-    fn cleanup_target(&self, live: &LiveChrome, browser_context_id: &str, target_id: &str) {
+    fn cleanup_target_strict(
+        &self,
+        live: &LiveChrome,
+        browser_context_id: &str,
+        target_id: Option<&str>,
+        cdp_sid: Option<&str>,
+    ) -> Result<(), String> {
         if let Ok(mut st) = live.shared.lock() {
             st.context_primary_target.remove(browser_context_id);
             st.managed_contexts.remove(browser_context_id);
+            if let Some(sid) = cdp_sid {
+                st.load_waiters.remove(sid);
+                st.blocked_navigations.remove(sid);
+            }
         }
-        let _ = self.cdp_call(
-            live,
-            None,
-            "Target.closeTarget",
-            json!({ "targetId": target_id }),
-        );
-        let _ = self.cdp_call(
+        if let Some(tid) = target_id {
+            let _ = self.cdp_call(live, None, "Target.closeTarget", json!({ "targetId": tid }));
+        }
+        self.cdp_call(
             live,
             None,
             "Target.disposeBrowserContext",
             json!({ "browserContextId": browser_context_id }),
-        );
+        )
+        .map(|_| ())
     }
 
     fn describe_summary(
@@ -1477,7 +1593,8 @@ fn collect_text(node: &Value, parts: &mut Vec<String>, depth: usize) {
     if depth > 4 {
         return;
     }
-    if node.get("nodeType").and_then(Value::as_i64) == Some(3) {
+    let node_type = node.get("nodeType").and_then(Value::as_i64);
+    if node_type == Some(3) {
         if let Some(v) = node.get("nodeValue").and_then(Value::as_str) {
             let trimmed = v.trim();
             if !trimmed.is_empty() {
@@ -1485,6 +1602,23 @@ fn collect_text(node: &Value, parts: &mut Vec<String>, depth: usize) {
             }
         }
         return;
+    }
+    if node_type == Some(1) {
+        let tag = node
+            .get("localName")
+            .or_else(|| node.get("nodeName"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let attrs = parse_cdp_attributes(node.get("attributes"));
+        if is_sensitive_input(
+            tag,
+            find_attr(&attrs, "type"),
+            find_attr(&attrs, "name"),
+            find_attr(&attrs, "autocomplete"),
+        ) {
+            parts.push("[redacted]".to_string());
+            return;
+        }
     }
     if let Some(children) = node.get("children").and_then(Value::as_array) {
         for child in children {

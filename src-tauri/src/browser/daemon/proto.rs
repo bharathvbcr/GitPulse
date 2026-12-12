@@ -93,6 +93,8 @@ pub enum DaemonRequest {
         viewport_width: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         viewport_height: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner_pid: Option<u32>,
     },
     List {
         repo_path: String,
@@ -198,6 +200,7 @@ mod tests {
             url: "http://127.0.0.1:5173/".into(),
             viewport_width: Some(1280),
             viewport_height: Some(800),
+            owner_pid: Some(4242),
         };
         write_frame(&mut wire, &req).expect("write req");
 

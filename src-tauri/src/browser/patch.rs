@@ -185,6 +185,27 @@ pub fn validate_safe_attr_name(raw: &str) -> Result<String, String> {
     Ok(name)
 }
 
+/// Returns `true` if `s` starts with an RFC 3986 / WHATWG URL scheme
+/// (`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":"`).
+fn has_url_scheme(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let Some((&first, rest)) = bytes.split_first() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic() {
+        return false;
+    }
+    for &b in rest {
+        if b == b':' {
+            return true;
+        }
+        if !(b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'.') {
+            return false;
+        }
+    }
+    false
+}
+
 /// Validates a safe HTML attribute value, enforcing loopback-only policy on
 /// `href` and `src` when an absolute URL is provided.
 pub fn validate_safe_attr_value(name: &str, raw: &str) -> Result<String, String> {
@@ -193,7 +214,16 @@ pub fn validate_safe_attr_value(name: &str, raw: &str) -> Result<String, String>
             "attribute {name:?} value exceeds {MAX_ATTR_VAL_LEN} bytes"
         ));
     }
-    let lower = raw.trim().to_ascii_lowercase();
+    // Strip ASCII control characters (including \t, \n, \r, and C0 controls)
+    // and trim spaces just as the WHATWG URL parser does, so split schemes
+    // like `java\nscript:` or `ht\ttp:` cannot bypass checks.
+    let stripped: String = raw
+        .chars()
+        .filter(|c| !c.is_ascii_control())
+        .collect::<String>()
+        .trim()
+        .to_string();
+    let lower = stripped.to_ascii_lowercase();
     if lower.starts_with("javascript:")
         || lower.starts_with("vbscript:")
         || lower.starts_with("data:")
@@ -203,15 +233,14 @@ pub fn validate_safe_attr_value(name: &str, raw: &str) -> Result<String, String>
         ));
     }
     if matches!(name, "href" | "src") {
-        let trimmed = raw.trim();
-        // Relative paths (`/...`, `./...`, `#...`, `?....`) are fine; anything
-        // with a scheme or protocol-relative `//` must pass `check_loopback`.
-        if trimmed.starts_with("//") {
+        // Browsers treat `\` as `/` in http/https URLs; normalize before
+        // checking protocol-relative prefixes (`//`, `\\`, `/\`, `\/`).
+        let normalized = stripped.replace('\\', "/");
+        if normalized.starts_with("//") {
             return Err(format!("attribute {name:?} refuses protocol-relative URLs"));
         }
-        if trimmed.contains("://") || trimmed.starts_with("http:") || trimmed.starts_with("https:")
-        {
-            policy::check_loopback(trimmed)?;
+        if has_url_scheme(&normalized) {
+            policy::check_loopback(&normalized)?;
         }
     }
     Ok(raw.to_string())
@@ -427,8 +456,17 @@ mod tests {
         assert!(parse_safe_attributes(&["srcdoc=<script>alert(1)</script>".into()]).is_err());
         assert!(parse_safe_attributes(&["style=color:red".into()]).is_err());
         assert!(parse_safe_attributes(&["href=javascript:alert(1)".into()]).is_err());
+        assert!(parse_safe_attributes(&["href=java\nscript:alert(1)".into()]).is_err());
+        assert!(parse_safe_attributes(&["src=java\tscript:alert(1)".into()]).is_err());
         assert!(parse_safe_attributes(&["href=https://example.com/phish".into()]).is_err());
+        assert!(parse_safe_attributes(&["href=ht\ttp://example.com/phish".into()]).is_err());
+        assert!(parse_safe_attributes(&["href=mailto:user@example.com".into()]).is_err());
         assert!(parse_safe_attributes(&["src=//evil.com/a.js".into()]).is_err());
+        assert!(parse_safe_attributes(&["src=\\\\evil.com/a.js".into()]).is_err());
+        assert!(parse_safe_attributes(&["href=/\\evil.com/phish".into()]).is_err());
+        // Relative paths remain allowed.
+        assert!(parse_safe_attributes(&["href=/dashboard?tab=1#top".into()]).is_ok());
+        assert!(parse_safe_attributes(&["src=./assets/logo.png".into()]).is_ok());
     }
 
     #[test]

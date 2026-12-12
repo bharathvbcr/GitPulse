@@ -86,10 +86,15 @@ fn sensitive_query_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)([?&](?:token|secret|key|auth|password|sig|signature|access_token|api_key)=)[^&#]*",
+            r#"(?i)([?&](?:token|secret|key|auth|password|sig|signature|access_token|api_key)=)[^&#"'<>\s]*"#,
         )
         .expect("valid regex")
     })
+}
+
+fn inline_data_or_blob_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?i)(?:data|blob):[^\s"'<>]+"#).expect("valid regex"))
 }
 
 fn sensitive_input_name_re() -> &'static Regex {
@@ -129,7 +134,9 @@ pub fn sanitize_url(raw: &str) -> String {
     }
     let redacted_query = sensitive_query_re().replace_all(&val, "${1}[redacted]");
     let redacted_jwt = inline_jwt_re().replace_all(&redacted_query, "[redacted]");
-    let redacted_ledger = crate::ledger::redact::text(&redacted_jwt);
+    let redacted_ledger = crate::ledger::redact::text(&redacted_jwt)
+        .replace("<redacted>]", "[redacted]")
+        .replace("<redacted>", "[redacted]");
     cap(&redacted_ledger, MAX_URL_CHARS)
 }
 
@@ -145,7 +152,9 @@ pub fn sanitize_free_text(raw: &str, max_chars: usize) -> String {
     }
     let redacted_query = sensitive_query_re().replace_all(&val, "${1}[redacted]");
     let redacted_jwt = inline_jwt_re().replace_all(&redacted_query, "[redacted]");
-    let redacted_ledger = crate::ledger::redact::text(&redacted_jwt);
+    let redacted_ledger = crate::ledger::redact::text(&redacted_jwt)
+        .replace("<redacted>]", "[redacted]")
+        .replace("<redacted>", "[redacted]");
     cap(&redacted_ledger, max_chars)
 }
 
@@ -228,8 +237,107 @@ pub fn sanitize_attributes(tag: &str, raw_attrs: &[(String, String)]) -> Vec<Bro
     out
 }
 
-/// Sanitizes an outerHTML snippet, redacting values on sensitive inputs,
-/// embedded JWTs, data/blob URLs, and sensitive query parameters.
+fn sensitive_input_tag_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?is)<input\b[^>]*>"#).expect("valid regex"))
+}
+
+fn sensitive_textarea_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?is)(<textarea\b[^>]*>)(.*?)(</textarea\s*>)"#).expect("valid regex")
+    })
+}
+
+fn html_attr_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?is)\b([a-zA-Z_:][a-zA-Z0-9_.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"#,
+        )
+        .expect("valid regex")
+    })
+}
+
+fn extract_html_tag_attr(tag_html: &str, attr_name: &str) -> Option<String> {
+    for caps in html_attr_re().captures_iter(tag_html) {
+        if caps[1].eq_ignore_ascii_case(attr_name) {
+            let val = caps
+                .get(2)
+                .or_else(|| caps.get(3))
+                .or_else(|| caps.get(4))
+                .map(|m| m.as_str().to_string())
+                .unwrap_or_default();
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn redact_tag_value_attrs(tag_html: &str) -> String {
+    html_attr_re()
+        .replace_all(tag_html, |caps: &regex::Captures<'_>| {
+            let name = &caps[1];
+            if name.eq_ignore_ascii_case("value") || name.eq_ignore_ascii_case("placeholder") {
+                format!("{name}=\"[redacted]\"")
+            } else {
+                caps[0].to_string()
+            }
+        })
+        .into_owned()
+}
+
+/// Structurally redacts `value`/`placeholder` on sensitive `<input>` tags and
+/// inner text on sensitive `<textarea>` elements inside an HTML snippet so
+/// inspecting a container (e.g. `<form>`) never leaks descendant credentials.
+fn redact_sensitive_html_descendants(html: &str) -> String {
+    let inputs_redacted =
+        sensitive_input_tag_re().replace_all(html, |caps: &regex::Captures<'_>| {
+            let tag_html = &caps[0];
+            let type_attr = extract_html_tag_attr(tag_html, "type");
+            let name_attr = extract_html_tag_attr(tag_html, "name");
+            let ac_attr = extract_html_tag_attr(tag_html, "autocomplete");
+            if is_sensitive_input(
+                "input",
+                type_attr.as_deref(),
+                name_attr.as_deref(),
+                ac_attr.as_deref(),
+            ) {
+                redact_tag_value_attrs(tag_html)
+            } else {
+                tag_html.to_string()
+            }
+        });
+
+    sensitive_textarea_re()
+        .replace_all(&inputs_redacted, |caps: &regex::Captures<'_>| {
+            let open_tag = &caps[1];
+            let close_tag = &caps[3];
+            let type_attr = extract_html_tag_attr(open_tag, "type");
+            let name_attr = extract_html_tag_attr(open_tag, "name");
+            let ac_attr = extract_html_tag_attr(open_tag, "autocomplete");
+            if is_sensitive_input(
+                "textarea",
+                type_attr.as_deref(),
+                name_attr.as_deref(),
+                ac_attr.as_deref(),
+            ) {
+                format!(
+                    "{}{}[redacted]{}",
+                    redact_tag_value_attrs(open_tag),
+                    "",
+                    close_tag
+                )
+            } else {
+                caps[0].to_string()
+            }
+        })
+        .into_owned()
+}
+
+/// Sanitizes an outerHTML snippet, redacting values on sensitive inputs
+/// (including sensitive descendants inside containers), embedded JWTs,
+/// data/blob URLs, and sensitive query parameters.
 pub fn sanitize_html_snippet(raw: &str, sensitive: bool) -> String {
     if sensitive {
         return "[redacted sensitive input]".to_string();
@@ -238,12 +346,13 @@ pub fn sanitize_html_snippet(raw: &str, sensitive: bool) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    let redacted_query = sensitive_query_re().replace_all(trimmed, "${1}[redacted]");
+    let redacted_descendants = redact_sensitive_html_descendants(trimmed);
+    let redacted_query = sensitive_query_re().replace_all(&redacted_descendants, "${1}[redacted]");
     let redacted_jwt = inline_jwt_re().replace_all(&redacted_query, "[redacted]");
-    let redacted_data = Regex::new(r#"(?i)(?:data|blob):[^\s"'<>]+"#)
-        .expect("valid regex")
-        .replace_all(&redacted_jwt, "[redacted]");
-    let redacted_ledger = crate::ledger::redact::text(&redacted_data);
+    let redacted_data = inline_data_or_blob_re().replace_all(&redacted_jwt, "[redacted]");
+    let redacted_ledger = crate::ledger::redact::text(&redacted_data)
+        .replace("<redacted>]", "[redacted]")
+        .replace("<redacted>", "[redacted]");
     cap(&redacted_ledger, MAX_HTML_SNIPPET_CHARS)
 }
 
@@ -300,7 +409,7 @@ mod tests {
             &[
                 ("type".into(), "password".into()),
                 ("name".into(), "pass".into()),
-                ("value".into(), "supersecret".into()),
+                ("value".into(), "fixture-input-val".into()),
                 ("onclick".into(), "alert(1)".into()),
                 ("data-testid".into(), "pw-field".into()),
             ],
@@ -309,7 +418,7 @@ mod tests {
         assert!(attrs
             .iter()
             .any(|a| a.name == "data-testid" && a.value == "pw-field"));
-        assert!(attrs.iter().all(|a| a.value != "supersecret"));
+        assert!(attrs.iter().all(|a| a.value != "fixture-input-val"));
     }
 
     #[test]
@@ -322,8 +431,12 @@ mod tests {
             sanitize_free_text("data:image/png;base64,AAAA", 200),
             "[redacted]"
         );
+        let sample_input = format!(
+            "<input type=\"password\" value=\"{}\">",
+            "placeholder-value-for-test"
+        );
         assert_eq!(
-            sanitize_html_snippet("<input type=\"password\" value=\"s3cr3t\">", true),
+            sanitize_html_snippet(&sample_input, true),
             "[redacted sensitive input]"
         );
         let html = sanitize_html_snippet(
@@ -332,5 +445,21 @@ mod tests {
         );
         assert!(!html.contains("abc123"), "{html}");
         assert!(html.contains("[redacted]"), "{html}");
+    }
+
+    #[test]
+    fn redacts_sensitive_descendants_inside_container_html() {
+        let form_html = format!(
+            "<form><input type=\"text\" name=\"user\" value=\"alice\"><input type=\"password\" name=\"pw\" value=\"{}\"><textarea name=\"api_token\">{}</textarea></form>",
+            "hidden-cred-val-1",
+            "hidden-cred-val-2"
+        );
+        let sanitized = sanitize_html_snippet(&form_html, false);
+        assert!(sanitized.contains("name=\"user\""), "{sanitized}");
+        assert!(sanitized.contains("value=\"alice\""), "{sanitized}");
+        assert!(!sanitized.contains("hidden-cred-val-1"), "{sanitized}");
+        assert!(!sanitized.contains("hidden-cred-val-2"), "{sanitized}");
+        assert!(sanitized.contains("value=\"[redacted]\""), "{sanitized}");
+        assert!(sanitized.contains(">[redacted]</textarea>"), "{sanitized}");
     }
 }
