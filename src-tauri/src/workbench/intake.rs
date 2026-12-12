@@ -1718,12 +1718,16 @@ pub(crate) fn list_tasks(
     let tasks: Vec<Value> = items
         .iter()
         .map(|item| {
+            let external = item["id"].as_str().and_then(|id| {
+                super::external_outbox::read_task_external_provenance(store.connection(), id)
+            });
             json!({
                 "item_id": item["id"], "title": item["title"], "status": item["status"],
                 "priority": item["priority"], "severity": item["severity"], "kind": item["kind"],
                 "owner": item["owner"], "labels": item["labels"], "due_at": item["due_at"],
                 "revision": item["revision"], "updated_at": item["updated_at"],
                 "archived": item["archived"], "completed_at": item["completed_at"],
+                "external": external,
             })
         })
         .collect();
@@ -1752,12 +1756,112 @@ pub(crate) fn get_task(
         "items.brief.get",
         &json!({"id": id, "expected_revision": item["revision"]}).to_string(),
     )?;
+    let external = super::external_outbox::read_task_external_provenance(store.connection(), &id);
     Ok(json!({
         "ok": true,
         "item_id": id,
         "repository": repository_summary(&repository),
         "task": item,
         "brief": brief["item"]["markdown"],
+        "external": external,
+    }))
+}
+
+/// Imports external tracker tasks onto the local board with full structured
+/// provenance (`work_external_sync`) and schema-17 `outbox_seed` (`confirmed: false`).
+pub(crate) fn import_external_tasks(
+    store: &Store,
+    repo_path: &str,
+    items: &[crate::github::forge::trackers::WorkbenchImportedTask],
+) -> Result<Value, WorkbenchError> {
+    let local = resolve_for_agent(repo_path)?;
+    let reg_id = format!(
+        "repo-{}",
+        &super::external_outbox::canonical_payload_digest(&json!(local.identity))[..16]
+    );
+    let reg_req = format!("ext-import-repo-{reg_id}");
+    let registered = register(store, &local, &reg_id, &reg_req)?;
+    let repository = registered["repository"].clone();
+    let repository_id = repository["id"]
+        .as_str()
+        .ok_or_else(|| WorkbenchError::new("protocol_error", "Repository missing id."))?;
+    let mut imported = Vec::new();
+    let mut skipped_existing = 0usize;
+    for item in items {
+        let existing = get_item(store, &item.id)?;
+        let expected_revision = existing
+            .as_ref()
+            .and_then(|e| e["revision"].as_i64())
+            .unwrap_or(0);
+        let status = match item.status.as_str() {
+            "done" => "done",
+            "in_progress" => "in_progress",
+            _ => "ready",
+        };
+        let priority: i64 = match item.priority.as_str() {
+            "urgent" => 0,
+            "high" => 1,
+            "low" => 3,
+            _ => 2,
+        };
+        let description = if item.external_url.trim().is_empty() {
+            item.description.clone()
+        } else {
+            format!("{}\n\nSource: {}", item.description, item.external_url)
+                .trim()
+                .to_string()
+        };
+        let put_req = json!({
+            "id": item.id,
+            "request_id": fresh_id(&format!("ext-import-{}", item.id)),
+            "expected_revision": expected_revision,
+            "title": item.title,
+            "description": description,
+            "kind": "task",
+            "status": status,
+            "priority": priority,
+            "labels": item.labels,
+            "repository_ids": [repository_id],
+            "primary_repository_id": repository_id,
+        });
+        let put_resp = query(store, "items.put", &put_req.to_string())?;
+        if existing.is_some() {
+            skipped_existing += 1;
+        }
+        let provider = match item.source_tracker {
+            crate::github::forge::trackers::TrackerKind::Linear => "linear",
+            crate::github::forge::trackers::TrackerKind::Jira => "jira",
+        };
+        let provenance = super::external_outbox::upsert_external_sync(
+            store.connection(),
+            &super::external_outbox::ExternalSyncUpsert {
+                task_id: item.id.clone(),
+                provider: provider.into(),
+                external_id: item.external_id.clone(),
+                external_key: item.external_key.clone(),
+                external_url: item.external_url.clone(),
+                repo_slug: String::new(),
+                outbound_opt_in: false,
+                outbox_seed: Some(json!(item.outbox_seed)),
+                last_seen: Some(item.outbox_seed.canonical_payload.clone()),
+                sync_state: Some("linked".into()),
+                updated_at_remote: Some(item.updated_at.clone()),
+            },
+        )?;
+        imported.push(json!({
+            "item_id": put_resp["item"]["id"],
+            "title": put_resp["item"]["title"],
+            "status": put_resp["item"]["status"],
+            "external": provenance,
+            "outbox_seed": item.outbox_seed,
+        }));
+    }
+    Ok(json!({
+        "ok": true,
+        "repository": repository_summary(&repository),
+        "imported_count": imported.len(),
+        "updated_existing": skipped_existing,
+        "tasks": imported,
     }))
 }
 

@@ -1914,7 +1914,7 @@
         "type": "string"
       },
       "symptom": {
-        "description": "Symbol that is misbehaving — a qualified node id, or a bare name (at most 4096 characters)",
+        "description": "Symbol that is misbehaving \u2014 a qualified node id, or a bare name (at most 4096 characters)",
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
@@ -2075,6 +2075,256 @@
       "repo_path",
       "task_id",
       "reason"
+    ],
+    "type": "object"
+  },
+  "waylode_forge_alerts": {
+    "additionalProperties": false,
+    "properties": {
+      "kind": {
+        "description": "Security alert category to fetch (default: 'all')",
+        "enum": [
+          "all",
+          "dependabot",
+          "code_scanning"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
+  "waylode_forge_ci_runs": {
+    "additionalProperties": false,
+    "properties": {
+      "limit": {
+        "description": "Maximum workflow or pipeline runs to return (1..=50, default 20)",
+        "maximum": 50,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
+  "waylode_forge_context": {
+    "additionalProperties": false,
+    "properties": {
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
+  "waylode_forge_pr_diff": {
+    "additionalProperties": false,
+    "properties": {
+      "max_bytes": {
+        "description": "Maximum diff bytes to return (1024..=524288, default 131072)",
+        "maximum": 524288,
+        "minimum": 1024,
+        "type": "integer"
+      },
+      "number": {
+        "description": "Pull request or merge request number",
+        "maximum": 9223372036854775807,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "number"
+    ],
+    "type": "object"
+  },
+  "waylode_forge_pr_view": {
+    "additionalProperties": false,
+    "properties": {
+      "number": {
+        "description": "Pull request or merge request number",
+        "maximum": 9223372036854775807,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "number"
+    ],
+    "type": "object"
+  },
+  "waylode_forge_propose_comment": {
+    "additionalProperties": false,
+    "properties": {
+      "body": {
+        "description": "Markdown comment body (secret-scanned; enqueued unconfirmed for human approval) (at most 32768 bytes, UTF-8)",
+        "maxLength": 32768,
+        "minLength": 1,
+        "type": "string"
+      },
+      "from_agent": {
+        "description": "Agent identifier posting the confirmation ask (default: 'waylode-mcp') (at most 128 bytes, UTF-8)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "number": {
+        "description": "Pull request, merge request, or issue number",
+        "maximum": 9223372036854775807,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "provider": {
+        "description": "Optional forge provider override when remote is not auto-detected",
+        "enum": [
+          "github",
+          "gitlab",
+          "bitbucket"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "target_kind": {
+        "description": "Target object kind (default: 'pr')",
+        "enum": [
+          "pr",
+          "mr",
+          "issue"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
+      "thread_key": {
+        "description": "Optional attention-inbox thread key (at most 128 bytes, UTF-8)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "number",
+      "body"
+    ],
+    "type": "object"
+  },
+  "waylode_forge_propose_workflow_action": {
+    "additionalProperties": false,
+    "properties": {
+      "action": {
+        "description": "Workflow or pipeline action to propose: 'rerun', 'cancel', or 'trigger'",
+        "enum": [
+          "rerun",
+          "cancel",
+          "trigger"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
+      "from_agent": {
+        "description": "Agent identifier posting the confirmation ask (default: 'waylode-mcp') (at most 128 bytes, UTF-8)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "git_ref": {
+        "description": "Git branch or tag ref (required for trigger) (at most 256 bytes, UTF-8)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
+      "pipeline_uuid": {
+        "description": "Bitbucket pipeline UUID (for Bitbucket cancel) (at most 128 bytes, UTF-8)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "provider": {
+        "description": "Optional forge provider override when remote is not auto-detected",
+        "enum": [
+          "github",
+          "gitlab",
+          "bitbucket"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
+      "reason": {
+        "description": "Short human-readable rationale for the proposed CI action (at most 1024 bytes, UTF-8)",
+        "maxLength": 1024,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "run_id": {
+        "description": "Workflow run or GitLab pipeline ID (required for rerun/cancel unless pipeline_uuid is provided)",
+        "maximum": 9223372036854775807,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "thread_key": {
+        "description": "Optional attention-inbox thread key (at most 128 bytes, UTF-8)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "workflow": {
+        "description": "Workflow filename or ID (for GitHub trigger) (at most 256 bytes, UTF-8)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "action"
     ],
     "type": "object"
   },
@@ -3545,6 +3795,212 @@
     },
     "required": [
       "repo_path"
+    ],
+    "type": "object"
+  },
+  "waylode_tracker_import": {
+    "additionalProperties": false,
+    "properties": {
+      "email": {
+        "description": "Optional Atlassian account email for Jira Basic auth (at most 256 bytes, UTF-8)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
+      "jql": {
+        "description": "Jira JQL query (required for Jira import) (at most 2048 bytes, UTF-8)",
+        "maxLength": 2048,
+        "minLength": 1,
+        "type": "string"
+      },
+      "limit": {
+        "description": "Maximum issues to import (1..=50, default 20)",
+        "maximum": 50,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "site_base_url": {
+        "description": "HTTPS Jira site base URL (required for Jira import) (at most 512 bytes, UTF-8)",
+        "maxLength": 512,
+        "minLength": 1,
+        "type": "string"
+      },
+      "team_key": {
+        "description": "Optional Linear team key filter (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "tracker": {
+        "description": "External tracker to import from: 'linear' or 'jira'",
+        "enum": [
+          "linear",
+          "jira"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "tracker"
+    ],
+    "type": "object"
+  },
+  "waylode_tracker_issues": {
+    "additionalProperties": false,
+    "properties": {
+      "assignee": {
+        "description": "Optional assignee filter (at most 128 bytes, UTF-8)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "email": {
+        "description": "Optional Atlassian account email for Jira Basic auth (at most 256 bytes, UTF-8)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
+      "jql": {
+        "description": "Optional Jira JQL query string (at most 2048 bytes, UTF-8)",
+        "maxLength": 2048,
+        "minLength": 1,
+        "type": "string"
+      },
+      "labels": {
+        "description": "Optional label filters (each item at most 128 bytes, UTF-8)",
+        "items": {
+          "maxLength": 128,
+          "type": "string"
+        },
+        "maxItems": 32,
+        "type": "array"
+      },
+      "limit": {
+        "description": "Maximum issues to fetch (1..=50, default 25)",
+        "maximum": 50,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "site_base_url": {
+        "description": "Optional HTTPS Jira site base URL (e.g. 'https://acme.atlassian.net') (at most 512 bytes, UTF-8)",
+        "maxLength": 512,
+        "minLength": 1,
+        "type": "string"
+      },
+      "state": {
+        "description": "Optional issue state filter (e.g. 'open', 'closed') (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "team_key": {
+        "description": "Optional Linear team key filter (e.g. 'ENG') (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "tracker": {
+        "description": "External tracker to query: 'github', 'linear', 'jira', or 'trello'",
+        "enum": [
+          "github",
+          "linear",
+          "jira",
+          "trello"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "tracker"
+    ],
+    "type": "object"
+  },
+  "waylode_tracker_propose_update": {
+    "additionalProperties": false,
+    "properties": {
+      "body": {
+        "description": "Proposed updated remote issue description/body (at most 32768 bytes, UTF-8)",
+        "maxLength": 32768,
+        "minLength": 1,
+        "type": "string"
+      },
+      "email": {
+        "description": "Optional Atlassian account email for Jira updates (at most 256 bytes, UTF-8)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
+      "from_agent": {
+        "description": "Agent identifier posting the confirmation ask (default: 'waylode-mcp') (at most 128 bytes, UTF-8)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "labels": {
+        "description": "Proposed remote labels (each item at most 128 bytes, UTF-8)",
+        "items": {
+          "maxLength": 128,
+          "type": "string"
+        },
+        "maxItems": 32,
+        "type": "array"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "site_base_url": {
+        "description": "Optional HTTPS Jira site base URL for Jira updates (at most 512 bytes, UTF-8)",
+        "maxLength": 512,
+        "minLength": 1,
+        "type": "string"
+      },
+      "state": {
+        "description": "Proposed remote state or status (e.g. 'open', 'closed', 'In Progress') (at most 128 bytes, UTF-8)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "task_id": {
+        "description": "Local Waylode task ID or item_id linked to an external tracker issue (at most 128 bytes, UTF-8)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "thread_key": {
+        "description": "Optional attention-inbox thread key (at most 128 bytes, UTF-8)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "title": {
+        "description": "Proposed updated remote issue title (at most 512 bytes, UTF-8)",
+        "maxLength": 512,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "task_id"
     ],
     "type": "object"
   },

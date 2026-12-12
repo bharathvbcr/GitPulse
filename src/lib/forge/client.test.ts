@@ -108,6 +108,14 @@ describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
     expect(payload.priority).toBe(0);
     expect(payload.primary_repository_id).toBe("repo-1");
     expect(payload.description).toContain("https://linear.app/acme/issue/ENG-1");
+    expect(payload.external_provenance).toEqual({
+      source_tracker: "linear",
+      external_key: "ENG-1",
+      external_id: "uuid-1",
+      external_url: "https://linear.app/acme/issue/ENG-1",
+      updated_at: "2026-11-28T00:00:00Z",
+      outbox_seed: imported.outbox_seed,
+    });
 
     const putTaskFn = vi.fn().mockResolvedValue({ id: imported.id });
     const res = await importTasksToWorkbench([imported], "repo-1", putTaskFn, () => "req-1");

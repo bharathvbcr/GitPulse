@@ -402,6 +402,130 @@ pub fn fetch_jira_issues(
         .collect())
 }
 
+/// Executes a confirmed Linear GraphQL `issueUpdate` mutation (only called from confirmed outbox delivery).
+pub fn update_linear_issue(
+    external_id: &str,
+    title: Option<&str>,
+    description: Option<&str>,
+) -> Result<serde_json::Value, CommandError> {
+    let id = external_id.trim();
+    if id.is_empty() {
+        return Err(CommandError::from("Linear issue update requires external_id"));
+    }
+    let token = lookup_forge_token(LINEAR_KEYCHAIN_SERVICE, "linear", &["LINEAR_API_KEY"])
+        .ok_or_else(|| {
+            CommandError::from(
+                "Linear update requires a token in Keychain or LINEAR_API_KEY environment variable",
+            )
+        })?;
+    let url = validate_https_api_base(LINEAR_API_URL)?;
+    let mut input = serde_json::Map::new();
+    if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
+        input.insert("title".into(), serde_json::json!(t));
+    }
+    if let Some(d) = description {
+        input.insert("description".into(), serde_json::json!(d));
+    }
+    let query = "mutation WaylodeLinearIssueUpdate($id: String!, $input: IssueUpdateInput!) { \
+                   issueUpdate(id: $id, input: $input) { \
+                     success \
+                     issue { id identifier title url updatedAt state { name } } \
+                   } \
+                 }";
+    let payload = serde_json::json!({
+        "query": query,
+        "variables": { "id": id, "input": serde_json::Value::Object(input) }
+    });
+    let headers = [("Authorization", token.as_str(), true)];
+    let resp = forge_http_request(Method::POST, url, &headers, Some(&payload))?;
+    if !(200..300).contains(&resp.status) {
+        return Err(CommandError::from(format!(
+            "Linear GraphQL update returned HTTP {}",
+            resp.status
+        )));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&resp.body)
+        .map_err(|e| CommandError::from(format!("Invalid Linear update response JSON: {e}")))?;
+    if let Some(errors) = parsed.get("errors").and_then(|v| v.as_array()) {
+        if let Some(first) = errors.first().and_then(|e| e.get("message")).and_then(|m| m.as_str()) {
+            return Err(CommandError::from(format!("Linear GraphQL error: {first}")));
+        }
+    }
+    Ok(parsed)
+}
+
+/// Executes a confirmed Jira REST v3 issue update (`PUT /rest/api/3/issue/{key}`).
+pub fn update_jira_issue(
+    site_base_url: &str,
+    email: Option<&str>,
+    issue_key: &str,
+    title: Option<&str>,
+    description: Option<&str>,
+    labels: Option<&[String]>,
+) -> Result<serde_json::Value, CommandError> {
+    let key = issue_key.trim();
+    if key.is_empty()
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(CommandError::from("Invalid Jira issue key"));
+    }
+    let base = validate_https_api_base(site_base_url)?;
+    let host = base.host_str().unwrap_or("jira").to_string();
+    let token = lookup_forge_token(JIRA_KEYCHAIN_SERVICE, &host, &["JIRA_API_TOKEN"])
+        .ok_or_else(|| {
+            CommandError::from(
+                "Jira update requires a token in Keychain or JIRA_API_TOKEN environment variable",
+            )
+        })?;
+    let auth_header = if let Some(user_email) = email.map(str::trim).filter(|e| !e.is_empty()) {
+        let raw = format!("{user_email}:{}", token.as_str());
+        let encoded = base64::engine::general_purpose::STANDARD.encode(raw.as_bytes());
+        format!("Basic {encoded}")
+    } else {
+        format!("Bearer {}", token.as_str())
+    };
+    let update_url = validate_https_api_base(&format!(
+        "{}/rest/api/3/issue/{key}",
+        base.as_str().trim_end_matches('/')
+    ))?;
+    let mut fields = serde_json::Map::new();
+    if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
+        fields.insert("summary".into(), serde_json::json!(t));
+    }
+    if let Some(d) = description {
+        fields.insert(
+            "description".into(),
+            serde_json::json!({
+                "type": "doc",
+                "version": 1,
+                "content": [{
+                    "type": "paragraph",
+                    "content": [{ "type": "text", "text": d }]
+                }]
+            }),
+        );
+    }
+    if let Some(lbls) = labels {
+        fields.insert("labels".into(), serde_json::json!(lbls));
+    }
+    let payload = serde_json::json!({ "fields": serde_json::Value::Object(fields) });
+    let headers = [("Authorization", auth_header.as_str(), true)];
+    let resp = forge_http_request(Method::PUT, update_url, &headers, Some(&payload))?;
+    if !(200..300).contains(&resp.status) {
+        return Err(CommandError::from(format!(
+            "Jira REST v3 issue update returned HTTP {}",
+            resp.status
+        )));
+    }
+    Ok(serde_json::json!({
+        "updated": true,
+        "key": key,
+        "url": format!("{}/browse/{key}", base.as_str().trim_end_matches('/')),
+    }))
+}
+
 #[derive(Debug, Deserialize)]
 struct JiraSearchResp {
     #[serde(default)]

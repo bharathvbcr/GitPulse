@@ -120,6 +120,15 @@ export function mapImportedPriorityToWorkbench(raw: string): 0 | 1 | 2 | 3 {
   return 2;
 }
 
+export interface TaskExternalProvenance {
+  source_tracker: TrackerKind;
+  external_key: string;
+  external_id: string;
+  external_url: string;
+  updated_at: string;
+  outbox_seed: WorkbenchOutboxSeed;
+}
+
 export function buildWorkbenchTaskFromImport(
   imported: WorkbenchImportedTask,
   repositoryId: string,
@@ -145,9 +154,18 @@ export function buildWorkbenchTaskFromImport(
     checklist: [],
     links: [],
   };
+  const external_provenance: TaskExternalProvenance = {
+    source_tracker: imported.source_tracker,
+    external_key: imported.external_key,
+    external_id: imported.external_id,
+    external_url: imported.external_url,
+    updated_at: imported.updated_at,
+    outbox_seed: imported.outbox_seed,
+  };
   return {
     ...taskWrite(imported.id, 0, draft),
     request_id: requestId,
+    external_provenance,
   };
 }
 
