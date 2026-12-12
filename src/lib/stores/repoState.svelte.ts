@@ -46,6 +46,22 @@ import type { GroupColor } from "../repos/tabColors";
 import type { WatchState } from "../repos/watchState";
 import type { HistoryList } from "../views/historyList";
 
+/**
+ * Recursively marks arrays, records, and nested objects as `readonly` so
+ * consumers of `repoState` / `repoStore.state` cannot mutate shared projection
+ * collections in place (which would bypass `$state.raw` reassignment tracking).
+ */
+export type DeepReadonly<T> = T extends (...args: never[]) => unknown
+  ? T
+  : T extends ReadonlyArray<infer U>
+    ? readonly DeepReadonly<U>[]
+    : T extends object
+      ? { readonly [K in keyof T]: DeepReadonly<T[K]> }
+      : T;
+
+/** Deeply readonly reactive view of `RepoState` exposed to consumers. */
+export type ReadonlyRepoState = DeepReadonly<RepoState>;
+
 /** Exhaustive list of `RepoState` keys managed by `RepoReactiveState`. */
 export const REPO_STATE_KEYS = [
   "openTabs",

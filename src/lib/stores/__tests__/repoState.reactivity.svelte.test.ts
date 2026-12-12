@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { flushSync } from "svelte";
 import { get } from "svelte/store";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -287,6 +289,10 @@ describe("RepoReactiveState fine-grained Svelte 5 reactivity (client mode)", () 
     let branchRuns = 0;
     let activeTabRuns = 0;
     let latestTab = "";
+    const observedStoreTabs: string[] = [];
+    const unsubscribe = store.subscribe((snapshot) => {
+      observedStoreTabs.push(snapshot.activeTab);
+    });
 
     const cleanup = $effect.root(() => {
       const count = $derived.by(() => {
@@ -313,6 +319,9 @@ describe("RepoReactiveState fine-grained Svelte 5 reactivity (client mode)", () 
 
     store.setActiveTab("history");
     flushSync();
+    expect(state.activeTab).toBe("history");
+    expect(get(store).activeTab).toBe("history");
+    expect(observedStoreTabs.at(-1)).toBe("history");
     expect(latestTab).toBe("history");
     expect(activeTabRuns).toBe(2);
     expect(branchRuns).toBe(1);
@@ -322,10 +331,12 @@ describe("RepoReactiveState fine-grained Svelte 5 reactivity (client mode)", () 
     flushSync();
     expect(state.activeTab).toBe("work");
     expect(get(store).activeTab).toBe("work");
+    expect(observedStoreTabs.at(-1)).toBe("work");
     expect(latestTab).toBe("work");
     expect(activeTabRuns).toBe(3);
     expect(branchRuns).toBe(1);
 
+    unsubscribe();
     cleanup();
   });
 });
@@ -495,5 +506,46 @@ describe("Migrated component $derived pipelines skip unrelated repoStore publish
     expect(groupRuns).toBeGreaterThan(1);
 
     cleanup();
+  });
+
+  it("migrated component sources read migrated derivations from repoState without $repoStore property reads", () => {
+    const componentsDir = resolve(import.meta.dirname, "../../components");
+    const cases: Array<{ file: string; expectedExpressions: string[] }> = [
+      {
+        file: "BranchList.svelte",
+        expectedExpressions: [
+          "groupBranches(repoState.branches, repoState.tags, pinnedNames)",
+          "repoState.statuses.reduce(",
+        ],
+      },
+      {
+        file: "CommitTable.svelte",
+        expectedExpressions: [
+          "buildRefsByCommit($graphStore.refs, repoState.tags)",
+        ],
+      },
+      {
+        file: "CommitGraphRail.svelte",
+        expectedExpressions: [
+          "buildRefsByCommit($graphStore.refs, repoState.tags)",
+          "workingTreeCount={repoState.statuses.length}",
+        ],
+      },
+      {
+        file: "TaskBoard.svelte",
+        expectedExpressions: [
+          "repoState.openTabs.map(",
+          "tabGroups(repoState.openTabs, repoState.groupColors)",
+        ],
+      },
+    ];
+
+    for (const { file, expectedExpressions } of cases) {
+      const source = readFileSync(resolve(componentsDir, file), "utf8");
+      expect(source, `${file} must not read $repoStore.*`).not.toMatch(/\$repoStore\./);
+      for (const expr of expectedExpressions) {
+        expect(source, `${file} should contain ${expr}`).toContain(expr);
+      }
+    }
   });
 });

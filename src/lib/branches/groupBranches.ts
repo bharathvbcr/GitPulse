@@ -172,8 +172,8 @@ function sortSection(section: BranchSection) {
 }
 
 export function groupBranches(
-  branches: BranchInfo[],
-  tags: TagInfo[] = [],
+  branches: readonly BranchInfo[],
+  tags: readonly TagInfo[] = [],
   pinnedBranchNames: Set<string> = new Set()
 ): BranchSection[] {
   const local: BranchSection = {

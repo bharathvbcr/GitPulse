@@ -144,7 +144,7 @@ import type {
   RepoStoreDeps,
 } from "../repos/storeTypes";
 import { createProjectionCache, emptyProjected, project } from "../repos/projection";
-import { createRepoReactiveState } from "./repoState.svelte";
+import { createRepoReactiveState, type ReadonlyRepoState } from "./repoState.svelte";
 
 export type {
   MutationOutcome,
@@ -780,7 +780,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
   const store = {
     subscribe,
     /** Fine-grained Svelte 5 reactive state (`$state.raw` per property). */
-    state: reactiveState as Readonly<RepoState>,
+    state: reactiveState as ReadonlyRepoState,
     currentPath: derived({ subscribe }, (state) => state.currentPath),
     statuses: field((state) => state.statuses),
     branches: field((state) => state.branches),
@@ -1455,8 +1455,9 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
   return store;
 }
 
+export type { ReadonlyRepoState };
 export const repoStore = createRepoStore();
 /** Fine-grained Svelte 5 reactive view of `repoStore`. Reading `repoState.x` tracks only `x`. */
-export const repoState: Readonly<RepoState> = repoStore.state;
+export const repoState: ReadonlyRepoState = repoStore.state;
 /** `repoStore.currentPath`, importable as a store of its own. */
 export const currentRepoPath = repoStore.currentPath;
