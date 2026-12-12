@@ -60,6 +60,9 @@ mod merge_conflicts_adv_tests;
 #[cfg(test)]
 mod merge_conflicts_tool_tests;
 pub mod page;
+pub mod profiles;
+#[cfg(test)]
+mod profiles_tests;
 pub mod prompts;
 pub mod resources;
 #[cfg(test)]
@@ -101,6 +104,7 @@ pub use a2a::{
     effective_call_budget_ms, CALL_BUDGET_ENV, DEFAULT_CALL_BUDGET_MS, LEGACY_CALL_BUDGET_ENV,
     MAX_WAIT_CALLS, MAX_WAIT_TIMEOUT_MS,
 };
+pub use profiles::{Profile, ProfileSet, ServerConfig};
 use validate::{tool_args, Spec, ToolArgs};
 
 /// Runs `read`, which resolves the calling session from the process environment, so that no
@@ -2903,6 +2907,13 @@ pub fn tools() -> Vec<Value> {
     expanded
 }
 
+/// Wire-formatted tool definitions filtered by `config` (profile selection,
+/// `McpFamily` toggles, concise `<240 B` descriptions, `outputSchema` gating,
+/// retired alias & platform/parser-free omissions).
+pub fn tools_for_config(config: &ServerConfig) -> Vec<Value> {
+    profiles::wire_tools(catalog(), config)
+}
+
 /// The catalog itself, borrowed. Callers that only read it should use this and
 /// skip the clone.
 fn catalog() -> &'static [Value] {
@@ -5192,7 +5203,77 @@ pub fn tool_catalog() -> Vec<McpToolInfo> {
         .collect()
 }
 
-fn discover_result(modern: bool) -> Value {
+fn build_discover_instructions(config: &ServerConfig, visible_tools: &[Value]) -> String {
+    let mut read_tools: Vec<&str> = Vec::new();
+    let mut write_tools: Vec<&str> = Vec::new();
+    let mut has_awake_session = false;
+    let mut has_devmap = false;
+
+    for entry in visible_tools {
+        let Some(name) = entry["name"].as_str() else {
+            continue;
+        };
+        if name.starts_with(TOOL_ALIAS_PREFIX) {
+            continue;
+        }
+        if name.starts_with("devmap_") {
+            has_devmap = true;
+        }
+        if name == "waylode_awake_session" {
+            has_awake_session = true;
+            continue;
+        }
+        if entry["annotations"]["readOnlyHint"] == true {
+            read_tools.push(name);
+        } else {
+            write_tools.push(name);
+        }
+    }
+
+    let visible_count = read_tools.len() + write_tools.len() + usize::from(has_awake_session);
+    let profile_list = config.profiles.names().join(",");
+    let mut parts = Vec::new();
+
+    if has_devmap {
+        parts.push(format!(
+            "Waylode control plane (profile: {profile_list}; {visible_count} tools visible; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded)."
+        ));
+    } else {
+        parts.push(format!(
+            "Waylode control plane (profile: {profile_list}; {visible_count} tools visible)."
+        ));
+    }
+
+    if !read_tools.is_empty() {
+        parts.push(format!(
+            "Read tools (readOnlyHint: true) never mutate git or task state: {}.",
+            read_tools.join(", ")
+        ));
+    }
+
+    if !write_tools.is_empty() {
+        parts.push(format!(
+            "Policy-gated write tools (repository trust + harness::guard_command): {}.",
+            write_tools.join(", ")
+        ));
+    }
+
+    if has_awake_session {
+        parts.push(
+            "Host Keep Awake on macOS (waylode_awake_session) is a host-wide write over the running app's mailbox.".to_string(),
+        );
+    }
+
+    parts.push(
+        "Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the catalog. Pass absolute repo_path on every repository-scoped call.".to_string(),
+    );
+
+    parts.join(" ")
+}
+
+fn discover_result(modern: bool, config: &ServerConfig) -> Value {
+    let visible = tools_for_config(config);
+    let instructions = build_discover_instructions(config, &visible);
     cacheable(
         modern,
         envelope(
@@ -5200,7 +5281,7 @@ fn discover_result(modern: bool) -> Value {
             json!({
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": capabilities(),
-                "instructions": "Waylode control plane (86 canonical tools by default: 74 waylode_* + 12 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
+                "instructions": instructions,
             }),
         ),
         DISCOVER_TTL_MS,
@@ -5242,8 +5323,13 @@ fn list_result(
 /// pretty-printing cost a third again, and bounded in the modern era because
 /// carrying every large payload twice at full size did the rest. A payload too
 /// large to cut is a tool execution error that says so.
-fn complete_tool_result(modern: bool, payload: Value, budget: usize) -> Value {
-    match budget::fit(modern, payload, budget) {
+fn complete_tool_result(
+    modern: bool,
+    include_structured: bool,
+    payload: Value,
+    budget: usize,
+) -> Value {
+    match budget::fit(modern && include_structured, payload, budget) {
         Ok(fitted) => {
             let mut body = json!({
                 "content": [{ "type": "text", "text": fitted.text }],
@@ -8905,9 +8991,16 @@ pub fn accept(req: JsonRpcRequest, era: &mut Era) -> Accepted {
     })
 }
 
-/// Execute an accepted request. This is the half that reads git and SQLite, so
-/// the transport runs it under a deadline and a panic guard.
+/// Execute an accepted request using the full compatibility configuration.
+///
+/// The `waylode-mcp` binary calls [`run_with_config`] with the active
+/// `--profile` / `--full-schemas` configuration (defaulting to `core` compact wire mode).
 pub fn run(ready: Ready) -> JsonRpcResponse {
+    run_with_config(ready, &ServerConfig::legacy_full_compat())
+}
+
+/// Execute an accepted request under an explicit [`ServerConfig`].
+pub fn run_with_config(ready: Ready, config: &ServerConfig) -> JsonRpcResponse {
     let Ready {
         id,
         modern,
@@ -8921,13 +9014,13 @@ pub fn run(ready: Ready) -> JsonRpcResponse {
     };
 
     match method.as_str() {
-        "server/discover" => ok(id, discover_result(modern)),
+        "server/discover" => ok(id, discover_result(modern, config)),
         "notifications/initialized" => ok(id, envelope(modern, json!({}))),
         // Not a 2026-07-28 method, but 2025-11-25 and earlier have it and some
         // legacy clients use it as a liveness check. Answering it in the legacy
         // era only keeps those working without inventing a modern method.
         "ping" if !modern => ok(id, json!({})),
-        "tools/list" => match paged("tools", tools(), "tools", TOOLS_TTL_MS) {
+        "tools/list" => match paged("tools", tools_for_config(config), "tools", TOOLS_TTL_MS) {
             Ok(result) => ok(id, result),
             Err(error) => invalid_params(id, error.message()),
         },
@@ -9011,7 +9104,8 @@ pub fn run(ready: Ready) -> JsonRpcResponse {
                 Ok(payload) => {
                     let flags = inspector::extract_payload_flags(&payload);
                     let room = budget::tool_budget(&id);
-                    let completed = complete_tool_result(modern, payload, room);
+                    let completed =
+                        complete_tool_result(modern, config.full_schemas, payload, room);
                     inspector::record_completed_call(
                         name,
                         repo_path_arg,
@@ -9208,7 +9302,7 @@ mod tests {
             .collect();
         assert_eq!(names[0], "waylode_insights");
         assert!(names.contains(&"waylode_collision_risk"));
-        let listed = tools();
+        let listed = tools_for_config(&ServerConfig::legacy_full_compat());
         let again: Vec<&str> = listed.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names, again);
     }
