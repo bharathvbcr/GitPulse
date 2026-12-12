@@ -22,7 +22,6 @@ use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::thread;
 use std::time::Duration;
 
 use waylode_lib::engine::agent_bus::{
@@ -446,10 +445,20 @@ where
     F: FnOnce() -> T + Send + 'static,
 {
     let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
-        let _ = tx.send(result);
-    });
+    if let Err(err) = waylode_lib::supervisor::spawn_once(
+        "waylode-collisions-scan",
+        "collisions-cli",
+        move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+            let _ = tx.send(result);
+        },
+    ) {
+        let _ = writeln!(
+            io::stderr(),
+            "waylode-collisions: failed to spawn scan worker: {err}"
+        );
+        return Err(exit_status::RUNTIME_ERROR);
+    }
 
     match rx.recv_timeout(timeout) {
         Ok(Ok(value)) => Ok(value),
@@ -1424,8 +1433,8 @@ fn read_local_hooks_path(common_dir: &Path) -> Option<String> {
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
             continue;
         }
-        if line.starts_with('[') && line.ends_with(']') {
-            in_core = line[1..line.len() - 1].trim().eq_ignore_ascii_case("core");
+        if let Some(section) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            in_core = section.trim().eq_ignore_ascii_case("core");
             continue;
         }
         if in_core {
@@ -1648,7 +1657,7 @@ mod tests {
     #[test]
     fn run_with_timeout_returns_timeout_code() {
         let res = run_with_timeout(Duration::from_millis(20), || {
-            thread::sleep(Duration::from_millis(200));
+            std::thread::sleep(Duration::from_millis(200));
             42
         });
         assert_eq!(res, Err(exit_status::TIMEOUT));
