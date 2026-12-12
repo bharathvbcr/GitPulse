@@ -3,6 +3,7 @@ import { writable } from "svelte/store";
 // Product learning is independent of optional CLI installation and its config.
 export const TOUR_STEPS = [
   "welcome",
+  "environment",
   "repository",
   "views",
   "workspace",

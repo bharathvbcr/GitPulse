@@ -9,9 +9,10 @@ function fixture(raw: string | null = null) {
 }
 
 describe("product walkthrough lifecycle", () => {
-  it("defines the 9 walkthrough steps in chapter order", () => {
+  it("defines the 10 walkthrough steps in chapter order", () => {
     expect(TOUR_STEPS).toEqual([
       "welcome",
+      "environment",
       "repository",
       "views",
       "workspace",

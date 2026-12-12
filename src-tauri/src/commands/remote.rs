@@ -59,33 +59,55 @@ pub async fn cmd_cancel_git_hooks(repo_path: String) -> Result<usize, IpcError> 
     .await
 }
 
-/// The name and email a commit here would be recorded under.
+/// The name and email a commit here would be recorded under, falling back to
+/// the global git config when no repository is open yet.
 #[tauri::command(async)]
-pub async fn cmd_git_identity(repo_path: String) -> Result<GitIdentity, IpcError> {
-    off_thread(move || GitWriter::identity(&repo_path)).await
+pub async fn cmd_git_identity(repo_path: Option<String>) -> Result<GitIdentity, IpcError> {
+    off_thread(move || match repo_path.as_deref().map(str::trim) {
+        Some(path) if !path.is_empty() => GitWriter::identity(path),
+        _ => GitWriter::identity_global(),
+    })
+    .await
 }
 
 /// Sets `user.name` and `user.email` for this repository or globally, after
-/// the gate has judged both `git config` lines.
+/// the gate has judged both `git config` lines. When no repository is open
+/// yet (`repo_path` is `None`), only `IdentityScope::Global` is permitted.
 #[tauri::command(async)]
 pub async fn cmd_set_git_identity(
-    repo_path: String,
+    repo_path: Option<String>,
     name: String,
     email: String,
     scope: IdentityScope,
 ) -> Result<Guarded<GitIdentity>, IpcError> {
     off_thread(move || {
         GitWriter::validate_identity(&name, &email)?;
-        let fold = VerdictFold::default();
-        for argv in GitWriter::identity_argv(scope, name.trim(), email.trim()) {
-            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-            fold.record(guard(&repo_path, &refs)?);
+        match repo_path.as_deref().map(str::trim) {
+            Some(path) if !path.is_empty() => {
+                let fold = VerdictFold::default();
+                for argv in GitWriter::identity_argv(scope, name.trim(), email.trim()) {
+                    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+                    fold.record(guard(path, &refs)?);
+                }
+                let output = GitWriter::set_identity(path, &name, &email, scope)?;
+                Ok(Guarded {
+                    policy: fold.finish().unwrap_or_else(no_git_verdict),
+                    output,
+                })
+            }
+            _ => {
+                if scope != IdentityScope::Global {
+                    return Err(CommandError::from(
+                        "Open a repository first to set a repository-only identity, or choose global scope.",
+                    ));
+                }
+                let output = GitWriter::set_global_identity(&name, &email)?;
+                Ok(Guarded {
+                    policy: no_git_verdict(),
+                    output,
+                })
+            }
         }
-        let output = GitWriter::set_identity(&repo_path, &name, &email, scope)?;
-        Ok(Guarded {
-            policy: fold.finish().unwrap_or_else(no_git_verdict),
-            output,
-        })
     })
     .await
 }

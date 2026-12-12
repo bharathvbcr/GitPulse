@@ -20,7 +20,7 @@
   import { hostPlatform } from "./lib/stores/platformStore";
   import { toastStore } from "./lib/stores/toastStore";
   import { watchIncidents } from "./lib/terminal/incidentWatch";
-  import { preflightProblem } from "./lib/repos/gitPreflight";
+  import { preflightStartupNotice, type GitPreflight } from "./lib/repos/gitPreflight";
   import { harnessStore } from "./lib/stores/harnessStore";
   import { applyPlatformClass, isMacOS, isTauri } from "./lib/platform";
   import { displayName } from "./lib/repos/paths";
@@ -251,6 +251,25 @@
   let requestedSettingsSection = $state<SettingsSectionId | null>(null);
   let isShortcutsOpen = $state(false);
   let isDiagnosticsOpen = $state(false);
+  let startupPreflight = $state<GitPreflight | null>(null);
+  let startupPreflightDismissed = $state(false);
+  let startupPreflightChecking = $state(false);
+  const startupPreflightNotice = $derived(
+    startupPreflight && !startupPreflightDismissed ? preflightStartupNotice(startupPreflight) : null,
+  );
+
+  async function recheckStartupPreflight() {
+    if (startupPreflightChecking) return;
+    startupPreflightChecking = true;
+    try {
+      startupPreflight = await repoStore.gitPreflight();
+      startupPreflightDismissed = false;
+    } catch (error) {
+      diagnostics.warn("boot:git-preflight", error);
+    } finally {
+      startupPreflightChecking = false;
+    }
+  }
 
   // The one route to a page of the project's GitHub site: the Help menu and the
   // Diagnostics modal's "Report an issue" both come through here.
@@ -796,14 +815,12 @@
     window.addEventListener("gitpulse:diagnostics", openDiagnostics);
     track(() => window.removeEventListener("gitpulse:diagnostics", openDiagnostics));
 
-    // Every feature assumes a git it can drive. Say so once, plainly, rather
-    // than letting the first command fail with "no such program" or an
-    // unknown `git switch`. A probe shed under load says nothing either way
-    // and is not reported as a problem.
+    // Every feature assumes a git it can drive. Surface missing, outdated,
+    // broken, clone-floor, and load-shed (`unchecked`) states via an
+    // actionable banner that opens Readiness or retries the probe.
     void repoStore.gitPreflight().then(
       (preflight) => {
-        const problem = preflightProblem(preflight);
-        if (problem && !listeners.disposed) toastStore.error(problem, undefined, 0);
+        if (!listeners.disposed) startupPreflight = preflight;
       },
       (error) => diagnostics.warn("boot:git-preflight", error),
     );
@@ -1862,6 +1879,46 @@
     </button>
   {/if}
   </svelte:boundary>
+
+  <!-- Actionable startup Git readiness banner (including unchecked load-shed probes) -->
+  {#if startupPreflightNotice}
+    <div
+      style:z-index={LAYERS.TOUR}
+      role={startupPreflightNotice.tone === "error" ? "alert" : "status"}
+      data-testid="startup-preflight-banner"
+      class="gp-pop gp-card fixed bottom-10 right-6 max-w-md rounded-2xl border px-3.5 py-2.5 shadow-float text-xs space-y-2 {startupPreflightNotice.tone === 'error'
+        ? 'border-danger/35 bg-surface'
+        : 'border-warn/35 bg-surface'}"
+    >
+      <p class="text-textPrimary leading-snug">{startupPreflightNotice.message}</p>
+      <div class="flex flex-wrap items-center gap-2">
+        {#if startupPreflightNotice.canRetry}
+          <button
+            type="button"
+            class="gp-btn gp-btn-primary text-meta px-2 py-0.5"
+            disabled={startupPreflightChecking}
+            onclick={() => void recheckStartupPreflight()}
+          >
+            {startupPreflightChecking ? "Checking…" : "Rescan"}
+          </button>
+        {/if}
+        <button
+          type="button"
+          class="gp-btn text-meta px-2 py-0.5"
+          onclick={() => (isDiagnosticsOpen = true)}
+        >
+          Open readiness
+        </button>
+        <button
+          type="button"
+          class="text-meta text-textMuted hover:text-textPrimary ml-auto"
+          onclick={() => (startupPreflightDismissed = true)}
+        >
+          Dismiss
+        </button>
+      </div>
+    </div>
+  {/if}
 
   <!-- Global Toast Notification Queue -->
   <ToastContainer />

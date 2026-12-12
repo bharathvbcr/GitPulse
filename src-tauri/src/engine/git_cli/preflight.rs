@@ -58,6 +58,18 @@ pub struct GitPreflight {
     pub version: Option<String>,
     /// What to tell the user; `None` when `status` is `Ok`.
     pub message: Option<String>,
+    /// Whether this git satisfies [`MIN_CLONE_GIT_VERSION`] (2.45.1) for safe cloning.
+    #[serde(default)]
+    pub clone_ready: bool,
+    /// Actionable upgrade warning when `status` is `Ok` but git is older than [`MIN_CLONE_GIT_VERSION`].
+    #[serde(default)]
+    pub clone_warning: Option<String>,
+    /// Whether this git satisfies [`MIN_SUBMODULE_GIT_VERSION`] (2.50.1) for submodule recursion.
+    #[serde(default)]
+    pub submodule_ready: bool,
+    /// Actionable upgrade warning when `status` is `Ok` but git is older than [`MIN_SUBMODULE_GIT_VERSION`].
+    #[serde(default)]
+    pub submodule_warning: Option<String>,
 }
 
 /// `2.39.3` from `git version 2.39.3 (Apple Git-146)` or
@@ -99,16 +111,49 @@ fn minimum_text() -> String {
     version_text(MIN_GIT_VERSION)
 }
 
+/// Evaluates a parsed git version against the clone or submodule security floor.
+fn check_clone_floor(found: (u32, u32, u32), submodules: bool) -> Result<(), String> {
+    let (need, why) = if submodules {
+        (
+            MIN_SUBMODULE_GIT_VERSION,
+            "recursing into submodules (CVE-2025-48384, CVE-2024-32002)",
+        )
+    } else {
+        (
+            MIN_CLONE_GIT_VERSION,
+            "cloning (CVE-2024-32002, CVE-2024-32004, CVE-2024-32465)",
+        )
+    };
+    if found >= need {
+        Ok(())
+    } else {
+        let (major, minor, patch) = found;
+        Err(format!(
+            "Git {major}.{minor}.{patch} has known security flaws when {why}. Update to Git \
+             {}.{}.{} or newer (for example `brew install git`), then restart Waylode.",
+            need.0, need.1, need.2
+        ))
+    }
+}
+
 /// Turns one probe run into the answer the UI shows.
 pub(crate) fn assess(probe: ToolProbe) -> GitPreflight {
     let min = minimum_text();
     match probe {
         ToolProbe::Present(line) => match parse_git_version(&line) {
-            Some(version) if version >= MIN_GIT_VERSION => GitPreflight {
-                status: GitPreflightStatus::Ok,
-                version: Some(line),
-                message: None,
-            },
+            Some(version) if version >= MIN_GIT_VERSION => {
+                let clone_check = check_clone_floor(version, false);
+                let submodule_check = check_clone_floor(version, true);
+                GitPreflight {
+                    status: GitPreflightStatus::Ok,
+                    version: Some(line),
+                    message: None,
+                    clone_ready: clone_check.is_ok(),
+                    clone_warning: clone_check.err(),
+                    submodule_ready: submodule_check.is_ok(),
+                    submodule_warning: submodule_check.err(),
+                }
+            }
             Some(found @ (major, minor, patch)) => {
                 let needs = missing_hard_features(found)
                     .iter()
@@ -122,6 +167,10 @@ pub(crate) fn assess(probe: ToolProbe) -> GitPreflight {
                          newer, for {needs}. Update Git, then restart Waylode."
                     )),
                     version: Some(line),
+                    clone_ready: false,
+                    clone_warning: None,
+                    submodule_ready: false,
+                    submodule_warning: None,
                 }
             }
             None => GitPreflight {
@@ -131,6 +180,10 @@ pub(crate) fn assess(probe: ToolProbe) -> GitPreflight {
                      Waylode needs Git {min} or newer."
                 )),
                 version: Some(line),
+                clone_ready: false,
+                clone_warning: None,
+                submodule_ready: false,
+                submodule_warning: None,
             },
         },
         ToolProbe::NotFound(_) => GitPreflight {
@@ -140,6 +193,10 @@ pub(crate) fn assess(probe: ToolProbe) -> GitPreflight {
                 "Git was not found. Install Git {min} or newer (https://git-scm.com/downloads), \
                  then restart Waylode."
             )),
+            clone_ready: false,
+            clone_warning: None,
+            submodule_ready: false,
+            submodule_warning: None,
         },
         ToolProbe::FoundButFailed(detail) => GitPreflight {
             status: GitPreflightStatus::Broken,
@@ -148,11 +205,19 @@ pub(crate) fn assess(probe: ToolProbe) -> GitPreflight {
                 "Git is installed but could not run: {detail}. On macOS, run \
                  `xcode-select --install` or install Git {min} or newer."
             )),
+            clone_ready: false,
+            clone_warning: None,
+            submodule_ready: false,
+            submodule_warning: None,
         },
         ToolProbe::NotRun(detail) => GitPreflight {
             status: GitPreflightStatus::Unchecked,
             version: None,
             message: Some(format!("Git could not be checked yet: {detail}")),
+            clone_ready: false,
+            clone_warning: None,
+            submodule_ready: false,
+            submodule_warning: None,
         },
     }
 }
@@ -191,17 +256,6 @@ pub fn git_preflight() -> GitPreflight {
 /// read, is refused. The message says what to install, because the person who
 /// hits this cannot act on a bare version number.
 pub(crate) fn assess_for_clone(preflight: &GitPreflight, submodules: bool) -> Result<(), String> {
-    let (need, why) = if submodules {
-        (
-            MIN_SUBMODULE_GIT_VERSION,
-            "recursing into submodules (CVE-2025-48384, CVE-2024-32002)",
-        )
-    } else {
-        (
-            MIN_CLONE_GIT_VERSION,
-            "cloning (CVE-2024-32002, CVE-2024-32004, CVE-2024-32465)",
-        )
-    };
     if preflight.status != GitPreflightStatus::Ok {
         return Err(preflight
             .message
@@ -210,12 +264,7 @@ pub(crate) fn assess_for_clone(preflight: &GitPreflight, submodules: bool) -> Re
     }
     let line = preflight.version.clone().unwrap_or_default();
     match parse_git_version(&line) {
-        Some(found) if found >= need => Ok(()),
-        Some((major, minor, patch)) => Err(format!(
-            "Git {major}.{minor}.{patch} has known security flaws when {why}. Update to Git \
-             {}.{}.{} or newer (for example `brew install git`), then restart Waylode.",
-            need.0, need.1, need.2
-        )),
+        Some(found) => check_clone_floor(found, submodules),
         None => Err(format!(
             "Git reported an unrecognised version ({line}); refusing to clone with it."
         )),
@@ -557,6 +606,10 @@ mod tests {
             status,
             version: version.map(str::to_string),
             message: Some("no".into()),
+            clone_ready: false,
+            clone_warning: None,
+            submodule_ready: false,
+            submodule_warning: None,
         };
         for status in [
             GitPreflightStatus::Unchecked,
@@ -635,8 +688,45 @@ mod tests {
             status: GitPreflightStatus::Ok,
             version: Some("git version banana".into()),
             message: None,
+            clone_ready: false,
+            clone_warning: None,
+            submodule_ready: false,
+            submodule_warning: None,
         };
         assert!(assess_for_clone(&unreadable, false).is_err());
+    }
+
+    #[test]
+    fn assess_reports_clone_and_submodule_readiness_alongside_base_floor() {
+        let apple = preflight_of("git version 2.39.3 (Apple Git-146)");
+        assert_eq!(apple.status, GitPreflightStatus::Ok);
+        assert!(!apple.clone_ready);
+        assert!(apple
+            .clone_warning
+            .as_deref()
+            .is_some_and(|w| w.contains("2.45.1") && w.contains("Update")));
+        assert!(!apple.submodule_ready);
+        assert!(apple
+            .submodule_warning
+            .as_deref()
+            .is_some_and(|w| w.contains("2.50.1")));
+
+        let clone_only = preflight_of("git version 2.46.0");
+        assert_eq!(clone_only.status, GitPreflightStatus::Ok);
+        assert!(clone_only.clone_ready);
+        assert!(clone_only.clone_warning.is_none());
+        assert!(!clone_only.submodule_ready);
+        assert!(clone_only
+            .submodule_warning
+            .as_deref()
+            .is_some_and(|w| w.contains("2.50.1")));
+
+        let full = preflight_of("git version 2.50.1");
+        assert_eq!(full.status, GitPreflightStatus::Ok);
+        assert!(full.clone_ready);
+        assert!(full.clone_warning.is_none());
+        assert!(full.submodule_ready);
+        assert!(full.submodule_warning.is_none());
     }
 
     /// Adversarial version lines: every one either reads as the version it

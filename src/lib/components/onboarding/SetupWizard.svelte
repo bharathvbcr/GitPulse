@@ -52,6 +52,7 @@
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { copyText } from "../../desktop/clipboard";
   import { hostPlatform } from "../../stores/platformStore";
+  import ReadinessPanel from "./ReadinessPanel.svelte";
   import { bundleInstallTip } from "../../ui/platformCopy";
   import { t } from "../../i18n/translate";
   import { fade, scale } from "svelte/transition";
@@ -563,6 +564,9 @@
           {:else}
             <p class="text-textMuted">{t("setup.checking")}</p>
           {/if}
+          <div class="pt-2">
+            <ReadinessPanel compact={true} />
+          </div>
 
         {:else if $wizard.step === "install"}
           {#if $wizard.tool !== "devmap" || $wizard.preset !== "all"}

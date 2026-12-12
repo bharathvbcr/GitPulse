@@ -37,6 +37,7 @@ pub mod desktop;
 pub mod devmap;
 pub mod diff;
 pub mod docs;
+pub mod doctor;
 pub mod engine;
 pub mod env_compat;
 pub mod firebase;
@@ -84,6 +85,7 @@ mod pools;
 #[cfg(all(test, unix))]
 mod private_group_live_tests;
 pub mod procguard;
+pub mod readiness;
 pub mod remote;
 pub mod repository_trust;
 pub(crate) mod rt;
@@ -800,6 +802,8 @@ pub fn run() {
             cmd_pull,
             cmd_pull_rebase_config,
             cmd_git_preflight,
+            cmd_readiness_check,
+            cmd_doctor_remediate,
             cmd_cancel_git_hooks,
             cmd_git_identity,
             cmd_set_git_identity,

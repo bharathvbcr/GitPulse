@@ -1280,16 +1280,36 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     },
     gitIdentity: async (): Promise<GitIdentity | null> => {
       const session = activeSession();
-      if (!session) return null;
-      return invokeFn<GitIdentity>("cmd_git_identity", { repoPath: session.path });
+      return invokeFn<GitIdentity>("cmd_git_identity", { repoPath: session?.path ?? null });
     },
-    setGitIdentity: async (name: string, email: string, scope: IdentityScope) =>
-      runMutating<GitIdentity>(
+    setGitIdentity: async (name: string, email: string, scope: IdentityScope) => {
+      const session = activeSession();
+      if (!session) {
+        if (scope !== "global") {
+          return {
+            ok: false,
+            error: "Open a repository first to set a repository-only identity, or choose global scope.",
+          };
+        }
+        try {
+          await invokeFn("cmd_set_git_identity", {
+            repoPath: null,
+            name,
+            email,
+            scope: "global",
+          });
+          return { ok: true };
+        } catch (error) {
+          return { ok: false, error: formatErrorRaw(error) };
+        }
+      }
+      return runMutating<GitIdentity>(
         "identity",
         scope === "global" ? "global identity" : "repository identity",
         (path) => invokeFn("cmd_set_git_identity", { repoPath: path, name, email, scope }),
         { skipRefresh: true },
-      ),
+      );
+    },
     gitPreflight: async (): Promise<GitPreflight> =>
       parseGitPreflight(await invokeFn<unknown>("cmd_git_preflight", {})),
     autoFetchSetting: (path: string): AutoFetchSetting | null => autoFetchPrefs[path] ?? null,
