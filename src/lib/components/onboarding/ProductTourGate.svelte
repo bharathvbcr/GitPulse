@@ -12,30 +12,43 @@
   import LazyView from "../LazyView.svelte";
   import { loadProductTour } from "../lazyLoaders";
 
-  /** Everything ProductTour takes, passed through as it is. */
-  let props: ComponentProps<typeof ProductTour> = $props();
+  /** Everything ProductTour takes, passed through as it is, plus optional auto-open gating. */
+  let {
+    autoOpenReady = true,
+    ...tourProps
+  }: ComponentProps<typeof ProductTour> & { autoOpenReady?: boolean } = $props();
   // The store the tour reads: the app's, unless a host (the harness) hands one.
   // Justified: read once on purpose; a tour does not change stores while it is
   // mounted, and `$tour` needs a plain store binding, not a reactive one.
   // svelte-ignore state_referenced_locally
-  const tour = props.tour ?? productTour;
+  const tour = tourProps.tour ?? productTour;
   // The saved progress decides whether the tour opens at launch (first run, or
   // left mid-way). ProductTour used to read it on its own mount, but it now
-  // mounts only once the tour is open, so the gate reads it, at launch. It is
-  // idempotent, so ProductTour's own call stays harmless. Reading it here also
-  // means Settings' replay resumes from the saved step rather than from step 0.
-  onMount(() => tour.initialize());
+  // mounts only once the tour is open, so the gate reads it once boot has
+  // checked for an external open intent. It is idempotent, so ProductTour's own
+  // call stays harmless. Reading it here also means Settings' replay resumes
+  // from the saved step rather than from step 0.
+  $effect(() => {
+    if (autoOpenReady) {
+      tour.initialize();
+    }
+  });
 
-  // Help → Guided Walkthrough… and the Command Palette trigger this custom
-  // window event so App.svelte never statically imports `productTour` or
-  // `ProductTour.svelte` into the entry chunk.
+  // Help → Guided Walkthrough…, the Command Palette, and external repository
+  // opens trigger custom window events so App.svelte never statically imports
+  // `productTour` or `ProductTour.svelte` into the entry chunk.
   onMount(() => {
     const openWalkthrough = () => tour.open();
+    const deferWalkthrough = () => tour.deferForExternalOpen();
     window.addEventListener("waylode:open-walkthrough", openWalkthrough);
-    return () => window.removeEventListener("waylode:open-walkthrough", openWalkthrough);
+    window.addEventListener("waylode:defer-walkthrough", deferWalkthrough);
+    return () => {
+      window.removeEventListener("waylode:open-walkthrough", openWalkthrough);
+      window.removeEventListener("waylode:defer-walkthrough", deferWalkthrough);
+    };
   });
 </script>
 
 {#if $tour.open}
-  <LazyView load={loadProductTour} name="the product tour" {props} />
+  <LazyView load={loadProductTour} name="the product tour" props={tourProps} />
 {/if}

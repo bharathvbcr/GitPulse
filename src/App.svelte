@@ -272,6 +272,7 @@
   let diagnosticsMounted = $state(false);
   let branchCleanupMounted = $state(false);
   let setupWizardMounted = $state(false);
+  let bootOpenChecked = $state(false);
   // The palette owns ⌘K itself, so App has to arm it before the first press
   // can reach it; see the global keydown handler.
   let paletteMounted = $state(false);
@@ -489,6 +490,7 @@
   });
 
   async function openFromExternal(path: string) {
+    window.dispatchEvent(new CustomEvent("waylode:defer-walkthrough"));
     await repoStore.openRepo(path);
   }
 
@@ -1381,7 +1383,17 @@
     const bootPromise = runBootSequence(
       {
         subscribeNativeShell,
-        takePendingOpen,
+        takePendingOpen: async () => {
+          try {
+            const pending = await takePendingOpen();
+            if (pending) {
+              window.dispatchEvent(new CustomEvent("waylode:defer-walkthrough"));
+            }
+            return pending;
+          } finally {
+            bootOpenChecked = true;
+          }
+        },
         restoreWorkspace: () => repoStore.restoreWorkspace(),
         safeMode: async () => (await crashDeps.safeMode()).active,
         openRepo: openFromExternal,
@@ -2061,7 +2073,7 @@
 
   <!-- The gate reads the saved tour at launch and loads the tour's own chunk
        (lazyLoaders' loadProductTour) only once it is open. -->
-  <ProductTour onOpenRepository={() => repoStore.pickAndOpenRepo()}
+  <ProductTour autoOpenReady={bootOpenChecked} onOpenRepository={() => repoStore.pickAndOpenRepo()}
     onSettings={() => (isSettingsModalOpen = true)} onTools={() => openSetupWizard("devmap", "explain")}
     onTasks={() => interfaceStore.setTasksOpen(true)}
     onView={(view) => { interfaceStore.setGlobalSurface("repository"); repoStore.setActiveTab(view); }}

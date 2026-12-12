@@ -34,6 +34,7 @@ function parseProgress(raw: string | null): Progress {
 export function createProductTour(storage: () => TourStorage) {
   let state: TourState = { version: 1, step: 0, status: "active", open: false, error: null };
   let initialized = false;
+  let deferredForExternalOpen = false;
   const { subscribe, set } = writable(state);
   const publish = (patch: Partial<TourState>) => { state = { ...state, ...patch }; set(state); };
   function save(progress: Progress): boolean {
@@ -57,14 +58,31 @@ export function createProductTour(storage: () => TourStorage) {
     initialize() {
       if (initialized) return;
       initialized = true;
+      const suppressOpen = deferredForExternalOpen;
+      deferredForExternalOpen = false;
       try {
         const progress = parseProgress(storage().getItem(STORAGE_KEY));
-        publish({ ...progress, open: progress.status === "active" });
+        publish({ ...progress, open: progress.status === "active" && !suppressOpen });
       } catch {
-        publish({ open: true, error: "Walkthrough progress couldn't be loaded. You can continue from the beginning." });
+        publish({ open: !suppressOpen, error: "Walkthrough progress couldn't be loaded. You can continue from the beginning." });
+      }
+    },
+    /**
+     * Suppresses the blocking step-0 welcome modal for this session when Waylode
+     * opens a repository externally (CLI or file manager), without modifying
+     * persisted progress or interrupting live chapters (`step > 0`).
+     */
+    deferForExternalOpen() {
+      if (!initialized) {
+        deferredForExternalOpen = true;
+        return;
+      }
+      if (state.open && state.step === 0) {
+        publish({ open: false });
       }
     },
     open() {
+      deferredForExternalOpen = false;
       publish({ open: true, step: state.status === "completed" ? 0 : state.step, status: "active" });
       save({ version: 1, step: state.step, status: "active" });
     },

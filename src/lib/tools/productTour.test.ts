@@ -135,4 +135,62 @@ describe("product walkthrough lifecycle", () => {
     expect(get(tour).step).toBe(0);
     expect(tour.finish()).toBe(false);
   });
+
+  it("defers auto-open on first run when deferForExternalOpen runs before initialize", () => {
+    const { tour, readSaved } = fixture();
+    tour.deferForExternalOpen();
+    tour.initialize();
+    expect(get(tour).open).toBe(false);
+    expect(get(tour).step).toBe(0);
+    expect(get(tour).status).toBe("active");
+    expect(readSaved()).toBe(null);
+  });
+
+  it("defers auto-open on storage errors when deferForExternalOpen runs before initialize without writing storage", () => {
+    let setCalls = 0;
+    const tour = createProductTour(() => ({
+      getItem: () => { throw new Error("denied"); },
+      setItem: () => { setCalls += 1; throw new Error("quota"); },
+    }));
+    tour.deferForExternalOpen();
+    tour.initialize();
+    expect(get(tour).open).toBe(false);
+    expect(get(tour).error).toContain("couldn't be loaded");
+    expect(setCalls).toBe(0);
+  });
+
+  it("allows manual open after deferForExternalOpen before initialize", () => {
+    const { tour, readSaved } = fixture();
+    tour.deferForExternalOpen();
+    tour.initialize();
+    expect(get(tour).open).toBe(false);
+    tour.open();
+    expect(get(tour).open).toBe(true);
+    expect(get(tour).step).toBe(0);
+    expect(JSON.parse(readSaved() ?? "{}")).toEqual({ version: 1, step: 0, status: "active" });
+  });
+
+  it("closes step 0 without modifying storage when deferForExternalOpen runs after initialize", () => {
+    const { tour, readSaved } = fixture();
+    tour.initialize();
+    expect(get(tour).open).toBe(true);
+    expect(get(tour).step).toBe(0);
+    tour.deferForExternalOpen();
+    expect(get(tour).open).toBe(false);
+    expect(get(tour).status).toBe("active");
+    expect(readSaved()).toBe(null);
+  });
+
+  it("keeps live chapters open when deferForExternalOpen runs after initialize", () => {
+    const { tour, readSaved } = fixture();
+    tour.initialize();
+    tour.next();
+    expect(get(tour).open).toBe(true);
+    expect(get(tour).step).toBe(1);
+    const savedBefore = readSaved();
+    tour.deferForExternalOpen();
+    expect(get(tour).open).toBe(true);
+    expect(get(tour).step).toBe(1);
+    expect(readSaved()).toBe(savedBefore);
+  });
 });
