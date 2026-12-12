@@ -44,7 +44,7 @@
 </script>
 
 <script lang="ts">
-  import { onDestroy, tick, untrack } from "svelte";
+  import { onDestroy, onMount, tick, untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { interfaceStore } from "../stores/interfaceStore";
   import { invoke } from "../ipc/invoke";
@@ -86,6 +86,13 @@
     githubAlertsCache,
     loadGithubAlerts,
   } from "../health/githubAlerts";
+  import {
+    HEALTH_FOCUS_EVENT,
+    clearLatchedHealthFocus,
+    consumeLatchedHealthFocus,
+    readHealthFocusEvent,
+  } from "../health/healthFocusEvent";
+  import { healthSectionDomId } from "../health/sections";
   import { buildRunnablePlanSteps, type RunnablePlanStep } from "../terminal/tokenize";
   import { PROMPT_LAUNCHERS, terminalLaunchRequests, type PromptLauncher } from "../terminal/launchRequests";
   import { PROVIDER_LABELS } from "../workbench/taskHandoff";
@@ -995,6 +1002,94 @@
   let aiReady = $derived($aiReadiness.ready);
   let aiTarget = $derived(describeAiTarget($aiReadiness));
 
+  // --- Global alert section deep links --------------------------------------
+  // Global alerts (HostLoadSegment, InterruptedAgentsNotice, GitHub alert
+  // toasts) dispatch `waylode:health-focus` via a short-lived latch so they
+  // can target a section even when HealthPanel is still lazy-loading.
+  let pendingFocusSection = $state<string | null>(null);
+  let focusFlashTimer: number | null = null;
+  let focusFlashed: HTMLElement | null = null;
+  let focusRealignTimers: number[] = [];
+  let focusDestroyed = false;
+  const FOCUS_REALIGN_DELAYS_MS = [0, 250];
+  const FOCUS_REALIGN_EVENTS = ["wheel", "touchstart", "keydown"] as const;
+  const FOCUS_FLASH_MS = 1600;
+
+  function clearFocusFlash() {
+    if (focusFlashTimer !== null && typeof window !== "undefined") {
+      window.clearTimeout(focusFlashTimer);
+    }
+    focusFlashTimer = null;
+    focusFlashed?.classList.remove("gp-focus-flash");
+    focusFlashed = null;
+  }
+
+  function clearFocusRealign() {
+    if (typeof window !== "undefined") {
+      for (const timer of focusRealignTimers) window.clearTimeout(timer);
+      for (const event of FOCUS_REALIGN_EVENTS) {
+        window.removeEventListener(event, clearFocusRealign);
+      }
+    }
+    focusRealignTimers = [];
+  }
+
+  /**
+   * Sections above the target can shift height while async cards settle.
+   * Bounded re-alignments keep the target at the top, and any user input
+   * cancels them immediately so the panel never fights manual scrolling.
+   */
+  function keepFocusAligned(section: HTMLElement) {
+    clearFocusRealign();
+    if (typeof window === "undefined") return;
+    for (const delay of FOCUS_REALIGN_DELAYS_MS) {
+      focusRealignTimers.push(
+        window.setTimeout(() => {
+          if (section.isConnected) section.scrollIntoView({ block: "start" });
+        }, delay),
+      );
+    }
+    for (const event of FOCUS_REALIGN_EVENTS) {
+      window.addEventListener(event, clearFocusRealign, { once: true, passive: true });
+    }
+  }
+
+  function revealHealthSection(section: HTMLElement) {
+    section.scrollIntoView({ block: "start" });
+    keepFocusAligned(section);
+    section.focus({ preventScroll: true });
+    clearFocusFlash();
+    section.classList.add("gp-focus-flash");
+    focusFlashed = section;
+    if (typeof window !== "undefined") {
+      focusFlashTimer = window.setTimeout(clearFocusFlash, FOCUS_FLASH_MS);
+    }
+  }
+
+  async function tryResolvePendingFocus(sectionId: string) {
+    if (typeof document === "undefined" || typeof window === "undefined") return;
+    await tick();
+    if (focusDestroyed || pendingFocusSection !== sectionId) return;
+    const target = document.getElementById(healthSectionDomId(sectionId));
+    if (target) {
+      pendingFocusSection = null;
+      revealHealthSection(target);
+      return;
+    }
+    // Once the report has settled, drop a target whose section is not rendered
+    // so it does not trigger an unexpected jump later.
+    if (shownReport && !loading && !pending) {
+      pendingFocusSection = null;
+    }
+  }
+
+  function onHealthFocus(event: Event) {
+    const detail = readHealthFocusEvent(event);
+    if (!detail) return;
+    clearLatchedHealthFocus();
+    pendingFocusSection = detail.sectionId;
+  }
+
   $effect(() => {
     return () => {
       inflight?.cancel();
@@ -1005,6 +1100,46 @@
       copyFlash.dispose();
       planCopyFlash.dispose();
       agentCopyFlash.dispose();
+      focusDestroyed = true;
+      pendingFocusSection = null;
+      clearFocusFlash();
+      clearFocusRealign();
+      if (typeof window !== "undefined") {
+        window.removeEventListener(HEALTH_FOCUS_EVENT, onHealthFocus);
+      }
+    };
+  });
+
+  $effect(() => {
+    const target = pendingFocusSection;
+    // Track visibility-driving state so a target held while `shownReport` is
+    // loading resolves as soon as its section enters the DOM.
+    void shownReport;
+    void loading;
+    void pending;
+    void errorMsg;
+    void dependabot;
+    void codeScanning;
+    void plan;
+    void fixing;
+    if (!target) return;
+    void tryResolvePendingFocus(target);
+  });
+
+  onMount(() => {
+    if (typeof window === "undefined") return;
+    focusDestroyed = false;
+    window.addEventListener(HEALTH_FOCUS_EVENT, onHealthFocus);
+    const latched = consumeLatchedHealthFocus();
+    if (latched) {
+      pendingFocusSection = latched.sectionId;
+    }
+    return () => {
+      focusDestroyed = true;
+      pendingFocusSection = null;
+      window.removeEventListener(HEALTH_FOCUS_EVENT, onHealthFocus);
+      clearFocusFlash();
+      clearFocusRealign();
     };
   });
 
@@ -1033,6 +1168,7 @@
       stepsInflight?.cancel();
       cancelHealthAgentLaunch();
       untrack(() => {
+        pendingFocusSection = null;
         agentNotice = null;
         scanned.path = "";
         secretsReport = null;

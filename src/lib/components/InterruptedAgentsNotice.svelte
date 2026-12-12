@@ -12,6 +12,7 @@
   import { toastStore } from "../stores/toastStore";
   import { repoStore } from "../stores/repoStore";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { dispatchHealthFocus } from "../health/healthFocusEvent";
   import { repoStoreFocus } from "../terminal/sessionFocus";
   import {
     hasUndismissedInterrupted,
@@ -93,6 +94,7 @@
         if (first) await repoStoreFocus.openRepo(first.repo_path);
       }
       repoStore.setActiveTab("insights", "health");
+      dispatchHealthFocus("terminal-incidents");
     } catch (error) {
       toastStore.error(`Couldn't open Health. ${formatError(error)}`);
     }

@@ -12,6 +12,7 @@
   } from "@lucide/svelte";
   import { portal } from "../dom/portal";
   import { bytes } from "../health/hostLoad";
+  import { dispatchHealthFocus } from "../health/healthFocusEvent";
   import {
     bottomBarMetrics,
     popoverDetailModel,
@@ -70,6 +71,7 @@
 
   function openHealthView(): void {
     repoStore.setActiveTab("insights", "health");
+    dispatchHealthFocus("host-load");
     closePanel(false);
   }
 

@@ -104,8 +104,18 @@ describe("HealthPanel source contracts", () => {
     const required = [
       "inflight?.cancel();", "dependabotInflight?.cancel();", "fixInflight?.cancel();", "stepsInflight?.cancel();",
       "copyFlash.dispose();", "planCopyFlash.dispose();", "agentCopyFlash.dispose();",
+      "clearFocusFlash();", "clearFocusRealign();", "window.removeEventListener(HEALTH_FOCUS_EVENT, onHealthFocus);",
     ];
     expect(required.filter((line) => !teardown.includes(line))).toEqual([]);
+  });
+
+  it("wires the waylode:health-focus window listener, latch drain, and bounded focus reveal", () => {
+    expect(source).toContain("window.addEventListener(HEALTH_FOCUS_EVENT, onHealthFocus);");
+    expect(source).toContain("consumeLatchedHealthFocus()");
+    expect(source).toContain("clearLatchedHealthFocus()");
+    expect(source).toContain('section.scrollIntoView({ block: "start" });');
+    expect(source).toContain("section.focus({ preventScroll: true });");
+    expect(source).toContain('section.classList.add("gp-focus-flash");');
   });
 });
 

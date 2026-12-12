@@ -24,6 +24,12 @@ import { hostLoadStatusFixture, idleReportFixture, leaseStatusFixture, previousB
 import { refreshHostLoad } from "../src/lib/stores/hostLoadStore";
 import { DEFAULT_MANVI_STEWARD_SETTINGS, refreshManviSteward, resolveEffectiveStewardPolicy } from "../src/lib/stores/stewardStore";
 import { manviFocusRequest, takeManviFocus } from "../src/lib/ui/manviFocus";
+import {
+  clearLatchedHealthFocus,
+  consumeLatchedHealthFocus,
+  dispatchHealthFocus,
+  HEALTH_FOCUS_TTL_MS,
+} from "../src/lib/health/healthFocusEvent";
 import { formatAuditCoverage, dependabotBadgeClass } from "../src/lib/health/format";
 
 const REPO = "/fixture/GitPulse";
@@ -549,6 +555,65 @@ export async function runHealthChecks(ctx) {
       knobs.secrets = null;
       setMode("findings");
     }
+
+    // ---- Global alert health-focus handoff (latch + live event + deferred + expiry) ---
+    await switchTo(REPO);
+    await settle();
+    clearLatchedHealthFocus();
+    // 1. Live event while HealthPanel is mounted targets dependabot and clears latch.
+    dispatchHealthFocus("dependabot");
+    await until(() => document.activeElement?.id === "health-section-dependabot");
+    check("live waylode:health-focus focuses and flashes dependabot and clears the latch", () =>
+      document.activeElement?.id === "health-section-dependabot"
+        && section("dependabot")?.classList.contains("gp-focus-flash") === true
+        && consumeLatchedHealthFocus() === null);
+
+    // 2. Live event targets code-scanning and terminal-incidents.
+    dispatchHealthFocus("code-scanning");
+    await until(() => document.activeElement?.id === "health-section-code-scanning");
+    check("live waylode:health-focus focuses and flashes code-scanning", () =>
+      document.activeElement?.id === "health-section-code-scanning"
+        && section("code-scanning")?.classList.contains("gp-focus-flash") === true);
+
+    dispatchHealthFocus("terminal-incidents");
+    await until(() => document.activeElement?.id === "health-section-terminal-incidents");
+    check("live waylode:health-focus focuses and flashes terminal-incidents", () =>
+      document.activeElement?.id === "health-section-terminal-incidents"
+        && section("terminal-incidents")?.classList.contains("gp-focus-flash") === true);
+
+    // 3. Latched event dispatched before HealthPanel mounts drains on mount and focuses host-load.
+    await detach();
+    dispatchHealthFocus("host-load");
+    await attach();
+    await until(() => document.activeElement?.id === "health-section-host-load");
+    check("latched waylode:health-focus drains on mount and focuses host-load", () =>
+      document.activeElement?.id === "health-section-host-load"
+        && section("host-load")?.classList.contains("gp-focus-flash") === true
+        && consumeLatchedHealthFocus() === null);
+
+    // 4. Latched event held while shownReport is still loading resolves once the section renders.
+    await detach();
+    knobs.scanDelay = 250;
+    await repoStore.openRepo("/fixture/DeferredFocus");
+    dispatchHealthFocus("terminal-incidents");
+    await attach();
+    await until(() => document.activeElement?.id === "health-section-terminal-incidents");
+    knobs.scanDelay = 0;
+    check("latched waylode:health-focus waits for shownReport to load before focusing terminal-incidents", () =>
+      document.activeElement?.id === "health-section-terminal-incidents"
+        && section("terminal-incidents")?.classList.contains("gp-focus-flash") === true);
+
+    // 5. Expired latched event does not focus or flash on mount.
+    await detach();
+    dispatchHealthFocus("host-load", () => Date.now() - HEALTH_FOCUS_TTL_MS - 100);
+    await attach();
+    await wait(120);
+    check("expired latched waylode:health-focus does not focus or flash on mount", () =>
+      document.activeElement?.id !== "health-section-host-load"
+        && section("host-load")?.classList.contains("gp-focus-flash") !== true);
+    clearLatchedHealthFocus();
+    await switchTo(REPO);
+    await settle();
   } finally {
     window.__gpStubs.clear("clipboard");
     reset();

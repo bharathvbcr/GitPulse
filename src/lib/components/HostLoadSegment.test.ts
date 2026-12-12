@@ -168,6 +168,7 @@ describe("HostLoadSegment", () => {
     expect(source).toContain('place: "above" as const');
     expect(source).toContain('align: "end" as const');
     expect(source).toContain('repoStore.setActiveTab("insights", "health")');
+    expect(source).toContain('dispatchHealthFocus("host-load")');
     expect(source).toContain("pollHostLoad()");
     expect(source).toContain("openHealthBtnEl?.focus()");
     expect(source).toContain("{#if bar.visible && open && panelModel}");
