@@ -1,7 +1,20 @@
+<script module lang="ts">
+  import type { ViewLoader } from "../LazyView.svelte";
+
+  const loadSearchInspector: ViewLoader = () =>
+    import("../insights/InsightsSearchInspector.svelte");
+</script>
+
 <script lang="ts">
   import { untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { pulseStore } from "../../pulse/pulseStore";
+  import {
+    openPulseInspector,
+    pulseInspector,
+    togglePulseInspector,
+  } from "../../pulse/pulseInspector";
+  import LazyView from "../LazyView.svelte";
   import PageHeader from "../PageHeader.svelte";
   import PulseHeatmap from "./PulseHeatmap.svelte";
   import PulseRhythm from "./PulseRhythm.svelte";
@@ -24,6 +37,7 @@
   import { coverageMetric, locMetric, totalCodeLines } from "../../metrics/repoMetrics";
   import type { MetricSnapshot } from "../../metrics/freshness";
   import {
+    Activity,
     AlertCircle,
     Download,
     Flame,
@@ -31,6 +45,7 @@
     Mail,
     RefreshCw,
     Rocket,
+    Search,
     Users,
   } from "@lucide/svelte";
 
@@ -333,6 +348,34 @@
 
       <button
         type="button"
+        class="gp-btn aria-pressed:bg-accent/12 aria-pressed:border-accent/65 aria-pressed:text-accent"
+        data-variant="secondary"
+        data-size="sm"
+        aria-pressed={$pulseInspector === "fts"}
+        data-testid="insights-fts-toggle"
+        title="Cross-Session FTS5 Search"
+        onclick={() => togglePulseInspector("fts")}
+      >
+        <Search size={12} />
+        <span>FTS5 Search</span>
+      </button>
+
+      <button
+        type="button"
+        class="gp-btn aria-pressed:bg-accent/12 aria-pressed:border-accent/65 aria-pressed:text-accent"
+        data-variant="secondary"
+        data-size="sm"
+        aria-pressed={$pulseInspector === "mcp"}
+        data-testid="insights-mcp-toggle"
+        title="Live MCP Call Inspector"
+        onclick={() => togglePulseInspector("mcp")}
+      >
+        <Activity size={12} />
+        <span>MCP Inspector</span>
+      </button>
+
+      <button
+        type="button"
         onclick={() => (exportModalOpen = true)}
         disabled={!report}
         class="gp-btn"
@@ -359,6 +402,15 @@
   </PageHeader>
 
   <div class="gp-page flex flex-col">
+  {#if $pulseInspector !== null}
+    <div class="px-6 pt-5" data-testid="pulse-inspector-panel">
+      <LazyView
+        load={loadSearchInspector}
+        name="Search & MCP Inspector"
+        props={{ initialTab: $pulseInspector, onTabChange: openPulseInspector }}
+      />
+    </div>
+  {/if}
   {#if report?.truncated}
     <div class="mx-6 mt-4">
       <div class="gp-notice" data-tone="warn" role="status">

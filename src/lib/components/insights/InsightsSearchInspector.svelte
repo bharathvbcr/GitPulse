@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { untrack } from "svelte";
   import { Activity, FileCode, RefreshCw, Search } from "@lucide/svelte";
   import {
     formatPayloadBytes,
@@ -12,7 +12,13 @@
   import { currentRepoPath } from "../../stores/repoStore";
   import { formatError } from "../../ui/formatError";
 
-  let { initialTab = "fts" }: { initialTab?: "fts" | "mcp" } = $props();
+  let {
+    initialTab = "fts",
+    onTabChange,
+  }: {
+    initialTab?: "fts" | "mcp";
+    onTabChange?: (tab: "fts" | "mcp") => void;
+  } = $props();
 
   let tabOverride = $state<"fts" | "mcp" | null>(null);
   const tab = $derived(tabOverride ?? initialTab);
@@ -35,9 +41,19 @@
     tabOverride = null;
   });
 
-  onMount(() => {
-    if (tab === "mcp") void refreshInspector();
+  $effect(() => {
+    if (tab !== "mcp") return;
+    untrack(() => {
+      if (!snapshot && !mcpLoading && !mcpError) {
+        void refreshInspector();
+      }
+    });
   });
+
+  function selectTab(next: "fts" | "mcp") {
+    tabOverride = next;
+    onTabChange?.(next);
+  }
 
   async function handleFtsSearch(event: SubmitEvent) {
     event.preventDefault();
@@ -76,7 +92,7 @@
         class="gp-seg-btn inline-flex items-center gap-1.5"
         aria-pressed={tab === "fts"}
         data-active={tab === "fts"}
-        onclick={() => (tabOverride = "fts")}
+        onclick={() => selectTab("fts")}
       >
         <Search size={12} />
         <span>Cross-Session FTS5 Search</span>
@@ -86,10 +102,7 @@
         class="gp-seg-btn inline-flex items-center gap-1.5"
         aria-pressed={tab === "mcp"}
         data-active={tab === "mcp"}
-        onclick={() => {
-          tabOverride = "mcp";
-          if (!snapshot) void refreshInspector();
-        }}
+        onclick={() => selectTab("mcp")}
       >
         <Activity size={12} />
         <span>Live MCP Call Inspector</span>

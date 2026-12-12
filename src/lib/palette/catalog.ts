@@ -1,5 +1,5 @@
 import { get } from "svelte/store";
-import { Bot, Bug, Compass, MessagesSquare, CircleUserRound, Download, FileCode, FolderGit2, FolderOpen, GitBranch, GitCommit, Keyboard, Layers, LayoutGrid, Lock, Moon, Percent, Plug, Plus, RefreshCw, Search, Settings, SquareArrowOutUpRight, Terminal, Trash2, Upload, Wrench, X } from "@lucide/svelte";
+import { Activity, Bot, Bug, Compass, MessagesSquare, CircleUserRound, Download, FileCode, FolderGit2, FolderOpen, GitBranch, GitCommit, Keyboard, Layers, LayoutGrid, Lock, Moon, Percent, Plug, Plus, RefreshCw, Search, Settings, SquareArrowOutUpRight, Terminal, Trash2, Upload, Wrench, X } from "@lucide/svelte";
 import { repoStore, type MutationTarget, type RepoState } from "../stores/repoStore";
 import { themeStore } from "../stores/themeStore";
 import { interfaceStore } from "../stores/interfaceStore";
@@ -20,6 +20,7 @@ import { PALETTE_MODES, type PaletteItem, type PaletteMode } from "./model";
 import { MANVI_FOCUS_LIST, type ManviFocusId } from "../ui/manviFocus";
 import { openManviFocus } from "../ui/openManviFocus";
 import { openConflicts } from "../ui/workConflicts";
+import { openPulseInspector } from "../pulse/pulseInspector";
 import { policyActivityVisible } from "../harness/policyActivityVisible";
 import { maviStore } from "../mavi/store.svelte";
 import { composeMaviThread, showMaviThread } from "../mavi/navigate";
@@ -244,6 +245,36 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
       disabledReason: unavailable ?? (state.selectedFilePath ? undefined : "Open a file in Explorer first"),
       action: () => openSuspectsFor(state.selectedFilePath),
     }] : []),
+    ...(view.id === "insights" ? [
+      {
+        id: "insights:fts-search",
+        label: "Cross-Session FTS5 Search — search agent transcripts and ledger",
+        description: "Insights → Pulse → FTS5 Search · Full-text search across agent transcripts, ledger events, and turn checkpoints.",
+        keywords: "Insights Pulse FTS5 search provenance transcripts ledger sessions",
+        category: "Views",
+        icon: Search,
+        disabledReason: unavailable,
+        action: () => {
+          interfaceStore.setGlobalSurface("repository");
+          repoStore.setActiveTab("insights", "pulse");
+          openPulseInspector("fts");
+        },
+      },
+      {
+        id: "insights:mcp-inspector",
+        label: "Live MCP Call Inspector — inspect recent MCP tool calls",
+        description: "Insights → Pulse → MCP Inspector · Inspect recent MCP tool calls, latency, payload sizes, and bounds.",
+        keywords: "Insights Pulse MCP inspector calls tools latency provenance",
+        category: "Views",
+        icon: Activity,
+        disabledReason: unavailable,
+        action: () => {
+          interfaceStore.setGlobalSurface("repository");
+          repoStore.setActiveTab("insights", "pulse");
+          openPulseInspector("mcp");
+        },
+      },
+    ] : []),
     // Resolve and Policy were sections of Work, and the palette was one of
     // their doors. Their content moved to the surfaces that own its subject,
     // so the registry derives no command for them; these keep a reader who

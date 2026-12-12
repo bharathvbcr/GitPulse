@@ -1,7 +1,15 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { get } from "svelte/store";
 import { describe, expect, it } from "vitest";
+import {
+  closePulseInspector,
+  openPulseInspector,
+  pulseInspector,
+  resetPulseInspector,
+  togglePulseInspector,
+} from "../../pulse/pulseInspector";
 
 const source = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "PulseView.svelte"),
@@ -143,5 +151,44 @@ describe("PulseView diagnostics affordance", () => {
   it("hands each secondary failure to the panel that owns it", () => {
     expect(source).toContain("error={knowledgeError}");
     expect(source).toContain("error={doraError}");
+  });
+});
+
+describe("PulseView provenance and MCP inspector controls", () => {
+  it("places FTS5 Search and MCP Inspector toggles inside PageHeader actions", () => {
+    const actionsStart = source.indexOf("{#snippet actions()}");
+    const actionsEnd = source.indexOf("{/snippet}", actionsStart);
+    expect(actionsStart).toBeGreaterThan(-1);
+    const actionsBlock = source.slice(actionsStart, actionsEnd);
+    expect(actionsBlock).toContain('data-testid="insights-fts-toggle"');
+    expect(actionsBlock).toContain("FTS5 Search");
+    expect(actionsBlock).toContain('data-testid="insights-mcp-toggle"');
+    expect(actionsBlock).toContain("MCP Inspector");
+  });
+
+  it("lazily loads InsightsSearchInspector inside the body without a bg-surface band", () => {
+    expect(source).toContain('<script module lang="ts">');
+    expect(source).toContain('import("../insights/InsightsSearchInspector.svelte")');
+    expect(source).toContain("load={loadSearchInspector}");
+    expect(source).not.toMatch(/import\s+InsightsSearchInspector\s+from/);
+    const panelStart = source.indexOf('data-testid="pulse-inspector-panel"');
+    expect(panelStart).toBeGreaterThan(-1);
+    const panelTag = source.slice(source.lastIndexOf("<", panelStart), source.indexOf(">", panelStart) + 1);
+    expect(panelTag).not.toMatch(/\bbg-surface(\/\d+)?\b/);
+  });
+
+  it("toggles and switches pulseInspector tabs cleanly", () => {
+    resetPulseInspector();
+    expect(get(pulseInspector)).toBeNull();
+    togglePulseInspector("fts");
+    expect(get(pulseInspector)).toBe("fts");
+    togglePulseInspector("mcp");
+    expect(get(pulseInspector)).toBe("mcp");
+    togglePulseInspector("mcp");
+    expect(get(pulseInspector)).toBeNull();
+    openPulseInspector("fts");
+    expect(get(pulseInspector)).toBe("fts");
+    closePulseInspector();
+    expect(get(pulseInspector)).toBeNull();
   });
 });

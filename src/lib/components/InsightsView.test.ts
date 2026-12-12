@@ -65,4 +65,12 @@ describe("InsightsView", () => {
       });
     }
   });
+
+  it("renders no Provenance strip or bg-surface band above ViewSectionPanel", () => {
+    expect(source).not.toContain("Provenance");
+    expect(source).not.toContain("InsightsSearchInspector");
+    expect(source).not.toContain("toolsMode");
+    expect(source).not.toMatch(/\bbg-surface(\/\d+)?\b/);
+    expect(source).toMatch(/<div class="flex-1 flex flex-col min-h-0">\s*<ViewSectionPanel/);
+  });
 });

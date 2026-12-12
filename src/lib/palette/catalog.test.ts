@@ -15,6 +15,7 @@ import { promptQuickCommit } from "../commit/quickCommit";
 import { LAUNCHERS } from "../terminal/tabs";
 import { terminalLaunchRequests } from "../terminal/launchRequests";
 import { explorerLens, resetExplorerLens } from "../files/explorerLens";
+import { pulseInspector, resetPulseInspector } from "../pulse/pulseInspector";
 import { takeManviFocus } from "../ui/manviFocus";
 import { harnessStore } from "../stores/harnessStore";
 
@@ -100,6 +101,31 @@ describe("command catalog and context", () => {
     expect(sections[0]?.label).toBe("Scan dependencies and secrets");
     await sections[0]?.action();
     expect(navigate).toHaveBeenLastCalledWith("insights", "health");
+  });
+  it("opens Insights Pulse with the requested inspector tab for insights:fts-search and insights:mcp-inspector", async () => {
+    const navigate = vi.spyOn(repoStore, "setActiveTab").mockImplementation(() => {});
+    const surface = vi.spyOn(interfaceStore, "setGlobalSurface").mockImplementation(() => {});
+    resetPulseInspector();
+    const commands = buildCommands(ready(), () => {});
+    const fts = commands.find(command => command.id === "insights:fts-search");
+    expect(fts?.label).toContain("FTS5 Search");
+    expect(fts?.disabledReason).toBeUndefined();
+    await fts?.action();
+    expect(surface).toHaveBeenLastCalledWith("repository");
+    expect(navigate).toHaveBeenLastCalledWith("insights", "pulse");
+    expect(get(pulseInspector)).toBe("fts");
+
+    const mcp = commands.find(command => command.id === "insights:mcp-inspector");
+    expect(mcp?.label).toContain("MCP Call Inspector");
+    expect(mcp?.disabledReason).toBeUndefined();
+    await mcp?.action();
+    expect(surface).toHaveBeenLastCalledWith("repository");
+    expect(navigate).toHaveBeenLastCalledWith("insights", "pulse");
+    expect(get(pulseInspector)).toBe("mcp");
+
+    expect(buildCommands(snapshot({ currentPath: null }), () => {}).find(command => command.id === "insights:fts-search")?.disabledReason).toBeTruthy();
+    expect(buildCommands(snapshot({ currentPath: null }), () => {}).find(command => command.id === "insights:mcp-inspector")?.disabledReason).toBeTruthy();
+    resetPulseInspector();
   });
   it("keeps a door to the conflicts now that Resolve leads Overview", async () => {
     // Resolve had its own command, then a section of Policy. Folding both
