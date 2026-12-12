@@ -1390,7 +1390,7 @@ fn outcome_count(line: &str) -> u64 {
 /// `ESC \`), an escape with intermediate bytes (`ESC ( B`), any other two-byte
 /// escape (`ESC 7`), and a lone trailing ESC. Ending an escape at the first
 /// letter instead would stop inside a hyperlink URL and eat the text after it.
-fn strip_ansi(text: &str) -> String {
+pub(crate) fn strip_ansi(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {

@@ -4228,13 +4228,6 @@ pub fn turn_checkpoint_settings_in(dir: &Path) -> TurnCheckpointSettings {
         .unwrap_or_default()
 }
 
-pub fn set_turn_checkpoint_settings(next: TurnCheckpointSettings) -> Result<(), String> {
-    update(|cfg| {
-        cfg.turn_checkpoints = next;
-        Ok(())
-    })
-}
-
 /// Stores the switches and the thresholds. A threshold that fails validation
 /// is refused with the reason, so the Settings row can show it; nothing is
 /// written then.
