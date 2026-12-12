@@ -1563,6 +1563,7 @@
         const lsThreadA = makeAskThread("ls-ask-a", "Review Load State Machine", "decide");
         const lsThreadB = makeAskThread("ls-ask-b", "Verify Repo B Handoff", "answer");
 
+        let lsAnswerPlan = null;
         t5InboxHandler = {
           read: async (args) => {
             const rp = args.repoPath;
@@ -1576,6 +1577,29 @@
           send: async () => {
             throw new Error("send rejected");
           },
+          post: async () => {
+            throw new Error("post rejected");
+          },
+          answer: async (args) => {
+            if (lsAnswerPlan) {
+              const fn = lsAnswerPlan;
+              lsAnswerPlan = null;
+              return await fn(args);
+            }
+            return {
+              ok: true,
+              message: {
+                seq: 99,
+                from_agent: "developer",
+                to_agent: "claude-worker",
+                kind: "reply",
+                body: args.body,
+                branch: null,
+                created_at_ms: Date.now(),
+                thread_key: args.threadKey,
+              },
+            };
+          },
         };
 
         const initDeferred = makeDeferred();
@@ -1587,9 +1611,10 @@
         try {
           const lsRoot = () => lsContainer.querySelector("[data-testid=agent-inbox]");
 
-          // 1. Initial load pending: renders Skeleton instead of "No threads found"
+          // 1. Initial load pending: renders 3 card Skeleton placeholders instead of "No threads found"
           await until(() => !!lsRoot()?.querySelector("[data-testid=inbox-loading-skeleton]"), "Initial load did not render Skeleton");
-          const initialHasSkeleton = !!lsRoot().querySelector("[data-testid=inbox-loading-skeleton] [role=status]");
+          const initialHasSkeleton = !!lsRoot().querySelector("[data-testid=inbox-loading-skeleton] [role=status]")
+            && lsRoot().querySelectorAll("[data-testid=inbox-loading-skeleton] [role=status] > .shadow-card").length === 3;
           const initialNoFalseEmpty = !(lsRoot().textContent ?? "").includes("No threads found");
 
           // 2. Reject initial load: renders EmptyState error card with headline, reason, and Try again
@@ -1656,20 +1681,81 @@
             filteredText.includes("Active filters matched no threads")
             && clearFiltersBtn?.textContent?.trim() === "Clear filters");
 
-          // 6. Mutation error does not replace loaded threads or show read-retry button
+          // 6. Real IPC mutation failure (cmd_inbox_post rejection) does not replace loaded threads or show read-retry button
           lsRoot().querySelector("[data-testid=new-ask-btn]").click();
           await settle();
+          const askTypeSelect = lsRoot().querySelector("[data-testid=new-ask-drawer] select");
+          askTypeSelect.value = "answer";
+          askTypeSelect.dispatchEvent(new Event("change", { bubbles: true }));
+          await settle();
+          const askTitleInput = lsRoot().querySelector("[data-testid=new-ask-drawer] input[placeholder='Question or ask title…']");
+          askTitleInput.value = "Verify rejected post mutation";
+          askTitleInput.dispatchEvent(new Event("input", { bubbles: true }));
+          await settle();
           lsRoot().querySelector("[data-testid=submit-new-ask-btn]").click();
-          await until(() => !!lsRoot()?.querySelector("[role=alert]"), "Validation mutation error did not show alert banner");
+          await until(() => (lsRoot()?.querySelector("[role=alert]")?.textContent ?? "").includes("post rejected"), "Rejected post mutation did not show alert banner");
           const mutationBannerNoRetry = !lsRoot().querySelector("[data-testid=inbox-error-retry-btn]");
           const mutationKeptThreads = (lsRoot().textContent ?? "").includes("Review Load State Machine")
             && !lsRoot().querySelector("[data-testid=inbox-error-state]");
+
+          // 6b. Validation/mutation error set while a refresh is in flight is preserved when the refresh completes
+          const preserveReadDeferred = makeDeferred();
+          lsReadPlan.set(LS_REPO_A, [() => preserveReadDeferred.promise]);
+          lsRoot().querySelector("[aria-label='Refresh inbox']").click();
+          await settle();
+          preserveReadDeferred.resolve(snapFor(LS_REPO_A, [lsThreadA]));
+          await settle();
+          await wait(20);
+          const mutationErrorPreservedAcrossRead = (lsRoot()?.querySelector("[role=alert]")?.textContent ?? "").includes("post rejected")
+            && !lsRoot().querySelector("[data-testid=inbox-error-retry-btn]");
+
           lsRoot().querySelector("[aria-label='Dismiss error']").click();
           lsRoot().querySelector("[data-testid=new-ask-btn]").click();
           await settle();
 
-          check("AgentInbox: mutation error keeps loaded threads and does not show inbox-read Try again button", () =>
-            mutationBannerNoRetry && mutationKeptThreads);
+          check("AgentInbox: rejected post mutation keeps loaded threads, omits inbox-read Try again, and survives concurrent read completion", () =>
+            mutationBannerNoRetry && mutationKeptThreads && mutationErrorPreservedAcrossRead);
+
+          // 6c. Concurrent refresh during answer does not wedge busy or overwrite the answered thread with a stale snapshot
+          const staleRefreshDeferred = makeDeferred();
+          const answerDeferred = makeDeferred();
+          lsReadPlan.set(LS_REPO_A, [() => staleRefreshDeferred.promise]);
+          lsAnswerPlan = () => answerDeferred.promise;
+
+          // Start a manual refresh, then submit an answer on lsThreadA while refresh is still pending
+          lsRoot().querySelector("[aria-label='Refresh inbox']").click();
+          await settle();
+          const optionBtn = lsRoot().querySelector("[data-testid^='decide-option-']");
+          optionBtn.click();
+          await settle();
+          lsRoot().querySelector("[data-testid=confirm-decision-btn]").click();
+          await settle();
+
+          // Complete the answer first, then resolve the older pre-answer refresh snapshot
+          answerDeferred.resolve({
+            ok: true,
+            message: {
+              seq: 10,
+              from_agent: "developer",
+              to_agent: "claude-worker",
+              kind: "reply",
+              body: "Decision selected: Option A",
+              branch: null,
+              created_at_ms: Date.now(),
+              thread_key: lsThreadA.thread_key,
+            },
+          });
+          await until(() => (lsRoot()?.textContent ?? "").includes("Response sent to agent"), "Answer did not complete");
+          staleRefreshDeferred.resolve(snapFor(LS_REPO_A, [makeAskThread("ls-ask-a", "Review Load State Machine", "decide")]));
+          await settle();
+          await wait(20);
+
+          const refreshReenabledAfterConcurrentAnswer = lsRoot().querySelector("[aria-label='Refresh inbox']")?.disabled === false;
+          const answerNotOverwrittenByStaleRead = !lsRoot().querySelector("[data-testid=confirm-decision-btn]")
+            && (lsRoot().textContent ?? "").includes("Decision selected: Option A");
+
+          check("AgentInbox: concurrent refresh does not wedge busy or overwrite an answered thread with a stale snapshot", () =>
+            refreshReenabledAfterConcurrentAnswer && answerNotOverwrittenByStaleRead);
 
           // 7. Repo switch shows Skeleton (not "No threads found"), and stale rejected read from previous repo cannot overwrite active repo
           const staleRepoBDeferred = makeDeferred();

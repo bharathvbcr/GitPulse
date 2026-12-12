@@ -569,6 +569,7 @@ describe("AgentInbox", () => {
     expect(html).toContain('data-testid="inbox-loading-skeleton"');
     expect(html).toContain('role="status"');
     expect(html).toContain('data-skeleton-shown="false"');
+    expect(html.match(/shadow-card/g)?.length).toBe(3);
     expect(html).not.toContain("No threads found");
     expect(html).not.toContain('data-testid="empty-threads"');
   });

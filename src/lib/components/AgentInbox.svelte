@@ -160,7 +160,13 @@
     }
   });
 
+  /** Upper bound for `cmd_inbox_read` so a hung native read surfaces the retry UI instead of loading forever. */
+  const INBOX_READ_DEADLINE_MS = 15_000;
+
   let lastLoadedRepoPath: string | undefined = undefined;
+  /** Advances only on repository switches so mutations never drop `busy` cleanup due to a same-repo refresh. */
+  let repoEpoch = 0;
+  /** Advances on every read start and local mutation commit to reject stale `cmd_inbox_read` snapshots. */
   let refreshEpoch = 0;
   let inFlightRefreshRepo: string | null = null;
 
@@ -174,6 +180,7 @@
     const activeRepo = repoPath;
     if (!initialThreads && activeRepo !== lastLoadedRepoPath) {
       lastLoadedRepoPath = activeRepo;
+      repoEpoch += 1;
       refreshEpoch += 1;
       inFlightRefreshRepo = null;
       loadState = activeRepo ? "loading" : "idle";
@@ -327,6 +334,13 @@
     searchQuery = "";
   }
 
+  /** Invalidate any in-flight inbox read so an older snapshot cannot overwrite a newer local mutation. */
+  function invalidatePendingRefresh() {
+    refreshEpoch += 1;
+    inFlightRefreshRepo = null;
+    refreshing = false;
+  }
+
   export async function refreshInbox(): Promise<void> {
     const requestedRepo = repoPath;
     if (!requestedRepo) return;
@@ -336,13 +350,14 @@
     if (threads.length === 0 && loadState !== "error") {
       loadState = "loading";
     }
-    if (!errorFromRead) {
-      error = "";
-    }
     try {
-      const res = await invoke<InboxSnapshot>("cmd_inbox_read", {
-        repoPath: requestedRepo,
-      });
+      const res = await invoke<InboxSnapshot>(
+        "cmd_inbox_read",
+        {
+          repoPath: requestedRepo,
+        },
+        { deadlineMs: INBOX_READ_DEADLINE_MS }
+      );
       if (epoch !== refreshEpoch || requestedRepo !== repoPath) {
         return;
       }
@@ -362,8 +377,10 @@
       }
       handoffs = res?.handoffs ?? [];
       readError = null;
-      errorFromRead = false;
-      error = "";
+      if (errorFromRead) {
+        errorFromRead = false;
+        error = "";
+      }
       loadState = "ready";
     } catch (err: unknown) {
       if (epoch !== refreshEpoch || requestedRepo !== repoPath) {
@@ -372,12 +389,16 @@
       const copy = describeFailure({ verb: "load", object: "inbox threads" }, err);
       readError = copy;
       if (threads.length === 0) {
-        errorFromRead = false;
-        error = "";
+        if (errorFromRead) {
+          errorFromRead = false;
+          error = "";
+        }
         loadState = "error";
       } else {
-        errorFromRead = true;
-        error = copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
+        if (!error || errorFromRead) {
+          errorFromRead = true;
+          error = copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
+        }
         loadState = "ready";
       }
     } finally {
@@ -461,7 +482,7 @@
     const targetThread = selectedThread;
     if (!targetThread) return;
     const targetRepo = repoPath;
-    const startEpoch = refreshEpoch;
+    const startRepoEpoch = repoEpoch;
     busy = true;
     clearError();
     notice = "";
@@ -491,13 +512,15 @@
       }
 
       notifyInboxChanged();
-      if (targetRepo !== repoPath || startEpoch !== refreshEpoch) {
+      if (targetRepo !== repoPath || startRepoEpoch !== repoEpoch) {
         return;
       }
 
+      invalidatePendingRefresh();
+      const currentTarget = threads.find((t) => t.thread_key === targetKey);
       const now = Date.now();
       const newMsg: BusMessage = persistedMsg ?? {
-        seq: (targetThread.latest_msg?.seq ?? 0) + 1,
+        seq: ((currentTarget ?? targetThread).latest_msg?.seq ?? 0) + 1,
         from_agent: "developer",
         to_agent: targetAgent,
         kind: "reply",
@@ -507,19 +530,27 @@
         thread_key: targetKey,
       };
 
-      targetThread.status = "answered";
-      targetThread.updated_at_ms = newMsg.created_at_ms;
-      targetThread.latest_msg = newMsg;
-      targetThread.messages = [...targetThread.messages, newMsg];
-      threads = [...threads];
+      if (currentTarget) {
+        threads = threads.map((t) =>
+          t.thread_key === targetKey
+            ? {
+                ...t,
+                status: "answered",
+                updated_at_ms: newMsg.created_at_ms,
+                latest_msg: newMsg,
+                messages: [...t.messages, newMsg],
+              }
+            : t
+        );
+      }
 
       notice = "Response sent to agent";
     } catch (err: unknown) {
-      if (targetRepo === repoPath && startEpoch === refreshEpoch) {
+      if (targetRepo === repoPath && startRepoEpoch === repoEpoch) {
         setError(failure("send", "the response", err));
       }
     } finally {
-      if (startEpoch === refreshEpoch) {
+      if (startRepoEpoch === repoEpoch) {
         busy = false;
       }
     }
@@ -556,7 +587,7 @@
     const targetThread = selectedThread;
     if (!targetThread) return;
     const targetRepo = repoPath;
-    const startEpoch = refreshEpoch;
+    const startRepoEpoch = repoEpoch;
     busy = true;
     clearError();
     try {
@@ -578,13 +609,15 @@
       }
 
       notifyInboxChanged();
-      if (targetRepo !== repoPath || startEpoch !== refreshEpoch) {
+      if (targetRepo !== repoPath || startRepoEpoch !== repoEpoch) {
         return;
       }
 
+      invalidatePendingRefresh();
+      const currentTarget = threads.find((t) => t.thread_key === targetKey);
       const now = Date.now();
       const withdrawMsg: BusMessage = persistedMsg ?? {
-        seq: (targetThread.latest_msg?.seq ?? 0) + 1,
+        seq: ((currentTarget ?? targetThread).latest_msg?.seq ?? 0) + 1,
         from_agent: "developer",
         to_agent: targetThread.from_agent,
         kind: "withdraw",
@@ -594,21 +627,29 @@
         thread_key: targetKey,
       };
 
-      targetThread.status = "withdrawn";
-      targetThread.updated_at_ms = withdrawMsg.created_at_ms;
-      targetThread.latest_msg = withdrawMsg;
-      targetThread.messages = [...targetThread.messages, withdrawMsg];
-      threads = [...threads];
+      if (currentTarget) {
+        threads = threads.map((t) =>
+          t.thread_key === targetKey
+            ? {
+                ...t,
+                status: "withdrawn",
+                updated_at_ms: withdrawMsg.created_at_ms,
+                latest_msg: withdrawMsg,
+                messages: [...t.messages, withdrawMsg],
+              }
+            : t
+        );
+      }
 
       isWithdrawing = false;
       withdrawReason = "";
       notice = "Ask withdrawn";
     } catch (err: unknown) {
-      if (targetRepo === repoPath && startEpoch === refreshEpoch) {
+      if (targetRepo === repoPath && startRepoEpoch === repoEpoch) {
         setError(failure("withdraw", "the ask", err));
       }
     } finally {
-      if (startEpoch === refreshEpoch) {
+      if (startRepoEpoch === repoEpoch) {
         busy = false;
       }
     }
@@ -621,8 +662,7 @@
       return;
     }
     const targetRepo = repoPath;
-    const startEpoch = refreshEpoch;
-    let expectedEpoch = startEpoch;
+    const startRepoEpoch = repoEpoch;
     busy = true;
     clearError();
     notice = "";
@@ -680,10 +720,9 @@
           branch: newAskBranch.trim() || undefined,
         });
         notifyInboxChanged();
-        if (targetRepo !== repoPath || startEpoch !== refreshEpoch) {
+        if (targetRepo !== repoPath || startRepoEpoch !== repoEpoch) {
           return;
         }
-        expectedEpoch = refreshEpoch + 1;
         await refreshInbox();
       } else {
         const now = Date.now();
@@ -714,7 +753,7 @@
         notifyInboxChanged();
       }
 
-      if (targetRepo !== repoPath || refreshEpoch !== expectedEpoch) {
+      if (targetRepo !== repoPath || startRepoEpoch !== repoEpoch) {
         return;
       }
       selectedThreadKey = threadKey;
@@ -726,11 +765,11 @@
       newAskSummary = "";
       notice = "Structured ask posted to coordination bus";
     } catch (err: unknown) {
-      if (targetRepo === repoPath && startEpoch === refreshEpoch) {
+      if (targetRepo === repoPath && startRepoEpoch === repoEpoch) {
         setError(failure("post", "the structured ask", err));
       }
     } finally {
-      if (expectedEpoch === refreshEpoch) {
+      if (startRepoEpoch === repoEpoch) {
         busy = false;
       }
     }
@@ -747,8 +786,7 @@
       setError("Select a repository before filing decomposed tasks");
       return;
     }
-    const startEpoch = refreshEpoch;
-    let expectedEpoch = startEpoch;
+    const startRepoEpoch = repoEpoch;
     busy = true;
     clearError();
     notice = "";
@@ -762,12 +800,11 @@
         branch: breakdownBranch.trim() || undefined,
       });
       notifyInboxChanged();
-      if (targetRepo !== repoPath || startEpoch !== refreshEpoch) {
+      if (targetRepo !== repoPath || startRepoEpoch !== repoEpoch) {
         return;
       }
-      expectedEpoch = refreshEpoch + 1;
       await refreshInbox();
-      if (targetRepo !== repoPath || refreshEpoch !== expectedEpoch) {
+      if (targetRepo !== repoPath || startRepoEpoch !== repoEpoch) {
         return;
       }
       if (res?.thread_key) {
@@ -779,11 +816,11 @@
       breakdownSubtasksText = "";
       notice = `Filed parent task with ${previewPlan.subtasks.length} subtasks and posted agent handoff`;
     } catch (err: unknown) {
-      if (targetRepo === repoPath && startEpoch === refreshEpoch) {
+      if (targetRepo === repoPath && startRepoEpoch === repoEpoch) {
         setError(failure("break down", "the task", err));
       }
     } finally {
-      if (expectedEpoch === refreshEpoch) {
+      if (startRepoEpoch === repoEpoch) {
         busy = false;
       }
     }
@@ -829,7 +866,7 @@
   async function handleBatchWithdraw() {
     if (selectedKeys.size === 0 || busy) return;
     const targetRepo = repoPath;
-    const startEpoch = refreshEpoch;
+    const startRepoEpoch = repoEpoch;
     busy = true;
     clearError();
     notice = "";
@@ -842,10 +879,13 @@
       if (res.withdrawnKeys.length > 0) {
         notifyInboxChanged();
       }
-      if (targetRepo !== repoPath || startEpoch !== refreshEpoch) {
+      if (targetRepo !== repoPath || startRepoEpoch !== repoEpoch) {
         return;
       }
-      threads = res.updatedThreads;
+      invalidatePendingRefresh();
+      const updatedByKey = new Map(res.updatedThreads.map((t) => [t.thread_key, t]));
+      const withdrawnSet = new Set(res.withdrawnKeys);
+      threads = threads.map((t) => (withdrawnSet.has(t.thread_key) ? updatedByKey.get(t.thread_key) ?? t : t));
       selectedKeys = new Set();
       if (res.errors.length > 0) {
         setError(`Withdrew ${res.withdrawnKeys.length}. Couldn't withdraw the rest: ${res.errors.join("; ")}`);
@@ -853,11 +893,11 @@
         notice = `Withdrew ${res.withdrawnKeys.length} open ${res.withdrawnKeys.length === 1 ? "ask" : "asks"}${res.skippedCount > 0 ? ` (${res.skippedCount} already settled skipped)` : ""}`;
       }
     } catch (err: unknown) {
-      if (targetRepo === repoPath && startEpoch === refreshEpoch) {
+      if (targetRepo === repoPath && startRepoEpoch === repoEpoch) {
         setError(failure("withdraw", "the selected asks", err));
       }
     } finally {
-      if (startEpoch === refreshEpoch) {
+      if (startRepoEpoch === repoEpoch) {
         busy = false;
       }
     }
@@ -866,7 +906,7 @@
   async function handleBatchResolve() {
     if (selectedKeys.size === 0 || !batchNote.trim() || busy) return;
     const targetRepo = repoPath;
-    const startEpoch = refreshEpoch;
+    const startRepoEpoch = repoEpoch;
     busy = true;
     clearError();
     notice = "";
@@ -880,10 +920,13 @@
       if (res.resolvedKeys.length > 0) {
         notifyInboxChanged();
       }
-      if (targetRepo !== repoPath || startEpoch !== refreshEpoch) {
+      if (targetRepo !== repoPath || startRepoEpoch !== repoEpoch) {
         return;
       }
-      threads = res.updatedThreads;
+      invalidatePendingRefresh();
+      const updatedByKey = new Map(res.updatedThreads.map((t) => [t.thread_key, t]));
+      const resolvedSet = new Set(res.resolvedKeys);
+      threads = threads.map((t) => (resolvedSet.has(t.thread_key) ? updatedByKey.get(t.thread_key) ?? t : t));
       selectedKeys = new Set();
       batchNote = "";
       if (res.errors.length > 0) {
@@ -892,11 +935,11 @@
         notice = `Posted resolution note across ${res.resolvedKeys.length} ${res.resolvedKeys.length === 1 ? "thread" : "threads"}`;
       }
     } catch (err: unknown) {
-      if (targetRepo === repoPath && startEpoch === refreshEpoch) {
+      if (targetRepo === repoPath && startRepoEpoch === repoEpoch) {
         setError(failure("resolve", "the selected threads", err));
       }
     } finally {
-      if (startEpoch === refreshEpoch) {
+      if (startRepoEpoch === repoEpoch) {
         busy = false;
       }
     }
@@ -906,8 +949,7 @@
     const targetThread = selectedThread;
     if (!targetThread || busy) return;
     const targetRepo = repoPath;
-    const startEpoch = refreshEpoch;
-    let expectedEpoch = startEpoch;
+    const startRepoEpoch = repoEpoch;
     const provider = kickoffProvider;
     const mode = kickoffMode;
     busy = true;
@@ -922,31 +964,37 @@
         repoPath: targetRepo,
       });
       notifyInboxChanged();
-      if (targetRepo !== repoPath || startEpoch !== refreshEpoch) {
+      if (targetRepo !== repoPath || startRepoEpoch !== repoEpoch) {
         return;
       }
       if (targetRepo) {
-        expectedEpoch = refreshEpoch + 1;
         await refreshInbox();
-        if (targetRepo !== repoPath || refreshEpoch !== expectedEpoch) {
+        if (targetRepo !== repoPath || startRepoEpoch !== repoEpoch) {
           return;
         }
       } else if (res.handoffMessage) {
-        targetThread.latest_msg = res.handoffMessage;
-        targetThread.messages = [...targetThread.messages, res.handoffMessage];
-        targetThread.updated_at_ms = res.handoffMessage.created_at_ms;
-        threads = [...threads];
+        const handoffMessage = res.handoffMessage;
+        threads = threads.map((t) =>
+          t.thread_key === targetThread.thread_key
+            ? {
+                ...t,
+                latest_msg: handoffMessage,
+                messages: [...t.messages, handoffMessage],
+                updated_at_ms: handoffMessage.created_at_ms,
+              }
+            : t
+        );
       }
       notice =
         res.launchedVia === "task_run"
           ? `Kicked off ${provider} (${mode === "managed" ? "warm managed" : "worktree terminal"}) session`
           : `Opened interactive ${provider} terminal with thread handoff`;
     } catch (err: unknown) {
-      if (targetRepo === repoPath && startEpoch === refreshEpoch) {
+      if (targetRepo === repoPath && startRepoEpoch === repoEpoch) {
         setError(failure("kick off", "the agent session", err));
       }
     } finally {
-      if (expectedEpoch === refreshEpoch) {
+      if (startRepoEpoch === repoEpoch) {
         busy = false;
       }
     }
@@ -978,7 +1026,7 @@
     const targetThread = selectedThread;
     if (!targetThread || busy) return;
     const targetRepo = repoPath;
-    const startEpoch = refreshEpoch;
+    const startRepoEpoch = repoEpoch;
     kickoffProvider = directive.provider;
     kickoffMode = directive.mode;
     if (onkickoff) {
@@ -988,17 +1036,17 @@
       try {
         await onkickoff(directive, targetThread);
       } catch (err: unknown) {
-        if (targetRepo === repoPath && startEpoch === refreshEpoch) {
+        if (targetRepo === repoPath && startRepoEpoch === repoEpoch) {
           setError(failure("kick off", "the agent session", err));
         }
         return;
       } finally {
-        if (startEpoch === refreshEpoch) {
+        if (startRepoEpoch === repoEpoch) {
           busy = false;
         }
       }
     }
-    if (targetRepo !== repoPath || startEpoch !== refreshEpoch) {
+    if (targetRepo !== repoPath || startRepoEpoch !== repoEpoch) {
       return;
     }
     if (targetRepo) {
@@ -1011,8 +1059,7 @@
   async function handleApplyMobileBreakdown(breakdown: MobileTaskBreakdown) {
     if (!selectedThread || busy) return;
     const targetRepo = repoPath;
-    const startEpoch = refreshEpoch;
-    let expectedEpoch = startEpoch;
+    const startRepoEpoch = repoEpoch;
     busy = true;
     clearError();
     notice = "";
@@ -1020,7 +1067,7 @@
       if (breakdown.taskId && onopenTask) {
         await onopenTask(breakdown.taskId);
       }
-      if (targetRepo !== repoPath || startEpoch !== refreshEpoch) {
+      if (targetRepo !== repoPath || startRepoEpoch !== repoEpoch) {
         return;
       }
       if (!targetRepo) {
@@ -1040,21 +1087,20 @@
         branch: breakdown.branch,
       });
       notifyInboxChanged();
-      if (targetRepo !== repoPath || startEpoch !== refreshEpoch) {
+      if (targetRepo !== repoPath || startRepoEpoch !== repoEpoch) {
         return;
       }
-      expectedEpoch = refreshEpoch + 1;
       await refreshInbox();
-      if (targetRepo !== repoPath || refreshEpoch !== expectedEpoch) {
+      if (targetRepo !== repoPath || startRepoEpoch !== repoEpoch) {
         return;
       }
       notice = `Applied ${breakdown.steps.length} subtasks from mobile companion`;
     } catch (err: unknown) {
-      if (targetRepo === repoPath && startEpoch === refreshEpoch) {
+      if (targetRepo === repoPath && startRepoEpoch === repoEpoch) {
         setError(failure("apply", "the subtasks from mobile companion", err));
       }
     } finally {
-      if (expectedEpoch === refreshEpoch) {
+      if (startRepoEpoch === repoEpoch) {
         busy = false;
       }
     }
@@ -1605,7 +1651,7 @@
             type="button"
             class="gp-btn"
             data-size="sm"
-            disabled={refreshing}
+            disabled={refreshing || busy}
             aria-busy={refreshing ? "true" : undefined}
             onclick={() => void refreshInbox()}
             data-testid="inbox-error-retry-btn"
@@ -1691,7 +1737,7 @@
   <div class="inbox-body">
     <!-- Thread List Pane -->
     <aside class="threads-pane gp-float-card" aria-label="Conversation threads">
-      {#if filteredThreads.length > 0}
+      {#if loadState === "ready" && filteredThreads.length > 0}
         <div class="threads-pane-tools">
           <Checkbox
             label="Select visible ({filteredThreads.length})"
@@ -1718,7 +1764,7 @@
               label: readError?.retryLabel ?? "Try again",
               icon: RefreshCw,
               busy: refreshing,
-              disabled: refreshing,
+              disabled: refreshing || busy,
               onClick: () => void refreshInbox(),
             }}
           />
