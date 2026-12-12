@@ -1,6 +1,6 @@
 use crate::engine::git_cli::{
-    git_captured, git_captured_with_stdin, git_global_observed_with_env, git_text,
-    git_text_network, git_with_stdin, git_with_timeout, is_transient_git_lock_error,
+    git_captured, git_captured_with_env, git_captured_with_stdin, git_global_observed_with_env,
+    git_text, git_text_network, git_with_stdin, git_with_timeout, is_transient_git_lock_error,
     resolve_git_common_dir, resolve_git_dir, sandbox_join, validate_repo,
 };
 use crate::engine::git_reader::{config_snapshot, config_snapshot_fresh};
@@ -3703,9 +3703,35 @@ Unset the local override with `git config --local --unset-all user.name` and \
             }
         };
 
+        Self::apply_restack_updates(
+            repo_canon,
+            &updates,
+            top_branch,
+            onto,
+            &onto_oid,
+            old_base,
+            "object database",
+        )
+    }
+
+    /// Validates all checked-out holders of `updates`, records a pre-operation
+    /// snapshot under the caller's existing `repo_mutation_lock`, applies all
+    /// branch ref updates atomically via `git update-ref --stdin`, advances
+    /// checked-out holders with rollback on failure, and synchronizes persisted
+    /// `waylodeBaseOid` metadata.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_restack_updates(
+        repo_canon: &Path,
+        updates: &[ReplayRefUpdate],
+        top_branch: &str,
+        onto: &str,
+        onto_oid: &str,
+        upstream: &str,
+        via_label: &str,
+    ) -> Result<OdbRestackOutcome, CommandError> {
         let entries = crate::engine::worktree::read_worktree_entries(repo_canon)?;
         let mut plans: Vec<RestackBranchPlan> = Vec::with_capacity(updates.len());
-        for update in &updates {
+        for update in updates {
             let old_tree = restack_tree_of(repo_canon, &update.old_oid)?;
             let new_tree = restack_tree_of(repo_canon, &update.new_oid)?;
             let holders: Vec<RestackHolder> = entries
@@ -3723,7 +3749,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
                 &new_tree,
                 &holders,
             ) {
-                return Ok(OdbRestackOutcome::Fallback { reason });
+                return Ok(OdbRestackOutcome::Refused { reason });
             }
             let mut pre_digests = Vec::with_capacity(holders.len());
             for holder in &holders {
@@ -3738,6 +3764,20 @@ Unset the local override with `git config --local --unset-all user.name` and \
                 pre_digests,
             });
         }
+
+        let snapshot_cmd = format!("git rebase --onto {onto} {upstream} {top_branch}");
+        let repo_path_str = repo_canon.to_string_lossy();
+        Self::record_op_snapshot_locked(
+            repo_canon,
+            &repo_path_str,
+            &snapshot_cmd,
+            None,
+            None,
+            crate::ledger::ids::now_millis(),
+            MAX_OPS,
+            OP_EXPIRY_SECS,
+            &OpAsk::default(),
+        )?;
 
         let mut stdin = String::new();
         for plan in &plans {
@@ -3779,14 +3819,208 @@ Unset the local override with `git config --local --unset-all user.name` and \
             }
         }
 
-        Self::update_restacked_base_oids(repo_canon, &updates, top_branch, onto, &onto_oid)?;
+        Self::update_restacked_base_oids(repo_canon, updates, top_branch, onto, onto_oid)?;
         let branch_list: Vec<&str> = updates.iter().map(|u| u.short_name.as_str()).collect();
         Ok(OdbRestackOutcome::Applied {
             message: format!(
-                "Restacked [{}] onto '{onto}' via object database",
+                "Restacked [{}] onto '{onto}' via {via_label}",
                 branch_list.join(", ")
             ),
         })
+    }
+
+    /// Fallback restack executed in an isolated detached scratch worktree so
+    /// linked worktrees holding stack branches and unrelated dirty edits in
+    /// `repo_canon` never block or get clobbered.
+    fn execute_restack_worktree_fallback(
+        repo_canon: &Path,
+        top_branch: &str,
+        onto: &str,
+        upstream: &str,
+    ) -> Result<String, CommandError> {
+        let onto_oid = Self::rev_parse_commit_oid(repo_canon, &format!("refs/heads/{onto}"))
+            .or_else(|_| Self::rev_parse_commit_oid(repo_canon, onto))?;
+        let top_oid = Self::rev_parse_commit_oid(repo_canon, &format!("refs/heads/{top_branch}"))?;
+        let old_base_oid = if upstream == onto {
+            onto_oid.clone()
+        } else {
+            Self::rev_parse_commit_oid(repo_canon, upstream)?
+        };
+
+        let staged_branches = enumerate_restack_stack_branches(
+            repo_canon,
+            top_branch,
+            &top_oid,
+            onto,
+            &old_base_oid,
+        )?;
+        let nonce = restack_stage_nonce()?;
+        let stage_prefix = format!("{RESTACK_STAGE_PREFIX}{nonce}/");
+
+        let mut stage_guard =
+            RestackStageGuard::new(repo_canon.to_path_buf(), stage_prefix.clone());
+        {
+            let mut stage_stdin = String::new();
+            for (short_name, oid) in &staged_branches {
+                stage_stdin.push_str(&format!("create {stage_prefix}{short_name} {oid}\n"));
+            }
+            let stage_tx = git_captured_with_stdin(
+                repo_canon,
+                &["update-ref", "--stdin"],
+                stage_stdin.as_bytes(),
+            )?
+            .require_complete("git update-ref --stdin")?;
+            if !stage_tx.success {
+                let stderr = String::from_utf8_lossy(&stage_tx.stderr).trim().to_string();
+                return Err(format!(
+                    "Failed to create staging refs for restack of '{top_branch}' onto '{onto}': {}",
+                    summarize_git_failure(&stderr)
+                )
+                .into());
+            }
+        }
+
+        let scratch_path =
+            std::env::temp_dir().join(format!("gitpulse-restack-{}-{nonce}", std::process::id()));
+        if scratch_path.exists() {
+            return Err(format!(
+                "Scratch worktree path {} already exists; aborting restack of '{top_branch}'.",
+                scratch_path.display()
+            )
+            .into());
+        }
+        let scratch_str = scratch_path
+            .to_str()
+            .ok_or_else(|| CommandError::from("Scratch worktree path is not valid UTF-8"))?;
+        git_text(
+            repo_canon,
+            &["worktree", "add", "--detach", scratch_str, &top_oid],
+        )?;
+        let mut scratch_guard =
+            ScratchWorktreeGuard::new(repo_canon.to_path_buf(), scratch_path.clone());
+
+        let has_merges = restack_range_has_merges(repo_canon, &old_base_oid, &top_oid)?;
+        let mut rebase_args: Vec<&str> = vec![
+            "-c",
+            "core.commentChar=#",
+            "rebase",
+            "-i",
+            "--update-refs",
+            "--no-autosquash",
+            "--onto",
+            &onto_oid,
+        ];
+        if has_merges {
+            rebase_args.push("--rebase-merges");
+        }
+        rebase_args.push(&old_base_oid);
+
+        // Rewrite both non-checked-out `update-ref refs/heads/<b` and
+        // checked-out `# Ref refs/heads/<b> checked out at ...` lines into our
+        // isolated staging namespace so Git updates every branch in the stack
+        // without touching real `refs/heads/*` or colliding with linked worktrees.
+        let seq_editor = format!(
+            "sh -c 'sed \
+             -e \"s|^update-ref refs/heads/|update-ref {stage_prefix}|\" \
+             -e \"s|^# Ref refs/heads/\\([^ ]*\\) checked out at .*|update-ref {stage_prefix}\\1|\" \
+             \"$1\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"' _"
+        );
+        let rebase_run = git_captured_with_env(
+            &scratch_path,
+            &rebase_args,
+            Duration::from_secs(90),
+            &[("GIT_SEQUENCE_EDITOR", &seq_editor), ("LC_ALL", "C")],
+        )?
+        .require_complete("git rebase")?;
+
+        if !rebase_run.success {
+            let rebase_head =
+                git_captured(&scratch_path, &["rev-parse", "--verify", "REBASE_HEAD"])
+                    .ok()
+                    .filter(|r| r.success)
+                    .map(|r| String::from_utf8_lossy(&r.stdout).trim().to_string())
+                    .filter(|s| is_full_oid(s));
+            let (conflicted, total_conflicts) =
+                crate::engine::repo_op::conflicted_paths(&scratch_path).unwrap_or_default();
+            let stderr = String::from_utf8_lossy(&rebase_run.stderr)
+                .trim()
+                .to_string();
+            let stdout = String::from_utf8_lossy(&rebase_run.stdout)
+                .trim()
+                .to_string();
+            let detail = if !stderr.is_empty() {
+                summarize_git_failure(&stderr)
+            } else if !stdout.is_empty() {
+                summarize_git_failure(&stdout)
+            } else {
+                format!("git rebase exited {}", rebase_run.status_code)
+            };
+
+            scratch_guard.cleanup_now();
+            stage_guard.cleanup_now();
+
+            if !conflicted.is_empty() || total_conflicts > 0 {
+                let mut paths_desc = conflicted.join(", ");
+                if total_conflicts > conflicted.len() {
+                    paths_desc
+                        .push_str(&format!(" (+{} more)", total_conflicts - conflicted.len()));
+                }
+                let commit_part = match rebase_head {
+                    Some(oid) => format!(" at commit {oid}"),
+                    None => String::new(),
+                };
+                return Err(format!(
+                    "Restack of '{top_branch}' onto '{onto}' hit a conflict{commit_part} in [{paths_desc}] \
+                     and was rolled back (all refs and worktrees are unchanged): {detail}"
+                )
+                .into());
+            }
+            return Err(format!(
+                "Restack of '{top_branch}' onto '{onto}' failed and was rolled back \
+                 (all refs and worktrees are unchanged): {detail}"
+            )
+            .into());
+        }
+
+        let scratch_head_oid = Self::rev_parse_commit_oid(&scratch_path, "HEAD")?;
+        let mut updates: Vec<ReplayRefUpdate> = Vec::with_capacity(staged_branches.len());
+        for (short_name, old_oid) in &staged_branches {
+            let stage_ref = format!("{stage_prefix}{short_name}");
+            let staged_oid = Self::rev_parse_commit_oid(repo_canon, &stage_ref)?;
+            let new_oid = if short_name == top_branch && staged_oid == *old_oid {
+                scratch_head_oid.clone()
+            } else {
+                staged_oid
+            };
+            updates.push(ReplayRefUpdate {
+                refname: format!("refs/heads/{short_name}"),
+                short_name: short_name.clone(),
+                new_oid,
+                old_oid: old_oid.clone(),
+            });
+        }
+
+        scratch_guard.cleanup_now();
+        stage_guard.cleanup_now();
+
+        match Self::apply_restack_updates(
+            repo_canon,
+            &updates,
+            top_branch,
+            onto,
+            &onto_oid,
+            upstream,
+            "detached scratch worktree",
+        )? {
+            OdbRestackOutcome::Applied { message } => Ok(message),
+            OdbRestackOutcome::Refused { reason } => {
+                Err(format!("Refused restack of '{top_branch}' onto '{onto}': {reason}").into())
+            }
+            OdbRestackOutcome::Fallback { reason } => Err(format!(
+                "Restack of '{top_branch}' onto '{onto}' could not be applied: {reason}"
+            )
+            .into()),
+        }
     }
 
     fn update_restacked_base_oids(
@@ -3868,98 +4102,17 @@ Unset the local override with `git config --local --unset-all user.name` and \
         // A restack re-commits every replayed commit as the configured committer.
         Self::refuse_fixture_identity(repo_canon, false)?;
 
-        // symbolic-ref fails on detached HEAD; then there is no branch to restore.
-        // A refused read is an error, never "detached": the restore below
-        // would then be skipped and the repository left on the wrong branch.
-        let original_head = crate::engine::git_reader::head_branch(repo_canon)?;
+        // symbolic-ref fails on detached HEAD; a refused read must fail closed
+        // before any mutation or fallback runs.
+        let _ = crate::engine::git_reader::head_branch(repo_canon)?;
 
-        if let OdbRestackOutcome::Applied { message } =
-            Self::execute_restack_odb(repo_canon, branch, onto, upstream)?
-        {
-            return Ok(message);
-        }
-
-        let dirty = git_text(repo_canon, &["status", "--porcelain"])?;
-        if !dirty.trim().is_empty() {
-            return Err(
-                "Working tree has uncommitted changes; commit or stash before restacking".into(),
-            );
-        }
-
-        let restore_checkout = |repo_canon: &Path, target: &str| -> Result<(), String> {
-            if git_text(repo_canon, &["checkout", target]).is_ok() {
-                return Ok(());
+        match Self::execute_restack_odb(repo_canon, branch, onto, upstream)? {
+            OdbRestackOutcome::Applied { message } => Ok(message),
+            OdbRestackOutcome::Refused { reason } => {
+                Err(format!("Refused restack of '{branch}' onto '{onto}': {reason}").into())
             }
-            // One retry: index refresh races are the common transient cause.
-            if git_text(repo_canon, &["checkout", target]).is_ok() {
-                return Ok(());
-            }
-            Err(format!("checkout '{target}' failed"))
-        };
-
-        match git_text(repo_canon, &["rebase", "--onto", onto, upstream, branch]) {
-            Ok(output) => {
-                if original_head.as_deref() != Some(branch) {
-                    if let Some(ref orig) = original_head {
-                        if let Err(checkout_err) = restore_checkout(repo_canon, orig) {
-                            return Err(format!(
-                                "Restack succeeded: '{branch}' was rebased onto '{onto}', but \
-                                 restoring your previous branch '{orig}' failed ({checkout_err}). \
-                                 The repository is left on '{branch}'."
-                            )
-                            .into());
-                        }
-                    }
-                }
-                if let Ok(all_meta) = Self::read_stack_metadata(repo_canon) {
-                    if all_meta.contains_key(branch) {
-                        if let Ok(onto_oid) =
-                            Self::rev_parse_commit_oid(repo_canon, &format!("refs/heads/{onto}"))
-                        {
-                            let _ =
-                                Self::set_stack_parent(repo_canon, branch, onto, Some(&onto_oid));
-                        }
-                    }
-                }
-                Ok(output)
-            }
-            Err(rebase_err) => {
-                // Abort the half-applied rebase, then put the user back on
-                // their original branch (--abort lands on `branch`, not where
-                // the user was). Neither cleanup failure hides the primary
-                // error; the message names the true end-state instead.
-                let abort = git_text(repo_canon, &["rebase", "--abort"]);
-                // An abort with no rebase to abort (the rebase never started)
-                // fails harmlessly; one that failed with a rebase still parked
-                // is not a rollback, and an undecidable state is treated the
-                // same way.
-                let still_parked = !matches!(crate::engine::repo_op::detect(repo_canon), Ok(None));
-                if let (Err(abort_err), true) = (&abort, still_parked) {
-                    // Nothing was rolled back, and checking out another
-                    // branch now would fail or compound it.
-                    return Err(format!(
-                        "Restack of '{branch}' onto '{onto}' failed and could not be rolled back \
-                         (git rebase --abort failed: {}); the repository is still mid-rebase. \
-                         Original failure: {}",
-                        summarize_git_failure(abort_err.message()),
-                        summarize_git_failure(rebase_err.message())
-                    )
-                    .into());
-                }
-                let end_state = match &original_head {
-                    Some(orig) if orig != branch => {
-                        if restore_checkout(repo_canon, orig).is_err() {
-                            format!("'{branch}' is checked out (restore of '{orig}' failed)")
-                        } else {
-                            format!("the repository is back on '{orig}'")
-                        }
-                    }
-                    _ => format!("'{branch}' is checked out"),
-                };
-                Err(format!(
-                    "Restack of '{branch}' onto '{onto}' failed and was rolled back ({end_state}): {}",
-                    summarize_git_failure(rebase_err.message())
-                ).into())
+            OdbRestackOutcome::Fallback { .. } => {
+                Self::execute_restack_worktree_fallback(repo_canon, branch, onto, upstream)
             }
         }
     }
@@ -5609,10 +5762,177 @@ fn prune_op_snapshots_locked(
     Ok(removed)
 }
 
+const RESTACK_STAGE_PREFIX: &str = "refs/gitpulse/restack-stage/";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum OdbRestackOutcome {
     Applied { message: String },
     Fallback { reason: String },
+    Refused { reason: String },
+}
+
+fn restack_stage_nonce() -> Result<String, CommandError> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes)
+        .map_err(|e| CommandError::from(format!("failed to generate restack nonce: {e}")))?;
+    let mut hex = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+fn restack_range_has_merges(
+    repo: &Path,
+    old_base_oid: &str,
+    top_oid: &str,
+) -> Result<bool, CommandError> {
+    let range = format!("{old_base_oid}..{top_oid}");
+    let out = git_text(repo, &["rev-list", "--merges", "--max-count=1", &range])?;
+    Ok(!out.trim().is_empty())
+}
+
+fn enumerate_restack_stack_branches(
+    repo: &Path,
+    top_branch: &str,
+    top_oid: &str,
+    onto: &str,
+    old_base_oid: &str,
+) -> Result<Vec<(String, String)>, CommandError> {
+    let top_ref = format!("refs/heads/{top_branch}");
+    let out = git_text(
+        repo,
+        &[
+            "for-each-ref",
+            "--merged",
+            &top_ref,
+            "--no-merged",
+            old_base_oid,
+            "--format=%(refname:short) %(objectname)",
+            "refs/heads",
+        ],
+    )?;
+    let mut branches: Vec<(String, String)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for line in out.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((short_name, oid)) = trimmed.split_once(' ') else {
+            return Err(format!("Unexpected git for-each-ref output line '{trimmed}'").into());
+        };
+        if short_name == onto {
+            continue;
+        }
+        validate_short_ref_name(short_name)?;
+        if !is_full_oid(oid) {
+            return Err(format!("Invalid OID '{oid}' for stack branch '{short_name}'").into());
+        }
+        if seen.insert(short_name.to_string()) {
+            branches.push((short_name.to_string(), oid.to_string()));
+        }
+    }
+    if seen.insert(top_branch.to_string()) {
+        branches.push((top_branch.to_string(), top_oid.to_string()));
+    }
+    Ok(branches)
+}
+
+struct RestackStageGuard {
+    repo_canon: PathBuf,
+    stage_prefix: String,
+    active: bool,
+}
+
+impl RestackStageGuard {
+    fn new(repo_canon: PathBuf, stage_prefix: String) -> Self {
+        Self {
+            repo_canon,
+            stage_prefix,
+            active: true,
+        }
+    }
+
+    fn cleanup_now(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let Ok(run) = git_captured(
+            &self.repo_canon,
+            &["for-each-ref", "--format=%(refname)", &self.stage_prefix],
+        ) else {
+            return;
+        };
+        if !run.success {
+            return;
+        }
+        let text = String::from_utf8_lossy(&run.stdout);
+        let mut stdin = String::new();
+        for line in text.lines() {
+            let refname = line.trim();
+            if refname.starts_with(&self.stage_prefix) {
+                stdin.push_str(&format!("delete {refname}\n"));
+            }
+        }
+        if !stdin.is_empty() {
+            let _ = git_captured_with_stdin(
+                &self.repo_canon,
+                &["update-ref", "--stdin"],
+                stdin.as_bytes(),
+            );
+        }
+    }
+}
+
+impl Drop for RestackStageGuard {
+    fn drop(&mut self) {
+        self.cleanup_now();
+    }
+}
+
+struct ScratchWorktreeGuard {
+    repo_canon: PathBuf,
+    path: PathBuf,
+    active: bool,
+}
+
+impl ScratchWorktreeGuard {
+    fn new(repo_canon: PathBuf, path: PathBuf) -> Self {
+        Self {
+            repo_canon,
+            path,
+            active: true,
+        }
+    }
+
+    fn cleanup_now(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        if self.path.exists() {
+            let _ = git_captured(&self.path, &["rebase", "--abort"]);
+        }
+        if let Some(path_str) = self.path.to_str() {
+            let _ = git_captured(
+                &self.repo_canon,
+                &["worktree", "remove", "--force", path_str],
+            );
+        }
+        if self.path.exists() {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+        let _ = git_captured(&self.repo_canon, &["worktree", "prune"]);
+    }
+}
+
+impl Drop for ScratchWorktreeGuard {
+    fn drop(&mut self) {
+        self.cleanup_now();
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -6259,21 +6579,54 @@ impl GitWriter {
             return Err(OP_DEADLINE_PASSED.into());
         }
 
-        let head_ref = read_head_symbolic_ref(&repo)?;
-        let head_oid = read_head_oid(&repo)?;
-        let live_refs = read_heads_and_tags(&repo)?;
-        let stash_oid = crate::engine::stash::stash_create_in(&repo)?;
-        let tree_oid = resolve_snapshot_tree_oid(&repo, head_oid.as_deref())?;
-        let absent_oid = repo_absent_oid(&repo, head_oid.as_deref(), &live_refs)?;
+        Self::record_op_snapshot_locked(
+            &repo,
+            repo_path,
+            command,
+            session_id,
+            task_id,
+            now_ms,
+            max_ops,
+            expiry_secs,
+            ask,
+        )
+    }
 
-        let existing_tips = list_op_ref_tips(&repo)?;
+    /// Lock-held implementation of [`Self::record_op_snapshot_with_limits_asked`].
+    ///
+    /// Caller MUST hold `repo_mutation_lock(repo)` for the duration of this call.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_op_snapshot_locked(
+        repo: &Path,
+        repo_path: &str,
+        command: &str,
+        session_id: Option<&str>,
+        task_id: Option<&str>,
+        now_ms: u64,
+        max_ops: usize,
+        expiry_secs: u64,
+        ask: &OpAsk<'_>,
+    ) -> Result<OpSnapshotSummary, CommandError> {
+        let deadline_passed = || ask.deadline.is_some_and(|deadline| deadline.has_passed());
+        if command.trim().is_empty() {
+            return Err("Operation command must not be empty".into());
+        }
+
+        let head_ref = read_head_symbolic_ref(repo)?;
+        let head_oid = read_head_oid(repo)?;
+        let live_refs = read_heads_and_tags(repo)?;
+        let stash_oid = crate::engine::stash::stash_create_in(repo)?;
+        let tree_oid = resolve_snapshot_tree_oid(repo, head_oid.as_deref())?;
+        let absent_oid = repo_absent_oid(repo, head_oid.as_deref(), &live_refs)?;
+
+        let existing_tips = list_op_ref_tips(repo)?;
         let mut next_seq = existing_tips
             .last()
             .map(|(seq, _, _)| seq.saturating_add(1))
             .unwrap_or(1);
         #[cfg(test)]
         if let Some(oid) = head_oid.as_deref() {
-            plant_racing_op_refs(&repo, oid);
+            plant_racing_op_refs(repo, oid);
         }
         let created_at = i64::try_from(now_ms / 1000).unwrap_or(i64::MAX);
         let redacted_command = crate::ledger::redact::text(command);
@@ -6319,7 +6672,7 @@ impl GitWriter {
                 pin_args.push("-F".into());
                 pin_args.push("-".into());
                 let pin_arg_refs: Vec<&str> = pin_args.iter().map(String::as_str).collect();
-                let pin_run = git_captured_with_stdin(&repo, &pin_arg_refs, PIN_COMMIT_MESSAGE)?;
+                let pin_run = git_captured_with_stdin(repo, &pin_arg_refs, PIN_COMMIT_MESSAGE)?;
                 if !pin_run.success {
                     return Err(format!(
                         "Failed to write op snapshot gc-pin commit object: {}",
@@ -6368,7 +6721,7 @@ impl GitWriter {
             args.push("-F".into());
             args.push("-".into());
             let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            let commit_run = git_captured_with_stdin(&repo, &arg_refs, &payload_bytes)?;
+            let commit_run = git_captured_with_stdin(repo, &arg_refs, &payload_bytes)?;
             if !commit_run.success {
                 return Err(format!(
                     "Failed to write op snapshot commit object: {}",
@@ -6392,7 +6745,7 @@ impl GitWriter {
             // overwrites a ref that appeared after the tips were listed (another
             // process, or a ref the listing could not see). On that collision the
             // next id is tried, bounded, with the payload rebuilt for the new seq.
-            let ref_run = git_captured(&repo, &["update-ref", &op_ref, &snapshot_oid, absent_oid])?;
+            let ref_run = git_captured(repo, &["update-ref", &op_ref, &snapshot_oid, absent_oid])?;
             if ref_run.success {
                 break (op_ref, snapshot_oid);
             }
@@ -6401,7 +6754,7 @@ impl GitWriter {
                 return Err(format!("Failed to record snapshot ref {op_ref}: {stderr}").into());
             }
             log::warn!("op snapshot ref {op_ref} already exists; retrying with the next id");
-            let listed_next = list_op_ref_tips(&repo)?
+            let listed_next = list_op_ref_tips(repo)?
                 .last()
                 .map(|(seq, _, _)| seq.saturating_add(1))
                 .unwrap_or(1);
@@ -6414,7 +6767,7 @@ impl GitWriter {
         // does next: a failed prune is reported on the snapshot's own ledger
         // row, never as a failed snapshot.
         let prune_error =
-            match prune_op_snapshots_locked(&repo, created_at, max_ops, expiry_secs, keep) {
+            match prune_op_snapshots_locked(repo, created_at, max_ops, expiry_secs, keep) {
                 Ok(_) => None,
                 Err(err) => {
                     log::warn!(
@@ -12736,24 +13089,40 @@ mod bound_to_checked_state {
 
         // If wt_b2 has an OVERLAPPING dirty file (main_advance.txt, which the
         // incoming rebase onto new_main adds), ODB restack must refuse cleanly
-        // with Fallback without touching any ref or worktree.
+        // with Refused (not Fallback) without touching any ref or worktree.
         std::fs::write(wt_b2.join("main_advance.txt"), "overlapping dirty edit\n").unwrap();
         let pre_b3 = rev(&canon, "refs/heads/b3");
         let unsafe_res = GitWriter::execute_restack_odb(&canon, "b3", "main", &c0)
-            .expect("unsafe check returns Fallback");
+            .expect("unsafe check returns Refused");
         assert!(
-            matches!(unsafe_res, OdbRestackOutcome::Fallback { .. }),
-            "overlapping dirty holder must fall back, got {unsafe_res:?}"
+            matches!(unsafe_res, OdbRestackOutcome::Refused { .. }),
+            "overlapping dirty holder must return Refused, got {unsafe_res:?}"
+        );
+        // execute_restack must fail fast with holder path + file path and no scratch worktree.
+        let fast_fail = GitWriter::execute_restack(&canon, "b3", "main", &c0)
+            .expect_err("overlapping dirty holder must fail fast");
+        assert!(
+            fast_fail.message().contains(&wt_b2.display().to_string())
+                && fast_fail.message().contains("main_advance.txt"),
+            "fast-fail error must name holder and file, got: {}",
+            fast_fail.message()
+        );
+        assert!(
+            git_text(&canon, &["for-each-ref", RESTACK_STAGE_PREFIX])
+                .unwrap()
+                .trim()
+                .is_empty(),
+            "fast-fail refusal must not create staging refs"
         );
         assert_eq!(
             rev(&canon, "refs/heads/b3"),
             pre_b3,
-            "fallback must not move refs"
+            "refusal must not move refs"
         );
         assert_eq!(
             std::fs::read_to_string(wt_b2.join("main_advance.txt")).unwrap(),
             "overlapping dirty edit\n",
-            "fallback must not overwrite dirty holder file"
+            "refusal must not overwrite dirty holder file"
         );
         // Remove the overlapping untracked file so only disjoint_local.txt remains dirty.
         std::fs::remove_file(wt_b2.join("main_advance.txt")).unwrap();
@@ -12879,7 +13248,7 @@ mod bound_to_checked_state {
         let err = GitWriter::execute_restack(&canon2, "feat-conflict", "main", &base2)
             .expect_err("conflicting rebase must roll back and fail");
         assert!(
-            err.message().contains("rolled back"),
+            err.message().contains("rolled back") && err.message().contains("shared.txt"),
             "got: {}",
             err.message()
         );
@@ -12895,6 +13264,231 @@ mod bound_to_checked_state {
             .trim()
             .is_empty());
         assert!(crate::engine::repo_op::detect(&canon2).unwrap().is_none());
+        assert!(git_text(&canon2, &["for-each-ref", RESTACK_STAGE_PREFIX])
+            .unwrap()
+            .trim()
+            .is_empty());
+    }
+
+    #[test]
+    fn fallback_restack_with_merge_commit_succeeds_with_dirty_anchor_and_linked_worktrees() {
+        let dir = repo_on("main");
+        let canon = dir.path().canonicalize().unwrap();
+        let path_str = canon.to_str().unwrap();
+        crate::test_support::trust_repo(&canon);
+        let c0 = commit_file(&canon, "base.txt");
+
+        git_in(&canon, &["checkout", "-q", "-b", "side"]);
+        let side_tip = commit_file(&canon, "side.txt");
+
+        git_in(&canon, &["checkout", "-q", "main"]);
+        GitWriter::create_branch(path_str, "b1", None).expect("b1");
+        git_in(&canon, &["checkout", "-q", "b1"]);
+        commit_file(&canon, "b1.txt");
+
+        GitWriter::create_branch(path_str, "b2", None).expect("b2");
+        git_in(&canon, &["checkout", "-q", "b2"]);
+        commit_file(&canon, "b2.txt");
+        git_in(
+            &canon,
+            &[
+                "merge",
+                "--no-ff",
+                "-q",
+                &side_tip,
+                "-m",
+                "merge side into b2",
+            ],
+        );
+
+        GitWriter::create_branch(path_str, "b3", None).expect("b3");
+        git_in(&canon, &["checkout", "-q", "b3"]);
+        commit_file(&canon, "b3.txt");
+
+        let pre_b1 = rev(&canon, "refs/heads/b1");
+        let pre_b2 = rev(&canon, "refs/heads/b2");
+        let pre_b3 = rev(&canon, "refs/heads/b3");
+
+        // Advance main and leave unrelated dirty edits in repo_canon on main.
+        git_in(&canon, &["checkout", "-q", "main"]);
+        let new_main = commit_file(&canon, "main_advance.txt");
+        std::fs::write(canon.join("anchor_dirty.txt"), "unrelated anchor work\n").unwrap();
+
+        // Check out both intermediate b2 and top b3 in linked worktrees with disjoint dirty files.
+        let wt_parent = tempfile::tempdir().unwrap();
+        let wt_b2 = wt_parent.path().join("wt-b2");
+        let wt_b3 = wt_parent.path().join("wt-b3");
+        git_in(&canon, &["worktree", "add", wt_b2.to_str().unwrap(), "b2"]);
+        git_in(&canon, &["worktree", "add", wt_b3.to_str().unwrap(), "b3"]);
+        std::fs::write(wt_b2.join("b2_local.txt"), "keep b2\n").unwrap();
+        std::fs::write(wt_b3.join("b3_local.txt"), "keep b3\n").unwrap();
+
+        // Hold repo_mutation_lock just like cmd_restack / handle_stack_restack to prove
+        // record_op_snapshot_locked does not deadlock.
+        let lock = repo_mutation_lock(&canon);
+        let guard = lock.lock().unwrap();
+        let msg = GitWriter::execute_restack(&canon, "b3", "main", &c0)
+            .expect("detached scratch fallback must succeed with merge + dirty anchor + worktrees");
+        drop(guard);
+        assert!(msg.contains("detached scratch worktree"), "got: {msg}");
+
+        let b1_tip = rev(&canon, "refs/heads/b1");
+        let b2_tip = rev(&canon, "refs/heads/b2");
+        let b3_tip = rev(&canon, "refs/heads/b3");
+        assert_ne!(b1_tip, pre_b1);
+        assert_ne!(b2_tip, pre_b2);
+        assert_ne!(b3_tip, pre_b3);
+        assert_eq!(rev(&canon, "refs/heads/b1^"), new_main);
+        assert_eq!(rev(&canon, "refs/heads/b2^1^"), b1_tip);
+        assert_eq!(rev(&canon, "refs/heads/b3^"), b2_tip);
+
+        // Linked worktrees advanced cleanly while preserving disjoint dirty files.
+        assert_eq!(rev(&wt_b2, "HEAD"), b2_tip);
+        assert_eq!(rev(&wt_b3, "HEAD"), b3_tip);
+        assert!(wt_b2.join("main_advance.txt").exists());
+        assert!(wt_b3.join("main_advance.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(wt_b2.join("b2_local.txt")).unwrap(),
+            "keep b2\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(wt_b3.join("b3_local.txt")).unwrap(),
+            "keep b3\n"
+        );
+        assert_eq!(
+            git_text(&wt_b2, &["status", "--porcelain"]).unwrap().trim(),
+            "?? b2_local.txt"
+        );
+        assert_eq!(
+            git_text(&wt_b3, &["status", "--porcelain"]).unwrap().trim(),
+            "?? b3_local.txt"
+        );
+
+        // Anchor repo_canon stays on main with its dirty file untouched.
+        assert_eq!(
+            git_text(&canon, &["symbolic-ref", "--short", "HEAD"])
+                .unwrap()
+                .trim(),
+            "main"
+        );
+        assert_eq!(
+            std::fs::read_to_string(canon.join("anchor_dirty.txt")).unwrap(),
+            "unrelated anchor work\n"
+        );
+
+        // Persisted waylodeBaseOid metadata matches the new stack tips.
+        let meta = GitWriter::read_stack_metadata(&canon).unwrap();
+        assert_eq!(meta["b1"].base_oid.as_deref(), Some(new_main.as_str()));
+        assert_eq!(meta["b2"].base_oid.as_deref(), Some(b1_tip.as_str()));
+        assert_eq!(meta["b3"].base_oid.as_deref(), Some(b2_tip.as_str()));
+
+        // No temporary staging refs or scratch worktrees remain.
+        assert!(
+            git_text(&canon, &["for-each-ref", RESTACK_STAGE_PREFIX])
+                .unwrap()
+                .trim()
+                .is_empty(),
+            "staging refs must be cleaned up"
+        );
+        let worktrees = crate::engine::worktree::read_worktree_entries(&canon).unwrap();
+        assert_eq!(
+            worktrees.len(),
+            3,
+            "only anchor + wt_b2 + wt_b3 should remain, got: {worktrees:?}"
+        );
+
+        // Pre-operation snapshot exists under refs/gitpulse/ops/<n> and restores pre-restack tips.
+        let ops = list_op_ref_tips(&canon).unwrap();
+        assert_eq!(ops.len(), 1, "expected 1 pre-restack op snapshot");
+        let seq = ops[0].0;
+        let mut plan = GitWriter::prepare_op_undo(path_str, seq).expect("prepare op undo");
+        plan.confirm_dirty = true;
+        let _ = GitWriter::undo_op_snapshot_with_gate(path_str, &plan, &mut |_| Ok(()))
+            .expect("undo op snapshot restores pre-restack tips");
+        assert_eq!(rev(&canon, "refs/heads/b1"), pre_b1);
+        assert_eq!(rev(&canon, "refs/heads/b2"), pre_b2);
+        assert_eq!(rev(&canon, "refs/heads/b3"), pre_b3);
+    }
+
+    #[test]
+    fn conflicting_fallback_restack_preserves_linked_worktrees_and_reports_conflict_paths() {
+        let dir = repo_on("main");
+        let canon = dir.path().canonicalize().unwrap();
+        crate::test_support::trust_repo(&canon);
+
+        std::fs::write(canon.join("shared.txt"), "base\n").unwrap();
+        git_in(&canon, &["add", "shared.txt"]);
+        git_in(&canon, &["commit", "-q", "-m", "base shared"]);
+        let base_oid = rev(&canon, "HEAD");
+
+        git_in(&canon, &["checkout", "-q", "-b", "b1"]);
+        std::fs::write(canon.join("shared.txt"), "b1 change\n").unwrap();
+        git_in(&canon, &["add", "shared.txt"]);
+        git_in(&canon, &["commit", "-q", "-m", "b1 conflict commit"]);
+        let pre_b1 = rev(&canon, "HEAD");
+
+        git_in(&canon, &["checkout", "-q", "-b", "b2"]);
+        commit_file(&canon, "b2.txt");
+        let pre_b2 = rev(&canon, "HEAD");
+
+        git_in(&canon, &["checkout", "-q", "main"]);
+        std::fs::write(canon.join("shared.txt"), "main change\n").unwrap();
+        git_in(&canon, &["add", "shared.txt"]);
+        git_in(&canon, &["commit", "-q", "-m", "main conflict commit"]);
+        std::fs::write(canon.join("anchor_dirty.txt"), "dirty anchor\n").unwrap();
+
+        let wt_parent = tempfile::tempdir().unwrap();
+        let wt_b2 = wt_parent.path().join("wt-b2");
+        git_in(&canon, &["worktree", "add", wt_b2.to_str().unwrap(), "b2"]);
+        std::fs::write(wt_b2.join("wt_dirty.txt"), "keep me\n").unwrap();
+
+        let err = GitWriter::execute_restack(&canon, "b2", "main", &base_oid)
+            .expect_err("conflicting fallback restack must fail");
+        assert!(
+            err.message().contains("shared.txt"),
+            "error must list conflicted path, got: {}",
+            err.message()
+        );
+        assert!(
+            err.message().contains(&pre_b1),
+            "error must include failing REBASE_HEAD commit OID {pre_b1}, got: {}",
+            err.message()
+        );
+        assert!(
+            err.message().contains("rolled back"),
+            "error must indicate rollback, got: {}",
+            err.message()
+        );
+
+        // All refs, linked worktree, and repo_canon remain unchanged.
+        assert_eq!(rev(&canon, "refs/heads/b1"), pre_b1);
+        assert_eq!(rev(&canon, "refs/heads/b2"), pre_b2);
+        assert_eq!(rev(&wt_b2, "HEAD"), pre_b2);
+        assert_eq!(
+            std::fs::read_to_string(canon.join("anchor_dirty.txt")).unwrap(),
+            "dirty anchor\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(wt_b2.join("wt_dirty.txt")).unwrap(),
+            "keep me\n"
+        );
+        assert!(crate::engine::repo_op::detect(&canon).unwrap().is_none());
+        assert!(crate::engine::repo_op::detect(&wt_b2).unwrap().is_none());
+
+        // Scratch worktree and staging refs are cleaned up.
+        assert!(
+            git_text(&canon, &["for-each-ref", RESTACK_STAGE_PREFIX])
+                .unwrap()
+                .trim()
+                .is_empty(),
+            "staging refs must be removed after conflict"
+        );
+        let worktrees = crate::engine::worktree::read_worktree_entries(&canon).unwrap();
+        assert_eq!(
+            worktrees.len(),
+            2,
+            "only anchor + wt_b2 should remain after conflict, got: {worktrees:?}"
+        );
     }
 }
 
