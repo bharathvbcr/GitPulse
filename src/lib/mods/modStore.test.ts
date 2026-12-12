@@ -60,6 +60,7 @@ vi.mock("../ipc/invoke", () => ({
 
 import {
   createGeneration,
+  createModStore,
   activeModPaletteCommands,
   failClosedSnapshot,
   featureChangeDetector,
@@ -220,7 +221,7 @@ describe("an older answer never overwrites a newer one", () => {
     expect(get(modStore).modsDir).toBe("/second");
   });
 
-  it("clears loading when a superseding mutation rejects", async () => {
+  it("clears loading when a superseding mutation rejects after initialization", async () => {
     let releaseRefresh: () => void = () => {};
     calls.holds[0] = new Promise<void>((resolve) => {
       releaseRefresh = resolve;
@@ -231,9 +232,41 @@ describe("an older answer never overwrites a newer one", () => {
     calls.uninstallFail = true;
     await expect(modStore.uninstall("m")).rejects.toThrow("uninstall failed");
     expect(get(modStore).loading).toBe(false);
+    expect(get(modStore).initialized).toBe(true);
 
     releaseRefresh();
     await pendingRefresh;
     expect(get(modStore).loading).toBe(false);
+  });
+
+  it("restarts refresh and settles initialization when a superseding mutation rejects before initial load completes", async () => {
+    const freshStore = createModStore();
+    let releaseInitial: () => void = () => {};
+    calls.holds[0] = new Promise<void>((resolve) => {
+      releaseInitial = resolve;
+    });
+    calls.dirs = ["/stale-initial", "/recovered"];
+
+    const initialRefresh = freshStore.refresh();
+    expect(get(freshStore).loading).toBe(true);
+    expect(get(freshStore).initialized).toBe(false);
+
+    calls.uninstallFail = true;
+    await expect(freshStore.uninstall("m")).rejects.toThrow("uninstall failed");
+
+    // The recovery refresh settles initialized=true and loading=false with disk state.
+    await vi.waitFor(() => {
+      const snap = get(freshStore);
+      expect(snap.initialized).toBe(true);
+      expect(snap.loading).toBe(false);
+      expect(snap.modsDir).toBe("/recovered");
+    });
+
+    // Releasing the discarded initial refresh cannot overwrite the recovered snapshot.
+    releaseInitial();
+    await initialRefresh;
+    expect(get(freshStore).modsDir).toBe("/recovered");
+    expect(get(freshStore).initialized).toBe(true);
+    expect(get(freshStore).loading).toBe(false);
   });
 });

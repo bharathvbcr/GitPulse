@@ -6,106 +6,62 @@
   import { MOD_CHANGED_MESSAGE, describeSlotNode, unchangedSinceShown } from "../../mods/consent";
   import type { InstalledModView } from "../../mods/types";
   import { askConfirm } from "../../stores/modalStore";
-  import { formatError } from "../../ui/formatError";
+  import { createModsSettingsController } from "./modsSettingsController";
 
   let installSource = $state("");
   let busy = $state(false);
   let feedback = $state<string | null>(null);
   let errorMsg = $state<string | null>(null);
 
+  const actions = createModsSettingsController({
+    store: modStore,
+    confirm: askConfirm,
+    state: {
+      getBusy: () => busy,
+      setBusy: (value) => {
+        busy = value;
+      },
+      setFeedback: (value) => {
+        feedback = value;
+      },
+      setError: (value) => {
+        errorMsg = value;
+      },
+      clearInstallSource: () => {
+        installSource = "";
+      },
+    },
+  });
+
   onMount(() => {
     void modStore.refresh();
   });
 
-  async function install() {
-    const src = installSource.trim();
-    if (!src || busy) return;
-    busy = true;
-    errorMsg = null;
-    feedback = null;
-    try {
-      await modStore.install(src);
-      installSource = "";
-      feedback = "Mod installed and verified.";
-    } catch (e) {
-      errorMsg = formatError(e, "mods");
-    } finally {
-      busy = false;
-    }
+  function install() {
+    return actions.install(installSource);
   }
 
-  /**
-   * Turning a mod on approves the card the person is looking at. The files are
-   * read again first: when they no longer hash to what the card shows, nothing
-   * is approved and the card is redrawn from the fresh read.
-   */
-  async function enableShown(mod: InstalledModView) {
-    if (busy) return;
-    busy = true;
-    errorMsg = null;
-    feedback = null;
-    try {
+  function enableShown(mod: InstalledModView) {
+    return actions.runGuarded(async () => {
       const fresh = await modStore.refresh();
       if (!unchangedSinceShown(mod, fresh)) {
         errorMsg = MOD_CHANGED_MESSAGE;
         return;
       }
       await modStore.setEnabled(mod.manifest.id, true, mod.contentSha256);
-    } catch (e) {
-      errorMsg = formatError(e, "mods");
-    } finally {
-      busy = false;
-    }
+    });
   }
 
-  async function disableMod(mod: InstalledModView) {
-    if (busy) return;
-    busy = true;
-    errorMsg = null;
-    feedback = null;
-    try {
-      await modStore.setEnabled(mod.manifest.id, false);
-    } catch (e) {
-      errorMsg = formatError(e, "mods");
-    } finally {
-      busy = false;
-    }
+  function disableMod(mod: InstalledModView) {
+    return actions.disableMod(mod);
   }
 
-  async function uninstallMod(mod: InstalledModView) {
-    if (busy) return;
-    busy = true;
-    errorMsg = null;
-    feedback = null;
-    try {
-      const confirmed = await askConfirm({
-        title: `Uninstall "${mod.manifest.name}"?`,
-        message: "This removes the mod files from your mods directory. You can reinstall it later.",
-        confirmLabel: "Uninstall",
-        destructive: true,
-      });
-      if (!confirmed) return;
-      await modStore.uninstall(mod.manifest.id);
-      feedback = `Uninstalled "${mod.manifest.name}".`;
-    } catch (e) {
-      errorMsg = formatError(e, "mods");
-    } finally {
-      busy = false;
-    }
+  function uninstallMod(mod: InstalledModView) {
+    return actions.uninstallMod(mod);
   }
 
-  async function toggleSafeMode(enable: boolean) {
-    if (busy) return;
-    busy = true;
-    errorMsg = null;
-    feedback = null;
-    try {
-      await modStore.setSafeMode(enable, enable ? "Toggled from Settings → Mods" : undefined);
-    } catch (e) {
-      errorMsg = formatError(e, "mods");
-    } finally {
-      busy = false;
-    }
+  function toggleSafeMode(enable: boolean) {
+    return actions.toggleSafeMode(enable);
   }
 </script>
 
