@@ -190,12 +190,35 @@ pub async fn cmd_github_pr_view(
     off_thread(move || crate::github::view_pull_request(&repo_path, number)).await
 }
 
+/// Fetches and indexes a pull request diff in Rust (`gh pr diff`), returning
+/// only the metadata manifest over IPC while caching per-file slices in memory.
 #[tauri::command(async)]
-pub async fn cmd_github_pr_diff(
+pub async fn cmd_github_pr_diff_manifest(
     repo_path: String,
     number: u64,
-) -> Result<crate::github::PullRequestDiff, IpcError> {
-    off_thread(move || crate::github::fetch_pull_request_diff(&repo_path, number)).await
+    head_oid: String,
+    files: Option<Vec<crate::github::PullRequestFileSummary>>,
+) -> Result<crate::github::PullRequestDiffManifest, IpcError> {
+    off_thread(move || {
+        let view_files = files.unwrap_or_default();
+        crate::github::fetch_pull_request_diff_manifest(&repo_path, number, &head_oid, &view_files)
+    })
+    .await
+}
+
+/// Returns one file's bounded unified diff slice from the in-memory PR diff
+/// LRU cache without spawning a second `gh` subprocess on cache hit.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_diff_file(
+    repo_path: String,
+    number: u64,
+    head_oid: String,
+    path: String,
+) -> Result<crate::github::PullRequestDiffFilePatch, IpcError> {
+    off_thread(move || {
+        crate::github::fetch_pull_request_diff_file(&repo_path, number, &head_oid, &path)
+    })
+    .await
 }
 
 /// Creates, reviews or merges a pull request through gh. Each is published

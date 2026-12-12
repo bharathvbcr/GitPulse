@@ -22,9 +22,15 @@
     openPullRequestWorktree,
     withVerdict,
   } from "../../github/prActions";
-  import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
+  import type {
+    PrMergeMethod,
+    PrReviewVerdict,
+    PullRequestDetail,
+    PullRequestDiffFilePatch,
+    PullRequestDiffManifest,
+  } from "../../github/types";
   import { shortHash } from "../../format";
-  import UnifiedPatchView from "../UnifiedPatchView.svelte";
+  import UnifiedPatchView, { type UnifiedManifestFile } from "../UnifiedPatchView.svelte";
   import {
     dispatchReviewCommentsToAgent,
     reviewCommentsStore,
@@ -172,12 +178,26 @@
     );
   }
   let activeTab = $state<"overview" | "files">("overview");
-  let diff = $state<PullRequestDiff | null>(null);
+  let diffManifest = $state<PullRequestDiffManifest | null>(null);
   let diffLoading = $state(false);
   let diffError = $state<string | null>(null);
   let diffGuard: AsyncGuard | null = null;
   let loadedDiffKey = "";
   let sendingComments = $state(false);
+
+  const manifestViewFiles = $derived<UnifiedManifestFile[]>(
+    (diffManifest?.files ?? []).map((f) => ({
+      path: f.path,
+      status: f.status,
+      oldPath: f.renamed_from ?? null,
+      additions: f.additions,
+      deletions: f.deletions,
+      bytes: f.bytes,
+      binary: f.binary,
+      available: f.available,
+      truncated: f.truncated,
+    })),
+  );
 
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
@@ -215,17 +235,23 @@
   }
 
   async function loadDiff(force = false) {
-    const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
-    if (!force && loadedDiffKey === key && diff !== null) return;
+    const headOid = detail?.head_oid ?? "";
+    const key = `${repoPath}:${number}:${headOid}`;
+    if (!force && loadedDiffKey === key && diffManifest !== null) return;
     diffGuard?.cancel();
     const guard = createAsyncGuard();
     diffGuard = guard;
     diffLoading = true;
     diffError = null;
     try {
-      const next = await invoke<PullRequestDiff>("cmd_github_pr_diff", { repoPath, number });
+      const next = await invoke<PullRequestDiffManifest>("cmd_github_pr_diff_manifest", {
+        repoPath,
+        number,
+        headOid,
+        files: detail?.files ?? [],
+      });
       if (guard.isLive()) {
-        diff = next;
+        diffManifest = next;
         loadedDiffKey = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
       }
     } catch (error) {
@@ -233,6 +259,21 @@
     } finally {
       if (guard.isLive()) diffLoading = false;
     }
+  }
+
+  async function loadDiffFile(path: string) {
+    const headOid = diffManifest?.head_oid ?? detail?.head_oid ?? "";
+    const res = await invoke<PullRequestDiffFilePatch>("cmd_github_pr_diff_file", {
+      repoPath,
+      number,
+      headOid,
+      path,
+    });
+    return {
+      patch: res.patch,
+      truncated: res.truncated,
+      totalBytes: res.total_bytes,
+    };
   }
 
   function selectTab(tab: "overview" | "files") {
@@ -244,7 +285,7 @@
     void `${repoPath}:${number}`;
     diffGuard?.cancel();
     activeTab = "overview";
-    diff = null;
+    diffManifest = null;
     diffLoading = false;
     diffError = null;
     loadedDiffKey = "";
@@ -318,14 +359,33 @@
       </button>
     </div>
     {#if activeTab === "files"}
-      {#if diffLoading && !diff}
-        <Skeleton variant="text" count={4} />
+      {#if diffLoading && !diffManifest}
+        {#if detail.files.length > 0}
+          <div class="space-y-1.5" data-testid="pr-diff-files-preview">
+            <div class="text-micro font-mono text-textMuted">
+              Indexing pull request diff ({detail.files.length} {detail.files.length === 1 ? "file" : "files"})…
+            </div>
+            <div class="space-y-1">
+              {#each detail.files as previewFile (previewFile.path)}
+                <div class="flex items-center justify-between gap-2 rounded border border-border/65 bg-background/60 px-2.5 py-1 font-mono text-micro">
+                  <span class="truncate text-text">{previewFile.path}</span>
+                  <span class="shrink-0 flex items-center gap-1.5">
+                    <span class="text-ok">+{previewFile.additions}</span>
+                    <span class="text-danger">−{previewFile.deletions}</span>
+                  </span>
+                </div>
+              {/each}
+            </div>
+          </div>
+        {:else}
+          <Skeleton variant="text" count={4} />
+        {/if}
       {:else if diffError}
         <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert">
           <span>{diffError}</span>
           <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadDiff(true)}>Try again</button>
         </div>
-      {:else if diff}
+      {:else if diffManifest}
         {#if prComments.length > 0}
           <div class="flex flex-wrap items-center gap-2 rounded-lg border border-accent/35 bg-accent/10 px-2.5 py-1.5 text-micro" data-testid="pr-review-comments-bar">
             <span class="gp-chip" data-tone="accent" data-testid="pr-review-comments-count">
@@ -363,10 +423,21 @@
             </button>
           </div>
         {/if}
+        {#if diffManifest.total_files > 0}
+          <div class="flex flex-wrap items-center gap-2 text-meta text-textMuted font-mono" data-testid="pr-diff-file-coverage">
+            <span>{diffManifest.available_files} of {diffManifest.total_files} files available inline</span>
+            {#if diffManifest.unavailable_files > 0}
+              <span class="text-warn">{diffManifest.unavailable_files} GitHub only</span>
+            {/if}
+          </div>
+        {/if}
         <UnifiedPatchView
-          patch={diff.patch}
-          truncated={diff.truncated}
-          totalBytes={diff.total_bytes}
+          manifestFiles={manifestViewFiles}
+          loadFilePatch={loadDiffFile}
+          githubUrl={detail.url}
+          truncated={diffManifest.intake_truncated}
+          truncationReason={diffManifest.truncation_reason ?? null}
+          totalBytes={diffManifest.total_bytes}
           emptyMessage="No textual file changes in this pull request."
           comments={prComments}
           onAddComment={addPrComment}

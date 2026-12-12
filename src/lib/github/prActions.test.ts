@@ -26,6 +26,7 @@ const pr: PullRequestDetail = {
   additions: 1,
   deletions: 0,
   changed_files: 1,
+  files: [],
   mergeable: "MERGEABLE",
   merge_state: "CLEAN",
   review_decision: "",

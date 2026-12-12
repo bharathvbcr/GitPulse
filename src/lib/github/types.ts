@@ -204,6 +204,13 @@ export interface PullRequestInfo {
   head_owner?: string;
 }
 
+/** Mirrors `PullRequestFileSummary` in src-tauri/src/github/mod.rs (`gh pr view --json ...,files`). */
+export interface PullRequestFileSummary {
+  path: string;
+  additions: number;
+  deletions: number;
+}
+
 /** Mirrors `PullRequestDetail` in src-tauri/src/github/mod.rs (`gh pr view`). */
 export interface PullRequestDetail {
   number: number;
@@ -221,6 +228,7 @@ export interface PullRequestDetail {
   additions: number;
   deletions: number;
   changed_files: number;
+  files: PullRequestFileSummary[];
   mergeable: string;
   merge_state: string;
   review_decision: string;
@@ -230,6 +238,42 @@ export interface PullRequestDetail {
 /** Mirrors `PullRequestDiff` in src-tauri/src/github/mod.rs (`gh pr diff`). */
 export interface PullRequestDiff {
   number: number;
+  patch: string;
+  truncated: boolean;
+  total_bytes: number;
+}
+
+/** Mirrors `PullRequestDiffFile` in src-tauri/src/github/mod.rs. */
+export interface PullRequestDiffFile {
+  path: string;
+  status: string;
+  renamed_from?: string;
+  additions: number;
+  deletions: number;
+  bytes: number;
+  binary: boolean;
+  available: boolean;
+  truncated: boolean;
+}
+
+/** Mirrors `PullRequestDiffManifest` in src-tauri/src/github/mod.rs (`cmd_github_pr_diff_manifest`). */
+export interface PullRequestDiffManifest {
+  number: number;
+  head_oid: string;
+  total_bytes: number;
+  total_files: number;
+  available_files: number;
+  unavailable_files: number;
+  intake_truncated: boolean;
+  truncation_reason?: string;
+  files: PullRequestDiffFile[];
+}
+
+/** Mirrors `PullRequestDiffFilePatch` in src-tauri/src/github/mod.rs (`cmd_github_pr_diff_file`). */
+export interface PullRequestDiffFilePatch {
+  number: number;
+  head_oid: string;
+  path: string;
   patch: string;
   truncated: boolean;
   total_bytes: number;

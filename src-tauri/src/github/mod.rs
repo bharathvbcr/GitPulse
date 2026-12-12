@@ -16,6 +16,7 @@ pub(crate) mod upstream;
 use outcome::RunOutcome;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -2797,6 +2798,15 @@ pub fn execute_outbox_update_issue(
 
 /// One pull request in detail, from `gh pr view`: what a reader needs before
 /// reviewing or merging it.
+/// File summary returned by `gh pr view --json ...,files` so the UI can show
+/// changed file paths and line counts immediately while `gh pr diff` downloads.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestFileSummary {
+    pub path: String,
+    pub additions: u64,
+    pub deletions: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PullRequestDetail {
     pub number: u64,
@@ -2817,6 +2827,9 @@ pub struct PullRequestDetail {
     pub additions: u64,
     pub deletions: u64,
     pub changed_files: u64,
+    /// Per-file paths and line counts from `gh pr view --json ...,files`.
+    #[serde(default)]
+    pub files: Vec<PullRequestFileSummary>,
     /// GitHub's MERGEABLE / CONFLICTING / UNKNOWN.
     pub mergeable: String,
     /// GitHub's mergeStateStatus (CLEAN, BLOCKED, BEHIND, DIRTY, ...).
@@ -2827,6 +2840,16 @@ pub struct PullRequestDetail {
 
 /// How much of a pull request's description the detail view carries.
 pub const PR_BODY_DISPLAY_BYTES: usize = 16 * 1024;
+
+#[derive(Debug, Deserialize)]
+struct GhPullRequestFile {
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    additions: u64,
+    #[serde(default)]
+    deletions: u64,
+}
 
 #[derive(Debug, Deserialize)]
 struct GhPullRequestDetail {
@@ -2852,6 +2875,8 @@ struct GhPullRequestDetail {
     #[serde(rename = "changedFiles", default)]
     changed_files: u64,
     #[serde(default)]
+    files: Vec<GhPullRequestFile>,
+    #[serde(default)]
     mergeable: String,
     #[serde(rename = "mergeStateStatus", default)]
     merge_state_status: String,
@@ -2870,7 +2895,7 @@ fn pr_view_leading_args(number: &str) -> Vec<&str> {
         "view",
         number,
         "--json",
-        "number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,body,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup",
+        "number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,body,additions,deletions,changedFiles,files,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup",
     ]
 }
 
@@ -2888,6 +2913,16 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
     } else {
         clean_body
     };
+    let files = pr
+        .files
+        .into_iter()
+        .filter(|f| !f.path.is_empty())
+        .map(|f| PullRequestFileSummary {
+            path: f.path,
+            additions: f.additions,
+            deletions: f.deletions,
+        })
+        .collect();
     Ok(PullRequestDetail {
         number: pr.number,
         title: sanitize_gh_title(&pr.title),
@@ -2903,6 +2938,7 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
         additions: pr.additions,
         deletions: pr.deletions,
         changed_files: pr.changed_files,
+        files,
         mergeable: pr.mergeable,
         merge_state: pr.merge_state_status,
         review_decision: pr.review_decision.unwrap_or_default(),
@@ -2931,8 +2967,14 @@ pub fn view_pull_request(repo_path: &str, number: u64) -> Result<PullRequestDeta
     parse_pr_view(&stdout).map_err(CommandError::from)
 }
 
-/// Cap on inline pull request unified-diff payloads returned to the WebView.
+/// Cap on a single file's inline unified-diff payload returned to the WebView.
 pub const MAX_PR_DIFF_BYTES: usize = 512 * 1024;
+/// Alias for the per-file inline diff ceiling (512 KiB).
+pub const MAX_PR_FILE_DIFF_BYTES: usize = MAX_PR_DIFF_BYTES;
+/// Maximum raw `gh pr diff` bytes indexed in Rust for a single pull request (16 MiB).
+pub const MAX_PR_DIFF_INTAKE_BYTES: usize = 16 * 1024 * 1024;
+/// Total memory ceiling across all cached pull request diffs in Rust (32 MiB).
+pub const MAX_PR_DIFF_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Unified diff payload for one pull request (`gh pr diff`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2943,44 +2985,664 @@ pub struct PullRequestDiff {
     pub total_bytes: usize,
 }
 
+/// Per-file metadata entry inside [`PullRequestDiffManifest`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestDiffFile {
+    pub path: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub renamed_from: Option<String>,
+    pub additions: u64,
+    pub deletions: u64,
+    pub bytes: usize,
+    pub binary: bool,
+    /// True when the file's unified patch is indexed in Rust and can be loaded inline.
+    /// False when omitted due to the intake cap or GitHub's diff ceiling.
+    pub available: bool,
+    /// True when the file's patch exceeds [`MAX_PR_FILE_DIFF_BYTES`] or was cut by the intake cap.
+    pub truncated: bool,
+}
+
+/// Metadata-only manifest returned by `cmd_github_pr_diff_manifest`.
+/// Keeps initial Files-tab IPC payloads small while listing every changed file.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestDiffManifest {
+    pub number: u64,
+    pub head_oid: String,
+    pub total_bytes: usize,
+    pub total_files: usize,
+    pub available_files: usize,
+    pub unavailable_files: usize,
+    pub intake_truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truncation_reason: Option<String>,
+    pub files: Vec<PullRequestDiffFile>,
+}
+
+/// Single-file unified diff slice returned on demand by `cmd_github_pr_diff_file`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestDiffFilePatch {
+    pub number: u64,
+    pub head_oid: String,
+    pub path: String,
+    pub patch: String,
+    pub truncated: bool,
+    pub total_bytes: usize,
+}
+
 /// Pure argv builder for `gh pr diff <number> --color=never`.
 pub fn pr_diff_leading_args(number: &str) -> [&str; 4] {
     ["pr", "diff", number, "--color=never"]
 }
 
-/// Parses and safely bounds raw `gh pr diff` output on a UTF-8 line boundary.
-pub fn parse_pr_diff(number: u64, raw: &str) -> PullRequestDiff {
-    let total_bytes = raw.len();
-    if total_bytes <= MAX_PR_DIFF_BYTES {
-        return PullRequestDiff {
-            number,
-            patch: raw.to_string(),
-            truncated: false,
-            total_bytes,
-        };
+/// Bounds a unified diff slice on a UTF-8 line boundary at `cap` bytes.
+fn bound_utf8_line(raw: &str, cap: usize) -> (&str, bool) {
+    if raw.len() <= cap {
+        return (raw, false);
     }
-    let mut end = MAX_PR_DIFF_BYTES;
+    let mut end = cap;
     while end > 0 && !raw.is_char_boundary(end) {
         end -= 1;
     }
     let line_cut = raw[..end].rfind('\n').filter(|pos| *pos > 0).unwrap_or(end);
+    (&raw[..line_cut], true)
+}
+
+/// Splits unified diff output into individual per-file `diff --git` sections.
+fn split_unified_diff_sections(raw: &str) -> Vec<&str> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let mut starts = Vec::new();
+    if raw.starts_with("diff --git ") {
+        starts.push(0);
+    }
+    let mut offset = 0;
+    while let Some(pos) = raw[offset..].find("\ndiff --git ") {
+        let start = offset + pos + 1;
+        starts.push(start);
+        offset = start + "diff --git ".len();
+    }
+    if starts.is_empty() {
+        return vec![raw];
+    }
+    let mut sections = Vec::with_capacity(starts.len());
+    for (idx, &start) in starts.iter().enumerate() {
+        let end = starts.get(idx + 1).copied().unwrap_or(raw.len());
+        sections.push(&raw[start..end]);
+    }
+    sections
+}
+
+fn unquote_diff_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        inner.replace("\\\"", "\"").replace("\\\\", "\\")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Extracts `(path, status, renamed_from)` from one `diff --git` section header.
+fn extract_section_meta(section: &str) -> (String, String, Option<String>) {
+    let mut pre: Option<String> = None;
+    let mut post: Option<String> = None;
+    let mut renamed_from: Option<String> = None;
+    let mut header_fallback: Option<String> = None;
+    let mut saw_new_mode = false;
+    let mut saw_deleted_mode = false;
+
+    for line in section.lines() {
+        if line.starts_with("@@ ") {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            if let Some((_, b_part)) = rest.rsplit_once(" b/") {
+                header_fallback = Some(unquote_diff_path(b_part));
+            } else if let Some((_, b_part)) = rest.rsplit_once(" \"b/") {
+                let candidate = format!("\"b/{b_part}");
+                let unquoted = unquote_diff_path(&candidate);
+                header_fallback =
+                    Some(unquoted.strip_prefix("b/").unwrap_or(&unquoted).to_string());
+            }
+        } else if line.starts_with("new file mode ") {
+            saw_new_mode = true;
+        } else if line.starts_with("deleted file mode ") {
+            saw_deleted_mode = true;
+        } else if let Some(rest) = line.strip_prefix("rename from ") {
+            renamed_from = Some(unquote_diff_path(rest));
+        } else if let Some(rest) = line.strip_prefix("--- ") {
+            let clean = unquote_diff_path(rest.trim_end_matches('\t'));
+            if clean != "/dev/null" {
+                pre = Some(clean.strip_prefix("a/").unwrap_or(&clean).to_string());
+            }
+        } else if let Some(rest) = line.strip_prefix("+++ ") {
+            let clean = unquote_diff_path(rest.trim_end_matches('\t'));
+            if clean != "/dev/null" {
+                post = Some(clean.strip_prefix("b/").unwrap_or(&clean).to_string());
+            }
+        }
+    }
+
+    match (pre, post) {
+        (None, Some(p)) => (p, "added".to_string(), None),
+        (Some(p), None) => (p, "deleted".to_string(), None),
+        (Some(a), Some(b)) => {
+            if a != b {
+                (b, "renamed".to_string(), Some(a))
+            } else if saw_new_mode {
+                (b, "added".to_string(), None)
+            } else if saw_deleted_mode {
+                (b, "deleted".to_string(), None)
+            } else {
+                (b, "modified".to_string(), renamed_from)
+            }
+        }
+        (None, None) => {
+            let path = header_fallback.unwrap_or_default();
+            let status = if renamed_from.is_some() {
+                "renamed"
+            } else if saw_new_mode {
+                "added"
+            } else if saw_deleted_mode {
+                "deleted"
+            } else {
+                "modified"
+            };
+            (path, status.to_string(), renamed_from)
+        }
+    }
+}
+
+/// Counts `(additions, deletions, binary)` for a single `diff --git` section.
+fn count_section_stats(section: &str) -> (u64, u64, bool) {
+    let mut additions = 0u64;
+    let mut deletions = 0u64;
+    let mut binary = false;
+    let mut in_hunk = false;
+
+    for line in section.lines() {
+        if !in_hunk {
+            if line.starts_with("Binary files ") || line == "GIT binary patch" {
+                binary = true;
+            } else if line.starts_with("@@ ") {
+                in_hunk = true;
+            }
+            continue;
+        }
+        if line.starts_with("@@ ") {
+            continue;
+        }
+        if line.starts_with('+') && !line.starts_with("+++ ") {
+            additions += 1;
+        } else if line.starts_with('-') && !line.starts_with("--- ") {
+            deletions += 1;
+        }
+    }
+    (additions, deletions, binary)
+}
+
+#[derive(Debug, Clone)]
+struct IndexedPrDiff {
+    manifest: PullRequestDiffManifest,
+    patches_by_path: HashMap<String, String>,
+    memory_bytes: usize,
+}
+
+/// Indexes raw `gh pr diff` output into per-file sections up to `intake_cap` bytes,
+/// reconciling against `view_files` (`gh pr view --json ...,files`) so omitted files
+/// are explicitly flagged as unavailable inline.
+fn index_pr_diff(
+    number: u64,
+    head_oid: &str,
+    raw: &str,
+    view_files: &[PullRequestFileSummary],
+    intake_cap: usize,
+    per_file_cap: usize,
+) -> IndexedPrDiff {
+    let total_bytes = raw.len();
+    let (bounded_raw, intake_cut) = bound_utf8_line(raw, intake_cap);
+    let sections = split_unified_diff_sections(bounded_raw);
+
+    let mut files = Vec::new();
+    let mut patches_by_path = HashMap::new();
+    let mut seen_paths = HashSet::new();
+    let mut memory_bytes = 0usize;
+
+    let section_count = sections.len();
+    for (idx, section) in sections.into_iter().enumerate() {
+        if !section.starts_with("diff --git ") {
+            if section.trim().is_empty() {
+                continue;
+            }
+            let path = "patch".to_string();
+            let (additions, deletions, binary) = count_section_stats(section);
+            let truncated =
+                section.len() > per_file_cap || (intake_cut && idx + 1 == section_count);
+            memory_bytes = memory_bytes
+                .saturating_add(section.len())
+                .saturating_add(path.len());
+            patches_by_path.insert(path.clone(), section.to_string());
+            seen_paths.insert(path.clone());
+            files.push(PullRequestDiffFile {
+                path,
+                status: "modified".to_string(),
+                renamed_from: None,
+                additions,
+                deletions,
+                bytes: section.len(),
+                binary,
+                available: true,
+                truncated,
+            });
+            continue;
+        }
+
+        let (raw_path, status, renamed_from) = extract_section_meta(section);
+        let path = if raw_path.is_empty() {
+            format!("file-{}", idx + 1)
+        } else {
+            raw_path
+        };
+        let (additions, deletions, binary) = count_section_stats(section);
+        let cut_by_intake = intake_cut && idx + 1 == section_count;
+        let truncated = section.len() > per_file_cap || cut_by_intake;
+
+        if seen_paths.insert(path.clone()) {
+            memory_bytes = memory_bytes
+                .saturating_add(section.len())
+                .saturating_add(path.len());
+            patches_by_path.insert(path.clone(), section.to_string());
+            files.push(PullRequestDiffFile {
+                path,
+                status,
+                renamed_from,
+                additions,
+                deletions,
+                bytes: section.len(),
+                binary,
+                available: true,
+                truncated,
+            });
+        }
+    }
+
+    // Reconcile against `gh pr view --json ...,files` so files omitted by the
+    // intake cap or GitHub's diff ceiling are explicitly listed as unavailable inline.
+    for vf in view_files {
+        if vf.path.is_empty() || seen_paths.contains(&vf.path) {
+            continue;
+        }
+        seen_paths.insert(vf.path.clone());
+        files.push(PullRequestDiffFile {
+            path: vf.path.clone(),
+            status: "modified".to_string(),
+            renamed_from: None,
+            additions: vf.additions,
+            deletions: vf.deletions,
+            bytes: 0,
+            binary: false,
+            available: false,
+            truncated: false,
+        });
+    }
+
+    let total_files = files.len();
+    let available_files = files.iter().filter(|f| f.available).count();
+    let unavailable_files = total_files.saturating_sub(available_files);
+    let intake_truncated = intake_cut || unavailable_files > 0;
+    let truncation_reason = if intake_cut {
+        Some(format!(
+            "Pull request diff exceeded the {} MiB inline intake cap; remaining files must be viewed on GitHub.",
+            intake_cap / (1024 * 1024)
+        ))
+    } else if unavailable_files > 0 {
+        Some(
+            "Some changed files were omitted by GitHub's diff limit; open the pull request on GitHub to view them."
+                .to_string(),
+        )
+    } else {
+        None
+    };
+
+    let manifest = PullRequestDiffManifest {
+        number,
+        head_oid: head_oid.to_string(),
+        total_bytes,
+        total_files,
+        available_files,
+        unavailable_files,
+        intake_truncated,
+        truncation_reason,
+        files,
+    };
+
+    IndexedPrDiff {
+        manifest,
+        patches_by_path,
+        memory_bytes,
+    }
+}
+
+/// Builds a manifest marking every file from `gh pr view --json ...,files` as
+/// unavailable inline when GitHub's own diff ceiling rejects `gh pr diff`.
+fn unavailable_manifest_from_view_files(
+    number: u64,
+    head_oid: &str,
+    view_files: &[PullRequestFileSummary],
+    reason: String,
+) -> IndexedPrDiff {
+    let files: Vec<PullRequestDiffFile> = view_files
+        .iter()
+        .filter(|vf| !vf.path.is_empty())
+        .map(|vf| PullRequestDiffFile {
+            path: vf.path.clone(),
+            status: "modified".to_string(),
+            renamed_from: None,
+            additions: vf.additions,
+            deletions: vf.deletions,
+            bytes: 0,
+            binary: false,
+            available: false,
+            truncated: false,
+        })
+        .collect();
+    let total_files = files.len();
+    let memory_bytes = files.iter().map(|f| f.path.len() + 64).sum();
+    IndexedPrDiff {
+        manifest: PullRequestDiffManifest {
+            number,
+            head_oid: head_oid.to_string(),
+            total_bytes: 0,
+            total_files,
+            available_files: 0,
+            unavailable_files: total_files,
+            intake_truncated: true,
+            truncation_reason: Some(reason),
+            files,
+        },
+        patches_by_path: HashMap::new(),
+        memory_bytes,
+    }
+}
+
+fn is_github_diff_limit_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("http 406")
+        || lower.contains("too large")
+        || lower.contains("maximum number of lines")
+        || lower.contains("maximum number of files")
+        || lower.contains("exceeded the maximum")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PrDiffCacheKey {
+    repo_path: String,
+    number: u64,
+    head_oid: String,
+}
+
+/// In-memory bounded LRU cache for indexed pull request diffs.
+/// Never writes diff contents to disk; enforces a strict total byte ceiling and
+/// automatically evicts stale entries when a pull request's `head_oid` changes.
+struct PrDiffLruCache {
+    max_bytes: usize,
+    total_bytes: usize,
+    entries: HashMap<PrDiffCacheKey, IndexedPrDiff>,
+    order: std::collections::VecDeque<PrDiffCacheKey>,
+}
+
+impl PrDiffLruCache {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            total_bytes: 0,
+            entries: HashMap::new(),
+            order: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn touch(&mut self, key: &PrDiffCacheKey) {
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key.clone());
+    }
+
+    fn remove_key(&mut self, key: &PrDiffCacheKey) {
+        if let Some(removed) = self.entries.remove(key) {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.memory_bytes);
+        }
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+    }
+
+    fn get_manifest(&mut self, key: &PrDiffCacheKey) -> Option<PullRequestDiffManifest> {
+        let manifest = self.entries.get(key)?.manifest.clone();
+        self.touch(key);
+        Some(manifest)
+    }
+
+    fn get_file_patch(
+        &mut self,
+        key: &PrDiffCacheKey,
+        path: &str,
+        per_file_cap: usize,
+    ) -> Option<Result<PullRequestDiffFilePatch, String>> {
+        let entry = self.entries.get(key)?;
+        let result =
+            if let Some(section) = entry.patches_by_path.get(path) {
+                let (bounded, cut) = bound_utf8_line(section, per_file_cap);
+                let manifest_truncated = entry
+                    .manifest
+                    .files
+                    .iter()
+                    .find(|f| f.path == path)
+                    .is_some_and(|f| f.truncated);
+                Ok(PullRequestDiffFilePatch {
+                    number: key.number,
+                    head_oid: key.head_oid.clone(),
+                    path: path.to_string(),
+                    patch: bounded.to_string(),
+                    truncated: cut || manifest_truncated,
+                    total_bytes: section.len(),
+                })
+            } else {
+                Err("File diff is not available inline; open the pull request on GitHub to view it."
+                .to_string())
+            };
+        self.touch(key);
+        Some(result)
+    }
+
+    fn insert(&mut self, key: PrDiffCacheKey, entry: IndexedPrDiff) {
+        // Evict any stale entries for the same (repo_path, number) with a different head_oid.
+        let stale_keys: Vec<PrDiffCacheKey> = self
+            .entries
+            .keys()
+            .filter(|existing| {
+                existing.repo_path == key.repo_path
+                    && existing.number == key.number
+                    && existing.head_oid != key.head_oid
+            })
+            .cloned()
+            .collect();
+        for stale in stale_keys {
+            self.remove_key(&stale);
+        }
+
+        // Replace existing entry for the exact same key if present.
+        self.remove_key(&key);
+
+        if entry.memory_bytes > self.max_bytes {
+            // Single entry exceeds total cache budget: clear cache rather than breaching ceiling.
+            self.entries.clear();
+            self.order.clear();
+            self.total_bytes = 0;
+            return;
+        }
+
+        while self.total_bytes.saturating_add(entry.memory_bytes) > self.max_bytes {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.memory_bytes);
+            }
+        }
+
+        self.total_bytes = self.total_bytes.saturating_add(entry.memory_bytes);
+        self.entries.insert(key.clone(), entry);
+        self.order.push_back(key);
+    }
+}
+
+fn pr_diff_cache() -> &'static std::sync::Mutex<PrDiffLruCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<PrDiffLruCache>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(PrDiffLruCache::new(MAX_PR_DIFF_CACHE_BYTES)))
+}
+
+/// Parses and safely bounds raw `gh pr diff` output on a UTF-8 line boundary.
+/// Multi-file diffs are split per `diff --git` section and indexed up to
+/// [`MAX_PR_DIFF_INTAKE_BYTES`], while single headerless buffers are bounded
+/// directly at [`MAX_PR_DIFF_BYTES`].
+pub fn parse_pr_diff(number: u64, raw: &str) -> PullRequestDiff {
+    let total_bytes = raw.len();
+    let sections = split_unified_diff_sections(raw);
+    if sections.len() <= 1 {
+        let (bounded, truncated) = bound_utf8_line(raw, MAX_PR_DIFF_BYTES);
+        return PullRequestDiff {
+            number,
+            patch: bounded.to_string(),
+            truncated,
+            total_bytes,
+        };
+    }
+    let indexed = index_pr_diff(
+        number,
+        "",
+        raw,
+        &[],
+        MAX_PR_DIFF_INTAKE_BYTES,
+        MAX_PR_FILE_DIFF_BYTES,
+    );
+    let mut combined = String::new();
+    let mut any_truncated = indexed.manifest.intake_truncated;
+    for file in &indexed.manifest.files {
+        if let Some(section) = indexed.patches_by_path.get(&file.path) {
+            let (bounded, cut) = bound_utf8_line(section, MAX_PR_FILE_DIFF_BYTES);
+            if cut || file.truncated {
+                any_truncated = true;
+            }
+            if !combined.is_empty() && !combined.ends_with('\n') {
+                combined.push('\n');
+            }
+            combined.push_str(bounded);
+        }
+    }
     PullRequestDiff {
         number,
-        patch: raw[..line_cut].to_string(),
-        truncated: true,
+        patch: combined,
+        truncated: any_truncated,
         total_bytes,
     }
 }
 
-/// Fetches the unified diff for one pull request via `gh pr diff`. Read-only.
-pub fn fetch_pull_request_diff(
+/// Fetches and indexes a pull request diff via `gh pr diff`, returning only the
+/// metadata manifest over IPC and caching per-file slices in memory.
+pub fn fetch_pull_request_diff_manifest(
     repo_path: &str,
     number: u64,
-) -> Result<PullRequestDiff, CommandError> {
+    head_oid: &str,
+    view_files: &[PullRequestFileSummary],
+) -> Result<PullRequestDiffManifest, CommandError> {
     if number == 0 {
         return Err("Invalid pull request number".into());
     }
     let repo = validate_repo(repo_path)?;
+    let key = PrDiffCacheKey {
+        repo_path: repo.to_string_lossy().into_owned(),
+        number,
+        head_oid: head_oid.to_string(),
+    };
+    if let Ok(mut cache) = pr_diff_cache().lock() {
+        if let Some(manifest) = cache.get_manifest(&key) {
+            return Ok(manifest);
+        }
+    }
+
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let num_str = number.to_string();
+    let indexed = match run_gh(
+        &remote,
+        &pr_diff_leading_args(&num_str),
+        Duration::from_secs(45),
+        Some(&repo),
+    ) {
+        Ok(stdout) => {
+            let raw = String::from_utf8_lossy(&stdout);
+            index_pr_diff(
+                number,
+                head_oid,
+                &raw,
+                view_files,
+                MAX_PR_DIFF_INTAKE_BYTES,
+                MAX_PR_FILE_DIFF_BYTES,
+            )
+        }
+        Err(err) if !view_files.is_empty() && is_github_diff_limit_error(err.message()) => {
+            unavailable_manifest_from_view_files(
+                number,
+                head_oid,
+                view_files,
+                "GitHub could not generate this diff inline because it exceeds GitHub's diff limit; open the pull request on GitHub to view it."
+                    .to_string(),
+            )
+        }
+        Err(err) => return Err(err),
+    };
+
+    let manifest = indexed.manifest.clone();
+    if let Ok(mut cache) = pr_diff_cache().lock() {
+        cache.insert(key, indexed);
+    }
+    Ok(manifest)
+}
+
+/// Serves one file's unified patch from the in-memory PR diff LRU cache without
+/// spawning `gh`. On a cache miss (e.g. after LRU eviction), re-fetches and
+/// re-indexes the pull request diff before slicing the requested file.
+pub fn fetch_pull_request_diff_file(
+    repo_path: &str,
+    number: u64,
+    head_oid: &str,
+    path: &str,
+) -> Result<PullRequestDiffFilePatch, CommandError> {
+    if number == 0 {
+        return Err("Invalid pull request number".into());
+    }
+    if path.trim().is_empty() {
+        return Err("File path must not be empty".into());
+    }
+    let repo = validate_repo(repo_path)?;
+    let key = PrDiffCacheKey {
+        repo_path: repo.to_string_lossy().into_owned(),
+        number,
+        head_oid: head_oid.to_string(),
+    };
+    if let Ok(mut cache) = pr_diff_cache().lock() {
+        if let Some(hit) = cache.get_file_patch(&key, path, MAX_PR_FILE_DIFF_BYTES) {
+            return hit.map_err(CommandError::from);
+        }
+    }
+
+    // Cache miss (e.g. evicted under memory pressure): re-fetch and re-index.
     if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
         return Err(reason.into());
     }
@@ -2993,8 +3655,41 @@ pub fn fetch_pull_request_diff(
         Duration::from_secs(45),
         Some(&repo),
     )?;
-    let patch = String::from_utf8_lossy(&stdout);
-    Ok(parse_pr_diff(number, &patch))
+    let raw = String::from_utf8_lossy(&stdout);
+    let indexed = index_pr_diff(
+        number,
+        head_oid,
+        &raw,
+        &[],
+        MAX_PR_DIFF_INTAKE_BYTES,
+        MAX_PR_FILE_DIFF_BYTES,
+    );
+    let result = if let Some(section) = indexed.patches_by_path.get(path) {
+        let (bounded, cut) = bound_utf8_line(section, MAX_PR_FILE_DIFF_BYTES);
+        let manifest_truncated = indexed
+            .manifest
+            .files
+            .iter()
+            .find(|f| f.path == path)
+            .is_some_and(|f| f.truncated);
+        Ok(PullRequestDiffFilePatch {
+            number,
+            head_oid: head_oid.to_string(),
+            path: path.to_string(),
+            patch: bounded.to_string(),
+            truncated: cut || manifest_truncated,
+            total_bytes: section.len(),
+        })
+    } else {
+        Err(CommandError::from(
+            "File diff is not available inline; open the pull request on GitHub to view it.",
+        ))
+    };
+
+    if let Ok(mut cache) = pr_diff_cache().lock() {
+        cache.insert(key, indexed);
+    }
+    result
 }
 
 /// What a review says.
@@ -6430,5 +7125,197 @@ mod non_ascii_tail_tests {
         assert_eq!(capped.total_bytes, huge.len());
         assert!(capped.patch.len() <= MAX_PR_DIFF_BYTES);
         assert!(capped.patch.ends_with('é'));
+    }
+
+    #[test]
+    fn index_pr_diff_preserves_files_after_512kib_lockfile() {
+        let mut lockfile_section = String::from(
+            "diff --git a/Cargo.lock b/Cargo.lock\n--- a/Cargo.lock\n+++ b/Cargo.lock\n@@ -1,1 +1,20000 @@\n",
+        );
+        let line = format!("+{}\n", "x".repeat(120));
+        while lockfile_section.len() <= MAX_PR_DIFF_BYTES + 200_000 {
+            lockfile_section.push_str(&line);
+        }
+        let app_section = "diff --git a/src/app.rs b/src/app.rs\n--- a/src/app.rs\n+++ b/src/app.rs\n@@ -1,2 +1,3 @@\n fn main() {}\n+fn after_lockfile() {}\n";
+        let raw = format!("{lockfile_section}{app_section}");
+
+        let indexed = index_pr_diff(
+            77,
+            "abc123",
+            &raw,
+            &[],
+            MAX_PR_DIFF_INTAKE_BYTES,
+            MAX_PR_FILE_DIFF_BYTES,
+        );
+        assert_eq!(indexed.manifest.total_files, 2);
+        assert_eq!(indexed.manifest.available_files, 2);
+        assert_eq!(indexed.manifest.unavailable_files, 0);
+        assert!(!indexed.manifest.intake_truncated);
+        assert_eq!(indexed.manifest.files[0].path, "Cargo.lock");
+        assert!(indexed.manifest.files[0].truncated);
+        assert_eq!(indexed.manifest.files[1].path, "src/app.rs");
+        assert!(!indexed.manifest.files[1].truncated);
+        assert_eq!(indexed.manifest.files[1].additions, 1);
+
+        let mut cache = PrDiffLruCache::new(MAX_PR_DIFF_CACHE_BYTES);
+        let key = PrDiffCacheKey {
+            repo_path: "/repo".to_string(),
+            number: 77,
+            head_oid: "abc123".to_string(),
+        };
+        cache.insert(key.clone(), indexed);
+
+        let app_patch = cache
+            .get_file_patch(&key, "src/app.rs", MAX_PR_FILE_DIFF_BYTES)
+            .expect("cache hit")
+            .expect("file available");
+        assert!(!app_patch.truncated);
+        assert!(app_patch.patch.contains("+fn after_lockfile() {}"));
+
+        let lock_patch = cache
+            .get_file_patch(&key, "Cargo.lock", MAX_PR_FILE_DIFF_BYTES)
+            .expect("cache hit")
+            .expect("file available");
+        assert!(lock_patch.truncated);
+        assert!(lock_patch.patch.len() <= MAX_PR_FILE_DIFF_BYTES);
+    }
+
+    #[test]
+    fn pr_diff_lru_cache_invalidates_on_head_oid_change_and_enforces_memory_ceiling() {
+        let mut cache = PrDiffLruCache::new(2048);
+
+        let diff_v1 = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-old\n+new\n";
+        let diff_v2 =
+            "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-old\n+newer\n";
+        let key_v1 = PrDiffCacheKey {
+            repo_path: "/repo".to_string(),
+            number: 10,
+            head_oid: "head-v1".to_string(),
+        };
+        let key_v2 = PrDiffCacheKey {
+            repo_path: "/repo".to_string(),
+            number: 10,
+            head_oid: "head-v2".to_string(),
+        };
+
+        cache.insert(
+            key_v1.clone(),
+            index_pr_diff(10, "head-v1", diff_v1, &[], 4096, 4096),
+        );
+        assert!(cache.get_manifest(&key_v1).is_some());
+
+        // Pushing a new commit changes head_oid and evicts the stale entry for PR #10.
+        cache.insert(
+            key_v2.clone(),
+            index_pr_diff(10, "head-v2", diff_v2, &[], 4096, 4096),
+        );
+        assert!(cache.get_manifest(&key_v1).is_none());
+        assert!(cache.get_manifest(&key_v2).is_some());
+
+        // Fill cache with larger PRs to verify strict memory ceiling and LRU eviction.
+        let big_body = format!(
+            "diff --git a/big.rs b/big.rs\n--- a/big.rs\n+++ b/big.rs\n@@ -1 +1 @@\n+{}\n",
+            "a".repeat(900)
+        );
+        let key_pr20 = PrDiffCacheKey {
+            repo_path: "/repo".to_string(),
+            number: 20,
+            head_oid: "h20".to_string(),
+        };
+        let key_pr21 = PrDiffCacheKey {
+            repo_path: "/repo".to_string(),
+            number: 21,
+            head_oid: "h21".to_string(),
+        };
+        let key_pr22 = PrDiffCacheKey {
+            repo_path: "/repo".to_string(),
+            number: 22,
+            head_oid: "h22".to_string(),
+        };
+
+        cache.insert(
+            key_pr20.clone(),
+            index_pr_diff(20, "h20", &big_body, &[], 4096, 4096),
+        );
+        cache.insert(
+            key_pr21.clone(),
+            index_pr_diff(21, "h21", &big_body, &[], 4096, 4096),
+        );
+        assert!(cache.total_bytes <= 2048);
+        // Touch PR #20 so PR #21 becomes least-recently-used.
+        assert!(cache.get_manifest(&key_pr20).is_some());
+
+        cache.insert(
+            key_pr22.clone(),
+            index_pr_diff(22, "h22", &big_body, &[], 4096, 4096),
+        );
+        assert!(cache.total_bytes <= 2048);
+        assert!(cache.get_manifest(&key_pr21).is_none(), "LRU entry evicted");
+        assert!(cache.get_manifest(&key_pr20).is_some());
+        assert!(cache.get_manifest(&key_pr22).is_some());
+    }
+
+    #[test]
+    fn index_pr_diff_marks_remaining_view_files_unavailable_when_intake_cap_exceeded() {
+        let first = format!(
+            "diff --git a/first.rs b/first.rs\n--- a/first.rs\n+++ b/first.rs\n@@ -1 +1 @@\n+{}\n",
+            "z".repeat(400)
+        );
+        let second = "diff --git a/second.rs b/second.rs\n--- a/second.rs\n+++ b/second.rs\n@@ -1 +1 @@\n+hello\n";
+        let raw = format!("{first}{second}");
+        let view_files = vec![
+            PullRequestFileSummary {
+                path: "first.rs".to_string(),
+                additions: 1,
+                deletions: 0,
+            },
+            PullRequestFileSummary {
+                path: "second.rs".to_string(),
+                additions: 1,
+                deletions: 0,
+            },
+            PullRequestFileSummary {
+                path: "third.rs".to_string(),
+                additions: 10,
+                deletions: 2,
+            },
+        ];
+
+        // Cap intake before second.rs begins.
+        let indexed = index_pr_diff(55, "oid55", &raw, &view_files, 300, 1024);
+        assert!(indexed.manifest.intake_truncated);
+        assert!(indexed.manifest.truncation_reason.is_some());
+        assert_eq!(indexed.manifest.total_files, 3);
+        assert_eq!(indexed.manifest.available_files, 1);
+        assert_eq!(indexed.manifest.unavailable_files, 2);
+        assert_eq!(indexed.manifest.files[0].path, "first.rs");
+        assert!(indexed.manifest.files[0].available);
+        assert!(indexed.manifest.files[0].truncated);
+        assert_eq!(indexed.manifest.files[1].path, "second.rs");
+        assert!(!indexed.manifest.files[1].available);
+        assert_eq!(indexed.manifest.files[2].path, "third.rs");
+        assert!(!indexed.manifest.files[2].available);
+        assert_eq!(indexed.manifest.files[2].additions, 10);
+        assert_eq!(indexed.manifest.files[2].deletions, 2);
+    }
+
+    #[test]
+    fn parse_pr_view_reads_files_list() {
+        let json = serde_json::json!({
+            "number": 9, "title": "With files", "state": "OPEN", "url": "https://github.com/acme/gitpulse/pull/9",
+            "isDraft": false, "author": {"login": "ada"}, "headRefName": "feat", "baseRefName": "main",
+            "headRefOid": "d".repeat(40), "body": "desc", "additions": 12, "deletions": 4, "changedFiles": 2,
+            "files": [
+                {"path": "src/lib.rs", "additions": 10, "deletions": 2},
+                {"path": "README.md", "additions": 2, "deletions": 2}
+            ],
+            "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "reviewDecision": null,
+            "statusCheckRollup": []
+        });
+        let detail = parse_pr_view(json.to_string().as_bytes()).unwrap();
+        assert_eq!(detail.files.len(), 2);
+        assert_eq!(detail.files[0].path, "src/lib.rs");
+        assert_eq!(detail.files[0].additions, 10);
+        assert_eq!(detail.files[1].path, "README.md");
     }
 }

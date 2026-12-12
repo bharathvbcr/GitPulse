@@ -24,4 +24,54 @@ describe("UnifiedPatchView", () => {
     expect(body).toContain("Show 400 more");
     expect(body).not.toContain("const line401");
   });
+
+  it("renders manifest files with truncated and GitHub-only badges without requiring full patch upfront", () => {
+    const { body } = render(UnifiedPatchView, {
+      props: {
+        manifestFiles: [
+          {
+            path: "Cargo.lock",
+            status: "modified",
+            additions: 15000,
+            deletions: 200,
+            bytes: 1_500_000,
+            binary: false,
+            available: true,
+            truncated: true,
+          },
+          {
+            path: "src/app.rs",
+            status: "modified",
+            additions: 12,
+            deletions: 3,
+            bytes: 820,
+            binary: false,
+            available: true,
+            truncated: false,
+          },
+          {
+            path: "docs/overflow.md",
+            status: "modified",
+            additions: 40,
+            deletions: 0,
+            bytes: 0,
+            binary: false,
+            available: false,
+            truncated: false,
+          },
+        ],
+        githubUrl: "https://github.com/acme/repo/pull/42",
+        truncated: true,
+        truncationReason: "Pull request diff exceeded the 16 MiB inline intake cap.",
+      },
+    });
+
+    expect(body).toContain("Cargo.lock");
+    expect(body).toContain("src/app.rs");
+    expect(body).toContain("docs/overflow.md");
+    expect(body).toContain('data-testid="unified-file-truncated-chip"');
+    expect(body).toContain('data-testid="unified-file-unavailable-chip"');
+    expect(body).toContain('data-testid="unified-diff-github-link"');
+    expect(body).toContain("https://github.com/acme/repo/pull/42");
+  });
 });
