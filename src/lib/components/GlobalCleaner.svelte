@@ -70,15 +70,15 @@
   /** A saved value outside the presets stays selectable instead of silently reading as the first option. */
   const withCurrent = (choices: number[], current: number) =>
     choices.includes(current) ? choices : [...choices, current].sort((a, b) => a - b);
+  // biome-ignore format: pinned single-line mutation in src/lib/components/GlobalCleaner.test.ts
   function setScope<K extends keyof ReclaimScopes>(key: K, value: ReclaimScopes[K]) {
     if (!draft) return;
-    draft.scopes = { ...scopesOf(draft), [key]: value };
-    edited();
+    draft.scopes = { ...scopesOf(draft), [key]: value }; edited();
   }
+  // biome-ignore format: pinned single-line mutation in src/lib/components/GlobalCleaner.test.ts
   function setBudget<K extends keyof CloneBudget>(key: K, value: CloneBudget[K]) {
     if (!draft) return;
-    draft.clone_budget = { ...cloneBudgetOf(draft), [key]: value };
-    edited();
+    draft.clone_budget = { ...cloneBudgetOf(draft), [key]: value }; edited();
   }
   const paths = (text: string) =>
     text

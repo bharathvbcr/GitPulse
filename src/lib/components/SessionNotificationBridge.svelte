@@ -87,9 +87,8 @@
     // Once per page. After a reload the host still runs what the previous
     // page started; without this they would be invisible and uncounted.
     // A failed listing is not an empty one: it is tried again (bounded) before the dock gives up on restoring.
-    void retryListing(() =>
-      adoptDetachedSessions({ familyOf: (path) => repoStore.familyOf(path) }),
-    ).then(
+    // biome-ignore format: pinned single-line call in src/lib/components/TerminalPanel.test.ts
+    void retryListing(() => adoptDetachedSessions({ familyOf: (path) => repoStore.familyOf(path) })).then(
       (count) => {
         if (count)
           say(

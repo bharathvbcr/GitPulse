@@ -344,7 +344,8 @@ export function editDocument(
       draft: {
         content,
         sourceContent: source,
-        base: existing ? existing.base : (doc.blob?.disk_base ?? null),
+        // biome-ignore format: pinned unparenthesized expression in src/lib/components/files/FileViewer.test.ts
+        base: existing ? existing.base : doc.blob?.disk_base ?? null,
       },
       refusal: existing ? doc.refusal : null,
     };
@@ -431,11 +432,8 @@ export async function saveDocument(
     await editorFileSaveQueue.run(fileSaveKey(repo, target), async () => {
       options.beforeWrite?.();
       const doc = documents.get(documentKey(repo, target));
-      const judged = saveBase(
-        doc?.draft ?? undefined,
-        doc?.blob?.disk_base ?? null,
-        options.overrideBase,
-      );
+      // biome-ignore format: pinned single-line call in src/lib/components/files/FileViewer.test.ts
+      const judged = saveBase(doc?.draft ?? undefined, doc?.blob?.disk_base ?? null, options.overrideBase);
       if (judged === "unbased") throw new UnbasedDraft(target);
       const saved = await invoke<Guarded<SavedFile>>("cmd_write_file_content", {
         repoPath: repo,

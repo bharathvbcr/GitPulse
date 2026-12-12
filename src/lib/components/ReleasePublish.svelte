@@ -99,11 +99,8 @@
     error = null;
     secretScanBlocked = false;
     try {
-      const outcome = await repoStore.publishRelease(
-        tag,
-        releaseMessage.trim() || `Release ${tag}`,
-        allowSecrets,
-      );
+      // biome-ignore format: pinned single-line call in src/lib/components/ReleasePublish.test.ts
+      const outcome = await repoStore.publishRelease(tag, releaseMessage.trim() || `Release ${tag}`, allowSecrets);
       if ($repoStore.currentPath !== repo) {
         // The push ran in the repository it was asked for; the reader moved on.
         // A pushed tag is not undone by switching tabs, so say what happened

@@ -98,10 +98,8 @@
       event.preventDefault();
       onClose();
     }
-    if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
-      event.preventDefault();
-      launch();
-    }
+    // biome-ignore format: pinned single-line handler in src/lib/components/TaskHandoff.test.ts
+    if ((event.metaKey || event.ctrlKey) && event.key === "Enter") { event.preventDefault(); launch(); }
   }
 </script>
 

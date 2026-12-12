@@ -151,11 +151,8 @@
       grantClock = Date.now();
     } catch (error: unknown) {
       if (!grantRequests.isCurrent(generation) || $currentRepoPath !== repo) return;
-      grantsLoadError = failure(
-        "refresh",
-        "grant history",
-        redactDiagnosticText(formatError(error)),
-      );
+      // biome-ignore format: pinned single-line assignment in src/lib/components/PolicyActivity.test.ts
+      grantsLoadError = failure("refresh", "grant history", redactDiagnosticText(formatError(error)));
       if (showLoading) grants = null;
     } finally {
       if (grantRequests.isCurrent(generation) && $currentRepoPath === repo) grantsLoading = false;

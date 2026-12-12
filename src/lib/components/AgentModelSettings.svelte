@@ -170,7 +170,8 @@
       : `"${text}" is not a model name: start with a letter or digit, then letters, digits and . _ : / @ [ ] -`;
   }
 
-  function fieldValueOf(choice: ModelChoice, field: ModelField): string {
+  // biome-ignore lint/suspicious/noShadowRestrictedNames: pinned helper name in src/lib/components/AgentModelSettings.ui.test.ts
+  function valueOf(choice: ModelChoice, field: ModelField): string {
     if (field === "fallback") return (choice.fallback ?? []).join(", ");
     return choice[field] ?? "";
   }
@@ -183,7 +184,7 @@
   ) {
     const current = modelChoiceOf(view.defaults, launcher, slot);
     const text = input.value.trim();
-    if (text === fieldValueOf(current, field)) return;
+    if (text === valueOf(current, field)) return;
     const problem = refusal(field, text);
     if (problem) {
       errors = { ...errors, [launcher]: problem };
@@ -200,7 +201,7 @@
       await saveAgentDefaults(withModelChoice(view.defaults, launcher, next, slot));
     } catch (err) {
       errors = { ...errors, [launcher]: formatError(err) };
-      input.value = fieldValueOf(current, field);
+      input.value = valueOf(current, field);
     } finally {
       busy = false;
     }
@@ -270,7 +271,7 @@
             ? "Same as above"
             : field === "advisor" ? "Off unless your settings turn it on" : field === "fallback" ? "None" : "CLI default"}
           list={suggestions.length ? `${id}-suggestions` : undefined}
-          value={fieldValueOf(choice, field)}
+          value={valueOf(choice, field)}
           onchange={(event) => void commit(row.kind, field, event.currentTarget, slot)}
           onkeydown={(event) => onKey(event, row.kind, field, slot)}
         />

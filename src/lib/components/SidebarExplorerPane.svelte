@@ -88,9 +88,8 @@
    * still loading (the dock asked a moment before the lazy chunk arrived) is
    * still answered on mount; an old one is not.
    */
-  let answeredFocus = isFreshExplorerRequest($sidebarExplorerFocusRequest)
-    ? -1
-    : $sidebarExplorerFocusRequest.n;
+  // biome-ignore format: pinned single-line ternary in src/lib/components/Sidebar.test.ts
+  let answeredFocus = isFreshExplorerRequest($sidebarExplorerFocusRequest) ? -1 : $sidebarExplorerFocusRequest.n;
   $effect(() => {
     const request = $sidebarExplorerFocusRequest.n;
     if (request === answeredFocus || request === 0) return;

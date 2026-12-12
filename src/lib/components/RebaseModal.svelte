@@ -5,13 +5,8 @@
   import { graphStore } from "../stores/graphStore";
   import { fade, scale } from "svelte/transition";
   import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../ui/transitions";
-  import {
-    rebasePlanProblem,
-    moveRebaseItem,
-    seedRebasePlan,
-    shouldReseed,
-    type RebaseStep,
-  } from "../rebase/planner";
+  // biome-ignore format: pinned single-line import in src/lib/components/RebaseModal.test.ts
+  import { rebasePlanProblem, moveRebaseItem, seedRebasePlan, shouldReseed, type RebaseStep } from "../rebase/planner";
   import { trapFocus } from "../ui/focusTrap";
   import { LAYERS } from "../ui/layers";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
@@ -89,8 +84,8 @@
     // redirect the completion effects ($repoStore.currentPath re-read after
     // the awaits would target whatever tab is now active).
     const repoPath = $repoStore.currentPath;
-    if (!repoPath || items.length === 0 || isExecuting || !planCurrent || planProblem !== null)
-      return;
+    // biome-ignore format: pinned single-line guard in src/lib/components/RebaseModal.test.ts
+    if (!repoPath || items.length === 0 || isExecuting || !planCurrent || planProblem !== null) return;
     isExecuting = true;
     errorMsg = null;
 

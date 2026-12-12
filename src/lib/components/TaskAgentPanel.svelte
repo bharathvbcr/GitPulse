@@ -311,11 +311,8 @@
   const pendingRow = $derived(
     preparing && !allRuns.some((run) => run.id === preparing?.id) ? preparing : null,
   );
-  const ended = $derived(
-    allRuns
-      .filter((run) => !runHoldsCheckout(run, clock))
-      .sort((a, b) => b.created_at - a.created_at),
-  );
+  // biome-ignore format: pinned single-line derivation in src/lib/components/TaskHandoff.test.ts
+  const ended = $derived(allRuns.filter((run) => !runHoldsCheckout(run, clock)).sort((a, b) => b.created_at - a.created_at));
   // `asksForReader` reads a module flag Svelte cannot track. Reading the bell
   // setting first is what recomputes the count when it flips; the store pushes
   // the flag in before it notifies, so the recount sees the new answer.

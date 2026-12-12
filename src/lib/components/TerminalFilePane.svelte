@@ -250,17 +250,12 @@
     loadError = null;
     const useFolderMode = effectiveFolderMode;
     try {
-      const result = await loadDocument(repoPath, target, {
-        force,
-        remount,
-        folderMode: useFolderMode,
-      });
+      // biome-ignore format: pinned single-line call in src/lib/components/TerminalFilePane.test.ts
+      const result = await loadDocument(repoPath, target, { force, remount, folderMode: useFolderMode });
       if (!guard.isLive() || result.status !== "failed") return;
       if (fallbackPath && fallbackPath !== target) {
-        const fallback = await loadDocument(repoPath, fallbackPath, {
-          force,
-          folderMode: useFolderMode,
-        });
+        // biome-ignore format: pinned single-line call in src/lib/components/TerminalFilePane.test.ts
+        const fallback = await loadDocument(repoPath, fallbackPath, { force, folderMode: useFolderMode });
         if (!guard.isLive()) return;
         if (fallback.status === "loaded") {
           onResolvedPath?.(fallbackPath);
@@ -396,14 +391,8 @@
     inFolderMode: boolean,
   ) {
     lensInflight?.cancel();
-    if (
-      inFolderMode ||
-      !repo ||
-      !targetPath ||
-      mode !== "code" ||
-      typeof line !== "number" ||
-      line < 1
-    ) {
+    // biome-ignore format: pinned single-line guard in src/lib/components/TerminalFilePane.test.ts
+    if (inFolderMode || !repo || !targetPath || mode !== "code" || typeof line !== "number" || line < 1) {
       quickLensSymbol = null;
       quickLensCallers = [];
       quickLensTotalCallers = 0;
@@ -611,10 +600,8 @@
 
   export function handleViewChord(event: KeyboardEvent): boolean {
     if (event.defaultPrevented || isImeComposition(event) || !paneRoot) return false;
-    if (
-      isCommitSearchChord(event) &&
-      triggerFileSearch(paneRoot, "find", extractSelectionSeed(null, paneRoot))
-    ) {
+    // biome-ignore format: pinned single-line condition in src/lib/components/TerminalFilePane.test.ts
+    if (isCommitSearchChord(event) && triggerFileSearch(paneRoot, "find", extractSelectionSeed(null, paneRoot))) {
       event.preventDefault();
       event.stopPropagation();
       return true;

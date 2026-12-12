@@ -287,12 +287,8 @@
     touchedCheckout = true;
     provisionWorktree = pending.worktree === true;
     acknowledged = pending.acknowledge_bypass;
-    settings = reconcileHandoff({
-      provider: pending.provider,
-      kind: pending.kind ?? "external_terminal",
-      permission: pending.permission_mode,
-      keepWarm: settings.keepWarm,
-    });
+    // biome-ignore format: pinned single-line call in src/lib/components/TaskHandoff.test.ts
+    settings = reconcileHandoff({ provider: pending.provider, kind: pending.kind ?? "external_terminal", permission: pending.permission_mode, keepWarm: settings.keepWarm });
     note =
       "This run's earlier preparation was never answered. Try it again, or discard it to start over.";
   });
@@ -439,10 +435,8 @@
       // A worktree attempt runs the repository's setup inside this call: give
       // it the setup's own bound, not the 30 s a store read gets.
       sent = preparation;
-      const run = await bounded(
-        prepareTaskRun(preparation),
-        preparation.worktree ? WORKTREE_PREPARE_TIMEOUT_MS : undefined,
-      );
+      // biome-ignore format: pinned single-line call in TaskHandoff.test.ts and taskActions.bounded.test.ts
+      const run = await bounded(prepareTaskRun(preparation), preparation.worktree ? WORKTREE_PREPARE_TIMEOUT_MS : undefined);
       releasePendingPreparation(preparation.task_id, preparation.id);
       pending = null;
       // Accepted: from here on the attempt exists, and its start belongs to

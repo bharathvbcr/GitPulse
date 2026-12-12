@@ -370,13 +370,10 @@
    * Not `!appleAsk.ok`: that is also false for the input (no field chosen,
    * notes too long), which is the same choice the Manvi side refuses.
    */
+  // biome-ignore format: pinned derivation shape in src/lib/components/TaskManviAssist.test.ts
   const noModel = $derived(
-    !disabled &&
-      !acting &&
-      !liveAttempt &&
-      (engine === "apple"
-        ? apple !== null && apple.state !== "available"
-        : !configPending && !manviReady),
+    !disabled && !acting && !liveAttempt
+      && (engine === "apple" ? apple !== null && apple.state !== "available" : !configPending && !manviReady),
   );
   const revisionDirty = $derived(
     proposal?.fields.some((field) => revisionDraft[field] !== proposal?.proposed[field]) ?? false,
@@ -453,9 +450,8 @@
   $effect(() => {
     onEngine(engineName);
   });
-  $effect(() => {
-    onFlash([...flash]);
-  });
+  // biome-ignore format: pinned single-line effect in src/lib/components/TaskManviAssist.test.ts
+  $effect(() => { onFlash([...flash]); });
   // Whether something is waiting to be reviewed. The sheet draws a dot on the
   // Task tab from this, so a reader sitting on Agent knows to come back.
   $effect(() => {
@@ -508,9 +504,8 @@
   $effect(() => {
     if (!active || !proposal || !liveEnhancement(proposal)) return;
     const id = proposal.id;
-    return createAdaptiveTimer(() => {
-      void poll(id);
-    }, 1000);
+    // biome-ignore format: pinned single-line timer callback in src/lib/components/TaskManviAssist.test.ts
+    return createAdaptiveTimer(() => { void poll(id); }, 1000);
   });
   // A live attempt the review is not on — the reader picked an older one —
   // is still followed, through the history read, so the picker's states and
@@ -525,9 +520,8 @@
     )
       return;
     const id = latestActive.id;
-    return createAdaptiveTimer(() => {
-      if (!acting && !editing) void follow(id);
-    }, 2000);
+    // biome-ignore format: pinned single-line timer callback in src/lib/components/TaskManviAssist.test.ts
+    return createAdaptiveTimer(() => { if (!acting && !editing) void follow(id); }, 2000);
   });
   /**
    * Read the model configuration, sharing one request between callers.
@@ -749,12 +743,8 @@
 
   async function generate() {
     if (askDisabled && !quick) {
-      error =
-        gate ??
-        (engine === "apple" ? appleAsk.reason : fieldReason) ??
-        (liveAttempt
-          ? "A suggestion is already in progress."
-          : `${engineName} cannot draft this task yet.`);
+      // biome-ignore format: pinned single-line assignment in src/lib/components/TaskManviAssist.test.ts
+      error = gate ?? (engine === "apple" ? appleAsk.reason : fieldReason) ?? (liveAttempt ? "A suggestion is already in progress." : `${engineName} cannot draft this task yet.`);
       return;
     }
     if (quick && (liveAttempt || disabled || controlsLocked || !available.length || !task)) return;
@@ -889,9 +879,8 @@
               : labels[proposal.state];
         flash = [...changed];
         if (flashTimer) clearTimeout(flashTimer);
-        flashTimer = setTimeout(() => {
-          flash = [];
-        }, 1600);
+        // biome-ignore format: pinned single-line timer in src/lib/components/TaskManviAssist.test.ts
+        flashTimer = setTimeout(() => { flash = []; }, 1600);
       } else {
         note =
           method === "enhancements.revise"

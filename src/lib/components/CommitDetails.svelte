@@ -206,10 +206,9 @@
   function failureLine(copy: FailureCopy): string {
     return copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
   }
+  // biome-ignore format: pinned single-line ternary in src/lib/components/CommitDetails.test.ts
   let detailsFailure = $derived(
-    detailsStatus === "error"
-      ? describeFailure({ verb: "load", object: "commit details" }, detailsError)
-      : null,
+    detailsStatus === "error" ? describeFailure({ verb: "load", object: "commit details" }, detailsError) : null,
   );
   let diffFailure = $derived(
     diffError ? describeFailure({ verb: "read", object: "this diff" }, diffError) : null,

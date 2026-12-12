@@ -169,15 +169,14 @@
       error = "This path requires manual ignore-rule review.";
       return;
     }
+    // biome-ignore format: pinned single-line catch in src/lib/components/HygienePanel.test.ts
     try {
       if (!(await copyText(rule + "\n"))) {
         error = "Clipboard is unavailable. Add this reviewed rule manually: " + rule;
         return;
       }
       notice = `Copied ${rule} — review it in the repository's .gitignore. Tracked files remain tracked.`;
-    } catch (e) {
-      error = formatError(e);
-    }
+    } catch (e) { error = formatError(e); }
   }
 
   onMount(() => {

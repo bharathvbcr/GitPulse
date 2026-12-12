@@ -505,13 +505,8 @@
     // follows `scroll` events, which a busy frame delivers late, so a second
     // arrow key pressed before the first scroll's event landed was measured
     // against a stale offset and left its row clipped at the edge.
-    const top = scrollOffsetToReveal(
-      rowOffsets,
-      index,
-      containerEl.scrollTop,
-      containerEl.clientHeight,
-      CUE_CLEAR_PX,
-    );
+    // biome-ignore format: pinned single-line call in src/lib/components/BranchList.test.ts
+    const top = scrollOffsetToReveal(rowOffsets, index, containerEl.scrollTop, containerEl.clientHeight, CUE_CLEAR_PX);
     if (top !== null) containerEl.scrollTo({ top });
   }
 

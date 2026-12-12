@@ -3672,10 +3672,8 @@
       });
       if (!confirmed || disposed) return;
       const results = await runTaskIssues(ready, {
-        create: (entry) =>
-          repoStore.reportIssue(entry.draft.title, entry.draft.body, [], {
-            repoPath: entry.target.checkout,
-          }),
+        // biome-ignore format: keep => on same line for src/lib/stores/repoStoreOutcome.adversarial.test.ts
+        create: (entry) => repoStore.reportIssue(entry.draft.title, entry.draft.body, [], { repoPath: entry.target.checkout }),
         stopped: () => issueStop || disposed,
         progress: (index, total, title) => {
           issueProgress = { index, total, title };

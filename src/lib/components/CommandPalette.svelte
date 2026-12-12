@@ -291,9 +291,9 @@
       : `${matchedItems.length ? page * PAGE_SIZE + 1 : 0}–${Math.min((page + 1) * PAGE_SIZE, matchedItems.length)} of ${matchedItems.length} results`,
   );
 
+  // biome-ignore format: pinned single-line dependency read in src/lib/components/CommandPalette.test.ts
   $effect(() => {
-    void query;
-    void repoPath;
+    void query; void repoPath;
     untrack(() => {
       page = 0;
       highlighted = 0;

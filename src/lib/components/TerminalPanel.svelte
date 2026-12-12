@@ -251,12 +251,8 @@
     type TerminalOpenFileRequestPayload,
   } from "../terminal/agentEvents";
   import type { AgentOscStatus } from "../terminal/commandBlocks";
-  import {
-    gatePostureBadge,
-    isolationReducedBadge,
-    oscAttentionLabel,
-    oscStatusBadge,
-  } from "../terminal/dockAgents";
+  // biome-ignore format: pinned single-line import in src/lib/components/TerminalPanel.test.ts
+  import { gatePostureBadge, isolationReducedBadge, oscAttentionLabel, oscStatusBadge } from "../terminal/dockAgents";
   import type { EffectiveIsolation } from "../isolation/types";
   import { getCollisionRisk } from "../insights/client";
   import type { CollisionRisk } from "../insights/types";
@@ -619,24 +615,22 @@
    * and a dock that saved it before the toggle existed opens in Shell with the
    * Explorer showing.
    */
-  let section = $state<DockSection>(
-    untrack(() => {
-      const saved = get(dockSection);
-      if (saved !== "files") return saved;
-      terminalExplorerSidebar.setOpen(true);
-      dockSection.set("shell");
-      return "shell";
-    }),
-  );
+  // biome-ignore format: pinned single-line $state(untrack header in src/lib/components/TerminalPanel.test.ts
+  let section = $state<DockSection>(untrack(() => {
+    const saved = get(dockSection);
+    if (saved !== "files") return saved;
+    terminalExplorerSidebar.setOpen(true);
+    dockSection.set("shell");
+    return "shell";
+  }));
   /**
    * "shell" while the pane canvas is on screen (the Shell section),
    * "console" while it is not (Console, and the Agents lens, which treats the
    * panes as off-screen exactly as the Console does). Every on-screen check
    * below reads this, so xterm fit and GPU slots follow the section.
    */
-  const mode = $derived<PtyMode>(
-    section === "agents" || section === "console" ? "console" : "shell",
-  );
+  // biome-ignore format: pinned single-line derivation in src/lib/components/TerminalPanel.test.ts
+  const mode = $derived<PtyMode>(section === "agents" || section === "console" ? "console" : "shell");
   function setSection(next: DockSection) {
     if (next === "files") {
       showExplorer();
@@ -818,10 +812,8 @@
   // actually on screen, so the page's own rail yields to it.
   const railPanel = Symbol("dock-rail");
   $effect(() => {
-    setDockExplorerShown(
-      railPanel,
-      visible && explorerSidebarOpen && mode === "shell" ? dockTreeCheckout : null,
-    );
+    // biome-ignore format: pinned single-line call in src/lib/components/TerminalPanel.test.ts
+    setDockExplorerShown(railPanel, visible && explorerSidebarOpen && mode === "shell" ? dockTreeCheckout : null);
   });
   onDestroy(() => setDockExplorerShown(railPanel, null));
   // The pin lasts until the rail is closed or another tab is picked.
@@ -843,9 +835,8 @@
     });
   });
   /** On screen: the reader's saved choice, unless the sidebar already shows this checkout's tree. */
-  const explorerSidebarOpen = $derived(
-    Boolean(repoPath) && explorerPreferenceOpen && !sidebarOwnsTree,
-  );
+  // biome-ignore format: pinned single-line derivation in src/lib/components/TerminalPanel.test.ts
+  const explorerSidebarOpen = $derived(Boolean(repoPath) && explorerPreferenceOpen && !sidebarOwnsTree);
   /** This checkout's tree is on screen, beside Shell's panes (not behind a lens) or in the sidebar: the Explorer toggles read pressed. */
   const explorerShown = $derived((explorerSidebarOpen && mode === "shell") || sidebarOwnsTree);
   /**
@@ -885,12 +876,8 @@
     "tab",
     "split",
   ] as const satisfies readonly SidebarFileOpenTarget[];
-  const DOCK_OPEN_TARGETS_WITH_CODE = [
-    "auto",
-    "tab",
-    "split",
-    "code",
-  ] as const satisfies readonly SidebarFileOpenTarget[];
+  // biome-ignore format: pinned single-line array in src/lib/components/TerminalPanel.test.ts
+  const DOCK_OPEN_TARGETS_WITH_CODE = ["auto", "tab", "split", "code"] as const satisfies readonly SidebarFileOpenTarget[];
   const explorerSidebarWidth = $derived($terminalExplorerSidebar.width);
   let explorerResizing = $state(false);
   let explorerAsideEl = $state<HTMLElement | null>(null);
@@ -1450,14 +1437,8 @@
   let warming = $state<ReadonlySet<string>>(new Set());
   $effect(() => {
     // `warming` is read so the next tab is planned when the last one settles.
-    if (
-      stripRestorePending ||
-      deferredTabs.size === 0 ||
-      !visible ||
-      mode !== "shell" ||
-      warming.size > 0
-    )
-      return;
+    // biome-ignore format: pinned single-line condition in src/lib/components/TerminalPanel.test.ts
+    if (stripRestorePending || deferredTabs.size === 0 || !visible || mode !== "shell" || warming.size > 0) return;
     const next = prewarm.plan({
       order: tabState.tabs.map((tab) => tab.id),
       activeId: tabState.activeId,
@@ -1502,14 +1483,8 @@
     const key = splitStorageKey(repoPath);
     const readyToHydrate = !isTauri() || $detachedAdoptionSettled || adoptionTimedOut;
     const ids = new Set(tabState.tabs.map((tab) => tab.id));
-    if (
-      !key ||
-      !readyToHydrate ||
-      stripRestorePending ||
-      hydratedSplitForRepo === key ||
-      ids.size === 0
-    )
-      return;
+    // biome-ignore format: pinned single-line condition in src/lib/components/TerminalPanel.test.ts
+    if (!key || !readyToHydrate || stripRestorePending || hydratedSplitForRepo === key || ids.size === 0) return;
     hydratedSplitForRepo = key;
     untrack(() => {
       if (splitGroups.length > 0) return;
@@ -3192,10 +3167,8 @@
     );
   }
 
-  async function requestClose(
-    id: string,
-    origin: KillOrigin = "tab_close",
-  ): Promise<"closed" | "declined" | "spared" | "failed"> {
+  // biome-ignore format: pinned single-line signature in src/lib/components/TerminalPanel.test.ts
+  async function requestClose(id: string, origin: KillOrigin = "tab_close"): Promise<"closed" | "declined" | "spared" | "failed"> {
     if (closing.has(id)) return "declined";
     closing.add(id);
     try {
@@ -3271,11 +3244,8 @@
       // Text for a session, not a session to open: branch before anything that opens a tab.
       if (claimed.launcher === "reference") {
         const reference = claimedReference(claimed);
-        claimed.complete(
-          reference
-            ? sendReferenceToAgent(reference.text, reference.checkout || undefined)
-            : "There is nothing to send.",
-        );
+        // biome-ignore format: pinned single-line call in src/lib/components/sendToAgent.wiring.test.ts
+        claimed.complete(reference ? sendReferenceToAgent(reference.text, reference.checkout || undefined) : "There is nothing to send.");
         return;
       }
       if (claimed.launcher === "browser") {
@@ -3968,14 +3938,8 @@
     if (targets.length === 0) return;
     // Stopping ends whatever each child is doing and cannot be undone, so it
     // is asked first, naming what will stop (as closing a running agent's tab does).
-    if (
-      !(await askConfirm({
-        ...stopChildrenQuestion(targets.map((child) => tabLabel(child))),
-        confirmLabel: "Stop",
-        destructive: true,
-      }))
-    )
-      return;
+    // biome-ignore format: pinned single-line confirm guard in src/lib/terminal/stopChildren.test.ts
+    if (!(await askConfirm({ ...stopChildrenQuestion(targets.map((child) => tabLabel(child))), confirmLabel: "Stop", destructive: true }))) return;
     for (const child of targets) {
       try {
         await sessions[child.id]?.close("stop_children");
@@ -4402,12 +4366,8 @@
     // A Files tab, through the one owner every tab open uses: a file pane
     // already on screen is repointed rather than another opened, and a kept
     // pane keeps its file. The active pane stays where it was.
-    const err = openFileTabFor(filePath, line, column, {
-      focus: true,
-      checkout,
-      keep,
-      activateRepointed: false,
-    });
+    // biome-ignore format: pinned single-line call in src/lib/components/TerminalPanel.test.ts
+    const err = openFileTabFor(filePath, line, column, { focus: true, checkout, keep, activateRepointed: false });
     if (err) sessionError = err;
   }
 

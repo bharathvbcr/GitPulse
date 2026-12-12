@@ -338,9 +338,8 @@
   // the compact chip, so a failing gate is never out of sight. The bar stays
   // mounted, but 0 high, under the other surfaces, hence the surface term.
   let statusBarShown = $state(false);
-  const manviInStatusBar = $derived(
-    $interfaceStore.globalSurface === "repository" && statusBarShown,
-  );
+  // biome-ignore format: pinned single-line derivation in src/App.test.ts
+  const manviInStatusBar = $derived($interfaceStore.globalSurface === "repository" && statusBarShown);
 
   // --- fleet keep-alive -----------------------------------------------------
   // Fleet is workspace-scoped, so it sits BESIDE the repository pane rather
@@ -577,13 +576,12 @@
     // cancels the quit and says why: a quit that skipped its questions could end
     // a running agent unasked.
     let quitCode: Awaited<ReturnType<typeof loadQuitCode>>;
+    // biome-ignore format: pinned single-line toastStore.error in src/lib/components/lazyChunks.test.ts
     try {
       quitCode = await loadQuitCode();
     } catch (error) {
       diagnostics.error("desktop:quit-guard", error);
-      toastStore.error(
-        `Couldn't check what quitting would end, so Waylode stays open. ${formatErrorRaw(error)}`,
-      );
+      toastStore.error(`Couldn't check what quitting would end, so Waylode stays open. ${formatErrorRaw(error)}`);
       cancelNativeExitRequest();
       return;
     }
@@ -601,10 +599,8 @@
       onError: (what, error) =>
         diagnostics.warn("desktop:quit-guard", `Couldn't check ${what}. ${formatErrorRaw(error)}`),
     });
-    if (managedRuns.cancelled) {
-      cancelNativeExitRequest();
-      return;
-    }
+    // biome-ignore format: pinned single-line guard in src/App.test.ts
+    if (managedRuns.cancelled) { cancelNativeExitRequest(); return; }
     // With the terminal host, sessions can outlive this app: a quit with any
     // running asks whether to leave them or stop them. In-process, quitting
     // ends every PTY, and an agent's work in progress with it; every other way

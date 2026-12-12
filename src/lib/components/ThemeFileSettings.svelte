@@ -133,11 +133,8 @@
       return;
     }
     try {
-      const outcome = await saveExport({
-        kind: "theme",
-        fileName: result.fileName,
-        data: result.json,
-      });
+      // biome-ignore format: pinned single-line call in src/lib/desktop/saveFile.test.ts
+      const outcome = await saveExport({ kind: "theme", fileName: result.fileName, data: result.json });
       // A cancelled save panel is the person's choice, not a failure: say nothing.
       if (outcome.status === "saved") status = `Saved ${outcome.fileName}.`;
       // Without a native shell a download request is all this can know, so the

@@ -294,10 +294,8 @@
         action.line === null
           ? ""
           : ` (line ${action.line}${action.column === null ? "" : `, column ${action.column}`})`;
-      const verb =
-        (isHtmlFile(action.path) || isSvgFile(action.path)) && action.line === null
-          ? "Preview"
-          : "Open";
+      // biome-ignore format: pinned single-line ternary in src/lib/components/TerminalSession.test.ts
+      const verb = (isHtmlFile(action.path) || isSvgFile(action.path)) && action.line === null ? "Preview" : "Open";
       if (action.repoPath) {
         const repoName = displayName(action.repoPath);
         return options.canSplit

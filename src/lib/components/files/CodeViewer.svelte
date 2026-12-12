@@ -638,10 +638,8 @@
       // The lines are a draft, not the file, only while it differs from what was read. The draft
       // is the shared one when the host supplies it: another view of this file may be the one
       // typing, and this viewer's own buffer only follows it.
-      unsaved:
-        draftContent !== null
-          ? draftContent !== editBaseline
-          : isEditing && editDraft !== editBaseline,
+      // biome-ignore format: pinned single-line property in src/lib/components/sendToAgent.wiring.test.ts
+      unsaved: draftContent !== null ? draftContent !== editBaseline : isEditing && editDraft !== editBaseline,
     });
     if (!composed.text) {
       toastStore.error("That selection is past the end of the file.");
@@ -725,13 +723,8 @@
     const sendChord = (e.metaKey || e.ctrlKey) && onSendSelectionToAgent;
     // ⌥ changes `key` on macOS, so the chord with it is matched by the physical key.
     // Ctrl+Alt is AltGr on some Windows layouts, where it types a character instead.
-    if (
-      sendChord &&
-      e.altKey &&
-      !e.shiftKey &&
-      e.code === "KeyL" &&
-      !e.getModifierState("AltGraph")
-    ) {
+    // biome-ignore format: pinned single-line condition in src/lib/components/sendToAgent.wiring.test.ts
+    if (sendChord && e.altKey && !e.shiftKey && e.code === "KeyL" && !e.getModifierState("AltGraph")) {
       e.preventDefault();
       e.stopPropagation();
       addSelectionToTray();
