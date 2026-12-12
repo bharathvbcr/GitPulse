@@ -994,6 +994,19 @@ pub fn resume(provider: &str, session_id: &str, checkout: &Path) -> Result<Vec<S
             }
             Ok(vec!["--conversation".into(), sid.to_ascii_lowercase()])
         }
+        "codex" => {
+            if sid.is_empty()
+                || sid.len() > 128
+                || !sid
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'))
+            {
+                return Err(format!(
+                    "Codex resume requires a valid session id, got {sid:?}."
+                ));
+            }
+            Ok(vec!["resume".into(), sid.to_owned()])
+        }
         _ => Err(format!(
             "Provider {provider:?} does not support resuming conversations from Waylode."
         )),

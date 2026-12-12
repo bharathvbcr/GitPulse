@@ -701,9 +701,26 @@ export function applyLine(state: ThreadState, line: string, seq = 0, at: number 
     case "system":
       return onSystem(state, json, s);
     case "rate_limit_event": {
-      const status = str(obj(json.rate_limit_info)?.status);
+      const info = obj(json.rate_limit_info);
+      const status = str(info?.status);
       if (status && status !== "allowed" && status !== "allowed_warning") {
-        push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "warn", text: "The agent hit a usage limit." });
+        const retrySecs =
+          typeof info?.retry_after_seconds === "number"
+            ? info.retry_after_seconds
+            : typeof info?.retryAfterSeconds === "number"
+              ? info.retryAfterSeconds
+              : null;
+        const suffix =
+          retrySecs && retrySecs > 0
+            ? ` Queued for auto-resume in ${Math.ceil(retrySecs / 60)}m.`
+            : " Queued in the Cooldown Queue for auto-resume.";
+        push(state, {
+          kind: "notice",
+          id: `n${uid(state)}`,
+          turn: state.turn,
+          tone: "warn",
+          text: `The agent hit a usage limit.${suffix}`,
+        });
       }
       return;
     }

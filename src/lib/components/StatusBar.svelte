@@ -32,7 +32,7 @@
   import { diagnostics } from "../diagnostics/diagnostics";
   import { onMount } from "svelte";
   import LazyMount from "./LazyMount.svelte";
-  import { loadHostLoadSegment, loadLanguageSegment, loadSlotHost } from "./lazyLoaders";
+  import { loadCooldownPill, loadHostLoadSegment, loadLanguageSegment, loadSlotHost } from "./lazyLoaders";
   import LiveSpendHud from "./LiveSpendHud.svelte";
   import type { UIExtensionSlotId } from "../ui/slotRegistry";
 
@@ -334,6 +334,8 @@
        the minimal bar too: a failing policy gate is not an ambient readout.
        Its menu opens upward, since below is off the bottom of the window. -->
   <div class="flex items-center gap-3" data-waylode-slot="statusbar:right">
+    <LazyMount load={loadCooldownPill} name="The cooldown queue" />
+
     <button
       type="button"
       onclick={() => notificationRoutingStore.toggleFocusDnd()}

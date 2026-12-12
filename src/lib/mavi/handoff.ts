@@ -24,7 +24,7 @@ import { terminalSessionLimit } from "../terminal/sessionLimit";
 import { focusTerminalSession } from "../terminal/sessionFocus";
 import { isPermissionMode, type PermissionMode } from "../terminal/agentDefaults";
 import { repoStore } from "../stores/repoStore";
-import { maviStore } from "./store.svelte";
+import { buildClientTranscript, maviStore } from "./store.svelte";
 import { maviClient, type MaviModeId } from "./client";
 import type { ThreadRecord } from "./threads";
 
@@ -296,5 +296,77 @@ export async function continueInMavi(
       ok: false,
       reason: `Couldn't start it in Mavi: ${why} The conversation is intact; resume it in a Claude Code tab with its id ${found.conversationId}.`,
     };
+  }
+}
+
+/** Maps a fallback policy target id to a concrete Mavi model identifier. */
+export function resolveFallbackModel(target: string): string | null {
+  switch (target.trim().toLowerCase()) {
+    case "codex":
+      return "codex";
+    case "claude-sonnet":
+    case "sonnet":
+      return "claude-sonnet-4-6";
+    case "claude-haiku":
+    case "haiku":
+      return "claude-haiku-4-5";
+    default:
+      return null;
+  }
+}
+
+/**
+ * Hands a rate-limited Mavi thread off to a configured fallback model/provider
+ * while preserving its original permission mode, worktree boundary, and
+ * conversation context.
+ */
+export async function handoffToFallbackModel(
+  key: string,
+  fallbackTarget: string,
+): Promise<HandoffResult & { newKey?: string }> {
+  const record = maviStore.record(key);
+  if (!record) return { ok: false, reason: "That thread is gone." };
+  const resolvedModel = resolveFallbackModel(fallbackTarget);
+  if (!resolvedModel) {
+    return { ok: false, reason: `No fallback model configured for target "${fallbackTarget}".` };
+  }
+
+  const live = maviStore.summaryOf(record);
+  if (live && live.phase !== "ended") {
+    await maviStore.stop(key);
+    await maviStore.waitForEnd(key);
+  }
+
+  const transcript = buildClientTranscript(maviStore.timelines[key]);
+  const summaryNote = record.workSummary?.text?.trim();
+  const contextSections = [
+    `Continuing thread "${record.title}" after a provider usage limit on ${record.model ?? "the primary model"}.`,
+    summaryNote ? `Summary so far:\n${summaryNote}` : null,
+    transcript ? `Recent conversation context:\n${transcript}` : null,
+    "Please pick up seamlessly from where the previous agent paused, respecting the existing workspace edits.",
+  ].filter(Boolean);
+
+  const mode: MaviModeId = (isPermissionMode(record.mode) ? record.mode : "ask") as MaviModeId;
+  const target =
+    record.target.kind === "local"
+      ? ({ kind: "local", repoPath: record.target.root } as const)
+      : ({ kind: "ssh", host: record.target.host, dir: record.target.dir } as const);
+
+  try {
+    const newKey = await maviStore.create({
+      target,
+      mode,
+      acknowledged: mode === "bypass",
+      model: resolvedModel,
+      firstMessage: contextSections.join("\n\n"),
+    });
+    return {
+      ok: true,
+      newKey,
+      note: `Handed off to ${resolvedModel} while preserving ${mode} mode and worktree boundary.`,
+    };
+  } catch (error) {
+    const why = error instanceof Error ? error.message : String(error);
+    return { ok: false, reason: `Fallback handoff failed: ${why}` };
   }
 }

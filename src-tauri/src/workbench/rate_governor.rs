@@ -464,8 +464,8 @@ impl RateGovernor {
         }
     }
 
-    /// Detects explicit API `429` / rate-limit error phrases in provider output
-    /// and extracts an optional `Retry-After: <seconds>` hint.
+    /// Detects explicit API `429` / rate-limit / usage-limit phrases in provider
+    /// output and extracts an optional retry/reset delay hint.
     pub fn detect_rate_limit_signal(text: &str) -> Option<Duration> {
         let lower = text.to_ascii_lowercase();
         let is_429 = lower.contains("429 too many requests")
@@ -473,21 +473,97 @@ impl RateGovernor {
             || lower.contains("status 429")
             || lower.contains("status: 429")
             || lower.contains("rate_limit_error")
-            || lower.contains("rate limit exceeded");
+            || lower.contains("rate_limit_exceeded")
+            || lower.contains("rate limit exceeded")
+            || lower.contains("rate limit reached")
+            || lower.contains("usage_limit_reached")
+            || lower.contains("usage limit reached")
+            || lower.contains("hit your usage limit")
+            || lower.contains("you've hit your limit")
+            || lower.contains("quota exceeded");
         if !is_429 {
             return None;
         }
-        let hint_secs = lower
-            .split("retry-after")
-            .nth(1)
-            .and_then(|tail| {
-                let cleaned = tail.trim_start_matches([':', '=', ' ']);
-                let digits: String = cleaned.chars().take_while(|c| c.is_ascii_digit()).collect();
-                digits.parse::<u64>().ok()
-            })
-            .unwrap_or(0);
-        Some(Duration::from_secs(hint_secs))
+        if let Some(secs) = lower.split("retry-after").nth(1).and_then(|tail| {
+            let cleaned = tail.trim_start_matches([':', '=', ' ']);
+            let digits: String = cleaned.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse::<u64>().ok()
+        }) {
+            return Some(Duration::from_secs(secs));
+        }
+        if let Some(secs) = parse_natural_cooldown_secs(&lower) {
+            return Some(Duration::from_secs(secs));
+        }
+        Some(Duration::ZERO)
     }
+}
+
+/// Parses simple natural-language durations like `"resets in 2h 10m"`,
+/// `"try again in 15 minutes"`, or `"retry in 45s"` from lowercased text.
+fn parse_natural_cooldown_secs(lower: &str) -> Option<u64> {
+    for anchor in ["resets in ", "try again in ", "retry in ", "wait "] {
+        if let Some(idx) = lower.find(anchor) {
+            let tail = &lower[idx + anchor.len()..];
+            let mut total_secs = 0u64;
+            let mut matched = false;
+            let mut chars = tail.chars().peekable();
+            while let Some(&c) = chars.peek() {
+                if c.is_ascii_whitespace() || c == ',' {
+                    chars.next();
+                    continue;
+                }
+                if !c.is_ascii_digit() {
+                    break;
+                }
+                let mut num = 0u64;
+                while let Some(&d) = chars.peek() {
+                    if d.is_ascii_digit() {
+                        num = num
+                            .saturating_mul(10)
+                            .saturating_add(u64::from((d as u8) - b'0'));
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                while let Some(&ws) = chars.peek() {
+                    if ws == ' ' {
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                let mut unit = String::new();
+                while let Some(&u) = chars.peek() {
+                    if u.is_ascii_alphabetic() {
+                        unit.push(u);
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                match unit.as_str() {
+                    "h" | "hr" | "hrs" | "hour" | "hours" => {
+                        total_secs = total_secs.saturating_add(num.saturating_mul(3600));
+                        matched = true;
+                    }
+                    "m" | "min" | "mins" | "minute" | "minutes" => {
+                        total_secs = total_secs.saturating_add(num.saturating_mul(60));
+                        matched = true;
+                    }
+                    "s" | "sec" | "secs" | "second" | "seconds" => {
+                        total_secs = total_secs.saturating_add(num);
+                        matched = true;
+                    }
+                    _ => break,
+                }
+            }
+            if matched && total_secs > 0 {
+                return Some(total_secs);
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]

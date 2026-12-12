@@ -105,6 +105,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   },
   { section: "agents", label: "Notifications", settings: ["session-alerts", "bell-asks"] },
   { section: "agents", label: "Settings files and models", settings: ["agent-setting-sources", "agent-models"] },
+  { section: "agents", label: "Cooldown queue & fallback routing", settings: ["cooldown-queue"] },
   { section: "agents", label: "Custom launchers", settings: ["custom-launchers"] },
   { section: "agents", label: "Import and support", settings: ["workspace-importer", "diagnostics-bundle", "crash-reports"] },
   { section: "agents", label: "Manvi", settings: ["manvi-policy", "local-model-servers", "manvi-steward"] },

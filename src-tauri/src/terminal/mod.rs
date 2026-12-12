@@ -2735,6 +2735,9 @@ pub(crate) fn apply_telemetry_events(
                 state.last_prompt_event_seq = state.last_prompt_event_seq.saturating_add(1);
                 notify = true;
             }
+            crate::alerts::scan::TelemetryEvent::RateLimit { .. } => {
+                notify = true;
+            }
         }
     }
     (notify, herdr_notices, saw_probe)
@@ -2953,6 +2956,50 @@ impl SessionWatcher {
             });
         }
         let telemetry_events = self.scanner.drain_telemetry();
+        let rate_limit_events: Vec<(Option<u64>, String)> = telemetry_events
+            .iter()
+            .filter_map(|ev| match ev {
+                crate::alerts::scan::TelemetryEvent::RateLimit {
+                    retry_after_secs,
+                    detail,
+                } => Some((*retry_after_secs, detail.clone())),
+                _ => None,
+            })
+            .collect();
+        for (retry_after_secs, detail) in rate_limit_events {
+            let launcher = self
+                .foreground_agent()
+                .or_else(|| launcher_kind(&self.label))
+                .unwrap_or("shell");
+            if launcher != "shell" {
+                let _ = orchestrate::record_agent_output_rate_limit(
+                    launcher,
+                    &detail,
+                    crate::workbench::rate_governor::RateGovernor::shared(),
+                );
+                let title = self
+                    .place
+                    .clone()
+                    .filter(|p| !p.trim().is_empty())
+                    .unwrap_or_else(|| self.label.clone());
+                crate::cooldown::CooldownQueue::shared().enqueue(
+                    crate::cooldown::CooldownEnqueueRequest {
+                        session_kind: crate::cooldown::CooldownSessionKind::Terminal,
+                        session_id: self.key.clone(),
+                        native_session_id: None,
+                        title,
+                        provider: launcher.to_owned(),
+                        model: None,
+                        repo_path: self.place.clone(),
+                        cwd: self.place.clone(),
+                        permission_mode: None,
+                        retry_after_secs,
+                        reset_at_ms: None,
+                        reason: Some(detail),
+                    },
+                );
+            }
+        }
         // An answer given since the last read is said before anything this
         // read raises: one read can carry both the redraw after the answer and
         // agy's next dialog, and resolving after would find the new dialog
