@@ -87,9 +87,12 @@ where
 #[tauri::command(async)]
 pub async fn cmd_scan_coverage(repo_path: String) -> Result<CoverageReport, IpcError> {
     off_thread(move || {
-        scan_coverage_once(coverage_flights(), &repo_path, || {
-            CoverageScanner::scan(&repo_path)
-        })
+        // Validate and admit the repository for every caller BEFORE joining
+        // an in-flight scan so an inadmissible path or revoked repo never
+        // receives a leader's report.
+        let validated = crate::engine::git_cli::validate_repo(&repo_path)?;
+        let key = validated.to_string_lossy().into_owned();
+        scan_coverage_once(coverage_flights(), &key, || CoverageScanner::scan(&key))
     })
     .await
 }

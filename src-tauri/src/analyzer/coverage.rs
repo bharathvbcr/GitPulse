@@ -16,7 +16,9 @@ use crate::engine::git_cli::{
     git_text_partial, is_sandbox_symlink_escape, sandbox_join, sandbox_join_canonical,
     validate_repo,
 };
-use crate::engine::process::capture_command;
+use crate::engine::process::{
+    capture_command, find_external_tool, is_deferred_under_load, is_spawn_not_found,
+};
 use crate::fs_entry::BoundedRead;
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
@@ -400,7 +402,7 @@ struct WatcherVouch {
 /// Owned copy of [`CoverageCommandLayout`] kept alongside cached reports so a
 /// watcher-vouched hit can refresh suggested commands after a background probe
 /// completes without re-running `detect_families` (`git ls-files`).
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 struct CachedCommandLayout {
     cargo_dirs: Vec<String>,
     go_mod_dirs: Vec<String>,
@@ -442,9 +444,48 @@ struct CoverageCacheEntry {
     report: std::sync::Arc<CoverageReport>,
     hit_maps: std::sync::Arc<FileHitMaps>,
     vouch: Option<WatcherVouch>,
+    /// Candidate artifact relative paths (both present and absent) considered
+    /// by this scan. Used to verify that a narrowed watcher covers every
+    /// location where an artifact may exist or appear before taking the
+    /// zero-I/O vouched fast path.
+    watched_paths: Vec<String>,
     layout: CachedCommandLayout,
     suggestions_filled: bool,
+    suggestions_checked_at: Option<std::time::Instant>,
     probe_generation: u64,
+}
+
+fn store_cache_entry(
+    cache: &std::sync::Mutex<std::collections::HashMap<CacheKey, (CoverageCacheEntry, u64)>>,
+    key: CacheKey,
+    entry: CoverageCacheEntry,
+) {
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tick = CACHE_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    guard.insert(key, (entry, tick));
+    let mut evictions = 0usize;
+    while guard.len() > CACHE_MAX_REPOS {
+        #[cfg(test)]
+        if EVICTION_FROZEN.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+        let oldest = guard
+            .iter()
+            .min_by_key(|(_, (_, t))| *t)
+            .map(|(k, _)| k.clone());
+        match oldest {
+            Some(k) => {
+                guard.remove(&k);
+                evictions += 1;
+            }
+            None => break,
+        }
+        if evictions > CACHE_MAX_REPOS * 2 {
+            break; // paranoia: never loop forever
+        }
+    }
 }
 
 static COVERAGE_CACHE: std::sync::OnceLock<
@@ -659,13 +700,20 @@ impl CoverageScanner {
                     Some((entry, _)) => match entry.vouch.as_ref() {
                         Some(v)
                             if v.voucher.same_watch(live)
-                                && v.voucher.vouches(v.epoch, v.scanned_at, scan_started) =>
+                                && v.voucher.vouches(v.epoch, v.scanned_at, scan_started)
+                                && live
+                                    .path_under_excluded(
+                                        entry.watched_paths.iter().map(String::as_str),
+                                    )
+                                    .is_none() =>
                         {
                             let current_gen = probe_cache_generation();
-                            if !include_suggestions
-                                || (entry.suggestions_filled
-                                    && entry.probe_generation == current_gen)
-                            {
+                            let suggestions_fresh = entry.suggestions_filled
+                                && entry.probe_generation == current_gen
+                                && entry
+                                    .suggestions_checked_at
+                                    .is_some_and(|t| t.elapsed() < TOOL_PROBE_TTL);
+                            if !include_suggestions || suggestions_fresh {
                                 Some(VouchedHit::Ready(
                                     entry.report.as_ref().clone(),
                                     Arc::clone(&entry.hit_maps),
@@ -697,6 +745,7 @@ impl CoverageScanner {
                             if Arc::ptr_eq(&entry.hit_maps, &maps) {
                                 entry.report = Arc::new(report.clone());
                                 entry.suggestions_filled = true;
+                                entry.suggestions_checked_at = Some(std::time::Instant::now());
                                 entry.probe_generation = probe_gen;
                             }
                         }
@@ -709,25 +758,45 @@ impl CoverageScanner {
         let mut detected = detect_families(&repo)?;
         let mut families = std::mem::take(&mut detected.families);
         if families.is_empty() {
+            let report = CoverageReport {
+                families: Vec::new(),
+                languages: Vec::new(),
+                artifacts: Vec::new(),
+                files: Vec::new(),
+                overall: CoverageTotals::default(),
+                // An empty report from a cut listing is "unknown", not a
+                // clean "nothing to scan".
+                truncated: detected.listing_partial,
+                limit_notices: Vec::new(),
+                go_modules: Vec::new(),
+                go_modules_partial: false,
+            };
+            let empty_maps = Arc::new(HashMap::new());
             if !detected.listing_partial {
+                if let Some((voucher, epoch)) = vouch_at_start {
+                    store_cache_entry(
+                        cache,
+                        key,
+                        CoverageCacheEntry {
+                            fingerprint: Vec::new(),
+                            report: Arc::new(report.clone()),
+                            hit_maps: Arc::clone(&empty_maps),
+                            vouch: Some(WatcherVouch {
+                                voucher,
+                                epoch,
+                                scanned_at: scan_started,
+                            }),
+                            watched_paths: Vec::new(),
+                            layout: CachedCommandLayout::default(),
+                            suggestions_filled: true,
+                            suggestions_checked_at: Some(scan_started),
+                            probe_generation: probe_cache_generation(),
+                        },
+                    );
+                }
                 crate::watcher::scan_watch::want(&repo);
             }
-            return Ok((
-                CoverageReport {
-                    families: Vec::new(),
-                    languages: Vec::new(),
-                    artifacts: Vec::new(),
-                    files: Vec::new(),
-                    overall: CoverageTotals::default(),
-                    // An empty report from a cut listing is "unknown", not a
-                    // clean "nothing to scan".
-                    truncated: detected.listing_partial,
-                    limit_notices: Vec::new(),
-                    go_modules: Vec::new(),
-                    go_modules_partial: false,
-                },
-                Arc::new(HashMap::new()),
-            ));
+            return Ok((report, empty_maps));
         }
 
         let mut truncated = detected.listing_partial;
@@ -753,6 +822,10 @@ impl CoverageScanner {
             }
             c
         };
+
+        // Record all candidate paths (present and absent) so a narrowed
+        // watcher can verify none of them lie under an excluded directory.
+        let watched_paths: Vec<String> = candidates.iter().map(|c| c.rel.clone()).collect();
 
         // Stat once up front and consider existing artifacts first: static
         // spec paths that don't exist must not burn the `max_artifacts` cap
@@ -861,15 +934,27 @@ impl CoverageScanner {
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if let Some((entry, _)) = guard.get_mut(&key) {
                         if Arc::ptr_eq(&entry.hit_maps, &maps) {
+                            let new_layout = CachedCommandLayout::from_scan(&detected);
+                            let layout_changed = entry.layout != new_layout;
                             entry.vouch = Some(WatcherVouch {
                                 voucher,
                                 epoch,
                                 scanned_at: scan_started,
                             });
+                            entry.watched_paths = watched_paths;
+                            entry.layout = new_layout;
                             if include_suggestions {
                                 entry.report = Arc::new(report.clone());
                                 entry.suggestions_filled = true;
+                                entry.suggestions_checked_at = Some(std::time::Instant::now());
                                 entry.probe_generation = probe_gen;
+                            } else if layout_changed {
+                                // A manifest/test layout change occurred while
+                                // file detail renewed the voucher; invalidate
+                                // cached suggestions so the next full scan
+                                // replans from the new layout.
+                                entry.suggestions_filled = false;
+                                entry.suggestions_checked_at = None;
                             }
                         }
                     }
@@ -914,9 +999,9 @@ impl CoverageScanner {
             }
             let (read_result, content_hash) =
                 read_artifact_with_hash(&repo, &cand.rel, limits.max_artifact_bytes);
-            probes_by_rel
-                .entry(cand.rel.clone())
-                .or_insert(content_hash);
+            // Always record the hash from the bytes actually parsed, replacing
+            // any earlier mismatched fallback probe.
+            probes_by_rel.insert(cand.rel.clone(), content_hash);
             match read_result {
                 ArtifactRead::Missing => continue,
                 ArtifactRead::Skipped { reason } => {
@@ -1165,19 +1250,22 @@ impl CoverageScanner {
             return Ok((report, merged));
         }
 
-        let fingerprint: Vec<(String, u64, u64, u64)> = meta_rows
-            .into_iter()
-            .map(|(rel, len, mtime, is_file)| {
-                let probe = if let Some(&p) = probes_by_rel.get(&rel) {
-                    p
-                } else if is_file {
-                    content_probe(&repo, &repo.join(&rel), limits.max_artifact_bytes)
-                } else {
-                    0
-                };
-                (rel, len, mtime, probe)
-            })
-            .collect();
+        let mut fingerprint: Vec<(String, u64, u64, u64)> = Vec::with_capacity(meta_rows.len());
+        for (rel, len, mtime, is_file) in meta_rows {
+            let probe = if let Some(&p) = probes_by_rel.get(&rel) {
+                p
+            } else if is_file {
+                if limits.deadline.is_some_and(|deadline| deadline.expired()) {
+                    // Never exceed the scan deadline or insert an incomplete
+                    // fingerprint into the cache.
+                    return Ok((report, merged));
+                }
+                content_probe(&repo, &repo.join(&rel), limits.max_artifact_bytes)
+            } else {
+                0
+            };
+            fingerprint.push((rel, len, mtime, probe));
+        }
         let layout = CachedCommandLayout::from_scan(&detected);
         let vouch = vouch_at_start.map(|(voucher, epoch)| WatcherVouch {
             voucher,
@@ -1185,47 +1273,21 @@ impl CoverageScanner {
             scanned_at: scan_started,
         });
 
-        let mut guard = cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let tick = CACHE_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        guard.insert(
+        store_cache_entry(
+            cache,
             key,
-            (
-                CoverageCacheEntry {
-                    fingerprint,
-                    report: Arc::new(report.clone()),
-                    hit_maps: Arc::clone(&merged),
-                    vouch,
-                    layout,
-                    suggestions_filled: include_suggestions,
-                    probe_generation: probe_gen,
-                },
-                tick,
-            ),
+            CoverageCacheEntry {
+                fingerprint,
+                report: Arc::new(report.clone()),
+                hit_maps: Arc::clone(&merged),
+                vouch,
+                watched_paths,
+                layout,
+                suggestions_filled: include_suggestions,
+                suggestions_checked_at: include_suggestions.then(std::time::Instant::now),
+                probe_generation: probe_gen,
+            },
         );
-        let mut evictions = 0usize;
-        while guard.len() > CACHE_MAX_REPOS {
-            #[cfg(test)]
-            if EVICTION_FROZEN.load(std::sync::atomic::Ordering::SeqCst) {
-                break;
-            }
-            let oldest = guard
-                .iter()
-                .min_by_key(|(_, (_, t))| *t)
-                .map(|(k, _)| k.clone());
-            match oldest {
-                Some(k) => {
-                    guard.remove(&k);
-                    evictions += 1;
-                }
-                None => break,
-            }
-            if evictions > CACHE_MAX_REPOS * 2 {
-                break; // paranoia: never loop forever
-            }
-        }
-        drop(guard);
 
         crate::watcher::scan_watch::want(&repo);
         Ok((report, merged))
@@ -2193,8 +2255,10 @@ fn jvm_coverage_commands(repo: &Path, mvn_ready: bool) -> Vec<String> {
         // A checked-in Maven wrapper is the project's own Maven. Requiring a
         // system `mvn` made GitPulse report "mvn is not installed" for repos
         // that ship `mvnw` precisely so nobody needs one.
-        if manifest_is_file(repo, "mvnw") || manifest_is_file(repo, "mvnw.cmd") {
+        if manifest_is_file(repo, "mvnw") {
             commands.push("./mvnw verify".into());
+        } else if manifest_is_file(repo, "mvnw.cmd") {
+            commands.push("mvnw.cmd verify".into());
         } else if mvn_ready {
             commands.push("mvn verify".into());
         }
@@ -2229,57 +2293,17 @@ fn probe_cache_generation() -> u64 {
     TOOL_PROBE_GENERATION.load(std::sync::atomic::Ordering::Acquire)
 }
 
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
-/// Fast in-process executable lookup on `PATH` (no subprocess spawn).
+/// Fast in-process executable lookup using the shared process-runner
+/// resolver (PATH + GUI fallback directories such as Homebrew and `~/.cargo/bin`).
 /// Used as an immediate non-blocking estimate on a cold probe while the
 /// background probe thread verifies the binary asynchronously.
 fn binary_on_path_fast(program: &str) -> bool {
-    let path_var = std::env::var_os("PATH").unwrap_or_default();
-    let mut dirs: Vec<std::path::PathBuf> = std::env::split_paths(&path_var).collect();
-    if program == "cargo-llvm-cov" {
-        if let Some(cargo_home) = std::env::var_os("CARGO_HOME") {
-            dirs.push(std::path::PathBuf::from(cargo_home).join("bin"));
-        } else if let Some(home) = std::env::var_os("HOME") {
-            dirs.push(std::path::PathBuf::from(home).join(".cargo").join("bin"));
-        }
-    }
-    for dir in dirs {
-        if dir.as_os_str().is_empty() {
-            continue;
-        }
-        if is_executable_file(&dir.join(program)) {
-            return true;
-        }
-        #[cfg(windows)]
-        {
-            for ext in ["exe", "cmd", "bat"] {
-                if is_executable_file(&dir.join(format!("{program}.{ext}"))) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    find_external_tool(program).is_some()
 }
 
-fn run_tool_probe_live(key: ToolProbeKey) -> bool {
+/// Runs a live toolchain probe. Returns `None` when the spawn gate deferred
+/// the probe under load so transient load is never cached as a missing tool.
+fn run_tool_probe_live(key: ToolProbeKey) -> Option<bool> {
     match key {
         ToolProbeKey::CargoLlvmCov => match capture_command(
             "cargo",
@@ -2288,15 +2312,23 @@ fn run_tool_probe_live(key: ToolProbeKey) -> bool {
             TOOL_PROBE_TIMEOUT,
             &[],
         ) {
-            Ok(out) => out.success,
-            Err(_) => false,
+            Ok(out) => Some(out.success),
+            Err(err) if is_deferred_under_load(err.message()) => None,
+            Err(_) => Some(false),
         },
         ToolProbeKey::Program(program) => {
-            if !binary_on_path_fast(program) {
-                return false;
+            match capture_command(program, &["--version"], None, TOOL_PROBE_TIMEOUT, &[]) {
+                Ok(_) => Some(true),
+                Err(err) if is_deferred_under_load(err.message()) => None,
+                Err(err) if is_spawn_not_found(err.message()) => Some(false),
+                Err(_) => {
+                    match capture_command(program, &["version"], None, TOOL_PROBE_TIMEOUT, &[]) {
+                        Ok(_) => Some(true),
+                        Err(err) if is_deferred_under_load(err.message()) => None,
+                        Err(_) => Some(false),
+                    }
+                }
             }
-            capture_command(program, &["--version"], None, TOOL_PROBE_TIMEOUT, &[]).is_ok()
-                || capture_command(program, &["version"], None, TOOL_PROBE_TIMEOUT, &[]).is_ok()
         }
     }
 }
@@ -2314,21 +2346,22 @@ fn schedule_tool_probe_refresh(key: ToolProbeKey) {
     let spawned = std::thread::Builder::new()
         .name("gitpulse-cov-probe".into())
         .spawn(move || {
-            let available = run_tool_probe_live(key);
-            let cache = TOOL_PROBE_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-            {
-                let mut guard = cache
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.insert(
-                    key,
-                    CachedToolProbe {
-                        available,
-                        checked_at: std::time::Instant::now(),
-                    },
-                );
+            if let Some(available) = run_tool_probe_live(key) {
+                let cache = TOOL_PROBE_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+                {
+                    let mut guard = cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.insert(
+                        key,
+                        CachedToolProbe {
+                            available,
+                            checked_at: std::time::Instant::now(),
+                        },
+                    );
+                }
+                TOOL_PROBE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
             }
-            TOOL_PROBE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
             let in_flight =
                 TOOL_PROBE_IN_FLIGHT.get_or_init(|| std::sync::Mutex::new(HashSet::new()));
             in_flight
@@ -9579,6 +9612,90 @@ mod mapping_tests {
         assert!(
             trim_idle_cache() >= 1,
             "once active reader drops, entry is evicted on next idle trim"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn narrowed_watcher_excluding_target_revalidates_artifacts_under_target() {
+        let _sequence = CACHE_SEQUENCE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _frozen = FreezeEvictionGuard::new();
+        let repo = git_repo();
+        write(repo.path(), "src/lib.rs", "fn a() {}\nfn b() {}\n");
+        write(
+            repo.path(),
+            "target/llvm-cov/lcov.info",
+            "SF:src/lib.rs\nDA:1,1\nDA:2,0\nend_of_record\n",
+        );
+        let canon = repo.path().canonicalize().unwrap();
+        let path = canon.to_str().unwrap();
+        let armed = crate::watcher::vouch::test_seam::arm(&canon);
+        armed.filter.set_excluded(vec!["target".into()]);
+
+        let first = CoverageScanner::scan(path).expect("cold scan");
+        assert_eq!(first.overall.lines_hit, 1);
+
+        // Update the artifact under excluded `target/` WITHOUT advancing the
+        // watcher epoch; the narrowed watch must NOT serve stale coverage.
+        write(
+            repo.path(),
+            "target/llvm-cov/lcov.info",
+            "SF:src/lib.rs\nDA:1,1\nDA:2,1\nend_of_record\n",
+        );
+        let second = CoverageScanner::scan(path).expect("rescan under narrowed watch");
+        assert_eq!(
+            second.overall.lines_hit, 2,
+            "artifact change under excluded target/ must not be hidden by a narrowed watch"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watched_empty_family_repo_caches_snapshot_without_repeating_git_ls_files() {
+        use crate::engine::process::spawn_log::spawns_in;
+        let _sequence = CACHE_SEQUENCE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _frozen = FreezeEvictionGuard::new();
+        let repo = git_repo();
+        write(repo.path(), "README.md", "# empty\n");
+        let canon = repo.path().canonicalize().unwrap();
+        let path = canon.to_str().unwrap();
+        let _armed = crate::watcher::vouch::test_seam::arm(&canon);
+
+        let first = CoverageScanner::scan(path).expect("first empty scan");
+        assert!(first.families.is_empty());
+
+        let spawns_before = spawns_in(&canon).len();
+        let second = CoverageScanner::scan(path).expect("second empty scan");
+        assert!(second.families.is_empty());
+        assert_eq!(
+            spawns_in(&canon).len(),
+            spawns_before,
+            "cached empty-family snapshot must not repeat git ls-files"
+        );
+    }
+
+    #[test]
+    fn jvm_coverage_commands_suggests_mvnw_cmd_when_only_windows_wrapper_exists() {
+        let repo = git_repo();
+        write(repo.path(), "pom.xml", "<project/>\n");
+        write(repo.path(), "mvnw.cmd", "@echo off\r\n");
+
+        let commands = jvm_coverage_commands(repo.path(), false);
+        assert_eq!(commands, vec!["mvnw.cmd verify".to_string()]);
+    }
+
+    #[test]
+    fn deferred_tool_probe_returns_none_instead_of_caching_missing() {
+        let result = crate::engine::process::with_forced_deferral(|| {
+            run_tool_probe_live(ToolProbeKey::CargoLlvmCov)
+        });
+        assert_eq!(
+            result, None,
+            "deferred probe must return None so transient load is not cached as unavailable"
         );
     }
 }

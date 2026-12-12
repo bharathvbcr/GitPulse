@@ -102,3 +102,8 @@ fn different_repositories_coverage_scan_independently() {
     }
     assert_eq!(runs.load(Ordering::SeqCst), 2);
 }
+
+#[test]
+fn coverage_flights_reuses_process_wide_singleflight_instance() {
+    assert!(std::ptr::eq(coverage_flights(), coverage_flights()));
+}

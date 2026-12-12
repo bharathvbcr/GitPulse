@@ -112,6 +112,15 @@ impl Voucher {
     pub(crate) fn same_watch(&self, other: &Voucher) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
+
+    /// Returns the first excluded directory name if any worktree-relative path
+    /// in `paths` lies outside a narrowed watch's scope.
+    pub(crate) fn path_under_excluded<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a str>,
+    ) -> Option<String> {
+        self.0.path_under_excluded(paths)
+    }
 }
 
 /// Every path of `git status --porcelain=v1 -z` output, both sides of a rename
